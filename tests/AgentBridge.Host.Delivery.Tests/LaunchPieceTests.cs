@@ -47,6 +47,27 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal(["copilot", "--session-id", "S", "--banner"], Launchers.Arguments(L("agency"), "S", false, "", "", "", false, [], "", ""));
     }
 
+    // Chief/owner, Dec 13: a fleet launch's name is the new session's title (Copilot's --name writes workspace.yaml name and user_named),
+    // so the card shows it instead of an auto title; a resume keeps the title it has, and Claude and Codex take none.
+    [Theory]
+    [InlineData("copilot", false, true)]
+    [InlineData("agency", false, true)]
+    [InlineData("copilot", true, false)]
+    [InlineData("claude", false, false)]
+    [InlineData("codex", false, false)]
+    public void A_new_copilot_session_takes_the_launch_name_as_its_title(string agent, bool resume, bool named)
+    {
+        foreach (var name in new[] { "SG Builder 266", "-Builder" })
+        {
+            var args = Launchers.Arguments(L(agent), "S", resume, "", "", "", false, [], "", "go", name: name).ToList();
+            // One token: a name starting with "-" is never read as an option.
+            Assert.Equal(named, args.Contains("--name=" + name));
+            Assert.DoesNotContain(args, a => a == "--name" || a == name);
+            if (named) { Assert.True(args.IndexOf("--name=" + name) < args.IndexOf("-i")); }
+        }
+        Assert.DoesNotContain(Launchers.Arguments(L(agent), "S", resume, "", "", "", false, [], "", "go"), a => a.StartsWith("--name", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void Claude_resumes_with_its_own_flag_and_takes_the_prompt_after_a_double_dash()
     {
@@ -521,6 +542,24 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [Fact]
+    public void A_damaged_cached_copy_is_copied_again_never_trusted_by_its_name()
+    {
+        var source = Directory.CreateDirectory(Path.Combine(root, "package")).FullName;
+        File.WriteAllText(Path.Combine(source, "agent-bridge-host.deps.json"), """{"runtimeTarget":{"name":"fixture"},"targets":{"fixture":{"host/1":{"runtime":{"agent.dll":{}}}}}}""");
+        foreach (var file in new[] { "agent-bridge-host.exe", "agent-bridge-host.dll", "agent-bridge-host.runtimeconfig.json", "agent.dll" })
+        { File.WriteAllText(Path.Combine(source, file), file); }
+        var image = SessionConsoleImage.Describe(source, Path.Combine(root, "cache"));
+        using (SessionConsoleImage.Prepare(image)) { }
+        File.WriteAllText(Path.Combine(image.Folder, "agent-bridge-host.exe"), "");
+        File.Delete(Path.Combine(image.Folder, "agent.dll"));
+        Assert.False(SessionConsoleImage.Intact(image));
+        using (SessionConsoleImage.Prepare(image)) { }
+        Assert.True(SessionConsoleImage.Intact(image));
+        Assert.Equal("agent-bridge-host.exe", File.ReadAllText(image.Executable));
+        Assert.Equal("agent.dll", File.ReadAllText(Path.Combine(image.Folder, "agent.dll")));
+    }
+
+    [Fact]
     public void Prepare_after_the_manifest_drops_an_obsolete_asset_and_the_old_cache_is_pruned_copies_the_new_list()
     {
         var runtime = new CachedConsoleRuntime(root);
@@ -635,6 +674,53 @@ public sealed class LaunchPieceTests : IDisposable
             SessionConsoleImage.Prune(runtime.Image.Get());
             Assert.False(File.Exists(executable));
         }
+    }
+
+    [Fact]
+    public void A_keeper_starts_from_the_copy_while_its_lease_is_held()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        var lease = runtime.Image.Get().Folder + ".lease";
+        var log = new List<string>();
+
+        var started = SessionConsoleImage.Start("keeper", @"C:\installed\agent-bridge-host.exe", exe =>
+        {
+            if (OperatingSystem.IsWindows())
+            { Assert.Throws<IOException>(() => new FileStream(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.Delete).Dispose()); }
+            return exe;
+        }, log.Add, runtime.Image.Prepare);
+
+        Assert.Equal(runtime.Image.Executable, started);
+        Assert.True(File.Exists(started));
+        Assert.Empty(log);
+        new FileStream(lease, FileMode.Open, FileAccess.ReadWrite, FileShare.Delete).Dispose();
+    }
+
+    [Fact]
+    public void A_keeper_without_a_copy_starts_from_the_installation_and_says_so()
+    {
+        var log = new List<string>();
+
+        var started = SessionConsoleImage.Start("keeper", @"C:\installed\agent-bridge-host.exe", exe => exe, log.Add,
+            () => throw new UnauthorizedAccessException("denied"));
+
+        Assert.Equal(@"C:\installed\agent-bridge-host.exe", started);
+        Assert.Equal("keeper runtime copy unavailable (denied); started from the installation, which blocks app updates while it runs", Assert.Single(log));
+    }
+
+    [Fact]
+    public void An_uncapped_session_console_runs_from_its_prepared_copy()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        using var prepared = SessionConsoleImage.TryPrepare("session console", _ => Assert.Fail("prepared"), runtime.Image.Prepare);
+
+        var plan = ConsoleStartup.PreparedCommand(new(@"C:\bin\copilot.exe", [], root), "fixture-pipe", false, out var problem, null, prepared);
+
+        Assert.Null(problem);
+        var conhost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "conhost.exe");
+        Assert.Equal(WindowsCommandLine.For(conhost, ["-ForceNoHandoff", "--", runtime.Image.Executable, "--session-console", "fixture-pipe"], out _)!.Value.CommandLine,
+            plan!.Console.CommandLine);
+        Assert.Null(plan.Caps);
     }
 
     sealed class CachedConsoleRuntime
@@ -810,6 +896,27 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal(fail ? 1 : 0, await bootstrap);
         Assert.True(creation.Wait(0));
         creation.Release();
+    }
+
+    // S3 row 3: a proof that lapses while the console creates the agent (suspended): it is never resumed, nothing is registered.
+    // #7492: the last look is awaited there (a re-prove), and one that passes lets the agent run.
+    [WindowsTheory]
+    [InlineData("unavailable")]
+    [InlineData(null)]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task A_proof_that_lapses_while_the_console_creates_the_agent_never_lets_it_run(string? late)
+    {
+        using var pipe = SessionConsole.Server(out var name);
+        var plan = ConsoleStartup.Command(new(@"C:\bin\copilot.exe", [], root), name, false, out _)!;
+        var (looks, registered, resumed) = (0, false, false);
+        var exchange = SessionConsole.ExchangeAsync(pipe, plan, _ => registered = true, CancellationToken.None,
+            lapsed: async _ => { looks++; await Task.Yield(); return late; });
+        var bootstrap = Task.Run(() => SessionConsole.Run(name, _ => new Started(4242, DateTimeOffset.UtcNow), () => resumed = true));
+
+        if (late is null) { Assert.Equal(4242, (await exchange).ProcessId); }
+        else { Assert.Equal(late, (await Assert.ThrowsAsync<StartLapsedException>(() => exchange)).Message); }
+        Assert.Equal(late is null ? 0 : 1, await bootstrap);
+        Assert.Equal((1, late is null, late is null), (looks, registered, resumed));
     }
 
     [WindowsFact]
@@ -1270,16 +1377,33 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal(["home", "work"], AgencyCatalog.ParseProfiles("Agency 1.2\nProfiles:\n  home\n    MCPs: none\n    Plugins: none\n  work\n    MCPs: github\nDone.\n"));
         Assert.Empty(AgencyCatalog.ParseProfiles("No profiles configured.\n")!);
         Assert.Null(AgencyCatalog.ParseProfiles("error: unknown command"));
+    }
 
-        var sessions = AgencyCatalog.ParseSessions("""
-            agency v1.2 (log: C:\x.log)
-            {"sessions":[
-              {"session_id":"0F3C0000-0000-4000-8000-000000000001","can_resume":true,"summary":"Ship it","folder":"C:\\repos\\app","updated_at":"2026-10-28T03:00:00Z"},
-              {"session_id":"0f3c0000-0000-4000-8000-000000000002","can_resume":false,"summary":"VS Code","folder":"C:\\repos\\app"}
-            ]}
-            """);
-        var only = Assert.Single(sessions);
-        Assert.Equal(("0f3c0000-0000-4000-8000-000000000001", "agency", "Ship it", AgentKind.Copilot), (only.Id, only.Launcher, only.Summary, only.Agent));
+    sealed class ProfileRunner : AgentBridge.Host.Core.Usage.ICommandRunner
+    {
+        public int Calls;
+        public Task<AgentBridge.Host.Core.Usage.CommandResult> RunAsync(string program, IReadOnlyList<string> arguments, TimeSpan timeout, CancellationToken cancellationToken = default)
+        {
+            Calls++;
+            return Task.FromResult(new AgentBridge.Host.Core.Usage.CommandResult(true, false, 0, "Profiles:\n  work\n"));
+        }
+    }
+
+    [Fact]
+    public async Task Agencys_profiles_are_asked_once_and_kept_ten_minutes()
+    {
+        var runner = new ProfileRunner();
+        var time = new FakeTimeProvider();
+        var catalog = new AgencyCatalog(runner, time);
+
+        Assert.Equal(["work"], await catalog.ProfilesAsync("agency"));
+        time.Advance(TimeSpan.FromMinutes(9));
+        Assert.Equal(["work"], await catalog.ProfilesAsync("agency"));
+        Assert.Equal(1, runner.Calls);
+
+        time.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(["work"], await catalog.ProfilesAsync("agency"));
+        Assert.Equal(2, runner.Calls);
     }
 
     // Codex's folder trust question as it drew it on the test VM (2026-10-30).
@@ -1513,13 +1637,18 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [Fact]
-    public void Nothing_is_approved_and_permission_prompts_stay_on_until_a_person_says_otherwise()
+    public void Nothing_is_approved_and_a_launch_that_does_not_say_allows_all_unless_ask_is_set()
     {
         var (config, problems) = LaunchConfig.Read(null);
         Assert.Empty(config.Workspaces);
-        Assert.Equal(("ask", "auto", "~/repos/wt", 10, 12), (config.Permissions, config.DefaultAgent, config.WorktreeRoot, config.WorktreeLimit, config.ResumeCount));
+        // Phase 1 (#7711): only the prompt mode defaults to allowAll; no folder is approved by it.
+        Assert.Equal(("allowAll", "auto", "~/repos/wt", 10, 12), (config.Permissions, config.DefaultAgent, config.WorktreeRoot, config.WorktreeLimit, config.ResumeCount));
         Assert.True(config.Enabled);
         Assert.Empty(problems);
+
+        var (asked, none) = Config("""{ "permissions": "ask" }""");
+        Assert.Equal("ask", asked.Permissions);
+        Assert.Empty(none);
     }
 
     [Fact]
@@ -1556,5 +1685,18 @@ public sealed class LaunchPieceTests : IDisposable
         // Over the ceiling, or a flag that is not a boolean: launching is off rather than guessed.
         Assert.False(Config("""{ "transfer": { "maxBytes": 209715201 } }""").Item1.Enabled);
         Assert.False(Config("""{ "transfer": { "serve": "no" } }""").Item1.Enabled);
+    }
+
+    // #5551 (Q5): 32 queued and 10 minutes by default; a setting may lower either, never raise it.
+    [Fact]
+    public void The_start_queue_defaults_to_32_launches_and_10_minutes_and_stays_within_those_caps()
+    {
+        var config = LaunchConfig.Read(null).Config;
+        Assert.Equal((32, TimeSpan.FromMinutes(10)), (config.QueueMax, config.QueueWait));
+        var (set, problems) = Config("""{ "queue": { "maxQueued": 4, "waitSeconds": 90 } }""");
+        Assert.Empty(problems);
+        Assert.Equal((4, TimeSpan.FromSeconds(90), true), (set.QueueMax, set.QueueWait, set.Enabled));
+        foreach (var bad in new[] { """{ "maxQueued": 33 }""", """{ "maxQueued": 0 }""", """{ "waitSeconds": 601 }""", """{ "waitSeconds": 0 }""", "[]" })
+        { Assert.False(Config($$"""{ "queue": {{bad}} }""").Item1.Enabled, bad); }
     }
 }

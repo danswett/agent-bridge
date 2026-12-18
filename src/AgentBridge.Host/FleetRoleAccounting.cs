@@ -64,6 +64,17 @@ internal sealed class FleetRoleAccounting(AgentAuditLog audit, TimeProvider? tim
 
     static State Observe(State state, DateTimeOffset now) => now - state.ObservedAt >= TimeSpan.FromMinutes(1) ? state with { ObservedAt = now } : state;
 
+    internal FleetRoleReservation[]? Active()
+    {
+        FleetRoleReservation[]? rows = null;
+        var result = Run((state, _) =>
+        {
+            rows = state.Reservations.Where(r => r.State is "pending" or "started").ToArray();
+            return (state, new("none"));
+        });
+        return result.Problem == "none" ? rows : null;
+    }
+
     internal FleetRoleAccountingResult Confirm(Guid request, StopTarget target) => Change(request, row =>
         !Target(target) || row.State is not ("pending" or "started")
             || row.Target is { } old && old != target ? null : row with { State = "started", Target = target });

@@ -151,8 +151,11 @@ public sealed class FleetNameViewModelTests
                 return;
             }
             model.Name = "Public role";
+            // #7004: the card keeps an update from quitting the app while the label is unsaved.
+            Assert.True(card.HasDraft);
             await model.SaveAsync();
             Assert.Single(host.Sent("session.rename"));
+            Assert.False(card.HasDraft);
             ctx.Current = () => false;
             model.Refresh();
             Assert.False(model.CanSave);
@@ -172,5 +175,19 @@ public sealed class FleetNameViewModelTests
             Assert.Single(host.Sent("session.rename"));
         }
         finally { card.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_label_typed_and_not_saved_keeps_an_update_from_quitting_the_app()
+    {
+        using var model = new FleetNameViewModel(_ => Task.FromResult(FleetNameDuplicateStatus.Absent), () => true);
+        Assert.False(model.HasDraft);
+
+        model.Name = "reviewer";
+        Assert.True(model.HasDraft);
+        await model.SaveAsync();
+        Assert.False(model.HasDraft);
+        model.Name = "reviewer two";
+        Assert.True(model.HasDraft);
     }
 }

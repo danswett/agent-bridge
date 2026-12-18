@@ -82,6 +82,31 @@ public sealed class LaunchGrantDispatchTests : LaunchFlowFixture
         Assert.Equal(ungranted, launcher.IsFleetWorker(result.Session!, source.ProcessOf(result.Session!)));
     }
 
+    // Owner, Dec 13 16:24 (Phase 1): an ungranted fleet worker may start in an approved plain workspace, as a person's launch does; no
+    // worktree is made, so none is checked. Any other agent launch still needs a fresh isolated worktree.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Only_an_ungranted_worker_starts_in_an_approved_plain_workspace(bool ungranted)
+    {
+        var checkedTree = false;
+        ISessionLauncher launcher = Launcher(Config(), agentWorktreeCheck: (_, _, _) => { checkedTree = true; return "checked"; });
+        const string agent = "agent:machine/55555555-5555-4555-8555-555555555555";
+        var result = ungranted ? await launcher.LaunchWorkerAuditedAsync(Request(), agent, _ => _ => { }, () => null)
+            : await launcher.LaunchAuditedAsync(Request(), agent, _ => _ => { }, () => null);
+        Assert.False(checkedTree);
+        if (!ungranted)
+        {
+            Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+            Assert.Contains("fresh isolated worktree", result.Reason);
+            Assert.Empty(starter.Specs);
+            return;
+        }
+        Assert.Equal((LaunchOutcome.Started, (string?)null), (result.Outcome, result.Reason));
+        Assert.Equal(app, Assert.Single(starter.Specs).WorkingDirectory);
+        Assert.True(launcher.IsFleetWorker(result.Session!, source.ProcessOf(result.Session!)));
+    }
+
     // #5612: HA admission read the policy once; a request queued behind another start then started after native fleet launch was
     // enabled, or its policy became unreadable, on the no-audit, audited and audit-failure fallback paths alike.
     [Theory]

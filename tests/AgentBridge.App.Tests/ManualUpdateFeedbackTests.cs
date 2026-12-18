@@ -53,6 +53,7 @@ public sealed class ManualUpdateFeedbackTests
     [InlineData("profile work's host could not say whether a usage probe it started is still finishing, so nothing was stopped: the pipe closed", "install-refused")]
     [InlineData("bridge profile 'work' host (pid 77) runs from this installation", "other-profile")]
     [InlineData("bridge profile unknown app (pid 88) runs and cannot be looked at", "other-profile")]
+    [InlineData(AutoUpdater.NotNow, "interrupted")]
     public async Task Profile_mentions_are_not_mistaken_for_the_other_profile_package_blocker(string reason, string code)
     {
         await using var host = new FakeHost();

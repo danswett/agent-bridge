@@ -19,6 +19,38 @@ public static class SubmitGuard
 {
     public static bool Supports(AgentKind agent) => agent is AgentKind.Copilot or AgentKind.Claude or AgentKind.Codex;
 
+    internal static Composer? ForStop(AgentKind agent, IReadOnlyList<string> rows)
+    {
+        if (agent != AgentKind.Copilot)
+        {
+            var other = agent == AgentKind.Claude ? ClaudeComposer.Find(rows) : agent == AgentKind.Codex ? CodexComposer.Find(rows) : null;
+            return other is not null && ComposerReady(agent, other, strictClaude: true) ? other.ForHandoff(agent, rows, requireIdle: false) : null;
+        }
+        // A box read empty under its hint may be a torn redraw holding a draft, and '/exit' typed after it would go with it: no '/exit' there.
+        if (ReadCopilot(rows).Box is not { Hint.Length: 0 } box) { return null; }
+        var footer = box.Rows[^1].Row + 1;
+        return new(box.Rows, "", true) { Checks = [
+            new(footer, ScreenCheck.WithAny, CopilotInputBoxReader.FooterSigns),
+            new(footer, ScreenCheck.WithoutParts, CopilotInputBoxReader.UnsafeFooter),
+            .. CopilotInputBoxReader.Narrow(box) ? new[] { new ScreenRowCheck(footer, ScreenCheck.WithNone, CopilotInputBoxReader.TurnSigns) } : [],
+            new(footer + 1, ScreenCheck.BlankFrom, []),
+        ] };
+    }
+
+    // What the screen shows in the session's one input box, whatever its state, or null when it holds nothing (an empty box, or the shell
+    // placeholder): what an end that types nothing leaves there (Chief, Dec 15). Only Copilot's main box, anchored over its footer: one drawn
+    // above it, or above a dialog, may be the agent's own output. Partial: the box's top is scrolled away, so the text is cut.
+    internal static (string Text, bool Partial)? Draft(AgentKind agent, IReadOnlyList<string> rows)
+    {
+        if (agent == AgentKind.Copilot)
+        {
+            return ReadCopilot(rows).State is { Main: true, Content.Length: > 0 } state && !(state.Shell && state.Content == CopilotInputBoxReader.ShellPlaceholder)
+                ? (state.Content, !state.Complete) : null;
+        }
+        var other = agent == AgentKind.Claude ? ClaudeComposer.Find(rows) : agent == AgentKind.Codex ? CodexComposer.Find(rows) : null;
+        return other is { Empty: false, Content.Length: > 0 } ? (other.Content, false) : null;
+    }
+
     public static (bool? Idle, bool? Empty) Read(Session session, IReadOnlyList<string> rows)
     {
         if (session.Agent == AgentKind.Copilot) { return ReadCopilot(rows).Readings(session); }

@@ -208,6 +208,26 @@ public partial class AgentLiteSenderTests
         r.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, System.Text.Json.JsonSerializer.SerializeToElement(req), ct);
     }
 
+    [Theory]
+    [InlineData(true, LiteKind.Delivered)]
+    [InlineData(false, LiteKind.Unconfirmed)]
+    public async Task Reply_metadata_reaches_the_authenticated_receiver_and_an_old_receiver_cannot_silently_ignore_it(bool understood, LiteKind expected)
+    {
+        using var r = new Rig();
+        var marker = Guid.NewGuid();
+        r.Link.Reply = (request, _) =>
+        {
+            var data = System.Text.Json.JsonSerializer.SerializeToElement(request);
+            Assert.Equal(marker, data.GetProperty("replyTo").GetGuid());
+            Assert.True(AgentBridge.Roster.Codec.TryBase64Url(data.GetProperty("envelope").GetString()!, out var bytes));
+            var id = Envelope.Parse(bytes).Body.Request;
+            return Task.FromResult(new LiteAck("delivered", null, id, 0, ReplyTo: understood ? marker : null));
+        };
+        var outcome = await r.Sender().SendAsync(Caller with { Session = "01234567-89ab-cdef-0123-456789abcdef" },
+            new LiteSendInput(Other, "agent-b2", "answer", ReplyTo: marker), default);
+        Assert.Equal(expected, outcome.Kind);
+    }
+
     sealed class Stopped(string? attention) : ILiteDeliver, ILiteAttention
     {
         public string? Attention => attention;

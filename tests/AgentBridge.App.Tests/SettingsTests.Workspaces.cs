@@ -60,6 +60,16 @@ public sealed partial class SettingsTests
         Assert.True(settings.CanApproveWorkspace);
     }
 
+    [Fact]
+    public async Task Workspace_approval_from_a_live_host_asks_only_to_reload_launch_choices()
+    {
+        await Connected();
+        host.On(HostOps.WorkspaceAdd, _ => new { result = "added", restartRequired = false });
+        await settings.ApproveWorkspaceAsync(@"C:\projects\repo", null);
+        Assert.Equal($"Folder approval saved. {SettingsViewModel.WorkspaceReadyGuidance}", settings.WorkspaceApprovalStatus);
+        Assert.DoesNotContain("Restart under Host", settings.WorkspaceApprovalStatus);
+    }
+
     [Theory]
     [InlineData("invalid-request", "simple name")]
     [InlineData("label-in-use", "different label")]
@@ -164,7 +174,9 @@ public sealed partial class SettingsTests
     {
         await Connected();
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        host.OnAsync(HostOps.WorkspaceAdd, async _ => { await FakeHost.Until(release.Task); return new { result = "added", restartRequired = true }; });
+        // Held until released (the finally always does), not FakeHost.Until's Patience: on a starved runner the waits below can
+        // outlast it, and the reply then lands before the reconnect it must follow (#8027).
+        host.OnAsync(HostOps.WorkspaceAdd, async _ => { await release.Task; return new { result = "added", restartRequired = true }; });
         var approval = settings.ApproveWorkspaceAsync(@"C:\projects\repo", "Project");
         try
         {

@@ -172,6 +172,43 @@ activating concurrent publication, prove ownership outlives that in-flight write
 or obtain an explicit Engineering disposition covering this exact interleaving.
 The no-new-head cancellation test alone does not establish same-head safety.
 
+## Generation tags (slices 2 and 3, Engineering ruling A, Dec 14)
+
+Engineering chose option A over a further lock: each head verdict carries the main generation it was judged against, in
+its status target_url only (`generation=` plus the first 16 hex characters of the generation), and the run compares that
+tag before and after its POST. Slice 2 writes the tag, re-posts a success whose tag differs from the run's generation
+instead of skipping it as unchanged, and holds a head `pending` after 3 judgements while main moves, for every coalesced
+scoped writer. Slice 3 reads the tag: a stale-generation success counts as stale wherever read, a sweep never overwrites
+a newer hold, and the fleet loop and auto-arm arm only on a current-generation success and disarm otherwise.
+Auto-arm gets this from `arm-check`, which reads main head's `merge-rule-generation` checkpoint as the current
+generation. For an armer that reads only `success` (the Chief watcher, which won't change; Chief ruling, Dec 14),
+merge-rule itself never posts `success` on a generation the checkpoint on main's commit doesn't name (or a retained
+one): it posts `pending` ("Judged on a main generation not recorded yet") instead, and the next sweep records and judges
+it. A head-locked writer, which never checkpoints, so posts success only on a generation a sweep has already recorded.
+A sweep never overwrites a hold without first probing main: if main moved since the sweep judged, it posts nothing and
+judges again.
+Residual (c), a success read just before main moved standing for one POST and re-read, is accepted only under the
+global lock, where it equals the pre-head-lock baseline and is bounded by the sweep main's CI finishing queues.
+`MERGE_RULE_HEAD_LOCK` stays off; slice 4 (the merge step itself) is decided after the evaluator-cache measurements.
+
+Slice 4 (Engineering, Dec 14: yes, after the (C) measurement showed global-lock waits of 1-3 h): `auto-arm.yml`, with
+`MERGE_STEP` on, is our own merge step. GitHub's auto-merge is never used (it merges on whatever success stands, stale
+or not); the step merges through the API pinned to the verdict's head, only on arm-check's yes (a success tagged with
+the generation main's head checkpoint names) and only while main's head and that checkpoint, read again just before the
+merge, are still the commit and generation the snapshot judged and the checkpoint is still the status poster's own
+(review, Dec 17: another status writer could post a superseded generation back under the same name), and otherwise merges nothing (fail closed). Its runs
+are serialized in one group, so main moves under it only by a merge outside the step, in the second between that read
+and the merge (GitHub offers no base-sha fence). Main's CI evidence can also change (a run finishing red) before the sweep
+it starts records the new generation; until then the checkpoint still names the old one. Engineering accepted both
+residuals on Dec 15 (00:57 PT): the first is no worse than GitHub's auto-merge and the expected head still fences the
+pull request; for the second, the next sweep re-judges and arm-check refuses a success not on the current generation.
+Conditions: the kill switch stays, a post-merge check that main stayed green is recorded after the step's first merges,
+and the head lock returns only once this slice is live. `MERGE_STEP` unset is the kill switch (back to arming). merge-rule's scoped
+writers take head locks only while `MERGE_STEP` is on, so the head lock can't return without the merge step. Rollout:
+this slice and slices 2-3 on main, a sweep re-tags every success, the Chief turns off "Allow auto-merge", `MERGE_STEP=on`,
+the CI lane records that main's CI stayed green on the step's first merges, then `FLEET_MERGERULE` and
+`MERGE_RULE_HEAD_LOCK` unset.
+
 ## Code slice and activation boundary
 
 The safe implementation is not a concurrency-expression-only edit. Moving the
@@ -188,6 +225,20 @@ an observed authorized checkpoint ID/state, and run/attempt/mode. It rejects
 incomplete membership and synthetic checkpoints. It has no production caller:
 trusted main-owned planning, artifact transport/provenance, invalidation readback,
 publication admission and completion joins still need wiring and tests.
+The next primitive, `MergeRuleJoin.cs`, also has no production caller. It completes
+only with exactly one acknowledged (posted or unchanged) result per planned head
+from this manifest's run, attempt and generation, while membership, generation and
+the pending checkpoint ID are unchanged. The 12-09 fail-closed lead disposition of
+the still-current late POST above is applied: a cancelled delayed POST on a
+still-current SHA is treated as unpublished, keeps the barrier closed, and owes
+exactly one fresh POST; duplicates are ambiguous, never double-publish, and a
+moved PR is never redirected to its new head. It does not fence in-flight writes.
+**Slice 1, plan (Dec 14, Engineering's three-slice plan):** `merge-rule --all --plan FILE` judges every open head
+against the main generation it read, writes each verdict with that generation, and the manifest above when this
+generation's authorized checkpoint carries a durable status ID, under this run's identity; otherwise it says why.
+It posts no status, checkpoint or marker, and nothing calls it yet. Slice 2 (publish with compare-and-set on the
+generation) and slice 3 (complete, and a merge only on the current generation) follow; until slice 3 every writer
+keeps the global lock (`MERGE_RULE_HEAD_LOCK=off`).
 Then wire the job boundaries and remove global head serialization only when every
 writer path uses the common SHA publisher. Each code PR stays within its own cap;
 an intermediate merge must retain the existing safe behavior, not activate half

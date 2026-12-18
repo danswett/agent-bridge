@@ -223,6 +223,58 @@ public sealed class SessionEvidenceGathererTests
     }
 
     [Fact]
+    public async Task An_empty_discovery_is_a_successful_roster_with_no_sessions()
+    {
+        var gatherer = Gatherer();
+        await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        listed.Clear();
+
+        var snapshot = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+
+        Assert.Equal(2, snapshot.Tick);
+        Assert.Empty(snapshot.Sessions);
+        Assert.All(reads.Values, count => Assert.Equal(1, count));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Missing_discovery_or_a_null_entry_invalidates_health_without_erasing_sessions(bool nullEntry)
+    {
+        var fail = false;
+        var gatherer = new SessionEvidenceGatherer(
+            () => fail ? nullEntry ? [listed[0], null!] : null! : listed.ToArray(),
+            (id, _) =>
+            {
+                reads.AddOrUpdate(id, 1, (_, n) => n + 1);
+                return Task.FromResult<SessionHealthObservation?>(Idle(id, 1));
+            }, Budget, clock);
+        var first = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        fail = true;
+        clock.Advance(TimeSpan.FromSeconds(5));
+
+        await Assert.ThrowsAsync<InvalidDataException>(() => gatherer.TickAsync(CancellationToken.None));
+
+        Assert.Equal(first.Tick, gatherer.Current.Tick);
+        Assert.Equal(first.At, gatherer.Current.At);
+        Assert.Equal(first.Sessions.Count, gatherer.Current.Sessions.Count);
+        Assert.All(listed, id =>
+        {
+            var state = gatherer.Current.Sessions[id];
+            Assert.Equal(1, reads[id]);
+            Assert.Equal(SessionHealthKind.Idle, state.Kind);
+            Assert.Equal(SessionHealthEvidence.Unknown, state.Evidence);
+            Assert.Null(state.Age);
+            Assert.Equal(first.Sessions[id].LastVerifiedAt, state.LastVerifiedAt);
+            Assert.Equal(SessionHealthEvidence.Current, first.Sessions[id].Evidence);
+        });
+        fail = false;
+        var recovered = await gatherer.TickAsync(CancellationToken.None).WaitAsync(Wait);
+        Assert.Equal(first.Tick + 1, recovered.Tick);
+        Assert.All(listed, id => Assert.Equal(SessionHealthEvidence.Current, recovered.Sessions[id].Evidence));
+    }
+
+    [Fact]
     public async Task Failed_discovery_invalidates_current_health_without_claiming_sessions_ended()
     {
         var fail = false;

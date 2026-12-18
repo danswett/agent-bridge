@@ -12,6 +12,11 @@ public static partial class LaunchProtocol
 {
     public const string Capability = "sessions.launch";
     public const string Options = "launch.options";
+    // B2/B3 (#7697, #7698): a host that says this announces each change to what launch.options answers, as OptionsChanged, on the
+    // channel that serves it and only to one whose hello asked for changes (as hello.changed). A client then asks again only when a
+    // notice's version differs from the answer it holds; without it, it asks when the Launch page opens, as before. Never polled.
+    public const string Notice = "launch.options.notice";
+    public const string OptionsChanged = "launch.options.changed";
     public const string Launch = "session.launch";
 
     // The opening prompt. One request carries it whole, so it is bounded well inside a
@@ -44,6 +49,9 @@ public static partial class LaunchProtocol
         if (CheckMcpProfiles(launch.McpProfiles) is { } profiles) { return profiles; }
         if (launch.FleetName is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "fleetName is only for a new session"; }
         if (launch.Agent is { } agent && !Agents.Contains(agent, StringComparer.Ordinal)) { return $"unknown agent '{Cut(agent)}'; this protocol launches {string.Join(", ", Agents)}"; }
+        if (launch.Headless == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || launch.OneShot == true
+            || launch.Attachments is { Count: > 0 }))
+        { return "headless is only for an explicit new copilot session, without oneShot or attachments"; }
         foreach (var (name, value) in new[] { ("workspace", launch.Workspace), ("resume", launch.Resume), ("profile", launch.Profile), ("model", launch.Model), ("effort", launch.Effort), ("context", launch.Context) })
         {
             if (value is null) { continue; }
@@ -101,6 +109,7 @@ public static partial class LaunchProtocol
 
         var prompt = launch.Prompt ?? "";
         if (Encoding.UTF8.GetByteCount(prompt) > MaxPrompt) { return $"the prompt is longer than {MaxPrompt / 1024} KiB; send the rest as an attachment or a reply once it has started"; }
+
         if (launch.OneShot == true && launch.FleetName is not null) { return "oneShot does not support fleetName"; }
         if (launch.OneShot == true && (launch.Agent != "copilot" || launch.Resume is not null || launch.Transfer is not null || Flatten(prompt).Length == 0))
         { return "oneShot requires an explicit new copilot session with a prompt"; }
@@ -115,8 +124,8 @@ public static partial class LaunchProtocol
         };
     }
 
-    // endWhenIdle is only recorded for now (#5650); S13 acts on it (docs/design/native-launcher.md 4.6), which never ends a
-    // lead or a resumed session. Kept out of Check so request records stored before this rule still load.
+    // endWhenIdle: the host's EndWhenIdleService acts on it unless agents.endWhenIdle.enabled is stated false (#5650 parity slice; the full policy is S13,
+    // docs/design/native-launcher.md 4.6). It never ends a lead or a resumed session. Kept out of Check so request records stored before this rule still load.
     public static string? CheckEndWhenIdle(LaunchRequest launch)
     {
         if (launch.EndWhenIdle != true) { return null; }
@@ -182,7 +191,7 @@ public sealed record LaunchRequest
     public string? Permissions { get; init; }
     // The job a coordinator starts this worker for (letters, digits and hyphens). Only a launch
     // with a role has its MCP servers narrowed, to those launch.workerMcp lists for that role
-    // (none when it lists none); a launch without one is a person's and keeps their own.
+    // (none when it lists none, except the slipgates messaging server, always kept); a launch without one is a person's and keeps their own.
     public string? Role { get; init; }
     // The role a PERSON gives a coordinator session they launch (the app's Role box; leads, Quality, SRE, the Chief). Not the worker role above:
     // it narrows no MCP servers. The host records it in the launch record, and only a person's launch can (an agent's or a script's is refused);
@@ -201,10 +210,23 @@ public sealed record LaunchRequest
     public LaunchTransfer? Transfer { get; init; }
     public string? Claim { get; init; }
     public bool? EndWhenIdle { get; init; }
+    // Headless (inbox-contract §6, docs/design/session-adoption.md section 4): the session runs under a keeper over ACP, its input inbox-owned
+    // from the start and its first prompt sent through the inbox, never typed. Only an explicit new Copilot session; the host admits it only
+    // while its person-set agents.headless.copilot is on.
+    public bool? Headless { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
     public DateTimeOffset? QueueDeadline { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
     public DateTimeOffset? FollowingDeadline { get; init; }
+    // The catalog role whose seat this launch opens once its session registers (a fleet launch's seatRole), and its catalog kind.
+    // In process only: never read from or written to any wire, so no client can name a seat through session.launch.
+    [JsonIgnore]
+    public string? SeatRole { get; init; }
+    [JsonIgnore]
+    public string? SeatClass { get; init; }
+    // The exact full session id a fleet launch replaces (roster replaces); in process only, like SeatRole.
+    [JsonIgnore]
+    public string? Replaces { get; init; }
 }
 
 // Session: the session's id, once known (always with started). Launched: what it was started
@@ -271,6 +293,17 @@ public sealed record LaunchOptions
     public ResumableIncomplete? ResumableIncomplete { get; init; }
     // Set when the host's agent launch switch is on (agents.enabled and agents.launch.enabled): a client may then offer the "May start agents" tick.
     public bool? AgentLaunch { get; init; }
+    // Set when the host admits a headless Copilot launch now (its headless path is composed and agents.headless.copilot is on): a client may
+    // then offer the Headless tick (headless on the launch).
+    public bool? Headless { get; init; }
+    // B3 (#7698): increases with each change within one host run (a restart may start it again, so any other value is a change).
+    public int? Version { get; init; }
+}
+
+// launch.options.changed: what launch.options answers changed; Version is the answer's version now.
+public sealed record LaunchOptionsChanged
+{
+    public required int Version { get; init; }
 }
 
 // Resumable sessions the host did not check in time. Reason is "deadline", the only value v1

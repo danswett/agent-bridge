@@ -20,6 +20,8 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
     readonly Mode mode = new();
     readonly Link link = new();
     readonly Relay relay = new();
+    readonly ECDsa signKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    (IEnvelopeSigner, byte[])? signing;
     int resolved, signed;
     string Target => Wire.DeviceId(target.Public);
 
@@ -55,7 +57,7 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
     }
 
     AgentLiteSender Sender(RelayMessageOutbox outbox, Func<string, (byte[], long)>? resolve = null) =>
-        new(mode, link, _ => true, () => { signed++; return null; }, OwnStatic, ackTimeout: TimeSpan.FromSeconds(5))
+        new(mode, link, _ => true, () => { signed++; return signing; }, OwnStatic, ackTimeout: TimeSpan.FromSeconds(5))
         {
             Relay = new RelayMessageSender(outbox, resolve ?? (host => { resolved++; Assert.Equal(Target, host); return (target.Public, 7); }), relay,
                 watchEvery: TimeSpan.FromMilliseconds(20)),
@@ -65,8 +67,29 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
 
     public void Dispose()
     {
-        target.Dispose();
+        target.Dispose(); signKey.Dispose();
         if (Directory.Exists(folder)) { Directory.Delete(folder, recursive: true); }
+    }
+
+    public RelayMessageSenderRouteTests() => signing = (new EcdsaEnvelopeSigner(signKey), RelayMessageEvidenceTests.Point(signKey));
+
+    sealed class Pinned(params LitePeer[] peers) : ILitePeers
+    {
+        public bool TryFind(string deviceId, out LitePeer peer) { peer = peers.FirstOrDefault(p => p.DeviceId == deviceId)!; return peer is not null; }
+        public IReadOnlyList<LitePeer> All() => peers;
+    }
+
+    // O1: without this host's signing key the relay route cannot carry sender evidence, so nothing is held or put.
+    [WindowsFact(WindowsOnly)]
+    public async Task Without_a_signing_key_the_relay_route_refuses_with_nothing_held_or_put()
+    {
+        signing = null;
+        using var outbox = Outbox();
+        var outcome = await Sender(outbox).SendAsync(Caller, Input(), default);
+
+        Assert.Equal((LiteKind.Refused, AgentLiteSender.NoSigner, true), (outcome.Kind, outcome.Code, outcome.NothingSent));
+        Assert.Empty(relay.Puts);
+        Assert.Empty(outbox.Pending());
     }
 
     [WindowsFact(WindowsOnly)]
@@ -81,9 +104,12 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
         Assert.Equal(new DurableMessageBinding(Account, Self, $"agent:{Self}/agent-a1", Target, Session,
             RelayMessageSender.AnyInstance, Guid.ParseExact(request, "D")), put.Binding);
         Assert.Equal(7, put.KeyVersion);
-        Assert.Equal("hello over the relay"u8.ToArray(), DurableMessageCapsule.Open(put.Capsule, put.Binding, target));
+        // O1: the capsule carries this host's signed lite envelope over the text, which verifies against its pinned key.
+        var peers = new Pinned(new LitePeer(Self, RelayMessageEvidenceTests.Point(signKey), "self"));
+        var delivery = new RelayMessageDelivery(put.Binding.Request, Session, Self, put.Binding.SenderPrincipal, put.Capsule, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        Assert.Equal(("hello over the relay", null), RelayMessageEvidence.Verify(DurableMessageCapsule.Open(put.Capsule, put.Binding, target), delivery, Account, Target, peers));
         Assert.Equal(put.Capsule, Assert.Single(outbox.Pending()).Capsule);
-        Assert.Equal((0, 0, 0), (link.Opened, link.PresenceRead, signed));
+        Assert.Equal((0, 0, 1), (link.Opened, link.PresenceRead, signed));
     }
 
     [WindowsFact(WindowsOnly)]
@@ -99,6 +125,8 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
         Assert.True(AgentLiteSender.ValidRequest(first.Request));
 
         relay.Answer = c => new RelayMessageQueued(c);
+        // The held capsule already carries its evidence: a retry needs no signing key.
+        signing = null;
         using var restarted = Outbox();
         var retry = await Sender(restarted, _ => throw new InvalidOperationException("a retry must not resolve or reseal"))
             .SendAsync(Caller, Input(request: first.Request), default);
@@ -195,6 +223,7 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
     [WindowsFact(WindowsOnly)]
     public async Task A_send_to_this_machine_keeps_the_local_path()
     {
+        signing = null;
         using var outbox = Outbox();
         var outcome = await Sender(outbox).SendAsync(Caller, new LiteSendInput(Self, Session, "hello"), default);
 

@@ -260,8 +260,10 @@ arming and merges. A docs merge or green dry-run CI is not live activation.
    atomic receipts, two-minute bounded config/snapshot acquisition, non-overlap
    after timeout and shutdown cancellation. It has no stop adapter, leaves native
    roles/stop intents unproved and keeps every real session, even with live set.
-   The former 15-minute prototype cadence is now one minute, sharing the same
-   timer; this establishes a dry-run tick, not end-to-end supervisor acceptance.
+   A settled pass now waits for a session change, the next idle or verdict
+   threshold or a 15-minute bound, never more often than once a minute; failed
+   passes and the stale planner keep the one-minute pass. This establishes a
+   dry-run tick, not end-to-end supervisor acceptance.
 3. **Native evidence and common scheduler:** gather verifiable roles, current
    turn/verdict, custody, git/PR state, launch ownership and durable stop intents.
    Move the prototype policy under one supervisor scheduler; do not retain two
@@ -280,6 +282,9 @@ arming and merges. A docs merge or green dry-run CI is not live activation.
    Failed discovery and cancellation still propagate to the caller; invalidation
    does not advance the last successful tick or its timestamp. A later successful
    tick can establish Current evidence again.
+   A null discovery collection or null identity is failed discovery, not an empty
+   or partial roster: reject the tick before starting reads and retain the prior
+   sessions as Unknown. An explicitly empty collection remains a valid empty roster.
 4. **Audited action adapter and policy migration:** separately review provenance,
    replay, same-process quiescence and the immediate-completion threshold change;
    include Agent-error/idle-reader Stop cases. Ship default-off with dry-run/live

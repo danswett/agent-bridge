@@ -91,10 +91,30 @@ export function readTitleResult(raw) {
   return { id: r.id, displayTitle: r.displayTitle };
 }
 
+// What a conversation shows of a prompt (owner P1, Dec 12): its words, without the delivery headers the host types before each
+// message, as DeliveryEnvelope.ForDisplay does on Windows, case for case. Only a header the host could have written, its time
+// included, is dropped, and a header carried defused inside the words ("(ab:from=") too; one later in the text starts a new
+// paragraph, as a batch's messages are. Display only: nothing here attributes or verifies.
+// .NET's whitespace (char.IsWhiteSpace), not JavaScript's \s: U+0085 is one, U+FEFF is not, as ForDisplay reads them.
+const NET_SPACE = '\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000';
+const NET_TRIM = new RegExp(`^[${NET_SPACE}]+|[${NET_SPACE}]+$`, 'g');
+const DELIVERY_HEADER = new RegExp(String.raw`[${NET_SPACE}]*[[(]ab:from=(?:system|(?:owner|agent):[A-Za-z0-9%._~-]+(?: \([A-Za-z0-9 ._-]{1,48}\))?)\|id=[A-Za-z0-9_.-]+\|seq=[uq][1-9][0-9]*\|at=[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}\|pri=(?:urgent|normal|fyi)\|n=[0-9]+\] ?`, 'g');
+export function forDisplay(text) {
+  if (typeof text !== 'string' || !text.includes('ab:from=')) { return text; }
+  let shown = '';
+  let position = 0;
+  for (const m of text.matchAll(DELIVERY_HEADER)) {
+    shown += text.slice(position, m.index);
+    if (shown.length > 0 && !shown.endsWith('\n\n')) { shown += '\n\n'; }
+    position = m.index + m[0].length;
+  }
+  return position === 0 ? text : (shown + text.slice(position)).replace(NET_TRIM, '');
+}
+
 export function readPrompt(raw) {
   const p = obj(raw);
   if (!p || (p.from !== undefined && p.from !== null && typeof p.from !== 'string')) { return null; }
-  return { text: str(p.text) ?? '', truncated: p.truncated === true, from: readUserMessageFrom(p.from), label: str(p.label) };
+  return { text: forDisplay(str(p.text) ?? ''), truncated: p.truncated === true, from: readUserMessageFrom(p.from), label: str(p.label) };
 }
 
 // Shared by history pages and activity.notice without a protocol/history module cycle.
@@ -277,7 +297,7 @@ export function readActivity(raw) {
     reasoning: str(a.reasoning),
     currentTool: readTool(a.currentTool),
     history: Array.isArray(a.history) ? a.history.map(readTool).filter(Boolean) : null,
-    userMessage: str(a.userMessage),
+    userMessage: forDisplay(str(a.userMessage)),
     // Who sent it (person, schedule, agent or other), and a short label of the host's, such as
     // a schedule's number: an agent's text, shown only through prompt-origin.js (#489).
     userMessageFrom: readUserMessageFrom(a.userMessageFrom),

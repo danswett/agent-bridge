@@ -49,14 +49,133 @@ public sealed class RunMarkerTests : IDisposable
         Start("1.2.3").Dispose();
         var started = clock.GetUtcNow();
         clock.Advance(TimeSpan.FromMinutes(2));
-        var next = Start("1.2.4");
+        var next = Start("1.2.3");
         Assert.True(next.Previous.Unclean);
+        Assert.Null(next.EndedForUpdate);
         Assert.Equal("1.2.3", next.Previous.Version);
         Assert.Equal(started, next.Previous.StartedAt);
-        Assert.Equal("1.2.4", ReadCurrent().Version);
+        Assert.Equal("1.2.3", ReadCurrent().Version);
         Assert.Equal(clock.GetUtcNow(), ReadCurrent().StartedAt);
         next.Complete();
         Assert.False(RunMarker.ReadPrevious(folder).Unclean);
+    }
+
+    // Owner P0 (Dec 12): Update.exe ends every process of the installation, so a run that simply stopped under an older version
+    // is an update, not a crash to offer or report. A run that recorded a crash or a hang keeps its evidence across the update.
+    [Theory, InlineData("none", false), InlineData("crash", true), InlineData("hang", true)]
+    public void A_run_an_update_ended_is_not_unclean_but_a_recorded_crash_or_hang_still_is(string evidence, bool unclean)
+    {
+        var old = Start("1.2.3");
+        if (evidence == "crash") { old.RecordCrash(new InvalidOperationException("x")); }
+        if (evidence == "hang") { old.RecordHang(1, TimeSpan.FromSeconds(30), ["line"]); }
+        old.Dispose();
+        var next = Start("1.2.4");
+        Assert.Equal((unclean, unclean ? null : "1.2.3"), (next.Previous.Unclean, next.EndedForUpdate));
+        Assert.Equal(unclean, next.Reports.HasReports);
+        next.Complete();
+        Assert.False(RunMarker.ReadPrevious(folder).Unclean);
+    }
+
+    // slipgates-feedback recovery reports (Dec 14): Update.exe also ends the app for an update it did not start (its host's, another profile's), and
+    // one that fails restarts the same version. A run still going when the update began is not a crash; one already gone still is.
+    [Fact]
+    public void A_run_still_going_when_an_update_began_is_not_unclean_at_the_same_version()
+    {
+        var live = Start("1.2.3");
+        var gone = RunMarker.Start(Path.Combine(folder, "other"), "1.2.3", clock);
+        gone.Dispose();
+
+        Assert.Equal(1, RunMarker.MarkLiveRunsForUpdate(folder));
+        live.Dispose();
+        clock.Advance(TimeSpan.FromMinutes(1));
+
+        var next = Start("1.2.3");
+        Assert.Equal((false, "1.2.3"), (next.Previous.Unclean, next.EndedForUpdate));
+        Assert.False(next.Reports.HasReports);
+        Assert.Empty(Directory.GetFiles(folder, "*.update"));
+        var other = RunMarker.Start(Path.Combine(folder, "other"), "1.2.3", clock);
+        markers.Add(other);
+        Assert.True(other.Previous.Unclean);
+    }
+
+    [Theory, InlineData("none", false), InlineData("crash", true)]
+    public void A_run_closing_for_another_profiles_update_is_not_unclean_unless_it_crashed(string evidence, bool unclean)
+    {
+        var closing = Start("1.2.3");
+        closing.EndingForUpdate();
+        if (evidence == "crash") { closing.RecordCrash(new InvalidOperationException("x")); }
+        closing.Dispose();
+
+        Assert.Equal(unclean, Start("1.2.3").Previous.Unclean);
+    }
+
+    // Owner (Dec 14): no crash dialog on the start after the app closed for an update, even with an earlier run's report kept to retry.
+    [Theory, InlineData("newer"), InlineData("marked"), InlineData("closing"), InlineData("completed"), InlineData("completed-newer")]
+    public void The_start_after_an_update_ended_the_app_offers_no_recovery_dialog(string path)
+    {
+        Start("1.2.3").Dispose();
+        var ended = Start("1.2.3");
+        Assert.True(ended.Reports.HasReports);
+        if (path == "marked") { RunMarker.MarkLiveRunsForUpdate(folder); }
+        if (path is "closing" or "completed" or "completed-newer") { ended.EndingForUpdate(); }
+        if (path.StartsWith("completed")) { ended.Complete(); }
+        ended.Dispose();
+
+        var next = Start(path.EndsWith("newer") ? "1.2.4" : "1.2.3");
+        Assert.Equal((false, path.StartsWith("completed") ? null : "1.2.3", true, true, false),
+            (next.Previous.Unclean, next.EndedForUpdate, next.Reports.HasReports, next.StartedAfterUpdate, next.RetryKeptReports));
+        Assert.Null(new RecoveryOffer(next.Previous).Take(isForeground: true, dialogReady: true));
+        next.Complete();
+        Assert.True(Start("1.2.4").RetryKeptReports);
+    }
+
+    [Fact]
+    public void A_run_that_completes_after_an_update_began_leaves_nothing_for_the_next_start()
+    {
+        var run = Start("1.2.3");
+        run.EndingForUpdate();
+        run.Complete();
+
+        Assert.Empty(Directory.GetFiles(folder, "*.update"));
+        Start("1.2.3").Dispose();
+        Assert.True(Start("1.2.3").Previous.Unclean);
+    }
+
+    // #6741: each unclean run counts once against its version, so a report says how often that version failed on this profile.
+    [Fact]
+    public void Unclean_exits_count_per_version_once_each_and_never_for_an_update()
+    {
+        Start("1.2.3").Dispose();
+        var second = Start("1.2.3");
+        Assert.Equal(1, second.Previous.UncleanExits);
+        second.Dispose();
+        var third = Start("1.2.3");
+        Assert.Equal(2, third.Previous.UncleanExits);
+        Assert.DoesNotContain("UncleanExits", File.ReadAllText(Directory.GetFiles(folder, "run-marker*.json").Single()));
+        third.Dispose();
+        var updated = Start("1.2.4");
+        Assert.Null(updated.Previous.UncleanExits);
+        updated.RecordCrash(new InvalidOperationException());
+        updated.Dispose();
+        var crashed = Start("1.2.4");
+        Assert.Equal(1, crashed.Previous.UncleanExits);
+        crashed.Complete();
+        // A marker whose cleanup failed is read again later, after others: it still counts once.
+        Assert.Equal(2, UncleanExitCount.Add(folder, [("run-marker.a.json", "1.2.4")])!["1.2.4"]);
+        Assert.Equal(3, UncleanExitCount.Add(folder, [("run-marker.b.json", "1.2.4"), ("run-marker.c.json", "private-build")])!["1.2.4"]);
+        var again = UncleanExitCount.Add(folder, [("run-marker.a.json", "1.2.4")])!;
+        Assert.Equal((3, 2), (again["1.2.4"], again["1.2.3"]));
+        Assert.Equal(2, again.Count);
+    }
+
+    [Fact]
+    public void Every_abandoned_instance_counts_not_only_the_one_reported()
+    {
+        var first = Start("1.2.3");
+        var second = Start("1.2.3");
+        first.Dispose();
+        second.Dispose();
+        Assert.Equal(2, Start("1.2.3").Previous.UncleanExits);
     }
 
     [Fact]

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Fleet;
+using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -26,10 +27,14 @@ public sealed class RosterSnapshotJobTests : IDisposable
     RosterSnapshotJob Job() => new(folder, roster, () => enabled, Log, time, boardOff: () => false);
     public void Dispose() => Directory.Delete(folder, recursive: true);
 
-    [Fact]
-    public async Task Awaiting_answer_survives_the_optional_snapshot_without_becoming_idle_or_unknown()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Awaiting_answer_survives_the_optional_snapshot_without_becoming_idle_or_unknown(bool formWait)
     {
-        var session = Roster.Machine.Sessions[0] with { State = "awaitingAnswer" };
+        // The board keeps printing awaitingAnswer for a form wait (Decision 4).
+        var session = formWait ? Roster.Machine.Sessions[0] with { State = "waiting", Wait = new(RosterWait.Form, Roster.Machine.Sessions[0].Since) }
+            : Roster.Machine.Sessions[0] with { State = "awaitingAnswer" };
         roster.Machines = [Roster.Machine with { Sessions = [session] }];
         await using var job = Job();
         await job.CycleAsync();
@@ -37,6 +42,19 @@ public sealed class RosterSnapshotJobTests : IDisposable
         var row = Assert.Single(json.RootElement.GetProperty("rows").EnumerateArray());
         Assert.Equal("awaitingAnswer", row.GetProperty("state").GetString());
         Assert.Equal(JsonValueKind.Null, row.GetProperty("idle_minutes").ValueKind);
+    }
+
+    [Theory, InlineData("claude-opus-5.5", "claude-opus-5.5"), InlineData("not a model!", null)]
+    public async Task Model_and_compactions_reach_the_snapshot_as_fleet_list_shows_them(string model, string? expected)
+    {
+        var session = Roster.Machine.Sessions[0] with { Model = model };
+        roster.Machines = [Roster.Machine with { Sessions = [session with { HealthData = new(3, null, null, null, null) }] }];
+        await using var job = Job();
+        await job.CycleAsync();
+        using var json = JsonDocument.Parse(File.ReadAllText(Target));
+        var row = Assert.Single(json.RootElement.GetProperty("rows").EnumerateArray());
+        Assert.Equal(expected, row.GetProperty("model").GetString());
+        Assert.Equal(3, row.GetProperty("compactions").GetInt32());
     }
 
     [Fact]
@@ -72,18 +90,75 @@ public sealed class RosterSnapshotJobTests : IDisposable
         Assert.Equal("previous", File.ReadAllText(Target));
     }
 
+    [Theory]
+    [InlineData("setting")]
+    [InlineData("board")]
+    [InlineData("file")]
+    public async Task Revocation_after_admission_prevents_the_queued_read_and_a_later_cycle_recovers(string source)
+    {
+        var boardOff = false;
+        var revoke = true;
+        var kill = Path.Combine(folder, "roster-snapshot.off");
+        void Observe(string message)
+        {
+            Log(message);
+            if (!revoke || message != "roster snapshot: attempted") { return; }
+            if (source == "setting") { enabled = false; }
+            else if (source == "board") { boardOff = true; }
+            else { File.WriteAllText(kill, ""); }
+        }
+        await using var job = new RosterSnapshotJob(folder, roster, () => enabled, Observe, time, boardOff: () => boardOff);
+        File.WriteAllText(Target, "previous");
+        await job.CycleAsync();
+
+        Assert.Equal(0, roster.Reads);
+        Assert.Equal("previous", File.ReadAllText(Target));
+        Assert.Contains("roster snapshot: refused (InvalidOperationException); no immediate retry", log);
+        Assert.DoesNotContain("roster snapshot: published", log);
+        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+
+        revoke = false;
+        enabled = true;
+        boardOff = false;
+        File.Delete(kill);
+        await job.CycleAsync();
+        Assert.Equal(1, roster.Reads);
+        Assert.Contains("roster snapshot: published", log);
+        Assert.NotEqual("previous", File.ReadAllText(Target));
+    }
+
     [Fact]
-    public async Task Empty_and_oversized_rosters_never_replace_the_last_snapshot()
+    public async Task Unevidenced_empty_and_oversized_rosters_never_replace_the_last_snapshot()
     {
         await using var job = Job();
         File.WriteAllText(Target, "previous");
         roster.Machines = [];
         await job.CycleAsync();
-        roster.Machines = Enumerable.Repeat(Roster.Machine, 1025).ToArray();
+        roster.Machines = [Roster.Machine with { Sessions = [], HasRegistryRecord = true, Online = false }, Roster.Machine with { Sessions = [] }];
+        await job.CycleAsync();
+        // Bytes, not rows, bound the export (#6407): over 4 MiB the old file stays rather than a truncated one.
+        var session = Roster.Machine.Sessions[0];
+        roster.Machines = [Roster.Machine with { Sessions = [.. Enumerable.Range(0, 30_000).Select(i => session with { Node = $"agent_bridge_{i:x16}" })] }];
         await job.CycleAsync();
         Assert.Equal("previous", File.ReadAllText(Target));
-        Assert.Equal(2, log.Count(s => s.Contains("refused")));
+        Assert.Equal(3, log.Count(s => s.Contains("refused")));
         Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+    }
+
+    // #6407: a lossless paged roster of more than 1024 sessions still exports, and a live machine's complete record with no
+    // sessions publishes an empty roster instead of keeping a stale one.
+    [Fact]
+    public async Task More_than_1024_rows_and_a_complete_empty_roster_are_published()
+    {
+        await using var job = Job();
+        var session = Roster.Machine.Sessions[0];
+        roster.Machines = [Roster.Machine with { Sessions = [.. Enumerable.Range(0, 1025).Select(i => session with { Node = $"agent_bridge_{i:x16}" })] }];
+        await job.CycleAsync();
+        using (var json = JsonDocument.Parse(File.ReadAllText(Target))) { Assert.Equal(1025, json.RootElement.GetProperty("rows").GetArrayLength()); }
+        roster.Machines = [Roster.Machine with { Sessions = [], HasRegistryRecord = true }];
+        await job.CycleAsync();
+        using (var json = JsonDocument.Parse(File.ReadAllText(Target))) { Assert.Equal(0, json.RootElement.GetProperty("rows").GetArrayLength()); }
+        Assert.Equal(2, log.Count(s => s == "roster snapshot: published"));
     }
 
     [Theory]
@@ -136,6 +211,28 @@ public sealed class RosterSnapshotJobTests : IDisposable
         var row = Assert.Single(json.RootElement.GetProperty("rows").EnumerateArray());
         Assert.Equal("unknown", row.GetProperty("state").GetString());
         Assert.Equal(JsonValueKind.Null, row.GetProperty("idle_minutes").ValueKind);
+    }
+
+    [Fact]
+    public async Task Cancellation_before_admission_is_audited_and_a_later_cycle_recovers()
+    {
+        await using var job = Job();
+        using var stop = new CancellationTokenSource();
+        File.WriteAllText(Target, "previous");
+        stop.Cancel();
+
+        await job.CycleAsync(stop.Token);
+
+        Assert.Equal(0, roster.Reads);
+        Assert.Equal("previous", File.ReadAllText(Target));
+        Assert.Contains("roster snapshot: refused (OperationCanceledException); no immediate retry", log);
+        Assert.DoesNotContain("roster snapshot: attempted", log);
+        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+
+        await job.CycleAsync();
+        Assert.Equal(1, roster.Reads);
+        Assert.Contains("roster snapshot: published", log);
+        Assert.NotEqual("previous", File.ReadAllText(Target));
     }
 
     [Fact]
@@ -194,24 +291,28 @@ public sealed class RosterSnapshotJobTests : IDisposable
     [Fact]
     public async Task Concurrent_start_calls_create_only_one_minute_wake_source()
     {
-        using var release = new ManualResetEventSlim();
+        // Never disposed and never throws: the hook runs inside PeriodicTimer's constructor, and a throw there leaves a
+        // half-built timer whose finalizer crashes the whole test host (#7044 CI).
+        var release = new ManualResetEventSlim();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var heldUntilReleased = true;
         time.OnMinuteTimer = () =>
         {
             if (time.MinuteTimers != 1) { return; }
             entered.TrySetResult();
-            Assert.True(release.Wait(TimeSpan.FromSeconds(5)));
+            heldUntilReleased = release.Wait(TimeSpan.FromSeconds(30));
         };
         await using var job = Job();
         var first = Task.Run(job.Start);
         try
         {
-            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(30));
             job.Start();
         }
         finally { release.Set(); }
-        await first.WaitAsync(TimeSpan.FromSeconds(5));
-        await published.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await first.WaitAsync(TimeSpan.FromSeconds(30));
+        await published.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.True(heldUntilReleased);
         Assert.Equal(1, time.MinuteTimers);
     }
 

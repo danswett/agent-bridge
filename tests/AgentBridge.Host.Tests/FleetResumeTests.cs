@@ -137,6 +137,14 @@ public sealed class FleetResumeTests : IDisposable
         Assert.Equal("resumed", (await handler.HandleAsync(caller, data)).Outcome);
         Assert.Equal(2, resumed.Count);
     }
+    // #5551: a resume whose start turn never came started nothing: a definite failure, not unconfirmed.
+    [Fact]
+    public async Task A_resume_that_times_out_in_the_start_queue_is_failed_queue_timeout()
+    {
+        outcome = new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" };
+        var receipt = await Open().HandleAsync(caller, JsonSerializer.SerializeToElement(new { version = 1, request = Guid.NewGuid(), session = target }));
+        Assert.Equal(("failed", "queue-timeout"), (receipt.Outcome, receipt.Reason));
+    }
     [Fact]
     public async Task A_host_with_agents_off_or_a_bad_request_is_refused_and_a_repeat_returns_the_first_answer_once()
     {

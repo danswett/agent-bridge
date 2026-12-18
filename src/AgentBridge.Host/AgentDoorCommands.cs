@@ -89,7 +89,7 @@ public static class AgentDoorCommands
             "resumed" when op == FleetResumeCommands.Op => 0,
             "launched" when op == LaunchWatch.Op => 0,
             "refused" => 5,
-            "failed" when op == LaunchWatch.Op => 5,
+            "failed" when op is LaunchWatch.Op or FleetResumeCommands.Op => 5,
             "queued" or "launching" when op == LaunchWatch.Op => 7,
             "unconfirmed" when op == FleetResumeCommands.Op => 7,
             _ => throw new JsonException("invalid outcome"),

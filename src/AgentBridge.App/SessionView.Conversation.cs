@@ -24,6 +24,8 @@ public sealed partial class SessionView
     // What the list was last made from, so a card's every change doesn't parse its response again.
     SessionCardViewModel? blocksOf;
     string? blocksFrom;
+    // The turn of the reply last shown, to tell a new reply from the shown one growing.
+    string? replyTurn;
     int responseAnchors;
 
     ScrollViewer? ConversationScroll { get; set; }
@@ -54,14 +56,18 @@ public sealed partial class SessionView
     // than the view): brought in, the block's start leaving the edge, until B rules on #829.
     static readonly TabLanding Landing = TabLanding.FocusVisible;
 
+    // The reply as it streams: each update reads only what it added past the blocks already closed.
+    readonly MarkdownModel.Growing reply = new();
+
     void ShowResponse(bool reset)
     {
         var card = Card;
         var from = card is { HasVoice: true } ? card.Response : null;
         if (!reset && card == blocksOf && from == blocksFrom) { return; }
+        var sameCard = card == blocksOf;
         blocksOf = card;
         blocksFrom = from;
-        IReadOnlyList<MdBlock> next = from is null ? [] : MarkdownModel.Parse(from);
+        IReadOnlyList<MdBlock> next = from is null ? [] : reply.Read(from);
         var atEnd = !reset && HistoryAtEnd();
         var offset = ConversationScroll?.VerticalOffset ?? 0;
         var reading = reset || atEnd ? null : ReadingHistory();
@@ -85,11 +91,20 @@ public sealed partial class SessionView
         // Indexes have moved: the anchor taken again once the list has laid them out.
         if (!reset && retained && !ReferenceEquals(leading, blocks.FirstOrDefault()) && !atEnd && !pinEnd && reading is null) { responseAnchors++; }
         anchor = null;
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, TakeAnchor);
+        DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, TakeAnchor);
+        // A new reply, not the one shown growing or redrawn: only by its turn. With no turn to go by nothing is an arrival
+        // and the end is followed as before: "kept nothing of the last reply" is also what the same reply looks like when
+        // its text is replaced by the stored copy as history loads, and taking that for an arrival let go of the end while
+        // a session was still opening (hosted scroll-preserve, the first app-ring run of this change).
+        var turn = card?.Session.Activity.ResponseTurn ?? card?.Session.Activity.Turn;
+        var arrived = !reset && sameCard && atEnd && next.Count > 0 && turn is not null && turn != replyTurn;
+        // The turn of the reply last shown: none once another session is shown, until a reply of it is drawn.
+        if (reset) { replyTurn = null; }
+        if (next.Count > 0 && turn is not null) { replyTurn = turn; }
         // A reply arriving or growing under a view still at the end (#1646); a view a key or focus moved away is left.
         // Retained blocks keep the list's own item anchoring when no stored turn is in view: restoring the
         // pre-trim offset would move the reader on in the response, even if queued before this update (#3576).
-        if (!reset && (atEnd || pinEnd || reading is not null || !retained)) { KeepPlace(atEnd, offset, reading); }
+        if (!reset && (atEnd || pinEnd || reading is not null || !retained)) { KeepPlace(atEnd, offset, reading, arrived: arrived); }
         else if (pinEnd && follow.AtEnd) { KeepPlace(true, 0); }
         // The response's empty view held 8 under its label, as its first block does.
         FooterLead.Height = card is { HasVoice: true } && blocks.Count == 0 ? 8 : 0;
@@ -111,7 +126,7 @@ public sealed partial class SessionView
             if (!e.IsIntermediate)
             {
                 anchoring = null; keyTarget = null; CompleteNavigation();
-                if (pinEnd || endLost) { DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FollowPinnedEnd); }
+                if (pinEnd || endLost) { DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FollowPinnedEnd); }
             }
             HistoryScrolled(e.IsIntermediate);
             if (!e.IsIntermediate) { SaveReading(); }
@@ -123,7 +138,7 @@ public sealed partial class SessionView
             panning = false;
             follow.PanEnded();
             // The grip's end follows a pinned end (HoldEnded); a landing short of the end is put back here too, once it is laid out.
-            if (endLost) { DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FollowPinnedEnd); }
+            if (endLost) { DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, FollowPinnedEnd); }
         };
         HookConversationInput(scroll);
         ConversationList.LayoutUpdated += OnConversationLaidOut;
@@ -231,7 +246,7 @@ public sealed partial class SessionView
             if (ConversationList.ContainerFromIndex(i) is not null) { laidOut.Add(i); }
         }
         laidOutAtTab = laidOut;
-        DispatcherQueue.TryEnqueue(() => { if (laidOutAtTab == laidOut) { laidOutAtTab = null; } });
+        DispatcherQueue.TryEnqueueGuarded(() => { if (laidOutAtTab == laidOut) { laidOutAtTab = null; } });
     }
 
     // Every focus move in the app, as the focus manager reports it: a link is a text element, not a
@@ -388,7 +403,7 @@ public sealed partial class SessionView
         var (release, leaving) = HoldFocusScroll(container, source);
         FocusManager.TryFocusAsync(stop, FocusState.Keyboard).Completed = (op, status) =>
         {
-            if (status != AsyncStatus.Completed || !op.GetResults().Succeeded) { DispatcherQueue.TryEnqueue(() => release()); }
+            if (status != AsyncStatus.Completed || !op.GetResults().Succeeded) { DispatcherQueue.TryEnqueueGuarded(() => release()); }
         };
         // Only once focus has moved: the move itself may raise LosingFocus here.
         leaving();

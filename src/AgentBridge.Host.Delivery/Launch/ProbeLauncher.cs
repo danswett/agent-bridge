@@ -40,7 +40,8 @@ public sealed class ProbeLauncher(Func<(string Program, IReadOnlyList<string> Ar
         using (runtime.Hold)
         {
             var ceiling = ((long)custody.Ceiling.TotalMilliseconds).ToString(CultureInfo.InvariantCulture);
-            if (Info(runtime.Program, [.. runtime.Arguments, "--probe-custodian", custody.LeaseFile, ceiling, command.Program, .. command.Arguments], command) is not { } start) { return null; }
+            string[] mode = command.Stdio ? [] : ["--collect"];
+            if (Info(runtime.Program, [.. runtime.Arguments, "--probe-custodian", custody.LeaseFile, ceiling, .. mode, command.Program, .. command.Arguments], command) is not { } start) { return null; }
             custody.Handed.Dispose();
             return Launch(start, command.Stdio, custodied: true);
         }

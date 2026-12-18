@@ -317,6 +317,7 @@ public sealed class LaunchTransferFlowTests : LaunchFlowFixture
 
         Assert.Equal("refused", o.Outcome_);
         Assert.StartsWith("the prompt is too long to start", o.Reason);
+        Assert.Equal("bad-argument", o.Code);
         Assert.Equal(before, Left(sessions).ToList());
         Assert.Empty(Left(transfers.Staging));
         Assert.Empty(RelayStore.Stored);

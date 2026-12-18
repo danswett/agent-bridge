@@ -27,10 +27,27 @@ public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants,
     }
     readonly TimeProvider time = clock ?? TimeProvider.System;
     readonly RateCap rates = new(clock ?? TimeProvider.System);
-    // Warm-up: for about 2.5 minutes after a start nothing is accepted, so an envelope sealed before a restart cannot replay.
+    // Warm-up: for about 2.5 minutes after a start nothing is accepted, so an envelope sealed before a restart cannot replay. A verified,
+    // correctly bound envelope refused only by the warm-up says so (`warming-up`), so the sender knows to retry the same request id.
     readonly FleetActionReplayCache replays = new(4096, TimeSpan.FromSeconds(30), startedAt ?? (clock ?? TimeProvider.System).GetUtcNow());
 
+    // The host log: one line per received request with its id, the peer and the outcome, so a refusal is found on the target as on the sender.
+    // A request refused before its envelope verified is logged at most at the RateCap pace per peer, so unsigned traffic cannot roll the log.
+    internal Action<string>? Log { get; set; }
+    readonly RateCap unverifiedLogs = new(clock ?? TimeProvider.System);
+
     public async Task<FleetLaunchReceipt> ReceiveAsync(LiteChannel channel, JsonElement data, Task? closed = null)
+    {
+        var started = time.GetTimestamp();
+        var verified = new System.Runtime.CompilerServices.StrongBox<bool>();
+        var receipt = await ReceiveCoreAsync(channel, data, closed, verified);
+        if (Log is null || !verified.Value && !unverifiedLogs.Allow(channel.PeerId, Op)) { return receipt; }
+        AgentPipeLaunch.Write(Log, string.Create(System.Globalization.CultureInfo.InvariantCulture,
+            $"fleet remote launch received: request={(receipt.Request == Guid.Empty ? "none" : receipt.Request.ToString("D"))} peer={(channel.PeerId is { Length: >= 8 } p ? p[..8] : "other")} outcome={receipt.Result.Outcome.ToString().ToLowerInvariant()} reason={receipt.Reason ?? "none"} ms={(long)time.GetElapsedTime(started).TotalMilliseconds}"));
+        return receipt;
+    }
+
+    async Task<FleetLaunchReceipt> ReceiveCoreAsync(LiteChannel channel, JsonElement data, Task? closed, System.Runtime.CompilerServices.StrongBox<bool> verified)
     {
         // The lite kill (ILiteMode.On, the same switch as lite messaging) turns remote launch off, before any parse or side effect.
         if (!gate.On) { return Refuse("kill-switch"); }
@@ -55,9 +72,12 @@ public sealed class FleetRemoteLaunch(AgentPipeLaunch launch, GrantStore grants,
         FleetActionBody action;
         try { action = FleetActionEnvelope.Verify(signed, point, channel.Account, channel.PeerId, channel.Self, now); }
         catch (InvalidDataException) { return Reject("policy", input); }
+        verified.Value = true;
         if (action.GrantId != input.Grant.ToString("D") || action.Request != input.Request
-            || action.PayloadSha256 != FleetActionEnvelope.PayloadSha256(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options))
-            || !replays.TryAdd(action, now)) { return Reject("policy", input, channel.PeerId); }
+            || action.PayloadSha256 != FleetActionEnvelope.PayloadSha256(JsonSerializer.SerializeToUtf8Bytes(input, ProtocolJson.Options)))
+        { return Reject("policy", input, channel.PeerId); }
+        if (replays.WarmingUp(now)) { return Reject("warming-up", input, channel.PeerId); }
+        if (!replays.TryAdd(action, now)) { return Reject("policy", input, channel.PeerId); }
 
         // Phase 1 (#6381, #6384): no grant names the subject, so the sender states it beside the envelope. It is believed only when it
         // hashes to the subject digest the sender's own device key signed, for this account and the authenticated peer device.

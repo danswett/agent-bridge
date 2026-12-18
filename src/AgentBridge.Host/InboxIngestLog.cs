@@ -27,9 +27,21 @@ internal sealed class InboxIngestLog : IDisposable
         ancestor = OperatingSystem.IsWindows() ? Path.GetDirectoryName(folder) : null;
         while (ancestor is not null && !Directory.Exists(ancestor)) { ancestor = Path.GetDirectoryName(ancestor); }
         PrivateFolder.Ensure(folder, "the inbox ingest folder", "no message is ingested or committed");
-        path = Path.Combine(folder, Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(session)))[..32] + ".log");
+        // Keyed by the short id, so a read by the full id and one by its short id share one lock and one ledger.
+        var key = AgentBridge.Protocol.FleetSessionId.Short(session) ?? session;
+        path = Path.Combine(folder, Name(key));
         held = Hold(path + ".lock");
-        try { Load(); Sweep(folder); } catch { held.Dispose(); throw; }
+        try { Adopt(Path.Combine(folder, Name(session))); Load(); Sweep(folder); } catch { held.Dispose(); throw; }
+    }
+
+    static string Name(string key) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)))[..32] + ".log";
+
+    // A ledger from before the short-id key moves over under both locks, so what it saw printed still dedupes.
+    void Adopt(string legacy)
+    {
+        if (legacy == path || !File.Exists(legacy) || File.Exists(path)) { return; }
+        using var _ = Hold(legacy + ".lock");
+        if (File.Exists(legacy) && !File.Exists(path)) { File.Move(legacy, path); Publish(); }
     }
 
     public void Dispose() => held.Dispose();

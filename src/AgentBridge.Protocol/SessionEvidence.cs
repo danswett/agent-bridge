@@ -24,7 +24,8 @@ public sealed class SessionEvidence
             var valid = p.Name switch
             {
                 "stale" => Boolean(v),
-                "error" => LaneErrors.Valid(v),
+                "error" => session.TryGetProperty("errorSupport", out var support) && support.ValueKind == JsonValueKind.String && support.GetString() == "durable-v1"
+                    ? RosterDurableError.Valid(v) : LaneErrors.Valid(v),
                 "openAsks" or "unsentLength" => v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out var n) && n >= 0,
                 "unsentHash" => Hash(v),
                 "startedAt" => v.ValueKind == JsonValueKind.String && v.GetString() is { Length: 20 } started

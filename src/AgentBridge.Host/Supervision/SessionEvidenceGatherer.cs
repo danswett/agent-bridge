@@ -64,7 +64,11 @@ internal sealed class SessionEvidenceGatherer
             // The caller link only ends the deadline timer; no read callback runs on the caller's thread.
             timing = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             var previous = Current;
-            var targets = (sessions() ?? []).Where(id => id is not null).Distinct().ToArray();
+            var discovered = sessions()?.ToArray()
+                ?? throw new InvalidDataException("Session discovery is unavailable.");
+            if (discovered.Any(id => id is null))
+                throw new InvalidDataException("Session discovery contains an unknown identity.");
+            var targets = discovered.Distinct().ToArray();
             var started = clock.GetTimestamp();
             var deadline = Task.Delay(budget, clock, timing.Token);
             var observed = await Task.WhenAll(targets.Select(id => Gather(id, deadline, started)));

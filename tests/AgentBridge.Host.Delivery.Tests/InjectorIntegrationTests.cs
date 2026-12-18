@@ -666,12 +666,49 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         }
     }
 
+    // The real worker on a real console: the screen read says where the cursor is, in the rows' own coordinates, and a send
+    // held to that cell is typed there and nowhere else. An input box's caret is the cursor, and its cell is the only thing that
+    // tells an empty box showing a hint from the same words typed (#7947, and Claude's hint read as a draft; seen live Dec 16).
+    [WindowsTheory]
+    [InlineData(0, 0, true)]
+    [InlineData(1, 0, false)]
+    [InlineData(0, -1, false)]
+    public async Task The_screen_read_says_where_the_cursor_is_and_a_send_held_to_that_cell_is_typed_only_there(int columnOff, int rowOff, bool types)
+    {
+        string[] shown = ["● Done.", "", "> Try \"refactor <filepath>\""];
+        var echo = StartEcho(show: shown);
+        var injector = new WorkerInjector(Worker);
+
+        var screen = await ReadScreen(injector, echo.Pid);
+
+        Assert.Null(screen.Problem);
+        Assert.Equal(shown, screen.Rows!.Take(shown.Length));
+        // The echo leaves the cursor after the last character it showed: column 27 of that row, where a caret stands after those
+        // words typed, and not column 2, where it stands in an empty box that only shows them as a hint.
+        Assert.Equal(new ScreenCell(shown[^1].Length, shown.Length - 1), screen.Cursor);
+
+        var at = new ScreenCell(screen.Cursor!.Value.Column + columnOff, screen.Cursor.Value.Row + rowOff);
+        var result = await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("x", false, 0, 0, null, [ScreenRowCheck.Cursor(at)])]));
+
+        if (types)
+        {
+            Assert.Equal(InjectionStatus.Typed, result.Status);
+            Assert.NotEmpty(Keys(WaitFor(echo.Log, lines => Keys(lines).Count > 0 ? lines : null)));
+        }
+        else
+        {
+            Assert.Equal((InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged), (result.Status, result.Detail));
+            Assert.Empty(Keys(WaitFor(echo.Log, lines => lines)));
+        }
+    }
+
     // A person's draft in Copilot's input box on a real console, read by the real worker: the
     // reply is refused with the draft shown, and not one key reaches the console (#825).
     [WindowsFact]
     public async Task A_reply_to_a_real_console_whose_Copilot_input_box_holds_a_draft_types_nothing()
     {
-        string[] draft = [.. CopilotIdle.Take(3), "\u2503 half a thought", .. CopilotIdle.Skip(4)];
+        // With words in it the box's footer drops the commands for "@ files" (1.0.128, seen live).
+        string[] draft = [.. CopilotIdle.Take(3), "\u2503 half a thought", CopilotIdle[4], " Interactive \u00B7 Allow All \u00B7 @ files \u00B7 # issues"];
         var echo = StartEcho(show: draft);
         using var f = new Fixture();
         const string Id = "55555555-5555-4555-8555-555555555555";
@@ -687,6 +724,30 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
 
         Assert.Equal((AgentBridge.Protocol.AnswerOutcome.Refused, "something is already typed in Copilot's input box at the machine (14 characters: \"half a thought\"); send or clear it there first"), (result.Outcome, result.Reason));
         Assert.Empty(Keys(WaitFor(echo.Log, lines => lines)));
+    }
+
+    [WindowsFact]
+    public async Task A_reply_into_a_box_read_as_its_hint_is_typed_but_sends_no_Enter_while_the_box_never_reads_back_its_words()
+    {
+        // Under the idle footer the words are the CLI's hint, so the reply is typed (a draft types nothing, above); were they someone's,
+        // typing would not replace them, the box never reads back just the reply, and no Enter goes.
+        string[] hint = [.. CopilotIdle.Take(3), "\u2503 half a thought", .. CopilotIdle.Skip(4)];
+        var echo = StartEcho(show: hint);
+        using var f = new Fixture();
+        const string Id = "55555555-5555-4555-8555-555555555556";
+        var events = f.CopilotSession(Id, echo.Pid, lockWrite: DateTimeOffset.UtcNow);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentBridge.Protocol.AgentKind.Copilot, echo.Pid);
+        await using var source = new AgentBridge.Host.Core.SessionSource(f.Options(), f.Processes, TimeProvider.System);
+        await source.RefreshAsync();
+        var replies = new ReplyService(source, f.Processes, new NoBridge(), new NoGuard(), new WorkerInjector(Worker),
+            new ReplyOptions { CopilotHome = f.CopilotHome, PlatformSupported = true });
+
+        var result = await replies.ReplyAsync(new AgentBridge.Protocol.ReplyRequest { Id = Id, Request = Guid.NewGuid().ToString(), Text = "go on", IntentSource = () => AgentBridge.Protocol.ReplyIntent.Steer });
+
+        Assert.Equal(AgentBridge.Protocol.AnswerOutcome.Unconfirmed, result.Outcome);
+        var keys = Keys(WaitFor(echo.Log, lines => Keys(lines).Any(k => k.Split(' ')[^1] == "103") ? lines : null));
+        Assert.DoesNotContain(keys, k => k.Split(' ')[^1] == "13");
     }
 
     static ReplyService AttachmentReplies(Fixture f, AgentBridge.Host.Core.SessionSource source, IConsoleInjector injector,
@@ -811,7 +872,7 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
     public async Task Ending_an_idle_session_types_exit_and_terminates_it_through_its_handle_only_if_it_does_not_exit(bool exits)
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var echo = StartEcho(exits ? "/exit" : null);
+        var echo = StartEcho(exits ? "/exit" : null, CopilotIdle);
         using var f = new Fixture();
         const string Id = "44444444-4444-4444-8444-444444444444";
         // The lock is newer than the process, as a live CLI's is; an older one is a dead CLI's.

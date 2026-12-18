@@ -82,13 +82,26 @@ public partial class ClaudeAndCodexPlannerTests
     }
 
     [Fact]
-    public void An_empty_multi_select_and_other_words_are_refused_since_no_walk_is_proven_for_them()
+    public void An_empty_multi_select_is_refused_and_other_words_are_offered_only_for_a_question_asked_by_itself_with_one_choice()
     {
         var input = Claude.Ask(("Which features?", true, ["Auth", "Billing"]));
         Assert.Contains("at least one", Refusal(input, new Dictionary<string, object> { ["Which features?"] = Array.Empty<string>() }));
-        Assert.Contains("type anything else at the machine", Refusal(Database, new Dictionary<string, object> { ["Which database?"] = new { other = "MySQL" } }));
-        // The client is never offered Other for a Claude question in the first place.
-        Assert.Contains("no other answer", Answers.Check(Ask(Database).Question, CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which database?"] = new { other = "MySQL" } })));
+        var own = new Dictionary<string, object> { ["Which database?"] = new { other = "MySQL" } };
+        // This planner never types words: they go through ClaudeOther, held to the screen (#7947), or not at all.
+        Assert.Contains("type anything else at the machine", Refusal(Database, own));
+        // A question asked by itself with one choice offers Other, and its words pass the protocol's check.
+        var alone = Ask(Database);
+        Assert.True(Assert.Single(alone.Question.Fields).AllowOther);
+        Assert.Null(Answers.Check(alone.Question, CopilotPlannerTests.Answer(own)));
+        Assert.True(ClaudeOther.Asked(alone.Form, CopilotPlannerTests.Answer(own)));
+        Assert.Equal([("Which database?", "MySQL")], ClaudeOther.Expected(alone.Form, CopilotPlannerTests.Answer(own))!.Fields);
+        // A list of several choices, and a question among several, are not offered it, and its words are refused before any key.
+        Assert.All(Ask(input).Question.Fields, f => Assert.Null(f.AllowOther));
+        Assert.Contains("expected a list", Answers.Check(Ask(input).Question, CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which features?"] = new { other = "Search" } })));
+        var two = Ask(Claude.Ask(("Which database?", false, ["PostgreSQL", "SQLite"]), ("Which size?", false, ["Small", "Large"])));
+        Assert.All(two.Question.Fields, f => Assert.Null(f.AllowOther));
+        Assert.Contains("no other answer", Answers.Check(two.Question, CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which database?"] = new { other = "MySQL" }, ["Which size?"] = "Small" })));
+        Assert.False(ClaudeOther.Asked(two.Form, CopilotPlannerTests.Answer(new Dictionary<string, object> { ["Which database?"] = new { other = "MySQL" }, ["Which size?"] = "Small" })));
     }
 
     [Fact]

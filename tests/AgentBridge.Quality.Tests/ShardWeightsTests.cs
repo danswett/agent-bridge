@@ -198,16 +198,21 @@ public sealed class ShardWeightsTests : IDisposable
         Assert.Throws<ArgumentException>(() => ShardPlanFile.Parse(json));
     }
 
-    // The committed plan (quality/test-shards.json) is the one CI will use: it must stay readable, inside the filter budget and with no class in two shards.
-    [Fact]
-    public void The_committed_plan_is_valid_and_gives_every_shard_something_to_run()
+    // The committed plans (Linux's quality/test-shards.json, Windows' quality/test-shards-windows.json) are the ones CI will use: each must stay readable,
+    // inside the filter budget, with no class in two shards, and run every test project somewhere.
+    [Theory]
+    [InlineData("test-shards.json", 4)]
+    [InlineData("test-shards-windows.json", 9)]
+    public void The_committed_plan_is_valid_and_gives_every_shard_something_to_run(string file, int shards)
     {
         var root = ChangedFiles.RepoRoot(Directory.GetCurrentDirectory());
-        var plan = ShardPlanFile.Parse(File.ReadAllText(Path.Combine(root, "quality", "test-shards.json")));
+        var plan = ShardPlanFile.Parse(File.ReadAllText(Path.Combine(root, "quality", file)));
 
-        Assert.Equal(4, plan.Shards);
+        Assert.Equal(shards, plan.Shards);
         foreach (var shard in Enumerable.Range(1, plan.Shards))
             Assert.Contains(new[] { "AgentBridge.Host.Tests", "AgentBridge.App.Tests" }, p => plan.For(p, shard).Run == ShardRun.Filtered);
+        foreach (var project in Directory.GetDirectories(Path.Combine(root, "tests"), "*.Tests").Select(Path.GetFileName))
+            Assert.Contains(Enumerable.Range(1, plan.Shards), shard => plan.For(project!, shard).Run != ShardRun.None);
     }
 
     [Fact]

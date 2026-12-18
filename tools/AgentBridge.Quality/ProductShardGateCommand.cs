@@ -49,7 +49,7 @@ internal static class ProductShardGateCommand
             foreach (var os in oses.Select(Value))
             {
                 Require(os is "ubuntu-latest" or "windows-latest" or "windows-11-arm", "Unknown product OS.");
-                foreach (var shard in Enumerable.Range(1, os == "windows-11-arm" ? 1 : 4)) expected.Add($"{os}/{shard}");
+                foreach (var shard in Enumerable.Range(1, os == "windows-11-arm" ? 1 : CiPlan.ProductShards(os))) expected.Add($"{os}/{shard}");
             }
             Require(files.Length == expected.Count, "Missing or extra product shard evidence.");
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -68,7 +68,10 @@ internal static class ProductShardGateCommand
                     (status == "success" || os == "windows-11-arm" && status == "failure"), invalidRow);
                 armFailure |= status == "failure";
             }
-            Require(env("PRODUCT_RESULT") == (armFailure ? "failure" : "success"), "Product result disagrees with shard evidence.");
+            // On a release dispatch ci.yml's Arm64 leg is continue-on-error (PRODUCT_ARM_NONFATAL), and GitHub may then report the
+            // job's result as success though that leg failed. It is the same waived failure either way; nothing else is let through.
+            var nonFatal = armFailure && env("PRODUCT_ARM_NONFATAL") == "true" && env("PRODUCT_RESULT") == "success";
+            Require(nonFatal || env("PRODUCT_RESULT") == (armFailure ? "failure" : "success"), "Product result disagrees with shard evidence.");
             output.WriteLine("Every planned product shard completed; only the exact existing Arm64 failure waiver is permitted.");
             return 0;
         }

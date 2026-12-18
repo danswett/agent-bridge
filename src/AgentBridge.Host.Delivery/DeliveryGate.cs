@@ -242,6 +242,19 @@ public sealed class DeliveryGate
             get { lock (owner.state) { owner.Expire(); return ReferenceEquals(owner.exclusion, this); } }
         }
 
+        // TryBeginCommit's checks without beginning a commit (D3c, a slot install's last look): whether this exclusion
+        // still holds, unexpired and uncommitted, and what is typed, delivered or uncertain now.
+        internal bool StillHeld(out Blocker? blocker)
+        {
+            lock (owner.state)
+            {
+                owner.Expire();
+                blocker = owner.IsUncertain ? Blocker.JournalUncertain : owner.isTyping ? Blocker.Typing
+                    : owner.deliveries > 0 || !owner.sessions.IsEmpty ? Blocker.DeliveryInFlight : null;
+                return ReferenceEquals(owner.exclusion, this) && !Committed && !Committing && owner.time.GetElapsedTime(Started) < Lifetime;
+            }
+        }
+
         internal bool TryBeginCommit(out Blocker? blocker)
         {
             lock (owner.state)
@@ -298,7 +311,77 @@ public sealed class DeliveryGate
         }
     }
 
-    public void Release(string sessionId, Guid request) => sessions.TryRemove(new KeyValuePair<string, Guid>(sessionId, request));
+    // Owner priority (m125): an agent's delivery yields the session to a person. It takes no session a person's reply waits
+    // for, and a person's reply that finds one typing waits for it to let go instead of being refused as busy.
+    readonly Dictionary<string, int> personsWaiting = new(StringComparer.Ordinal);
+    readonly HashSet<Guid> yielding = [];
+    TaskCompletionSource released = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public bool TryClaimYielding(string sessionId, Guid request)
+    {
+        lock (state)
+        {
+            Expire();
+            if (Excludes(false) || personsWaiting.ContainsKey(sessionId) || !sessions.TryAdd(sessionId, request)) { return false; }
+            yielding.Add(request);
+            return true;
+        }
+    }
+
+    // Takes the session for a person's reply, waiting up to patience while a yielding delivery holds it; false (busy) at once
+    // when anything else holds it (another person's reply, an answer, a lane's own recovery) or a departure is preparing.
+    public async Task<bool> ClaimForPersonAsync(string sessionId, Guid request, TimeSpan patience, CancellationToken cancellationToken = default)
+    {
+        Task wake;
+        lock (state)
+        {
+            Expire();
+            if (Excludes(false)) { return false; }
+            if (sessions.TryAdd(sessionId, request)) { return true; }
+            if (!sessions.TryGetValue(sessionId, out var holder) || !yielding.Contains(holder)) { return false; }
+            personsWaiting[sessionId] = personsWaiting.GetValueOrDefault(sessionId) + 1;
+            wake = released.Task;
+        }
+        var started = time.GetTimestamp();
+        try
+        {
+            while (true)
+            {
+                var left = patience - time.GetElapsedTime(started);
+                if (left <= TimeSpan.Zero) { return false; }
+                try { await wake.WaitAsync(left, time, cancellationToken); }
+                catch (TimeoutException) { return false; }
+                catch (OperationCanceledException) { return false; }
+                lock (state)
+                {
+                    Expire();
+                    if (Excludes(false)) { return false; }
+                    if (sessions.TryAdd(sessionId, request)) { return true; }
+                    if (!sessions.TryGetValue(sessionId, out var holder) || !yielding.Contains(holder)) { return false; }
+                    wake = released.Task;
+                }
+            }
+        }
+        finally
+        {
+            lock (state)
+            {
+                if (--personsWaiting[sessionId] == 0) { personsWaiting.Remove(sessionId); }
+            }
+        }
+    }
+
+    public void Release(string sessionId, Guid request)
+    {
+        TaskCompletionSource wake;
+        lock (state)
+        {
+            if (!sessions.TryRemove(new KeyValuePair<string, Guid>(sessionId, request))) { return; }
+            yielding.Remove(request);
+            (wake, released) = (released, new(TaskCreationOptions.RunContinuationsAsynchronously));
+        }
+        wake.TrySetResult();
+    }
 
     // The one typing slot. Whoever holds it makes its last checks, types, and lets go.
     public Task WaitToTypeAsync() => WaitToTypeAsync(CancellationToken.None);

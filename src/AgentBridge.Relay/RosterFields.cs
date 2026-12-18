@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Protocol;
@@ -23,11 +22,16 @@ public static class RosterFields
     // The largest registry frame this reader takes; one that does not say keeps the legacy frame bound.
     public static int ReaderFrameMax(JsonElement hello) =>
         RegistryStreamProtocol.ReadCap(hello, "maxFrameBytes", AgentBridge.Transport.Wire.MaxFrame, MaxFrameBytes);
-    public static bool ReaderHandlesStale(JsonElement hello) => hello.ValueKind == JsonValueKind.Object
+    public static bool ReaderHandlesStale(JsonElement hello) => ReaderFlag(hello, "stale");
+    // A reader that assembles page sets (#6394) is sent one frame per page instead of update-needed.
+    public static bool ReaderHandlesPages(JsonElement hello) => ReaderFlag(hello, "pages");
+    // Cut 4 (#6128): a reader that also takes shard-carrier pages is sent them, one frame per page, instead of update-needed.
+    public static bool ReaderHandlesShards(JsonElement hello) => ReaderFlag(hello, "pages") && ReaderFlag(hello, "shards");
+    static bool ReaderFlag(JsonElement hello, string flag) => hello.ValueKind == JsonValueKind.Object
         && hello.EnumerateObject().Count(p => p.NameEquals("registry")) == 1
         && hello.TryGetProperty("registry", out var caps) && caps.ValueKind == JsonValueKind.Object
-        && caps.EnumerateObject().Count(p => p.NameEquals("stale")) == 1
-        && caps.TryGetProperty("stale", out var flag) && flag.ValueKind == JsonValueKind.True;
+        && caps.EnumerateObject().Count(p => p.NameEquals(flag)) == 1
+        && caps.TryGetProperty(flag, out var value) && value.ValueKind == JsonValueKind.True;
     // Envelope room around a record in a registry or registry-changed frame: ids, a 64-character
     // device name and the watermark.
     public const int FrameReserve = 1024;
@@ -35,13 +39,14 @@ public static class RosterFields
     public const int MaxPages = 32;
     // The same memory bound charged by bytes as pages arrive, so a shard set's page count is never a fixed ceiling.
     public const long MaxMachineBytes = (long)MaxPages * MaxRecordBytes;
-    public const int MaxNameLength = 64;
+    public const int MaxNameLength = RosterFieldCatalog.MaxNameLength;
     // A host that has not published for this long is shown offline, whatever its socket says:
     // a half-open socket is the case this covers.
     public static readonly TimeSpan HeartbeatWindow = TimeSpan.FromSeconds(60);
 
     static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health", "page", "pages", "view", "groups", "manifest", "shards"];
-    static readonly HashSet<string> SessionMembers = ["id", "node", "name", "state", "since", "sessionId", "sessionRole", "displayRole", "claim", "metadata", "fieldObservedAt", "model", "contextUse", .. SessionEvidence.Members, .. RosterScreenProof.Members];
+    // Every session member is a field catalog entry (RosterFieldCatalog); a new field is one entry there.
+    internal static readonly HashSet<string> SessionMembers = [.. RosterFieldCatalog.Fields.Select(f => f.Name)];
 
     // Null when the record is acceptable, else the reason; epoch, seq and at come back for ordering.
     public static string? Check(JsonElement record, string machine, out string epoch, out long seq, out DateTimeOffset at)
@@ -97,33 +102,9 @@ public static class RosterFields
             if (p.NameEquals("metadata") && !p.ToString().StartsWith("\"metadata\"", StringComparison.Ordinal)) { return false; }
         }
         if (!seen.IsSupersetOf(["id", "node", "state", "since"])) { return false; }
-        if (!Is(s.GetProperty("id"), JsonValueKind.String) || !IsHex16(s.GetProperty("id").GetString()!)) { return false; }
-        if (!Is(s.GetProperty("node"), JsonValueKind.String) || s.GetProperty("node").GetString() is not { } node
-            || !node.StartsWith("agent_bridge_", StringComparison.Ordinal) || !IsHex16(node["agent_bridge_".Length..])) { return false; }
-        if (seen.Contains("sessionId") && (s.GetProperty("sessionId").ValueKind != JsonValueKind.String
-            || !FleetSessionId.IsCanonical(s.GetProperty("sessionId").GetString()))) { return false; }
-        if (seen.Contains("sessionRole") && (s.GetProperty("sessionRole").ValueKind != JsonValueKind.String
-            || SessionRoles.Known(s.GetProperty("sessionRole").GetString()) is null)) { return false; }
-        if (seen.Contains("displayRole") && (s.GetProperty("displayRole").ValueKind != JsonValueKind.String
-            || DisplayRoles.Known(s.GetProperty("displayRole").GetString()) is null)) { return false; }
-        if (!Is(s.GetProperty("state"), JsonValueKind.String) || !RegistrySessionStates.IsKnown(s.GetProperty("state").GetString())) { return false; }
-        if (!TryTime(s.GetProperty("since"), out _)) { return false; }
-        try
-        {
-            if (!RosterModelContext.Valid(s)) { return false; }
-            _ = SessionEvidence.Read(s);
-            _ = RosterFieldObservedAt.Read(s);
-            _ = RosterScreenProof.Read(s);
-            if (seen.Contains("metadata")) { _ = RosterRoleMetadata.Read(s.GetProperty("metadata")); }
-            // Inside the guard: GetString throws on a lone surrogate, which must refuse the record, not drop the socket.
-            if (s.TryGetProperty("claim", out var claim) && (claim.ValueKind != JsonValueKind.String
-                || !LaunchClaims.Valid(claim.GetString()))) { return false; }
-        }
-        catch (InvalidDataException) { return false; }
-        catch (InvalidOperationException) { return false; }
-        // Printable ASCII only: a name is display text from an untrusted source.
-        return !seen.Contains("name") || (Is(s.GetProperty("name"), JsonValueKind.String)
-            && s.GetProperty("name").GetString() is { Length: > 0 and <= MaxNameLength } name && name.All(c => c is >= ' ' and <= '~'));
+        var checks = RosterFieldCatalog.Checks;
+        for (var i = 0; i < checks.Count; i++) { if (!checks[i](s)) { return false; } }
+        return true;
     }
 
     // A record without page members is a whole one-page set, as every record was before page sets.
@@ -132,15 +113,10 @@ public static class RosterFields
 
     static bool Int(JsonElement e, out int n) { n = 0; return e.ValueKind == JsonValueKind.Number && e.TryGetInt32(out n); }
     static bool Is(JsonElement e, JsonValueKind kind) => e.ValueKind == kind;
-    static bool IsHex16(string s) => s.Length == 16 && s.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
+    static bool IsHex16(string s) => RosterFieldCatalog.Hex16(s);
     static bool IsBase64Url(char c) => char.IsAsciiLetterOrDigit(c) || c is '-' or '_';
 
-    static bool TryTime(JsonElement e, out DateTimeOffset t)
-    {
-        t = default;
-        return e.ValueKind == JsonValueKind.String && e.GetString() is { Length: <= 40 } s
-            && DateTimeOffset.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out t);
-    }
+    static bool TryTime(JsonElement e, out DateTimeOffset t) => RosterFieldCatalog.Time(e, out t);
 }
 
 // The newest accepted record per machine, in memory. Gone when the host's socket is, and rebuilt
@@ -148,10 +124,10 @@ public static class RosterFields
 // it as stale rows, shown at once and gone within a minute unless the host puts again (#6420).
 public sealed class SessionRegistry(TimeProvider time)
 {
-    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string[] Pages, bool Truncated, bool Announced = false, bool Erased = false, bool Stale = false, RosterShardFence? Fence = null);
+    sealed record Held(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, string[] Pages, bool Truncated, bool Announced = false, bool Erased = false, bool Stale = false, RosterShardFence? Fence = null, string? Legacy = null);
     // A page set still arriving: never read, and abandoned for any newer revision. Pages are kept as they arrive and
     // charged by bytes, never allocated by the advertised (untrusted) count.
-    sealed record Staged(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, int Count, SortedDictionary<int, string> Pages, bool Truncated, bool Erased = false, RosterShardFence? Fence = null, long Bytes = 0);
+    sealed record Staged(string Epoch, long Seq, DateTimeOffset At, DateTimeOffset ReceivedAt, int Count, SortedDictionary<int, string> Pages, bool Truncated, bool Erased = false, RosterShardFence? Fence = null, long Bytes = 0, string? Legacy = null);
     static string ExpiredJson(Held h) => h.Truncated ? """{"truncated":true}""" : """{"truncated":false}""";
     readonly ConcurrentDictionary<(string Account, string Machine), Held> held = new();
     readonly Dictionary<(string Account, string Machine), Staged> staged = new();
@@ -164,7 +140,7 @@ public sealed class SessionRegistry(TimeProvider time)
     {
         if (staged.TryGetValue(key, out var s) && !s.Erased && now - s.ReceivedAt > RosterFields.HeartbeatWindow)
         {
-            staged[key] = s with { Pages = new(), Bytes = 0, Erased = true };
+            staged[key] = s with { Pages = new(), Bytes = 0, Erased = true, Legacy = null };
         }
     }
 
@@ -205,13 +181,46 @@ public sealed class SessionRegistry(TimeProvider time)
         {
             var now = time.GetUtcNow();
             EraseExpiredStaging(key, now);
-            if (held.TryGetValue(key, out var old) && !old.Stale && !Newer(epoch, seq, at, old.Epoch, old.Seq, old.At)) { return "stale"; }
-            if (old is not null && Replays(fence, old.Fence, equal: !old.Stale)) { return "stale"; }
-            string[] set = [json];
-            // A whole record cannot share a revision with a set still arriving.
-            if (staged.TryGetValue(key, out var arriving))
+            held.TryGetValue(key, out var old);
+            staged.TryGetValue(key, out var arriving);
+            // Shard companion (registryShardsV1): the host puts a shard revision's signed legacy companion first. Where no shard
+            // view is held it committed as an ordinary record, and its shard set at the same revision replaces it and keeps it.
+            var pairsHeld = fence is not null && old is { Fence: null, Stale: false, Erased: false, Pages: [var whole] } && old.Epoch == epoch && old.Seq == seq
+                && old.At == at && old.Truncated && now - old.ReceivedAt <= RosterFields.HeartbeatWindow && Companion(whole);
+            var legacy = pairsHeld ? old!.Pages[0] : null;
+            if (old is not null && !old.Stale && !Newer(epoch, seq, at, old.Epoch, old.Seq, old.At) && !pairsHeld) { return "stale"; }
+            // Where a shard view is held or arriving, a companion is staged for its set and never shown alone, so a legacy
+            // record still cannot replace a shard view. It keeps the watermark of any set it displaces, so a lower view
+            // revision cannot commit through it.
+            if ((old?.Fence ?? arriving?.Fence) is not null && fence is null && pages == 1 && truncated && Companion(json))
             {
-                if (pages == 1 && arriving.Epoch == epoch && arriving.Seq == seq) { return "conflict"; }
+                if (arriving is not null && !Newer(epoch, seq, at, arriving.Epoch, arriving.Seq, arriving.At)) { return "stale"; }
+                staged[key] = new Staged(epoch, seq, at, now, 0, new(), true, Fence: arriving?.Fence, Legacy: json);
+                return null;
+            }
+            if (old is not null && Replays(fence, old.Fence, equal: !old.Stale)) { return "stale"; }
+            // A staged companion of this revision pairs with its shard set.
+            var companionOnly = arriving is { Count: 0, Erased: false } && arriving.Epoch == epoch && arriving.Seq == seq && arriving.At == at;
+            if (fence is not null && companionOnly)
+            {
+                if (Replays(fence, arriving!.Fence)) { return "stale"; }
+                (legacy, arriving) = (arriving.Legacy, null);
+            }
+            string[] set = [json];
+            // A whole record cannot share a revision with a set still arriving, except as its one legacy companion.
+            if (arriving is not null)
+            {
+                if (pages == 1 && fence is null && arriving.Epoch == epoch && arriving.Seq == seq)
+                {
+                    // Dual view (#6394): the host-signed legacy record of the arriving set's revision, kept beside the set and
+                    // committed with it. It must be truncated and fit the legacy record cap; shard views never pair.
+                    if (arriving.Erased) { return "stale"; }
+                    if (arriving.At != at || !truncated || arriving.Fence is not null || record.TryGetProperty("view", out _)
+                        || Encoding.UTF8.GetByteCount(json) > RegistryStreamProtocol.LegacyMaxRecordBytes
+                        || arriving.Legacy is { } paired && paired != json) { return "conflict"; }
+                    staged[key] = arriving with { Legacy = json };
+                    return null;
+                }
                 if (!Newer(epoch, seq, at, arriving.Epoch, arriving.Seq, arriving.At)
                     && (arriving.Erased || arriving.Epoch != epoch || arriving.Seq != seq)) { return "stale"; }
                 if ((arriving.Epoch != epoch || arriving.Seq != seq) && Replays(fence, arriving.Fence)) { return "stale"; }
@@ -219,7 +228,7 @@ public sealed class SessionRegistry(TimeProvider time)
             if (pages > 1)
             {
                 var s = arriving is null || Newer(epoch, seq, at, arriving.Epoch, arriving.Seq, arriving.At)
-                    ? new Staged(epoch, seq, at, now, pages, new(), false, Fence: fence) : arriving;
+                    ? new Staged(epoch, seq, at, now, pages, new(), false, Fence: fence, Legacy: legacy) : arriving;
                 if (s.At != at || s.Count != pages || s.Fence != fence || s.Pages.TryGetValue(page, out var prior) && prior != json) { return "conflict"; }
                 var size = Encoding.UTF8.GetByteCount(json);
                 // Backpressure, not drop-to-fit: the pages already arrived stay, nothing is trimmed, and the host
@@ -228,12 +237,18 @@ public sealed class SessionRegistry(TimeProvider time)
                 if (prior is null) { s.Pages[page] = json; s = s with { Bytes = s.Bytes + size }; }
                 staged[key] = s = s with { Truncated = s.Truncated || truncated };
                 if (s.Pages.Count < s.Count) { return null; }
-                (set, truncated) = ([.. s.Pages.Values], s.Truncated);
+                (set, truncated, legacy) = ([.. s.Pages.Values], s.Truncated, s.Legacy);
+            }
+            // A shard set commits only whole: full part and group coverage, or nothing and the host republishes (cut 4).
+            if (fence is not null && RosterShardEnvelope.Coverage([.. set.Select(p => JsonDocument.Parse(p).RootElement)]) is { } incomplete)
+            {
+                staged.Remove(key);
+                return incomplete;
             }
             // An arriving set at or below the committed revision can never become visible.
             if (staged.TryGetValue(key, out var pending) && !Newer(pending.Epoch, pending.Seq, pending.At, epoch, seq, at)) { staged.Remove(key); }
             // A newer put replaces a concurrently expired or announced entry and rearms it.
-            held[key] = new Held(epoch, seq, at, time.GetUtcNow(), set, truncated, Fence: fence);
+            held[key] = new Held(epoch, seq, at, time.GetUtcNow(), set, truncated, Fence: fence, Legacy: legacy);
             Interlocked.Increment(ref version);
             committed = set.Length;
             return null;
@@ -279,6 +294,43 @@ public sealed class SessionRegistry(TimeProvider time)
 
     public bool IsStale(string account, string machine) => held.TryGetValue((account, machine), out var h) && h.Stale;
 
+    // Whether the machine's fresh, host-confirmed record carries the session (roleSeatsV1: a host acts only for its own
+    // sessions). A legacy row names it as sessionId; a shard view as the group session-<SHA-256 of the session ID>. A session a
+    // truncated legacy record leaves out reads as not hosted, so a claim for it is refused rather than guessed.
+    public bool HostsSession(string account, string machine, string sessionId)
+    {
+        if (!held.TryGetValue((account, machine), out var h) || h.Erased || h.Stale || time.GetUtcNow() - h.ReceivedAt > RosterFields.HeartbeatWindow) { return false; }
+        var group = "session-" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(sessionId)));
+        foreach (var page in h.Pages)
+        {
+            using var doc = JsonDocument.Parse(page);
+            var r = doc.RootElement;
+            if (r.TryGetProperty("sessions", out var rows) && rows.ValueKind == JsonValueKind.Array && rows.EnumerateArray().Any(s =>
+                s.ValueKind == JsonValueKind.Object && s.TryGetProperty("sessionId", out var id) && id.ValueKind == JsonValueKind.String && id.GetString() == sessionId)) { return true; }
+            if (r.TryGetProperty("manifest", out var manifest) && manifest.ValueKind == JsonValueKind.Array && manifest.EnumerateArray().Any(d =>
+                d.ValueKind == JsonValueKind.Object && d.TryGetProperty("group", out var g) && g.ValueKind == JsonValueKind.String && g.GetString() == group)) { return true; }
+        }
+        return false;
+    }
+
+    // Whether the machine's held record is a shard view, which only a shard-aware reader can take.
+    public bool IsShardView(string account, string machine) => held.TryGetValue((account, machine), out var h) && h.Fence is not null;
+
+    // A legacy companion: a whole, signed, truncated record within the legacy record cap, never itself a view or a page.
+    static bool Companion(string json)
+    {
+        if (Encoding.UTF8.GetByteCount(json) > RegistryStreamProtocol.LegacyMaxRecordBytes) { return false; }
+        using var doc = JsonDocument.Parse(json);
+        var r = doc.RootElement;
+        // An expiry placeholder ({"truncated":...}) is never a companion: a companion is a signed record with its rows.
+        return !r.TryGetProperty("view", out _) && !r.TryGetProperty("pages", out _) && r.TryGetProperty("truncated", out var t) && t.ValueKind == JsonValueKind.True
+            && r.TryGetProperty("sig", out _) && r.TryGetProperty("sessions", out _);
+    }
+
+    // The host-signed legacy companion of a machine's committed page set, while that set is fresh (#6394).
+    public string? Legacy(string account, string machine) => held.TryGetValue((account, machine), out var h) && !h.Erased && !h.Stale
+        && time.GetUtcNow() - h.ReceivedAt <= RosterFields.HeartbeatWindow ? h.Legacy : null;
+
     // True when subscribers still think the machine is online: one already announced offline (a quiet
     // minute) is not announced again.
     public bool Drop(string account, string machine)
@@ -304,7 +356,7 @@ public sealed class SessionRegistry(TimeProvider time)
         var key = (account, machine);
         lock (staged) { EraseExpiredStaging(key, time.GetUtcNow()); }
         if (!(held.TryGetValue(key, out var h) && !h.Announced && (h.Erased || time.GetUtcNow() - h.ReceivedAt > RosterFields.HeartbeatWindow)
-            && held.TryUpdate(key, h with { Announced = true, Erased = true, Pages = [ExpiredJson(h)] }, h))) { return false; }
+            && held.TryUpdate(key, h with { Announced = true, Erased = true, Pages = [ExpiredJson(h)], Legacy = null }, h))) { return false; }
         Interlocked.Increment(ref version);
         return true;
     }
@@ -320,7 +372,7 @@ public sealed class SessionRegistry(TimeProvider time)
                 var fresh = !h.Value.Erased && now - h.Value.ReceivedAt <= RosterFields.HeartbeatWindow;
                 // Keep only completeness and ordering metadata after expiry, never session payloads.
                 var pages = fresh ? h.Value.Pages : [ExpiredJson(h.Value)];
-                if (!fresh && !h.Value.Erased) { held.TryUpdate(h.Key, h.Value with { Pages = pages, Erased = true }, h.Value); }
+                if (!fresh && !h.Value.Erased) { held.TryUpdate(h.Key, h.Value with { Pages = pages, Erased = true, Legacy = null }, h.Value); }
                 // A committed set reads as one entry per page, all of one revision.
                 return pages.Select(json => (h.Key.Machine, json, h.Value.ReceivedAt, fresh));
             })];

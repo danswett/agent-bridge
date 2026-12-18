@@ -453,8 +453,54 @@ public sealed class DevBoxTests : IDisposable
         Assert.DoesNotContain(log, l => l.Contains(token, StringComparison.Ordinal));
     }
 
-    static string AccountToken(string tenant, string user) =>
-        "fake." + Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new { tid = tenant, oid = user })).TrimEnd('=').Replace('+', '-').Replace('/', '_') + ".fake";
+    static string AccountToken(string tenant, string user) => "fake." + Part(new { tid = tenant, oid = user }) + ".fake";
+
+    static string Part(object value) => Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(value)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    [Theory]
+    [InlineData("fake-user", "fake-user", KeepAwakeResult.NoAction)]
+    [InlineData("other-user", "fake-user", KeepAwakeResult.Failed)]
+    [InlineData("fake-user", "other-user", KeepAwakeResult.Failed)]
+    public async Task An_encrypted_Dev_Center_token_is_sent_only_when_the_account_proves_the_owner_before_and_after(string before, string after, string outcome)
+    {
+        var encrypted = Encrypted;
+        var checks = new Queue<string>([before, after]);
+        var runner = new FakeRunner(new(true, false, 0, encrypted + "\r\n"))
+        { Accounts = "[]", Answer = a => new(true, false, 0, a.Contains(AzCliToken.OwnerCheckResource) ? AccountToken("fake-tenant", checks.Dequeue()) : encrypted + "\r\n") };
+        var dc = new FakeDevCenter { Answer = Serving(Actions()) };
+        var result = await Service(dc, token: new AzCliToken(runner, () => "fake-az")).PassAsync();
+        Assert.Equal(outcome, result.Outcome);
+        Assert.All(dc.Calls, c => Assert.Equal(encrypted, c.Token));
+        Assert.Equal(outcome == KeepAwakeResult.Failed, dc.Calls.Count == 0);
+        Assert.All(runner.Runs.Where(r => r.Arguments[1] == "get-access-token"), r => Assert.Equal(["--tenant", "fake-tenant"], r.Arguments.Skip(2).Take(2)));
+        if (outcome == KeepAwakeResult.Failed) { Assert.Contains("tenant token owner check exit=0 class=tenant-mismatch", result.Detail); }
+    }
+
+    // #6836: az 2.94.1 (a fleet Dev Box, Dec 11) prints a JWE, five parts, whose claims only Dev Center can read. Values redacted.
+    static readonly string Encrypted = Part(new { alg = "RSA-OAEP", enc = "A128CBC-HS256", zip = "DEF" }) + ".key.iv.ciphertext.tag";
+
+    [Fact]
+    public async Task An_encrypted_subscription_token_is_sent_when_that_subscription_proves_the_owner()
+    {
+        var runner = new FakeRunner(new(true, false, 0, Encrypted)) { Answer = a => new(true, false, 0,
+            a.Contains(AzCliToken.OwnerCheckResource) ? AccountToken("fake-tenant", a.Contains("--subscription") ? "fake-user" : "other-user") : Encrypted + "\r\n") };
+        var dc = new FakeDevCenter { Answer = Serving(Actions()) };
+        Assert.Equal(KeepAwakeResult.NoAction, (await Service(dc, token: new AzCliToken(runner, () => "fake-az")).PassAsync()).Outcome);
+        Assert.Equal(Encrypted, Assert.Single(dc.Calls).Token);
+        Assert.Equal(4, runner.Runs.Count(r => r.Arguments.Contains("fake-sub")));
+    }
+
+    [Fact]
+    public async Task Unreadable_token_output_stops_at_once_and_says_it_is_not_a_login_problem()
+    {
+        var runner = new FakeRunner(new(true, false, 0, "garbled output\r\n"));
+        var result = await Service(new FakeDevCenter(), token: new AzCliToken(runner, () => "fake-az")).PassAsync();
+        Assert.Equal(KeepAwakeResult.Failed, result.Outcome);
+        Assert.Single(runner.Runs);
+        Assert.Contains("tenant token exit=0 class=parse-error", result.Detail);
+        Assert.Contains("not a login problem", result.Detail);
+        Assert.DoesNotContain("Run 'az login'", result.Detail);
+    }
 
     [Fact]
     public async Task The_matching_default_account_needs_only_one_az_call_even_without_cached_subscriptions()
@@ -646,7 +692,7 @@ public sealed class DevBoxTests : IDisposable
     [InlineData("""[{"id":"other-sub","tenantId":"other-tenant"}]""")]
     public async Task An_absent_or_unreadable_owning_account_never_accepts_a_mismatched_default(string accounts)
     {
-        var runner = new FakeRunner(new(true, false, 0, "unused")) { Accounts = accounts };
+        var runner = new FakeRunner(new(true, false, 0, AccountToken("other-tenant", "other-user"))) { Accounts = accounts };
         var dc = new FakeDevCenter();
         Assert.Equal(KeepAwakeResult.Failed, (await Service(dc, token: new AzCliToken(runner, () => "fake-az")).PassAsync()).Outcome);
         Assert.Empty(dc.Calls);

@@ -147,6 +147,8 @@ public class MainRedEvidenceTests
         Assert.Equal(7, Assert.Single(reader.FlakyIssues()!).Number);
         fake.Json[key] = "[" + string.Join(",", Enumerable.Repeat(IssueJson(7), 100)) + "]";
         Assert.Null(reader.FlakyIssues());
+        fake.Json[key] = "[" + string.Join(",", Enumerable.Repeat(IssueJson(7), 99)) + "," + IssueJson(8)[..^1] + ",\"pull_request\":{}}]";
+        Assert.Null(reader.FlakyIssues());
         Assert.Contains("coverage", warnings.ToString());
         Assert.DoesNotContain("private error", warnings.ToString());
     }
@@ -179,6 +181,10 @@ public class MainRedEvidenceTests
         Assert.Equal(new[] { body, "comment" }, MainRedEvidence.EntryBodies(new(1, "bot", body), [new("bot", ""), new("bot", "comment")]));
         Assert.Equal("&#91;at&#93;x '/&#91;a&#93;&#38;", MainRedEvidence.SafeText("@x `|\n[a]&"));
         Assert.Equal("abc [truncated]", MainRedEvidence.SafeText("abcdef", 3));
+        var markup = MainRedEvidence.SafeText("![x](https://example.test/a_b)<img>*x*~x~\\&");
+        Assert.DoesNotMatch(@"[\\\[\]()*_!<>~]", markup);
+        Assert.Contains("&#38;", markup);
+        Assert.Contains("&#91;", markup);
     }
 
     sealed class Fake : IGitHub

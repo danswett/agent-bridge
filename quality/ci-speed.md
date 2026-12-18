@@ -20,9 +20,9 @@ without printing a partial report or writing CSV files. There is no cache,
 polling, automatic retry, runner change, host start or GitHub write.
 Page totals must stay consistent; short non-final pages fail even when they
 contain enough runs for the requested reporting window.
-This is an additive measurement slice of
+This is a measurement slice of
 [the CI epic](https://github.com/danswett/agent-bridge/issues/4104), not proof of
-runner performance or a replacement for `quality/ci-speed.ps1` callers.
+runner performance. It replaces the retired `quality/ci-speed.ps1`.
 
 Runs use the retained `{"workflow_runs":[...]}` API envelope. Each run needs a
 positive numeric `id`, `status` and offset-bearing `created_at`; measured completed
@@ -60,7 +60,7 @@ remains.
 
 The five pinned offline cases in `CiSpeedCommandTests` compare the summary and both
 CSV files against checked-in `CiSpeedGolden/*.json` outputs captured once from the
-unchanged `quality/ci-speed.ps1`. The goldens are copied to the test output and
+now-retired `quality/ci-speed.ps1`. The goldens are copied to the test output and
 loaded in-process; these five cases require neither PowerShell nor Git. JSON
-remains the default; existing script caller cutover remains separate work. This
+remains the default. This
 command makes no runner reservation, performance or acceptance claim.

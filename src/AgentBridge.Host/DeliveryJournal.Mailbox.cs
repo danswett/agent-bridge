@@ -89,7 +89,8 @@ public sealed partial class DeliveryJournal
                 item.Account, item.Process.Id, item.Process.StartedAt?.UtcTicks, size, Damage: mailboxDamaged ? damage : null));
             if (!Applies(record)) { throw new InvalidOperationException("Mailbox acceptance lacks durable evidence."); }
             if (current?.Invoke() == false) { return false; }
-            Apply(AppendMailbox(record));
+            Apply(record = AppendMailbox(record));
+            Diagnose(record);
             return true;
         }
     }
@@ -117,6 +118,7 @@ public sealed partial class DeliveryJournal
         var written = members.Select(AppendMailbox).ToArray();
         AppendMailbox(Sealed(session, marker, "batch-commit", "", new("mailbox", Batch: batch)));
         foreach (var r in written) { Apply(r); }
+        foreach (var r in written) { Diagnose(r); }
     }
 
     // Replay applies only authentic records and committed batches. A rejected record holds its UUID and
@@ -257,14 +259,14 @@ public sealed partial class DeliveryJournal
         // Read and dropped are terminal; parts is not, and is fixed once: ascending positive UTF-16 ends. Each read-part
         // names the next part, never the last, and its end; read comes only with the last part. Owner words never take
         // the TTL drop, and a message mid-parts is dropped only when its sender's authority is revoked. A changed binding drops
-        // with account-changed or target-ended.
+        // with account-changed or target-ended; an adopted session's whole message drops with inbox once the inbox holds it (InboxAdoption).
         return mailbox.TryGetValue(r.Header.Id, out var e) && e.Accepted.Session == r.Session && e.State == "mailboxed" &&
             (r.State == "read" && r.Reason is null && (e.Ends is null || e.ReadParts == e.Ends.Length - 1) ||
                 r.State == "parts" && r.Reason is null && !e.Parts && r.Mailbox?.Ends is [> 0, ..] ends &&
                     ends.Zip(ends.Skip(1)).All(p => p.First < p.Second) ||
                 r.State == "read-part" && r.Reason is null && e.Ends is { } have && e.ReadParts + 1 < have.Length &&
                     r.Mailbox?.Part == e.ReadParts + 1 && r.Mailbox.End == have[e.ReadParts] ||
-                r.State == "dropped" && (r.Reason == "revoked" || !e.Parts && (r.Reason is "purged" or "account-changed" or "target-ended" ||
+                r.State == "dropped" && (r.Reason == "revoked" || !e.Parts && (r.Reason is "purged" or "account-changed" or "target-ended" or "inbox" ||
                     r.Reason is "ttl" && e.Class != "owner")));
     }
 
@@ -310,7 +312,7 @@ public sealed partial class DeliveryJournal
         // The record may have landed: latch like a typed write, so neither route admits until recovery.
         try { append(bytes); }
         catch (Exception x) when (x is IOException or UnauthorizedAccessException or InvalidDataException)
-        { Uncertain = true; log($"delivery journal mailbox write failed ({x.GetType().Name}); no success acknowledgement"); throw; }
+        { Uncertain = true; log($"delivery journal mailbox write failed ({x.GetType().Name}); no success acknowledgement"); DiagnoseFailed(record); throw; }
         return JsonSerializer.Deserialize<DeliveryJournalRecord>(bytes, ProtocolJson.Options)!;
     }
 }

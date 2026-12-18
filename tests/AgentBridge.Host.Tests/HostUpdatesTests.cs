@@ -3,6 +3,7 @@ using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Updates;
 using AgentBridge.Host.Core.Processes;
+using AgentBridge.Host.Core.Usage;
 using Microsoft.Extensions.Time.Testing;
 using Velopack;
 using Velopack.Locators;
@@ -20,15 +21,30 @@ public sealed class HostUpdatesTests : IDisposable
     }
 
     [Fact]
-    public async Task The_host_update_gate_exempts_only_readable_canonical_mcp_clients()
+    public async Task The_host_update_gate_exempts_only_readable_cli_clients()
     {
         NativeHostProcesses.Observed mcp = new(8181, Path.Combine(root, "agent-bridge-host.exe"),
             "\"agent-bridge-host.exe\" mcp", DateTimeOffset.UnixEpoch);
-        Assert.Null(await HostUpdateGate.ReadyAsync(() => HostUpdateGate.OtherHosts(root, 1, [mcp]),
-            (_, _) => Task.FromResult(true), CancellationToken.None));
+        Assert.Null(await HostUpdateGate.ReadyAsync(() => HostUpdateGate.OtherHosts(root, 1, [mcp]), null, CancellationToken.None));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = null }]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { StartedAt = null }]));
-        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe mcp --profile work" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe mcp --profile work" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe inbox read --session-id 0123456789abcdef" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe send --session-id 0123456789abcdef --text-file \"C:\\Agent Data\\m.txt\"" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe fleet launch --role coder" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe \"send\"" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe migrate" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe hooks install --agent codex" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe hooks remove --agent claude" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe hooks cleanup" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe sign-in --relay https://relay.example" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe config set messageDelivery.mailbox off" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe audit archive" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe whoami" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe agents lite kill" }]));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe audit gate --since 2026-12-16T00:00:00Z" }]));
+        Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe keeper --profile work" }]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe serve --profile work" }]));
         Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = Path.Combine(root + "-other", "host.exe") }]));
         Assert.Null(HostUpdateGate.OtherHosts(root, 1,
@@ -36,38 +52,87 @@ public sealed class HostUpdatesTests : IDisposable
     }
 
     [Fact]
-    public async Task Installing_from_Home_Assistant_waits_for_this_hosts_usage_probe_and_refuses_what_it_cannot_confirm()
+    public async Task Installing_from_Home_Assistant_checks_other_profiles_without_waiting_for_verified_usage_probes()
     {
-        TimeSpan? waited = null;
         var stops = 0;
         var updates = new VelopackHostUpdates(root, "default", () => stops++, _ => { },
-            ready: ct => HostUpdateGate.ReadyAsync(() => null, (wait, _) => { waited = wait; return Task.FromResult(true); }, ct));
-        await updates.ReadyAsync(CancellationToken.None);
-        Assert.Equal(TimeSpan.FromMinutes(11), waited);
+            ready: ct => HostUpdateGate.ReadyAsync(() => null, (_, _) => throw new IOException("the probe never answers"), ct, ownsProbes: true));
+        await updates.ReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
 
-        // Still finishing when the wait is up.
-        var busy = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            new VelopackHostUpdates(root, "default", () => stops++, _ => { }, ready: ct => HostUpdateGate.ReadyAsync(() => null, (_, _) => Task.FromResult(false), ct)).ReadyAsync(CancellationToken.None));
-        Assert.Contains("still finishing after 11 minutes", busy.Message, StringComparison.Ordinal);
-
-        // Another profile's host, whose probes cannot be held from here: refused before this one's are waited for.
-        var settled = false;
-        var why = await HostUpdateGate.ReadyAsync(() => "another profile's host (pid 4242) runs from this installation", (_, _) => { settled = true; return Task.FromResult(true); }, CancellationToken.None);
-        Assert.StartsWith("another profile's host (pid 4242) runs from this installation, whose usage probes cannot be held from here", why, StringComparison.Ordinal);
-        Assert.False(settled);
+        var why = await HostUpdateGate.ReadyAsync(() => "another profile's host (pid 4242) runs from this installation", null, CancellationToken.None, ownsProbes: true);
+        Assert.StartsWith("another profile's host (pid 4242) runs from this installation, which cannot be stopped from here", why, StringComparison.Ordinal);
         Assert.Equal(0, stops);
     }
 
     [Fact]
-    public async Task Installing_from_Home_Assistant_is_refused_when_another_profiles_host_starts_while_this_ones_probe_finishes()
+    public async Task Installing_from_Home_Assistant_is_refused_when_the_host_is_stopping()
     {
-        var started = false;
-        var why = await HostUpdateGate.ReadyAsync(
-            () => started ? "another profile's host (pid 6161) runs from this installation" : null,
-            (_, _) => { started = true; return Task.FromResult(true); },
-            CancellationToken.None);
+        using var stopping = new CancellationTokenSource();
+        stopping.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => HostUpdateGate.ReadyAsync(() => null, null, stopping.Token));
+    }
 
-        Assert.StartsWith("another profile's host (pid 6161) runs from this installation", why, StringComparison.Ordinal);
+    [Fact]
+    public async Task An_unverified_Home_Assistant_install_retains_its_probe_hold_and_rechecks_other_profiles()
+    {
+        var held = false;
+        var why = await HostUpdateGate.ReadyAsync(() => "another profile's host", (_, _) =>
+        {
+            held = true;
+            return Task.FromResult(true);
+        }, CancellationToken.None);
+        Assert.StartsWith("another profile's host", why, StringComparison.Ordinal);
+        Assert.False(held);
+        why = await HostUpdateGate.ReadyAsync(() => null, (budget, _) =>
+        {
+            Assert.Equal(HostUpdateGate.Wait, budget);
+            held = true;
+            return Task.FromResult(false);
+        }, CancellationToken.None);
+        Assert.True(held);
+        Assert.Contains("still finishing after 11 minutes", why);
+        await Assert.ThrowsAsync<IOException>(() => HostUpdateGate.ReadyAsync(() => null,
+            (_, _) => throw new IOException("the probe hold is unreadable"), CancellationToken.None));
+
+        var other = false;
+        why = await HostUpdateGate.ReadyAsync(() => other ? "another profile's host" : null,
+            (_, _) => { other = true; return Task.FromResult(true); }, CancellationToken.None);
+        Assert.StartsWith("another profile's host", why, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("verified", true)]
+    [InlineData("missing", false)]
+    [InlineData("stale", false)]
+    [InlineData("other-profile", false)]
+    public async Task The_Home_Assistant_gate_verifies_its_live_process_owner_before_skipping_the_hold(string owner, bool verified)
+    {
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        var profile = Path.Combine(root, "default");
+        if (owner != "missing")
+        {
+            InstallationProbeOwnership.Register(root, AppContext.BaseDirectory,
+                owner == "other-profile" ? Path.Combine(root, "other") : profile, process.Id,
+                owner == "stale" ? process.StartTime.AddSeconds(-1) : process.StartTime);
+        }
+        var held = false;
+        Assert.Null(await HostUpdateGate.ReadyAsync(() => null, (_, _) =>
+        {
+            held = true;
+            return Task.FromResult(true);
+        }, CancellationToken.None, ownsProbes: HostUpdateGate.OwnsProbes(root, profile, _ => { })));
+        Assert.Equal(!verified, held);
+    }
+
+    [Fact]
+    public void The_update_stop_detaches_probe_waits_before_stopping()
+    {
+        var abandoned = false;
+        var stopped = false;
+        var stop = VelopackHostUpdates.StopForUpdate(() => abandoned = true, () => { Assert.True(abandoned); stopped = true; });
+        Assert.False(abandoned);
+        stop();
+        Assert.True(stopped);
     }
 
     [Fact]
@@ -193,6 +258,42 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.Equal(2, github.Requests);
         Assert.Equal("https://api.github.com/repos/danswett/agent-bridge/releases?per_page=10&page=1", github.Url);
     }
+
+    // C5: once a slot is active or the setting is on, a host-side native install would replace root\current under them,
+    // so it is refused before anything is stopped or applied; otherwise the legacy install goes on as before. The
+    // bootstrap ledger alone, with no slot active, refuses nothing (#7820): current is what runs then.
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("active-slot.json", true)]
+    [InlineData("stable-entry.json", false)]
+    [InlineData("slot-activation.json", true)]
+    public async Task A_native_install_is_refused_once_slots_are_in_use_or_the_setting_is_on(string? file, bool refused)
+    {
+        var packages = Directory.CreateDirectory(Path.Combine(root, "packages")).FullName;
+        if (file is not null) { File.WriteAllText(Path.Combine(root, file), """{"On":true,"ChangedAt":"2026-12-13T16:00:00+00:00"}"""); }
+        var stopped = false;
+        var updates = new VelopackHostUpdates(root, "default", () => stopped = true, _ => { },
+            new TestVelopackLocator("AgentBridgeApp", "0.1.600", packages, null, root, null, "win"));
+        var release = new UpdateRelease("0.1.601", null, null);
+
+        var sync = Assert.Throws<InvalidOperationException>(() => updates.ApplyAndRestart(release));
+        var async = await Assert.ThrowsAsync<InvalidOperationException>(() => updates.ApplyAndRestartAsync(release));
+
+        foreach (var why in new[] { sync.Message, async.Message })
+        {
+            Assert.Equal(refused, why.Contains("install from the app", StringComparison.Ordinal));
+        }
+        Assert.False(stopped);
+    }
+
+    [Theory]
+    [InlineData(@"C:\AgentBridge\slots\0.1.2-abc\agent-bridge-host.exe", true)]
+    [InlineData(@"C:\AgentBridge\current\agent-bridge-host.exe", false)]
+    [InlineData(@"C:\slots\current\agent-bridge-host.exe", false)]
+    [InlineData(@"C:\AgentBridge\agent-bridge-host.exe", false)]
+    [InlineData(null, false)]
+    public void Only_a_host_running_from_a_slot_uses_the_slot_locator(string? image, bool slot) =>
+        Assert.Equal(slot, VelopackHostUpdates.RunsFromSlot(OperatingSystem.IsWindows() || image is null ? image : image.Replace('\\', '/')));
 
     // #3441: a press from Home Assistant must not be answered from the shared list a background
     // check would reuse.

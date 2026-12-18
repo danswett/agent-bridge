@@ -132,6 +132,15 @@ no live relay, installed host, load test, approval answer or capability qualific
 | S12 relay backlog projection, 230-350 | `R/RelayMessageQueue.Backlog.cs`; `R/RelayMessageBacklog.cs`; `TT/RelayMessageBacklogTests.cs` | Depth/oldest include queued relay custody only; host ACK removes relay contribution; host lane is separate; account/session isolation and stale/unavailable fields not zero success | S9/S11; existing partial queue seam; roster publication awaits X3/4892/5238 and [5040](https://github.com/danswett/agent-bridge/issues/5040) scope |
 | S13 exact-session ending, 220-340 | `H/RelayMessageTargetResolver.cs`; `R/RelayMessageOutcomes.cs` (from S9); `TH/RelayMessageTargetResolverTests.cs`; `TT/RelayMessageTargetEndedTests.cs` | Positive ended/incarnation evidence commits visible `target-ended`; offline/unknown/busy never masquerades as ended; lost failure report repeats safely; accepted exact target is never rewritten | S9/S10; OPEN O4 for seat successors; visible failure is the safe supported path until that decision |
 
+S8's bounded crash/reoffer proof for [5673](https://github.com/danswett/agent-bridge/issues/5673)
+protects an orphan payload before any refusal can journal a conflicting binding.
+The offered sender, target and normalized body must match its durable record as
+well as the saved payload; an inconsistent offer refuses without recording it.
+The original still queues and types once, also across a restart: the restart keeps a
+payload the journal never routed for 7 days ([doorbell-mailbox-delivery](doorbell-mailbox-delivery.md)).
+This does not complete F1's real
+multi-adapter recovery-fence proof or historical potential-handoff nonreplay.
+
 S1's existing `message-result` projection is implemented in `RelayMessages`:
 typed queued/host/session/failed receipts retain the operation's account/session
 and require exact host/request correlation. Its strict bounded parser rejects
@@ -146,6 +155,21 @@ uses signed requests through `LiteReceiver` and the real `LiteDeliver` with fake
 Occupied drafts, discovered questions and trust dialogs preserve the direct path's
 refusal codes without typing; an empty-screen control still delivers. This proves
 the existing Lite path only, not the pending durable drain/recovery eligibility handoff.
+
+F1's eligibility handoff for [5672](https://github.com/danswett/agent-bridge/issues/5672)
+is implemented in `LaneCompositionRelayHandoff` and `LiteComposition.RecoveryFence`:
+the adapter takes only durable relay offers, marks the saved payload as relay, and
+joins the message's own fences with the lane's real recovery fence at admission and
+safe-point drain. For a relay item that fence checks account, the kill and messaging
+trust switches, the live session and its exact process, never launch records, so a
+restart that lost them still drains. A question showing at admission or drain, or a
+draft, queues the message and defers typing without revoking. An explicit admission
+fence covers the whole offer, including mailbox acceptance; mailbox reads, drain
+and restart recovery retain the full fence, independent of how often admission checks it.
+Legacy and priority
+items keep their launch-shaped fence. The relay fence admits Copilot targets only
+until the Claude/Codex adapter owners land; device approval is not yet persisted
+for recovery, and nothing in production pulls from the relay yet.
 
 S3's per-socket key controls are implemented in `RelayMessageKeys`: an approved
 host publishes its own signed key record, and a sender resolves a same-account
@@ -196,6 +220,22 @@ any end-to-end Done-when claim. Full scoped custody must be supplied before exec
 | X3 roster binding, 250-390 | `R/RelayHub.cs` (existing); `R/RosterFields.cs` (existing); `H/Fleet/RelayFleetRoster.Local.cs` (existing); `H/Fleet/RelayMessageBacklogProjection.cs`; `TT/RelayMessageBacklogRosterTests.cs`; `TH/RelayMessageBacklogProjectionTests.cs` | Add accepted relay-custody fields at the registry read/projection boundary, separate from host-published backlog; strict parser/read projection round-trip; unavailable relay remains explicit, no double counting | S12/X0/X2; 2914/3178/4892/5238 field owners and 3062/4038 test owners resolve complete custody; accepted 5040 field contract; split again if additional files are needed |
 | X4 capability/mixed-version proof, 240-380 | `R/RelayHub.cs` (existing); `H/Lite/RelayMessageComposition.cs` (from X2); `TT/RelayMessageEndToEndTests.cs`; `TH/RelayMessageSendEndToEndTests.cs`; `TH/AgentBridge.Host.Tests.csproj` (existing, in-process relay test reference) | Real CLI/local agent.send through fake replicas and production fence/lane seams: queued -> host -> session; offline/busy/restored targets for each adapter; old peer unsupported, no durable downgrade; admission-off retains/drains old custody | S1-S13/F1/X0-X3/X2b/X2c; OPEN O2/O5 and all source/test-project custody resolved; advertisement only when required pieces exist; no deployment/activation claim |
 
+**X4 status, first part ([5689](https://github.com/danswett/agent-bridge/issues/5689)):**
+`RelayMessageCompositionTests.A_message_to_an_offline_host_is_queued_then_held_at_that_host_once`
+runs both hosts' real `RelayMessageComposition` against the relay's real
+`RelayMessageHandlers`, `RelayMessageQueue` and `RelayMessageReceiptHandler` in
+process, with fakes only for the sockets and the lane. A put to an offline host is
+`queued`. When the host comes online it subscribes, opens and verifies the capsule,
+and the lane holds it once before the host acknowledges. The relay's receipt then
+reads `delivered-to-host`, and the sender's retry of the same request sees it,
+without resealing. A later reconciliation offers nothing. It proves the queued and
+host legs only. The sender still learns `delivered-to-host` only by retrying, and
+there is no session outcome until S9/S10
+([5578](https://github.com/danswett/agent-bridge/issues/5578),
+[5579](https://github.com/danswett/agent-bridge/issues/5579)). In production the
+sender has no key client yet (X3), so it refuses `keyUnavailable`. The CLI,
+adapter, busy/restored and mixed-version legs stay with the rest of X4.
+
 **X0 status ([5657](https://github.com/danswett/agent-bridge/issues/5657)):** a narrow,
 inert, internal X0 has landed. `RelayMessageConnection` carries a device's put,
 subscribe, ACK and deliver controls over one signed-in `RelayClient` socket. Sign-in
@@ -204,6 +244,17 @@ nothing and has a typed close reason. Results are correlated by request and host
 capsules, hosts and frames are bounded; a reconnect clears the binding and waiting
 requests. It has no production caller or advertisement. Outcome/lookup dispatch and the
 capability binding remain with X0's dependencies above.
+
+**X1 status ([5660](https://github.com/danswett/agent-bridge/issues/5660)):** issue 5660
+scopes X1 as hub routing. `RelayHub` now attaches every signed-in connection to
+`RelayMessageSockets` after `ready` and hands it the `message-*` controls, so puts still
+pass only `RelayMessageIngress` admission. The socket's worker offers a connection only
+its own device's queued messages. Subscribe, every offer and ACK re-read the shared roster's
+enforce-mode host approval, as put admission does, so a removal made on another replica
+stops an open socket, and an unreadable roster refuses as `unavailable` while custody
+stays queued; nothing is broadcast. A put for a target that is not connected is
+`queued` and stays held until that target subscribes. Disconnect cancels and awaits the
+worker. No capability is advertised; S11 settings remain open.
 
 **X3 status ([5680](https://github.com/danswett/agent-bridge/issues/5680)):** issue
 5680 scopes X3 as binding a relay message target to its trusted roster key, not the
@@ -236,13 +287,24 @@ or a lapsed caller after custody is taken puts nothing, and messaging turned off
 or before the answer to the put is unconfirmed. A timeout, lost channel or answer for
 another request is unconfirmed, with no fallback to the lite channel. Queued and
 at-host answers are queued, at-session is delivered, and failed or refused answers
-are refused with the relay's reason. Still open:
-- the plaintext and sender evidence (O1)
+are refused with the relay's reason. The plaintext carries the sender's signed lite envelope (O1, below). Still open:
 - target-instance pinning
 - X2 composition onto `RelayMessageConnection`
 - pending resume after reconnect
 - outbox retirement
 - the S9/S10/X1 dependencies and the custody owners listed in the row
+
+**X2 status ([5671](https://github.com/danswett/agent-bridge/issues/5671)):** issue 5671
+scopes X2 as one composition root behind one setting. Host `relayMessages.enabled`,
+off unless exactly `true` and read at start, makes `RelayMessageComposition` set
+`AgentLiteSender.Relay`, build `RelayMessageLane` on F1's `LaneCompositionRelayHandoff`,
+and bind a fresh `RelayMessageConnection` to each relay socket, which subscribes after
+the lane is attached. The connection borrows the socket and never closes it. A delivery
+opens only against this host's exact routing, with the principal tied to its sender
+host, and is acknowledged only after the lane holds it durably. Since O1 a delivery is offered only when its
+sealed lite envelope verifies against the sender host's pinned key; otherwise it is refused unopened and stays queued at the relay. Off, none of it is
+built and the sender is `AgentLiteSender.ForHost` unchanged. Still open: the host key
+client (sends refuse `keyUnavailable`), outcomes and the capability advertisement.
 
 ## OPEN decisions and completion gates
 
@@ -258,6 +320,33 @@ account/device/process/kill evidence and separately gated priority. Decide how
 ID-first addressing retains a verified exact account/host/session binding while
 the target is offline; absence of live presence cannot itself refuse a known target.
 
+O1 decision (Engineering, Dec 12, accepted with amendments): the capsule plaintext
+(version 1) is the sender's signed lite envelope (`LiteProfile.Seal`, the same
+principal, credential tag, request and data hash as a direct send), followed by the UTF-8 text
+(`RelayMessageEvidence`). The receiving host verifies it on every pull from the relay, so whenever the relay
+offers it again, also after a restart. The signing key comes only from the account's pinned own-peer record for the
+sender host (`OwnPeers`), never from live presence; an unpinned or cleared host fails
+closed and the capsule stays queued unopened. Once the lane holds an item it types
+only while its sender host stays pinned: drain requires the exact key it verified
+with, and restart recovery requires the host to still be pinned, because the saved
+item names only the sender principal. So a re-pin under a new key between acceptance
+and a restart is not caught; persisting the verified key is a later cut. The envelope's request, principal
+host/session and target host/session must equal the relay binding, and the principal
+must be an agent. Freshness (amendment b) is judged against the relay's first
+acceptance time, which the relay now sends as `acceptedAt` on `message-deliver`; a
+delivery without it is not raised and stays queued. The envelope must satisfy
+acceptedAt - 120 s <= issuedAt <= acceptedAt + 5 s, so a stockpiled envelope cannot
+be put later. At drain and restart it is not re-aged (the relay TTL is O2), but the
+signature, binding match, request-id dedup, kill and account checks repeat.
+A request id is consumed only once the receiver acknowledges it; a replay of a drained
+capsule is answered from the lane's record and never queued again. Priority stays
+normal only. The sender seals only for a request it does not yet hold, and the outbox
+digest stays over the text, so a retry re-puts the first capsule unchanged. Known
+limit: a capsule whose first put never reached the relay, retried more than 120 s
+after sealing, is accepted but never opens. It stays queued until the TTL, because a
+reseal under the same id would conflict at a relay that did accept it; outbox
+retirement owns that. Relay-side verification without decryption stays open.
+
 **O2 - Bounds:** production TTL, byte/count/share/account limits, receipt retention,
 additional fixed failure codes and expiry maintenance cadence need lead disposition.
 Defaults-off primitives and hard 192 KiB account documents are not policy approval.
@@ -268,6 +357,83 @@ missing committed host ACK, not proof of no host write; never resend with a new 
 uncertain and how terminal retention interacts with later authenticated outcomes.
 Never label socket/paste/queued evidence `delivered-to-session`, erase uncertainty,
 regress a terminal failure or retry potentially typed keys to obtain a receipt.
+
+**O3 decision (Engineering, Dec 14 11:25 PT: LANE-NATIVE's proposal accepted as written).**
+It keeps the relay's host-custody fact and the session fact apart, and makes every
+transition monotonic under the existing account-document CAS.
+
+1. *States.* The four visible states stay: `queued`, `delivered-to-host`,
+   `delivered-to-session` and `failed` with a fixed reason. Uncertainty is not a fifth
+   state. It is a sticky `uncertain: true` set on a `delivered-to-host` entry, with its
+   `OutcomeAt`, and kept if that entry later becomes `delivered-to-session`. The custody fact stays true and stays visible.
+2. *Transitions.* Anything not listed is refused as `state-regression` and logged by
+   code only. The same report repeated is idempotent.
+   - `queued` to `delivered-to-host`: the host's ack (today).
+   - `queued` to `failed:expired`: the TTL. It records a missing committed ack, not proof
+     that nothing was written (O2), so it keeps item 6's `late`. Admission bounds such as
+     `queue-bound` refuse a new put and never fail an accepted entry.
+   - Any other failure of an accepted request, in any relay state, needs the target
+     host's authenticated proof that no send was possible (item 5). S13's ended or
+     incarnation evidence alone is not enough, because an ack can be lost after the
+     host typed.
+   - `queued` to an outcome: an authenticated, durably bound outcome may establish host
+     custody and apply its outcome in one CAS, so a lost ack never blocks reporting. This
+     never reoffers keys or asks for retyping.
+   - `delivered-to-host` to `delivered-to-session`: the host reports a journal outcome
+     `delivered` (typed and confirmed, or a mailbox `read`).
+   - `delivered-to-host` to `failed`: `target-ended` or `refused`, only when the host's
+     journal proves no possible send for the request. That means no handoff or typed
+     record and no send evidence (`DeliveryJournal` `sendEvidence`).
+   - `delivered-to-host` to `uncertain`: a handoff, typed or unconfirmed record, or a
+     later drop or target end that follows a possible send.
+   - `uncertain` to `delivered-to-session`: allowed when a late authentic confirmation
+     arrives. `uncertain` never becomes `failed`, so it is never offered as safe to resend.
+   - `delivered-to-session` and `failed` are terminal and never change.
+3. *Who.* Only the mailbox's target host advances an entry. As with `message-ack`, the
+   account and device come from the approved, authenticated socket, which locates that
+   account's target-host and request entry and checks its session. A wrong claimed host
+   is `not-target`, a session mismatch is `request-conflict`, and an absent entry is
+   `not-found`. A digest check would be new and needs its own wire field.
+4. *Wire.* `message-outcome {request, host, session, outcome: "delivered" | "uncertain"
+   | "failed", reason?}`, answered by the correlated `message-result` with the stored
+   state plus `uncertain` and `late` when set. The host's `RelayMessageOutcomeOutbox` saves each report before sending
+   it and resends until the relay commits it or answers with a terminal or
+   `expired-retention` receipt. A lost report repeats safely because every step is
+   idempotent. The host never re-types to obtain a report.
+5. *Host mapping* (from `DeliveryJournal.Terminal` and the lane's query):
+   - `delivered` reports delivered.
+   - Any record with send evidence reports uncertain, even when its last terminal is a
+     drop or `targetEnded`.
+   - `targetEnded` with no possible send reports `failed:target-ended`.
+   - `refused` with no possible send reports `failed:refused`. The host's own code stays
+     host-side, and a fixed relay reason list is the O2 extension.
+   - Mailbox `queued` and lane pending report nothing yet.
+6. *Retention.* `receiptRetention` runs from the latest committed transition (`TerminalAt`,
+   or `OutcomeAt` when later). A report for a retained-out tombstone is answered
+   `expired-retention`, and the host stops resending it.
+   - `failed:expired` means no committed host ack, not "never written" (O2). Ruled: an
+     authenticated outcome that arrives for it later keeps the failure and adds
+     `late: delivered | uncertain` with its `OutcomeAt`; the report is not dropped. A late
+     `delivered` never turns `failed` into `delivered`. Lookup then tells the sender not
+     to resend.
+7. *Schema.* New optional entry fields: `Uncertain`, `OutcomeAt`, `Reason` and `Late`.
+   A document that holds any of them is written as version 4, fenced exactly like
+   version 3's evidence. An older replica misses the ETag and fails closed. The reader
+   validates each state's allowed fields.
+8. *Sender view* (S10 lookup and the put retry). `uncertain` and `late` travel in both
+   receipts, the transport and the typed receipt model (`RelayMessages`). The flag is
+   history and is kept after a confirmation, so `uncertain` may sit on
+   `delivered-to-session`. As in the lane's `Query`, an authenticated
+   `delivered-to-session` wins; otherwise the flags are checked before the ordinary mapping:
+   - `uncertain`, or `late` on a failure, reads as Unconfirmed `handoff unconfirmed`;
+     never resend.
+   - `delivered-to-session` reads as Delivered.
+   - `failed:target-ended` reads as Refused `targetEnded`.
+   - `delivered-to-host` reads as Queued `delivered-to-host`.
+   - Socket, paste or queued evidence never reads as `delivered-to-session`.
+
+S9 builds items 1-5 and 7. S10 builds item 8's lookup. S13 makes the target
+host's `target-ended` report visible, gated by item 5's no-possible-send proof.
 
 **O4 - Seats:** decide authenticated successor resolution and immutable logical-seat
 versus exact-session binding/custody transfer. No accepted request is silently

@@ -26,7 +26,7 @@ public class RelayMessageSocketTests
         var app = RelayApp.Build([], options =>
         {
             options.TokenKey = Convert.ToBase64String(new byte[32]);
-            options.Messages.Enabled = true; options.Messages.Store = store;
+            options.Messages.Enabled = true; options.Messages.Store = store; MessagePolicy.Set(options.Messages);
         }, builder => builder.Logging.ClearProviders());
         var roster = app.Services.GetRequiredService<DeviceRoster>();
         await roster.AppendAsync("7", new[] { "G", "H", "T" }.Select(name => Roster.Entry(name).Canonical()).ToArray());
@@ -69,6 +69,8 @@ public class RelayMessageSocketTests
         Assert.Equal(Roster.Id("T"), delivery.GetProperty("host").GetString());
         Assert.Equal(Roster.Id("H"), delivery.GetProperty("senderHost").GetString());
         Assert.Equal("agent:sender", delivery.GetProperty("principal").GetString());
+        // O1: the relay's first acceptance time rides along, so the receiver judges the sender's envelope by it.
+        Assert.True(delivery.GetProperty("acceptedAt").GetInt64() > 0);
         Assert.Null((await target.Next()).GetProperty("error").GetString());
     }
 

@@ -10,4 +10,13 @@ public sealed partial class SettingsTests
         await ConnectedWith(host.Status with { PathWarning = null });
         Assert.DoesNotContain("PATH overflow", settings.HostState);
     }
+
+    [Fact]
+    public async Task The_apps_host_status_shows_sender_outbox_custody_and_its_unreadable_debt()
+    {
+        await ConnectedWith(host.Status with { SenderCustody = "Sender outbox: 3 held (0.1 MB), 1 unreadable" });
+        Assert.EndsWith(" - Sender outbox: 3 held (0.1 MB), 1 unreadable", settings.HostState);
+        await ConnectedWith(host.Status with { SenderCustody = null });
+        Assert.DoesNotContain("Sender outbox", settings.HostState);
+    }
 }

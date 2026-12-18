@@ -20,7 +20,7 @@ public sealed class HostSupervisorTests
     Action? beforeStart;
 
     // Each run of the host lasts `ran`, then exits with the next code.
-    HostSupervisor Supervising(Queue<int> codes, TimeSpan? ran = null, Func<int, TimeSpan>? lasted = null, bool windows = true)
+    HostSupervisor Supervising(Queue<int> codes, TimeSpan? ran = null, Func<int, TimeSpan>? lasted = null, bool windows = true, string? stableEntry = null)
     {
         var runs = 0;
         return new HostSupervisor
@@ -39,6 +39,8 @@ public sealed class HostSupervisorTests
             Stopped = () => stopped,
             ClearStopped = () => stopped = false,
             BeforeStart = () => beforeStart?.Invoke(),
+            PassesUpRestart = stableEntry is "1" or "switch",
+            ResumesSwitch = stableEntry is "switch",
         };
     }
 
@@ -186,5 +188,36 @@ public sealed class HostSupervisorTests
         await Supervising(codes, windows: false).RunAsync();
 
         Assert.Equal(crash ? 1 : 0, waits.Count);
+    }
+
+    // #6636 (U2): under the stable root launcher a slot's launcher never starts the host again
+    // from its own, possibly old, folder; the root reads the pointer and starts the active slot's.
+    [Theory]
+    [InlineData("1")]
+    [InlineData("switch")]
+    public async Task Under_the_stable_launcher_host_restart_is_passed_up_as_a_switch(string stableEntry)
+    {
+        var codes = new Queue<int>([AgentBridge.Local.HostLauncherContract.Restart, 0]);
+
+        var exit = await Supervising(codes, stableEntry: stableEntry).RunAsync();
+
+        Assert.Equal(AgentBridge.Local.HostLauncherContract.Switch, exit);
+        Assert.Equal([0], codes);
+    }
+
+    [Fact]
+    public async Task The_launcher_started_after_a_switch_leaves_a_stop_made_meanwhile_standing()
+    {
+        var codes = new Queue<int>([0]);
+        stopped = true;
+
+        var exit = await Supervising(codes, stableEntry: "switch").RunAsync();
+
+        Assert.Equal(0, exit);
+        Assert.Single(codes);
+        Assert.True(stopped);
+        // A start on purpose still clears an earlier stop.
+        Assert.Equal(0, await Supervising(codes).RunAsync());
+        Assert.Empty(codes);
     }
 }

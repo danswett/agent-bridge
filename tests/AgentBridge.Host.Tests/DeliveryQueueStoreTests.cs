@@ -27,6 +27,28 @@ public sealed class DeliveryQueueStoreTests : IDisposable
         Assert.Empty(store.ReadAll(Assert.Fail));
     }
 
+    // #6809 A2: queued is durable only after the write-through, no-replace rename. Save and the mailbox publish both use it,
+    // and a failed publish saves nothing and files no mail, so no durable queued can follow.
+    [Fact]
+    public void Save_and_the_mailbox_publish_through_the_durable_rename_and_fail_closed()
+    {
+        const string session = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
+        var item = Item() with { Target = session, Address = session };
+        List<string> published = [];
+        DeliveryQueueStore.PublishOverride.Value = (_, path) => { published.Add(Path.GetFileName(path)); return false; };
+        try
+        {
+            var store = new DeliveryQueueStore(folder);
+            if (!OperatingSystem.IsWindows()) { Assert.Throws<PlatformNotSupportedException>(() => store.Save(item)); Assert.Empty(published); return; }
+            Assert.Throws<IOException>(() => store.Save(item));
+            using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
+            Assert.Throws<IOException>(() => new MailboxStore(folder, journal, store, _ => { }).Accept(item, "agent", "normal"));
+            Assert.False(journal.MailboxOwns(item.Request));
+            Assert.Equal(Enumerable.Repeat(item.Request.ToString("N") + ".bin", 2), published);
+            Assert.Empty(Directory.GetFiles(Path.Combine(folder, "delivery-queue")));
+        }
+        finally { DeliveryQueueStore.PublishOverride.Value = null; }
+    }
     [Fact]
     public void A_damaged_payload_never_becomes_a_deliverable_record()
     {

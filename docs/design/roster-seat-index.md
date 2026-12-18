@@ -5,6 +5,19 @@ under [the roster epic](https://github.com/danswett/agent-bridge/issues/5040).
 This note specifies the S. projection and build-slice tests; it implements no
 resolver, wire member, authority, grant, succession or caller cutover.
 
+**Phase 1 seat registry ([issue 5764](https://github.com/danswett/agent-bridge/issues/5764),
+Eng ruling A, Dec 12 2026).** `src/AgentBridge.Relay/RoleSeatRegistry.cs` holds, per account,
+each seat's `roleId`, `roleClass`, `state` (open/closing/closed, never reopened) and at most
+one active binding (holder session and activation, `holderEpoch`, `expiresAt` within
+60 seconds). A claim is compare-and-swap on the epoch the caller read: two claimants of one
+epoch cannot both win, a stale epoch is refused, and a still-active binding of another holder
+is held. Only the holder renews or releases; releasing advances the epoch. Expiry uses the
+registry's own high-water clock and drops an expired binding at its epoch the first time it is
+seen, so a clock moved backwards cannot revive it; consumers read routing through
+`ActiveHolder`, never their own clock. It carries no
+succession, drain, permission or grant checks (Phase 2, #6381), is in memory and unwired, and
+stays dark until subject custody (#6865) and role-addressed send (#6866) consume it.
+
 ## Owning contracts and home
 
 [Roster contract: role seats and subject custody](roster-contract.md#role-seats-and-subject-custody)

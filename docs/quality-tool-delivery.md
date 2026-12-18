@@ -18,8 +18,10 @@ before adding the executable to PATH. Missing, expired or invalid delivery build
 the exact requested source commit with .NET 10 instead; PR merge commits use this too.
 Set `allow-build: 'false'` to fail closed without checkout, SDK install or build.
 For checkout-free jobs use the remote action pinned to a reviewed full commit SHA.
-The existing Linux `halts-upload` policy is unchanged: porting its native validator
-also requires a Windows runner and strict mode, never the build fallback.
+The Linux `halts-upload` caller uses the interim native-port build allowance:
+it resolves current main, checks out that exact source and builds Quality using
+the product dependency cache before validating that commit's policy. It does not
+consume the Windows signed-tool action or change that action's strict-mode contract.
 
 The standalone `tools/AgentBridge.QualityBootstrap` executable implements the
 native download/verification boundary for [5570](https://github.com/danswett/agent-bridge/issues/5570).
