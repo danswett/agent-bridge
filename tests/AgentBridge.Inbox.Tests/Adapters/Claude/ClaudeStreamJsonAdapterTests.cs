@@ -45,14 +45,13 @@ public sealed class ClaudeStreamJsonAdapterTests
     }
 
     [Fact]
-    public async Task Negotiation_declares_only_ordinary_mail_and_steer_cancel_and_answer_are_unsupported_without_a_write()
+    public async Task Negotiation_declares_ordinary_mail_and_a_session_cancel_and_oversized_input_are_unsupported_without_a_write()
     {
         var n = await Ready();
         Assert.Equal((true, false, Session, null), (n.Capabilities.Allows(Cap.Append) && n.Capabilities.Allows(Cap.NextTurn),
-            new[] { Cap.Steer, Cap.NextEligibleBoundary, Cap.CancelTurn, Cap.CancelScope, Cap.Answer, Cap.Questions, Cap.KeyedIdempotence }.Any(n.Capabilities.Allows), adapter.SessionId, n.Snapshot.TurnId));
-        Assert.Equal(("deferred:claude-steer", "deferred:claude-cancel", "deferred:claude-questions"), (n.Capabilities.Declared[Cap.Steer].Reason, n.Capabilities.Declared[Cap.CancelTurn].Reason, n.Capabilities.Declared[Cap.Questions].Reason));
-        foreach (var refused in new[] { await adapter.SteerAsync(Env("now"), default).WaitAsync(Within), await adapter.AnswerAsync(Guid.NewGuid(), Env("yes"), default).WaitAsync(Within),
-            await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, A, 0, CancelScope.Turn, default).WaitAsync(Within), await adapter.SendAsync(Env("", pad: 256 * 1024 + 1), default).WaitAsync(Within) })
+            new[] { Cap.EffectTimeFencing, Cap.KeyedIdempotence }.Any(n.Capabilities.Allows), adapter.SessionId, n.Snapshot.TurnId));
+        Assert.Equal(("claude:no-turn-on-the-wire", "claude:interrupt:adapter-fenced:cancel-unknown-only", "claude:can-use-tool-response"), (n.Capabilities.Declared[Cap.EffectTimeFencing].Reason, n.Capabilities.Declared[Cap.CancelTurn].Reason, n.Capabilities.Declared[Cap.Answer].Reason));
+        foreach (var refused in new[] { await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, A, 0, CancelScope.Session, default).WaitAsync(Within), await adapter.SendAsync(Env("", pad: 256 * 1024 + 1), default).WaitAsync(Within) })
         {
             Assert.Equal((Outcome.Unsupported, true), (refused.Outcome, refused.ProvenNoEffect));
         }
@@ -120,6 +119,32 @@ public sealed class ClaudeStreamJsonAdapterTests
         Assert.Equal("turn-end:success", (await Events(7))[6]);
         Assert.Equal((Outcome.Evidence, S.Processed, b.Uuid), await Query(b.Env));
     }
+    // This slice writes only "later", but the runtime decides what a turn reads: the capture's one result named two messages.
+    [Fact]
+    public async Task A_message_the_runtime_starts_inside_an_open_turn_shares_that_turn_and_its_one_result()
+    {
+        await Ready();
+        var (a, b) = (await Admitted("first"), await Admitted("second"));
+        claude.Lifecycle(a.Uuid, "started");
+        claude.Lifecycle(b.Uuid, "started");
+        claude.Result("success", [a.Uuid, b.Uuid]);
+        Assert.Equal([("negotiated", null), ("turn-start", a.Uuid), ("ingested", a.Uuid), ("ingested", a.Uuid), ("turn-end:success", a.Uuid), ("turn-end:success", a.Uuid)],
+            await adapter.SubscribeAsync(0, default).Take(6).Select(e => (e.Kind, e.TurnId)).ToListAsync().AsTask().WaitAsync(Within));
+        Assert.Equal(((Outcome.Evidence, S.Processed, a.Uuid), (Outcome.Evidence, S.Processed, b.Uuid), null), (await Query(a.Env), await Query(b.Env), await Turn()));
+    }
+    // Any line naming the message proves the runtime had it, so it admits even when the "queued" line was never read; it proves no more.
+    [Theory]
+    [InlineData("started", S.RuntimeIngested)]
+    [InlineData("cancelled", S.ProviderAdmitted)]
+    [InlineData("result", S.ProviderAdmitted)]
+    public async Task Evidence_past_queued_admits_a_message_whose_queued_line_was_never_seen_and_claims_no_more_than_it_shows(string evidence, S state)
+    {
+        await Ready();
+        var a = await Sent("unannounced");
+        if (evidence == "result") { claude.Result("error_during_execution", [a.Uuid], isError: true, reason: "aborted_tools"); } else { claude.Lifecycle(a.Uuid, evidence); }
+        Assert.Equal((Outcome.Admitted, a.Uuid, S.ProviderAdmitted), await a.Admission.WaitAsync(Within) is var r ? (r.Outcome, r.NativeId, r.State) : default);
+        Assert.Equal((Outcome.Evidence, (S?)state, a.Uuid), await Query(a.Env));
+    }
     [Theory]
     [InlineData(true, false, S.RuntimeIngested)] // cancelled after it started: the turn ends without processed
     [InlineData(true, true, S.RuntimeIngested)] // a result that says success but is an error proves no more than a turn
@@ -134,6 +159,43 @@ public sealed class ClaudeStreamJsonAdapterTests
         await Admitted("next");
         Assert.Equal(((Outcome.Evidence, (S?)state, a.Uuid), null), (await Query(a.Env), await Turn()));
         Assert.Equal(errorResult ? "turn-end:success" : "turn-end:cancelled", (await Events(started ? 4 : 2))[^1]);
+    }
+    // Without msg_lifecycle_v1 the runtime never names a message, so nothing could be admitted or settled: down, as for a closed stream.
+    [Fact]
+    public async Task A_turn_start_of_our_session_that_does_not_declare_msg_lifecycle_v1_takes_the_adapter_down_once_without_rewriting()
+    {
+        await Ready();
+        var done = await Admitted("done");
+        claude.Lifecycle(done.Uuid, "started");
+        claude.Result("success", [done.Uuid]);
+        var written = await Sent("written");
+        await adapter.QuiesceAsync(default);
+        var unwritten = adapter.SendAsync(Env("unwritten"), default);
+        claude.TurnInit(capabilities: """["interrupt_receipt_v1","msg_lifecycle_v2","lifecycle_idle_v1"]""");
+        Assert.Equal((Outcome.Unknown, false, "outcome-unknown:no-msg-lifecycle"), await written.Admission.WaitAsync(Within) is var u ? (u.Outcome, u.ProvenNoEffect, u.Reason) : default);
+        Assert.Equal((Outcome.Refused, true, "claude:no-msg-lifecycle"), await unwritten.WaitAsync(Within) is var w ? (w.Outcome, w.ProvenNoEffect, w.Reason) : default);
+        Assert.Equal((Outcome.Refused, true, "claude:no-msg-lifecycle"), await adapter.SendAsync(Env("late"), default).WaitAsync(Within) is var l ? (l.Outcome, l.ProvenNoEffect, l.Reason) : default);
+        Assert.Equal(((Outcome.Unknown, S.Queued, written.Uuid), (Outcome.Evidence, S.Processed, done.Uuid)), (await Query(written.Env), await Query(done.Env)));
+        Assert.Equal(await written.Admission, await adapter.SendAsync(written.Env, default).WaitAsync(Within));
+        claude.TurnInit(capabilities: "[]"); // the next turn's line says it again: still one unknown
+        await claude.Handled();
+        await adapter.ResumeAsync(adapter.RuntimeEpoch, default).WaitAsync(Within);
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:success", "unknown"], await Events(5));
+        Assert.True(await claude.Silent() && !adapter.SubscribeAsync(5, default).FirstAsync().AsTask().IsCompleted);
+    }
+    [Theory]
+    [InlineData("""["msg_lifecycle_v1"]""", Session)] // the capture's turn start, which declares it
+    [InlineData("[]", Other)] // another session's line says nothing about ours
+    public async Task A_turn_start_that_declares_msg_lifecycle_v1_or_is_for_another_session_changes_nothing(string capabilities, string session)
+    {
+        await Ready();
+        var a = await Admitted("first");
+        claude.Lifecycle(a.Uuid, "started");
+        claude.TurnInit(capabilities, session);
+        claude.Result("success", [a.Uuid]);
+        await Admitted("second");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:success"], await Events(4));
+        Assert.Equal(((Outcome.Evidence, S.Processed, a.Uuid), false), (await Query(a.Env), adapter.SubscribeAsync(4, default).FirstAsync().AsTask().IsCompleted));
     }
     [Fact]
     public async Task A_failed_write_is_unknown_and_never_written_again_and_later_sends_are_refused_without_effect()
@@ -183,20 +245,20 @@ public sealed class ClaudeStreamJsonAdapterTests
         adapter.ProcessExited();
         Assert.Equal("ended", (await next.WaitAsync(Within)).Kind);
     }
-    // The known gap: nothing answers the request, so a real turn would wait on it. Here the peer ends the turn anyway to show nothing broke.
+    // Nothing answers a request without a person, so a real turn would wait on it. Here the peer ends the turn anyway to show nothing broke.
     [Fact]
-    public async Task A_permission_request_and_lines_of_no_known_shape_are_left_unanswered_and_change_nothing()
+    public async Task A_permission_request_is_opened_and_left_unanswered_and_lines_of_no_known_shape_change_nothing()
     {
         await Ready();
         var a = await Admitted("ask");
         claude.Lifecycle(a.Uuid, "started");
-        claude.Say(CanUseTool);
+        claude.Say(CanUseWrite);
         foreach (var line in PassedOver) { claude.Say(line); }
-        claude.Say("""{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000001"}""");
+        claude.TurnInit();
         await claude.Handled();
         Assert.True(await claude.Silent());
         claude.Result("success", [a.Uuid]);
-        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:success"], await Events(4));
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "question", "turn-end:success", "question-closed"], await Events(6));
         Assert.Equal((Outcome.Evidence, S.Processed, a.Uuid), await Query(a.Env));
     }
 }
