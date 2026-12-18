@@ -33,6 +33,8 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
     const int MaxCrashTypes = 10;
     const int MaxFrameChars = 256;
     internal const string NoteOmitted = "Your note was left out: it may contain passwords or tokens. Reword it and preview again.";
+    // The last entry of werRecords when some report of ours could not be read: the records before it are only part of them.
+    internal const string WerUnreadable = "Some Windows error reports could not be read; this list is partial.";
     internal const string TurnsOmitted = "Session turns left out: they may contain passwords or tokens, or could not be checked completely. Deselect them, or choose another session.";
 
     static readonly byte[] PngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
@@ -317,16 +319,19 @@ public sealed partial class FeedbackBundleSource : IFeedbackBundleSource
                     w, buffer, ref mark, true));
 
                 w.WritePropertyName("werRecords");
-                var werRecords = wer?.Take(FeedbackLimits.MaxWerRecords).Select(r => CleanLog(WerReport.Fields(r), MaxCrashChars)).ToList();
+                var werPartial = wer?.Contains(WerUnreadable) == true;
+                var werRecords = wer?.Where(r => r != WerUnreadable).Take(FeedbackLimits.MaxWerRecords).Select(r => CleanLog(WerReport.Fields(r), MaxCrashChars)).ToList();
                 if (werRecords is null) { w.WriteStringValue("unavailable"); }
                 else
                 {
                     w.WriteStartArray();
                     foreach (var record in werRecords) { w.WriteStringValue(record); }
+                    if (werPartial) { w.WriteStringValue(WerUnreadable); }
                     w.WriteEndArray();
                 }
                 items.Add(Item("werRecords", "Windows error reports", werRecords is null ? "Unavailable"
-                    : $"{werRecords.Count} recent Windows error reports of the {Product.Name} programs: when, the event, versions, module and code; nothing else from the report",
+                    : $"{werRecords.Count} recent Windows error reports of the {Product.Name} programs: when, the event, versions, module and code; nothing else from the report"
+                        + (werPartial ? ". Partial: some reports could not be read" : ""),
                     w, buffer, ref mark, true));
 
                 w.WritePropertyName("eventLog");

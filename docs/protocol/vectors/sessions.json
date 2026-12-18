@@ -10677,6 +10677,77 @@
           "refusedBy": "parse"
         }
       ]
+    },
+    "ToHeadlessRequest": {
+      "direction": "client",
+      "valid": [
+        {
+          "name": "a-session",
+          "json": {
+            "id": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "not-an-object",
+          "json": [],
+          "refusedBy": "parse"
+        },
+        {
+          "name": "wrong-type-id",
+          "json": {
+            "id": 42
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "ToHeadlessResult": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "converted",
+          "json": {
+            "outcome": "converted"
+          }
+        },
+        {
+          "name": "refused",
+          "json": {
+            "outcome": "refused",
+            "reason": "in-turn"
+          }
+        },
+        {
+          "name": "an-unknown-outcome-reads-as-refused",
+          "json": {
+            "outcome": "future",
+            "reason": "later"
+          },
+          "reads": {
+            "outcome": "refused",
+            "reason": "later"
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "outcome": "converted",
+            "reason": 42
+          },
+          "reads": {
+            "outcome": "converted"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "not-an-object",
+          "json": [],
+          "refusedBy": "parse"
+        }
+      ]
     }
   },
   "knownDifferences": [

@@ -932,10 +932,15 @@ public class FeedbackBundleTests
         var body = string.Concat(Enumerable.Repeat(" busy", 41)) + " end";
         var wide = Enumerable.Range(0, 1100).Select(i => $"2026-11-08T09:00:00.0000000+00:00 s{i:0000}" + body).ToList();
         Assert.All(wide, l => Assert.Equal(248, l.Length));
-        var on = Ready(await Gather(new Fake { WideJournal = wide }, new FeedbackRequest { IncludeAdditional = true }));
+        // The public mask's credential patterns stop after 1 s of wall time and then refuse the report (fail closed). Masking
+        // 1100 lines on a loaded Arm runner once ran one out and the report came back Refused (#8024,
+        // https://github.com/danswett/agent-bridge/issues/8024). These lines have nothing to mask, and this test is of the byte budget.
+        var source = new FeedbackBundleSource(new Fake { WideJournal = wide }, () => new DateTimeOffset(2026, 11, 8, 10, 0, 0, TimeSpan.Zero)) { Masker = line => line };
+        var on = Ready(await source.GatherAsync(new FeedbackRequest { IncludeAdditional = true }, null, default));
         using var doc = JsonDocument.Parse(on.Text);
         var log = doc.RootElement.GetProperty("additionalLog");
         Assert.Equal(1023, log.GetArrayLength());
+        Assert.All(log.EnumerateArray(), l => Assert.Equal(248, l.GetString()!.Length));
         Assert.InRange(Encoding.UTF8.GetByteCount(log.GetRawText()), FeedbackLimits.MaxAdditionalLogBytes - 256, FeedbackLimits.MaxAdditionalLogBytes);
     }
 
@@ -1047,6 +1052,21 @@ public class FeedbackBundleTests
     {
         var on = Ready(await Gather(new Fake { Wer = [.. Enumerable.Repeat(WerText(), 12)] }, new FeedbackRequest { IncludeAdditional = true }));
         Assert.Equal(FeedbackLimits.MaxWerRecords, JsonDocument.Parse(on.Text).RootElement.GetProperty("werRecords").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task Windows_error_reports_read_only_in_part_say_so_in_the_summary_and_the_bundle()
+    {
+        var partial = Ready(await Gather(new Fake { Wer = [WerText(), FeedbackBundleSource.WerUnreadable] }, new FeedbackRequest { IncludeAdditional = true }));
+        var records = JsonDocument.Parse(partial.Text).RootElement.GetProperty("werRecords").EnumerateArray().Select(r => r.GetString()).ToList();
+        Assert.Equal(2, records.Count);
+        Assert.StartsWith("2025-12-13T17:00:00Z APPCRASH AgentBridge.exe", records[0]);
+        Assert.Equal(FeedbackBundleSource.WerUnreadable, records[1]);
+        Assert.Matches(@"^1 recent .*Partial: some reports could not be read$", partial.Items.Single(i => i.Id == "werRecords").Summary);
+
+        var whole = Ready(await Gather(new Fake { Wer = [WerText()] }, new FeedbackRequest { IncludeAdditional = true }));
+        Assert.DoesNotContain("Partial", whole.Items.Single(i => i.Id == "werRecords").Summary);
+        Assert.DoesNotContain(FeedbackBundleSource.WerUnreadable, whole.Text);
     }
 
     [Fact]
