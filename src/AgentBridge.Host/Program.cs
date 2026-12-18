@@ -993,7 +993,9 @@ async Task<int> ServeAsync(HostHandover handover)
         activations: new AgentBridge.Host.Fleet.FleetActivations(identity.Folder, hostMeter.Time.For("FleetActivations"), Log),
         errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, hostMeter.Time.For("DurableSessionErrors"), Log),
         // Roster cut 7b (#6122): a Copilot execution's CLI version, used only with rosterExecutionIdentityV1 (off today).
-        cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of);
+        cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of,
+        // Roster cut 16a (#5743): each session's stop intent from the verified stop journal, used only with rosterStopIntentV1 (off today).
+        stopIntents: AgentBridge.Host.Reaping.SessionReaperStopIntents.Cached(agentAudit, TimeProvider.System));
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetPublication.Published = rosterStats.Published;
     fleetNames.Committed += fleetPublication.MetadataCommitted;
@@ -1577,6 +1579,9 @@ async Task<int> ServeAsync(HostHandover handover)
                 // Cut 14 (#5728): same reader floor as laneHold.
                 relaySupportsLastTool: relay.Capabilities.Contains(RosterLastTool.RelayCapability),
                 relaySupportsTurn: relay.Capabilities.Contains(RosterTurn.RelayCapability),
+                // Dark (roster cut 16a, #5743): the same reader floor as cut 7 (shard rows are checked against the catalog), then
+                // relay.Capabilities.Contains(RosterStopIntent.RelayCapability).
+                relaySupportsStopIntent: false,
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),

@@ -279,6 +279,18 @@ nothing, and like `laneHold` it is never stamped in `fieldObservedAt`. `fleet li
 other than the dark shard reader ignore a member they lack, so it publishes live; the shard flip's reader floor must include
 this member.
 
+### Stop intent (roster cut 16a, dark)
+
+Relays advertise `rosterStopIntentV1` (#5743; design/roster-contract.md "View, identity and lifecycle"). Only on that
+connection, and only once the same host floor as cut 7 is confirmed (passed as off today), does a host add optional session
+`stopIntent`, from the same verified stop journal the session reaper reads (`SessionReaperStopIntents`), read at most every 30
+seconds. A session with no recorded stop is `{"state":"none"}`, explicitly. Otherwise it is `{state, id, revision}`: the
+state of that session's latest `session.stop` row (by journal sequence; `ended` applied, `attempted` started, `unconfirmed`
+for a failed or unconfirmed attempt, `reserved` for an intent written or awaiting confirmation, and for a refused or busy
+stop, whose reservation is never released, so it is never read as free to stop again), the stop operation's id and that
+sequence. A journal the host cannot verify leaves the member out (unknown, never none). The row, and its intent, go when the
+session ends. It grants nothing and authorizes no stop; any other shape rejects the record.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
