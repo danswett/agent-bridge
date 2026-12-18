@@ -452,8 +452,12 @@ public sealed class FeedbackGitHubPrivateStoreTests
         Assert.DoesNotContain("alice", title + header, StringComparison.OrdinalIgnoreCase);
         var (crashTitle, _) = FeedbackIssueSummary.Of(Record("""{"recovery":{"Stage":"crash","Version":"1.0","ExceptionType":"Contoso.aliceException"}}"""));
         Assert.Equal("[crash] 1.0", crashTitle);
+        // #8029: the first call builds the patterns once per process; the bound is on the scan, which backtracking made ~100 ms
+        // (and a 1 s regex timeout under CI load) and is now a few ms, so 2 s still catches a return to backtracking.
+        var slow = string.Concat(Enumerable.Repeat("secret", 1300));
+        AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask("warm", [], []);
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask(string.Concat(Enumerable.Repeat("secret", 1300)), [], []);
+        AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask(slow, [], []);
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), clock.Elapsed.ToString());
     }
 
@@ -509,6 +513,12 @@ public sealed class FeedbackGitHubPrivateStoreTests
         new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }.CopyTo(big, 0);
         Assert.Null(FeedbackScreenshotDrop.Png(JsonSerializer.Serialize(new { screenshotPng = Convert.ToBase64String(big) })));
         Assert.NotNull(FeedbackScreenshotDrop.Png("""{"screenshotPng":"iVBORw0KGgoB"}"""));
+    }
+
+    [Fact]
+    public void A_screenshot_folder_that_is_not_a_valid_path_skips_the_screenshot()
+    {
+        Assert.Null(new FeedbackScreenshotDrop("bad\0folder", "https://example.invalid/run").Write("ab12", """{"screenshotPng":"iVBORw0KGgoB"}"""));
     }
 
     static FeedbackPrivateRecord Record(string text) => new(

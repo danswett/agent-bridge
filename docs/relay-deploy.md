@@ -219,6 +219,34 @@ Roster soft-delete findings already pass and are not suppressed. No authenticati
 retention, replication, production purge-protection or scan-gate behavior is changed.
 These template changes reach Azure only through a separately owner-approved deployment.
 
+## Applying infra from GitHub (`.github/workflows/infra-deploy.yml`)
+
+For the stamp that exists, infra changes no longer need a person (owner ruling, Dec 13, 2026). A push to `main` that
+changes `infra/main.bicep`, `infra/modules/` or `infra/regions/` applies them to **staging**. **Production** is a run by
+hand with `production: true`: `production-preview` shows its what-if, and `production` applies it once the owner
+approves the `infra-production` environment. That apply includes the shared resources but not the staging app
+(`deployStaging` false); staging's own run follows it. A shared change (environment, workspace, registry) fails a
+staging-only run and goes through production's. Each apply takes turns with relay.yml's rollouts of its app
+(`relay-staging`, `relay-production`). Both run `infra/ci-apply.sh`, which, like `deploy.ps1`:
+* re-states each app's running image and version (relay.yml rolls images);
+* adopts production's environment and workspace;
+* runs a what-if first.
+
+It fails before applying when anything outside the target's own resources would change, or anything would be deleted.
+For staging, those are staging's app, identity, vault, stores and certificates. Production adds its own and the shared
+environment, workspace, registry and Application Insights. The what-if is never printed; only each change's type and
+resource id go to the run's summary. The workflow signs in with OIDC as `id-agent-bridge-infra-deploy`, which has:
+* Contributor on the resource group;
+* role assignment limited to the relay identities' data and pull roles.
+
+It passes no deployer, operator or alert address, so those assignments and production's monitoring stay as the last
+`deploy.ps1` left them. Still by hand with `deploy.ps1`:
+* a new stamp;
+* Key Vault keys;
+* a custom domain whose certificate isn't bound yet (the workflow stops and says so);
+* the alert address;
+* the deployer and operator role assignments.
+
 ## Building a stamp
 
 Everything below runs as the subscription's owner, with
@@ -677,8 +705,8 @@ Off until an app sets `roleSeats: true` in `regions/westus2.bicepparam` (it need
   With them the relay advertises `roleSeatsV1` and answers seat messages, so hosts can open, claim
   and renew seats.
 
-Turn it on as for the roster: staging first (what-if shows only the table service, the table, the
-one role assignment and the four variables), then production with a person's approval. The
+Turn it on as for the roster: staging first (the merge applies it through `infra-deploy.yml`, whose what-if shows only the
+table service, the table, the one role assignment and the four variables), then production with a person's approval. The
 role assignment can take a few minutes; until then seat messages answer `unavailable`.
 `roleSendV1` also needs `Relay__Messages__*`, which stays off until hosts take delivery of
 queued messages. When it is turned on, the store-and-forward policy is required, or the relay
