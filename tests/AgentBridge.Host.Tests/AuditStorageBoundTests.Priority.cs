@@ -5,6 +5,7 @@ using AgentBridge.Protocol;
 using AgentBridge.Transport.Tests;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Xunit;
 
 namespace AgentBridge.Host.Tests;
@@ -142,8 +143,9 @@ public sealed partial class AuditStorageBoundTests
         Assert.Equal(mismatch is "target" or "sender", Directory.Exists(retained));
     }
 
-    [WindowsFact("priority run keys use DPAPI")]
-    public void Priority_evidence_survives_restart_until_its_delivery_is_authentically_settled()
+    [WindowsTheory]
+    [InlineData(false), InlineData(true)]
+    public void Priority_evidence_survives_restart_until_its_delivery_is_authentically_settled(bool rejectedMailboxRow)
     {
         var request = Guid.NewGuid();
         using (var lane = Lane(root))
@@ -163,9 +165,19 @@ public sealed partial class AuditStorageBoundTests
             var row = delivery.Find(request)!;
             delivery.Write(row.Session, row.Header, "fixture body", DeliveryState.Dropped);
         }
+        if (rejectedMailboxRow)
+        {
+            // Unauthentic mailbox evidence is rejected rather than made uncertain; the run must still be kept for review.
+            var journal = Path.Combine(retained, "delivery.jsonl");
+            var forged = JsonNode.Parse(File.ReadLines(journal).First())!.AsObject();
+            forged["mailbox"] = new JsonObject { ["route"] = "mailbox" };
+            File.AppendAllText(journal, forged.ToJsonString() + "\n");
+            bytes = File.ReadAllBytes(journal);
+        }
         using var settled = Lane(root);
         Assert.Equal(LaneStatus.Ready, settled.Resolve().Status);
-        Assert.False(Directory.Exists(retained));
+        Assert.Equal(rejectedMailboxRow, Directory.Exists(retained));
+        if (rejectedMailboxRow) { Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(retained, "delivery.jsonl"))); return; }
         Assert.Single(Directory.GetDirectories(Path.Combine(root, "priority")));
     }
 }

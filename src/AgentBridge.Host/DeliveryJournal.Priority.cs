@@ -42,7 +42,7 @@ public sealed partial class DeliveryJournal
     bool priorityQuarantined;
     readonly IPriorityAnchor? anchor;
     string priorityTail = "";
-    internal bool RetiredPrioritySettled(DeliveryJournal delivery) => !Uncertain && !priorityQuarantined && latest.Count == 0 &&
+    internal bool RetiredPrioritySettled(DeliveryJournal delivery) => !Uncertain && !priorityQuarantined && !mailboxDamaged && !scratchDamaged && latest.Count == 0 &&
         priorityRecords.Where(r => r.Reason == "requested").All(r =>
             priorityRecords.Last(p => p.Header.Id == r.Header.Id).Reason is "lane-full" or "missing-reason" or "invalid-priority" ||
             delivery.PriorityDependencySettled(r));
