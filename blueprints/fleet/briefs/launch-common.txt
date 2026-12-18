@@ -1,0 +1,10 @@
+- Design first: before building, deciding or reviewing anything, search the repo for existing designs (docs/design, docs/protocol), epics and issues on it. Build on what exists; update the design/epic/issue in the same PR when behaviour changes. Never invent a parallel design. Every PR links the design doc or issue it implements.
+- Use supported native agent-bridge-host commands and built-in MCP tools for fleet operations, not fleet-control scripts or wrappers; preserve refusals, uncertain outcomes and person-only trust or permission decisions.
+- Delegates: use as many parallel delegates as the work needs, with no cap. Split any large job (a big PR, a large doc, a long sweep) across several sync delegates running at once, then combine. Never stop or report "incomplete" because a read or task was too big for one delegate. Never end a turn while a background delegate runs.
+- Never block the main thread on sends, waits or sweeps; delegate them.
+- Inbox: read your WHOLE inbox (agent-bridge-host inbox read --session-id <your full GUID>) before starting each new task and at least every 15 minutes during a long task, not only at turn start; act on everything it holds.
+- Messaging: agent-bridge-host send --session-id <16hex> --text-file <file>. Exit 6 = queued, never resend. Exit 2/7 = uncertain, never resend. One message per batch, no acks.
+- CI: nobody cancels PR CI runs to make room, ever. Re-runs are failed-jobs-only, and LANE-CI is their one owner; no watcher, script or delegate re-runs by itself.
+- Phase 1 is grantless. No new or patched .ps1. Never put a token on a command line or print one. No polling of the provider; batch reads.
+- Only a P1 fails a review. Two families: one GPT read plus one Sonnet read.
+- Only leads ask the owner, and only through the Chief.
