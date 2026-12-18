@@ -78,6 +78,48 @@ public sealed class TableRoleSeatStoreCustodyTests
         Assert.Null((await store.ReleaseCustodyAsync(Account, "builder", Pr, SeatA, 1, A, ActA, 1)).Error);
     }
 
+    // roster-seat-index.md S.load: each seat's distinct assigned, unexpired custody, in the seat read's own view. Released records
+    // never count; an expired unreleased one makes that seat's count unknown; an unreadable custody row makes every count unknown.
+    [Fact]
+    public async Task A_seat_read_counts_each_seats_assigned_custody_and_says_unknown_rather_than_zero()
+    {
+        await Held();
+        Assert.Null((await AssignA(0)).Error);
+        Assert.Null((await store.AssignCustodyAsync(Account, "builder", Subject.Lane("n", "a2")!, SeatA, 1, A, ActA, 0)).Error);
+        Assert.Null((await store.AssignCustodyAsync(Account, "builder", Subject.Lane("n", "a3")!, SeatA, 1, A, ActA, 0)).Error);
+        Assert.Null((await store.ReleaseCustodyAsync(Account, "builder", Subject.Lane("n", "a3")!, SeatA, 1, A, ActA, 1)).Error);
+        Assert.Null((await store.AssignCustodyAsync(Account, "builder", Subject.Lane("n", "b1")!, SeatB, 1, B, ActB, 0)).Error);
+
+        var read = await store.ReadAsync(Account);
+        Assert.Equal(2, read.Loads![SeatA]);
+        Assert.Equal(1, read.Loads[SeatB]);
+
+        table.Now += SubjectCustodyRegistry.Lease;
+        Assert.Null((await store.ReadAsync(Account)).Loads![SeatA]);
+
+        var partition = new RoleSeatFence(table, [.. Enumerable.Range(1, 32).Select(i => (byte)i)]).Partition(Account);
+        table.Rows[(partition, "C~builder~bad")] = new Azure.Data.Tables.TableEntity(partition, "C~builder~bad") { ["state"] = "Assigned" };
+        Assert.All((await store.ReadAsync(Account)).Loads!.Values, n => Assert.Null(n));
+    }
+
+    // Self-review: a seat read that sees custody expire (its seat binding still live) commits that, as custody operations do.
+    [Fact]
+    public async Task A_custody_expiry_a_seat_read_sees_stays_expired_when_store_time_runs_backwards()
+    {
+        await Held();
+        Assert.Null((await AssignA(0)).Error);
+        table.Now += TimeSpan.FromSeconds(30);
+        Assert.Null((await store.RenewAsync(Account, SeatA, 1, A, ActA)).Error);
+        Assert.Null((await store.RenewAsync(Account, SeatB, 1, B, ActB)).Error); // no seat lapses at the read, so only custody expiry is seen
+        table.Now += TimeSpan.FromSeconds(30);
+        Assert.Null((await store.ReadAsync(Account)).Loads![SeatA]);
+
+        table.Now -= TimeSpan.FromSeconds(5);
+        var reopened = new TableRoleSeatStore(new RoleSeatFence(table, [.. Enumerable.Range(1, 32).Select(i => (byte)i)]));
+        Assert.Null((await reopened.ReadAsync(Account)).Loads![SeatA]);
+        Assert.Equal("stale", (await reopened.RenewCustodyAsync(Account, "builder", Pr, SeatA, 1, A, ActA, 1)).Error);
+    }
+
     // Review (gpt, #7215 P1): a read-only answer is one view. A read that a writer keeps racing (committing between the fence and
     // the rows, as between Azure pages) is decided again and then refused busy, never returned as a complete list or a no-match.
     [Fact]
