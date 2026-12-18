@@ -515,21 +515,43 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         while (true)
         {
             await Task.Delay(StuckCheckEvery);
-            string session;
             lock (gate)
             {
                 if (runtime != r) { return; }
-                var now = Clock();
-                if (!r.Cancelled && questions.Values.Any(q => q.Turn == r.Id)) { r.Seen = now; }
-                if (now - r.Seen < StuckRuntimeTurn) { continue; }
+                if (!Stuck(r)) { continue; }
                 if (r.Cancelled) { Settle(EndRuntimeUnderGate(r, true)); return; } // no idle followed the cancel: closed, so mail moves on
-                (r.Cancelled, r.Seen, session) = (true, now, sessionId!);
             }
-            // After any answer still being written, as CancelAsync does; a failed write leaves the transport closing, which ends the turn.
+            // After any answer still being written, as CancelAsync does, and decided again under it: the turn may have ended meanwhile and
+            // mail moved on, and session/cancel is session-scoped, so a stale one would abort the successor's turn.
             await responding.WaitAsync();
-            try { await acp.NotifyAsync("session/cancel", new AcpCancel(session), AcpJson.Default.AcpCancel, CancellationToken.None); }
-            catch (Exception e) when (e is not OutOfMemoryException) { }
-            finally { responding.Release(); }
+            string session;
+            lock (gate)
+            {
+                if (runtime != r) { responding.Release(); return; }
+                if (r.Cancelled || !Stuck(r)) { responding.Release(); continue; }
+                // holdPrompts keeps any next prompt back until the cancel is written, even if the turn's own idle ends it first.
+                (r.Cancelled, r.Seen, session, holdPrompts) = (true, Clock(), sessionId!, holdPrompts + 1);
+            }
+            _ = CancelRuntimeAsync(session); // not awaited: a stalled write must not hold off the second bound
+        }
+    }
+    // Under gate: no session/update for the stuck bound, and no open question (a turn waiting on a person is not stuck).
+    bool Stuck(RuntimeTurn r)
+    {
+        var now = Clock();
+        if (!r.Cancelled && questions.Values.Any(q => q.Turn == r.Id)) { r.Seen = now; }
+        return now - r.Seen >= StuckRuntimeTurn;
+    }
+    // Holds `responding` and one holdPrompts, taken by the watch. A failed write leaves the transport closing, which ends the turn.
+    async Task CancelRuntimeAsync(string session)
+    {
+        try { await acp.NotifyAsync("session/cancel", new AcpCancel(session), AcpJson.Default.AcpCancel, CancellationToken.None); }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+        finally
+        {
+            lock (gate) { holdPrompts--; }
+            responding.Release();
+            _ = PumpAsync();
         }
     }
     // session/request_permission for our session becomes one open question, bound to the turn it was asked in. Its id is derived from this
