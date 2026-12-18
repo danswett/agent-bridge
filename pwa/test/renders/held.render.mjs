@@ -22,6 +22,7 @@ eachLook(test, 'the machine row after a discovery hold has lasted two minutes', 
 eachLook(test, 'a resume held back while discovery is held', async ({ page, theme, width }) => {
   await openDemo(page);
   await go(page, 'launch');
+  await page.locator('#launch').getByRole('button', { name: 'Resume a session' }).click();
   await page.locator('#launch [name="resume"]').selectOption('7d3c1a2e-5b6f-4c8d-9e0a-1b2c3d4e5f60');
   await page.evaluate((reason) => window.agentBridgeDemo.scriptLaunches({ outcome: 'busy', reason }), HELD);
   await page.locator('#launch').getByRole('button', { name: 'Launch' }).click();

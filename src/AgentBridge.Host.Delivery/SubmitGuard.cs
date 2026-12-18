@@ -37,16 +37,30 @@ public static class SubmitGuard
         ] };
     }
 
-    public static (bool? Idle, bool? Empty) Read(Session session, IReadOnlyList<string> rows)
+    // What the screen shows in the session's one input box, whatever its state, or null when it holds nothing (an empty box, or the shell
+    // placeholder): what an end that types nothing leaves there (Chief, Dec 15). Only Copilot's main box, anchored over its footer: one drawn
+    // above it, or above a dialog, may be the agent's own output. Partial: the box's top is scrolled away, so the text is cut.
+    internal static (string Text, bool Partial)? Draft(AgentKind agent, IReadOnlyList<string> rows)
+    {
+        if (agent == AgentKind.Copilot)
+        {
+            return ReadCopilot(rows).State is { Main: true, Content.Length: > 0 } state && !(state.Shell && state.Content == CopilotInputBoxReader.ShellPlaceholder)
+                ? (state.Content, !state.Complete) : null;
+        }
+        var other = agent == AgentKind.Claude ? ClaudeComposer.Find(rows) : agent == AgentKind.Codex ? CodexComposer.Find(rows) : null;
+        return other is { Empty: false, Content.Length: > 0 } ? (other.Content, false) : null;
+    }
+
+    public static (bool? Idle, bool? Empty) Read(Session session, IReadOnlyList<string> rows, ScreenCell? cursor = null)
     {
         if (session.Agent == AgentKind.Copilot) { return ReadCopilot(rows).Readings(session); }
-        var box = session.Agent switch { AgentKind.Claude => ClaudeComposer.Find(rows), AgentKind.Codex => CodexComposer.Find(rows), _ => null };
+        var box = session.Agent switch { AgentKind.Claude => ClaudeComposer.Find(rows, cursor: cursor), AgentKind.Codex => CodexComposer.Find(rows), _ => null };
         if (box is null) { return (null, null); }
         var empty = ComposerReady(session.Agent, box, strictClaude: true);
         // #5922: a stale Idle status is not readiness while the screen still shows a turn's interrupt/stop footer
         // (a dialog already makes Find return null); the handoff repeats these checks before it reserves anything.
         return (session.Question is null && session.Status == SessionStatus.Idle &&
-            (!empty || box.ForHandoff(session.Agent, rows, requireIdle: true).Checks!.All(check => check.Passes(rows))), empty);
+            (!empty || box.ForHandoff(session.Agent, rows, requireIdle: true).Checks!.All(check => check.Passes(rows, cursor))), empty);
     }
 
     public static SubmitScreen ReadCopilot(IReadOnlyList<string> rows)

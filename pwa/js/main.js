@@ -454,6 +454,8 @@ async function startDemo() {
     progress: params.get('progress') !== '0',
     // ?inbox=1: a host that offers each session's inbox to this device (#5891).
     inbox: params.get('inbox') === '1',
+    // ?notice=1: a host that announces each change to what it can launch (#7698).
+    noticing: params.get('notice') === '1',
   });
   if (params.get('signin') === '1') { demoSignIn(host); }
   host.updateStepMs = Number(params.get('updateStep')) || host.updateStepMs;
@@ -1143,12 +1145,13 @@ function begin(account) {
 }
 
 async function startLive() {
-  const account = accountStore.load();
-  identity = await loadIdentity({ signedIn: !!account });
+  identity = await loadIdentity({ signedIn: !!accountStore.load() });
   if (identity.replaced) {
     reveal($('key-banner'));
     $('key-banner-ok').onclick = () => conceal($('key-banner'));
   }
+  // Read after identity is ready: an account cleared or replaced meanwhile must not be used.
+  const account = accountStore.load();
   if (account) { void keepStorage(); begin(account); } else { showSignIn(); }
 }
 
