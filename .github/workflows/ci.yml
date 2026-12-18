@@ -496,7 +496,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll merge-rule-static --repository "$env:GITHUB_REPOSITORY" --pr "$env:PR" --head-sha "$env:HEAD_SHA"
+          # A stack layer (into another pull request's branch) is sized on that branch...head, its own change, not the stack under it.
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll merge-rule-static --repository "$env:GITHUB_REPOSITORY" --pr "$env:PR" --head-sha "$env:HEAD_SHA" --base-ref "$env:BASE_REF"
       # Native repository guards (quality/README.md, "Repository guards"): file checks that once failed product shards 15+ min in.
       - name: Repository guards
         if: github.event_name == 'push' || github.event_name == 'pull_request'
