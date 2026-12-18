@@ -25,7 +25,7 @@ public static class AgentLaunchRequestCheck
                 case "profile": if (!fleet) { return "An agent launch cannot set profile."; } break;
                 case "headless": if (!fleet) { return "An agent launch cannot set headless; an ungranted fleet launch can."; } break;
                 case "request": case "agent": case "workspace": case "fleetName":
-                case "model": case "effort": case "context": case "mcpProfiles":
+                case "model": case "effort": case "context": case "mcpProfiles": case "account":
                 case "permissions": case "role": case "sessionRole": case "displayRole": case "prompt":
                 case "claim": case "endWhenIdle": case "queueDeadline": case "followingDeadline":
                     break;

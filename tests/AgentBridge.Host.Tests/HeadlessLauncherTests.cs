@@ -26,7 +26,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, alive: alive, ancestry: ancestry)
     { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) }, composed);
 
-    static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
+    static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello", Account = "work" },
         key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat", ["AGENT_BRIDGE_TOKEN"] = "agent-token" }) { Committed = committed, Ended = ended };
 
     readonly System.Collections.Concurrent.ConcurrentQueue<(Guid Request, string Prompt, string Peer)> held = new();
@@ -463,7 +463,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         var headless = Open();
         headless.ResumeFailed = (s, _) => failed.Add(s);
         var kept = Assert.Single(headless.Suspended());
-        Assert.Equal(new HeadlessSuspended(key, session, @"C:\work", "gpt-6.1-sol", true, 0), kept);
+        Assert.Equal(new HeadlessSuspended(key, session, @"C:\work", "gpt-6.1-sol", true, 0, "work"), kept);
 
         var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);
         var arguments = spawned[^1].Arguments;
@@ -543,7 +543,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; }
         var headless = Open();
         var (key, session) = (Guid.NewGuid(), Guid.NewGuid().ToString("D"));
-        var settings = new HeadlessSuspended(key, session, @"C:\typed", "claude-haiku-4.5", false, 1);
+        var settings = new HeadlessSuspended(key, session, @"C:\typed", "claude-haiku-4.5", false, 1, "login");
 
         Assert.Null(headless.Adopt(settings));
         Assert.Equal(settings, Assert.Single(headless.Suspended()));

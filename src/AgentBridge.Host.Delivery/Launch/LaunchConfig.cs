@@ -357,6 +357,8 @@ public sealed record AgentToken(string Name, string Agent, string? ExpectedLogin
     // The credential-store target for a name, as an opaque key (Eng ruling Q1): built only from a validated name, never parsed.
     public string Target => "AgentBridge/agent-token/" + Name;
 
+    // `login` and `default` are account sources of their own (launch `account`, `accounts use`), so never a token's name.
     public static bool IsName(string? name) => name is { Length: >= 1 and <= 64 } && char.IsAsciiLetterOrDigit(name[0])
+        && !name.Equals("login", StringComparison.OrdinalIgnoreCase) && !name.Equals("default", StringComparison.OrdinalIgnoreCase)
         && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-');
 }

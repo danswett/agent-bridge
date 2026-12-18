@@ -1640,6 +1640,8 @@ public sealed class LaunchPieceTests : IDisposable
     [Theory]
     [InlineData("""{"tokens":[{"name":"a/b","agent":"copilot"}]}""", "launch.tokens[0].name")]
     [InlineData("""{"tokens":[{"name":"-lead","agent":"copilot"}]}""", "launch.tokens[0].name")]
+    [InlineData("""{"tokens":[{"name":"Login","agent":"copilot"}]}""", "launch.tokens[0].name")]
+    [InlineData("""{"agents":{"copilot":{"account":{"source":"token","name":"default"}}}}""", "account")]
     [InlineData("""{"tokens":[{"name":"x","agent":"gemini"}]}""", "launch.tokens[0].agent")]
     [InlineData("""{"tokens":[{"name":"x","agent":"copilot","value":"ghp_x"}]}""", "launch.tokens[0]")]
     [InlineData("""{"tokens":[{"name":"x","agent":"copilot"},{"name":"x","agent":"claude"}]}""", "names 'x' twice")]

@@ -39,8 +39,9 @@ public interface IHeadlessLauncher
     string? Adopt(HeadlessSuspended s) => "unsupported";
 }
 
-// A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session.
-public sealed record HeadlessSuspended(Guid Key, string Session, string Directory, string? Model, bool AllowAll, int Depth);
+// A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session. Account: the
+// launch's own account choice (`login` or a token's name, never a value), so a resume runs as the launch did; null, copilot's configured source.
+public sealed record HeadlessSuspended(Guid Key, string Session, string Directory, string? Model, bool AllowAll, int Depth, string? Account = null);
 
 // What a keeper is started with: the settled launch. Environment is the session's (the account's token included, never logged); Copilot is
 // the CLI the keeper runs over ACP.
