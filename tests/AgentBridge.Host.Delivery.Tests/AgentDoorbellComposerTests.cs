@@ -11,15 +11,25 @@ public sealed class AgentDoorbellComposerTests
 
     sealed class Screen(AgentKind agent) : IConsoleInjector
     {
-        public string Input = "", Below = "";
+        public string Input = "", Below = "", Hint = "";
         public int Width = 120, BlankRows, LagReads;
+        // Cursor: the read carries Claude's caret, on the cell after the words the box shows (its first cell under a hint), or Parked.
+        public bool Cursor;
+        public int? Parked;
         public readonly List<string> Submitted = [];
         public Action? AfterPaste;
-        public IReadOnlyList<string> Rows() => Draw(LagReads > 0 && Input.Length > 0 && LagReads-- > 0 ? "" : Input);
+        string Shown() => LagReads > 0 && Input.Length > 0 && LagReads-- > 0 ? "" : Input;
+        public IReadOnlyList<string> Rows() => Draw(Shown());
+        ScreenCell? At(string shown) => Cursor && agent == AgentKind.Claude ? new ScreenCell(Parked ?? 2 + shown.Length, 3) : null;
+        // An empty Claude box shows its hint (`Try "..."`) where the words would be, until it draws words.
         IReadOnlyList<string> Draw(string input) => agent == AgentKind.Claude
-            ? ["\u25CF Done.", "", new string('\u2500', Width), "> " + input, new string('\u2500', Width), "  \u23F5\u23F5 accept edits on", .. Below.Length > 0 ? [Below] : Array.Empty<string>(), .. Enumerable.Repeat("", BlankRows)]
+            ? ["\u25CF Done.", "", new string('\u2500', Width), "> " + (input.Length == 0 ? Hint : input), new string('\u2500', Width), "  \u23F5\u23F5 accept edits on", .. Below.Length > 0 ? [Below] : Array.Empty<string>(), .. Enumerable.Repeat("", BlankRows)]
             : ["\u2022 " + new string('d', 118), "", "\u203A " + input, "", "  gpt-5 \u00B7 100% context left", input.Length == 0 ? "  ? for shortcuts" : "  \u23CE send", .. Below.Length > 0 ? [Below] : Array.Empty<string>()];
-        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(Rows(), null));
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
+        {
+            var shown = Shown();
+            return Task.FromResult(new ConsoleScreen(Draw(shown), null) { Cursor = At(shown) });
+        }
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             var send = plan.Sends.Single();
@@ -27,7 +37,7 @@ public sealed class AgentDoorbellComposerTests
             if (plan.Proceed?.Invoke() is not null || plan.Final?.Invoke() is not null)
             { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "fenced") { SubmitWritten = false }); }
             var rows = Draw(Input);
-            if (send.Expect?.Any(e => e.Row >= rows.Count || rows[e.Row].TrimEnd(' ') != e.Text.TrimEnd(' ')) == true || send.Checks?.Any(c => !c.Passes(rows)) == true)
+            if (send.Expect?.Any(e => e.Row >= rows.Count || rows[e.Row].TrimEnd(' ') != e.Text.TrimEnd(' ')) == true || send.Checks?.Any(c => !c.Passes(rows, At(Input))) == true)
             { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "fenced") { SubmitWritten = false }); }
             Input += send.Text;
             if (send.Text.Length > 0) { AfterPaste?.Invoke(); }
@@ -150,6 +160,47 @@ public sealed class AgentDoorbellComposerTests
         screen.AfterPaste = () => screen.LagReads = 2;
         Assert.Equal(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
         Assert.Equal([Ring], screen.Submitted);
+    }
+
+    // #8328 review P1: Claude's hint stays on screen until it draws the paste. Read without the caret it looked like someone's words,
+    // so the wait ended on the first read, no Enter followed and the ring sat in the box. Read with the caret it is still an empty box.
+    // The same wait covers a blank row whose caret has moved before the words are drawn.
+    [Theory, InlineData("Try \"fix lint errors\"", null), InlineData("", 9)]
+    public void A_Claude_box_not_yet_showing_the_paste_is_waited_out_and_the_ring_gets_its_one_Enter(string hint, int? caretAfterPaste)
+    {
+        var (composer, screen, _) = Open(AgentKind.Claude);
+        (screen.Hint, screen.Cursor) = (hint, true);
+        Assert.True(composer.CanType(S, Ring));
+        screen.AfterPaste = () => (screen.LagReads, screen.Parked) = (3, caretAfterPaste);
+        Assert.Equal(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
+        Assert.Equal([Ring], screen.Submitted);
+    }
+
+    // A hint that outlasts the wait gets no Enter, and words never seen in the box are not kept as ours (a whole read without them
+    // is Lost, as for a blank box): if they are drawn later, nothing of ours submits them.
+    [Fact]
+    public void A_Claude_hint_that_outlasts_the_wait_gets_no_Enter_and_no_owned_words()
+    {
+        var (composer, screen, _) = Open(AgentKind.Claude);
+        (screen.Hint, screen.Cursor) = ("Try \"fix lint errors\"", true);
+        screen.AfterPaste = () => screen.LagReads = int.MaxValue;
+        Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => true));
+        Assert.Empty(screen.Submitted);
+        screen.LagReads = 0; // drawn at last
+        Assert.Equal(false, composer.SubmitOwnPrefix(S, Ring, () => true));
+        Assert.Equal((Ring, 0), (screen.Input, screen.Submitted.Count));
+    }
+
+    // Only Claude's own hint under a caret on the first cell is an empty box. A suggested prompt reads as a person's draft (it cannot
+    // be told from one), and so does a blank row whose caret is parked further in: neither is typed into, with or without the caret.
+    [Theory, InlineData("fix the failing test", null), InlineData("", 9), InlineData("Try \"fix lint errors\"", 9)]
+    public void A_suggested_prompt_or_a_parked_caret_is_never_an_empty_Claude_box(string shown, int? parked)
+    {
+        var (composer, screen, _) = Open(AgentKind.Claude);
+        (screen.Hint, screen.Cursor, screen.Parked) = (shown, true, parked);
+        Assert.False(composer.CanType(S, Ring));
+        Assert.Equal(DoorbellKeys.NotTyped, composer.Type(S, Ring, () => true, () => true));
+        Assert.Equal(("", 0), (screen.Input, screen.Submitted.Count));
     }
 
     // The Enter's own fence holds idle again: a turn starting after the readback sends no Enter, and the words stay owned for one exact
