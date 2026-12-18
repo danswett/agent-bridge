@@ -352,6 +352,7 @@ public sealed partial class MainWindow : Window
         GrantsPane.Visibility = Visibility.Collapsed;
         var tag = (args.SelectedItem as NavigationViewItem)?.Tag as string;
         page = tag;
+        Program.Marker?.NotePage(tag);
         SessionsView.Visibility = Ui.Show(tag == "sessions");
         SyncSessionsOnScreen();
         MachinesPage.Visibility = Ui.Show(tag == "machines");
@@ -456,7 +457,11 @@ public sealed partial class MainWindow : Window
         var update = ViewModel.AppUpdate;
         if (!update.CanRestart) { return; }
         // async void: an escape would end the app, the very thing this must never do unasked.
-        try { await update.RestartAsync(RestartDialog.For(Content.XamlRoot)); }
+        try
+        {
+            if (update.OffersRebootstrap) { await update.RebootstrapAsync(); }
+            else { await update.RestartAsync(RestartDialog.For(Content.XamlRoot)); }
+        }
         catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException) { AppLog.Write($"update: Restart to update: {ex.Message}"); }
     }
 
@@ -618,20 +623,24 @@ public sealed partial class MainWindow : Window
 
     // MITIGATION (#7529): a cycle abandons the layout pass it was raised in, and may leave nothing to ask for another, so a
     // window resized in that pass could keep drawing only the part laid out before it (the rest black). Once the failed
-    // pass has gone, the whole window is measured and arranged again.
+    // pass has gone, the whole window is measured and arranged again. At most RelayoutsAfterCycle times a run, so a cycle
+    // that recurs cannot keep feeding the UI exception guard a fresh layout pass to fail in.
+    const int RelayoutsAfterCycle = 3;
     bool relayoutQueued;
+    int relayouts;
 
     void RelayoutAfterCycle()
     {
-        if (relayoutQueued) { return; }
+        if (relayoutQueued || relayouts >= RelayoutsAfterCycle) { return; }
         relayoutQueued = true;
+        relayouts++;
         DispatcherQueue.TryEnqueueGuarded(DispatcherQueuePriority.Low, () =>
         {
             relayoutQueued = false;
             if (Content is not UIElement root) { return; }
             root.InvalidateMeasure();
             root.InvalidateArrange();
-            AppLog.Write("layout cycle: the window is laid out again");
+            AppLog.Write($"layout cycle: the window is laid out again ({relayouts} of {RelayoutsAfterCycle})");
         });
     }
 
