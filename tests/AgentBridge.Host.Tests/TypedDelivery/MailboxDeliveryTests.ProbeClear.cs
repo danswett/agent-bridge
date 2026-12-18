@@ -47,6 +47,37 @@ public sealed partial class MailboxDeliveryTests
         Assert.Single(composer.Typed); Assert.Equal(0, composer.Entered);
     }
 
+    // #7243 review P1: the hold's ten-minute wake must not suppress the two-minute recovery. Driven only as the dispatch pump drives
+    // the lane (a pass while HasPending, else the clock jumps to WakeAt), a probe left in an idle box is cleared after its window, and the
+    // next Reprobe probes fresh instead of an owed fresh probe shadowing the recovery forever.
+    [Fact]
+    public async Task A_probe_left_in_an_idle_box_is_recovered_at_its_window_under_the_pump_not_shadowed_by_the_next_probe()
+    {
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        (composer.Holding, composer.Clears) = (true, true); // its Enter went, but the CLI never took the line
+        var start = time.GetUtcNow();
+        await Pump(rig, TimeSpan.FromMinutes(3));
+        Assert.Equal((1, 0, 1), (composer.Wiped, composer.Entered, composer.Typed.Count));
+        await Pump(rig, DeliveryLaneScheduler.Reprobe);
+        Assert.Equal(2, composer.Typed.Count); Assert.Empty(typed); // probed again, never typed (owner HOLD)
+        Assert.True(time.GetUtcNow() - start < TimeSpan.FromMinutes(14));
+    }
+
+    // The dispatch pump's contract, without its timers: a pass while work is pending (retried on its backoff), else sleep until WakeAt.
+    async Task Pump(Rig rig, TimeSpan span)
+    {
+        var end = time.GetUtcNow() + span;
+        for (var pass = 0; pass < 2000 && time.GetUtcNow() < end; pass++)
+        {
+            if (rig.Lane.HasPending(S)) { await rig.Lane.DeliverNextAsync(S); time.Advance(TimeSpan.FromSeconds(2)); continue; }
+            var wake = rig.Lane.WakeAt(S) is { } at && at < end ? at : end;
+            time.Advance(wake > time.GetUtcNow() ? wake - time.GetUtcNow() : TimeSpan.FromSeconds(1));
+        }
+    }
+
     [Fact]
     public async Task A_probe_cut_short_whose_words_the_person_cleared_is_probed_fresh_and_never_strands_the_lane()
     {

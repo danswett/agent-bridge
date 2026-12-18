@@ -63,7 +63,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         lock (sync)
         {
-            return Head(session) is not null && Probing(session) is not { Owed: false } && !Refiling(session) || parked.ContainsKey(session) || Watching(session) ||
+            return Head(session) is not null && (Probing(session) is not { Owed: false } || RecoveryDue(session)) && !Refiling(session) || parked.ContainsKey(session) || Watching(session) ||
                 Mailbox?.Owed(session) is not null && Mailbox.WakeAt(session) is null || RingParked(session) is not null ||
                 Mailbox?.Endable(session) == true && TargetFailure?.Invoke(session) is not null;
         }
@@ -109,7 +109,7 @@ internal sealed partial class DeliveryLaneScheduler
                 // Owner HOLD: mail the mailbox could not file does not keep the doorbell from announcing what it did file, so a read makes room.
                 if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || Head(session) is not null && !HeldUnfiled(session) ||
                     parked.ContainsKey(session) ||
-                    mail.Owed(session) is not { } target || TargetFailure?.Invoke(session) is not null || Adapter(session) != AgentKind.Copilot ||
+                    mail.Owed(session) is not { } target || TargetFailure?.Invoke(session) is not null || !MailboxRouting.Rings(Adapter(session)) ||
                     screen(session) is not { Idle: true, Empty: true } || !mail.Authorized(session)) { return null; }
                 dispatching.Add(session);
                 return target;
