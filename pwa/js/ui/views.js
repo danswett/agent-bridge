@@ -519,12 +519,14 @@ export class SessionListView {
 
   // Moves a row and keeps the move in view and in focus.
   #move(card, delta) {
-    if (!this.moving || !this.order.move(this.#keyOf(card), delta)) { return false; }
+    const key = this.#keyOf(card), from = this.order.groupFor(key);
+    if (!this.moving || !this.order.moveAcrossGroups(key, delta)) { return false; }
     // Into view before the slide is measured: the slide's first frame puts the row back where it
     // was, and a scroll then would find it already in sight and leave its new place clipped.
     this.#moved(card.element, () => { this.render(); card.element.scrollIntoView({ block: 'nearest' }); });
     card.els.open.focus({ preventScroll: true });
-    this.#say(delta < 0 ? 'Moved up' : 'Moved down');
+    const to = this.order.groupFor(key);
+    this.#say(to === from ? (delta < 0 ? 'Moved up' : 'Moved down') : `Moved to ${this.order.groups.find((g) => g.id === to)?.name ?? 'Sessions'}`);
     return true;
   }
 
@@ -603,7 +605,7 @@ export class SessionListView {
     const key = this.#keyOf(card);
     const pinned = this.order.isPinned(key);
     const moveItem = (delta) => {
-      const disabled = !this.moving || !this.order.canMove(key, delta);
+      const disabled = !this.moving || !this.order.canMoveAcross(key, delta);
       const neighbour = this.order.neighbours(key)?.[delta < 0 ? 'prev' : 'next'];
       const loading = this.order.isPending(key) || this.order.isPending(neighbour);
       const reason = !disabled ? null : loading ? 'Wait for the session list to finish loading'
