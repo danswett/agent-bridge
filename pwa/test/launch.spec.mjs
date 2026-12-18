@@ -15,11 +15,13 @@ const launchButton = (page) => panel(page).getByRole('button', { name: 'Launch' 
 const log = (page) => page.evaluate(() => window.agentBridgeDemo.host.launchLog);
 const script = (page, ...outcomes) => page.evaluate((o) => window.agentBridgeDemo.scriptLaunches(...o), outcomes);
 
-async function openDemo(page, query = '') {
+// More options starts open here, as these tests pick what is in it; the short form's own tests start it closed (more: false).
+async function openDemo(page, query = '', { more = true } = {}) {
   await page.addInitScript(() => {
     window.__cspViolations = [];
     document.addEventListener('securitypolicyviolation', (e) => window.__cspViolations.push(`${e.violatedDirective} ${e.blockedURI}`));
   });
+  if (more) { await page.addInitScript(() => { if (!localStorage.getItem('agent-bridge.app.launchMoreOpen')) { localStorage.setItem('agent-bridge.app.launchMoreOpen', 'open'); } }); }
   await page.goto(`?demo=1&static=1&answerDelay=300${query}`);
   await page.waitForSelector('html[data-demo-ready]');
 }
@@ -98,7 +100,52 @@ test.describe('on a phone', () => {
     await expect(field(page, 'prompt')).toHaveValue('');
   });
 
-  // The Fleet name box (#7614): a new session's name, trimmed; one the host would refuse is not sent; it clears once its session
+  // The short form (ui.md 6.15 rule 1, #7719): More options is closed the first time, and what in it differs from the defaults is named
+  // beside it; open or closed is kept for the next visit.
+  test('More options starts closed and names what in it differs from the defaults', async ({ page }) => {
+    await openDemo(page, '', { more: false });
+    await openPanel(page);
+    const more = panel(page).locator('.launch-more');
+    const summary = panel(page).locator('.launch-more-summary');
+    await expect(more).not.toHaveAttribute('open');
+    await expect(field(page, 'model')).toBeHidden();
+    await expect(summary).toBeHidden();
+    const order = await panel(page).locator('.launch-form > *:not([hidden])').evaluateAll((els) => els.map((el) => (el.matches('.launch-field') ? el.querySelector('[name]').getAttribute('name') : el.className)));
+    expect(order).toEqual(['agent', 'workspace', 'launch-resume-link', 'prompt', 'fleetName', 'launch-more', 'row']);
+
+    await panel(page).locator('.launch-more > summary').tap();
+    await field(page, 'model').selectOption('gpt-6-sol');
+    await field(page, 'permissions').selectOption('allowAll');
+    await panel(page).locator('.launch-more > summary').tap();
+    await expect(summary).toHaveText('Model gpt-6-sol · Allow all');
+    await expect(panel(page).locator('#launch-more-description')).toHaveText('Model gpt-6-sol · Allow all');
+    await field(page, 'model').evaluate((s) => { s.value = 'claude-opus-5.5'; s.dispatchEvent(new Event('change', { bubbles: true })); });
+    await expect(summary).toHaveText('Allow all');
+
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await go(page, 'launch');
+    await expect(more).not.toHaveAttribute('open');
+    await panel(page).locator('.launch-more > summary').tap();
+    await page.reload();
+    await page.waitForSelector('html[data-demo-ready]');
+    await go(page, 'launch');
+    await expect(more).toHaveAttribute('open');
+  });
+
+  test('Resume a session opens More options at Resume, and a session picked is named beside it once closed', async ({ page }) => {
+    await openDemo(page, '', { more: false });
+    await openPanel(page);
+    await panel(page).getByRole('button', { name: 'Resume a session' }).tap();
+    await expect(panel(page).locator('.launch-more')).toHaveAttribute('open');
+    await expect(field(page, 'resume')).toBeFocused();
+    await field(page, 'resume').selectOption(RESUMABLE);
+    const title = await field(page, 'resume').evaluate((s) => s.selectedOptions[0].textContent.split(' · ')[0]);
+    await panel(page).locator('.launch-more > summary').tap();
+    await expect(panel(page).locator('.launch-more-summary')).toHaveText(`Resume: ${title}`);
+  });
+
+  // The fleet name box (#7614): a new session's name, trimmed; one the host would refuse is not sent; it clears once its session
   // started, as that session holds it; resuming has none.
   test('a fleet name goes with a new session, and a name the host would refuse or a resume sends none', async ({ page }) => {
     await openDemo(page);
