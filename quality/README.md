@@ -1563,7 +1563,8 @@ shards queued behind them (#5034). Pool labels are now required even without inv
 With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each takes
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
 ([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
-set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. With `AB_CI_MAIN_SPILL_AHEAD`,
+set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. `AB_CI_PR_STATIC_SHARDS` does the same for
+every pull request (same-repository, not `fixes-main`: listed Windows shards to `ab-ci-pr`, the rest hosted). With `AB_CI_MAIN_SPILL_AHEAD`,
 a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. Fork PRs use hosted runners for all shards.
 With `AB_CI_MAIN_LINUX=true`, a push to main (and nothing else) runs its light jobs and its listed Ubuntu shards (never `coalesce`, whose token can write) on
 `ab-ci-linux` whatever `AB_CI_LINUX_PRODUCT` says ([ci-runners.md](../docs/design/ci-runners.md#mains-linux-jobs-on-ab-ci-linux-ab_ci_main_linux)).
@@ -1731,6 +1732,24 @@ only, never from a cache. `obj/` and `bin/` are never cached (a stale build outp
 that blocks `api.nuget.org`, restore through the internal feed: `dotnet restore --source
 https://packagefeedproxy.microsoft.io/nuget/v3/index.json`, with `-p:NuGetAudit=false` on a local command only (CI keeps
 the audit and `nuget.config`).
+
+**One solution build per run and system (`AB_CI_BUILD_ONCE`, off unless the repository variable is `true`).** Every product
+shard compiled the same tree: 13 builds in a pull request's run, median 148 s each on Windows and 141 s on Linux (Dec 16-17,
+8,274 shard jobs), 42% of a run's step time. With the switch on, one hosted shard per system (Linux 1, Windows 2; not Windows
+1, the slowest leg) tars what its build wrote (771 MB in 3,598 files; about 310 MB as an artifact, kept one day, never
+overwritten) beside a manifest of the commit, the system and the tar's SHA-256. A hosted x64 shard of the same pull-request
+run that starts later downloads it, unpacks it only when all three agree with its own checkout, and runs `dotnet test
+--no-build` from it; pull-request shards are throttled, so most start later (in Dec 16-17's runs, a median 7 of 13 at three
+shards at once and 4 at seven). No artifact yet, a failed download or a refused manifest: the shard builds as before. There
+is no extra job and nothing waits. This is not the cache the paragraph above forbids: nothing outlives the run or crosses to
+another, and maker and taker are shards of one run with the same code, the same read-only token and no secrets. So a
+taker's tests, and what `pr-result-reuse --ci-prove` records for them, ran on another shard's build of the same commit, not on
+one compiled in that shard. Each of the six steps tolerates its own failure (a warning; the shard builds), and an unpack
+cut short by its timeout or a cancel is removed, file by file from the tar's own list, before the build; what they cost in
+time and disk still counts against the job. `CiPlan` fails if another `ci.yml` job could download the artifact: a
+`download-artifact` step with no name, or a name or pattern (`*`, `?`, sets; expressions by the strings they quote) that
+could match either system's, or a `gh run download`. It does not see other ways of calling the artifacts API. Main
+pushes, dispatches, the daily ring, self-hosted and Arm64 legs never look for one.
 
 #### Cache-key preparation; T2 wiring pending
 
@@ -2186,6 +2205,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
     unknown environments publish nothing. App/installed-self-test artifacts remain hosted-only,
     containing failure/exit status, failed-check count and result-presence booleans per attempt.
     Raw coverage XML/HTML, self-test JSON/logs, hang sequences, dumps and archives are never uploaded.
+    One exception, and it is not a diagnostic: `product-build-<os>`, the tar of build output that a pull-request run's hosted
+    product shards hand each other under `AB_CI_BUILD_ONCE` (kept one day; "One solution build per run and system"). It
+    holds no log, dump or test result, and the rule above still covers everything else.
     Hang artifacts use rebuilt TRX with fixed watchdog/abort messages instead. Original local
     evidence and all test, packaging and release verdicts are unchanged; missing coverage is
     explicitly unavailable, malformed input prevents publication, and no raw-file fallback exists.
