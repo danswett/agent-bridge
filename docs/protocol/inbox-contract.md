@@ -1,4 +1,4 @@
-# Runtime-neutral inbox contract (design)
+﻿# Runtime-neutral inbox contract (design)
 
 Part of [#6432](https://github.com/danswett/agent-bridge/issues/6432), under [#6306](https://github.com/danswett/agent-bridge/issues/6306) and Phase 1 [#6381](https://github.com/danswett/agent-bridge/issues/6381).
 This is a proposed contract, not implemented adapters or a completed issue. [console-input-retirement.md](console-input-retirement.md) inventories the console paths it replaces.
