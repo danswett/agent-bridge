@@ -9,11 +9,11 @@ namespace AgentBridge.Host.Lite;
 // #6307 requirement 3: the screen a failed Copilot composer check read, kept on this machine so the cause can be proven
 // later. It lives under the host's log folder and is never sent over the wire. Redaction is structural rather than by
 // pattern: every letter and digit is masked unless, on the footer row, its whole part is one of the CLI's own fixed labels,
-// so a reply, a draft, a token or a path with a user name keeps only its shape. Rows, row length and files are capped (the
+// so a reply, a draft, a token or a path with a user name keeps only its shape. Rows, row length and files are capped (200 files: 20 rolled over in hours on a busy machine, Dec 16; the
 // oldest file goes first), and each session keeps at most one sample a minute.
 internal sealed partial class ComposerSamples(string folder, TimeProvider time, string? copilotHome = null, Action<string>? log = null)
 {
-    internal const int MaxFiles = 20, MaxRows = 80, MaxRowChars = 240;
+    internal const int MaxFiles = 200, MaxRows = 80, MaxRowChars = 240;
     static readonly TimeSpan Every = TimeSpan.FromMinutes(1);
     static readonly HashSet<string> Labels = new([.. CopilotInputBoxReader.FooterSigns, .. CopilotInputBoxReader.UnsafeFooter, "\u2190 open sidebar"], StringComparer.Ordinal);
     readonly Dictionary<string, long> written = new(StringComparer.Ordinal);
