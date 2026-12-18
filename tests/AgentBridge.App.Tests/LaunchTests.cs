@@ -135,17 +135,17 @@ public sealed class LaunchTests : IAsyncLifetime
         launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
         ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Effort = Pick(launch.Efforts, "high"); });
         Assert.Contains(nameof(launch.ShowHeadless), changed);
-        // Ticked, the effort is hidden and not sent (the headless runtime applies only the model); unticked, it is back as picked.
-        Assert.False(launch.ShowEffort);
-        Assert.Null(launch.Settings().Effort);
+        // Ticked, the effort stays shown and is sent: a headless start applies it as a console one does (#8288, #8424).
+        Assert.True(launch.ShowEffort);
+        Assert.Equal("high", launch.Settings().Effort);
         ui.Post(() => launch.Headless = false);
         Assert.True(launch.ShowEffort);
         Assert.Equal("high", launch.Settings().Effort);
-        Assert.Contains(nameof(launch.ShowEffort), changed);
         ui.Post(() => { launch.Headless = true; launch.Prompt = "go"; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "started", "started");
         var sent = Assert.Single(Sent());
         Assert.True(sent.GetProperty("headless").GetBoolean());
+        Assert.Equal("high", sent.GetProperty("effort").GetString());
         Assert.Equal("plain", sent.GetProperty("workspace").GetString());
         Assert.True(launch.Headless);
         ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));

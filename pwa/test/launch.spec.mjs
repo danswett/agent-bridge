@@ -291,12 +291,12 @@ test.describe('on a phone', () => {
     await field(page, 'workspace').selectOption('notes');
     await expect(tick).toBeVisible();
     await expect(tick).toBeChecked();
-    // Ticked, effort hides and is not sent (the headless runtime applies only the model); unticked, it is back.
-    await expect(field(page, 'effort')).toBeHidden();
+    // Ticked or not, effort stays shown and is sent: a headless start applies it as a console one does (#8288, #8424).
+    await expect(field(page, 'effort')).toBeVisible();
     await tick.uncheck();
     await expect(field(page, 'effort')).toBeVisible();
     await tick.check();
-    await expect(field(page, 'effort')).toBeHidden();
+    await expect(field(page, 'effort')).toBeVisible();
     await field(page, 'agent').selectOption('codex');
     await expect(tick).toBeHidden();
     await field(page, 'agent').selectOption('copilot');
@@ -316,11 +316,12 @@ test.describe('on a phone', () => {
     await openPanel(page);
     await field(page, 'workspace').selectOption('notes');
     await expect(tick).toBeChecked();
+    await field(page, 'effort').selectOption('high');
     await field(page, 'prompt').fill('Hello.');
     await launchButton(page).tap();
     await expect(panel(page)).toHaveAttribute('data-launch', 'started');
     const [, , sent] = await log(page);
-    expect(sent).toMatchObject({ agent: 'copilot', workspace: 'notes', headless: true, prompt: 'Hello.' });
+    expect(sent).toMatchObject({ agent: 'copilot', workspace: 'notes', headless: true, effort: 'high', prompt: 'Hello.' });
     await expect(tick).toBeChecked();
   });
 
