@@ -1,0 +1,8 @@
+{"Order":100,"Args":[],"Code":null,"Text":"--repo is required.","Usage":[
+  "  telemetry-open --repo OWNER/REPO --exclude-author LOGIN [--snapshot FILE] [--now ISO8601]",
+  "      Read-only open-PR KPIs, bounded to 300 PRs; no Actions reads or PowerShell.",
+  "      Explicit author exclusion replaces the legacy collector's hard-coded login.",
+  "      Ready means non-draft without the legacy hold label, not permission to merge.",
+  "      Incomplete samples, unknown authors/mergeability/labels produce nullable counts.",
+  "      Snapshots require repo, generated_at_utc, truncated and pull_requests provenance."
+]}
