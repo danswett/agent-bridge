@@ -197,6 +197,8 @@ A cycle is either code (`0x802B0014`, or `0x88000FA8` from a queued callback's l
 that a cycle was seen even when a later error replaces its recorded crash, so a run that dies afterwards, in another
 exception or a CoreMessaging fail-fast, still resets the next start. The first cycle in a run also places the window
 at the first start's size on its display, once, from a low-priority callback (the owner's desktop P0, Dec 14).
+The first three cycles of a run also ask, from one low-priority callback, for the whole window to be measured and arranged again: a
+cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529); never more, so a cycle that recurs cannot keep handing the guard new passes to fail in.
 An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
 `CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
 anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
@@ -223,8 +225,19 @@ the latest exchange's first frame and pauses during active navigation or scrolli
 Sent person-message bubbles recognise host-staged attachment references, including earlier
 turns. Images available on a local disk show thumbnails that open a named image viewer;
 missing, oversized and non-image attachments keep filename chips without exposing paths.
-No remote paths are probed, no bytes are fetched, and decoded images are held only while
-their bubble or viewer is loaded. Preview reads are limited to 32 MiB and 16 million pixels.
+No remote paths are probed. An image this app sent shows its kept copy
+when the file is on another machine: on a delivered reply the app saves each bound image (the
+result's `attachments[{id, ref}]`) as a PNG at most 240 px on its longer side, re-encoded without
+metadata, under the app data folder's `sent-thumbnails`, named by a hash of the reference; at most
+200 are kept, for 30 days. Opening one says it is a smaller copy. Otherwise, if the host offers
+`sessions.attach.thumbnail`, the app asks it (`session.attachment.thumbnail`) once per reference per
+run, at most 2 at once per host, showing a progress ring in the box; a checked PNG or JPEG joins the
+cache and fills the box, while a host without the file says "No longer on the host". Chips for what is not an image
+here, and a fixed box for each image (240x160 alone, 114x114 in a grid), are drawn with the
+message's words; pictures fill those boxes after the bubble is loaded, never in `Loaded` itself,
+an image that cannot be read keeps its box, and a bubble unloaded and loaded again keeps its drawing. Rebuilding it in `Loaded` changed rows' heights inside the layout tick, the likely
+reason a virtualised history never settled (`0x802B0014`, #7529). Preview reads are limited to 32 MiB
+and 16 million pixels.
 
 ### Local API: a named pipe owned by the host
 
@@ -555,7 +568,9 @@ list. Non-admin users can register a task for themselves; nothing here needs ele
   process just after the run can still be cleared by it as older. The app runs one Start or
   Stop at a time: a Stop cancels a Start that is under way or waiting before
   it writes its marker, so the Start pressed at launch never starts a launcher after a Stop
-  pressed meanwhile, and a Start asked for after a Stop runs once that Stop is done (#478). A
+  pressed meanwhile, and a Start asked for after a Stop runs once that Stop is done (#478). The
+  Start at launch waits for the sign-in setup off the UI thread, but counts as asked for at
+  launch: a Stop that finished meanwhile cancels it too (#7703 P25). A
   launcher looks for the marker again
   before every start of the host, once its record is held, so a Stop that came just after it
   cleared the last one is honoured even when the app could not find it yet.   Every host the launcher
@@ -637,7 +652,9 @@ controls consume that same contract; this extraction does not disable or remove 
   repair older installs. Uninstall removes only that installation's entries.
   Other PATH entries and expandable values are preserved. Windows is notified
   after a change; already-open terminals may retain their inherited PATH.
-  Portable copies never register PATH.
+  Portable copies never register PATH. Once the install root holds every command
+  `current` served (`agent-bridge-host.exe` and slot migration's `agent-bridge-hostw.exe`),
+  the entry moves in place from `current` to the root (#6842); until then it stays.
   Agent-session lifecycle refusals apply, and registration failures are logged.
 * `OnBeforeUpdateFastCallback` (the old version, before files are replaced) stops the host
   over the pipe and waits for its process to exit, so nothing in `current\` is locked. Every
@@ -885,7 +902,11 @@ controls consume that same contract; this extraction does not disable or remove 
   6674096426): Settings has "Include pre-releases in updates" and "Download updates
   automatically", both per profile (`<profile>-settings.json`) and both on by default. The
   installed app checks on start and every 30 minutes, and downloads a release it finds at once,
-  without stopping the host or closing anything. Then **When an update is ready**, a two-choice
+  without stopping the host or closing anything. Below them, "Install updates beside running
+  sessions" (per installation, person-only; `HostManager.ActivateSlotsAsync` and
+  `DeactivateSlotsAsync`, docs/design/update-coordinator.md) installs into a new slot so running
+  hosts and headless sessions keep running and move at their next start (from a terminal:
+  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`); older slots are deleted at a later start, keeping the active one and the previous one recovery can return to. Then **When an update is ready**, a two-choice
   picker kept per machine and profile (`whenUpdateReady`, unset meaning the default,
   `AppPreferences.DefaultWhenReady`), says what happens:
   * **Restart to update** (*For a machine you use*), the default for a new install and any
@@ -1015,6 +1036,13 @@ controls consume that same contract; this extraction does not disable or remove 
     is missing, 0.0.0, a prerelease or not a release number is unknown, never skew); it is said once to a
     screen reader, and goes when the two agree. `AutoUpdater.Versions` is what it reads: the updater's
     installed release and the connected host's.
+  * **Older startup files** (#7990): an installation activated on slots by an older release keeps that release's
+    root `AgentBridge.exe` and `agent-bridge-hostw.exe`, which can't repair a damaged slot. Ahead of anything else (a
+    ready release's offer, or an update that did not install, follows once they are up to date) the banner says "This installation's startup files predate the current updater. Update startup files to bring them
+    up to date; your profile and sessions stay as they are." and its button, **Update startup files**, installs the
+    current ones from the installed release's verified package (docs/design/update-coordinator.md, D3a). It waits
+    for no host to run (Stop the host in Settings) and refuses anything it can't prove, saying "The startup files
+    weren't updated because ..." with the one action to take, and Try again.
   * **Every package is checked against its release** (`DownloadMark`, Engineering's
     second-family review of #719, 6676612221): Velopack (1.2.161) takes a package already in its
     folder under the release's file name for the release without checking its bytes, so one
@@ -1227,6 +1255,9 @@ controls consume that same contract; this extraction does not disable or remove 
     host launchers are identified by a held process handle, creation time, executable folder and
     command-line profile, never a cached host PID alone: this
     profile's host/launcher pair is not another profile, even without a connected host PID.
+    Session consoles and headless keepers run from a runtime copy outside the installation
+    ([host-launch.md](host-launch.md)), so their images do not hold the package; they run the old
+    version until their next start. The host's update stop still waits for busy headless keepers.
     Leftover profile markers alone never block; unreadable process identity still refuses,
     unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
     another profile's signed in to the same account (or both signed out), whose launcher then goes
@@ -1516,7 +1547,7 @@ connector's Install button on a machine the dashboard drives.
   `critical-release` box and `critical-reason` text, which only someone with write access can run (never a label or
   anything a pull request sets); the plan job lets it through only on `main` with a reason, at once, before any build.
   Only Quality runs it, on an owner or Chief call; `use_ab_ci` (on by default) runs its plan, Windows product shards,
-  product-complete and light jobs on the release pool, `ab-ci-release`, instead of waiting for hosted runners (quality/README.md,
+  product-complete and light jobs (and, with `AB_CI_RELEASE_RUNNER` `true`, its gates) on the release pool, `ab-ci-release`, instead of waiting for hosted runners (quality/README.md,
   routing guard; docs/design/ci-runners.md). A `release=dev` or `release=train` dispatch on `main` also releases
   (only once main's R0 and R1 passed that commit, quality/README.md), but keeps the spacing. (The workflow parts are Quality's to apply; until then there is no
   override, and a deferred run waits for main's next run that passes.)

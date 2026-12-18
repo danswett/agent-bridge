@@ -103,6 +103,24 @@ public sealed class FileFeedbackProcessedReceiptsTests : IDisposable
         finally { Directory.Delete(other, recursive: true); }
     }
 
+    // #7449: privacy is checked on every use, not once. A folder made open to others after the first use is not trusted.
+    [Fact]
+    public async Task A_receipt_folder_made_open_after_first_use_is_no_longer_trusted()
+    {
+        var receipts = new FileFeedbackProcessedReceipts(root, Container);
+        await receipts.RecordAsync("a", CancellationToken.None);
+        Assert.True(await receipts.ContainsAsync("a", CancellationToken.None));
+        var folder = Assert.Single(Directory.GetDirectories(root));
+        Directory.Delete(folder, recursive: true);
+        Directory.CreateDirectory(folder);
+        if (!OperatingSystem.IsWindows()) { File.SetUnixFileMode(folder, (UnixFileMode)0b111_101_101); }
+
+        await Assert.ThrowsAsync<FeedbackInboxTransientException>(() => receipts.ContainsAsync("a", CancellationToken.None));
+        await Assert.ThrowsAsync<FeedbackInboxTransientException>(() => receipts.RecordAsync("b", CancellationToken.None));
+        Assert.Throws<FeedbackInboxTransientException>(receipts.TryTakeWriter);
+        Assert.Empty(Directory.GetFiles(folder));
+    }
+
     // A lock that cannot be had for any reason but another worker holding it (here its folder cannot be made) is transient,
     // never a skip that looks like another writer.
     [Fact]
