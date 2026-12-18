@@ -85,6 +85,7 @@ with the wrong type):
 | `Session` | `id`, `machine` | |
 | `PendingMessage` | `request` | `sender` |
 | `SessionLoad` ([v1-machine-load.md](v1-machine-load.md)) | `session` | |
+| `PausedSession` | `id` | |
 | `Subagent` | `id` | |
 | `ToolCall` | `id` | |
 | `Activity` | | `source`, `userMessageFrom` |
@@ -341,6 +342,7 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
 | `sessions.input.clear` | `session.input.clear`: clear a Copilot session's input box ([Clear input](#sessioninputclear)). Offered on Windows hosts on the same terms as `sessions.window.show` |
+| `sessions.to-headless` | `session.to-headless`: move a typed Copilot session off its console into a keeper ([Convert to headless](#sessionto-headless)). Offered on Windows hosts on the same terms as `sessions.window.show` |
 | `inbox.person` | `inbox.person`: a session's mailbox verbs `show`, `spill`, `purge` and `ring` ([design §6](../design/doorbell-mailbox-delivery.md#6-person-only-inbox-commands)). Through the relay, offered and served only to a currently pinned person device, once the mailbox is active (#5865); each call the host's handler receives writes a host-log row |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
 | `sessions.approveEscaped` | Approve on an approval with `escaped` may go from this device, as a two-step confirmation ([Escaped approvals](#escaped-approvals)). Offered with `sessions.answer` on a channel through the relay from a person's device (the PWA or the Windows app) that this machine approved, while its `permissions.escapedApproval` is `confirm`. Advisory: every answer is checked again. Without it, a client offers Deny only for such an approval and says why |
@@ -1165,7 +1167,8 @@ The app and PWA show `queued, will type when the session is ready`, without a
 delivered check or an error. The host sends no word when a queued reply types, so the
 app and PWA ask again with the same `request` and words each time the session's status changes
 (for up to an hour from the first send, and only of the host process that queued it; the PWA,
-only on the channel it was sent on),
+only on the channel it was sent on, and also once on each reconnect while it still holds the
+request, which the host's journal answers without a second send),
 and show the later outcome in place of the queued line. A reply to an inbox-owned (headless) session is never
 typed: the host appends it to the session's inbox and answers `queued` with a
 `reason` starting `inbox:` (`inbox:queued`, `inbox:provider-admitted`), and the app
@@ -1220,10 +1223,10 @@ appear in the transcript; this field carries no file bytes or fetch authority.
 
 | `outcome` | Meaning | Typed? |
 |---|---|---|
-| `delivered` | On the typed path, the host typed the reply, and the agent's transcript then recorded a prompt from the person (not a subagent's, a scheduled one or any with another source) whose text is the reply as typed, whitespace runs aside, **with every attachment attached**. Each recorded prompt confirms one reply only. On the mailboxed path, the session's committed read confirms delivery | Yes for typed replies; no for mailboxed replies |
+| `delivered` | On the typed path, the host typed the reply, and the agent's transcript then recorded a prompt from the person (not a subagent's, a scheduled one or any with another source) whose text is the reply as typed, whitespace runs aside, **with every attachment attached**. A person's reply to Claude Code typed after words its input box already showed also counts when the prompt is exactly those words then the reply's, whitespace aside (Claude takes them as one prompt). Each recorded prompt confirms one reply only. On the mailboxed path, the session's committed read confirms delivery | Yes for typed replies; no for mailboxed replies |
 | `unconfirmed` | On the typed path, the host typed it but saw no such prompt: the agent recorded something else, or the reply without all its files, the session ended, or nothing came within the wait below. At stage `mailboxed`, the reply is filed but unread. Never automatically retried | Yes for typed replies; no for mailboxed replies |
 | `stale` | The session has ended, or its process has | No |
-| `busy` | An answer or another reply to this session is being typed | No |
+| `busy` | An answer or another reply to this session is being typed. A person's reply first waits up to 30 seconds for an agent's message being typed into the session, and no agent message starts while it waits | No |
 | `refused` | The host will not type it: an invalid reply (above), **a question or permission prompt pending in the session** (the words would answer it, and Enter accept it; answer it first, at the machine for one marked `answerAtMachine`), a transcript the host cannot read to rule that out, an attachment the host does not hold (expired, removed, sent by another device, still arriving, or gone with an earlier reply) or cannot hand over, an elevated or otherwise unreachable session, an agent or platform without delivery yet, or agent-ha-bridge active for this user | No |
 
 #### Reply stages
@@ -1521,18 +1524,20 @@ so every reply fits the 48 KiB message cap. Metadata is never carried over. Othe
 | outcome | meaning |
 |---|---|
 | `not-found` | any check above failed, the file is gone (past the 24-hour sweep) or does not decode. Never says which |
-| `too-large` | the picture would not fit in 32 KiB |
-| `busy` | the host is already making 4; ask again later |
+| `too-large` | the picture would not fit in 32 KiB, is over 32 megapixels, or was not made within 10 seconds (remembered, so it is not tried again) |
+| `busy` | the host is already making 4; ask again later. A decode past 10 seconds keeps its place until it ends |
 
 A malformed request (a bad session id, or a `ref` without `@` or too long) fails. A host
 keeps the last 64 pictures, keyed by file, size and time written.
 
-Only a Windows host offers it: the picture is made with the Windows Imaging Component, so it
-reads the formats the machine has codecs for (PNG, JPEG, GIF, BMP always; WebP or HEIC only
-with the system codec, else `not-found`). An image over 64 megapixels is `too-large` without
-being decoded. EXIF orientation is not applied, so a rotated phone photo shows as stored. The
+Only a Windows host offers it: the picture is made with the Windows Imaging Component, from the
+formats staging takes (PNG, JPEG, GIF always; WebP or HEIC only with the system codec, else
+`not-found`), preferring Microsoft's codecs; a file another codec claims is `not-found`. An image
+over 32 megapixels is `too-large` without being decoded. Transparent parts of a JPEG picture are
+white. EXIF orientation is not applied, so a rotated phone photo shows as stored. The
 file is checked again on the opened handle: a link of any kind (symbolic, junction or a second
-hard link) is `not-found`.
+hard link) is `not-found`, and so is a file whose real folder (as the open handle names it) is
+not the attachments folder, which is held open meanwhile and must not itself be a link.
 
 ### `session.stop`
 
@@ -1598,6 +1603,21 @@ holds it against answers and replies (`busy`), which share the per-session seria
 The terminal window or tab the agent ran in is left open: the person may have other work in
 it.
 
+### `session.pause` and `session.paused` (Relieve)
+
+`session.pause` frees a session's memory and keeps it resumable (ui.md 6.6.1 rule 7). Its
+request, outcomes, two-press rule, refusals and graceful `/exit` are exactly `session.stop`'s,
+and so is its audit row, whose action reads `session.stop`. Offered with the capability
+`sessions.pause`, to the app and persons, never to an agent's own session. It is refused
+when the host could not resume the session: no known agent, no working folder, or no process.
+On `ended`, the host also records the session as paused, in its own folder, so it survives
+a restart.
+
+`session.paused` (no `data`) lists them, newest first, at most 64:
+`{ "sessions": [{ "id", "agent", "title"?, "cwd"?, "pausedAt" }] }`. A session leaves the list
+as soon as it is live again. There is no resume op: resume is `session.launch` with `resume`
+set to the id, with that op's gate and audit.
+
 ### `session.window.show`
 
 Shows a session's existing Windows console for a person to take over at the keyboard.
@@ -1639,6 +1659,26 @@ Result is `{ "outcome", "reason"?, "confirm"?, "chars"? }` (`ClearInputResult`):
 or `failed` (keys may have gone; look at the session). Unknown outcomes read as
 `failed`. The host log records the session's short id, the outcome and the count, never
 the words. A parked doorbell retires once the box stays empty and the lane rings again.
+
+### `session.to-headless`
+
+Moves a typed Copilot session off its console into a keeper this host runs, so it keeps
+working with no console window ([inbox-contract §7.6](inbox-contract.md)). Request `data`
+is `{ "id": "<session id>" }` (`ToHeadlessRequest`); callers are those of
+`session.window.show`, and on the pipe also the person's own terminal
+(`agent-bridge-host fleet headless <session> [--profile <name>]`; JSON result, exit 0
+converted, 4 refused, 1 result unavailable, 2 invalid arguments). The host refuses unless headless launches are on, launching is on
+(`kill-switch`), Home Assistant's reply path is ready when it is on (`reply-path-not-ready`), the session's
+folder is known, the account check passes, and the session is idle and ready with nothing
+asking. It then types `/exit`, waits up to 30 s for the console to exit, adopts the session
+as a launch and resumes it headless in the same folder with the same model. Allow all
+carries over only if this host launched the session with it; a session started by hand asks.
+
+Result is `{ "outcome", "reason"? }` (`ToHeadlessResult`): `converted` once the keeper
+loaded the session, or `refused` with a reason. A reason from before `/exit` (such as
+`in-turn`, `asking` or `headless-unavailable`) means the session is untouched; one saying
+its console exited means it has ended and is resumed at the machine. Unknown outcomes read
+as `refused`.
 
 ### `push.subscribe`
 
