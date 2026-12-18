@@ -116,6 +116,39 @@ public sealed class OwnerPriorityTests
         Assert.Contains("different message", result.Reason);
     }
 
+    // Dec 17 (Fable): a lane send left in Claude's box and the owner's reply typed after it were recorded as one prompt; the
+    // owner's reply was confirmed, and the lane's must be too, not left unconfirmed in the journal for good.
+    [Theory]
+    [InlineData(" Yes")]
+    [InlineData("")]
+    public async Task A_claude_lane_send_recorded_ahead_of_the_owners_words_is_delivered(string then)
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = ClaudeSession(fixture);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var console = new ComposerConsole(AgentKind.Claude, transcript, ComposerFault.None) { Then = then.Length == 0 ? null : then };
+        const string body = "[ab:from=agent|id=6f0c] status: green";
+        var result = await Replier(new DeliveryGate(), source, fixture, console).ReplyAsync(new()
+        {
+            Id = id, Request = Guid.NewGuid().ToString("D"), Text = body, HandoffText = () => body, StillCurrent = () => true, RequireIdle = true,
+        });
+        Assert.True(result.Outcome == AnswerOutcome.Delivered, result.Reason);
+        Assert.Equal(body + then, Assert.Single(console.Recorded));
+    }
+
+    [Fact]
+    public async Task An_owners_reply_is_not_confirmed_by_a_prompt_that_only_starts_with_it()
+    {
+        using var fixture = new Fixture();
+        var (id, transcript) = ClaudeSession(fixture);
+        await using var source = fixture.Source();
+        await source.RefreshAsync();
+        var console = new ComposerConsole(AgentKind.Claude, transcript, ComposerFault.None) { Then = " and more" };
+        var result = await Replier(new DeliveryGate(), source, fixture, console).ReplyAsync(Person(id, "Yes"), "person-device");
+        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+    }
+
     static ReplyRequest Person(string id, string text) =>
         new() { Id = id, Request = Guid.NewGuid().ToString("D"), Text = text, IntentSource = () => ReplyIntent.Steer };
 
