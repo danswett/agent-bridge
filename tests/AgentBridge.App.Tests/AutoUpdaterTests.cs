@@ -578,6 +578,39 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Empty(host.Sent(HostOps.Restart));
     }
 
+    // #8338 (Dec 17): a host cut before #8339 refuses the app of a new slot, so the app never connects, and the switch
+    // never came. Now the manager reads the older host's release over its own pipe and its refused stop is handed over.
+    // Here the installation is not one the handover may touch, so the person is told what to run, once, and the host is
+    // not asked again; a newer host that answers the same way is never asked at all.
+    [Theory]
+    [InlineData(OldHost, true, 1)]
+    [InlineData("0.1.9999", true, 0)]
+    // The link down for another reason: the older host is waited for, as ever, not stopped unseen.
+    [InlineData(OldHost, false, 0)]
+    [Trait("Category", "Network")]
+    public async Task With_slots_on_an_older_host_the_app_cannot_connect_to_is_still_switched_and_a_handover_it_cannot_make_is_said_once(string hostRelease, bool refusedForWhoItIs, int stops)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        const string refusal = "refused: this connection is from AgentBridge.exe (pid 59084), which is not the Slipgates app beside this host; only the Slipgates app beside this host may stop";
+        updater.KeepsHostRunning = true;
+        var refusing = false;
+        linkConnect = ct => refusing ? Task.FromException<LocalChannel>(new IOException(refusedForWhoItIs ? refusal : "the pipe is busy")) : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        await StartOldHostAsync(hostRelease: hostRelease);
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(refusal));
+        // The app restarted from its new slot: its own link is refused from here on, while the manager's status read still answers.
+        refusing = true;
+        connection.Reconnect();
+        await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the refused link");
+
+        for (var i = 0; i < 6; i++) { await QuietTicksAsync(); time.Advance(UpdateBackoff.Cap); }
+
+        Assert.NotEqual(LinkState.Connected, connection.State);
+        Assert.Equal(stops, host.Sent(HostOps.Stop).Count);
+        Assert.Empty(tasks.Ended);
+        Assert.Equal(stops, log.Count(l => l.Contains("To move it by hand, run: schtasks /End", StringComparison.Ordinal)));
+        Assert.DoesNotContain(log, l => l.Contains("after it was restarted onto", StringComparison.Ordinal));
+    }
+
     // The slot switch still waits for the quiet moment: a turn running holds it.
     [Fact]
     [Trait("Category", "Network")]

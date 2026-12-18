@@ -1007,7 +1007,15 @@ public sealed class AutoUpdater
             if (!slots && !prefs().AutoUpdate) { return; }
             // Unasked, so only inside the update window (#4468), as an install between turns.
             if (!slots && !InUpdateWindow(now)) { return; }
-            if (updater.InstalledVersion is not { } app || host.State != LinkState.Connected || host.Status?.Version is not { } running) { return; }
+            if (updater.InstalledVersion is not { } app) { return; }
+            // #8338: a host cut before #8339 refuses the app of a new slot, so the app never connects and this never ran (Dec
+            // 17: every slots-on machine showed its host as not running). Its status is still a read anyone may make: the
+            // manager asks, and an older host that answers is switched like a connected one. Only when that refusal is why
+            // the link is down: a link still connecting to a host that takes this app waits for it, and for its quiet
+            // moment. A refusing host's sessions cannot be seen from here, so its quiet moment is the settle time alone,
+            // as it was for the person who ended the task by hand.
+            var unconnected = slots && host.State != LinkState.Connected && HostManager.RefusedTheCaller(host.StateDetail ?? "");
+            if ((unconnected ? await manager.OlderHostAsync(app) : host.State == LinkState.Connected ? host.Status?.Version : null) is not { } running) { healIdleSince = unconnected ? null : healIdleSince; return; }
             if (healApp != app) { (healApp, healSentFor, healSentAt, healLast, healFailures, healSaid) = (app, null, null, null, 0, false); }
             var identity = UpdateVersions.Identity(app);
             if (PolicyUnchecked || (identity is not null && updater.HaltPolicy?.Policy?.Halted?.Contains(identity, StringComparer.Ordinal) == true)) { return; }
@@ -1035,7 +1043,7 @@ public sealed class AutoUpdater
                 if (!healSaid) { healSaid = true; log($"auto-update: the host restart onto {app} failed {healFailures} times; giving up for this release (the banner still says it)"); }
                 return;
             }
-            if (!IdleSince(ref healIdleSince, now, SettleFor)) { return; }
+            if (unconnected ? now - (healIdleSince ??= now) < SettleFor : !IdleSince(ref healIdleSince, now, SettleFor)) { return; }
             log(slots ? $"auto-update: this app runs {app} from its slot and its host {running}: switching the host onto the slot (stopped, then started through the stable entry)"
                 : $"auto-update: this app runs {app} and its host {running}, whose files for {app} are installed: restarting the host onto them (no install)");
             (healSentFor, healSentAt) = (decision.Target, now);
@@ -1049,7 +1057,19 @@ public sealed class AutoUpdater
                 // A stop someone pressed while this one waited (a usage probe) is theirs: nothing is started over it.
                 if (slots)
                 {
-                    await manager.StopAsync();
+                    try { await manager.StopAsync(); }
+                    // The older host does not take this app for its own: moved through its sign-in task instead, once (#8338).
+                    catch (HostRefusedException e) when (HostManager.RefusedTheCaller(e.Message))
+                    {
+                        var (outcome, detail) = await manager.HandOverAsync(e.Message, app);
+                        if (outcome == SlotHandover.NotThisCase) { throw; }
+                        // Not asked again for this release either way (healSentFor, above): moved, or left to the person with
+                        // what to run, which is the one thing said about it.
+                        if (outcome == SlotHandover.NeedsYou) { healSaid = true; }
+                        log($"auto-update: {detail}");
+                        Journalled(UpdateStepCode.HostRestart, started, app, failure: outcome == SlotHandover.NeedsYou ? e : null);
+                        return;
+                    }
                     if (manager.Stops != stopsBefore + 1) { log($"auto-update: the host was stopped during the switch onto {app}; not starting it"); return; }
                     await manager.StartAsync();
                 }
