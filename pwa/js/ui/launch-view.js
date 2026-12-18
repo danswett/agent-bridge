@@ -24,6 +24,7 @@ import { h } from './dom.js';
 import { ago } from './time.js';
 import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, checkLaunch } from '../launch.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
+import { choiceLabel } from '../launch-machines.js';
 import { LINGER_READ_MS } from './receipt.js';
 
 export const APPROVE_HINT = 'agent-bridge-host workspace add <folder>';
@@ -141,6 +142,8 @@ export class LaunchPanel {
   // reads them again while the page is in the foreground, as a question can begin or end there
   // with nothing else on this page changing.
   #others = [];
+  // Whether the picker offers a machine to pick other than the one shown.
+  #reach = false;
   #probeTimer = null;
   #probeVisibility = null;
   #target = null;
@@ -336,19 +339,21 @@ export class LaunchPanel {
     return !!this.#options && !!this.#target?.current?.() && this.#target.cached?.()?.options === this.#options;
   }
 
-  // The machines it can launch on, when there is a choice: [{ hostId, name }], or null; picked:
-  // the one whose choices are shown (setTarget). Outside the form, so another can be picked
-  // while one's choices are still coming, or could not be had.
+  // The machines to launch on, always shown, one too (ui.md §6.15 rule 2): [{ hostId, name, why,
+  // disabled }] (../launch-machines.js), or null; picked: the one whose choices are shown
+  // (setTarget), kept when it goes away. Outside the form, so another can be picked while one's
+  // choices are still coming, or could not be had.
   setMachines(list, picked) {
     const e = this.els;
-    const choices = list?.length > 1 ? list : [];
+    const choices = list ?? [];
     e.machineField.hidden = choices.length === 0;
-    const key = JSON.stringify(choices.map((m) => [m.hostId, m.name]));
+    const key = JSON.stringify(choices.map((m) => [m.hostId, m.name, m.why ?? null, !!m.disabled]));
     if (e.machine.dataset.list !== key) {
-      e.machine.replaceChildren(...choices.map((m) => h('option', { value: m.hostId }, m.name)));
+      e.machine.replaceChildren(...choices.map((m) => h('option', { value: m.hostId, disabled: !!m.disabled }, choiceLabel(m))));
       e.machine.dataset.list = key;
     }
-    if (choices.length) { e.machine.value = picked; }
+    if (choices.length) { e.machine.value = picked ?? ''; }
+    this.#reach = choices.some((m) => !m.disabled && m.hostId !== picked);
     // A machine no longer offered has nothing waiting here.
     const offered = new Set((list ?? []).map((m) => m.hostId));
     // Nor a reading of it still on its way, which may have nothing in #asks yet.
@@ -406,8 +411,9 @@ export class LaunchPanel {
     this.els.trust.hidden = true;
     // Another machine's choices: nothing picked on the last one carries over but the prompt.
     for (const s of this.els.form.querySelectorAll('select')) { delete s.dataset.scope; }
-    this.root.hidden = !target;
-    if (!target) { this.#asks.clear(); this.#probes.clear(); this.#stopProbes(); this.waiting(false); return; }
+    // With no machine able to launch, the machines listed stay in view, each with its reason (#7949).
+    this.root.hidden = !target && this.els.machineField.hidden;
+    if (!target) { this.#asks.clear(); this.#probes.clear(); this.#stopProbes(); this.#none(); return; }
     // Picked: its own list says from now on, and a probe of it still on its way is stale.
     this.#probes.delete(target.hostId);
     this.#others = this.#others.filter((o) => o.hostId !== target.hostId);
@@ -507,6 +513,17 @@ export class LaunchPanel {
     const target = this.#target;
     if (target?.hostId !== hostId || this.#loading) { return; }
     if (target.inspectOnly ? this.#trustQuestions().length === 0 : !this.#options && !!this.#error) { this.refresh(); }
+  }
+
+  // No machine picked: only the Machine field, and a note, never a form that could send.
+  #none() {
+    const e = this.els;
+    this.root.querySelector('.launch-title').textContent = 'Start a session';
+    for (const el of [e.form, e.reload, e.age, e.busy]) { el.hidden = true; }
+    e.note.hidden = false;
+    e.note.className = 'note launch-note warn';
+    e.note.textContent = 'None of your machines can start a session now.';
+    this.waiting(false);
   }
 
   #title() {
@@ -667,7 +684,7 @@ export class LaunchPanel {
     if (this.#target?.inspectOnly) {
       const questions = this.#trustQuestions();
       // Kept, with nothing waiting, while it offers other machines: one of them may have one.
-      this.root.hidden = questions.length === 0 && e.machineField.hidden;
+      this.root.hidden = questions.length === 0 && !this.#reach;
       this.#title();
       e.form.hidden = true;
       e.reload.hidden = questions.length > 0;
