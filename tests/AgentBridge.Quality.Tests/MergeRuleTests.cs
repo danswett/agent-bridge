@@ -1335,6 +1335,64 @@ public partial class MergeRuleTests
         }
     }
 
+    // Freshness enforced (FRESHNESS_RULE=on; owner, Dec 17): a tested base older than the bound fails the verdict, an unreadable age
+    // fails it too (fail closed), no label exempts it, and shadow or off never changes the verdict.
+    [Fact]
+    public void Enforced_freshness_fails_a_stale_or_unreadable_tested_base_and_no_label_exempts_it()
+    {
+        object Ci(double hoursAgo) => Suite("github-actions", new { databaseId = 11, @event = "pull_request", createdAt = DateTimeOffset.UtcNow.AddHours(-hoursAgo).ToString("o"), workflow = new { name = "CI" } }, "COMPLETED", "SUCCESS");
+        var config = WriteConfig();
+        try
+        {
+            string Judge(string pr, string? rule = "on", string? maxAge = null)
+            {
+                var github = new FakeGitHub(pr);
+                RecordMain(github, config);
+                var output = new StringWriter();
+                Assert.Equal(0, MergeRuleCommand.Run(["--pr", "42", "--config", config], output, github, OnMain,
+                    variable: name => name switch { "FRESHNESS_RULE" => rule, "FRESHNESS_MAX_AGE_HOURS" => maxAge, _ => null }));
+                return output.ToString();
+            }
+            static string Verdict(string output) => output.Split('\n').First(line => line.StartsWith("#42 ", StringComparison.Ordinal));
+            var fresh = Judge(GraphQLPullRequest(Head, extraSuites: [Ci(2)]));
+            Assert.Equal(Verdict(Judge(GraphQLPullRequest(Head, extraSuites: [Ci(2)]), rule: null)), Verdict(fresh));
+            Assert.DoesNotContain("stale", fresh, StringComparison.Ordinal);
+
+            var stale = Judge(GraphQLPullRequest(Head, extraSuites: [Ci(29.5)]));
+            Assert.Contains("failure", Verdict(stale), StringComparison.Ordinal);
+            Assert.Contains("Stale: tested base 30.0 h old (max 24 h)", Verdict(stale), StringComparison.Ordinal);
+            Assert.Contains("    reason: stale: tested base 30.0 h old (max 24 h)", stale, StringComparison.Ordinal);
+            Assert.Contains("stale: tested base 30.0 h old (max 24 h)", Judge(GraphQLPullRequest(Head, labels: ["fixes-main"], extraSuites: [Ci(29.5)])), StringComparison.Ordinal);
+            Assert.Contains("    reason: stale: tested base age unreadable", Judge(GraphQLPullRequest(Head)), StringComparison.Ordinal);
+            Assert.DoesNotContain("stale:", Judge(GraphQLPullRequest(Head, extraSuites: [Ci(29.5)]), maxAge: "48"), StringComparison.Ordinal);
+            // A mistyped switch must not turn the rule off without a word (review, Dec 18): case and spaces don't matter.
+            foreach (var rule in new[] { "ON", " on ", "On" })
+                Assert.Contains("stale: tested base 30.0 h old (max 24 h)", Judge(GraphQLPullRequest(Head, extraSuites: [Ci(29.5)]), rule), StringComparison.Ordinal);
+            foreach (var rule in new string?[] { null, "", "off", "OFF", "shadow", "Shadow ", "yes" })
+                Assert.Equal(Verdict(fresh), Verdict(Judge(GraphQLPullRequest(Head, extraSuites: [Ci(29.5)]), rule)));
+        }
+        finally
+        {
+            File.Delete(config);
+        }
+    }
+
+    // The words are coarse on purpose: merge-rule posts again whenever they change, and a commit holds 1,000 statuses.
+    [Theory]
+    [InlineData(23.9, null)]
+    [InlineData(24.0, null)]
+    [InlineData(24.1, "stale: tested base 25.0 h old (max 24 h)")]
+    [InlineData(30.0, "stale: tested base 30.0 h old (max 24 h)")]
+    [InlineData(71.5, "stale: tested base 72.0 h old (max 24 h)")]
+    [InlineData(100.0, "stale: tested base 96.0 h old (max 24 h)")]
+    [InlineData(-3.0, null)]
+    public void The_stale_reason_changes_hourly_then_daily_so_a_waiting_head_is_not_posted_on_every_sweep(double hours, string? expected)
+    {
+        var now = new DateTimeOffset(2026, 12, 17, 0, 0, 0, TimeSpan.Zero);
+        var facts = new PullRequestFacts(42, "OPEN", false, "main", Head, [], [], true, [], [], null, null) { TestedRunId = 7, TestedAt = now.AddHours(-hours) };
+        Assert.Equal(expected, MergeRuleCommand.Stale(facts, now, 24));
+        Assert.Equal("stale: tested base age unreadable", MergeRuleCommand.Stale(facts with { TestedAt = null }, now, 24));
+    }
     [Theory]
     [InlineData(100, 100, ">=100")]
     [InlineData(100, 99, "99")]
@@ -5583,7 +5641,7 @@ public partial class MergeRuleTests
         try
         {
             MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain,
-                () => new DateTimeOffset(2026, 11, 27, 8, 0, 0, TimeSpan.Zero).AddDays(days), _ => value);
+                () => new DateTimeOffset(2026, 11, 27, 8, 0, 0, TimeSpan.Zero).AddDays(days), name => name == "ARM64_WAIVER" ? value : null);
             Assert.Contains(" success merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
         }
         finally { File.Delete(config); }
@@ -5861,7 +5919,7 @@ public partial class MergeRuleTests
         try
         {
             MergeRuleCommand.Run(["--all", "--config", config, "--post"], new StringWriter(), github, OnMain,
-                () => WaiverExpiry.AddSeconds(seconds), _ => "on");
+                () => WaiverExpiry.AddSeconds(seconds), name => name == "ARM64_WAIVER" ? "on" : null);
             Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
         }
         finally { File.Delete(config); }
@@ -6146,7 +6204,7 @@ public partial class MergeRuleTests
             var output = new StringWriter();
             // The waiver ignores the switch: with the config present it is always on (off scenarios prove it).
             MergeRuleCommand.Run(["--all", "--config", config, "--post"], output, github, OnMain,
-                () => WaiverExpiry.AddSeconds(-1), _ => scenario.StartsWith("arm-waiver-on", StringComparison.Ordinal) ? "on" : null);
+                () => WaiverExpiry.AddSeconds(-1), name => name == "ARM64_WAIVER" && scenario.StartsWith("arm-waiver-on", StringComparison.Ordinal) ? "on" : null);
             Assert.Contains($" {state} merge-rule ", Assert.Single(github.Posted), StringComparison.Ordinal);
             if (scenario == "infra" && older != "cleared")
                 Assert.Contains($"ALERT infra-only {product}: rerun needed (once)", output.ToString(), StringComparison.Ordinal);

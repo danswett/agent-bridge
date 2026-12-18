@@ -290,7 +290,7 @@ jobs:
           FAST: ${{ vars.FLEET_MERGERULE != 'off' }}
           CODEX_WAIVER: ${{ vars.CODEX_WAIVER }}
           AB_CI_RELEASE_TRAIN: ${{ vars.AB_CI_RELEASE_TRAIN }}
-          # Freshness shadow (#8304 D3): FRESHNESS_RULE=shadow logs it (default off); the age bound it reports against; never enforced.
+          # Freshness (#8304 D3): FRESHNESS_RULE=shadow logs the tested base's age, =on refuses one older than the bound (default off, bound 24 h).
           FRESHNESS_RULE: ${{ vars.FRESHNESS_RULE }}
           FRESHNESS_MAX_AGE_HOURS: ${{ vars.FRESHNESS_MAX_AGE_HOURS }}
           EVENT: ${{ github.event_name }}

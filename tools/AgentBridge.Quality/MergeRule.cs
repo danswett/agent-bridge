@@ -240,9 +240,12 @@ sealed record PullRequestFacts(
     /// <summary>False when the pull request has more labels than were read: a hold could be among the rest.</summary>
     public bool LabelsComplete { get; init; } = true;
 
-    /// <summary>The CI pull_request run the verdict counts, and its creation time: freshness shadow (#8304 D3), logged, never judged.</summary>
+    /// <summary>The CI pull_request run the verdict counts, and its creation time: freshness (#8304 D3), logged in shadow and judged when enforced.</summary>
     public long? TestedRunId { get; init; }
     public DateTimeOffset? TestedAt { get; init; }
+
+    /// <summary>Enforced freshness (FRESHNESS_RULE=on): why the tested base is refused (too old, or its age unreadable); null when it isn't or the rule is off.</summary>
+    public string? Stale { get; init; }
 
     /// <summary>Whether the CODEX_WAIVER variable is "on" (codex_waiver): off unless set.</summary>
     public bool CodexWaiverOn { get; init; }
@@ -310,6 +313,9 @@ static class MergeRule
             failures.Add($"held by the label '{label}'");
         if (!pr.LabelsComplete)
             failures.Add("it has more labels than the rule reads, so a hold label could be hidden");
+        // Freshness (owner, Dec 17): a time bound on the tested base, fail closed, and no label exempts it, fixes-main included.
+        if (pr.Stale is not null)
+            failures.Add(pr.Stale);
 
         // Copilot's review of the exact head, by the bot itself, that actually completed. Copilot
         // posts an error, a billing failure, a refusal or a review that didn't run in full as a
