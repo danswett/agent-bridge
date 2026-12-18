@@ -52,6 +52,11 @@ Admission retains the active plus newest waiting run per key, never cancelling p
 State lives on GitHub, not a runner. Sub-minute recovery is a target, not a hosted latency guarantee.
 `FLEET_MERGERULE=off` keeps the legacy full-sweep path; verdict gates and fresh pre-success probes remain.
 
+The judge runs on a fresh hosted runner unless the repository variable `AB_CI_CONTROL_RUNNER` is `true`. Then it takes
+the control runner, `ab-ci-control`: a machine whose own start hook refuses every job but main's copy of
+`merge-rule.yml`, so the key still never reaches a machine that pull-request code has run on (quality/README.md, "The
+merge rule's control runner"). Deleting the variable sends the next run back to a hosted runner.
+
 Generation and sweep checkpoints count every status in their case-insensitive context, including other posters,
 across the paginated SHA history. At 999 statuses they reserve the last of GitHub's 1,000 slots
 for pending invalidation and stop recording completion. An authorized pending checkpoint is

@@ -1910,6 +1910,38 @@ remains pending before activation; existing FAST checks and waivers are untouche
 an installer or signer; `build/test-app-installer-input.ps1` tests altered identities
 and bytes offline. This preparation is not a completed release gate.
 
+### The merge rule's control runner (`AB_CI_CONTROL_RUNNER`)
+
+The judge (`merge-rule.yml`, job `evaluate`) holds the merge-rule App's key, so it ran only on a fresh hosted
+machine. On Dec 17, 2026 that put every verdict behind the hosted queue: with 43 hosted jobs running and about 280
+queued, the judge waited 9 to 31 minutes for a runner to do about 4 minutes of work, so the merge rule gave one verdict
+every 20 to 35 minutes. With the repository variable `AB_CI_CONTROL_RUNNER` set to `true`, the judge takes
+`[self-hosted, linux, x64, ab-ci-control]` instead; unset, or any other value, is `ubuntu-latest` as before.
+
+The rule (Engineering, Dec 17): no write-capable token goes to a machine that pull-request code could have run on,
+and "by convention" doesn't count. Labels don't keep a pull request away: a same-repository pull request runs its own
+copy of a workflow and can name any label. So the control runner refuses for itself. Its start hook,
+`quality/control-runner/job-started.sh`, takes a job only when `GITHUB_WORKFLOW_REF` is main's copy of
+`merge-rule.yml` and the event is one that workflow declares (`MergeRuleControlRunnerTests` keeps the hook's list and
+the workflow's `on:` equal, and runs the hook against each case). A pull request's job arrives with its own workflow
+ref (`refs/pull/N/merge` or its branch) and is refused before any step runs; `pull_request_target`, `status`,
+`check_suite`, `workflow_run` and `schedule` always run main's file. The runner is registered fresh, used by nothing
+else, carries no other label, and is emptied after every job. `RunnerRouting` pins the job whole (the route, the
+`merge-rule` environment, one checkout of main with no credentials kept, no expression in a script) and fails any other
+job in any workflow that names `ab-ci-control`.
+
+On that runner the job keeps NuGet's and .NET's folders under the job's temp folder, asks for the SDK the self-hosted
+runners carry, and restores through the runner's mirror, as `ci.yml`'s self-hosted jobs do; it checks that `git`,
+`gh` and `tar` are there before it starts.
+
+The way back is the variable: delete it (or set anything but `true`) and the next run is hosted. Do that at once if
+the control runner is offline, since a job queued for a runner that never comes holds the writer's lock. If a run does
+get stuck holding the locks and GitHub refuses to cancel it (Dec 17, run 50095311168, "waiting" on its environment for
+seven hours), rename BOTH groups in `merge-rule.yml` in one `fixes-main` pull request: the job-level writer group
+(`merge-rule-writer-v2`, #8341) and the workflow-level admission prefix (`merge-rule-admit-v2-`, #8345). Renaming only
+the first leaves every new run waiting at admission with no job. A manual dispatch has its own admission key and gives
+one sweep in the meantime.
+
 ### Independent review depth
 
 The [owner-approved #929 rule](https://github.com/danswett/agent-bridge/issues/929#issuecomment-6668478876)
