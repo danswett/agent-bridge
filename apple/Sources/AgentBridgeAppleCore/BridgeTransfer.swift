@@ -28,6 +28,7 @@ public enum BridgeTransfer {
             "id": .string(launcher.id), "label": .string(launcher.label), "kind": .string(launcher.kind),
             "models": .array(launcher.models.map(JSONValue.string)), "efforts": .array(launcher.efforts.map(JSONValue.string)),
             "contexts": .array(launcher.contexts.map(JSONValue.string)), "profiles": .array(launcher.profiles.map(JSONValue.string)),
+            "accounts": .array(launcher.accounts.map(JSONValue.string)),
             "attachments": .bool(launcher.attachments), "needsPrompt": .bool(false),
         ])
         var offered: [String: JSONValue] = ["agents": .array([launcherJSON]), "workspaces": .array(options.workspaces.map {
