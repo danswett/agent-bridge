@@ -21,6 +21,8 @@ public class MergeRuleBackstopCommandTests
     [InlineData("completed-cancelled", true, false)]
     [InlineData("skipped-job", true, false)]
     [InlineData("sweep", true, false)]
+    [InlineData("merge-job", true, false)]
+    [InlineData("carry-job", true, false)]
     [InlineData("running-writer", true, false)]
     [InlineData("legacy", true, true)]
     [InlineData("uncertain-second", true, true)]
@@ -55,6 +57,8 @@ public class MergeRuleBackstopCommandTests
                 f.Replies[Queue("queued")] = new JsonArray(Page("workflow_runs", f.Runs)).ToJsonString(); break;
             case "skipped-job": f.Work[1][0]!["status"] = "completed"; break;
             case "sweep": f.Runs[0]["event"] = "workflow_run"; f.Work[1][0]!["name"] = "merge-rule-sweep-v1"; break;
+            case "merge-job": f.Work[1][0]!["name"] = "merge-step-v1"; break;
+            case "carry-job": f.Work[1][0]!["name"] = "merge-carry-v1"; break;
             case "running-writer": f.Work[1][0]!["status"] = "in_progress"; break;
             case "legacy": f.Work[1][0]!["name"] = "evaluate"; break;
             case "uncertain-second": f.Runs.Add(Run(2)); f.Work[2] = [Job("evaluate")]; break;
