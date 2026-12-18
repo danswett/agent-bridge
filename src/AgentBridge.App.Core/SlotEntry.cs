@@ -73,8 +73,12 @@ public static class SlotEntry
         return Pinned(snapshot, entry);
     }
 
+    // Never for a slot whose package is gone or changed and whose files no longer match their kept verification: legacy
+    // current is then the release from before slots, a silent downgrade the slot's host refuses (Dec 18, 2026).
     static Launch LegacyFallback(string root, string entry, Exception failure, Action<string>? log)
     {
+        if (failure is PackageMismatchException)
+        { throw new PackageMismatchException($"Slot package missing: repair needed ({failure.Message} The slot can't be verified or extracted again, and the older legacy current is not started in its place; reinstall, or put the package back.)"); }
         if (!File.Exists(Path.Combine(root, "current", entry))) { ExceptionDispatchInfo.Throw(failure); }
         log?.Invoke($"stable-entry fallback: no usable slot ({failure.GetType().Name}: {failure.Message}); starting legacy current\\{entry}");
         return Legacy(root, entry);

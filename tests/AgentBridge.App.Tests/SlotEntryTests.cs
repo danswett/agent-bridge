@@ -70,7 +70,7 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
-    public void An_unrepairable_active_slot_falls_back_to_previous_then_legacy_then_fails_closed()
+    public void An_unrepairable_active_slot_falls_back_to_previous_then_fails_closed_never_into_legacy()
     {
         var old = PointerTarget("old");
         var store = new SlotPointer(Root);
@@ -87,10 +87,9 @@ public sealed partial class SlotPreparationTests
         File.WriteAllText(Path.Combine(Root, old.Slot.RelativePath, "dropped.txt"), "stray");
         var legacy = Path.Combine(Directory.CreateDirectory(Path.Combine(Root, "current")).FullName, "agent-bridge-hostw.exe");
         File.WriteAllText(legacy, "legacy host");
-        using (var launch = SlotEntry.Resolve(Root, "agent-bridge-hostw.exe")) { Assert.Equal((legacy, (SlotPointer.Target?)null), (launch.Executable, launch.Target)); }
-
-        File.Delete(legacy);
-        Assert.ThrowsAny<IOException>(() => SlotEntry.Resolve(Root, "agent-bridge-hostw.exe"));
+        // Both packages are gone and neither slot matches its kept verification: the release from before slots is
+        // not started in their place (Dec 18, 2026).
+        Assert.StartsWith("Slot package missing: repair needed", Assert.Throws<PackageMismatchException>(() => SlotEntry.Resolve(Root, "agent-bridge-hostw.exe")).Message);
     }
 
     [Fact]
