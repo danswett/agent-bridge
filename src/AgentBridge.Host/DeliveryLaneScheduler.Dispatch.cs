@@ -348,6 +348,9 @@ internal sealed partial class DeliveryLaneScheduler
     {
         await ObserveAsync(session);
         if (MigrateMailbox(session, cancellation)) { return LaneResult.Waiting; }
+        // The doorbell below may take every pass while the mail it filed waits for its reminder: a held head's hold still ages toward
+        // its stuck flag (#7243 review).
+        lock (sync) { using var held = BeginFence?.Invoke(); if (HeldUnfiled(session)) { Unfiled(session); } }
         // Before the parked and doorbell paths, so a held lane's stale backlog still expires.
         List<LaneNotice> expired = [];
         try { lock (sync) { using var fence = BeginFence?.Invoke(); if (!uncertain) { DropRefused(session); Expire(session, expired); } } }
@@ -439,7 +442,7 @@ internal sealed partial class DeliveryLaneScheduler
                     return LaneResult.Waiting;
                 }
                 // Mailbox-default PR2: agent and system mail waits for its probe (ProbeReady types it) and through the probe's window.
-                if (Probing(session) is not null) { return LaneResult.Waiting; }
+                if (Probing(session) is not null || Unfiled(session)) { return LaneResult.Waiting; }
                 var box = screen(session);
                 agent = Adapter(session);
                 var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");
