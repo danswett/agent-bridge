@@ -295,6 +295,55 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.False(TestUi.Read(() => launch.ShowFleetName));
     }
 
+    // ui.md 6.15 rule 1 (#7719): More options is closed the first time; while closed, what in it differs from the machine's defaults
+    // for the agent is named beside it, and the defaults themselves are not.
+    [Fact]
+    public void More_options_names_what_differs_from_the_defaults_beside_it_while_closed()
+    {
+        Assert.True(launch.ShowMachines); // named with one machine
+        Assert.False(launch.MoreOpen);
+        Assert.Equal("", launch.MoreSummary);
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+
+        ui.Post(() =>
+        {
+            launch.Model = Pick(launch.Models, "claude-opus-5.5");
+            launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll);
+            launch.CoordinatorRole = "Quality";
+        });
+        Assert.Contains(nameof(LaunchViewModel.MoreSummary), changed);
+        Assert.Equal("Model claude-opus-5.5 · Allow all · Role Quality", launch.MoreSummary);
+        Assert.True(launch.ShowMoreSummary);
+
+        ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
+        Assert.Equal("Resume: Fix the flaky test · Model claude-opus-5.5 · Allow all", launch.MoreSummary);
+        ui.Post(() => launch.Model = Pick(launch.Models, "gpt-6.1-sol"));
+        Assert.Equal("Resume: Fix the flaky test · Allow all", launch.MoreSummary);
+
+        ui.Post(launch.ResumeASession);
+        Assert.True(launch.MoreOpen);
+        Assert.False(launch.ShowMoreSummary);
+        Assert.Equal("Resume: Fix the flaky test · Allow all", launch.MoreDescription);
+
+        Assert.Equal("Model A · and 2 more", LaunchViewModel.Shorten(["Model A", "Effort high", "Context long"], 22));
+        Assert.Equal("3 choices differ from the defaults", LaunchViewModel.Shorten(["Resume: a very long title", "Effort high", "Context long"], 10));
+    }
+
+    // Open or closed is the app's, for every machine, kept in its settings.
+    [Fact]
+    public void More_options_open_or_closed_is_remembered_in_the_apps_settings()
+    {
+        var prefs = new AppPreferences();
+        var first = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p };
+        Assert.False(first.MoreOpen);
+        first.MoreOpen = true;
+        Assert.True(prefs.LaunchMoreOpen);
+        Assert.True(new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }.MoreOpen);
+        first.MoreOpen = false;
+        Assert.False(prefs.LaunchMoreOpen);
+    }
+
     [Fact]
     public async Task The_role_box_is_hidden_and_not_sent_when_resuming()
     {
