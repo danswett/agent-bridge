@@ -71,6 +71,46 @@ public sealed class AppFeedbackSourcesTests : IDisposable
     }
 
     [Fact]
+    public async Task Event_log_entries_about_our_programs_are_kept_newest_first_and_the_live_log_reads()
+    {
+        AppFeedbackSources With(Func<string, int, CancellationToken, IReadOnlyList<string>?> log) => new(() => AppFeedbackSources.Describe("1.2.3", "prerelease", []), dir, Settings,
+            _ => Task.FromResult<AgentBridge.Local.AgentReadinessReport?>(null), (_, _, _) => Task.FromResult<HistoryResult?>(null)) { EventLog = log };
+        var asked = "";
+        var read = await With((q, max, _) => { asked = q; return [FeedbackBundleTests.AppError("notepad.exe"), FeedbackBundleTests.RuntimeError(), "<x", FeedbackBundleTests.AppError("agent-bridge-host.exe"), FeedbackBundleTests.AppError()]; })
+            .EventLogRecordsAsync(2, default);
+
+        Assert.Equal(EventLogReport.Query, asked);
+        Assert.Equal([FeedbackBundleTests.RuntimeError(), FeedbackBundleTests.AppError("agent-bridge-host.exe")], read);
+        Assert.Null(await With((_, _, _) => null).EventLogRecordsAsync(10, default));
+        Assert.Null(await Sources().EventLogRecordsAsync(10, default));
+
+        var live = WindowsEventLog.Read(EventLogReport.Query, 5, default);
+        if (!OperatingSystem.IsWindows()) { Assert.Null(live); return; }
+        Assert.NotNull(live);
+        Assert.All(live, x => Assert.Matches(@"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ", EventLogReport.Fields(x)));
+    }
+
+    [Fact]
+    public async Task A_report_of_ours_that_cannot_be_read_beside_one_that_can_marks_the_records_partial()
+    {
+        var archive = Directory.CreateDirectory(Path.Combine(dir, "ReportArchive")).FullName;
+        string Report(string folder) { var p = Path.Combine(Directory.CreateDirectory(Path.Combine(archive, folder)).FullName, "Report.wer"); File.WriteAllText(p, FeedbackBundleTests.WerText(), System.Text.Encoding.Unicode); return p; }
+        var locked = Report("AppCrash_AgentBridge.exe_locked");
+        Report("AppCrash_AgentBridge.exe_readable");
+        var sources = new AppFeedbackSources(() => AppFeedbackSources.Describe("1.2.3", "prerelease", []), dir, Settings,
+            _ => Task.FromResult<AgentBridge.Local.AgentReadinessReport?>(null), (_, _, _) => Task.FromResult<HistoryResult?>(null))
+            { WerFolders = [archive] };
+
+        using (new FileStream(locked, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var read = (await sources.WerRecordsAsync(10, default))!;
+            Assert.Equal(2, read.Count);
+            Assert.Equal(FeedbackBundleSource.WerUnreadable, read[^1]);
+        }
+        Assert.DoesNotContain(FeedbackBundleSource.WerUnreadable, (await sources.WerRecordsAsync(10, default))!);
+    }
+
+    [Fact]
     public async Task A_missing_journal_is_empty()
     {
         Assert.Empty(await Sources().JournalTailAsync(200, default));

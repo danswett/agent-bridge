@@ -266,8 +266,11 @@ public sealed class AgentLaunchWorktreeFlowTests : LaunchFlowFixture
         await WaitForLogAsync($"launch {next.Request![..8]}: queued at position 1");
 
         AnswerTrust();
-        Assert.Equal(LaunchOutcome.Started, (await waiting.WaitAsync(Patience)).Outcome);
-        Assert.Equal(LaunchOutcome.Started, (await after.WaitAsync(Patience)).Outcome);
+        // Both start through real git worktree work that a loaded runner can take well past Patience over
+        // (https://github.com/danswett/agent-bridge/issues/8032); the wait only bounds a failure.
+        var gitPatience = TimeSpan.FromSeconds(90);
+        Assert.Equal(LaunchOutcome.Started, (await waiting.WaitAsync(gitPatience)).Outcome);
+        Assert.Equal(LaunchOutcome.Started, (await after.WaitAsync(gitPatience)).Outcome);
         Assert.Equal(3, starter.Specs.Count);
         foreach (var spec in starter.Specs) { await Unlocked(spec.WorkingDirectory); }
     }
