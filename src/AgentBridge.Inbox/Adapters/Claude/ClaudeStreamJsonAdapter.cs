@@ -28,6 +28,10 @@ namespace AgentBridge.Inbox.Adapters.Claude;
 public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionId, int capacity = ClaudeStreamJsonAdapter.Capacity) : IInboxAdapter, IQuestionSource
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
+    // What a request may hold and still be shown whole (C6). Past any of these it is not opened and not cut down: request-unopened.
+    public const int MaxQuestions = 16, MaxOptions = 32, MaxTextChars = 4096, MaxRequestInputChars = MaxInputBytes;
+    // Why a can_use_tool request was not opened as a question: the closed list a request-unopened event's kind ends with.
+    public const string NotShownWhole = "not-shown-whole", NoTurn = "no-turn", AtCapacity = "at-capacity", NoToolUseId = "no-tool-use-id", Repeat = "repeat";
     static readonly Capability ByResponse = new(Support.Qualified, "claude:can-use-tool-response");
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
@@ -80,8 +84,13 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     public const string Denied = "The owner of this session did not allow this.";
     static readonly ClaudeOption[] AllowOrDeny = [new("Allow", "Let this tool call run as asked."), new("Deny", "Refuse this tool call.")];
     readonly Dictionary<Guid, Pending> questions = [];
-    // Questions opened and since closed, so a request the runtime repeats never reopens one. Past the cap nothing new opens.
+    // Questions of the OPEN turn opened and since closed, so a request the runtime repeats in that turn never reopens one. A question's
+    // id names its turn, so nothing of an ended turn can come back: these are forgotten when the turn ends (review, Dec 18: kept for
+    // the adapter's life, the 1,025th question never opened and its turn waited for good, unseen).
     readonly HashSet<Guid> retired = [];
+    // Requests of the open turn that opened nothing, by request id: each raised one request-unopened event, and the snapshot counts
+    // them, so a turn waiting on a request nobody can answer is seen and can be cancelled. Forgotten with the turn.
+    readonly Dictionary<string, Guid> unopened = [];
     // Turns that ended, by id, with how: "completed" (a success result) or the result's subtype, "cancelled" or "error".
     readonly Dictionary<string, string> ended = [];
     readonly Queue<string> endedOrder = [];
@@ -93,7 +102,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     Task<Negotiation>? negotiation;
     Op? open; // the message whose "started" opened the turn now running. The wire has no turn id, so that message's uuid is the turn's.
     string? down; // why nothing more is written: the stream closed, or a write failed and may have left part of a line on it
-    bool negotiated, writing, quiesced, unnamed; // unnamed: a turn of ours started without declaring msg_lifecycle_v1
+    bool negotiated, writing, quiesced, unnamed, wentDown; // unnamed: a turn of ours started without declaring msg_lifecycle_v1
     long cursor;
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public string SessionId => sessionId;
@@ -105,7 +114,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     {
         lock (gate) { negotiation ??= Bounded(NegotiateOnceAsync()); }
         var n = await negotiation.WaitAsync(ct);
-        lock (gate) { return n with { Snapshot = new(open?.Uuid, new HashSet<Guid>(questions.Keys)) }; }
+        lock (gate) { return n with { Snapshot = new(open?.Uuid, new HashSet<Guid>(questions.Keys), Unshown: unopened.Count) }; }
     }
     // What an open question asks; null once it is closed.
     public ClaudeQuestion? Question(Guid questionId) { lock (gate) { return questions.GetValueOrDefault(questionId)?.Question; } }
@@ -222,7 +231,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             catch (Exception e) when (e is not OutOfMemoryException) { result = new(Outcome.Unknown, tool, "outcome-unknown:" + e.GetType().Name); }
             lock (gate)
             {
-                Emit(result.Outcome switch { Outcome.Answered => "question-answered", Outcome.Stale => "question-closed", _ => "question-unknown" }, null, result.State, questionId, op);
+                Emit(result.Outcome switch { Outcome.Answered => "question-answered", Outcome.Stale => "question-closed", _ => "question-unknown" }, null, result.State, questionId, op, asked.Turn);
                 // Part of a line may be on the stream: nothing more is written, as after a failed send.
                 if (result.Outcome == Outcome.Unknown) { dropped = Broken(); }
                 if (result.Outcome != Outcome.Answered) { resolving.Remove(asked.Question.RequestId); }
@@ -239,7 +248,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     {
         resolving.Remove(resolving.First(r => r.Value == a).Key);
         if (answers.ContainsKey(a.Op)) { answerResolved.Add(a.Op); }
-        Emit("question-resolved", null, AnswerResolved, a.Question, a.Op);
+        Emit("question-resolved", null, AnswerResolved, a.Question, a.Op, a.Turn);
     }
     // The runtime's tool result for a tool call we answered, deciding what that answer said (accept for an allow, reject for a deny),
     // in this session: the correlated evidence that the runtime took the answer. Any other tool call's, or another decision, is nothing.
@@ -265,9 +274,15 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         JsonDocument doc;
         try { doc = JsonDocument.Parse(payload.ToArray()); }
         catch (JsonException) { return null; }
-        using (doc)
+        // A string that is not valid text (a lone surrogate escape) throws as it is read: a refusal, not a fault. And the response is
+        // one line or it is not written: what the runtime wrote goes back as written, and JSON may hold a raw line break.
+        try { using (doc) { return Built(doc.RootElement, asked) is var (json, decision) && json.AsSpan().IndexOfAny('\r', '\n') < 0 ? (json, decision) : null; } }
+        catch (InvalidOperationException) { return null; }
+    }
+    static (string Json, string Decision)? Built(JsonElement root, Pending asked)
+    {
         {
-            var (given, q, deny) = (doc.RootElement, asked.Question, false);
+            var (given, q, deny) = (root, asked.Question, false);
             if (given.ValueKind != JsonValueKind.Object || given.EnumerateObject().Count() != q.Questions.Count) { return null; }
             using var buffer = new MemoryStream();
             using (var w = new Utf8JsonWriter(buffer))
@@ -335,9 +350,12 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         async Task<AdapterResult> Interrupted()
         {
             var turn = opener.Uuid; AdapterResult result; Op[] dropped = [];
+            // began: the interrupt's write holds the line and is going out, so the cancel is spent. given: it was given up before
+            // that, and is never written afterwards (both set under the gate, so exactly one of them happens).
+            var (began, given) = (false, false);
             // The fence, at the moment of writing. The turn's questions close with it: the runtime withdraws its own requests when
             // interrupted, and none may be answered after this line.
-            bool Still() { lock (gate) { if (open != opener || down is not null) { return false; } CloseQuestions(turn); return true; } }
+            bool Still() { lock (gate) { if (given || open != opener || down is not null) { return false; } CloseQuestions(turn); return began = true; } }
             async Task Accepted()
             {
                 var answer = await client.RequestAsync(new("interrupt"), ClaudeJson.Default.ClaudeInterrupt, ct, Still);
@@ -362,9 +380,27 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
-                result = new(Outcome.CancelUnknown, turn, "outcome-unknown:" + e.GetType().Name, State: CancelUnknown);
-                // A write that failed may have left part of a line: nothing more is written, as after any failed write.
-                if (e is IOException) { lock (gate) { dropped = Broken(); } }
+                lock (gate)
+                {
+                    // Nothing was written (the caller stopped waiting for the line, or the wait failed): the turn's one cancel is not
+                    // spent, so it may be asked again (review, Dec 18: a token cancelled in the queue used it up for good).
+                    if (!began && down is not null) { given = true; result = new(Outcome.CancelUnknown, turn, down, State: CancelUnknown); } // as a cancel asked once down
+                    else if (!began)
+                    {
+                        given = true;
+                        if (cancels.GetValueOrDefault(turn) == attempt.Task) { cancels.Remove(turn); }
+                        result = new(Outcome.Refused, turn, "cancel:not-written", ProvenNoEffect: true);
+                    }
+                    else
+                    {
+                        result = new(Outcome.CancelUnknown, turn, "outcome-unknown:" + e.GetType().Name, State: CancelUnknown);
+                        // The line was going out. A caller that stops waiting, or an answer other than success, leaves a whole line
+                        // behind; anything else is the write failing, whatever it threw, and may have left part of one: nothing more
+                        // is written, as after any failed write (review, Dec 18: only an IOException took the adapter down, so the
+                        // questions were closed while it stayed up).
+                        if (e is not (OperationCanceledException or ClaudeException)) { dropped = Broken(); }
+                    }
+                }
             }
             foreach (var never in dropped) { Withdraw(never, "claude:write-failed"); }
             attempt.TrySetResult(result);
@@ -460,6 +496,8 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         ended[open.Uuid] = how; endedOrder.Enqueue(open.Uuid);
         if (endedOrder.Count > capacity && endedOrder.Dequeue() is var old) { ended.Remove(old); cancels.Remove(old); }
         CloseQuestions(open.Uuid); open = null;
+        // A question's id names its turn, so none of this turn's can be asked again, and its unshown requests ended with it.
+        retired.Clear(); unopened.Clear();
         turnEnd.TrySetResult(how);
     }
     // A can_use_tool request is one question, bound to the turn that is open (ours: with none open it is not opened, since nothing
@@ -467,47 +505,79 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     // the request id. An AskUserQuestion is opened only when it can be shown whole: one or more questions, each a text, the texts
     // distinct (the text is the key its answer is given under), options a list, each option a label, and for a question taking several
     // answers at least one option. Any other tool's request is a permission: one question, Allow or Deny, whose text is the tool's
-    // display name and the runtime's own description of the call. Nothing else of its input is shown here (no file contents, no
-    // command): the input is kept as written for a later slice to show. Anything that cannot be shown, or is past the cap, opens
-    // nothing and is left unanswered.
+    // display name and the runtime's own description of the call; what the call would do is its input, kept as written and handed on
+    // by Asked (C5) for whoever shows the question to show before offering Allow.
+    // A request that is NOT opened is never answered here either (nothing is allowed or denied without a person), so its turn waits on
+    // it. That must be seen (review, Dec 18: it left no trace, and the snapshot said Working): each such request raises one
+    // request-unopened:<why> event naming its turn and the id it would have had, never its content, and counts in the snapshot's
+    // Unshown until its turn ends or the runtime withdraws it. Why: it cannot be shown whole (malformed, or past a bound: it is not cut
+    // down to fit), it names no tool call, no turn of ours is open, the turn is at its cap, or it repeats one already closed.
     void OnRequested(ClaudeControlRequest r)
     {
-        var (p, asked) = (r.Request, new List<ClaudeAsked>());
-        if (r.Subtype != "can_use_tool" || Text(p, "tool_name") is not { Length: > 0 } name || Text(p, "tool_use_id") is not { Length: > 0 } tool) { return; }
-        if (Prop(p, "input") is not { ValueKind: JsonValueKind.Object } input) { return; }
-        if (name != "AskUserQuestion")
-        {
-            var shown = Text(p, "display_name") is { Length: > 0 } display ? display : name;
-            asked.Add(new(Text(p, "description") is { Length: > 0 } what ? $"{shown}: {what}" : shown, "Permission", AllowOrDeny, false));
-        }
-        foreach (var q in name != "AskUserQuestion" ? [] : Prop(input, "questions") is { ValueKind: JsonValueKind.Array } list ? list.EnumerateArray().ToArray() : [])
-        {
-            if (Text(q, "question") is not { Length: > 0 } text || asked.Any(a => a.Text == text) || Prop(q, "options") is not { ValueKind: JsonValueKind.Array } offered) { return; }
-            if (Prop(q, "multiSelect") is not { ValueKind: JsonValueKind.True or JsonValueKind.False or JsonValueKind.Undefined } several) { return; }
-            var options = new List<ClaudeOption>();
-            foreach (var o in offered.EnumerateArray())
-            {
-                if (Text(o, "label") is not { Length: > 0 } label) { return; }
-                options.Add(new(label, Text(o, "description") ?? ""));
-            }
-            if (several.ValueKind == JsonValueKind.True && options.Count == 0) { return; }
-            asked.Add(new(text, Text(q, "header") ?? "", options, several.ValueKind == JsonValueKind.True));
-        }
-        if (asked.Count == 0) { return; }
+        if (r.Subtype != "can_use_tool") { return; }
+        var (p, asked, why) = (r.Request, new List<ClaudeAsked>(), (string?)null);
+        string name = "", tool = ""; JsonElement input = default;
+        // Text that is not valid (a lone surrogate escape) throws as it is read: not shown whole, and the read of the stream goes on.
+        try { why = Shown(); }
+        catch (InvalidOperationException) { why = NotShownWhole; }
         lock (gate)
         {
-            if (down is not null || open is null) { return; }
-            var qid = new Guid(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"{RuntimeEpoch:N}|{sessionId}|{open.Uuid}|{r.RequestId}")).AsSpan(0, 16));
-            if (questions.ContainsKey(qid) || retired.Contains(qid) || questions.Count + retired.Count >= capacity) { return; }
+            if (down is not null) { return; }
+            var qid = new Guid(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"{RuntimeEpoch:N}|{sessionId}|{open?.Uuid}|{r.RequestId}")).AsSpan(0, 16));
+            if (open is null) { Emit("request-unopened:" + NoTurn, null, null, qid); return; }
+            if (questions.ContainsKey(qid)) { return; } // already open
+            why ??= retired.Contains(qid) ? Repeat : questions.Count + retired.Count >= capacity ? AtCapacity : null;
+            if (why is not null)
+            {
+                if (unopened.ContainsKey(r.RequestId)) { return; } // already said
+                if (unopened.Count < capacity) { unopened[r.RequestId] = qid; }
+                Emit("request-unopened:" + why, null, null, qid, turn: open.Uuid);
+                return;
+            }
+            unopened.Remove(r.RequestId);
             questions[qid] = new(open.Uuid, new(qid, r.RequestId, tool, name, asked, name != "AskUserQuestion" ? input.GetRawText() : null), input);
             Emit("question", open, null, qid);
         }
+
+        // Why this request cannot be shown whole, or null with name, tool, input and asked filled in.
+        string? Shown()
+        {
+            if (Text(p, "tool_use_id") is not { } id || string.IsNullOrWhiteSpace(id)) { return NoToolUseId; }
+            if (Text(p, "tool_name") is not { Length: > 0 } tooled || Prop(p, "input") is not { ValueKind: JsonValueKind.Object } given) { return NotShownWhole; }
+            (name, tool, input) = (tooled, id, given);
+            // The input goes back in the answer as written, on one line, so one holding a raw line break cannot be answered.
+            if (given.GetRawText() is var raw && (raw.Length > MaxRequestInputChars || raw.AsSpan().IndexOfAny('\r', '\n') >= 0)) { return NotShownWhole; }
+            if (name != "AskUserQuestion")
+            {
+                var shown = Text(p, "display_name") is { Length: > 0 } display ? display : name;
+                asked.Add(new(Text(p, "description") is { Length: > 0 } what ? $"{shown}: {what}" : shown, "Permission", AllowOrDeny, false));
+                return asked[0].Text.Length > MaxTextChars ? NotShownWhole : null;
+            }
+            if (Prop(given, "questions") is not { ValueKind: JsonValueKind.Array } list || list.GetArrayLength() is 0 or > MaxQuestions) { return NotShownWhole; }
+            foreach (var q in list.EnumerateArray())
+            {
+                if (Text(q, "question") is not { Length: > 0 and <= MaxTextChars } text || asked.Any(a => a.Text == text)) { return NotShownWhole; }
+                if (Prop(q, "options") is not { ValueKind: JsonValueKind.Array } offered || offered.GetArrayLength() > MaxOptions) { return NotShownWhole; }
+                if (Prop(q, "multiSelect") is not { ValueKind: JsonValueKind.True or JsonValueKind.False or JsonValueKind.Undefined } several) { return NotShownWhole; }
+                var options = new List<ClaudeOption>();
+                foreach (var o in offered.EnumerateArray())
+                {
+                    if (Text(o, "label") is not { Length: > 0 and <= MaxTextChars } label || (Text(o, "description") ?? "") is not { Length: <= MaxTextChars } says) { return NotShownWhole; }
+                    options.Add(new(label, says));
+                }
+                if (several.ValueKind == JsonValueKind.True && options.Count == 0 || (Text(q, "header") ?? "") is not { Length: <= MaxTextChars } header) { return NotShownWhole; }
+                asked.Add(new(text, header, options, several.ValueKind == JsonValueKind.True));
+            }
+            return null;
+        }
     }
-    // The runtime withdrew its request: that question is closed for good. A request id that is not an open question's is ignored.
+    // The runtime withdrew its request: that question is closed for good, and a request that was never opened is no longer waited on
+    // (request-closed). A request id that is neither is ignored.
     void OnWithdrawn(string requestId)
     {
         lock (gate)
         {
+            if (unopened.Remove(requestId, out var never)) { Emit("request-closed", null, null, never, turn: open?.Uuid); }
             if (questions.Values.FirstOrDefault(q => q.Question.RequestId == requestId) is { } gone) { Close(gone); }
             if (resolving.TryGetValue(requestId, out var claimed)) { claimed.Gone = true; if (claimed.Written) { resolving.Remove(requestId); } }
         }
@@ -516,13 +586,14 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     void CloseQuestions(string? turn)
     {
         foreach (var q in questions.Values.Where(q => turn is null || q.Turn == turn).ToArray()) { Close(q); }
+        if (turn is null) { unopened.Clear(); } // down or gone: nothing waits on the runtime any more
         // An answer not yet written must not be now; one written and still unresolved will see no tool result after its turn.
         foreach (var (request, a) in resolving.Where(r => turn is null || r.Value.Turn == turn).ToArray()) { a.Gone = true; if (a.Written) { resolving.Remove(request); } }
     }
     void Close(Pending q)
     {
         questions.Remove(q.Question.Id); retired.Add(q.Question.Id);
-        Emit("question-closed", null, null, q.Question.Id);
+        Emit("question-closed", null, null, q.Question.Id, turn: q.Turn);
     }
     static JsonElement Prop(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) ? v : default;
     static string? Text(JsonElement e, string name) => Prop(e, name) is { ValueKind: JsonValueKind.String } v ? v.GetString() : null;
@@ -545,7 +616,8 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => runtimeEpoch != RuntimeEpoch ? throw new InvalidOperationException("stale:runtime-epoch") : Resume();
     Task Resume() { lock (gate) { quiesced = false; } return PumpAsync(); }
     // §6: ended needs keeper-observed process exit; a closed stream alone is unknown.
-    public void ProcessExited() { lock (gate) { Emit("ended", null, null); } }
+    // Nothing can answer a question of a process that is gone, so they close here as for a closed stream (once: a closed one is gone).
+    public void ProcessExited() { lock (gate) { Emit("ended", null, null); CloseQuestions(null); } }
     void OnClosed() => Down("transport-closed");
     // A runtime that starts a turn of this session without declaring msg_lifecycle_v1 will never name our messages, so nothing could be
     // admitted or settled: the adapter goes down as for a closed stream, once. The check is here, not at the handshake, because this
@@ -564,7 +636,8 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             (down, dropped) = (down ?? "claude:" + why, [.. held]);
             unsettled = [.. ops.Values.Where(o => !o.Now.Settled && !held.Contains(o))];
             foreach (var op in unsettled) { op.Now.Reconciling = true; }
-            Emit("unknown", open, null);
+            // Once: the stream closing after the adapter already went down this way (no msg_lifecycle_v1) says nothing new.
+            if (!wentDown) { wentDown = true; Emit("unknown", open, null); }
             turnEnd.TrySetResult(null); // no turn end will come: a cancel waiting on it settles cancel-unknown
             CloseQuestions(null);
         }
@@ -576,9 +649,10 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         lock (gate) { if (!held.Remove(op)) { return; } ops.Remove(op.Key.Id); op.Payload = null; }
         op.Admission.TrySetResult(new(Outcome.Refused, Reason: reason, ProvenNoEffect: true));
     }
-    void Emit(string kind, Op? op, ReceiptState? state, Guid? question = null, Guid? answer = null)
+    // turn: for an event about a question, whose turn is not an operation's: every question event names the turn it was asked in.
+    void Emit(string kind, Op? op, ReceiptState? state, Guid? question = null, Guid? answer = null, string? turn = null)
     {
-        log.Add(new(++cursor, kind, answer ?? op?.Key.Id, op?.Now.Turn, question, state));
+        log.Add(new(++cursor, kind, answer ?? op?.Key.Id, op?.Now.Turn ?? turn, question, state));
         if (log.Count > capacity) { log.RemoveAt(0); }
         Interlocked.Exchange(ref changed, new(TaskCreationOptions.RunContinuationsAsynchronously)).SetResult();
     }

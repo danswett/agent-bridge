@@ -1,0 +1,217 @@
+using System.Security.Cryptography;
+using System.Text;
+using AgentBridge.Inbox.Adapters.Claude;
+using AgentBridge.Inbox.Contract;
+using Xunit;
+using static ClaudeClientTests;
+using static ClaudeQuestionTests;
+using S = AgentBridge.Inbox.Contract.ReceiptState;
+
+// C6: what the independent reads of the Claude stack found (Dec 18), each pinned against the in-memory peer. Never a live runtime.
+public sealed class ClaudeReviewFixTests
+{
+    const string Interrupt = "\"subtype\":\"interrupt\"", Free = """[{"question":"TEXT","options":[]}]""";
+    readonly FakeClaude claude = new();
+    ClaudeStreamJsonAdapter adapter;
+    public ClaudeReviewFixTests() => adapter = new(new ClaudeClient(claude), Session);
+    static Envelope Mail(string text, Verb verb = Verb.Append, Guid? question = null) => Encoding.UTF8.GetBytes(text) is var bytes ? Envelope.Create(new(1, Guid.NewGuid(), "acct",
+        new("ls", AddressMode.SuccessorAllowed, null), Guid.Empty, 1, 1, verb, MessageClass.Normal, Schedule.NextTurn, null, null, question, "text/plain", bytes.Length,
+        Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null)) : null!;
+    async Task<RuntimeSnapshot> Now() { await claude.Handled(); return (await adapter.NegotiateAsync(default).WaitAsync(Within)).Snapshot; }
+    // Every event recorded so far, once what was said has been handled.
+    Task<List<(string Kind, string? Turn, Guid? Question, Guid? Op)>> Events() => Events(adapter, claude);
+    static async Task<List<(string Kind, string? Turn, Guid? Question, Guid? Op)>> Events(ClaudeStreamJsonAdapter from, FakeClaude peer)
+    {
+        await peer.Handled();
+        var (all, stop) = (new List<(string, string?, Guid?, Guid?)>(), new CancellationTokenSource(250));
+        try { await foreach (var e in from.SubscribeAsync(0, stop.Token)) { all.Add((e.Kind, e.TurnId, e.QuestionId, e.OperationId)); } }
+        catch (OperationCanceledException) { }
+        return all;
+    }
+    Task<AdapterResult> Cancel(string turn, CancellationToken ct = default) => adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, turn, 0, CancelScope.Turn, ct);
+
+    [Fact]
+    public async Task Questions_past_the_cap_over_many_turns_all_open_and_one_repeated_in_its_turn_does_not_reopen()
+    {
+        adapter = new(new ClaudeClient(claude), Session, capacity: 3);
+        for (var n = 0; n < 8; n++)
+        {
+            var turn = await InATurn(adapter, claude, "turn " + n);
+            claude.Say(Ask(Free.Replace("TEXT", "Q" + n), request: "request-" + n));
+            var id = Assert.Single((await Now()).OpenQuestions);
+            if (n == 7)
+            {
+                // Withdrawn, then asked again under the same id in the same turn: it stays closed, and that is said.
+                claude.Say("""{"type":"control_cancel_request","request_id":"request-7"}""");
+                claude.Say(Ask(Free.Replace("TEXT", "Q7"), request: "request-7"));
+                Assert.Equal((0, 1), (await Now() is var s ? (s.OpenQuestions.Count, s.Unshown) : default));
+                Assert.Contains(("request-unopened:repeat", turn, (Guid?)id, (Guid?)null), await Events());
+            }
+            claude.Result("success", [turn]);
+            Assert.Equal((null, 0, 0), (await Now() is var after ? (after.TurnId, after.OpenQuestions.Count, after.Unshown) : default));
+        }
+    }
+
+    [Fact]
+    public async Task A_request_that_is_not_opened_is_said_once_without_its_content_and_counted_until_its_turn_ends_or_it_is_withdrawn()
+    {
+        var negotiate = adapter.NegotiateAsync(default);
+        claude.Answer(await claude.Next());
+        await negotiate.WaitAsync(Within);
+        claude.Say(Ask(Colour, request: "outside")); // no turn of ours is open
+        Assert.Equal(("request-unopened:no-turn", null, 0), ((await Events()).Last() is var e ? (e.Kind, e.Turn, (await Now()).Unshown) : default));
+        var turn = await InATurn(adapter, claude);
+        claude.Say(Ask(Colour, request: "blank", tool: "  "));
+        claude.Say(Ask(Colour, request: "blank", tool: "  ")); // said once
+        claude.Say(Ask(Colour, request: "no-name", name: ""));
+        claude.Say(CanUseWrite.Replace("""{"file_path":"C:\\work\\note.txt","content":"hi"}""", "\"note.txt\"").Replace("66666666-6666-4666-8666-666666666666", "no-input"));
+        claude.Say(Ask("""[{"question":"Which colour?","options":"Red"}]""", request: "malformed"));
+        claude.Say(Ask("""[{"question":"Bad \ud800 text","options":[]}]""", request: "not-text"));
+        var waiting = await Now();
+        Assert.Equal((turn, 0, 5), (waiting.TurnId, waiting.OpenQuestions.Count, waiting.Unshown));
+        var said = (await Events()).Where(x => x.Kind.StartsWith("request-", StringComparison.Ordinal)).Skip(1).ToList();
+        Assert.Equal(["request-unopened:no-tool-use-id", "request-unopened:not-shown-whole", "request-unopened:not-shown-whole", "request-unopened:not-shown-whole", "request-unopened:not-shown-whole"], said.Select(x => x.Kind));
+        // Each names its turn and an id of its own, and no operation: nothing of what was asked is in the event.
+        Assert.All(said, x => Assert.Equal((turn, null, true), (x.Turn, x.Op, x.Question is { } q && adapter.Question(q) is null && ((IQuestionSource)adapter).Asked(q) is null)));
+        Assert.Equal(5, said.Select(x => x.Question).Distinct().Count());
+        claude.Say("""{"type":"control_cancel_request","request_id":"malformed"}""");
+        Assert.Equal((4, ("request-closed", (string?)turn)), ((await Now()).Unshown, (await Events()).Select(x => (x.Kind, x.Turn)).Last()));
+        claude.Result("success", [turn]);
+        Assert.Equal(0, (await Now()).Unshown);
+        Assert.True(await claude.Silent() && claude.Written.Count == 2); // initialize and the one message: nothing was answered
+    }
+
+    [Theory] // A request past a bound is not shown whole: it is never cut down to fit.
+    [InlineData("questions")]
+    [InlineData("options")]
+    [InlineData("text")]
+    [InlineData("label")]
+    [InlineData("input")]
+    [InlineData("at-capacity")]
+    public async Task A_request_past_a_bound_or_the_turns_cap_opens_nothing_and_says_why(string what)
+    {
+        if (what == "at-capacity") { adapter = new(new ClaudeClient(claude), Session, capacity: 2); }
+        var turn = await InATurn(adapter, claude);
+        var one = """{"question":"TEXT","options":[]}""";
+        var many = string.Join(",", Enumerable.Range(0, ClaudeStreamJsonAdapter.MaxQuestions + 1).Select(i => one.Replace("TEXT", "Q" + i)));
+        var options = string.Join(",", Enumerable.Range(0, ClaudeStreamJsonAdapter.MaxOptions + 1).Select(i => $$"""{"label":"L{{i}}"}"""));
+        var long_ = new string('x', ClaudeStreamJsonAdapter.MaxTextChars + 1);
+        if (what == "at-capacity") { claude.Say(Ask(Free.Replace("TEXT", "A"), request: "a")); claude.Say(Ask(Free.Replace("TEXT", "B"), request: "b")); }
+        claude.Say(what switch
+        {
+            "questions" => Ask($"[{many}]"),
+            "options" => Ask($$"""[{"question":"Which?","options":[{{options}}]}]"""),
+            "text" => Ask($"[{one.Replace("TEXT", long_)}]"),
+            "label" => Ask($$"""[{"question":"Which?","options":[{"label":"{{long_}}"}]}]"""),
+            "input" => CanUseWrite.Replace("\"content\":\"hi\"", $"\"content\":\"{new string('x', ClaudeStreamJsonAdapter.MaxRequestInputChars)}\""),
+            _ => Ask(Free.Replace("TEXT", "C"), request: "c"),
+        });
+        var s = await Now();
+        Assert.Equal((what == "at-capacity" ? 2 : 0, 1), (s.OpenQuestions.Count, s.Unshown));
+        Assert.Equal(("request-unopened:" + (what == "at-capacity" ? ClaudeStreamJsonAdapter.AtCapacity : ClaudeStreamJsonAdapter.NotShownWhole), (string?)turn),
+            (await Events()).Select(x => (x.Kind, x.Turn)).Last());
+    }
+    [Fact] // At a bound, not past it: still whole.
+    public async Task A_request_exactly_at_the_bounds_is_opened()
+    {
+        await InATurn(adapter, claude);
+        var options = string.Join(",", Enumerable.Range(0, ClaudeStreamJsonAdapter.MaxOptions).Select(i => $$"""{"label":"L{{i}}"}"""));
+        var each = $$"""{"question":"TEXT","options":[{{options}}]}""";
+        claude.Say(Ask("[" + string.Join(",", Enumerable.Range(0, ClaudeStreamJsonAdapter.MaxQuestions).Select(i => each.Replace("TEXT", i == 0 ? new string('q', ClaudeStreamJsonAdapter.MaxTextChars) : "Q" + i))) + "]"));
+        var s = await Now();
+        Assert.Equal((1, 0), (s.OpenQuestions.Count, s.Unshown));
+    }
+
+    [Fact]
+    public async Task A_cancel_that_stops_waiting_before_its_line_is_written_spends_nothing_and_the_turn_may_be_cancelled_again()
+    {
+        var turn = await InATurn(adapter, claude);
+        claude.Say(CanUseWrite);
+        Assert.Single((await Now()).OpenQuestions);
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        _ = adapter.SendAsync(Mail("behind"), default); // this write holds the line
+        for (var i = 0; i < 1000 && !claude.Holding; i++) { await Task.Delay(5); }
+        using var stop = new CancellationTokenSource();
+        var cancel = Cancel(turn, stop.Token);
+        stop.Cancel();
+        var refused = await cancel.WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, turn, "cancel:not-written", true), (refused.Outcome, refused.NativeId, refused.Reason, refused.ProvenNoEffect));
+        Assert.Single((await Now()).OpenQuestions); // the question was not closed: no interrupt went out
+        (claude.Hold, _) = (null, hold.TrySetResult());
+        Assert.DoesNotContain(Interrupt, await claude.Next());
+        var again = Cancel(turn);
+        Assert.Contains(Interrupt, await claude.Next()); // not the refused attempt's answer: a new interrupt, written once
+        Assert.False(again.IsCompleted);
+        Assert.Equal(1, claude.Written.Count(l => l.Contains(Interrupt)));
+    }
+
+    [Fact]
+    public async Task Any_failure_of_the_interrupts_write_takes_the_adapter_down_as_a_failed_send_does()
+    {
+        var turn = await InATurn(adapter, claude);
+        claude.Say(CanUseWrite);
+        Assert.Single((await Now()).OpenQuestions);
+        claude.FailWith = new InvalidOperationException("not an IOException");
+        var result = await Cancel(turn).WaitAsync(Within);
+        Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:InvalidOperationException", S.CancelUnknown), (result.Outcome, result.Reason, result.State));
+        claude.FailWith = null;
+        var later = await adapter.SendAsync(Mail("after"), default).WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, "claude:write-failed", true, 0), (later.Outcome, later.Reason, later.ProvenNoEffect, (await Now()).OpenQuestions.Count));
+    }
+
+    [Fact]
+    public async Task An_answer_whose_text_is_not_valid_is_refused_cleanly_and_the_question_stays_open()
+    {
+        await InATurn(adapter, claude);
+        claude.Say(Ask(Colour));
+        var id = Assert.Single((await Now()).OpenQuestions);
+        foreach (var payload in new[] { """{"Which colour?":"\ud800"}""", """{"\ud800":"Blue"}""" })
+        {
+            var bytes = Encoding.UTF8.GetBytes(payload);
+            var answer = Envelope.Create(new(1, Guid.NewGuid(), "acct", new("ls", AddressMode.Exact, Guid.NewGuid()), Guid.Empty, 1, 1, Verb.Answer, MessageClass.Normal, Schedule.NextTurn, "turn", 0, id,
+                "application/json", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "corr", null, null), new(OriginKind.Person, "pc", null));
+            var result = await adapter.AnswerAsync(id, answer, default).WaitAsync(Within);
+            Assert.Equal((Outcome.Refused, "answer:not-the-questions-answers", true), (result.Outcome, result.Reason, result.ProvenNoEffect));
+        }
+        Assert.Equal((id, true), (Assert.Single((await Now()).OpenQuestions), await claude.Silent() && claude.Written.Count == 2));
+    }
+
+    [Fact]
+    public async Task A_response_is_one_line_or_it_is_not_written()
+    {
+        var (raw, client) = (new FakeClaude(), (ClaudeClient?)null);
+        client = new ClaudeClient(raw);
+        foreach (var broken in new[] { "{\"a\":\n1}", "{\"a\":\r1}" }) { await Assert.ThrowsAsync<ArgumentException>(() => client.RespondAsync("r", broken, default)); }
+        Assert.True(await client.RespondAsync("r", "{\"a\":1}", default));
+        Assert.Equal("""{"type":"control_response","response":{"subtype":"success","request_id":"r","response":{"a":1}}}""", Assert.Single(raw.Written));
+        // And the adapter never has one to write: a request whose input holds a raw line break cannot be answered as written, so it is not opened.
+        await InATurn(adapter, claude);
+        claude.Say(CanUseWrite.Replace("\"content\":\"hi\"", "\"content\":\r\"hi\""));
+        Assert.Equal((0, 1), (await Now() is var s ? (s.OpenQuestions.Count, s.Unshown) : default));
+    }
+
+    [Fact]
+    public async Task A_process_that_exited_closes_its_open_questions_once_and_a_second_way_down_says_nothing_new()
+    {
+        var turn = await InATurn(adapter, claude);
+        claude.Say(CanUseWrite);
+        var id = Assert.Single((await Now()).OpenQuestions);
+        adapter.ProcessExited();
+        adapter.ProcessExited();
+        Assert.Empty((await Now()).OpenQuestions);
+        var events = await Events();
+        Assert.Equal([("ended", null), ("question-closed", turn), ("ended", null)], events.Where(e => e.Kind is "ended" or "question-closed").Select(e => (e.Kind, e.Turn)));
+        Assert.Equal((Guid?)id, events.Single(e => e.Kind == "question-closed").Question);
+        // Down for a turn that never declared msg_lifecycle_v1, and then the stream closes: one unknown event, as the contract says.
+        var other = new FakeClaude();
+        var peer = new ClaudeStreamJsonAdapter(new ClaudeClient(other), Session);
+        await InATurn(peer, other);
+        other.TurnInit("""["interrupt_receipt_v1"]""");
+        await other.Handled();
+        Assert.Single(await Events(peer, other), x => x.Kind == "unknown");
+        other.Close();
+        await Task.Delay(200);
+        Assert.Single(await Events(peer, other), x => x.Kind == "unknown");
+    }
+}
