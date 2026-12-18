@@ -15,15 +15,30 @@ public sealed class CodexUserInputQuestionTests
     sealed class FakeServer : IAcpLines
     {
         readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
-        public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
+        int said, asked;
+        public async ValueTask<string?> ReadLineAsync(CancellationToken ct)
+        {
+            Interlocked.Increment(ref asked);
+            return await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
+        }
+        // The client reads a line, handles it where it stands, then asks for the next: one more ask than lines said means every
+        // line said so far has been handled. A fixed 60 ms pause stood here and lost to a loaded runner (two questions still open
+        // when one had been settled, on #8152's run).
+        public async Task Handled()
+        {
+            for (var until = DateTime.UtcNow.AddSeconds(5); Volatile.Read(ref asked) <= Volatile.Read(ref said); await Task.Delay(5))
+            {
+                if (DateTime.UtcNow > until) { throw new TimeoutException($"the client handled {Volatile.Read(ref asked) - 1} of the {Volatile.Read(ref said)} lines said within 5 s"); }
+            }
+        }
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); }
             await fromClient.Writer.WriteAsync(line, ct);
         }
         public async Task<JsonElement> Next() => JsonDocument.Parse(await fromClient.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5))).RootElement;
-        public async Task<bool> Silent() { await Task.Delay(50); return !fromClient.Reader.TryPeek(out _); }
-        public void Say(string json) => toClient.Writer.TryWrite(json);
+        public async Task<bool> Silent() { await Handled(); await Task.Delay(50); return !fromClient.Reader.TryPeek(out _); }
+        public void Say(string json) { Interlocked.Increment(ref said); toClient.Writer.TryWrite(json); }
         public void Reply(JsonElement request, string result) => Say($$"""{"id":{{request.GetProperty("id").GetInt64()}},"result":""" + result + "}");
         public void Completed(string turn, string status) => Say("""{"method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"TURN","status":"STATUS"}}}""".Replace("TURN", turn).Replace("STATUS", status));
         public void Close() => toClient.Writer.Complete();
@@ -52,7 +67,17 @@ public sealed class CodexUserInputQuestionTests
     void Ask(string id = "7", string turn = "turn_1", string thread = "thr_1", string questions = "[" + Size + "]") =>
         server.Say("""{"id":ID,"method":"item/tool/requestUserInput","params":{"threadId":"THREAD","turnId":"TURN","itemId":"item_9","isBlocking":true,"questions":QUESTIONS}}"""
             .Replace("ID", id).Replace("THREAD", thread).Replace("TURN", turn).Replace("QUESTIONS", questions));
-    async Task<IReadOnlySet<Guid>> Open() { await Task.Delay(60); return (await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions; }
+    // What is open once the client has handled everything the server has said.
+    async Task<IReadOnlySet<Guid>> Open() { await server.Handled(); return (await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions; }
+    // A closed stream says no line, so there is nothing to count: wait for the count itself, and return what is there at the end.
+    async Task<IReadOnlySet<Guid>> OpenWhen(int count)
+    {
+        for (var until = DateTime.UtcNow.AddSeconds(5); ; await Task.Delay(5))
+        {
+            var open = (await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions;
+            if (open.Count == count || DateTime.UtcNow > until) { return open; }
+        }
+    }
     Task<List<RuntimeEvent>> Events(int count) => adapter.SubscribeAsync(0, default).Take(count).ToListAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
     [Fact]
@@ -188,6 +213,6 @@ public sealed class CodexUserInputQuestionTests
         Ask();
         Assert.Single(await Open());
         server.Close();
-        Assert.Empty(await Open());
+        Assert.Empty(await OpenWhen(0));
     }
 }
