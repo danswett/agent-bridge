@@ -176,6 +176,56 @@ public sealed class CallerGuardTests
     }
 
     [Fact]
+    public void After_a_slot_switch_the_app_of_the_active_slot_is_the_app_and_others_are_not()
+    {
+        const string Slot = @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.2-ab\AgentBridge.exe";
+        string? active = Slot;
+        var guard = new CallerGuard(() => [], App, activeApp: () => active);
+        PeerProcess[] desktop = [P(4, @"C:\Windows\explorer.exe")];
+
+        Assert.Equal(CallerKind.App, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
+        Assert.Equal(CallerKind.App, guard.Classify([P(10, App, 5), .. desktop]).Kind);
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.1-cd\AgentBridge.exe", 5), .. desktop]).Kind);
+        active = null;
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
+    }
+
+    [Fact]
+    public void The_active_entry_is_the_app_of_the_slot_the_pointer_names_from_either_payload()
+    {
+        var root = Directory.CreateTempSubdirectory("ab-slot-").FullName;
+        try
+        {
+            string Pointer(string relative) => $$"""{"Current":{"Slot":{"RelativePath":{{System.Text.Json.JsonSerializer.Serialize(relative)}},"Version":"0.1.2"},"Package":"packages/p"},"Previous":null,"Generation":1}""";
+            var current = Directory.CreateDirectory(Path.Combine(root, "current")).FullName;
+            var slot = Directory.CreateDirectory(Path.Combine(root, "slots", "0.1.2-ab")).FullName;
+            var app = Path.Combine(slot, CallerGuard.AppExecutable);
+            File.WriteAllText(app, "");
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), Pointer(@"slots\0.1.2-ab"));
+
+            // Not an installation without Update.exe.
+            Assert.Null(SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
+            File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+            Assert.Equal(app, SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
+            Assert.Equal(app, SlotLayout.ActiveEntry(slot + Path.DirectorySeparatorChar, CallerGuard.AppExecutable));
+            // A folder that is not a payload of the installation.
+            Assert.Null(SlotLayout.ActiveEntry(root, CallerGuard.AppExecutable));
+            foreach (var bad in new[] { @"slots\..", @"slots\0.1.2-ab\x", @"current", @"..\slots\0.1.2-ab", @"slots\" })
+            {
+                File.WriteAllText(Path.Combine(root, "active-slot.json"), Pointer(bad));
+                Assert.Null(SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
+            }
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), "{not json");
+            Assert.Null(SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), Pointer(@"slots\0.1.3-missing"));
+            Assert.Null(SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
+            File.Delete(Path.Combine(root, "active-slot.json"));
+            Assert.Null(SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
     public void The_app_the_guard_lets_manage_the_host_is_the_executable_the_app_ships_as()
     {
         var root = AppContext.BaseDirectory;
