@@ -1565,7 +1565,7 @@ only as many shards as the no-checkout `runner-pool` job saw idle; the rest run 
 ([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
 set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. `AB_CI_PR_STATIC_SHARDS` does the same for
 every pull request (same-repository, not `fixes-main`: listed Windows shards to `ab-ci-pr`, the rest hosted). With `AB_CI_MAIN_SPILL_AHEAD`,
-a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. Fork PRs use hosted runners for all shards.
+a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. With `AB_CI_MAIN_LANES` set to `2` or `3`, first-attempt main pushes share that many concurrency groups by the last digit of the run number, so GitHub keeps one run going and the newest waiting in each and drops superseded waiting runs without any runner; `main-spill` is off while it is set ([ci-runners.md](../docs/design/ci-runners.md), "Main's lanes"). Fork PRs use hosted runners for all shards.
 With `AB_CI_MAIN_LINUX=true`, a push to main (and nothing else) runs its light jobs and its listed Ubuntu shards (never `coalesce`, whose token can write) on
 `ab-ci-linux` whatever `AB_CI_LINUX_PRODUCT` says ([ci-runners.md](../docs/design/ci-runners.md#mains-linux-jobs-on-ab-ci-linux-ab_ci_main_linux)).
 Only with `AB_CI_LINUX_PRODUCT=true` do Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that

@@ -4583,6 +4583,16 @@ public partial class MergeRuleTests
                     Assert.Equal(")", tokens[position++]);
                     return text is string s && s.StartsWith(prefix, StringComparison.OrdinalIgnoreCase);
                 }
+                if (token == "endsWith")
+                {
+                    // GitHub's endsWith casts both to strings and ignores case.
+                    Assert.Equal("(", tokens[position++]);
+                    var text = Or();
+                    Assert.Equal(",", tokens[position++]);
+                    var suffix = Assert.IsType<string>(Or());
+                    Assert.Equal(")", tokens[position++]);
+                    return Convert.ToString(text, System.Globalization.CultureInfo.InvariantCulture) is { } s && s.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
+                }
                 if (token is "always" or "cancelled" or "failure")
                 {
                     Assert.Equal("(", tokens[position++]);
