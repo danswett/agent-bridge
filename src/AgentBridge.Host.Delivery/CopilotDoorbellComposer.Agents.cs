@@ -74,14 +74,17 @@ internal sealed partial class CopilotDoorbellComposer
     InjectionResult? AgentSubmit(string session, SessionProcess p, AgentKind agent, string text, Func<bool> enter, bool recovery)
     {
         var started = Stopwatch.GetTimestamp();
-        IReadOnlyList<string>? rows; Composer? found;
-        while ((rows = ReadRows(p.Id)) is not null && (found = AgentFind(agent, rows, rows.Count, text)) is not null && !recovery
-            && (found.Empty || found.Begins(text)) && Stopwatch.GetElapsedTime(started) < Redraw) { Thread.Sleep(50); }
-        if (rows is null || AgentFind(agent, rows, rows.Count, text) is not { } box) { return recovery ? Lost : Unheld; }
+        ConsoleScreen? screen; IReadOnlyList<string>? rows; Composer? found;
+        // #8328 review: read with the cursor, as AgentReady did. Without it Claude's `Try "..."` hint, still on screen until the paste
+        // is drawn, read as someone's words: the wait ended on the first read, no Enter followed and the box was left holding the ring.
+        // A blank box whose cursor has already moved is waited out the same way; neither is ever taken for the words.
+        while ((rows = (screen = ReadScreen(p.Id))?.Rows) is not null && (found = AgentFind(agent, rows, rows.Count, text, screen!.Cursor)) is not null && !recovery
+            && (found.Empty || found.Content.Length == 0 || found.Begins(text)) && Stopwatch.GetElapsedTime(started) < Redraw) { Thread.Sleep(50); }
+        if (rows is null || AgentFind(agent, rows, rows.Count, text, screen!.Cursor) is not { } box) { return recovery ? Lost : Unheld; }
         if (box.Empty || !box.Holds(text)) { return box.Begins(text) ? Unheld : Lost; }
         if (!ReplyService.AgentExact(agent, box, text)) { return Unheld; }
         var pinned = box.ForHandoff(agent, rows, requireIdle: true);
-        if (pinned.Checks!.Any(c => !c.Passes(rows))) { return Unheld; }
+        if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor))) { return Unheld; }
         return Inject(p.Id, new KeySend("", SubmitKey.Enter, 0, 0, pinned.Rows, pinned.Checks), AgentHeld(session, p, enter, paste: false));
     }
 
