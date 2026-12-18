@@ -231,10 +231,10 @@ host also asks *which* process each request comes from, op by op:
 
 | The caller | How the host tells | May |
 |---|---|---|
-| **Inside an agent session** | The connecting process, or any process it descends from, is a live session's own process (by id and start time, so a reused id does not count), one a launch started, any agent CLI found running (Copilot, Claude, Codex, including under Node or Bun), or an executable named `copilot`, `claude`, `codex` or `agency` | Read: `hello` (offering only `sessions.read` and `usage`), `sessions.list`, `session.get`, `sessions.subscribe`, `usage.*`, `launch.options`, `load.get` (the four figures only, [v1-machine-load.md](v1-machine-load.md#the-local-pipes-load)), `host.status`, `host.subscribe`, `host.roster.stats`. Everything else is refused: `refused: this connection is from pid 4120, inside the copilot session 1a2b3c4d (pid 3112); …`. That includes `session.history` (`…; reading a session's history is for the person, from the app or a phone`, [v1-history.md](v1-history.md#security-and-authorization)) and `sessions.focus` (`…; telling the host the person is using the app is for the person, from the app or a phone`): a device in use holds back the person's pushes ([v1-sessions.md](v1-sessions.md#while-the-person-uses-a-device-1190)) |
+| **Inside an agent session** | The connecting process, or any process it descends from, is a live session's own process (by id and start time, so a reused id does not count), one a launch started, any agent CLI found running (Copilot, Claude, Codex, including under Node or Bun), or an executable named `copilot`, `claude`, `codex` or `agency` | Read: `hello` (offering only `sessions.read` and `usage`), `sessions.list`, `session.get`, `sessions.subscribe`, `usage.*`, `launch.options`, `load.get` (the four figures only, [v1-machine-load.md](v1-machine-load.md#the-local-pipes-load)), `load.read` (a machine's whole load record, [v1-machine-load.md](v1-machine-load.md#loadread-the-users-agents-read_machine_load)), `host.status`, `host.subscribe`, `host.roster.stats`. Everything else is refused: `refused: this connection is from pid 4120, inside the copilot session 1a2b3c4d (pid 3112); …`. That includes `session.history` (`…; reading a session's history is for the person, from the app or a phone`, [v1-history.md](v1-history.md#security-and-authorization)) and `sessions.focus` (`…; telling the host the person is using the app is for the person, from the app or a phone`): a device in use holds back the person's pushes ([v1-sessions.md](v1-sessions.md#while-the-person-uses-a-device-1190)) |
 | **The app** | Not inside an agent session, its whole ancestry read, and its executable is `AgentBridge.exe` (the app) in the host's own folder, which is how the app ships | Everything, `host.manage` included; the script credential ops (`scripts.add`, `scripts.revoke`, `scripts.grant-fleet`, `scripts.revoke-fleet`, `scripts.list`, `scripts.confirm`) only with the confirmation `scripts.confirm` issued on this connection (below) |
 | **The host's command line** | Not inside an agent session, its whole ancestry read, and its executable is this host's own (`agent-bridge-host`, as `migrate` and `rollback` run it) | What anything else may, `session.launch`, `session.rename`, `session.title`, `agent.adopt`, `agent.revoke`, `scripts.list` (read only; it no longer changes script credentials), and `host.restart`, which a migration and a rollback need to hand the hook spool over and back ([migration.md](../migration.md)). Nothing else the app may |
-| **Anything else of the user's** | Neither, a process that could not be traced, or one whose ancestry could be read only in part (an agent may be above what was read) | The sessions ops as before except `session.rename`, `session.title` and `session.launch`; `load.get` (the four figures only); `host.status`, `host.subscribe` and `host.roster.stats`; not the other management ops (`only the Slipgates app beside this host may stop, restart, sign in, change settings or read the relay account`) |
+| **Anything else of the user's** | Neither, a process that could not be traced, or one whose ancestry could be read only in part (an agent may be above what was read) | The sessions ops as before except `session.rename`, `session.title` and `session.launch`; `load.get` (the four figures only); `load.read`; `host.status`, `host.subscribe` and `host.roster.stats`; not the other management ops (`only the Slipgates app beside this host may stop, restart, sign in, change settings or read the relay account`) |
 
 The `host.agents.fleetRoleLaunch` read exception above also applies to a live
 session read credential; it never permits an agent to change settings.
@@ -292,7 +292,8 @@ agent in it, may call `host.restart`, `session.rename`, `session.title`, `agent.
 but no other app-only op. It is the same rail as the
 app's: the same ancestry check refuses it inside an agent session, and the commands themselves
 refuse first, with exit 4, before reading anything. A copy of the program elsewhere, or one whose
-ancestry is read only in part, is anything else of the user's. An agent that starts the program
+ancestry is read only in part, is anything else of the user's; so is the runtime copy session consoles
+and headless keepers run from ([host-launch.md](../host-launch.md)), which gains no app-only op. An agent that starts the program
 detached from itself gets past this as it could past the app's check; restarting is the only
 host-management op it gains.
 
@@ -683,7 +684,9 @@ The CLI `send` and MCP `send_to_agent_session` share a typed send operation.
 The CLI alone projects its result to the [four CLI outcomes and exits](../host-replies.md#native-send-outcomes).
 CLI `--priority normal|urgent` (legacy `--urgent` remains),
 `--reason`, `--expects-reply`, `--session-id` and `--role` correspond to MCP `priority`,
-`reason`, `expects_reply`, `session_id` and `role` (exactly one of `session_id` and `role`). MCP's optional `machine` is an exact
+`reason`, `expects_reply`, `session_id` and `role` (exactly one of `session_id` and `role`); CLI `--attach <path>` (repeatable,
+resolved to a full path) corresponds to MCP `attachments` and the pipe's `attachments` array of full paths, at most 10
+([attachments](agent-lite.md#attachments-additive-slice-s1-no-version-change)). MCP's optional `machine` is an exact
 device-id pin. UUID/short-id and reply-requested sends resolve and freshly
 recheck the target through `fleet.find`; legacy machine-plus-node sends stay direct.
 Both preserve `correlation`, `nothingSent`, `attention` and the request id.
@@ -832,7 +835,7 @@ How a headless keeper ([inbox-contract.md](inbox-contract.md) §6 and §7.6, lau
 ```
 
 No credential is asked for: the keeper's identity is the pipe client's process id and start time, read by the host from the pipe, never
-anything in the request. The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
+anything in the request or its executable's path (a keeper usually runs from the runtime copy outside the installation, [host-launch.md](../host-launch.md)). The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
 from the process the launch row already holds. `version` is the keeper protocol version; any other than the host's is refused
 `version` (Engineering's L5 condition 3: refused, never half-served). The reply is
 `{ "result": "registered", "account", "store", "copilot", "codex"? }` (the account id, the store root and the Copilot executable the keeper runs; `codex`, the Codex executable, only on a host that serves Codex keepers (X4), and a keeper launched to run Codex on a host that named none starts nothing; nothing
@@ -885,10 +888,13 @@ The host takes it only from the keeper registered for that request, identified b
 named that session and whose session is still inbox-owned. The reply is `{ "result": "recorded" }` or `{ "result": "refused", "reason",
 "message" }`. Reasons: `unavailable` (the headless path is not composed), `bad-argument` (exactly those five fields: UUIDs for request,
 question and epoch, a turn of 1 to 128 characters), `keeper-not-spawned` and `wrong-keeper`. The host keeps the latest report per session and
-question in memory only (at most 1024, the oldest evicted first; a report again replaces it) and never hears a question close: a late answer
-to one reaches the keeper, whose fence settles it stale. A failed report is tried again each second while the question is open, and a keeper
-that names its session again on a new connection (a host restart) reports every question still open there. The host's answer route for an
-inbox-owned session ([inbox-contract.md](inbox-contract.md), Copilot ACP adapter) needs the form's report. Windows only.
+question in memory only (at most 1024, the oldest evicted first; a report again replaces it) and never hears a question close. A failed
+report is tried again each second while the question is open, and a keeper that names its session again on a new connection (a host restart)
+reports every question still open there. `session.answer` to an inbox-owned session reads the report: it appends one Answer fenced on the
+reported epoch and turn and wakes the keeper ([inbox-contract.md](inbox-contract.md), Copilot ACP adapter), and a form not reported is busy
+(`inbox:question-not-open`). An answer to a question the session no longer shows is stale before anything is appended; one that crosses the
+form closing on the runtime is still appended, since the entry outlives the form, and the keeper's fence settles it `stale:question`. Windows
+only.
 
 ### `inbox.register` (#6156)
 
@@ -1016,6 +1022,7 @@ and `host.subscribe` are the app's alone ([above](#who-may-manage-the-host)).
 | `log` | Path of the host's log file |
 | `disk` | The profile's disk for fleet launches: `diskLow: ...` under 1 GiB free (the fleet grant and fleet launches are refused), `disk unknown` when free space cannot be read (launches still allowed), absent when fine (#2771). |
 | `senderCustody` | Cross-machine sends held in the sender outbox (#6809): `Sender outbox: N held (X MB), M unreadable`, with `; full, cross-machine sends are refused` once full. Absent when empty, off Windows, and on older hosts |
+| `inboxStore` | An inbox store fault for input ownership (#7788): the signed-in account's store cannot open (its ownership is read read-only and inbox delivery is unavailable), or a store cannot be read at all (every console session refuses typing). Absent when every store reads, and on older hosts |
 | `readOnly` | Why the host acts on nothing from other devices now (`delivery.readOnly`, or agent-ha-bridge running, G5); absent when it does. The app carries out no install a device asked for while it is set, and checks it again just before stopping the host |
 | `updateAsks` | Presses of Check and Install from the account's other devices waiting for the app (#51): `[{ request, kind: check \| install, by, at, now? }]`, `by` naming the device (`"pwa 1a2b3c4d"`). `now`, on an Install that is an Update now (#1159): `{ release, accept?, until }`, the release the person was shown, what they confirmed it may go over (`UpdateBusy`), and when the press's 15 minutes end. Absent when none. At most 8, each dropped once the app reports it taken or after ten minutes (an Update now's at `until`, if sooner). The pipe itself asks for no update: `update.*` is refused here, for the app included, which updates its own machine from Settings |
 | `devBox` | The Dev Box keep-awake ([host-config.md](../host-config.md#dev-box-keep-awake)), present only when this machine is a Microsoft Dev Box (the Dev Box agent is installed, its settings usable or not): `{ keepAwake, intervalMinutes, last?: { at, outcome, detail, alarming }, nextAt?, problem? }`. `keepAwake` is whether passes run now; `outcome` is `skipped`, `delayed`, `safe`, `no-action`, `blocked`, `failed`, `stood-back`, `busy` or `not-a-devbox`; `alarming` (`failed`, `blocked`, or `stood-back` with the scheduler unreadable) says the Dev Box may hibernate. `nextAt` while on. `problem`: why the agent's settings could not be used, so it cannot be kept awake |
@@ -1039,13 +1046,16 @@ cannot change it. Older hosts omit the view field; the app disables the toggle r
 sending an unsupported write.
 
 `host.settings` also accepts `agentMessagingScope: "same-person" | "off"`, writing the
-`agentMessaging.scope` key (docs/design/beta-messaging.md section 3). `HostSettingsView.agentMessagingScope`
+`agentMessaging.scope` key (docs/design/beta-messaging.md section 3). `"same-person"` also writes
+`agentMessaging.remote: "own-account"` (owner ruling Dec 12, 2026), which clears a recorded kill: the person's own turn-on,
+logged as `agent messaging remote set to own-account by the person in the app (was <value>)`. `HostSettingsView.agentMessagingScope`
 reports the effective scope in settings replies, `host.status` and subscription events: `off` also while a
-recorded kill (`lite-kill-epoch.json`) is in force without `agentMessaging.remote` set to `own-account`, with
-`agentMessagingOffBy: "kill"` saying so; `same-person` is refused then too. Unknown write values and an `agentMessaging` section that is not an object are
+recorded kill (`lite-kill-epoch.json`) is in force without `agentMessaging.remote` set to `own-account`. While messaging
+is off, `agentMessagingOffBy` says why the app's turn-on would be refused, by the same read-back the host makes before
+writing: `"kill"` when a held or unreadable kill record keeps it off, `"config"` when config.json has a problem that
+refuses the write. So the app's switch is disabled with the reason instead of flipping back. Unknown write values and an `agentMessaging` section that is not an object are
 refused before any part of the request is saved. The host checks that the proposed file reads back as
-requested, so `same-person` is refused while `agentMessaging.remote` is `"off"` (a kill keeps it off until
-a person turns that back on with `config set`). The scope is read afresh for each message, so no restart is
+requested. The scope is read afresh for each message, so no restart is
 needed or requested. Same local-App-only path: agents, the host CLI and relay callers cannot change it. Older
 hosts omit the view field; the app disables the control rather than sending an unsupported write. No value
 wider than `same-person` can be written.
@@ -1235,4 +1245,9 @@ and keeps running when it is not, or when the relay refuses it, so an app can si
 over the pipe. A sign-in made with `agent-bridge-host sign-in` while it runs is picked up
 within a few seconds. The relay of a sign-in made during the run is the one the host then
 uses, over `--relay` and `AGENT_BRIDGE_RELAY`, so a token only ever goes to the relay that
-issued it. `serve --local-only` never uses the relay.
+issued it; at start, the account is bound the same way to the relay saved with it (the one it
+last signed in to), over them, and a pipe sign-in that names no relay goes there too. They
+apply to a profile with no account, or one signed in before its relay was saved, and to
+`agent-bridge-host sign-in`. A refused token or proof (4001,
+4002) leaves the host refused, waiting for a sign-in, and trying the relay again after 2, 4,
+8 and 16 minutes, then every 30. `serve --local-only` never uses the relay.
