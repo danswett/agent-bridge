@@ -49,10 +49,9 @@ public sealed class ClaudeStreamJsonAdapterTests
     {
         var n = await Ready();
         Assert.Equal((true, false, Session, null), (n.Capabilities.Allows(Cap.Append) && n.Capabilities.Allows(Cap.NextTurn),
-            new[] { Cap.EffectTimeFencing, Cap.CancelTurn, Cap.CancelScope, Cap.Answer, Cap.AnswerResolution, Cap.KeyedIdempotence }.Any(n.Capabilities.Allows), adapter.SessionId, n.Snapshot.TurnId));
-        Assert.Equal(("claude:no-turn-on-the-wire", "deferred:claude-cancel", "deferred:claude-answers"), (n.Capabilities.Declared[Cap.EffectTimeFencing].Reason, n.Capabilities.Declared[Cap.CancelTurn].Reason, n.Capabilities.Declared[Cap.Answer].Reason));
-        foreach (var refused in new[] { await adapter.AnswerAsync(Guid.NewGuid(), Env("yes"), default).WaitAsync(Within),
-            await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, A, 0, CancelScope.Turn, default).WaitAsync(Within), await adapter.SendAsync(Env("", pad: 256 * 1024 + 1), default).WaitAsync(Within) })
+            new[] { Cap.EffectTimeFencing, Cap.CancelTurn, Cap.CancelScope, Cap.KeyedIdempotence }.Any(n.Capabilities.Allows), adapter.SessionId, n.Snapshot.TurnId));
+        Assert.Equal(("claude:no-turn-on-the-wire", "deferred:claude-cancel", "claude:can-use-tool-response"), (n.Capabilities.Declared[Cap.EffectTimeFencing].Reason, n.Capabilities.Declared[Cap.CancelTurn].Reason, n.Capabilities.Declared[Cap.Answer].Reason));
+        foreach (var refused in new[] { await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, A, 0, CancelScope.Turn, default).WaitAsync(Within), await adapter.SendAsync(Env("", pad: 256 * 1024 + 1), default).WaitAsync(Within) })
         {
             Assert.Equal((Outcome.Unsupported, true), (refused.Outcome, refused.ProvenNoEffect));
         }
@@ -246,9 +245,9 @@ public sealed class ClaudeStreamJsonAdapterTests
         adapter.ProcessExited();
         Assert.Equal("ended", (await next.WaitAsync(Within)).Kind);
     }
-    // The known gap: nothing answers the request, so a real turn would wait on it. Here the peer ends the turn anyway to show nothing broke.
+    // Nothing answers a request without a person, so a real turn would wait on it. Here the peer ends the turn anyway to show nothing broke.
     [Fact]
-    public async Task A_permission_request_and_lines_of_no_known_shape_are_left_unanswered_and_change_nothing()
+    public async Task A_permission_request_is_opened_and_left_unanswered_and_lines_of_no_known_shape_change_nothing()
     {
         await Ready();
         var a = await Admitted("ask");
@@ -259,7 +258,7 @@ public sealed class ClaudeStreamJsonAdapterTests
         await claude.Handled();
         Assert.True(await claude.Silent());
         claude.Result("success", [a.Uuid]);
-        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:success"], await Events(4));
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "question", "turn-end:success", "question-closed"], await Events(6));
         Assert.Equal((Outcome.Evidence, S.Processed, a.Uuid), await Query(a.Env));
     }
 }

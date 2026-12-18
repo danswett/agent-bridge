@@ -5,7 +5,7 @@ using AgentBridge.Inbox.Contract;
 using Xunit;
 using static ClaudeClientTests;
 
-// Questions (C3a) against the in-memory peer: the capture's AskUserQuestion request is opened, shown and closed. Never a live runtime.
+// Questions (C3) against the in-memory peer: the capture's can_use_tool requests are opened, shown and closed. Never a live runtime.
 public sealed class ClaudeQuestionTests
 {
     internal const string Colour = """[{"question":"Which colour?","header":"Colour","options":[{"label":"Red","description":"Choose red"},{"label":"Blue","description":"Choose blue"}],"multiSelect":false}]""";
@@ -49,10 +49,10 @@ public sealed class ClaudeQuestionTests
         Assert.Equal<ClaudeOption>([new("Red", "Choose red"), new("Blue", "Choose blue")], q.Questions[0].Options);
         var opened = await adapter.SubscribeAsync(3, default).FirstAsync().AsTask().WaitAsync(Within);
         Assert.Equal(("question", turn, id, true), (opened.Kind, opened.TurnId, opened.QuestionId, !adapter.SubscribeAsync(4, default).FirstAsync().AsTask().IsCompleted));
-        // Shown, not answered: nothing answers it in this slice, so nothing is written and Answer is still unsupported.
+        // Shown, and never answered without a person: nothing is written on the adapter's own account.
         var caps = (await adapter.NegotiateAsync(default).WaitAsync(Within)).Capabilities;
-        Assert.Equal((new(Support.Qualified, "claude:ask-user-question-only"), false, false), (caps.Declared[Cap.Questions], caps.Allows(Cap.Answer), caps.Allows(Cap.AnswerResolution)));
-        Assert.Equal(Outcome.Unsupported, (await adapter.AnswerAsync(id, null!, default).WaitAsync(Within)).Outcome);
+        Assert.Equal((new(Support.Qualified, "claude:can-use-tool-response"), new(Support.Qualified, "claude:can-use-tool-response"), new(Support.Qualified, "claude:tool-result-permission-decision")),
+            (caps.Declared[Cap.Questions], caps.Declared[Cap.Answer], caps.Declared[Cap.AnswerResolution]));
         Assert.True(await claude.Silent() && claude.Written.Count == 2);
     }
     [Fact]
@@ -93,7 +93,7 @@ public sealed class ClaudeQuestionTests
         Assert.True(await claude.Silent());
     }
     [Fact]
-    public async Task A_request_for_another_tool_or_without_its_tool_call_or_outside_a_turn_of_ours_opens_nothing()
+    public async Task A_request_without_its_tool_call_or_input_or_outside_a_turn_of_ours_opens_nothing_and_any_other_tools_request_is_a_permission_question()
     {
         var negotiate = adapter.NegotiateAsync(default);
         claude.Answer(await claude.Next());
@@ -101,14 +101,25 @@ public sealed class ClaudeQuestionTests
         claude.Say(Ask(Colour)); // no turn of ours is open: nothing here could ever close it
         Assert.Empty(await Open());
         await InATurn();
-        claude.Say(CanUseWrite); // a tool permission: not opened until the answers slice, and never answered for the person
-        claude.Say(Ask(Colour, name: "Write"));
         claude.Say(Ask(Colour, tool: ""));
         claude.Say(Ask(Colour).Replace("can_use_tool", "can_use_tool_v2"));
+        claude.Say(Ask(Colour, name: ""));
+        claude.Say(CanUseWrite.Replace("""{"file_path":"C:\\work\\note.txt","content":"hi"}""", "\"note.txt\"")); // no input to give back in an allow
         Assert.Empty(await Open());
         claude.Say(Ask("""[{"question":"A free one?","options":[]}]"""));
         Assert.Empty(adapter.Question(Assert.Single(await Open()))!.Questions[0].Options); // a question offering no options is still whole
-        Assert.True(await claude.Silent());
+        // A tool permission, as captured: one question, Allow or Deny, saying the tool and the runtime's own description of the call and
+        // nothing else of its input. A tool with no display name or description is shown by its name.
+        claude.Say(CanUseWrite);
+        claude.Say(Ask(Colour, request: "77777777-7777-4777-8777-777777777777", name: "Bash").Replace("\"display_name\":\"Bash\",", ""));
+        var asked = (await Open()).Select(adapter.Question).Where(q => q!.Tool != "AskUserQuestion").OrderBy(q => q!.Tool).ToList();
+        Assert.Equal([("Bash", "Bash", "toolu_01"), ("Write", "Write: note.txt", "toolu_02")], asked.Select(q => (q!.Tool, q.Questions.Single().Text, q.ToolUseId)));
+        Assert.All(asked, q => Assert.Equal(("Allow,Deny", "Permission", false), (string.Join(",", q!.Questions[0].Options.Select(o => o.Label)), q.Questions[0].Header, q.Questions[0].MultiSelect)));
+        // What an Allow would let run goes with the question, exactly as the runtime wrote it, for whatever shows it to a person;
+        // a question the model asks carries no such thing.
+        Assert.Equal("""{"file_path":"C:\\work\\note.txt","content":"hi"}""", asked.Single(q => q!.Tool == "Write")!.Input);
+        Assert.Null((await Open()).Select(adapter.Question).Single(q => q!.Tool == "AskUserQuestion")!.Input);
+        Assert.True(await claude.Silent() && claude.Written.Count == 2); // initialize and the one message: no request was answered
     }
     [Theory]
     [InlineData("result")]
