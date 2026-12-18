@@ -22,17 +22,17 @@ public static class LocalApi
         RemoteAuthorization? authorization = null, AgentCredentials? credentials = null, AgentBridge.Host.Lite.ILiteSender? lite = null, AgentBridge.Host.Fleet.FleetList? fleet = null,
         AgentAuditLog? audit = null, TimeProvider? auditTime = null, AgentPipeLaunch? agentLaunch = null,         SamePcPinHandoff? samePcPin = null, AgentPipeLaunch? grantLaunch = null, FleetStopCommands? fleetStop = null, FleetResumeCommands? fleetResume = null,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null, ScriptAdmission? scriptAdmission = null, ClaudeApprovalWait? approvalWait = null,
-        Func<string, JsonElement, Func<bool>, object>? priority = null, Func<JsonElement, object>? inbox = null, InboxReadOps? mailbox = null, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers = null, KeeperRegisterOp? keeperRegister = null, KeeperSessionOp? keeperSession = null,
-        HostMeter? meter = null, MachineLoadReads? loadReads = null) =>
+        Func<string, JsonElement, Func<bool>, object>? priority = null, Func<JsonElement, object>? inbox = null, InboxReadOps? mailbox = null, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers = null, KeeperRegisterOp? keeperRegister = null, KeeperSessionOp? keeperSession = null, KeeperQuestionOp? keeperQuestion = null,
+        HostMeter? meter = null, MachineLoadReads? loadReads = null, KeeperChannels? keeperTurns = null, TurnCancelOp? turnCancel = null) =>
                 Handler(sessions, control, callers, log, authorization, credentials,
-                    lite is null || credentials is null ? lite : new AgentBridge.Host.Lite.LiteSendLimits(lite, credentials), fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority, inbox, mailbox, replyMarkers, keeperRegister, keeperSession, meter, loadReads);
+                    lite is null || credentials is null ? lite : new AgentBridge.Host.Lite.LiteSendLimits(lite, credentials), fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority, inbox, mailbox, replyMarkers, keeperRegister, keeperSession, keeperQuestion, meter, loadReads, keeperTurns, turnCancel);
 
     static Func<IProtocolChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, HostControl control, ICallerGuard callers, Action<string>? log,
         RemoteAuthorization? authorization, AgentCredentials? credentials, AgentBridge.Host.Lite.ILiteSender? lite, AgentBridge.Host.Fleet.FleetList? fleet,
         AgentAuditLog? audit, RefusalAudits refusals, AgentPipeLaunch? agentLaunch, SamePcPinHandoff? samePcPin, AgentPipeLaunch? grantLaunch, FleetStopCommands? fleetStop, FleetResumeCommands? fleetResume,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch, ScriptAdmission? scriptAdmission, ClaudeApprovalWait? approvalWait,
         Func<string, JsonElement, Func<bool>, object>? priority, Func<JsonElement, object>? inbox, InboxReadOps? mailbox, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers,
-        KeeperRegisterOp? keeperRegister, KeeperSessionOp? keeperSession, HostMeter? meter, MachineLoadReads? loadReads) => async (channel, op, data) =>
+        KeeperRegisterOp? keeperRegister, KeeperSessionOp? keeperSession, KeeperQuestionOp? keeperQuestion, HostMeter? meter, MachineLoadReads? loadReads, KeeperChannels? keeperTurns, TurnCancelOp? turnCancel) => async (channel, op, data) =>
     {
         try
         {
@@ -286,6 +286,26 @@ public static class LocalApi
             {
                 if (keeperSession is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.session isn't available on this host"); }
                 return keeperSession.Handle(channel, data);
+            }
+            if (op == KeeperQuestionOp.Op)
+            {
+                if (keeperQuestion is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.question isn't available on this host"); }
+                return keeperQuestion.Handle(channel, data);
+            }
+            if (op == AgentBridge.Inbox.Keeper.KeeperTurnReport.Op)
+            {
+                if (keeperTurns is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.turn isn't available on this host"); }
+                return keeperTurns.Report(channel, data, DateTimeOffset.UtcNow);
+            }
+            // The person's app, or a live lead session's own credential; never a worker, a script or the CLI.
+            if (op == TurnCancelOp.Op)
+            {
+                if (turnCancel is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: turn.cancel isn't available on this host"); }
+                var canceller = callers.Classify(channel, fresh: true);
+                if (canceller.Kind == CallerKind.App) { return turnCancel.Handle(null, data, DateTimeOffset.UtcNow); }
+                if (canceller.Kind == CallerKind.Agent && credentials?.Of(channel) is { Kind: "session" } lead && credentials.IsLive(lead) && sessions.IsLead(lead))
+                { return turnCancel.Handle(lead.Session, data, DateTimeOffset.UtcNow); }
+                throw Refuse(op, canceller, "cancelling another session's turn is for the person or a lead", log);
             }
             if (op == InboxReadOps.Register)
             { return InboxReadOps.HandleRegister(mailbox, channel, data, mailbox is null ? null : credentials?.Of(channel) is { Kind: "session" } held ? held.Session : null, log); }

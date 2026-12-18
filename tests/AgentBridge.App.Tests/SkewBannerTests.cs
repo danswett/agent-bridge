@@ -139,4 +139,38 @@ public sealed class SkewBannerTests
 
         Assert.False(bar.Shown);
     }
+
+    // #7990: startup files older than the updater are said, with the one action, until that action ends them; neither a
+    // ready release nor an update that failed against them hides it (an interrupted press keeps updates refusing).
+    [Fact]
+    public async Task Older_startup_files_offer_their_update_over_a_ready_release_and_a_failed_one_until_it_is_done()
+    {
+        string? ready = "0.1.7700", refusal = "a bridge host (pid 7) runs from this installation. Stop the host in Settings, then try again.";
+        var older = false;
+        var presses = 0;
+        var bar = new AppUpdateViewModel(() => ready, _ => Task.FromResult<string?>("Existing bootstrap differs from verified provenance."), older: () => older,
+            rebootstrap: () => { presses++; if (refusal is null) { older = false; } return Task.FromResult(refusal); });
+        Assert.NotNull(await bar.RestartAsync(null));
+        Assert.True(bar.Failed);
+
+        older = true;
+        Assert.True(bar.Shown && bar.OffersRebootstrap && bar.CanRestart && !bar.Failed);
+        Assert.Equal(AppUpdateViewModel.OlderBootstrap + " Version 0.1.7700 installs once they are.", bar.Message);
+        Assert.Equal("Update startup files", bar.ActionLabel);
+
+        Assert.NotNull(await bar.RebootstrapAsync());
+        Assert.True(bar.Failed);
+        Assert.Equal("The startup files weren't updated because " + refusal + " Version 0.1.7700 installs once they are.", bar.Message);
+        Assert.Equal("Try again", bar.ActionLabel);
+
+        ready = null;
+        bar.Changed();
+        Assert.True(bar.OffersRebootstrap);
+        Assert.Equal("The startup files weren't updated because " + refusal, bar.Message);
+
+        refusal = null;
+        Assert.Null(await bar.RebootstrapAsync());
+        Assert.Equal(2, presses);
+        Assert.False(bar.OffersRebootstrap);
+    }
 }
