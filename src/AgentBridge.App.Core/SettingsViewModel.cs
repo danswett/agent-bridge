@@ -685,7 +685,19 @@ public sealed partial class SettingsViewModel : Observable
     }
     public bool Toasts { get => prefs().Toasts; set { if (value != Toasts) { Save(prefs() with { Toasts = value }); } } }
     public bool FinishedToasts { get => prefs().FinishedToasts; set { if (value != FinishedToasts) { Save(prefs() with { FinishedToasts = value }); } } }
-    public bool SyncOrder { get => prefs().SyncOrder; set { if (value != SyncOrder) { Save(prefs() with { SyncOrder = value }); } } }
+    // The connected account's choice (#759 W7): another account's never counts, and with none connected there is none to set.
+    public bool SyncOrder
+    {
+        get => roaming?.Account is { } a && SyncOrderAccounts.Contains(a);
+        set
+        {
+            if (roaming?.Account is not { } a) { Raise(nameof(SyncOrder)); return; }
+            if (value == SyncOrder) { return; }
+            Save(prefs() with { SyncOrderAccounts = value ? [.. SyncOrderAccounts, a] : [.. SyncOrderAccounts.Where(x => x != a)] });
+        }
+    }
+    public bool CanSyncOrder => roaming?.Account is not null;
+    public IReadOnlyList<string> SyncOrderAccounts => prefs().SyncOrderAccounts ?? [];
     public bool Prereleases
     {
         get => prefs().Prereleases;

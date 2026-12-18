@@ -101,6 +101,28 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
     Task Connected() => Wait.UntilAsync(() => settings.HostRunning && connection.Status is not null, "the connection");
 
+    // #759 W7: the order-sync switch is the connected account's choice; none connected sets nothing, and the old global one is no one's.
+    [Fact]
+    public void The_order_sync_switch_is_the_connected_accounts_choice()
+    {
+        var roaming = new OrderRoaming(new SessionOrder(null), new FakeTimeProvider(Make.T0), () => true, () => { });
+        settings.FollowRoaming(roaming);
+        settings.PreferencesChanged += () => roaming.SetOptedIn(settings.SyncOrderAccounts);
+        settings.SyncOrder = true;
+        Assert.Equal((false, false, true), (settings.SyncOrder, settings.CanSyncOrder, prefs.SyncOrderAccounts is null));
+        var relay = new RelayAccountRecords(() => null);
+        roaming.Connected(relay, null, "A");
+        settings.SyncOrder = true;
+        Assert.Equal((true, true, true), (settings.SyncOrder, roaming.Enabled, prefs.SyncOrderAccounts!.SequenceEqual(["A"])));
+        roaming.Connected(relay, null, "B");
+        Assert.Equal((false, false, true), (settings.SyncOrder, roaming.Enabled, settings.CanSyncOrder));
+        roaming.Connected(relay, null, "A");
+        Assert.Equal((true, true), (settings.SyncOrder, roaming.Enabled));
+        var old = Path.Combine(app, "old-prefs.json");
+        File.WriteAllText(old, """{"syncOrder":true,"toasts":false}""");
+        Assert.Equal((true, false), (AppPreferences.Load(old).SyncOrderAccounts is null, AppPreferences.Load(old).Toasts));
+    }
+
     [Theory]
     [InlineData("", "Agent title", "Agent title")]
     [InlineData(" \t", "Agent title", "Agent title")]
