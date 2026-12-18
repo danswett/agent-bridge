@@ -17,7 +17,7 @@ import {
 import { checkAnswer } from '../../js/answers.js';
 import { checkReply } from '../../js/replies.js';
 import { checkHistoryRequest, readDelegateEvent, readHistoryResult, readPart, readPrompt, readStart, readTurn } from '../../js/history.js';
-import { checkLaunch, readLaunchOptions, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
+import { checkLaunch, readLaunchOptions, readLaunchOptionsChanged, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
 import { acceptOf, nowArgs, readBusy, readUpdateCommandResult, readUpdateState } from '../../js/update.js';
 import { readSignInDevices } from '../../js/signin-devices.js';
 import { readUsage } from '../../js/usage.js';
@@ -260,7 +260,8 @@ const READS = {
     },
   },
   // The notice for a partial list is #95 S3's; until then the PWA does not read it.
-  LaunchOptions: { read: readLaunchOptions, unread: ['resumableIncomplete', 'version'] },
+  LaunchOptions: { read: readLaunchOptions, unread: ['resumableIncomplete'] },
+  LaunchOptionsChanged: { read: readLaunchOptionsChanged },
   LaunchAgent: { read: (j) => readLaunchOptions({ agents: [j] }).agents[0] ?? null },
   LaunchTuning: { read: (j) => readLaunchOptions({ agents: [{ id: 'copilot', label: 'Copilot', kind: 'copilot', defaults: j }] }).agents[0].defaults },
   LaunchWorkspace: { read: (j) => readLaunchOptions({ workspaces: [j] }).workspaces[0] ?? null },
@@ -482,7 +483,6 @@ const NOT_REPLAYED = {
   BlobRef: 'written by the blob-store path of uploadAttachment, which needs a relay',
   ResumableIncomplete: 'read only within LaunchOptions, and not yet by the PWA (#95 S3)',
   LaunchDefaults: 'read only within LaunchOptions, where it must name an agent and a workspace offered',
-  LaunchOptionsChanged: 'the PWA does not read the launch.options change notice yet (#7707)',
   FleetLaunchOffer: 'host registry metadata for native fleet options; the PWA does not read it',
   FleetLaunchAgent: 'part of native fleet launch offers, not PWA launch.options',
   FleetLaunchWorkspace: 'part of native fleet launch offers, not PWA launch.options',
