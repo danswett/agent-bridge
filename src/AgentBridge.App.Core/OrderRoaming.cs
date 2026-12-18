@@ -158,6 +158,8 @@ public enum OrderRoamState { Off, Waiting, Synced, NotFullySynced, Unavailable }
 // its own order, only once that account chose it, and off draws this device's own again (SessionOrder.UseAccount, #759 W7). Timers
 // fire off the UI thread, so their work goes through post. The relay sends no record-change push yet,
 // so OnChanged is not wired: the periodic pull stands in for it.
+// Changed fires on the UI thread: every entry point is called there or posted there, and the relay's replies resume
+// on its SynchronizationContext (Program.cs), so handlers need not marshal (#8421).
 public sealed class OrderRoaming
 {
     public static readonly TimeSpan PushDelay = TimeSpan.FromSeconds(1), PullEvery = TimeSpan.FromSeconds(30);

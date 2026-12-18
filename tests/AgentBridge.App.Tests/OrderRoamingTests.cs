@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using AgentBridge.App.Core;
 using AgentBridge.Roster;
@@ -46,14 +47,14 @@ public sealed class OrderRoamingTests
         public bool Quiet = true;
         public int Redraws, Asked;
 
-        public Device(TimeProvider time, string? bound = Account)
+        public Device(TimeProvider time, string? bound = Account, Action<Action>? post = null)
         {
             var key = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP256);
             var p = key.ExportParameters(false);
             Identity = new(Codec.Hex(SHA256.HashData([4, .. p.Q.X!, .. p.Q.Y!]).AsSpan(0, 16)), key);
             Order.UseAccount(bound);
             Order.Arrange(List);
-            Roaming = new(Order, time, () => { Asked++; return Quiet; }, () => Redraws++, kept: Kept);
+            Roaming = new(Order, time, () => { Asked++; return Quiet; }, () => Redraws++, post, Kept);
         }
 
         public Task<AccountKeyringPull> Keyring(Records records) => new AccountKeyring(records, Identity, Account, Kept).PullAsync();
@@ -80,8 +81,54 @@ public sealed class OrderRoamingTests
         Assert.True(done());
     }
 
+    // The app's UI thread: one thread whose SynchronizationContext posts back to it, as Program.cs's DispatcherQueue one does.
+    sealed class UiThread : SynchronizationContext, IDisposable
+    {
+        readonly BlockingCollection<Action> queue = new();
+        readonly Thread thread;
+        public UiThread()
+        {
+            thread = new(() => { SetSynchronizationContext(this); foreach (var a in queue.GetConsumingEnumerable()) { a(); } }) { IsBackground = true };
+            thread.Start();
+        }
+        public int Id => thread.ManagedThreadId;
+        public void Enqueue(Action a) => queue.Add(a);
+        public override void Post(SendOrPostCallback d, object? state) => queue.Add(() => d(state));
+        public Task Run(Action a)
+        {
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            queue.Add(() => { try { a(); done.SetResult(); } catch (Exception e) { done.SetException(e); } });
+            return done.Task;
+        }
+        public void Dispose() => queue.CompleteAdding();
+    }
+
     readonly FakeTimeProvider time = new();
     readonly Records records = new();
+
+    // Settings' status line binds to Changed (#8421): the relay answering and the pull timer firing on other threads
+    // still raise it on the UI thread.
+    [Fact]
+    public async Task Changed_fires_on_the_ui_thread_when_the_relay_and_the_timer_are_elsewhere()
+    {
+        using var ui = new UiThread();
+        var threads = new ConcurrentQueue<int>();
+        var hold = records.Hold = new();
+        Device a = null!;
+        await ui.Run(() =>
+        {
+            a = new Device(time, post: ui.Enqueue);
+            a.Roaming.Changed += () => threads.Enqueue(Environment.CurrentManagedThreadId);
+            a.Roaming.SetOptedIn([Account]);
+            a.Connect(records);
+        });
+        await Task.Run(hold.SetResult);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        var synced = threads.Count;
+        await Task.Run(() => time.Advance(OrderRoaming.PullEvery));
+        await Until(() => threads.Count > synced);
+        Assert.All(threads, id => Assert.Equal(ui.Id, id));
+    }
 
     [Fact]
     public void Off_does_nothing()
