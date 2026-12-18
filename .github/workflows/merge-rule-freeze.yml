@@ -1,0 +1,46 @@
+name: Merge-rule freeze alarm
+
+# The Dec 17 freeze (#8341, #8345): one merge-rule run stuck 'waiting' held its admission group, every later run sat with
+# zero jobs, and no merge-rule run succeeded for seven hours before anyone noticed. This goes RED when no merge-rule run
+# succeeded in 90 minutes, a run failed to start, a recent run has had zero jobs for 30 minutes, or a job has waited 30
+# minutes for a runner (the native merge-rule-freeze command decides, tested offline). Read-only: GETs with the job's
+# own token, no secrets, nothing cancelled or posted. Hosted, as stale-pwa.yml: a full hosted queue delays this run too,
+# so fleet ticks run the same command locally (quality/README.md, "Merge-rule freeze alarm").
+on:
+  schedule:
+    - cron: '11,26,41,56 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: merge-rule-freeze-alarm
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: github.repository == 'danswett/agent-bridge'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      # The default branch's own Quality tool (a schedule runs there); nothing of a pull request.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            quality
+            src/AgentBridge.Transport
+            src/AgentBridge.App.Core
+      - name: Build native quality tool
+        shell: bash
+        run: |
+          git sparse-checkout add tools/AgentBridge.Quality
+          dotnet build tools/AgentBridge.Quality -c Release
+      - name: Is merge-rule frozen?
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: dotnet run --no-build --project tools/AgentBridge.Quality -c Release -- merge-rule-freeze --repository "$GITHUB_REPOSITORY"
