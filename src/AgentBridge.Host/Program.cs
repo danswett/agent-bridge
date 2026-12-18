@@ -571,8 +571,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var deliveryGate = new DeliveryGate();
     var plannedStops = new PlannedStops(deliveryGate, TimeSpan.FromSeconds(15), Log);
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
-    // An update's stop also suspends the headless keepers (HeadlessLauncher.SuspendForUpdate), composed once they exist: null while one is in a
-    // turn, so the stop is refused busy and the updater tries again; given back (the update not stopping the host after all), they are resumed.
+    // An update's stop leaves the headless keepers running, in a turn or not (owner, Dec 18; HeadlessLauncher.SuspendForUpdate), and suspends
+    // only one that runs from the installation; composed once they exist. Given back (the update not stopping the host after all), those are resumed.
     Func<Task<IDisposable?>>? suspendKeepers = null;
     async Task<IDisposable?> PrepareUpdateStop(CancellationToken cancellation)
     {
@@ -1467,11 +1467,22 @@ async Task<int> ServeAsync(HostHandover handover)
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+    // The sessions whose turn was running when the last host stopped for an update, and whether each keeper has come back: said in the log
+    // and to the account's devices, in the host's words only.
+    headless.TurnsAcrossUpdate = turns =>
+    {
+        string Named(UpdateTurn t) => fleetNames.Get(t.Session) ?? $"session {t.Session[..Math.Min(8, t.Session.Length)]}";
+        _ = push?.NotifyMachine("", machine.Name, "The host restarted for an update." + string.Concat(turns.Select(t => $" {Named(t.Turn)}: {t.What}.")),
+            silent: turns.All(t => t.Fate == KeeperFate.Same));
+    };
+    if (local is not null) { _ = Task.Run(async () => { try { await headless.ReportUpdateTurnsAsync(stop.Token); } catch (OperationCanceledException) { } }); }
+    headless.InPackage = keeper => KeeperImage.InFolder(keeper, AppContext.BaseDirectory) != false;
     suspendKeepers = async () =>
     {
         if (await headless.SuspendForUpdateAsync() is not { } suspension) { return null; }
         var resume = new Released(() => _ = Task.Run(async () =>
         {
+            headless.UpdateAbandoned();
             try { await headless.KeepersEndedAsync(suspension.Ended, stop.Token); }
             catch (OperationCanceledException) { return; }
             if (local is not null) { launcher.ResumeSuspended(stop.Token); }

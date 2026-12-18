@@ -17,6 +17,10 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     readonly ConcurrentDictionary<Guid, (KeeperTurn Turn, DateTimeOffset At)> turns = new();
     public Action<string> Log { get; init; } = _ => { };
 
+    // The launches whose keeper has reported its turn (open or none) over its present connection: until then nothing is known of its turn.
+    readonly ConcurrentDictionary<Guid, IProtocolChannel> heard = new();
+    public bool Heard(Guid request) => heard.TryGetValue(request, out var over) && channels.TryGetValue(request, out var now) && ReferenceEquals(over, now);
+
     public void Registered(Guid request, IProtocolChannel channel)
     {
         channels[request] = channel;
@@ -47,6 +51,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         }
         if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
         { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
+        heard[request] = channel;
         turns.TryGetValue(request, out var was);
         if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
         {
