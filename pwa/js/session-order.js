@@ -343,19 +343,25 @@ export class SessionOrder {
     if (this.isPinned(key)) { return this.move(key, delta); }
     const step = this.#across(key, delta);
     if (!step) { return false; }
-    if (step.group !== this.groupFor(key)) {
-      this.#writeGroup('membership', key, step.group);
-      if (step.group === null) { delete this.#state.groupListed[key]; } else { this.#state.groupListed[key] = this.now(); }
-    }
+    this.#join(key, step.group);
     if (step.target === null) { this.#save(); } else { this.#insert(key, step.target, step.after); }
     return true;
   }
 
-  // A drag: the row goes before (or after) the target row, and into the target's group, so a
-  // row dragged among the pinned ones is pinned.
-  place(key, target, after = false) {
+  #join(key, id) {
+    if (id === this.groupFor(key)) { return; }
+    this.#writeGroup('membership', key, id);
+    if (id === null) { delete this.#state.groupListed[key]; } else { this.#state.groupListed[key] = this.now(); }
+  }
+
+  // A drag: the row goes before (or after) the target row, and into the target's section, so a
+  // row dragged among the pinned ones is pinned, and one dropped beside an unpinned row joins
+  // that row's group (or leaves its own, beside an ungrouped one). A pinned row keeps its group.
+  // join: false only puts a row back where it was, as a cancelled grab does.
+  place(key, target, after = false, { join = true } = {}) {
     const { pending } = this.#shown;
     if (this.sort !== 'yours' || key === target || !this.#group(key) || !this.#group(target) || pending.has(key) || pending.has(target)) { return false; }
+    if (join && this.#group(target) === 'sessions') { this.#join(key, this.groupFor(target)); }
     this.#insert(key, target, after);
     return true;
   }
