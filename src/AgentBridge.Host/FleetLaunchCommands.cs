@@ -248,7 +248,6 @@ public static class FleetLaunchCommands
             if (new[] { "request", "name", "workspace", "agent" }.FirstOrDefault(k => !values.ContainsKey(k)) is { } missing) { throw new ArgumentRefused($"missing --{missing}"); }
         }        if (!Identity.IsValidProfile(profile) || file is not null && (values.Count != 1 || promptFile is not null || role is not null || briefRole is not null || provider is not null)
             || promptFile is not null && values.ContainsKey("prompt")) { Invalid(); }
-        if ((briefRole is null) != (provider is null)) { throw new ArgumentRefused("--brief-role and --provider go together"); }
         FleetRoleLaunch? roleLaunch = null;
         if (role is not null)
         {
@@ -284,11 +283,18 @@ public static class FleetLaunchCommands
             if (tooLong is not null) { throw new ArgumentRefused(tooLong); }
             values["prompt"] = composed!;
         }
-        if (briefRole is not null)
+        // shared-launch-brief.md T2 (Eng R3 ruling): the brief role is --brief-role or the catalog class's briefRole, which must agree.
+        // The provider is always stated with it, never taken from the repository; exactly one brief, and no fallback.
+        if (briefRole is not null && roleLaunch?.BriefRole is { } classBrief && classBrief != briefRole)
+        { throw new ArgumentRefused($"role {role} launches with brief role {classBrief}, not {briefRole}"); }
+        if (briefRole is not null && roleLaunch?.Brief is { Length: > 0 }) { throw new ArgumentRefused("--brief-role takes no catalog role brief; launch with one brief"); }
+        var launchBrief = briefRole ?? roleLaunch?.BriefRole;
+        if (launchBrief is not null && provider is null) { throw new ArgumentRefused("a launch brief needs --provider github or ado"); }
+        if (launchBrief is null && provider is not null) { throw new ArgumentRefused("--provider goes with --brief-role or a catalog role that has a briefRole"); }
+        if (launchBrief is not null)
         {
-            // shared-launch-brief.md T2: composed once, before the request is bound, so its hash covers the brief; no fallback.
-            if (roleLaunch?.Brief is { Length: > 0 }) { throw new ArgumentRefused("--brief-role takes no catalog role brief; launch with one brief"); }
-            var (brief, problem) = LaunchBrief.Compose(briefRole, provider!, values.GetValueOrDefault("prompt") as string ?? "");
+            // Composed once, before the request is bound, so its hash covers the brief.
+            var (brief, problem) = LaunchBrief.Compose(launchBrief, provider!, values.GetValueOrDefault("prompt") as string ?? "");
             if (brief is null) { throw new ArgumentRefused(problem!); }
             values["prompt"] = brief.Prompt;
             values["brief"] = new LaunchBriefDigest(brief.Role, brief.Provider, brief.Digest);

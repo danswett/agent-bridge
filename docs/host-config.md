@@ -222,6 +222,9 @@ hyphens, at most 64; at most 64 roles), the same names launch `role` takes. Each
   a reviewer class lists one option per model family. A model is named once.
 - `handover`: `{ "transcriptMB": 1-1024, "compactions": 1-1000, "tokens": 1-10000000 }`, at least one.
 - `brief`: text of at most 16 KB; no control characters but line breaks and tabs.
+- `briefRole`: `builder`, `reviewer`, `lead`, `quality` or `helper`, the standing launch brief the class
+  launches with ([shared launch brief](design/shared-launch-brief.md)). A class has `brief` or
+  `briefRole`, never both.
 
 Unknown and repeated fields are refused. One bad entry makes the whole catalog unavailable (never a
 partial catalog) and leaves every other setting as it is. `agent-bridge-host fleet roles
@@ -231,6 +234,10 @@ and routing to the current holder belong to the [roster contract](design/roster-
 effort, context and kind (as display role) from it, and put its `brief` ahead of the caller's prompt;
 a conflicting stated value, an unknown class, a brief and prompt over the prompt limit together, or
 an unavailable catalog refuses the launch ([details](design/fleet-launch-by-role.md#launch-settings-from-the-role-catalog-6862-n8c)).
+A class with a `briefRole` launches with that brief: `fleet launch --role <class> --provider github|ado`
+composes it once ahead of the prompt. An explicit `--brief-role` must match the class's; a class with no
+`briefRole` takes `--brief-role` or no brief. The provider is always stated, never taken from the
+repository, and MCP `launch_agent_session` refuses a class with a `briefRole` until it can state one.
 
 The person edits the catalog in the Windows app: **Settings > Role catalog** lists the role classes,
 shows the selected class's definition as JSON, adds and removes classes, and saves the whole catalog

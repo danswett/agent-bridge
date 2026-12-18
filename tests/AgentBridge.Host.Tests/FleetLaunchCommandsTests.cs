@@ -796,8 +796,8 @@ public sealed class FleetLaunchCommandsTests
     [Theory]
     [InlineData(new[] { "--brief-role", "builder", "--provider", "github", "--prompt", "Fix #42." }, 0, null)]
     [InlineData(new[] { "--brief-role", "reviewer", "--provider", "ado", "--prompt-file", "fixture.txt" }, 0, null)]
-    [InlineData(new[] { "--brief-role", "builder", "--prompt", "Fix #42." }, 2, "--brief-role and --provider go together")]
-    [InlineData(new[] { "--provider", "github", "--prompt", "Fix #42." }, 2, "--brief-role and --provider go together")]
+    [InlineData(new[] { "--brief-role", "builder", "--prompt", "Fix #42." }, 2, "a launch brief needs --provider")]
+    [InlineData(new[] { "--provider", "github", "--prompt", "Fix #42." }, 2, "--provider goes with --brief-role")]
     [InlineData(new[] { "--brief-role", "tester", "--provider", "github", "--prompt", "Fix #42." }, 2, "role 'tester' is not one of")]
     [InlineData(new[] { "--brief-role", "builder", "--provider", "gitlab", "--prompt", "Fix #42." }, 2, "provider 'gitlab' is not one of")]
     [InlineData(new[] { "--brief-role", "builder", "--provider", "github" }, 2, "the assignment is empty")]
@@ -840,6 +840,46 @@ public sealed class FleetLaunchCommandsTests
             string[] args = beside == "json" ? ["fleet", "launch", "--json", "-", .. brief] : [.. Flags, "--role", "builder", .. brief, "--prompt", "Fix #42."];
             var result = await Run(args, (_, _) => throw new Exception("must not connect"), root: root);
             Assert.Equal((2, "bad-argument"), (result.Exit, result.Json.GetProperty("reason").GetString()));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    // Eng R3 ruling (T2): a catalog class may name its briefRole as data, so --role alone selects that brief; an explicit --brief-role
+    // must match it, the provider is always stated, and a class with no briefRole and no flag launches with no brief, as before.
+    [Theory]
+    [InlineData("lane", new[] { "--provider", "github" }, 0, "builder")]
+    [InlineData("lane", new[] { "--brief-role", "builder", "--provider", "ado" }, 0, "builder")]
+    [InlineData("lane", new[] { "--brief-role", "reviewer", "--provider", "github" }, 2, "role lane launches with brief role builder, not reviewer")]
+    [InlineData("lane", new string[0], 2, "a launch brief needs --provider")]
+    [InlineData("plain", new string[0], 0, null)]
+    [InlineData("plain", new[] { "--provider", "github" }, 2, "--provider goes with --brief-role")]
+    [InlineData("plain", new[] { "--brief-role", "quality", "--provider", "github" }, 0, "quality")]
+    public async Task A_catalog_brief_role_selects_the_one_brief_or_refuses(string role, string[] extra, int exit, string? expected)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "fleet-launch-class-brief-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(root, "default"));
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "default", HostSettings.FileName), 
+                """{ "fleet": { "roles": { "lane": { "kind": "builder", "models": [ { "model": "m" } ], "briefRole": "builder" }, "plain": { "kind": "builder", "models": [ { "model": "m" } ] } } } }""");
+            JsonElement? sent = null;
+            var result = await Run([.. Flags, "--role", role, .. extra, "--prompt", "Fix #42."], (op, data) =>
+            {
+                if (op == LaunchProtocol.Launch) { sent = JsonSerializer.SerializeToElement(data, ProtocolJson.Options); }
+                return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)Receipt(true) : new { }, ProtocolJson.Options));
+            }, root: root);
+            Assert.Equal(exit, result.Exit);
+            if (exit != 0) { Assert.Equal((null, "bad-argument"), (sent, result.Json.GetProperty("reason").GetString())); Assert.Contains(expected!, result.Error); return; }
+            if (expected is null)
+            {
+                Assert.Equal("Fix #42.", sent!.Value.GetProperty("prompt").GetString());
+                Assert.False(sent.Value.TryGetProperty("brief", out _));
+                return;
+            }
+            var provider = extra[Array.IndexOf(extra, "--provider") + 1];
+            var composed = LaunchBrief.Compose(expected, provider, "Fix #42.").Brief!;
+            Assert.Equal(composed.Prompt, sent!.Value.GetProperty("prompt").GetString());
+            Assert.Equal((expected, composed.Digest), (sent.Value.GetProperty("brief").GetProperty("role").GetString(), sent.Value.GetProperty("brief").GetProperty("digest").GetString()));
         }
         finally { Directory.Delete(root, true); }
     }
