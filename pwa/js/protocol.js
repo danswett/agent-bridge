@@ -126,7 +126,9 @@ export function readTurnHeader(raw) {
   return { id: t.id, at: str(t.at) ?? NO_TIME, prompt,
     ...(t.kind === undefined || t.kind === null ? {} : { kind: readTurnKind(t.kind) }),
     partsMore: Number.isSafeInteger(t.partsMore) && t.partsMore > 0 ? t.partsMore : 0,
-    truncated: t.truncated === true, unreadable: t.unreadable === true };
+    truncated: t.truncated === true, unreadable: t.unreadable === true,
+    // A headless session's turn its keeper still runs (#8288 row 16): more may follow.
+    ...(t.running === true ? { running: true } : {}) };
 }
 
 function readNotice(raw) {

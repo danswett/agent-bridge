@@ -18,6 +18,7 @@ export const WORDS = {
   unavailable: 'Earlier messages aren\u2019t available from this machine',
   unreadable: 'A turn here couldn\u2019t be read',
   cut: 'Cut short \u00b7 see the machine',
+  running: 'Still running \u00b7 more may follow',
   loadEarlier: 'Load earlier messages',
   loadingEarlier: 'Loading earlier messages\u2026',
   earlierFailed: 'Couldn\u2019t load earlier messages',
@@ -167,7 +168,8 @@ export function turnView(t, inline = null, machineName = null) {
       : from === 'person'
         ? h('div', { class: 'history-prompt' }, sentMessage(t.prompt.text ?? '', 'history-bubble'), timeRow(t.at, 'msg-time-owner'))
         : null;
-  return h('section', { class: 'history-turn', dataset: { turn: t.id } }, prompt, shownParts(t).map((p) => part(p, inline)), t.truncated ? h('p', { class: 'history-meta history-cut' }, WORDS.cut) : null);
+  return h('section', { class: 'history-turn', dataset: { turn: t.id } }, prompt, shownParts(t).map((p) => part(p, inline)), t.truncated ? h('p', { class: 'history-meta history-cut' }, WORDS.cut) : null,
+    t.running ? h('p', { class: 'history-meta history-running', role: 'status' }, WORDS.running) : null);
 }
 
 // Turns drawn in one go when nothing is drawn yet (the newest, so the pane scrolls at once), and
