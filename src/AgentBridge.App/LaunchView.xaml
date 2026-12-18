@@ -104,17 +104,8 @@
                     Foreground="{x:Bind local:LaunchView.ProblemBrush()}"
                     Text="{x:Bind ViewModel.TrustNote, Mode=OneWay}"
                     Visibility="{x:Bind local:Ui.Some(ViewModel.TrustNote), Mode=OneWay}" />
+                <!-- The short form (ui.md 6.15 rule 1, #7719): Machine, Agent, Workspace, First message, Fleet name; the rest under More options. -->
                 <StackPanel Spacing="12" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowForm), Mode=OneWay}">
-                    <ComboBox
-                        Tag="resume" Header="Resume" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchResume"
-                        ItemTemplate="{StaticResource ChoiceTemplate}"
-                        ItemsSource="{x:Bind ViewModel.Resumes, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Resume, Mode=OneWay}"
-                        SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowResume), Mode=OneWay}" />
-                    <TextBlock
-                        AutomationProperties.AutomationId="LaunchResumeIncomplete"
-                        Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
-                        Text="{x:Bind ViewModel.ResumeIncompleteText, Mode=OneWay}"
-                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowResumeIncomplete), Mode=OneWay}" />
                     <ComboBox
                         Tag="agent" Header="Agent" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchAgent"
                         ItemTemplate="{StaticResource ChoiceTemplate}"
@@ -125,54 +116,10 @@
                         ItemTemplate="{StaticResource ChoiceTemplate}"
                         ItemsSource="{x:Bind ViewModel.Workspaces, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Workspace, Mode=OneWay}"
                         SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowWorkspace), Mode=OneWay}" />
-                    <ComboBox
-                        Tag="profile" Header="Profile" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchProfile"
-                        ItemTemplate="{StaticResource ChoiceTemplate}"
-                        ItemsSource="{x:Bind ViewModel.Profiles, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Profile, Mode=OneWay}"
-                        SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowProfile), Mode=OneWay}" />
-                    <ComboBox
-                        Tag="model" Header="Model" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchModel"
-                        ItemTemplate="{StaticResource ChoiceTemplate}"
-                        ItemsSource="{x:Bind ViewModel.Models, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Model, Mode=OneWay}"
-                        SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowModel), Mode=OneWay}" />
-                    <ComboBox
-                        Tag="effort" Header="Effort" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchEffort"
-                        ItemTemplate="{StaticResource ChoiceTemplate}"
-                        ItemsSource="{x:Bind ViewModel.Efforts, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Effort, Mode=OneWay}"
-                        SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowEffort), Mode=OneWay}" />
-                    <ComboBox
-                        Tag="context" Header="Context" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchContext"
-                        ItemTemplate="{StaticResource ChoiceTemplate}"
-                        ItemsSource="{x:Bind ViewModel.Contexts, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Context, Mode=OneWay}"
-                        SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowContext), Mode=OneWay}" />
-                    <ComboBox
-                        Tag="permissions" Header="Permissions" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchPermissions"
-                        ItemTemplate="{StaticResource ChoiceTemplate}"
-                        ItemsSource="{x:Bind ViewModel.PermissionChoices}" SelectedItem="{x:Bind ViewModel.Permissions, Mode=OneWay}"
-                        SelectionChanged="OnPicked" />
-                    <CheckBox
-                        Content="May start agents (the session can start more sessions)"
-                        AutomationProperties.AutomationId="LaunchMayStartAgents"
-                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMayStartAgents), Mode=OneWay}"
-                        IsChecked="{x:Bind ViewModel.MayStartAgents, Mode=TwoWay}" />
-                    <CheckBox
-                        Content="Headless (no console: messages go to its inbox)"
-                        AutomationProperties.AutomationId="LaunchHeadless"
-                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadless), Mode=OneWay}"
-                        IsChecked="{x:Bind ViewModel.Headless, Mode=TwoWay}" />
-                    <TextBox
-                        Header="Role (coordinators only)"
-                        AutomationProperties.AutomationId="LaunchCoordinatorRole"
-                        PlaceholderText="Leave blank for a worker. A lead, Quality or SRE session: its role name"
-                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowCoordinatorRole), Mode=OneWay}"
-                        Text="{x:Bind ViewModel.CoordinatorRole, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                    <TextBox
-                        Header="Fleet name"
-                        AutomationProperties.AutomationId="LaunchFleetName"
-                        MaxLength="64"
-                        PlaceholderText="Optional. The name agents find this session by"
-                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowFleetName), Mode=OneWay}"
-                        Text="{x:Bind ViewModel.FleetName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <!-- Resuming stays one step: opens More options and moves focus to Resume. -->
+                    <HyperlinkButton
+                        Content="Resume a session" Padding="0" AutomationProperties.AutomationId="LaunchResumeLink"
+                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowResume), Mode=OneWay}" Click="OnResumeLink" />
                     <TextBox
                         Header="First message"
                         AutomationProperties.AutomationId="LaunchPrompt"
@@ -185,6 +132,87 @@
                         Text="{x:Bind ViewModel.CountText, Mode=OneWay}"
                         Foreground="{x:Bind local:LaunchView.NoteBrush(ViewModel.CountTooLong), Mode=OneWay}"
                         Visibility="{x:Bind local:Ui.Some(ViewModel.CountText), Mode=OneWay}" />
+                    <TextBox
+                        Header="Fleet name"
+                        AutomationProperties.AutomationId="LaunchFleetName"
+                        MaxLength="64"
+                        PlaceholderText="Optional. The name agents find this session by"
+                        Visibility="{x:Bind local:Ui.Show(ViewModel.ShowFleetName), Mode=OneWay}"
+                        Text="{x:Bind ViewModel.FleetName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <!-- One disclosure, remembered open or closed; closed, what differs from the defaults is named beside it. Collapsed
+                         controls take no focus, and opening or closing it keeps focus on it. -->
+                    <Expander
+                        x:Name="MoreOptions"
+                        HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
+                        AutomationProperties.AutomationId="LaunchMoreOptions"
+                        AutomationProperties.Name="More options"
+                        AutomationProperties.HelpText="{x:Bind ViewModel.MoreDescription, Mode=OneWay}"
+                        IsExpanded="{x:Bind ViewModel.MoreOpen, Mode=TwoWay}">
+                        <Expander.Header>
+                            <StackPanel Padding="0,8">
+                                <TextBlock Text="More options" />
+                                <TextBlock
+                                    Style="{StaticResource AbSecondaryText}" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis"
+                                    AutomationProperties.AutomationId="LaunchMoreSummary"
+                                    Text="{x:Bind ViewModel.MoreSummary, Mode=OneWay}"
+                                    Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMoreSummary), Mode=OneWay}" />
+                            </StackPanel>
+                        </Expander.Header>
+                        <StackPanel Spacing="12">
+                            <ComboBox
+                                x:Name="ResumeBox"
+                                Tag="resume" Header="Resume" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchResume"
+                                ItemTemplate="{StaticResource ChoiceTemplate}"
+                                ItemsSource="{x:Bind ViewModel.Resumes, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Resume, Mode=OneWay}"
+                                SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowResume), Mode=OneWay}" />
+                            <TextBlock
+                                AutomationProperties.AutomationId="LaunchResumeIncomplete"
+                                Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                                Text="{x:Bind ViewModel.ResumeIncompleteText, Mode=OneWay}"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowResumeIncomplete), Mode=OneWay}" />
+                            <ComboBox
+                                Tag="profile" Header="Profile" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchProfile"
+                                ItemTemplate="{StaticResource ChoiceTemplate}"
+                                ItemsSource="{x:Bind ViewModel.Profiles, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Profile, Mode=OneWay}"
+                                SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowProfile), Mode=OneWay}" />
+                            <ComboBox
+                                Tag="model" Header="Model" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchModel"
+                                ItemTemplate="{StaticResource ChoiceTemplate}"
+                                ItemsSource="{x:Bind ViewModel.Models, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Model, Mode=OneWay}"
+                                SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowModel), Mode=OneWay}" />
+                            <ComboBox
+                                Tag="effort" Header="Effort" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchEffort"
+                                ItemTemplate="{StaticResource ChoiceTemplate}"
+                                ItemsSource="{x:Bind ViewModel.Efforts, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Effort, Mode=OneWay}"
+                                SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowEffort), Mode=OneWay}" />
+                            <ComboBox
+                                Tag="context" Header="Context" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchContext"
+                                ItemTemplate="{StaticResource ChoiceTemplate}"
+                                ItemsSource="{x:Bind ViewModel.Contexts, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Context, Mode=OneWay}"
+                                SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowContext), Mode=OneWay}" />
+                            <ComboBox
+                                Tag="permissions" Header="Permissions" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchPermissions"
+                                ItemTemplate="{StaticResource ChoiceTemplate}"
+                                ItemsSource="{x:Bind ViewModel.PermissionChoices}" SelectedItem="{x:Bind ViewModel.Permissions, Mode=OneWay}"
+                                SelectionChanged="OnPicked" />
+                            <CheckBox
+                                Content="Headless (no console: messages go to its inbox)"
+                                AutomationProperties.AutomationId="LaunchHeadless"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadless), Mode=OneWay}"
+                                IsChecked="{x:Bind ViewModel.Headless, Mode=TwoWay}" />
+                            <CheckBox
+                                Content="May start agents (the session can start more sessions)"
+                                AutomationProperties.AutomationId="LaunchMayStartAgents"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMayStartAgents), Mode=OneWay}"
+                                IsChecked="{x:Bind ViewModel.MayStartAgents, Mode=TwoWay}" />
+                            <TextBox
+                                Header="Role (coordinators only)"
+                                AutomationProperties.AutomationId="LaunchCoordinatorRole"
+                                PlaceholderText="Leave blank for a worker. A lead, Quality or SRE session: its role name"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowCoordinatorRole), Mode=OneWay}"
+                                Text="{x:Bind ViewModel.CoordinatorRole, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                        </StackPanel>
+                    </Expander>
                     <Button
                         Style="{StaticResource AccentButtonStyle}" Content="Launch"
                         AutomationProperties.AutomationId="LaunchButton"
