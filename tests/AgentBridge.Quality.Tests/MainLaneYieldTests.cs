@@ -29,14 +29,18 @@ public sealed class MainLaneYieldTests
     static string NotesPath(long id) => $"{Repo}/check-runs/{id * 10}/annotations?per_page=100";
     static string ComparePath(char from, char to) => $"{Repo}/compare/{C(from)}...{C(to)}";
 
-    static (int Code, string Log, List<string> Cancelled) Yield(string runs, Dictionary<string, string> reads, string? lanes = "3", string? runsLater = null, params string[] args)
+    static (int Code, string Log, List<string> Cancelled) Yield(string runs, Dictionary<string, string> reads, string? lanes = "3", string? runsLater = null,
+        Dictionary<string, string>? readsLater = null, params string[] args)
     {
         var cancelled = new List<string>();
         var listed = 0;
+        var seen = new HashSet<string>();
         string Gh(IReadOnlyList<string> a)
         {
             if (a is ["api", "-X", "POST", var path]) { cancelled.Add(path); return ""; }
             if (a[1].Contains("/workflows/", StringComparison.Ordinal)) return listed++ == 0 ? runs : runsLater ?? runs;
+            // A path read again later in the tick returns readsLater's answer, if it has one.
+            if (!seen.Add(a[1]) && readsLater?.TryGetValue(a[1], out var later) == true) return later;
             return reads.TryGetValue(a[1], out var json) ? json : throw new InvalidOperationException($"gh api {a[1]} failed (1).");
         }
         var env = new Dictionary<string, string?> { ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["AB_CI_MAIN_LANES"] = lanes };
@@ -120,7 +124,7 @@ public sealed class MainLaneYieldTests
     [Fact]
     public void A_dry_run_or_a_run_that_finished_meanwhile_cancels_nothing()
     {
-        var (code, log, cancelled) = Yield(Jammed, Stuck(), "3", null, "--dry-run");
+        var (code, log, cancelled) = Yield(Jammed, Stuck(), "3", null, null, "--dry-run");
         Assert.Equal(0, code);
         Assert.Empty(cancelled);
         Assert.Contains("Would cancel run 200", log, StringComparison.Ordinal);
@@ -148,6 +152,37 @@ public sealed class MainLaneYieldTests
         });
         reads[JobsPath(200)] = jobs.ToJsonString();
         Assert.Equal(cancels ? 1 : 0, Yield(Jammed, reads).Cancelled.Count);
+    }
+
+    // Q8 ir: the first jobs read saw no release job, but one started (or the hosted job got its runner) before the cancel.
+    [Theory]
+    [InlineData("sign", "in_progress", "self-hosted", 0)]
+    [InlineData("attest", "queued", "ubuntu-latest", 0)]
+    [InlineData("product (ubuntu-latest, 2/4)", "in_progress", "ubuntu-latest", 0)]
+    [InlineData("product (ubuntu-latest, 1/4)", "queued", "ubuntu-latest", 1)]
+    public void A_release_job_or_pickup_after_the_first_read_cancels_nothing(string job, string status, string label, int cancels)
+    {
+        var later = new Dictionary<string, string>
+        {
+            [JobsPath(200)] = Jobs(200, "completed", (job, status, label, 31), ("product (windows-latest, 3/9)", "in_progress", "self-hosted", 35)),
+        };
+        var (code, log, cancelled) = Yield(Jammed, Stuck(), readsLater: later);
+        Assert.Equal(0, code);
+        Assert.Equal(cancels, cancelled.Count);
+        if (cancels == 0) Assert.Contains("left alone", log, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_run_with_more_jobs_than_one_page_cancels_nothing()
+    {
+        var reads = Stuck();
+        var jobs = System.Text.Json.Nodes.JsonNode.Parse(reads[JobsPath(200)])!;
+        jobs["total_count"] = 101;
+        reads[JobsPath(200)] = jobs.ToJsonString();
+        var (code, log, cancelled) = Yield(Jammed, reads);
+        Assert.Equal(1, code);
+        Assert.Empty(cancelled);
+        Assert.Contains("more than one page", log, StringComparison.Ordinal);
     }
 
     [Fact]

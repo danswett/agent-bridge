@@ -16,7 +16,9 @@ namespace AgentBridge.Quality;
 /// (a hosted job that gates nothing can wait while X signs or publishes, and release dispatch needs the commit's run green), and no
 /// other run relied on X (its plan-base record names X's
 /// commit as relied-parent; a missing, unfinished or unreadable record counts as relying). N plans only once X is gone, so it
-/// relies on nothing of X's. Any failed read cancels nothing.
+/// relies on nothing of X's. Right before cancelling it reads X and X's jobs again and keeps X if it finished, was re-run, got its
+/// hosted runner or listed a release job since; a run with more jobs than one page lists counts as a failed read. Any failed read
+/// cancels nothing.
 /// </summary>
 static class MainLaneYield
 {
@@ -73,6 +75,10 @@ static class MainLaneYield
                     if (status == "completed" || fresh.RootElement.GetProperty("run_attempt").GetInt64() != 1)
                     { output.WriteLine($"Run {held.Id} finished or was re-run before its lane was freed; left alone."); continue; }
                 }
+                // Selecting read X's jobs earlier in the tick: a release job may have started since, or its hosted job been picked up.
+                var heldJobs = Read($"repos/{repository}/actions/runs/{held.Id}/jobs?filter=latest&per_page=100");
+                if (ReadJobs(heldJobs, now()).Stuck is null || Releasing(heldJobs))
+                { output.WriteLine($"Run {held.Id} started its release path or got its hosted runner before its lane was freed; left alone."); continue; }
                 if (dryRun) { output.WriteLine($"Would cancel run {held.Id} (#{held.Number}): {why}; run {waiting.Id} (#{waiting.Number}) waits behind it and covers its change."); continue; }
                 gh(["api", "-X", "POST", $"repos/{repository}/actions/runs/{held.Id}/cancel"]);
                 output.WriteLine($"Cancelled run {held.Id} (#{held.Number}): {why}; run {waiting.Id} (#{waiting.Number}) waits behind it and covers its change.");
@@ -132,11 +138,22 @@ static class MainLaneYield
                 r.GetProperty("status").GetString() ?? "", r.GetProperty("run_attempt").GetInt64()))];
     }
 
+    /// <summary>One page of a run's jobs; a run with more jobs than the page holds fails the read, so a release job past it can't be missed.</summary>
+    static List<JsonElement> JobList(JsonDocument page)
+    {
+        var jobs = page.RootElement.GetProperty("jobs");
+        if (jobs.ValueKind != JsonValueKind.Array) throw new InvalidDataException("jobs isn't a list.");
+        var all = jobs.EnumerateArray().ToList();
+        if (page.RootElement.TryGetProperty("total_count", out var total) && total.GetInt64() > all.Count)
+            throw new InvalidDataException($"the run lists {total.GetInt64()} jobs, more than one page of {all.Count}.");
+        return all;
+    }
+
     /// <summary>Whether a release job is listed and not skipped: its needs passed, so the run may sign or publish.</summary>
     internal static bool Releasing(string json)
     {
         using var page = JsonDocument.Parse(json);
-        return page.RootElement.GetProperty("jobs").EnumerateArray().Any(j => Release.Contains(j.GetProperty("name").GetString()) &&
+        return JobList(page).Any(j => Release.Contains(j.GetProperty("name").GetString()) &&
             !(j.GetProperty("status").GetString() == "completed" && j.TryGetProperty("conclusion", out var c) && c.GetString() == "skipped"));
     }
 
@@ -144,9 +161,7 @@ static class MainLaneYield
     internal static (string? Stuck, long? Plan, bool PlanDone) ReadJobs(string json, DateTimeOffset now)
     {
         using var page = JsonDocument.Parse(json);
-        var jobs = page.RootElement.GetProperty("jobs");
-        if (jobs.ValueKind != JsonValueKind.Array) throw new InvalidDataException("jobs isn't a list.");
-        var all = jobs.EnumerateArray().ToList();
+        var all = JobList(page);
         string? stuck = null;
         foreach (var job in all.Where(j => Waiting.Contains(j.GetProperty("status").GetString())))
         {
