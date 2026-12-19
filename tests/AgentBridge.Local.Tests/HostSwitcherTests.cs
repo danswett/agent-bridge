@@ -130,6 +130,25 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
         Assert.Equal(new Step.Switch(P, X, Assert.Single(machine.AliveNow).Seen), Reconcile.Next(machine.Seen(P, X, N, X)));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_failed_proof_never_starts_a_halted_version_again(bool halted)
+    {
+        var old = machine.Run(P, N);
+        machine.CannotStart.Add("0.1.5");
+        if (halted) { machine.HaltedNow.Add("0.1.4"); }
+
+        var outcome = Switch(old);
+
+        Assert.Equal(halted ? SwitchResult.Unfinished : SwitchResult.Returned, outcome.Result);
+        Assert.Equal(halted ? "could not switch to 0.1.5: its host could not be started. 0.1.4 is halted, so it was not started again; "
+                + "the next look plans what runs (failed proof 1 of 3)"
+            : "could not switch to 0.1.5: its host could not be started. Still on 0.1.4, which was started again (failed proof 1 of 3)", outcome.Said);
+        Assert.Equal(halted ? 0 : 1, machine.AliveNow.Count());
+        Assert.Equal(1, machine.Record.FailedProofsOf("0.1.5", machine.Time.GetUtcNow()));
+    }
+
     [Fact]
     public void A_relay_that_is_not_connected_and_sessions_not_taken_back_are_said_and_do_not_fail_the_proof()
     {
