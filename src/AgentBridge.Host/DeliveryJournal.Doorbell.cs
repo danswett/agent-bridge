@@ -11,7 +11,7 @@ internal sealed record DoorbellRing(string Id, int Tag, int N, long First, long 
 public sealed partial class DeliveryJournal
 {
     readonly Dictionary<string, List<DoorbellRing>> rings = new(StringComparer.Ordinal);
-    // #6669 slice 1: mail a console too narrow for the pointer never rang (reason width). Closure is derived: a later ring covering it.
+    // #6669 slice 1: mail a console too narrow for the pointer never rang (reason width). Closure is derived: a later sighted ring covering it.
     // Kept in a keyed sidecar, never the journal: an older host replaying an unknown record would hold mailbox history damaged.
     readonly Dictionary<string, List<(long First, long Last, DateTimeOffset At)>> unrung = new(StringComparer.Ordinal);
     Action<string>? saveUnrung;
@@ -54,12 +54,14 @@ public sealed partial class DeliveryJournal
 
     string UnrungMac(string body) => Convert.ToHexStringLower(hmac.ComputeHash(StrictUtf8.GetBytes("mailbox-unrung\n" + body)));
 
-    // Open at until: a width refusal covered m by then, and no ring that typed anything covered it after.
+    // Open at until: a width refusal covered m by then, and no ring covering it after was confirmed (sighted) by then.
     bool Unrung(string session, long m, DateTimeOffset until) => unrung.GetValueOrDefault(session)?.Any(u => u.First <= m && m <= u.Last &&
         u.At <= until && !Rung(session, u.At, until, m)) == true;
 
-    bool Rung(string session, DateTimeOffset since, DateTimeOffset until, long? m) => rings.GetValueOrDefault(session)?.Any(r => r.Reason != "not-typed" &&
-        r.At >= since && r.At <= until && (m is not { } x || r.First <= x && x <= r.Last)) == true;
+    // Q12 P2 (#8814): a ring record is intent, flushed before any key; a crash or uncertain keys leave it pending though nothing
+    // may have shown. Only its sighting (ring-settled: the agent took the pointer) is notification.
+    bool Rung(string session, DateTimeOffset since, DateTimeOffset until, long? m) => rings.GetValueOrDefault(session)?.Any(r => r.State == "ring-settled" &&
+        r.At >= since && (r.Closed ?? r.At) <= until && (m is not { } x || r.First <= x && x <= r.Last)) == true;
 
     internal DoorbellRing[] Rings(string session) { lock (gate) { return rings.TryGetValue(session, out var list) ? [.. list] : []; } }
     internal string[] RingingSessions() { lock (gate) { return [.. rings.Where(p => p.Value.Any(r => r.Pending)).Select(p => p.Key)]; } }

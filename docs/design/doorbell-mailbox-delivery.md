@@ -87,8 +87,9 @@ fit that row. When a fresh read shows it cannot, the host types nothing, returns
 and logs `doorbell refused: reason=width` once per pointer text; the mail stays readable. A wider
 console or the next pointer rings as usual. Since #6669 slice 1 it also records the pointer's `m`
 range as unrung, once per new range, in `mailbox\unrung.txt`, a sidecar keyed with the journal's
-HMAC key; a later ring that typed and covers a message closes it. While open, the sender's status reads
-`Mailbox: queued; not rung, console too narrow.` (or `expired; ...`), `inbox show` adds
+HMAC key; a later covering ring closes it only once it is sighted (settled): its record is intent, written before any
+key, so a ring that parks, is recovered pending or retires unsighted leaves it open. While open, the sender's status reads
+`Mailbox: queued; not rung, console too narrow.` (or `expired; ...`), except while a ring is still in flight, `inbox show` adds
 `unrung=width`, and the expiry log adds `unrung=<count>`. The journal gains no record, so an older
 host reads it unchanged; an altered or unreadable sidecar is ignored (status only), and ranges older
 than eight days are dropped.
