@@ -198,7 +198,7 @@ that a cycle was seen even when a later error replaces its recorded crash, so a 
 exception or a CoreMessaging fail-fast, still resets the next start. A cycle never moves, resizes or restores the window during the run: that fallback
 resized a maximised window from a queued callback, re-laying out a long conversation where a second cycle fail-fasts (#7529).
 The first three cycles of a run also ask, from one low-priority callback, for the whole window to be measured and arranged again: a
-cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529); never more, so a cycle that recurs cannot keep handing the guard new passes to fail in.
+cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529); never more, so a cycle that recurs cannot keep handing the guard new passes to fail in. A cycle within two seconds of one of those relayouts means it did not settle the layout: relayouts stop for the run, and `app.log` says so once.
 An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
 `CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
 anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
