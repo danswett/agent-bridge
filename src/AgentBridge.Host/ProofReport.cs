@@ -45,8 +45,15 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
     static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(250);
     static readonly TimeSpan PipeWait = TimeSpan.FromSeconds(5);
 
-    HostProof current = new(host.Version, InstallStateFile.FolderOf(host.Payload), host.Profile, 0, 0, host.Time.GetUtcNow(), false,
-        false, false, false, RelayState.Off, 0, 0, [], []);
+    // Names this process from the first answer, so host.proof never says pid 0 to a caller that binds on it.
+    HostProof current = First(host);
+
+    static HostProof First(ProofInputs host)
+    {
+        var (pid, started) = host.Self();
+        return new(host.Version, InstallStateFile.FolderOf(host.Payload), host.Profile, pid, started, host.Time.GetUtcNow(), false,
+            false, false, false, RelayState.Off, 0, 0, [], []);
+    }
 
     // host.proof: what is known now, with the relay as it is this moment. Asked on the pipe, the answer is itself the
     // pipe answering, so the caller is not told "not yet" by the very thing that proves otherwise.
@@ -72,9 +79,27 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
             var began = time.GetTimestamp();
             // Dark: the file is written only where the supervisor owns updates. The pipe answers everywhere.
             var root = UpdateOwner.RootOf(host.Payload) is { } installation && UpdateOwner.Supervisor(installation) ? installation : null;
-            var (pid, started) = host.Self();
+            var (pid, started) = (current.Pid, current.Started);
             string[]? headless = null;
-            string? last = null;
+            // last is what was last said; written is what the file holds. A write that fails is tried again at every look
+            // until the file holds what was said, so one locked moment never leaves the supervisor an earlier report.
+            string? last = null, written = null;
+            var failing = false;
+            void Write(HostProof proof, string said)
+            {
+                if (root is null || written == said) { return; }
+                if (InstallStateFile.WriteProof(root, proof))
+                {
+                    written = said;
+                    if (failing) { log("proof: the report beside the record is written again"); }
+                    failing = false;
+                }
+                else if (!failing)
+                {
+                    failing = true;
+                    log("proof: the report beside the record could not be written; it is tried again at each look, and the pipe still answers it");
+                }
+            }
             var pipe = false;
             while (true)
             {
@@ -102,13 +127,21 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 {
                     last = now;
                     Volatile.Write(ref current, proof);
-                    if (root is not null && !InstallStateFile.WriteProof(root, proof)) { log("proof: the report beside the record could not be written; the pipe still answers it"); root = null; }
                 }
+                Write(Volatile.Read(ref current), last);
                 if (final)
                 {
                     var served = proof.ToProof();
                     log($"proof: {(served.Serving ? "serving" : $"not serving ({served.Missing})")} {time.GetElapsedTime(began).TotalSeconds:0.0} s after it began: {proof.Sessions} session(s), "
                         + $"{proof.Keepers} keeper(s), relay {proof.Relay.ToString().ToLowerInvariant()}{(unresolved.Count == 0 ? "" : $"; unresolved: {string.Join("; ", unresolved)}")}");
+                    // The final report is what a supervisor decides on: its write is tried again for as long again, then given up.
+                    var retrying = time.GetTimestamp();
+                    while (root is not null && written != last && time.GetElapsedTime(retrying) < Within)
+                    {
+                        await Task.Delay(Poll, time, stopping).ConfigureAwait(false);
+                        Write(Volatile.Read(ref current), last!);
+                    }
+                    if (root is not null && written != last) { log("proof: the final report beside the record could not be written; the pipe still answers it"); }
                     return;
                 }
                 await Task.Delay(Poll, time, stopping).ConfigureAwait(false);

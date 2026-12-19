@@ -23,6 +23,9 @@ public sealed class ProofReportTests : IDisposable
 
     public void Dispose() => Directory.Delete(root, recursive: true);
 
+    // The host Report() names, as a supervisor sees it running.
+    static readonly HostSeen Seen = new("default", 4120, 638700000000000000, "0.1.2", null);
+
     string Payload => Directory.CreateDirectory(Path.Combine(root, "slots", "0.1.2-" + new string('a', 64))).FullName;
 
     void SupervisorOwns() => File.WriteAllText(Path.Combine(root, UpdateOwner.FileName), "{\"Owner\":\"supervisor\"}");
@@ -155,16 +158,40 @@ public sealed class ProofReportTests : IDisposable
         var report = Report();
         HostProof? early = null;
 
-        await RunAsync(report, during: () => { early = InstallStateFile.ReadProof(root, "default"); keepers.Add("headless-1"); });
+        await RunAsync(report, during: () => { early = InstallStateFile.ReadProof(root, Seen); keepers.Add("headless-1"); });
 
         // Written before it is final, over what the last start left, so a supervisor with no pipe sees it as it comes.
         Assert.True(early is { Pid: 4120, Final: false, Keepers: 0 } && early.ToProof().Serving);
         Assert.Equal(["session headless-1: its keeper has not registered"], early!.Unresolved);
-        var read = InstallStateFile.ReadProof(root, "default")!;
+        var read = InstallStateFile.ReadProof(root, Seen)!;
         var said = report.Now();
         Assert.Equal((said.Version, said.Folder, said.Pid, said.Started, said.At, true, 2), (read.Version, read.Folder, read.Pid, read.Started, read.At, read.Final, read.Sessions));
         Assert.Equal(said.ToProof().Serving, read.ToProof().Serving);
         Assert.Equal(["host-proof.default.json", "slots", UpdateOwner.FileName], Directory.GetFileSystemEntries(root).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+    }
+
+    // R8 P2 on #8510: a write that fails (the file held open for a moment) is tried again, so the supervisor is not left
+    // reading the last start's report, and the final one is written once the file can be.
+    [Fact]
+    public async Task A_report_that_cannot_be_written_for_a_moment_is_written_once_it_can_be()
+    {
+        SupervisorOwns();
+        var path = InstallStateFile.ProofPath(root, "default")!;
+        File.WriteAllText(path, "{\"version\":\"0.1.1\",\"pid\":4120,\"started\":638700000000000000,\"final\":true}");
+        pass = Pass(("typed-1", 100));
+        var held = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        try
+        {
+            var report = Report();
+
+            await RunAsync(report, during: () => held.Dispose());
+
+            var read = InstallStateFile.ReadProof(root, Seen)!;
+            Assert.Equal(("0.1.2", true, true), (read.Version, read.Final, read.ToProof().Serving));
+            Assert.Equal(["proof: the report beside the record could not be written; it is tried again at each look, and the pipe still answers it",
+                "proof: the report beside the record is written again"], logged.Where(m => !m.StartsWith("proof: serving", StringComparison.Ordinal)));
+        }
+        finally { held.Dispose(); }
     }
 
     // A store that cannot be read for a moment is not a failed start; and whatever does stop the report stops only the report.
