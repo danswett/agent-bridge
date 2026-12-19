@@ -35,7 +35,8 @@ public interface ICallerGuard
 // knows to be an agent's (KnownProcess, matched by id and start time so a reused id does not
 // count) or is an agent CLI by name (AgentAncestry). It is the app when, failing that, its
 // ancestry was read in full and its own executable is AppExecutable beside this host, which is
-// how the app ships (docs/app-windows.md). Anything else is Other: a person's script, say, which
+// how the app ships (docs/app-windows.md), or, in an installation, that of a folder the slot
+// pointer names (IsAppImage). Anything else is Other: a person's script, say, which
 // may still read and answer as before, but not manage the host. So is one whose ancestry could
 // not be read in full: an agent may sit above what was read (fails closed).
 //
@@ -46,7 +47,7 @@ public interface ICallerGuard
 // mistake, through the obvious door: the agent-ha-bridge incident, not an attacker.
 public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string? appImage, IReadOnlyList<string>? agentNames = null, TimeProvider? time = null,
     Func<IProtocolChannel, ProcessAncestry>? ancestryOf = null, string? hostImage = null, Func<PeerProcess?>? desktopShell = null,
-    Func<string?>? activeApp = null) : ICallerGuard
+    Func<IReadOnlyList<string>?>? namedApps = null) : ICallerGuard
 {
     // The desktop shell (GetShellWindow's process), for callers that require it (desktopShell).
     public static PeerProcess? DesktopShell()
@@ -81,9 +82,11 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
     ProcessAncestry Ancestry(IProtocolChannel channel) =>
         ancestryOf?.Invoke(channel) ?? (channel as LocalChannel)?.Peer?.Ancestry ?? ProcessAncestry.Unknown;
 
-    // The app beside this host, or the app of the installation's active slot: after a slot switch the host runs on
-    // from the payload it started in while the app starts from the new slot (#8338).
-    bool IsAppImage(string? image) => image is not null && (Same(image, appImage) || (activeApp?.Invoke() is { } active && Same(image, active)));
+    // In an installation, only the apps of the folders it names (SlotLayout.NamedEntries, #8254): after a slot switch the
+    // host runs on from the payload it started in while the app starts from the new slot (#8338), and a folder nothing
+    // names is no app's, even the one beside this host. Outside one (namedApps absent or null), the app beside this host.
+    bool IsAppImage(string? image) => image is not null
+        && (namedApps?.Invoke() is { } named ? named.Any(app => Same(image, app)) : Same(image, appImage));
 
     static bool Same(string image, string? app) => app is not null
         && string.Equals(Path.GetFullPath(image), Path.GetFullPath(app), StringComparison.OrdinalIgnoreCase);

@@ -176,18 +176,81 @@ public sealed class CallerGuardTests
     }
 
     [Fact]
-    public void After_a_slot_switch_the_app_of_the_active_slot_is_the_app_and_others_are_not()
+    public void In_an_installation_only_the_named_apps_are_the_app_and_outside_one_the_app_beside_the_host_is()
     {
         const string Slot = @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.2-ab\AgentBridge.exe";
-        string? active = Slot;
-        var guard = new CallerGuard(() => [], App, activeApp: () => active);
+        const string Previous = @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.1-cd\AgentBridge.exe";
+        IReadOnlyList<string>? named = [Slot, Previous];
+        var guard = new CallerGuard(() => [], App, namedApps: () => named);
         PeerProcess[] desktop = [P(4, @"C:\Windows\explorer.exe")];
 
         Assert.Equal(CallerKind.App, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
-        Assert.Equal(CallerKind.App, guard.Classify([P(10, App, 5), .. desktop]).Kind);
-        Assert.Equal(CallerKind.Other, guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.1-cd\AgentBridge.exe", 5), .. desktop]).Kind);
-        active = null;
+        Assert.Equal(CallerKind.App, guard.Classify([P(10, Previous, 5), .. desktop]).Kind);
+        // The folder beside the host is no app's once it is not named.
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, App, 5), .. desktop]).Kind);
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.0-ef\AgentBridge.exe", 5), .. desktop]).Kind);
+        // An agent above a named app is still an agent's.
+        Assert.Equal(CallerKind.Agent, guard.Classify([P(10, Slot, 5), P(9, @"C:\tools\copilot.exe", 3), .. desktop]).Kind);
+        named = [];
         Assert.Equal(CallerKind.Other, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
+        named = null;
+        Assert.Equal(CallerKind.App, guard.Classify([P(10, App, 5), .. desktop]).Kind);
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
+    }
+
+    [Fact]
+    public void The_named_entries_are_the_verified_apps_of_the_pointer_s_current_and_previous_or_current_without_one()
+    {
+        var root = Directory.CreateTempSubdirectory("ab-slot-").FullName;
+        try
+        {
+            static string Target(string relative) => $$"""{"Slot":{"RelativePath":{{System.Text.Json.JsonSerializer.Serialize(relative)}},"Version":"0.1.2"},"Package":"packages/p"}""";
+            var pointer = Path.Combine(root, "active-slot.json");
+            void Point(string current, string? previous) =>
+                File.WriteAllText(pointer, $$"""{"Current":{{Target(current)}},"Previous":{{(previous is null ? "null" : Target(previous))}},"Generation":1}""");
+            string Install(string folder)
+            {
+                var app = Path.Combine(Directory.CreateDirectory(Path.Combine(root, folder)).FullName, CallerGuard.AppExecutable);
+                File.WriteAllText(app, "");
+                return app;
+            }
+            void Verify(string name) => File.WriteAllText(Path.Combine(root, "slots", name + ".verified.json"), "{}");
+            var current = Install("current");
+            var a = Install(@"slots\0.1.2-ab");
+            var b = Install(@"slots\0.1.1-cd");
+            var payload = Path.GetDirectoryName(current)!;
+
+            // Not an installation without Update.exe: the caller keeps the app beside the host.
+            Assert.Null(SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable));
+            File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+            Assert.Null(SlotLayout.NamedEntries(root, CallerGuard.AppExecutable));
+            // No pointer: current\ alone.
+            Assert.Equal([current], SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable));
+            // A pointer: its folders, each once verified, and never current\.
+            Point(@"slots\0.1.2-ab", @"slots\0.1.1-cd");
+            Assert.Empty(SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable)!);
+            Verify("0.1.2-ab");
+            Assert.Equal([a], SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable));
+            Verify("0.1.1-cd");
+            Assert.Equal([a, b], SlotLayout.NamedEntries(Path.GetDirectoryName(b)!, CallerGuard.AppExecutable));
+            Point(@"slots\0.1.2-ab", null);
+            Assert.Equal([a], SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable));
+            // An empty verification is none.
+            File.WriteAllText(Path.Combine(root, "slots", "0.1.2-ab.verified.json"), "");
+            Assert.Empty(SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable)!);
+            Verify("0.1.2-ab");
+            // Anything damaged names nothing.
+            foreach (var bad in new[] { @"slots\..", @"slots\0.1.2-ab\x", @"current", @"..\slots\0.1.2-ab", @"slots\" })
+            {
+                Point(@"slots\0.1.2-ab", bad);
+                Assert.Empty(SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable)!);
+            }
+            File.WriteAllText(pointer, "{not json");
+            Assert.Empty(SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable)!);
+            Point(@"slots\0.1.3-missing", null);
+            Assert.Empty(SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable)!);
+        }
+        finally { Directory.Delete(root, recursive: true); }
     }
 
     [Fact]

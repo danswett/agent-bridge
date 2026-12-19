@@ -73,6 +73,67 @@ public static class SlotLayout
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException or InvalidOperationException) { return null; }
     }
 
+    // #8254, ruling (a) of #8415: the app entries an installed host trusts, for a payload folder (root\current or
+    // root\slots\<name>). Those of the folders active-slot.json names, Current and Previous, each only once the slot has
+    // been verified (its slots\<name>.verified.json, SlotPointer's); root\current only when there is no pointer. Null
+    // when the folder is not a payload of an installation (no Update.exe), where the app beside the host is the app.
+    // Empty when the pointer is unreadable or damaged: an installed host trusts no folder it cannot name (fails closed).
+    public static IReadOnlyList<string>? NamedEntries(string payload, string entry)
+    {
+        try
+        {
+            if (InstallRoot(payload) is not { } root) { return null; }
+            var pointer = Path.Combine(root, "active-slot.json");
+            NoLinks(pointer);
+            if (!File.Exists(pointer)) { return Existing(Path.Combine(root, "current", entry)) is { } current ? [current] : []; }
+            using var document = Read(pointer);
+            if (document.RootElement.ValueKind != JsonValueKind.Object) { return []; }
+            var named = new List<string>(2);
+            foreach (var key in (string[])["Current", "Previous"])
+            {
+                if (!document.RootElement.TryGetProperty(key, out var target) || target.ValueKind == JsonValueKind.Null) { continue; }
+                if (SlotName(target) is not { } name) { return []; }
+                var verified = Path.Combine(root, "slots", name + ".verified.json");
+                NoLinks(verified);
+                if (!File.Exists(verified) || new FileInfo(verified).Length is <= 0 or > 1 << 20) { continue; }
+                if (Existing(Path.Combine(root, "slots", name, entry)) is { } executable) { named.Add(executable); }
+            }
+            return named;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException or InvalidOperationException) { return []; }
+    }
+
+    static string? InstallRoot(string payload)
+    {
+        payload = Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload));
+        var parent = Path.GetDirectoryName(payload);
+        var root = string.Equals(Path.GetFileName(payload), "current", StringComparison.OrdinalIgnoreCase) ? parent
+            : parent is not null && string.Equals(Path.GetFileName(parent), "slots", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(parent) : null;
+        return root is not null && File.Exists(Path.Combine(root, "Update.exe")) ? root : null;
+    }
+
+    static JsonDocument Read(string pointer)
+    {
+        using var file = new FileStream(pointer, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        if (file.Length is <= 0 or > 16 * 1024) { throw new InvalidDataException("Slot pointer size."); }
+        var bytes = new byte[file.Length];
+        file.ReadExactly(bytes);
+        return JsonDocument.Parse(bytes, new() { AllowDuplicateProperties = false, MaxDepth = 8 });
+    }
+
+    // The <name> of a pointer target's Slot.RelativePath, exactly slots/<name>; null otherwise.
+    static string? SlotName(JsonElement target) =>
+        target.ValueKind == JsonValueKind.Object && target.TryGetProperty("Slot", out var slot) && slot.ValueKind == JsonValueKind.Object
+        && slot.TryGetProperty("RelativePath", out var relative) && relative.ValueKind == JsonValueKind.String
+        && relative.GetString()!.Replace('\\', '/').Split('/') is ["slots", { Length: > 0 } name]
+        && name is not ("." or "..") && name.IndexOfAny([.. Path.GetInvalidFileNameChars(), ':']) < 0 ? name : null;
+
+    static string? Existing(string executable)
+    {
+        NoLinks(executable);
+        return File.Exists(executable) ? executable : null;
+    }
+
     static void NoLinks(string path)
     {
         for (string? current = path; current is not null; current = Path.GetDirectoryName(current))
