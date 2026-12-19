@@ -62,7 +62,7 @@ Nothing live is replaced (#3343); commit needs no app (S5); only the slot hostw/
 Each release is filled whole into `root\slots\<release-identity>-<package-digest>`, validated,
 then immutable (update-coordinator.md C/D). Readers hold leases; in-use slots are never deleted.
 The app or host stages under `UpdateCoordinator`'s single package-writer lock. Host discovery
-already uses the shared `ReleaseDiscovery` cache (src/AgentBridge.Host/HostUpdates.cs:28).
+used the shared `ReleaseDiscovery` cache until the host's own updater was removed (#8411); the app's still does.
 Under that lock, staging defers for writer intent OR a pending transaction; it proceeds inertly after terminal
 `failed-recovery` (§5b). U7 moves the App.Core slot types into a shared library for headless
 staging; no Windows service: this is a per-user LocalAppData install with an always-on logon-task

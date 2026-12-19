@@ -16,10 +16,10 @@ ready** is **Install between turns**, which installs at the first gap between tu
 six-hour backstop. A package is installed only if its bytes match its release's checksum, checked again in a copy
 in the profile's own folder that is what `Update.exe` installs (#984). The app downloads full packages only, so a
 release's delta is published but not used by it. An app from before #516
-still installs by itself once the host is idle, or after 6 hours regardless. Hosts check too,
-for Home Assistant's update entity, and install only when its Install is pressed. They read releases
-**anonymously** from the GitHub API (`GithubSource` with no token: src/AgentBridge.App/Platform.cs,
-src/AgentBridge.Host/HostUpdates.cs), so they never see draft releases. Until the Dev and Beta
+still installs by itself once the host is idle, or after 6 hours regardless. Hosts no longer check
+or install: the Home Assistant update path is removed (#8411). The app reads releases
+**anonymously** from the GitHub API (`GithubSource` with no token: src/AgentBridge.App/Platform.cs),
+so it never sees draft releases. Until the Dev and Beta
 channels (#451) and the halt list (REL-2) exist, that's the only lever. Once they do, a bad
 build is stopped by not promoting it past Dev, and machines on Beta never see it.
 

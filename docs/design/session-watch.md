@@ -99,7 +99,7 @@ no agent's grant.
 ### R5
 
 - CPU: `ProcessLoadSampler` (`CpuPercent`, `RunQueue`, `AvailableMemoryMiB`); limits mirror `docs/fleet-load-limits.json`.
-- Pending update: `IHostUpdates` (`Host.Core/Updates`); one notice per pending version.
+- Pending update: `IHostUpdates` (`Host.Core/Updates`); one notice per pending version. Nothing implements it since the host's own updater was removed (#8411).
 - Online but not receiving (#4248): no host-level signal exists today (only session-level `DeafSessionWatch`). **Default taken:** notify when
   the host's own delivery counters (`PushNotifier.NoteDeliveryFailure`, `ReplyService.Measured`) show 3 unconfirmed replies in 10 min (S5).
 
