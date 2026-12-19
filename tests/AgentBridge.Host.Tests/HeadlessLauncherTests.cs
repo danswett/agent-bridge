@@ -1,5 +1,6 @@
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
@@ -543,31 +544,9 @@ public sealed class HeadlessLauncherTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; }
         var now = new DateTimeOffset(2026, 12, 20, 9, 0, 0, TimeSpan.Zero);
         var headless = Open(clock: () => now);
-        async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named()
-        {
-            var (key, _, launching) = await Begin(headless);
-            var session = Guid.NewGuid().ToString("D");
-            Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
-            headless.Committed(key, session);
-            await launching;
-            var channel = new KeeperChannelsTests.Chan();
-            headless.Channels.Registered(key, channel);
-            return (key, session, channel);
-        }
-        var (idle, busy) = (await Named(), await Named());
-        var bytes = System.Text.Encoding.UTF8.GetBytes("a turn");
-        var turn = AgentBridge.Inbox.Contract.Envelope.Create(new(1, Guid.NewGuid(), "acct", new(busy.Session, AgentBridge.Inbox.Contract.AddressMode.SuccessorAllowed, null),
-            Guid.NewGuid(), 1, 1, AgentBridge.Inbox.Contract.Verb.Append, AgentBridge.Inbox.Contract.MessageClass.Normal, AgentBridge.Inbox.Contract.Schedule.NextTurn, null, null, null,
-            "text/plain", bytes.Length, Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
-            new(AgentBridge.Inbox.Contract.OriginKind.Agent, "local", "peer"));
-        Assert.NotNull(Store()!.Admit(turn).Receipt);
-        void Move(AgentBridge.Inbox.Contract.ReceiptState to)
-        {
-            var o = Store()!.Outcome(turn.Fields.OperationId)!.Value;
-            Assert.Null(Store()!.Transition(turn.Fields.OperationId, o.Revision, o.Receipt.Move(to)));
-        }
-        Move(AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted);
-        async Task Until(Func<bool> done) { for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(10); } Assert.True(done()); }
+        var (idle, busy) = (await Named(headless), await Named(headless));
+        var turn = Turn(busy.Session);
+        void Move(AgentBridge.Inbox.Contract.ReceiptState to) => this.Move(turn, to);
         var idleKeeper = Store()!.Launch(idle.Key)!;
         // The idle keeper is held at once; the busy one only once its turn ends (end), and is then held too.
         async Task<HeadlessLauncher.TurnHold> HoldTurnsAfter(Action end)
@@ -605,6 +584,86 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(["keeper.end"], busy.Channel.Sent);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
     }
+    // #8864 with the real fence (Q6): a turn still running at a person's press gets the reply it needs delivered while turns are waited for,
+    // commits, and the update then fences and suspends every session.
+    [Fact]
+    public async Task A_turn_running_at_a_persons_update_gets_its_reply_delivered_and_the_update_then_goes_on()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (idle, busy) = (await Named(headless), await Named(headless));
+        var turn = Turn(busy.Session);
+        var gate = new DeliveryGate();
+        KeeperSuspension? suspension = null;
+        var update = new PlannedStops(gate, TimeSpan.FromSeconds(30), _ => { }).PrepareUpdateStopAsync(
+            async ct => await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10), ct),
+            async (held, ct) => (suspension = await headless.SuspendForUpdateAsync(held as HeadlessLauncher.TurnHold, ct)) is { Complete: true } ? new Released(() => { }) : null);
+        await Until(() => headless.TurnWaiting is not null);
+        using (var reply = gate.TryEnterDelivery())
+        {
+            Assert.NotNull(reply);
+            Move(turn, AgentBridge.Inbox.Contract.ReceiptState.Processed);
+        }
+        using var stop = await update.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotNull(stop);
+        Assert.Null(gate.TryEnterDelivery());
+        Assert.Equal([Keeper, Keeper], suspension!.Ended);
+        Assert.Equal(["keeper.end"], idle.Channel.Sent);
+        Assert.Equal(["keeper.end"], busy.Channel.Sent);
+    }
+
+    // #8864: holds are taken one session at a time, so two sessions that are never idle at once still let the update go on. The one held
+    // first gets work meanwhile but starts no turn (its claim is refused); the other is held once its turn ends.
+    [Fact]
+    public async Task Sessions_never_idle_at_the_same_time_are_held_one_by_one()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (first, second) = (await Named(headless), await Named(headless));
+        var turn = Turn(first.Session);
+        var holding = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        await Until(() => Store()!.Launch(second.Key)!.Suspended);
+        var late = Turn(second.Session, admitted: false);
+        var o = Store()!.Outcome(late)!.Value;
+        Assert.Equal(LaunchRow.SuspendedCode, Store()!.Transition(late, o.Revision, o.Receipt.Uncertain(AgentBridge.Inbox.Host.InboxHost.Dispatching)));
+        Move(turn, AgentBridge.Inbox.Contract.ReceiptState.Processed);
+        using var held = await holding.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal((true, true), (Store()!.Launch(first.Key)!.Suspended, Store()!.Launch(second.Key)!.Suspended));
+        Assert.Null(headless.TurnWaiting);
+    }
+
+    async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless)
+    {
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel);
+        return (key, session, channel);
+    }
+
+    // An operation admitted for the session, by default moved into a turn (ProviderAdmitted).
+    Guid Turn(string session, bool admitted = true)
+    {
+        var bytes = System.Text.Encoding.UTF8.GetBytes("a turn");
+        var turn = AgentBridge.Inbox.Contract.Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AgentBridge.Inbox.Contract.AddressMode.SuccessorAllowed, null),
+            Guid.NewGuid(), 1, 1, AgentBridge.Inbox.Contract.Verb.Append, AgentBridge.Inbox.Contract.MessageClass.Normal, AgentBridge.Inbox.Contract.Schedule.NextTurn, null, null, null,
+            "text/plain", bytes.Length, Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "c", null, null),
+            new(AgentBridge.Inbox.Contract.OriginKind.Agent, "local", "peer"));
+        Assert.NotNull(Store()!.Admit(turn).Receipt);
+        if (admitted) { Move(turn.Fields.OperationId, AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted); }
+        return turn.Fields.OperationId;
+    }
+
+    void Move(Guid operation, AgentBridge.Inbox.Contract.ReceiptState to)
+    {
+        var o = Store()!.Outcome(operation)!.Value;
+        Assert.Null(Store()!.Transition(operation, o.Revision, o.Receipt.Move(to)));
+    }
+
+    static async Task Until(Func<bool> done) { for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(10); } Assert.True(done()); }
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
     // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
     [Fact]
