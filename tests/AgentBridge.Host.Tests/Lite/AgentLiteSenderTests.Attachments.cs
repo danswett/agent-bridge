@@ -203,6 +203,53 @@ public partial class AgentLiteSenderTests
         Assert.True(LiteAttachments.LocalPath(@"C:\a.txt"));
     }
 
+    // #8435: a DOS device name (with any extension) is refused as a device, before it is opened as one.
+    [Theory]
+    [InlineData("NUL")]
+    [InlineData("con.txt")]
+    [InlineData("COM1")]
+    [InlineData("lpt9.log")]
+    [InlineData("AUX .md")]
+    [InlineData("CONOUT$")]
+    public async Task A_dos_device_name_is_refused_as_a_device_before_it_is_opened(string name)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var r = new Rig();
+        using var files = new Files();
+        var deliver = new FileDeliver(new LiteDelivery(true, null));
+        ReceivingSelf(r, deliver);
+
+        var result = await WithFiles(r, files).SendAsync(Caller, new LiteSendInput(Self, "agent-b2", "hi") { Files = [Path.Combine(files.Folder, name)] }, default);
+
+        Assert.Equal(LiteKind.Refused, result.Kind);
+        Assert.Contains("a Windows device", result.Code);
+        Assert.Equal(0, files.Store.Count);
+        Assert.Null(LiteAttachments.Refusal(Path.Combine(files.Folder, "console.txt")));
+    }
+
+    // #8435: a drive letter mapped to a share, or a link on a local disk to a share, is refused before anything is opened.
+    [Fact]
+    public void A_mapped_drive_or_a_link_to_a_share_is_refused_and_a_local_link_is_not()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.Contains("network", LiteAttachments.Refusal(@"Z:\notes.txt", root => root == @"Z:\"));
+        Assert.Null(LiteAttachments.Refusal(@"C:\notes.txt", root => root == @"Z:\"));
+
+        using var files = new Files();
+        var local = files.Put("a.txt", [1]);
+        string share, near;
+        try
+        {
+            share = Directory.CreateSymbolicLink(Path.Combine(files.Folder, "share"), @"\\agent-bridge.invalid\share").FullName;
+            near = Directory.CreateSymbolicLink(Path.Combine(files.Folder, "near"), files.Folder).FullName;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; } // no symlink privilege here
+        Assert.Contains("network", LiteAttachments.Refusal(Path.Combine(share, "notes.txt")));
+        Assert.Contains("network", LiteAttachments.Refusal(Path.Combine(near, "share", "notes.txt")));
+        Assert.Null(LiteAttachments.Refusal(Path.Combine(near, "a.txt")));
+        Assert.Null(LiteAttachments.Refusal(local));
+    }
+
     [Fact]
     public void Files_bind_unambiguously_and_none_bind_the_text_alone()
     {
