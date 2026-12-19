@@ -109,6 +109,22 @@ public sealed class WindowSwitchTests : IDisposable
         Assert.Equal(found is null ? 2 : 1, logged.Count);
     }
 
+    [Fact]
+    public async Task The_host_switch_line_is_logged_once_behind_the_UI_thread_and_a_stuck_log_holds_up_nothing()
+    {
+        using var stuck = new ManualResetEventSlim();
+        var heard = new HostSwitchLine(l => { stuck.Wait(); logged.Add(l); }, Make.T0);
+        SwitchStatus Host(int s, bool final = true) => new($"switch: host {s}", "update", At: Make.T0.AddSeconds(s), Final: final);
+
+        var told = Task.Run(() => new[] { heard.Heard(null), heard.Heard(Host(5, final: false)), heard.Heard(Host(5)), heard.Heard(Host(5)), heard.Heard(Host(-1)), heard.Heard(Host(9)) });
+        Assert.Same(told, await Task.WhenAny(told, Task.Delay(TimeSpan.FromSeconds(10))));
+        Assert.Equal(new[] { false, true, true, false, true, true }, await told);
+        Assert.Empty(logged);
+        stuck.Set();
+        await heard.Flushed;
+        Assert.Equal(["switch: host 5", "switch: host 9"], logged);
+    }
+
     // The app's own start and quit cannot be run here (a window, a real updater), so their wiring is read.
     [Theory]
     [InlineData("Program.cs", "        WindowClosing?.Invoke(\"update\");")]
@@ -117,7 +133,7 @@ public sealed class WindowSwitchTests : IDisposable
     [InlineData("App.xaml.cs", "        if (!options.Background && !options.ToastActivated) { window.Activate(); Usable(); }")]
     [InlineData("App.xaml.cs", "                if (a.WindowOpen) { window.Activate(); Usable(); }")]
     [InlineData("App.xaml.cs", "            appUpdate.Measured = () => windowSwitch?.Said(connection.Status?.LastSwitch);")]
-    [InlineData("App.xaml.cs", "                if (last.Final && last.At >= appStarted) { AppLog.Write(last.Line); }")]
+    [InlineData("App.xaml.cs", "            connection.Changed += () => { if (hostSwitch.Heard(connection.Status?.LastSwitch)) { appUpdate.Changed(); } };")]
     public void The_app_tells_the_measurement_when_its_window_goes_and_when_it_is_usable(string file, string line)
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);

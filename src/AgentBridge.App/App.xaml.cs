@@ -436,17 +436,9 @@ public partial class App : Application
             updater.Changed += () => ui.Post(settings.UpdatesChanged);
             main.AppUpdate = appUpdate;
             // The host's measured switch (#8398): its line once in this log too, and its number after "Updated to version X.".
-            (DateTimeOffset? At, bool Final) switchSeen = default;
-            var appStarted = DateTimeOffset.UtcNow;
+            var hostSwitch = new HostSwitchLine(AppLog.Write, DateTimeOffset.UtcNow);
             appUpdate.Measured = () => windowSwitch?.Said(connection.Status?.LastSwitch);
-            connection.Changed += () =>
-            {
-                if (connection.Status?.LastSwitch is not { } last || (last.At, last.Final) == switchSeen) { return; }
-                switchSeen = (last.At, last.Final);
-                // Only a switch this app saw end: one that was over before it started is in the host's log already.
-                if (last.Final && last.At >= appStarted) { AppLog.Write(last.Line); }
-                appUpdate.Changed();
-            };
+            connection.Changed += () => { if (hostSwitch.Heard(connection.Status?.LastSwitch)) { appUpdate.Changed(); } };
             // How the update went (#1167): where the window was open for it, it opens again and says
             // so; an install that didn't take is said in the window either way, with Try again.
             if (announced is { } a)
