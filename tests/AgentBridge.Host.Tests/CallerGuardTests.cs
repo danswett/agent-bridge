@@ -99,6 +99,64 @@ public sealed class CallerGuardTests
             guard.Classify([P(30, App, 9), P(parent, @"C:\" + image, minutes), P(4, @"C:\Windows\explorer.exe")]).Kind);
     }
 
+    // #8599: the host's command line counts only with a person present. Below the first shell,
+    // the nearest ancestor that says who started it decides; svchost 7 is the Task Scheduler.
+    [Theory]
+    [InlineData(true, 1, @"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\WindowsTerminal.exe", @"C:\Windows\System32\svchost.exe")]
+    [InlineData(true, 1, @"C:\Windows\explorer.exe", "")]
+    [InlineData(true, 1, @"C:\Users\me\AppData\Local\Programs\Microsoft VS Code\Code.exe", @"C:\Windows\explorer.exe")]
+    [InlineData(true, 1, @"C:\Windows\System32\sihost.exe", @"C:\Windows\System32\svchost.exe")]
+    [InlineData(true, 1, @"C:\Windows\System32\RuntimeBroker.exe", @"C:\Windows\System32\svchost.exe")]
+    [InlineData(true, 1, @"C:\Windows\System32\OpenConsole.exe", @"C:\Windows\System32\svchost.exe")]
+    [InlineData(true, 1, @"C:\Windows\System32\conhost.exe", @"C:\Windows\System32\svchost.exe")]
+    [InlineData(true, 1, @"C:\Windows\System32\svchost.exe", "")]
+    [InlineData(true, 1, "", "")]
+    [InlineData(false, 1, @"C:\Windows\System32\taskhostw.exe", "")]
+    [InlineData(false, 1, @"C:\Windows\System32\taskeng.exe", "")]
+    [InlineData(false, 1, @"C:\Windows\System32\wbem\WmiPrvSE.exe", "")]
+    [InlineData(false, 1, @"C:\Windows\System32\services.exe", "")]
+    [InlineData(false, 1, @"C:\Windows\System32\OpenSSH\sshd.exe", "")]
+    [InlineData(false, 1, @"C:\Windows\System32\wscript.exe", "scheduler")]
+    [InlineData(false, 0, @"C:\Windows\explorer.exe", "")]
+    [InlineData(false, -1, @"C:\Windows\explorer.exe", "")]
+    public void The_hosts_command_line_needs_a_person_present(bool person, int session, string above, string top)
+    {
+        const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";
+        var guard = new CallerGuard(() => [], App, hostImage: host,
+            sessionOf: _ => session < 0 ? null : (uint)session, scheduler: () => 7);
+        List<PeerProcess> chain = [P(30, host, 9), P(25, @"C:\Program Files\PowerShell\7\pwsh.exe", 5), P(24, @"C:\Windows\System32\cmd.exe", 4)];
+        if (above.Length > 0) { chain.Add(P(above.EndsWith("svchost.exe") ? 6 : 20, above, 3)); }
+        if (top == "scheduler") { chain.Add(P(7, @"C:\Windows\System32\svchost.exe", 1)); }
+        else if (top.Length > 0) { chain.Add(P(8, top, 1)); }
+
+        var caller = guard.Classify(chain);
+
+        Assert.Equal(person ? CallerKind.HostCli : CallerKind.Other, caller.Kind);
+        if (!person) { Assert.StartsWith("host command line with no person present", caller.Description); }
+    }
+
+    [Fact]
+    public void The_task_schedulers_own_process_is_no_person_and_an_unknown_scheduler_refuses_nobody()
+    {
+        const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";
+        PeerProcess[] chain = [P(30, host, 9), P(25, @"C:\Program Files\PowerShell\7\pwsh.exe", 5), P(7, @"C:\Windows\System32\svchost.exe", 1)];
+
+        Assert.Equal(new Caller(CallerKind.Other, "host command line with no person present (started by the Task Scheduler, pid 7)"),
+            new CallerGuard(() => [], App, hostImage: host, sessionOf: _ => 1, scheduler: () => 7).Classify(chain));
+        Assert.Equal(CallerKind.HostCli, new CallerGuard(() => [], App, hostImage: host, sessionOf: _ => 1, scheduler: () => null).Classify(chain).Kind);
+        // Where this desktop's own shell must be the parent, that check alone decides.
+        Assert.Equal(CallerKind.HostCli, new CallerGuard(() => [], App, hostImage: host, desktopShell: () => P(4, @"C:\Windows\explorer.exe"),
+            sessionOf: _ => 0).Classify([P(30, host, 9), P(4, @"C:\Windows\explorer.exe")]).Kind);
+    }
+
+    [Fact]
+    public void On_Windows_the_session_and_the_task_scheduler_are_read_from_this_machine()
+    {
+        if (!OperatingSystem.IsWindows()) { Assert.Null(CallerGuard.SchedulerProcess()); return; }
+        Assert.NotNull(CallerGuard.SessionOf(Environment.ProcessId));
+        Assert.True(CallerGuard.SchedulerProcess() is { } pid && System.Diagnostics.Process.GetProcessById(pid).ProcessName == "svchost");
+    }
+
     [Fact]
     public void Only_a_migrate_or_rollback_that_is_not_a_dry_run_is_refused_inside_a_session()
     {

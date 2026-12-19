@@ -46,7 +46,7 @@ public interface ICallerGuard
 // mistake, through the obvious door: the agent-ha-bridge incident, not an attacker.
 public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string? appImage, IReadOnlyList<string>? agentNames = null, TimeProvider? time = null,
     Func<IProtocolChannel, ProcessAncestry>? ancestryOf = null, string? hostImage = null, Func<PeerProcess?>? desktopShell = null,
-    Func<string?>? activeApp = null) : ICallerGuard
+    Func<string?>? activeApp = null, Func<int, uint?>? sessionOf = null, Func<int?>? scheduler = null) : ICallerGuard
 {
     // The desktop shell (GetShellWindow's process), for callers that require it (desktopShell).
     public static PeerProcess? DesktopShell()
@@ -124,6 +124,7 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
             if (desktopShell is not null && (chain.Count < 2 || desktopShell() is not { StartedAt: not null } shell
                 || chain[1].Id != shell.Id || chain[1].StartedAt != shell.StartedAt))
             { return new Caller(CallerKind.Other, "host command line was not started directly from the desktop"); }
+            if (desktopShell is null && NoPerson(chain) is { } why) { return new Caller(CallerKind.Other, $"host command line with no person present ({why})"); }
             return new Caller(CallerKind.HostCli, $"agent-bridge-host's command line (pid {self.Id})");
         }
         return new Caller(CallerKind.Other, $"{(AgentAncestry.FileName(self.Image) is { Length: > 0 } file ? file : "a process")} (pid {self.Id}), which is not the {Product.App} beside this host");
@@ -131,6 +132,71 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
 
     static Caller Inside(IReadOnlyList<PeerProcess> chain, PeerProcess at, string which) =>
         new(CallerKind.Agent, at == chain[0] ? $"{which} (pid {at.Id})" : $"pid {chain[0].Id}, inside {which} (pid {at.Id})");
+
+    // #8599: what a person starts a terminal from, and what starts programs with nobody there. The
+    // nearest of either above the caller decides; a chain that names neither, or a svchost that is
+    // not the Task Scheduler (DcomLaunch starts packaged apps), is a person's: never refuse one.
+    static readonly HashSet<string> PersonSide = new(["explorer.exe", "sihost.exe", "RuntimeBroker.exe", "WindowsTerminal.exe", "OpenConsole.exe", "conhost.exe"], StringComparer.OrdinalIgnoreCase);
+    static readonly HashSet<string> Unattended = new(["taskhostw.exe", "taskeng.exe", "WmiPrvSE.exe", "services.exe", "wininit.exe", "sshd.exe"], StringComparer.OrdinalIgnoreCase);
+
+    string? NoPerson(IReadOnlyList<PeerProcess> chain)
+    {
+        if (sessionOf is null) { return null; }
+        // Session 0 has no desktop. A caller whose session cannot be read has most likely gone.
+        if (sessionOf(chain[0].Id) is not { } session) { return "its session could not be read"; }
+        if (session == 0) { return "session 0"; }
+        var tasks = scheduler?.Invoke();
+        foreach (var process in chain.Skip(1))
+        {
+            var file = AgentAncestry.FileName(process.Image);
+            if (file is null) { continue; }
+            if (PersonSide.Contains(file)) { return null; }
+            if (Unattended.Contains(file)) { return $"started by {file}, pid {process.Id}"; }
+            if (tasks is { } pid && process.Id == pid && file.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase))
+            { return $"started by the Task Scheduler, pid {pid}"; }
+        }
+        return null;
+    }
+
+    // The Terminal Services session a process runs in, or null when it cannot be read.
+    public static uint? SessionOf(int pid) =>
+        OperatingSystem.IsWindows() && ProcessIdToSessionId((uint)pid, out var session) ? session : null;
+
+    // The process the Task Scheduler service runs in, or null when the SCM will not say (fails open).
+    public static int? SchedulerProcess()
+    {
+        if (!OperatingSystem.IsWindows()) { return null; }
+        var manager = OpenSCManagerW(null, null, 0x0001);
+        if (manager == IntPtr.Zero) { return null; }
+        try
+        {
+            var service = OpenServiceW(manager, "Schedule", 0x0004);
+            if (service == IntPtr.Zero) { return null; }
+            try
+            {
+                var status = new uint[9];
+                return QueryServiceStatusEx(service, 0, status, 36, out _) && status[1] == 4 && status[7] != 0 ? (int)status[7] : null;
+            }
+            finally { CloseServiceHandle(service); }
+        }
+        finally { CloseServiceHandle(manager); }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern bool ProcessIdToSessionId(uint processId, out uint sessionId);
+
+    [System.Runtime.InteropServices.DllImport("advapi32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern IntPtr OpenSCManagerW(string? machine, string? database, uint access);
+
+    [System.Runtime.InteropServices.DllImport("advapi32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern IntPtr OpenServiceW(IntPtr manager, string name, uint access);
+
+    // SC_STATUS_PROCESS_INFO: SERVICE_STATUS_PROCESS, nine DWORDs; [1] is the state (4 running), [7] the process id.
+    [System.Runtime.InteropServices.DllImport("advapi32.dll")]
+    static extern bool QueryServiceStatusEx(IntPtr service, int level, uint[] buffer, uint size, out uint needed);
+
+    [System.Runtime.InteropServices.DllImport("advapi32.dll")]
+    static extern bool CloseServiceHandle(IntPtr handle);
 
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern IntPtr GetShellWindow();
