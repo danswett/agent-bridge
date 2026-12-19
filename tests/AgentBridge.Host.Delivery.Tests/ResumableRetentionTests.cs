@@ -241,58 +241,47 @@ public sealed class ResumableRetentionTests : IDisposable
 
     bool Archived(string id) => Directory.Exists(Path.Combine(home, "session-state-archive", id));
 
-    [Fact]
-    public void Off_by_default_the_host_archives_nothing()
+    [Theory]
+    [InlineData("off by default")]
+    [InlineData("discovery held")]
+    [InlineData("suspended sessions unreadable")]
+    public void Nothing_is_decided(string why)
     {
-        var (service, newest, old, waiting) = Wired(new Source(), keep: 0);
+        var (service, newest, old, waiting) = why switch
+        {
+            "off by default" => Wired(new Source(), keep: 0),
+            "discovery held" => Wired(new Source { Held = new("a slow pass", [AgentKind.Copilot]) }, keep: 1),
+            _ => Wired(new Source(), keep: 1, unreadable: true),
+        };
 
         Assert.Null(service.RetainResumable());
         Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
     }
 
-    [Fact]
-    public void Turned_on_the_host_archives_an_old_session_past_the_cap_but_never_a_live_one()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Turned_on_the_host_counts_an_old_session_past_the_cap_but_never_a_live_one_and_archives_only_with_resumableArchive(bool archive)
     {
-        var (service, newest, old, waiting) = Wired(new Source(), keep: 1);
+        var (service, newest, old, waiting) = Wired(new Source(), keep: 1, archive: archive);
 
         Assert.Equal(new RetentionResult(3, 1, 2, 0), service.RetainResumable());
-        Assert.True(Archived(old));
+        Assert.Equal(archive, Archived(old));
         Assert.False(Archived(newest) || Archived(waiting));
     }
 
-    [Fact]
-    public void Turned_on_without_resumableArchive_the_host_counts_but_moves_nothing()
+    [Theory]
+    [InlineData("suspended headless")]
+    [InlineData("discovery held after the pass began")]
+    [InlineData("found by discovery after the pass began")]
+    public void A_session_past_the_cap_is_kept(string why)
     {
-        var (service, newest, old, waiting) = Wired(new Source(), keep: 1, archive: false);
-
-        Assert.Equal(new RetentionResult(3, 1, 2, 0), service.RetainResumable());
-        Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
-    }
-
-    [Fact]
-    public void A_suspended_headless_session_past_the_cap_is_kept()
-    {
-        var (service, newest, old, waiting) = Wired(new Source(), keep: 1, suspendOld: true);
+        var source = new Source();
+        var (service, newest, old, waiting) = Wired(source, keep: 1, suspendOld: why == "suspended headless");
+        if (why.StartsWith("discovery")) { source.HeldOnSnapshot = new("a slow pass", [AgentKind.Copilot]); }
+        if (why.StartsWith("found")) { source.SeenAfterSnapshot = new Session { Id = old, Agent = AgentKind.Copilot, Status = SessionStatus.Working, StatusSince = T0, UpdatedAt = T0, Activity = new Activity() }; }
 
         Assert.Equal(new RetentionResult(3, 0, 3, 0), service.RetainResumable());
-        Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
-    }
-
-    [Fact]
-    public void While_discovery_is_held_nothing_is_decided_from_absence()
-    {
-        var (service, newest, old, waiting) = Wired(new Source { Held = new("a slow pass", [AgentKind.Copilot]) }, keep: 1);
-
-        Assert.Null(service.RetainResumable());
-        Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
-    }
-
-    [Fact]
-    public void When_suspended_sessions_cannot_be_read_nothing_is_decided()
-    {
-        var (service, newest, old, waiting) = Wired(new Source(), keep: 1, unreadable: true);
-
-        Assert.Null(service.RetainResumable());
         Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
     }
 
@@ -308,28 +297,6 @@ public sealed class ResumableRetentionTests : IDisposable
         }
         Assert.Equal(new RetentionResult(3, 1, 2, 0), service.RetainResumable());
         Assert.True(Archived(old));
-    }
-
-    [Fact]
-    public void Discovery_held_after_the_pass_began_keeps_every_folder()
-    {
-        var source = new Source();
-        var (service, newest, old, waiting) = Wired(source, keep: 1);
-        source.HeldOnSnapshot = new("a slow pass", [AgentKind.Copilot]);
-
-        Assert.Equal(new RetentionResult(3, 0, 3, 0), service.RetainResumable());
-        Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
-    }
-
-    [Fact]
-    public void A_session_discovery_finds_after_the_pass_began_is_kept()
-    {
-        var source = new Source();
-        var (service, _, old, _) = Wired(source, keep: 1);
-        source.SeenAfterSnapshot = new Session { Id = old, Agent = AgentKind.Copilot, Status = SessionStatus.Working, StatusSince = T0, UpdatedAt = T0, Activity = new Activity() };
-
-        Assert.Equal(new RetentionResult(3, 0, 3, 0), service.RetainResumable());
-        Assert.False(Archived(old));
     }
 
     [Fact]
