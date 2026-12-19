@@ -132,15 +132,19 @@ public class ContractTests
         Assert.Equal("at", at.Key);
         Assert.True(DateTimeOffset.TryParse(at.Value!.GetValue<string>(), System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out _));
 
+        // The daemon's record ends with its Install and Check buttons. This host serves neither (#8411): it
+        // publishes the entity alone, and both stay on the list of what it withdraws at each start.
         var update = Contract.Publications("update");
         var (updateTopic, updateConfig) = HaContract.UpdateConfig(Slug, Machine);
-        Contract.Equal(update,
+        Contract.Equal([.. update.Take(3)],
         [
             new Published(updateTopic, HaContract.Serialize(updateConfig), true),
             new Published(HaContract.UpdateStateTopic(Slug), HaContract.Serialize(HaPayloads.UpdateState("0.1.0")), true),
             new Published(HaContract.UpdateAttributesTopic(Slug), HaContract.Serialize(HaPayloads.UpdateAttributes()), true),
-            .. HaContract.UpdateButtonConfigs(Slug, Machine).Select(b => new Published(b.Topic, HaContract.Serialize(b.Config), true)),
         ]);
+        var buttons = new[] { "install_update", "check_updates" }.Select(key => HaContract.DiscoveryTopic("button", HaContract.MachineNode(Slug), key)).ToList();
+        Assert.Equal(buttons, update.Skip(3).Select(p => p.Topic));
+        Assert.All(buttons, topic => Assert.Contains(topic, HaContract.MachineTopics(Slug)));
     }
 
     [Fact]

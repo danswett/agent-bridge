@@ -593,35 +593,23 @@ public static class HaPayloads
         return (client, key, u.Label, state, attributes);
     }
 
-    // Publish-CopilotMqttUpdate's state and attributes, for a host that offers no update through
-    // Home Assistant: the version it runs, reported as current, so the dashboard shows the version
-    // and draws no install button (there is nothing here to press it).
-    public static JsonObject UpdateState(string installedVersion) =>
-        UpdateState(installedVersion, installedVersion, null, "", false, null);
-
-    // The whole state. latest_version only when known: stock MQTT update rejects a null version,
-    // and its absence is what takes the entity's availability away ("not established").
-    // update_percentage always present, null when there is none, as an omitted key keeps the last
-    // one shown. Notes capped as the daemon caps them, because the payload travels through MQTT.
-    public static JsonObject UpdateState(string installedVersion, string? latestVersion, string? releaseUrl, string? notes, bool inProgress, double? proportion)
+    // Publish-CopilotMqttUpdate's state and attributes, as this host says them: the version it runs,
+    // reported as current, so the dashboard shows the version and draws no install button. No
+    // update goes through Home Assistant (#8411), so nothing here is ever newer, in progress or at
+    // a stage. latest_version must be there: stock MQTT update rejects a null version, and its
+    // absence takes the entity's availability away. update_percentage is there and null, as an
+    // omitted key keeps the last one shown.
+    public static JsonObject UpdateState(string installedVersion) => new()
     {
-        var summary = notes ?? "";
-        if (summary.Length > 2000) { summary = summary[..1997] + "..."; }
-        var state = new JsonObject
-        {
-            ["installed_version"] = installedVersion,
-            ["title"] = HaContract.UpdateTitle,
-            ["release_summary"] = summary,
-            ["in_progress"] = inProgress,
-            ["update_percentage"] = proportion is { } p ? Math.Round(p * 100, 0, MidpointRounding.ToEven) : null,
-        };
-        if (!string.IsNullOrWhiteSpace(latestVersion)) { state["latest_version"] = latestVersion; }
-        if (!string.IsNullOrEmpty(releaseUrl)) { state["release_url"] = releaseUrl; }
-        return state;
-    }
+        ["installed_version"] = installedVersion,
+        ["title"] = HaContract.UpdateTitle,
+        ["release_summary"] = "",
+        ["in_progress"] = false,
+        ["update_percentage"] = null,
+        ["latest_version"] = installedVersion,
+    };
 
-    public static JsonObject UpdateAttributes(string stage = "", string detail = "") => new() { ["stage"] = stage, ["stage_detail"] = detail };
-
+    public static JsonObject UpdateAttributes() => new() { ["stage"] = "", ["stage_detail"] = "" };
     // [DateTimeOffset]::Now.ToString('o'), as every daemon timestamp is written.
     public static string Stamp(DateTimeOffset now) => now.ToLocalTime().ToString("o", CultureInfo.InvariantCulture);
 }
