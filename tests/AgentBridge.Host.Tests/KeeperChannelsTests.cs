@@ -138,6 +138,32 @@ public sealed class KeeperChannelsTests
         Assert.Equal(("acp-turn-1", 2), channels.TurnOf(Session, now) is { } t ? (t.Turn.Turn, t.Turn.Held) : default);
     }
 
+    // #8600 PR3: the oldest op waiting behind the turn, when the keeper names it, is kept with the turn and said in the host's log; a malformed
+    // one is refused like any other known field.
+    [Fact]
+    public void A_turn_report_naming_its_oldest_waiting_op_keeps_it()
+    {
+        var log = new List<string>();
+        var channels = new KeeperChannels(s => s == Session ? request : null) { Log = log.Add };
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var (now, op) = (DateTimeOffset.Parse("2026-12-16T18:05:00Z"), Guid.NewGuid());
+        JsonElement With(object oldest) => JsonSerializer.SerializeToElement(new
+        {
+            request = request.ToString("D"), turn = "acp-turn-1", since = "2026-12-16T18:00:00.0000000+00:00", held = 2, urgent = 0, oldest,
+        });
+
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(new { op = "op-1", since = "2026-12-16T17:00:00.0000000+00:00" }), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(new { op = op.ToString("D"), since = "an hour ago" }), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, With(7), now)));
+        Assert.Null(channels.TurnOf(Session, now));
+        Assert.Equal("reported", Result(channels.Report(keeper, With(new { op = op.ToString("D"), since = "2026-12-16T17:00:00.0000000+00:00" }), now)));
+        Assert.Equal((op, DateTimeOffset.Parse("2026-12-16T17:00:00Z")), channels.TurnOf(Session, now)?.Turn.Oldest);
+        Assert.Equal([$"[keeper-turn] launch {request:D} turn acp-turn-1 opened 18:00:00Z, 2 held (0 urgent), the oldest op {op:D} queued 17:00:00Z"], log);
+        Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", held: 2), now)));
+        Assert.Null(channels.TurnOf(Session, now)?.Turn.Oldest);
+    }
+
     // A connection that broke between the open check and the send is the same as none: the stop then terminates the keeper.
     [Fact]
     public async Task A_send_on_a_broken_connection_is_answered_false()
