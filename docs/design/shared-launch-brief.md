@@ -88,6 +88,13 @@ Personal/raw launches and restores remain unchanged; a resume is not a new
 assignment. Brief text never supplies authority: host/grant/claim/kill-switch
 checks remain independently enforced by the existing native admission path.
 
+A person's launch form (T5) uses the same composer through the host, never its
+own copy: `brief.preview` returns the standing text and digest the form shows,
+and `session.launch` sends `launchBrief {role, provider, shownDigest}` with the
+assignment as `prompt`. The host composes from its own pack and refuses a stale
+digest ([v1-launch.md](../protocol/v1-launch.md#launch-brief)). T5a is the host
+side; T5b (Windows) and T5c (PWA) are the forms.
+
 ## Required-text assertion and red-first proof
 
 Tests: `tests\AgentBridge.Blueprint.Tests\LaunchBriefTests.cs`.

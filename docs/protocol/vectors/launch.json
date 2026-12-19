@@ -164,6 +164,20 @@
             "workspace": "agent-bridge",
             "model": "gpt-5.6[1m]:latest"
           }
+        },
+        {
+          "name": "a-form-launch-with-a-previewed-brief",
+          "json": {
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "agent": "copilot",
+            "workspace": "agent-bridge",
+            "prompt": "Fix #1234",
+            "launchBrief": {
+              "role": "builder",
+              "provider": "github",
+              "shownDigest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }
+          }
         }
       ],
       "refused": [
@@ -578,6 +592,66 @@
           "reason": "a prompt cannot start with !, which the agent would run as a shell command; type commands at the machine"
         },
         {
+          "name": "a-launch-brief-without-its-shown-digest",
+          "json": {
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "agent": "copilot",
+            "workspace": "agent-bridge",
+            "launchBrief": {
+              "role": "builder",
+              "provider": "github",
+              "shownDigest": ""
+            }
+          },
+          "refusedBy": "LaunchProtocol.Check",
+          "reason": "launchBrief needs a role, a provider and the shownDigest of the brief.preview the form showed"
+        },
+        {
+          "name": "a-launch-brief-without-a-provider",
+          "json": {
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "agent": "copilot",
+            "workspace": "agent-bridge",
+            "launchBrief": {
+              "role": "builder",
+              "shownDigest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }
+          },
+          "refusedBy": "LaunchProtocol.Check",
+          "reason": "launchBrief needs a role, a provider and the shownDigest of the brief.preview the form showed"
+        },
+        {
+          "name": "a-launch-brief-on-a-resume",
+          "json": {
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "resume": "4f0c2a1e-9d3b-4e6f-8a7c-5b1d2e3f4a5b",
+            "launchBrief": {
+              "role": "builder",
+              "provider": "github",
+              "shownDigest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }
+          },
+          "refusedBy": "LaunchProtocol.Check",
+          "reason": "launchBrief is only for a new session, without oneShot"
+        },
+        {
+          "name": "a-launch-brief-on-a-one-shot",
+          "json": {
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "oneShot": true,
+            "agent": "copilot",
+            "workspace": "agent-bridge",
+            "prompt": "go",
+            "launchBrief": {
+              "role": "builder",
+              "provider": "github",
+              "shownDigest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            }
+          },
+          "refusedBy": "LaunchProtocol.Check",
+          "reason": "launchBrief is only for a new session, without oneShot"
+        },
+        {
           "name": "missing-request",
           "json": {},
           "refusedBy": "parse"
@@ -590,6 +664,103 @@
           "refusedBy": "parse"
         }
       ]
+    },
+    "LaunchBriefChoice": {
+      "direction": "client",
+      "valid": [
+        {
+          "name": "builder-on-github",
+          "json": {
+            "role": "builder",
+            "provider": "github",
+            "shownDigest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-role",
+          "json": {
+            "role": 42,
+            "provider": "github",
+            "shownDigest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "BriefPreviewRequest": {
+      "direction": "client",
+      "valid": [
+        {
+          "name": "builder-on-github",
+          "json": {
+            "role": "builder",
+            "provider": "github"
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-role",
+          "json": {
+            "role": 42,
+            "provider": "github"
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
+    "BriefPreviewResult": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "the-standing-text",
+          "json": {
+            "text": "You are a builder.",
+            "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "name": "wrong-type-text",
+          "json": {
+            "text": 42,
+            "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          },
+          "reads": {
+            "text": "",
+            "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+        }
+      ],
+      "refused": []
+    },
+    "LaunchBriefDigest": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "builder-on-github",
+          "json": {
+            "role": "builder",
+            "provider": "github",
+            "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+        },
+        {
+          "name": "wrong-type-role",
+          "json": {
+            "role": 42,
+            "provider": "github",
+            "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          },
+          "reads": {
+            "role": "",
+            "provider": "github",
+            "digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          }
+        }
+      ],
+      "refused": []
     },
     "LaunchedTransfer": {
       "direction": "host",
