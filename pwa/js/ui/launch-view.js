@@ -60,7 +60,7 @@ export const launchPending = (entry) => !!entry && (entry.state === 'sending' ||
 // What a launch's progress or outcome says. tone: progress | ok | warn | bad. session: the id of
 // the session it started, when known; a start without one has no card to open, so it says where
 // to find it.
-export function describeLaunch(entry, { machineName, session = entry?.detail?.session, agentLabel } = {}) {
+export function describeLaunch(entry, { machineName, session = entry?.detail?.session, agentLabel, os } = {}) {
   const on = machineName ? ` on ${machineName}` : '';
   const name = machineName || 'The machine';
   switch (entry.state) {
@@ -92,7 +92,8 @@ export function describeLaunch(entry, { machineName, session = entry?.detail?.se
     }
     case 'refused': {
       const r = classifyRefusal(entry.reason, d.code);
-      const text = r.kind === 'noFolder' ? `Not launched: no approved folder on ${machineName || 'this machine'}.`
+      // With the next step, as the form gives it: a refresh that fails after it leaves the old list up.
+      const text = r.kind === 'noFolder' ? `Not launched: no approved folder on ${machineName || 'this machine'}. ${sentence(approveRoute(machineName || 'this machine', os).replace(/^./, (c) => c.toUpperCase()))}`
         : r.kind === 'notOffered' ? `Not launched: ${name} doesn't offer ${r.value ?? `that ${r.control}`}.`
         : r.kind === 'off' ? `${name} isn't taking launches: ${sentence(entry.reason || 'launching is off there')}`
         : entry.reason ? `Not launched: ${sentence(entry.reason)}` : `Not launched: ${name} gave no reason. Nothing was started.`;
@@ -190,7 +191,9 @@ export class LaunchPanel {
   // launched sessions with, not suggested again though their sessions may not be listed yet.
   #nameEdited = false;
   // May start agents (ui.md 6.15 rule 4): changed by the person since the last press, so a start does not tick it again.
-  #mayStartEdited = false;
+  // Edits of May start agents, and the count when each machine's last launch was pressed: a start ticks it again only if unchanged since.
+  #mayStartEdits = 0;
+  #mayStartAt = new Map();
   #launchedNames = new Set();
 
   // titles: every machine's listed live sessions' titles (a session launched with a fleet name is listed under it).
@@ -282,7 +285,7 @@ export class LaunchPanel {
     // Plan mode (owner, Dec 16): an explicit choice for each launch, never a default.
     e.plan = h('input', { type: 'checkbox', name: 'plan' });
     // May start agents (#2777): the session gets the agent launch scope. Ticked by default (owner ruling, Dec 14).
-    e.mayStart = h('input', { type: 'checkbox', name: 'mayStart', onchange: () => { this.#mayStartEdited = true; this.#drawMore(); } });
+    e.mayStart = h('input', { type: 'checkbox', name: 'mayStart', onchange: () => { this.#mayStartEdits++; this.#drawMore(); } });
     e.mayStart.checked = true;
     // The job a person gives a coordinator session they launch (#4318); blank for a worker.
     e.role = h('input', { type: 'text', name: 'role', maxlength: 64, autocomplete: 'off', placeholder: 'Leave blank for a worker. A lead, Quality or SRE session: its role name',
@@ -293,7 +296,7 @@ export class LaunchPanel {
     e.fleetName = h('input', { type: 'text', name: 'fleetName', maxlength: 64, autocomplete: 'off', placeholder: 'Optional. The name agents find this session by',
       oninput: () => { this.#nameEdited = true; this.#drawNameError(); } });
     e.nameError = h('span', { class: 'note warn launch-name-error', id: 'launch-fleet-name-error', hidden: true });
-    for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName]) { c.classList.add('text-input'); }
+    for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName, e.role]) { c.classList.add('text-input'); }
     // A remembered choice no longer offered, said once at its control (ui.md 6.15 rule 4).
     e.gone = Object.fromEntries(['agent', 'workspace', ...TUNING].map((k) => [k, h('span', { class: 'note launch-gone', hidden: true })]));
     e.fields = {
@@ -922,7 +925,7 @@ export class LaunchPanel {
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
       return;
     }
-    this.#mayStartEdited = false;
+    const edits = this.#mayStartEdits;
     if (launch.transfer) {
       // Signed once, for this press: a resend carries the same command, which the machine the
       // session is on acts on once.
@@ -948,7 +951,8 @@ export class LaunchPanel {
     this.#jumped = null;
     this.#localLine = null;
     this.launched(target.hostId);
-    this.service.submit({ hostId: target.hostId, launch });
+    const sent = this.service.submit({ hostId: target.hostId, launch });
+    if (sent) { this.#mayStartAt.set(target.hostId, { request: sent.request, edits }); }
   }
 
 
@@ -1176,6 +1180,12 @@ export class LaunchPanel {
     if (entry?.state === 'done' && hostId && entry.outcome === 'unconfirmed' && entry.detail?.trust?.id) {
       this.#asked.set(hostId, { question: entry.detail.trust, prompt: entry.answer?.prompt ?? null, fleetName: entry.answer?.fleetName ?? null, request: entry.request });
     }
+    // May start agents is ticked again once for that launch's start, here or seen on coming back to its machine.
+    const press = this.#mayStartAt.get(hostId);
+    if (entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome) && press?.request === entry.request) {
+      this.#mayStartAt.delete(hostId);
+      if (press.edits === this.#mayStartEdits) { this.els.mayStart.checked = true; }
+    }
   }
 
   #asked = new Map();
@@ -1203,7 +1213,9 @@ export class LaunchPanel {
   // An edit or a clear is the person's: no redraw replaces it.
   #suggestName() {
     const e = this.els;
-    if (this.#nameEdited || !this.#options) { return; }
+    if (!this.#options) { return; }
+    // The text is kept, but whether it is still taken is drawn again.
+    if (this.#nameEdited) { this.#drawNameError(); return; }
     const listed = new Set(this.titles());
     e.fleetName.value = e.fields.fleetName.hidden ? ''
       : suggestFleetName(this.#agent(e.agent.value)?.label, e.workspace.value, (n) => listed.has(n) || this.#launchedNames.has(n));
@@ -1263,22 +1275,29 @@ export class LaunchPanel {
     // unless ticked again (Try again resends the launch as it was), and ticked again after a launch starts. Codex's is off after either.
     const failed = entry?.state === 'failed' || (entry?.state === 'done' && entry.outcome === 'refused');
     const started = entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome);
-    if (started && !this.#mayStartEdited) { this.els.mayStart.checked = true; }
     if (failed || started) { this.#headlessFor = { copilot: started, codex: false }; this.#drawHeadless(); }
     if (entry?.state !== 'done') { return; }
-    if (entry.outcome === 'started') { this.els.prompt.value = ''; this.els.role.value = ''; this.#drawCount(); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
+    if (entry.outcome === 'started') { this.#clearPrompt(entry.answer?.prompt); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A
     // busy that names a folder-trust question may name one that can be answered now, which the
     // choices shown from before may still list as not.
     // A refusal or failure may be the host saying the form shown, perhaps from the cache, is out of date.
-    if (['started', 'unconfirmed', 'refused', 'failed'].includes(entry.outcome) || (entry.outcome === 'busy' && entry.detail?.trust)) { this.refresh(); }
-    // A value no longer offered: its picker takes focus, More options opened for it.
+    const refreshed = ['started', 'unconfirmed', 'refused', 'failed'].includes(entry.outcome) || (entry.outcome === 'busy' && entry.detail?.trust) ? this.refresh() : null;
+    // A value no longer offered: its picker takes focus, More options opened for it, once the
+    // refreshed choices are drawn (they may hide that picker, and focus is then on Launch).
     const refusal = entry.outcome === 'refused' ? classifyRefusal(entry.reason, entry.detail?.code) : null;
-    if (refusal?.kind === 'notOffered' && this.#open && hostId === this.#target?.hostId) { this.#focusPicker(refusal.control); }
+    if (refusal?.kind === 'notOffered') {
+      (refreshed ?? Promise.resolve()).then(() => {
+        if (this.#open && hostId === this.#target?.hostId && this.service.get(hostId)?.request === entry.request) { this.#focusPicker(refusal.control); }
+      });
+    }
   }
 
   #focusPicker(control) {
     const e = this.els;
+    const field = e.fields[control];
+    if (e.form.hidden) { return; }
+    if (!e[control] || !field || field.hidden) { e.launch.focus(); return; }
     if (['profile', 'model', 'effort', 'context'].includes(control) && !e.more.open) { e.more.open = true; this.#moreToggled(); }
     e[control]?.focus();
     e[control]?.scrollIntoView?.({ block: 'nearest' });
@@ -1339,7 +1358,7 @@ export class LaunchPanel {
       entry = { ...entry, outcome: 'started', reason: null };
     }
     const gone = entry?.state === 'done' && entry.request === this.#busyEnded;
-    let shown = entry && !gone ? describeLaunch(entry, { machineName: this.#target?.machineName, session, agentLabel: this.#agent(entry.answer?.agent)?.label }) : { text: '', tone: '' };
+    let shown = entry && !gone ? describeLaunch(entry, { machineName: this.#target?.machineName, os: this.#target?.os, session, agentLabel: this.#agent(entry.answer?.agent)?.label }) : { text: '', tone: '' };
     // "Try again in a moment" is over once the moment is (LAUNCH_BUSY_PAUSE_MS); a resume held back
     // while discovery runs is the waiting form (progress), which the machine's own list ends.
     if (entry?.state === 'done' && entry.outcome === 'busy' && shown.tone === 'warn' && this.#busyFor !== entry.request) {
