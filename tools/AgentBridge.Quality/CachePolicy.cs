@@ -38,7 +38,7 @@ static partial class CachePolicy
     [GeneratedRegex(@"(^|[/\\*])(obj|bin)([/\\]|$)", RegexOptions.Multiline)]
     private static partial Regex BuildOutput();
     // Pin shell + complete script, not a shell parser: an executable can come from a variable or environment.
-    // ci.yml plan and quality-gate changes must deliberately re-review this no-build-server contract before updating a fingerprint.
+    // ci.yml plan and gate (quality-gate, app-gate) changes must deliberately re-review this no-build-server contract before updating a fingerprint.
     static readonly HashSet<string> PlanningScripts = [
         "FEB16E24B6125FB814C793300F18C49D237947727DEEFE1059D5F0E920334632", // Git's bash (a release dispatch on ab-ci-release, a pull request on ab-ci-pr-light)
         "8838E78E6BCE872FA4EA9D0EC6AD2F0B8B007A214891BD12116DE5B15C14DF6A", // Manual admission (bash)
@@ -65,7 +65,7 @@ static partial class CachePolicy
         "22B43367CC0022583CFEE4FFCCDF83E85A05609CE7924ADB459CA41C1CAA6F30", // Gate: waiver build
         "10C508449893FF86EA544720A1AACD017EA7DF792BB338D5A7C8E4D356B52B88", // Gate: win-arm64 waiver
         "56F68AE88620DEBCCEAA6B6A655D15A277D3CE424947F9A8BC6C7411A6E3331D", // Gate: app result
-        "5F98A7578DFF50A017EBAC96B4675B5F902FD261630D2C77BF98D7896A5B6E85", // Gate: selected jobs passed
+        "CEBEDD3FB497DCBBA76506935B18398A74E9E24F72D6854FC2056391B369ECC3", // Gate: selected jobs passed (with the main-borrow pool advisory)
         "4F8C2DF851CEAED6A056E7934894BECB3441A561E8E64EE8508C80150AB5A454", // Gate: draft notice (pwsh)
         "6F80945B09CDF75951E6FB474036B13B1FAD3AA35929925F410CF351C457CDD8", // Light lane wait (AB_CI_PR_LIGHT)
     ];
@@ -114,10 +114,11 @@ static partial class CachePolicy
             if (caches.Any(s => !(Child(s, "with") is YamlMappingNode w && (Scalar(w, "path") ?? "").Trim().StartsWith("${{ runner.temp }}", StringComparison.Ordinal)))) { problems.Add($"{ab} it caches only from ${{{{ runner.temp }}}}"); }
             // Artifact uploads cannot start .NET build servers and may publish the cleanup result.
             var last = top.LastOrDefault(s => Action(s) != "actions/upload-artifact");
-            if (!(name is "plan" or "quality-gate" && Child(root, "defaults") is null && Child(job, "defaults") is null && DisablesBuildServers(steps.Select(s => s.Step)))
+            // app-gate runs quality-gate's steps (ci.yml's check-gate-steps), so the same fingerprints hold it.
+            if (!(name is "plan" or "quality-gate" or "app-gate" && Child(root, "defaults") is null && Child(job, "defaults") is null && DisablesBuildServers(steps.Select(s => s.Step)))
                 && (last is null || Expression(Scalar(last, "if")) != "always()" || !Run(last).Contains("dotnet build-server shutdown", StringComparison.Ordinal)))
             {
-                problems.Add($"{ab} its last non-upload step stops its build servers: if: always(), dotnet build-server shutdown; plan and quality-gate may instead disable build servers on every build");
+                problems.Add($"{ab} its last non-upload step stops its build servers: if: always(), dotnet build-server shutdown; plan, quality-gate and app-gate may instead disable build servers on every build");
             }
         }
         return problems;

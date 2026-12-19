@@ -1547,7 +1547,7 @@ connector's Install button on a machine the dashboard drives.
   `critical-release` box and `critical-reason` text, which only someone with write access can run (never a label or
   anything a pull request sets); the plan job lets it through only on `main` with a reason, at once, before any build.
   Only Quality runs it, on an owner or Chief call; `use_ab_ci` (on by default) runs its plan, Windows product shards,
-  product-complete and light jobs on the release pool, `ab-ci-release`, instead of waiting for hosted runners (quality/README.md,
+  product-complete and light jobs (and, with `AB_CI_RELEASE_RUNNER` `true`, its gates) on the release pool, `ab-ci-release`, instead of waiting for hosted runners (quality/README.md,
   routing guard; docs/design/ci-runners.md). A `release=dev` or `release=train` dispatch on `main` also releases
   (only once main's R0 and R1 passed that commit, quality/README.md), but keeps the spacing. (The workflow parts are Quality's to apply; until then there is no
   override, and a deferred run waits for main's next run that passes.)
