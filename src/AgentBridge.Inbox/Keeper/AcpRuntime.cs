@@ -30,11 +30,11 @@ public sealed class AcpRuntime : IAcpLines, IAsyncDisposable
     // `claude -p` over stream-json (CK1): one JSON object per line each way on the same stdio. Everything on its command line is
     // ClaudePermissions.Arguments: the session id is ours, the prompt is never there. An executable that is not one (a script
     // shim, a bare name the PATH would resolve) is refused here, before anything could start it.
-    public static ProcessStartInfo Claude(string executable, string workingDirectory, string sessionId, string? model = null)
+    public static ProcessStartInfo Claude(string executable, string workingDirectory, string sessionId, string? model = null, string? mcpConfig = null)
     {
         if (!ClaudePermissions.Executable(executable)) { throw new ArgumentException(ClaudePermissions.NotAnExecutable, nameof(executable)); }
         var info = new ProcessStartInfo(executable) { WorkingDirectory = workingDirectory, CreateNoWindow = true };
-        foreach (var argument in ClaudePermissions.Arguments(sessionId, model)) { info.ArgumentList.Add(argument); }
+        foreach (var argument in ClaudePermissions.Arguments(sessionId, model, mcpConfig)) { info.ArgumentList.Add(argument); }
         return info;
     }
 

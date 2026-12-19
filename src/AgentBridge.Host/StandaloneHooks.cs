@@ -461,6 +461,18 @@ public sealed partial class StandaloneHooks(
         return McpCommand.Direct(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(hookSource))!, "agent-bridge-host.exe"));
     }
 
+    // #8542: what a Claude keeper names as this profile's MCP server (--mcp-config): the command setup registers now, with the
+    // registration's environment, so a keeper started after an update runs the new shim whatever the person's config still says.
+    internal KeeperMcp KeeperMcp()
+    {
+        var command = Mcp();
+        return new(command.Command, command.Args, new Dictionary<string, string>
+        {
+            ["AGENT_BRIDGE_ROOT"] = Path.GetDirectoryName(profile)!,
+            ["AGENT_BRIDGE_PROFILE"] = Path.GetFileName(profile),
+        });
+    }
+
     // A staged shim is kept for the host's life (its files do not change under it); a fallback is not, so the next use tries again.
     McpCommand Staged()
     {
