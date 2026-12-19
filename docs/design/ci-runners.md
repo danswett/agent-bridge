@@ -234,9 +234,15 @@ and `ubuntu-product` stay empty on such a push). SRE's conditions (notes `ci-vms
   read the list.
 - **C4:** the run summary names the borrowed shards ("Borrowed PR runners: …").
 
-A failed inventory read borrows nothing. Borrowing has a cost: each main push waits for a hosted `runner-pool` pickup
-before product, which on Dec 14 took up to 17 minutes. That cost lasts only while the variable is on. Unset is the kill
-switch.
+A failed inventory read borrows nothing. A failed `runner-pool` job does not stop main either (SRE read of #8456): on a
+main push with static lists, product also runs after `runner-pool` ends `failure`, with `borrow` at `[]`, so every shard
+takes its static runner, and quality-gate reports that failure as a warning rather than a failure. A running job that
+hangs hits its 5-minute timeout and falls back the same way. Elsewhere a failed `runner-pool` still stops product and fails
+the gate, since there it routes the shards.
+
+Borrowing has a cost no `if` can bound: each main push waits for a hosted `runner-pool` pickup before product, which on
+Dec 14 took up to 17 minutes. That cost lasts only while the variable is on, and unset is the kill switch. **Kill
+trigger:** unset `AB_CI_MAIN_BORROW_PR` when a main push's `runner-pool` waits more than 10 minutes for a hosted pickup.
 
 **Burst coalescing (`AB_CI_COALESCE`, Dec 15).** Spilling still runs every burst commit's shards, though the newest
 run's diff covers them all. With the repository variable `AB_CI_COALESCE` set to `true`, two things change on a main

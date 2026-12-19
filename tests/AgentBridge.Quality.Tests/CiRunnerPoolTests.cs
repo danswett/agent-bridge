@@ -340,6 +340,28 @@ public class CiRunnerPoolTests
             ["needs.plan.outputs.whole-ring"] = "false", ["cancelled"] = pool == "cancelled" ? "true" : "false",
         }));
 
+    // SRE read of #8456: on a main push with static lists runner-pool only decides borrowing, so a failed or timed-out pool
+    // job (borrow '[]') must not skip main's shards; anywhere it routes the shards, its failure still stops product.
+    [Theory]
+    [InlineData("push", "refs/heads/main", "7,5", "failure", true)]
+    [InlineData("push", "refs/heads/main", "7,5", "cancelled", false)]
+    [InlineData("push", "refs/heads/main", "", "failure", false)]
+    [InlineData("push", "refs/heads/other", "7,5", "failure", false)]
+    [InlineData("pull_request", "refs/pull/1/merge", "7,5", "failure", false)]
+    [InlineData("workflow_dispatch", "refs/heads/main", "7,5", "failure", false)]
+    public void A_failed_borrow_check_on_a_static_main_push_still_runs_every_shard(string eventName, string gitRef, string shards, string pool, bool runs)
+    {
+        var product = (YamlMappingNode)Jobs()["product"];
+        Assert.Equal(runs, MergeRuleTests.IfExpression.Evaluate(Text(product, "if"), new Dictionary<string, string?>
+        {
+            ["github.event_name"] = eventName, ["github.ref"] = gitRef, ["vars.AB_CI_MAIN_PUSH_SHARDS"] = shards,
+            ["needs.plan.result"] = "success", ["needs.runner-pool.result"] = pool, ["needs.plan.outputs.product"] = "true",
+            ["needs.plan.outputs.whole-ring"] = "false", ["cancelled"] = pool == "cancelled" ? "true" : "false",
+        }));
+        // A failed pool job's borrow output is '[]', so product routes every shard as with the variable unset.
+        Assert.EndsWith("|| '[]' }}", Text((YamlMappingNode)Pool()["outputs"], "borrow"), StringComparison.Ordinal);
+    }
+
     // #5038 review: the token action keeps the App token in its job for the post-job revoke, so the key and token stay
     // in a job that runs no repository code, holds no GITHUB_TOKEN permission but actions: read (this run's own jobs,
     // already public) and hands on only the shard list.

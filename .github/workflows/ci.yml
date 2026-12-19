@@ -921,8 +921,10 @@ jobs:
     # runs on: the injector's console calls and the hook are tried there natively (#222).
     # On a pull request and on main, only the selected test projects, on the systems their suites
     # declare (quality/catalog.yml platforms), and only the shipped-binary checks that were selected.
+    # A main push with static lists also runs after a failed runner-pool (AB_CI_MAIN_BORROW_PR, SRE read of #8456): there it only
+    # decides borrowing, so a lost or timed-out hosted job borrows nothing ('[]') and every shard takes its static main runner.
     needs: [plan, runner-pool]
-    if: "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped') && (needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true')"
+    if: "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped' || needs.runner-pool.result == 'failure' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '') && (needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true')"
     strategy:
       fail-fast: false
       # Leave hosted capacity for main and app jobs; every selected shard still runs. AB_CI_PR_MAX_PARALLEL (1-13, unset 7)
@@ -2846,9 +2848,15 @@ jobs:
           NEEDS: ${{ steps.waiver.outputs.needs || toJSON(needs) }}
           # Whole jobs the catalog makes post-merge: they skip pull requests, which aren't gated on them.
           PR_OFF: ${{ github.event_name == 'pull_request' && 'app-installer' || '' }}
+          # A main push with static lists runs runner-pool only to borrow (AB_CI_MAIN_BORROW_PR); its failure only means none borrowed.
+          POOL_ADVISORY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && 'true' || '' }}
         run: |
           $needs = ConvertFrom-Json $env:NEEDS -AsHashtable
           foreach ($job in $needs.GetEnumerator()) { "$($job.Key): $($job.Value.result ?? 'null')" }
+          if ($env:POOL_ADVISORY -ceq 'true' -and $needs['runner-pool'] -and $needs['runner-pool'].result -ceq 'failure') {
+            '::warning title=quality-gate::runner-pool failed on a main push with static lists; nothing was borrowed, so every shard ran on its static runner'
+            $needs['runner-pool'].result = 'skipped'
+          }
           $bad = @($needs.GetEnumerator() | Where-Object { $_.Value.result -cin 'failure', 'cancelled' } | ForEach-Object Key) -join ', '
           if ($bad) {
             "::error title=quality-gate::failed or cancelled: $bad"
