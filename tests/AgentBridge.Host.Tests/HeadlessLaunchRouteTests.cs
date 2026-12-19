@@ -110,7 +110,8 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var start = Assert.Single(taken.Seen);
         Assert.Equal(("codex", planning, true, Config().Workspaces[0].Path), (start.Agent, start.Plan, start.AllowAll, start.Directory));
         Assert.EndsWith("codex.exe", start.Copilot, StringComparison.OrdinalIgnoreCase);
-        Assert.False(start.Environment.ContainsKey("COPILOT_GITHUB_TOKEN"));
+        // Removed, not just left unset: the keeper inherits the host's environment, which may carry a Copilot token of its own.
+        Assert.True(start.Environment.TryGetValue("COPILOT_GITHUB_TOKEN", out var token) && token is null);
         Assert.Empty(starter.Specs);
     }
 
@@ -155,6 +156,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         // No headless path, or one not composed: nothing is offered whatever the switches say.
         Assert.Equal(((bool?)null, (bool?)null, (bool?)null, (bool?)null, (bool?)null), await Offered(() => true, () => true, null));
         Assert.Equal(((bool?)null, (bool?)null, (bool?)null, (bool?)null, (bool?)null), await Offered(() => true, () => true, new Taken { Composed = false }));
+        // A launch store with no room admits no headless launch, so no agent is offered one (#7634's backpressure).
+        Assert.Equal(((bool?)null, (bool?)null, (bool?)null, (bool?)null, (bool?)null),
+            await Offered(() => true, () => true, new Taken { Refuses = "the headless launch store has no room (backpressure: launches)" }));
     }
 
     // Owner decision (Dec 15, headless by default): an agent's ungranted fleet launch that leaves headless unset is headless whenever this host

@@ -140,6 +140,8 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal((LaunchOutcome.Refused, HeadlessLauncher.Off), (await headless.LaunchAsync(Start(Guid.NewGuid()), CancellationToken.None)) is var c ? (c.Outcome, c.Reason) : default);
         _ = headless.LaunchAsync(CodexStart(Guid.NewGuid()), CancellationToken.None);
         Assert.Single(spawned);
+        // launch.options asks the same way, each agent by its own switch.
+        Assert.Equal((HeadlessLauncher.Off, (string?)null), (headless.Admits(), headless.Admits("codex")));
         // And a launcher composed without Codex at all (as every host was) refuses one as off.
         var none = Open();
         Assert.Equal(HeadlessLauncher.CodexOff, (await none.LaunchAsync(CodexStart(Guid.NewGuid()), CancellationToken.None)).Reason);

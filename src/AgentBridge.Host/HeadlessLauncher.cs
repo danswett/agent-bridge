@@ -206,13 +206,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     // What LaunchAsync would refuse a new launch for before spawning anything, read without starting or persisting.
     // A store that cannot be opened or measured is a fixed reason, never a throw: the caller then launches typed.
-    public string? Admits()
+    public string? Admits() => Admits(KeeperArguments.Copilot);
+
+    public string? Admits(string agent)
     {
         try
         {
             // Never creates the store (launch.options asks too): one made for an account the host later leaves makes HostInbox.Owns fail
             // closed. A host with no store yet has room.
-            return !enabled() ? Off
+            // Each agent's own switch (agents.headless.<agent>), then what its launches share: the account, the inbox side and the store's room.
+            return !(agent == KeeperArguments.Codex ? codexEnabled() : enabled()) ? agent == KeeperArguments.Codex ? CodexOff : Off
                 : account() is not { Length: > 0 } signedIn ? "this host is not signed in to an account"
                 : !Composed ? NotComposed
                 : !File.Exists(InboxStore.FileOf(root, signedIn)) ? null

@@ -472,6 +472,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var lookupMs = Lap();
         var live = source.Snapshot();
         var agents = new List<LaunchAgent>();
+        bool HeadlessOffered(string agent) => options.Headless is { Composed: true } headless
+            && (agent == "copilot" ? options.HeadlessOn?.Invoke() == true : agent == "codex" && options.HeadlessCodexOn?.Invoke() == true)
+            && headless.Admits(agent) is null;
         foreach (var l in Launchers.All.Where(l => executables.ContainsKey(l.Id)))
         {
             ct.ThrowIfCancellationRequested();
@@ -484,6 +487,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 (profiles, profile) = await ProfilesAsync(executables[l.Id], ct);
                 profilesMs += Lap();
             }
+            var offered = HeadlessOffered(l.Id);
             agents.Add(new LaunchAgent
             {
                 Id = l.Id,
@@ -497,9 +501,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 Attachments = l.TakesAttachments && attachments is not null ? true : null,
                 NeedsPrompt = l.NeedsPrompt ? true : null,
                 OneShot = l.Id == "copilot" && Config.Agent(l.Id).ExtraArgs.Count == 0 ? true : null,
-                // X4: which agents this host would start headless now, each by its own switch, and that a headless Codex may plan.
-                Headless = options.Headless is { Composed: true } && (l.Id == "copilot" ? options.HeadlessOn?.Invoke() == true : l.Id == "codex" && options.HeadlessCodexOn?.Invoke() == true) ? true : null,
-                Plan = l.Id == "codex" && options.Headless is { Composed: true } && options.HeadlessCodexOn?.Invoke() == true ? true : null,
+                // X4: which agents this host would start headless now, each by its own switch and its admission (a full launch store offers
+                // none), and that a headless Codex may plan.
+                Headless = offered ? true : null,
+                Plan = l.Id == "codex" && offered ? true : null,
             });
         }
 
@@ -1262,6 +1267,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
+        // A Codex keeper inherits the host's environment, so a Copilot token the host itself has is removed, never passed on to Codex.
+        if (codex) { environment[CopilotLaunchAccount.Variable] = null; }
         if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
         if (dispatch is not null && Unsettled(plan) is { } unsettled) { return Refused(unsettled); }
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
