@@ -446,6 +446,12 @@ jobs:
         id: merge
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
+          # Refresh (#8304 D6): closes and reopens a pull request arm-check refuses only as stale, so CI tests it on today's
+          # main; FRESHNESS_REFRESH=on acts, otherwise it only logs; at most FRESHNESS_REFRESH_MAX (default 2) a run.
+          FRESHNESS_RULE: ${{ vars.FRESHNESS_RULE }}
+          FRESHNESS_MAX_AGE_HOURS: ${{ vars.FRESHNESS_MAX_AGE_HOURS }}
+          FRESHNESS_REFRESH: ${{ vars.FRESHNESS_REFRESH }}
+          FRESHNESS_REFRESH_MAX: ${{ vars.FRESHNESS_REFRESH_MAX }}
         run: >-
           "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-step --repository "$GITHUB_REPOSITORY" --repo .
           --summary "$GITHUB_STEP_SUMMARY" --output "$GITHUB_OUTPUT"

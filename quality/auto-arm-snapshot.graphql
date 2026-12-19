@@ -10,7 +10,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       status { context(name: "merge-rule-generation") { state description creator { login } } }
       history(first: 100) { nodes { oid committedDate } } } } }
     pullRequest(number: $number) {
-      id number title state isDraft isCrossRepository baseRefName headRefOid mergeStateStatus
+      id number title state isDraft isCrossRepository baseRefName headRefName headRefOid mergeStateStatus
       autoMergeRequest { enabledAt }
       labels(first: 100) { totalCount nodes { name } }
       closingIssuesReferences(first: 50) { totalCount nodes { number } }

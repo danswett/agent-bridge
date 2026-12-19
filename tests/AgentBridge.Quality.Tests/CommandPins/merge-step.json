@@ -6,5 +6,8 @@
   "      checkpoint, read again just before the merge, still those the snapshot judged. A green pull",
   "      request GitHub won't merge is named in FILE (--summary). --output gets merged=<JSON list of",
   "      pr, head, main, generation, commit> and those five of its one merge. It merges one pull request a run:",
-  "      the new main has no checkpoint until it is recorded. Exit 1 if a pull request couldn't be read or disarmed."
+  "      the new main has no checkpoint until it is recorded. Exit 1 if a pull request couldn't be read or disarmed.",
+  "      One arm-check refuses only as stale (FRESHNESS_RULE=on) is closed and reopened so CI retests it on",
+  "      today's main, with one comment saying why, when FRESHNESS_REFRESH=on (else the log says it would):",
+  "      never a draft, a stack base or one whose CI is running; at most FRESHNESS_REFRESH_MAX (default 2) a run."
 ]}
