@@ -129,6 +129,10 @@ public sealed class UpdateLabCasesTests
         Assert.Equal(["damaged: ended on app 0.1.2, host 0.1.2, not on 0.1.1 where it was before the offer"], taken.Reasons);
         Assert.Equal(["damaged:moved"], Judge("damaged-package", "..........", null, Update("damaged", "0.1.2", 200, null, "0.1.1", "")).Result.Kinds);
         Assert.Equal(["damaged:moved"], Judge("damaged-package", "..........", null, Update("damaged", "0.1.2", 200, null, "", "0.1.1")).Result.Kinds);
+        // A copy read on the damaged version is evidence however short the watch was; one merely not read yet is not.
+        var cut = Judge("damaged-package", "..........", null, Update("damaged", "0.1.2", 200, null, "0.1.1", "0.1.2") with { Complete = false }).Result;
+        Assert.Equal((UpdateLabVerdict.Fail, "damaged:moved", "damaged: the lab stopped watching before the wait for it was over"), (cut.Verdict, cut.Kinds.Single(), cut.Beside.Single()));
+        Assert.Equal(UpdateLabVerdict.Invalid, Judge("damaged-package", "..........", null, Update("damaged", "0.1.2", 200, null, "", "") with { Complete = false }).Result.Verdict);
         // Nor is going away while refusing it: host and window stay up throughout.
         var (away, awayStanding) = Judge("damaged-package", "...hhhh.wwww........", null, Update("damaged", "0.1.2", 200, null, "0.1.1", "0.1.1"), good with { OfferedUtc = Start.AddMilliseconds(1300) });
         Assert.Equal(("damaged:host-away damaged:window-gone", UpdateLabVerdict.Fail), (string.Join(' ', away.Kinds), awayStanding));
