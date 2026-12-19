@@ -111,6 +111,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // #8288 row 2: the session's commands[], the slash command names (no '/') from the agent's latest available_commands_update, each
     // update replacing the last ("commands" event when it changes). Empty until the agent lists any.
     IReadOnlyList<string> commands = [];
+    // #8425: lists that came before session/new answered, by the session they name (latest each, at most 8); the new session's is applied.
+    Dictionary<string, IReadOnlyList<string>>? unclaimed = [];
     public IReadOnlyList<string> Commands { get { lock (gate) { return commands; } } }
     // Whether text's first token is a listed slash command ("/compact now"): such a message is never steered (SteerAsync, Op.Command).
     public bool IsCommand(string text)
@@ -179,7 +181,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
         }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
-        lock (gate) { sessionId = session.GetProperty("sessionId").GetString(); Emit("negotiated", null, null); }
+        lock (gate)
+        {
+            sessionId = session.GetProperty("sessionId").GetString();
+            Emit("negotiated", null, null);
+            if (sessionId is not null && unclaimed?.GetValueOrDefault(sessionId) is { } early && !early.SequenceEqual(commands)) { commands = early; Emit("commands", null, null); }
+            unclaimed = null;
+        }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
     }
     // Admitted only once session/prompt is written; until then the envelope waits in the FIFO and a caller cancel withdraws it without effect.
@@ -541,12 +549,18 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             var update = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var up) ? up : default;
             // A load replays the session's commands before sessionId is set, so the session being loaded counts too.
-            if (method == "session/update" && Text(p, "sessionId") is { } of && of == (sessionId ?? (resumeFailure is null ? resume : null))
-                && Text(update, "sessionUpdate") == "available_commands_update")
+            // A new session's may come before session/new answers (#8425): it is kept until then.
+            if (method == "session/update" && Text(p, "sessionId") is { } of && Text(update, "sessionUpdate") == "available_commands_update"
+                && (of == (sessionId ?? (resumeFailure is null ? resume : null)) || sessionId is null && resume is null && unclaimed is not null))
             {
                 IReadOnlyList<string> now = update.TryGetProperty("availableCommands", out var listed) && listed.ValueKind == JsonValueKind.Array
                     ? [.. listed.EnumerateArray().Select(c => Text(c, "name")?.TrimStart('/')).OfType<string>().Where(n => n.Length > 0).Distinct().Take(capacity)] : [];
-                if (!now.SequenceEqual(commands)) { commands = now; Emit("commands", null, null); }
+                if (sessionId is null && resume is null)
+                {
+                    if (!unclaimed!.ContainsKey(of) && unclaimed.Count >= 8) { unclaimed.Remove(unclaimed.Keys.First()); }
+                    unclaimed[of] = now;
+                }
+                else if (!now.SequenceEqual(commands)) { commands = now; Emit("commands", null, null); }
                 return;
             }
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") is "tool_call" or "tool_call_update"

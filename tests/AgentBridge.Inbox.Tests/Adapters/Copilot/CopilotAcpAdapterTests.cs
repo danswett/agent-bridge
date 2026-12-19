@@ -1008,6 +1008,21 @@ public sealed class CopilotAcpAdapterTests
         Assert.Null(adapter.Running); // a commands update is not turn content
     }
 
+    // #8425: the runtime may list a new session's commands before its session/new answer arrives; that list is kept, not dropped.
+    [Fact]
+    public async Task A_new_sessions_commands_listed_before_its_session_new_answer_are_kept()
+    {
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
+        var session = await agent.Next();
+        Commands("""{"name":"other"}""", session: "sess_2"); // another session's list is not this one's
+        Commands("""{"name":"compact"}""");
+        agent.Reply(session, """{"sessionId":"sess_1"}""");
+        await negotiate;
+        await Published(1);
+        Assert.Equal<string>(["compact"], adapter.Commands);
+    }
+
     [Fact]
     public async Task A_listed_slash_command_goes_as_a_session_prompt_when_the_session_is_idle()
     {
