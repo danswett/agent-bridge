@@ -696,7 +696,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         await HeadlessLauncher.KeeperTickAsync(
             () => throw new IOException("refresh"),
             () => ["a", "b", "c"],
-            id => { if (id == "b") { throw new InvalidOperationException("show"); } shown.Add(id); },
+            id => { if (id == "b") { throw new InvalidOperationException("show"); } lock (shown) { shown.Add(id); } return Task.CompletedTask; },
             logged.Add,
             CancellationToken.None);
         Assert.Equal(["a", "c"], shown);
@@ -707,7 +707,29 @@ public sealed class HeadlessLauncherTests : IDisposable
         using var stopped = new CancellationTokenSource();
         stopped.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => HeadlessLauncher.KeeperTickAsync(
-            () => throw new OperationCanceledException(stopped.Token), () => ["a"], shown.Add, logged.Add, stopped.Token));
+            () => throw new OperationCanceledException(stopped.Token), () => ["a"], _ => Task.CompletedTask, logged.Add, stopped.Token));
+    }
+
+    // #8719: a row whose re-show faults asynchronously (the real KeeperChangedAsync path) is logged too, and the other rows still go.
+    [Fact]
+    public async Task A_keeper_tick_logs_a_row_whose_reshow_faults_asynchronously()
+    {
+        var shown = new List<string>();
+        var logged = new List<string>();
+        await HeadlessLauncher.KeeperTickAsync(
+            () => Task.CompletedTask,
+            () => ["a", "b", "c"],
+            async id =>
+            {
+                await Task.Yield();
+                if (id == "b") { throw new ObjectDisposedException("source"); }
+                lock (shown) { shown.Add(id); }
+            },
+            logged.Add,
+            CancellationToken.None);
+        Assert.Equal(["a", "c"], shown.Order());
+        var line = Assert.Single(logged);
+        Assert.Contains("a keeper row could not be shown again: ObjectDisposedException", line);
     }
 
     // #8439 part 4: each connected keeper's release as its session's row shows it; a refresh tick returns the sessions whose keeper changed.

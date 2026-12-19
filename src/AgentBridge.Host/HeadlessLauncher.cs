@@ -620,7 +620,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     // #8644: one keeper-release tick. The refresh and the re-show each get their own try, so a refresh that throws does not hold back that
     // tick's changed keepers from their rows, and one row that throws does not hold back the rest. Only the host's stop ends it.
-    public static async Task KeeperTickAsync(Func<Task> refresh, Func<IReadOnlyList<string>> changed, Action<string> show, Action<string> log, CancellationToken stop)
+    // #8719: every row's re-show is started before any is awaited, and one that faults later, as KeeperChangedAsync can, is logged too.
+    public static async Task KeeperTickAsync(Func<Task> refresh, Func<IReadOnlyList<string>> changed, Func<string, Task> show, Action<string> log, CancellationToken stop)
     {
         try { await refresh(); }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { throw; }
@@ -628,11 +629,19 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         IReadOnlyList<string> ids;
         try { ids = changed(); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"[keeper-release] the keepers could not be read: {e.GetType().Name}"); return; }
+        var shows = new List<Task>(ids.Count);
         foreach (var id in ids)
         {
-            try { show(id); }
-            catch (Exception e) when (e is not OutOfMemoryException) { log($"[keeper-release] a keeper row could not be shown again: {e.GetType().Name}"); }
+            try { shows.Add(show(id)); }
+            catch (Exception e) when (e is not OutOfMemoryException) { RowFailed(e); }
         }
+        foreach (var shown in shows)
+        {
+            try { await shown; }
+            catch (Exception e) when (e is not OutOfMemoryException) { RowFailed(e); }
+        }
+
+        void RowFailed(Exception e) => log($"[keeper-release] a keeper row could not be shown again: {e.GetType().Name}");
     }
 
     // An update's stop given back: the suspended sessions are resumed only once their old keepers have exited (a keeper holds its session's

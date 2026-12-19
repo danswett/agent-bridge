@@ -1497,7 +1497,7 @@ async Task<int> ServeAsync(HostHandover handover)
                     await HeadlessLauncher.KeeperTickAsync(
                         () => headless.RefreshAsync(hostVersion, launcher.ResumeRefreshedAsync, stop.Token),
                         () => headless.KeepersChanged(hostVersion),
-                        id => _ = source.KeeperChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted),
+                        id => source.KeeperChangedAsync(id),
                         Log,
                         stop.Token);
                 }
