@@ -303,7 +303,7 @@ public sealed class CopilotMcpSetupTests : IDisposable
     }
 
     [Fact]
-    public async Task A_failed_MCP_change_applies_saved_trust_revocation_and_reports_the_partial_outcome()
+    public async Task A_scope_save_succeeds_and_says_why_when_the_MCP_entry_cannot_be_changed()
     {
         await Install();
         bool? trusted = null, keptAwake = null;
@@ -317,10 +317,13 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.True(keptAwake);
         var before = File.ReadAllBytes(Config);
         File.WriteAllText(Config, "{broken");
-        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => control.HandleAsync(null!, HostOps.Settings,
+        // #8397: the save is not an error because of the entry; the result says what is wrong and that the rest was saved.
+        var partial = Assert.IsType<SettingsResult>(await control.HandleAsync(null!, HostOps.Settings,
             JsonSerializer.SerializeToElement(new SettingsRequest(AgentMessagingScope: "off", RemoteFolderTrust: false,
                 RemoteFolderTrustDevices: [], DevBoxKeepAwake: false), ProtocolJson.Options)));
-        Assert.Contains("scope was saved", error.Message);
+        Assert.StartsWith("Messaging scope was saved. ", partial.McpProblem);
+        Assert.Contains("Malformed", partial.McpProblem);
+        Assert.Equal("off", partial.Settings.AgentMessagingScope);
         var savedSettings = control.Status().Settings;
         Assert.Equal("off", savedSettings.AgentMessagingScope);
         Assert.False(savedSettings.RemoteFolderTrust);

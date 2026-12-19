@@ -466,8 +466,13 @@ public sealed partial class StandaloneHooks(
     {
         if (mcp is not null) { return mcp; }
         McpShimProblem = null;
+        // What keeps an older copy is what the agents' configs name now, not only what the ownership records remember
+        // (#8397): after one update Claude's config still ran a copy no record named, the copy was removed, and every
+        // Claude session's MCP server failed to start for a day with nothing saying so. A config that cannot be read
+        // may name any copy, so nothing is removed then.
         var command = McpShimStage.Prepare(profile, Path.GetDirectoryName(Path.GetFullPath(hookSource))!,
-            new[] { "copilot", "claude", "codex" }.Select(agent => OwnershipText(Path.Combine(Home(agent), "agent-bridge-mcp.json"))),
+            new[] { "copilot", "claude", "codex" }.Select(agent => OwnershipText(Path.Combine(Home(agent), "agent-bridge-mcp.json")))
+                .Concat(McpConfigs().Select(OwnershipText)),
             problem => { McpShimProblem = problem; McpLog?.Invoke(problem); });
         if (McpShimProblem is null) { mcp = command; }
         return command;
@@ -477,6 +482,62 @@ public sealed partial class StandaloneHooks(
     internal void RefreshMcpPointer()
     {
         if (Directory.Exists(Path.Combine(Runtime, "mcp"))) { _ = Staged(); }
+    }
+
+    // Every file an agent's CLI reads this profile's MCP entry from.
+    string[] McpConfigs() => [Path.Combine(homes.Copilot, "mcp-config.json"),
+        UsageOptions.ClaudeAccountFor(homes.Claude, homes.ClaudeConfigDirExplicit), Path.Combine(homes.Codex, "config.toml")];
+
+    // The fixed code every serve-start repair line starts with.
+    internal const string ReconcileMcpCode = "mcp-reconcile";
+    readonly HashSet<string> mcpSaid = new(StringComparer.Ordinal);
+
+    // At serve start, after the shim is staged (#8397): each agent's slipgates entry that is this profile's (by its
+    // ownership record, or by its shape: CopilotMcpRegistration.OursByShape) is brought to the command this host
+    // registers now, keeping every other key. Before, only Copilot's was refreshed ("Claude's and Codex's are refreshed
+    // only at setup"), so an update that changed the shim left Claude's entry on a path that no longer existed. Each
+    // agent is tried on its own, so one config that cannot be read or is not ours never stops another's repair. A
+    // config another program rewrites meanwhile (Claude Code rewrites its own often) is read again and retried; one
+    // that does not parse is never written. Nothing is registered or removed here, and Codex's entry is its CLI's to
+    // write, so it is only kept working: the copy it names is never swept. Returns the lines to log, each cause once
+    // in this host's life.
+    internal IReadOnlyList<string> ReconcileMcp()
+    {
+        var lines = new List<string>();
+        using var held = Lock(profile);
+        if (active() is not null) { return lines; }
+        var host = Path.Combine(Path.GetDirectoryName(hookSource)!, "agent-bridge-host.exe");
+        foreach (var agent in new[] { "copilot", "claude" })
+        {
+            var config = agent == "copilot" ? Path.Combine(homes.Copilot, "mcp-config.json") : UsageOptions.ClaudeAccountFor(homes.Claude, homes.ClaudeConfigDirExplicit);
+            string? line = null;
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    // Copilot's entry goes when messaging is off (MessagingMcp), so it is only repaired while it is on.
+                    if (agent == "copilot" && !AgentBridge.Host.Lite.LiteKill.IsOn(profile)) { break; }
+                    var command = Mcp();
+                    CopilotMcpRegistration Planned() => CopilotMcpRegistration.Plan(Home(agent), profile, command.Command, true,
+                        configPath: agent == "copilot" ? null : config, args: command.Args, direct: host, repairOnly: true);
+                    var plan = Planned();
+                    if (plan.Notice is null) { break; }
+                    plan.Apply();
+                    // Read again: a writer that replaced the file between the write and now would have put the old entry back.
+                    if (Planned().Notice is not null) { throw new DurableFile.ChangedMeanwhileException(config); }
+                    line = $"[{ReconcileMcpCode}] {agent}: slipgates in {config} now runs {command.Command}";
+                    break;
+                }
+                catch (IOException) when (attempt < 4) { Thread.Sleep(150 * attempt); }
+                catch (Exception e) when (e is InvalidOperationException or ArgumentException or IOException or UnauthorizedAccessException)
+                {
+                    line = $"[{ReconcileMcpCode}] {agent}: slipgates in {config} was left as it is: {e.Message}";
+                    break;
+                }
+            }
+            if (line is not null && mcpSaid.Add(line)) { lines.Add(line); }
+        }
+        return lines;
     }
 
     // An MCP ownership record's text: empty when there is none, null when there may be one that cannot be read.
