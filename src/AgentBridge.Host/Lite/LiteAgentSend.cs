@@ -7,7 +7,7 @@ namespace AgentBridge.Host.Lite;
 
 // Correlation is the S12a reply marker id when the send asked for a reply and the marker remains (#5658).
 // NothingSent is true only on a refusal this host made before anything left it: an expects-reply one (#5910) or sender custody (#6399).
-// RedirectedTo is the successor's full session id when a send to an ended id was delivered to it (owner S54); null otherwise.
+// RedirectedTo is the successor's full session id when a send to an ended id went to it (owner S54); null on a refusal or otherwise.
 public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null, string? Attention = null, bool? NothingSent = null, DateTimeOffset? At = null, Guid? ReplyTo = null, int? RetryAfter = null,
     string? RedirectedTo = null);
 

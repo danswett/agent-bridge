@@ -160,8 +160,10 @@ public static class SendCommands
                 "refused" or "off" or "undeliverable" => 1, _ => throw new JsonException(),
             };
             if (reply.Outcome == "discarded") { reply = reply with { Code = null }; }
-            // Only this send's own lookup says where it went; a host's reply never does.
-            reply = reply with { RedirectedTo = redirectedTo };
+            // Only this send's own lookup says where it went, and only once the text went there; a refusal names no successor.
+            var went = reply.Outcome is "delivered" or "pending" or "queued" or "unconfirmed";
+            reply = reply with { RedirectedTo = went ? redirectedTo : null };
+            if (went && redirectedTo is not null) { error.WriteLine($"send: redirected to {redirectedTo}"); }
             return (reply, exit);
 
             async Task<LiteSendReply> SendAsync()
@@ -228,7 +230,6 @@ public static class SendCommands
                             return new("refused", "badSessionId", "");
                         }
                         sessionId = redirectedTo = successor;
-                        error.WriteLine($"send: redirected to {successor}");
                     }
                     var target = Target(found);
                     // A registry read that misses during publication answers from remembered activity (RecentFleetActivity): a session
