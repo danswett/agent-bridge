@@ -1129,14 +1129,14 @@ export class LaunchPanel {
     const launched = this.#asked.get(hostId);
     if (outcome === 'started' && sameQuestion(launched?.question, answer.question)) {
       this.#asked.delete(hostId);
-      this.#clearPrompt(launched.prompt);
+      this.#clearPrompt(launched.prompt, launched.role);
       this.#clearName(launched.fleetName);
       // That launch's own status says so too, rather than that it was not confirmed.
       if (this.service.get(hostId)?.request === launched.request) { this.#markStarted(hostId, launched.request, answer.result?.session); }
     }
     // The launch followed since its unconfirmed outcome, whose question this was.
     if (late && this.service.get(hostId)?.request === late.request) {
-      this.#clearPrompt(this.service.get(hostId).answer?.prompt);
+      this.#clearPrompt(this.service.get(hostId).answer?.prompt, this.service.get(hostId).answer?.coordinatorRole);
       this.#clearName(this.service.get(hostId).answer?.fleetName);
       this.#markStarted(hostId, late.request, answer.result?.session);
     }
@@ -1173,7 +1173,7 @@ export class LaunchPanel {
     // first message that went with it, and its request. A later busy launch naming it does not
     // replace it.
     if (entry?.state === 'done' && hostId && entry.outcome === 'unconfirmed' && entry.detail?.trust?.id) {
-      this.#asked.set(hostId, { question: entry.detail.trust, prompt: entry.answer?.prompt ?? null, fleetName: entry.answer?.fleetName ?? null, request: entry.request });
+      this.#asked.set(hostId, { question: entry.detail.trust, prompt: entry.answer?.prompt ?? null, role: entry.answer?.coordinatorRole ?? null, fleetName: entry.answer?.fleetName ?? null, request: entry.request });
     }
     // May start agents is ticked again once for that launch's start, here or seen on coming back to its machine.
     const press = this.#mayStartAt.get(hostId);
@@ -1186,11 +1186,12 @@ export class LaunchPanel {
   #asked = new Map();
 
   // A first message sent, unchanged since, goes from the box.
-  // Its role goes with its prompt: a role typed for that launch is not sent with the next.
-  #clearPrompt(sent) {
+  // So does the role it sent, unchanged since: a role typed for that launch is not sent with the next.
+  // One changed while it was on its way, or kept through a launch that sent none (a resume), stays.
+  #clearPrompt(sent, role) {
+    if (role != null && this.els.role.value.trim() === role) { this.els.role.value = ''; }
     if (!samePrompt(this.els.prompt.value, sent)) { return; }
     this.els.prompt.value = '';
-    this.els.role.value = '';
     this.#drawCount();
   }
 
@@ -1263,7 +1264,7 @@ export class LaunchPanel {
     if (entry?.request !== late.request) { return; }
     const by = this.#asked.get(hostId);
     if (late.question && sameQuestion(by?.question, late.question)) { this.#asked.delete(hostId); }
-    this.#clearPrompt(entry.answer?.prompt);
+    this.#clearPrompt(entry.answer?.prompt, entry.answer?.coordinatorRole);
     this.#clearName(entry.answer?.fleetName);
     this.#markStarted(hostId, late.request, late.session);
     if (this.#open && this.#target?.hostId === hostId) {
@@ -1283,7 +1284,7 @@ export class LaunchPanel {
     const started = entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome);
     if (failed || started) { this.#headlessFor = { copilot: started, codex: false }; this.#drawHeadless(); }
     if (entry?.state !== 'done') { return; }
-    if (entry.outcome === 'started') { this.#clearPrompt(entry.answer?.prompt); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
+    if (entry.outcome === 'started') { this.#clearPrompt(entry.answer?.prompt, entry.answer?.coordinatorRole); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A
     // busy that names a folder-trust question may name one that can be answered now, which the
     // choices shown from before may still list as not.

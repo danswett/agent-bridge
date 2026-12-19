@@ -593,6 +593,32 @@ test.describe('on a phone', () => {
     await expect(may).toBeHidden();
   });
 
+  test('a Role changed while its launch is on its way, or kept through a resume that sent none, stays in the box', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, agentLaunch: true, headless: true }; });
+    await openPanel(page);
+    await field(page, 'role').fill('lead');
+    await field(page, 'prompt').fill('Lead the slice.');
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await expect.poll(async () => (await log(page)).length).toBe(1);
+    await field(page, 'role').fill('quality');
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page)).at(-1)).toMatchObject({ coordinatorRole: 'lead' });
+    await go(page, 'launch');
+    await expect(field(page, 'prompt')).toHaveValue('');
+    await expect(field(page, 'role')).toHaveValue('quality');
+
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page)).at(-1).coordinatorRole).toBeUndefined();
+    await go(page, 'launch');
+    await field(page, 'resume').selectOption('');
+    await expect(field(page, 'role')).toHaveValue('quality');
+  });
+
   test('a refusal naming a model no longer offered says so and focuses Model, in More options opened for it (#7712)', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);
