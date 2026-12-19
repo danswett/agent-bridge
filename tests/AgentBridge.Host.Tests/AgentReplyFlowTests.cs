@@ -1032,6 +1032,8 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Single(console.Plans);
         Assert.Contains(logged, l => l.Contains("check=holds", StringComparison.Ordinal) && l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
+        // #8504 (a): the stop names the box rows it judged, by length only (never their words).
+        Assert.Contains(logged, l => l.Contains($"check=holds rows=[{Rule.Length},126,{Rule.Length}];", StringComparison.Ordinal) && !l.Contains("why aren't", StringComparison.Ordinal));
         Assert.Equal("foreign-draft", await result.ResumeHandoff!());
         Assert.Single(console.Plans);
         var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
