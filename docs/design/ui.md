@@ -1823,8 +1823,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   In the Windows app a new reply that arrives whole and does not fit the view, from its first
   block to the end of the conversation, is shown from its start, and the end is let go there:
   following it to its end showed it from somewhere inside (owner, Dec 16, #1756). The reader
-  reads down, and scrolling to the end follows again. A reply that fits, and one growing as it
-  streams, are followed to the end as before.
+  reads down, and scrolling to the end follows again. A reply that fits is followed to the end
+  as before. One growing as it streams is followed until following would push its start above
+  the view; the end is let go there, its start held at the top (Eng, Dec 18, #7937). A reader
+  who scrolls back to the end follows it again, and is not taken back to its start.
   Returning within 8 px of the Windows conversation's measured end re-engages following
   on the next reply or history update, including after a screen-reader retreat.
   This end-entry tolerance is separate from the 1 px movement tolerance; it does not
