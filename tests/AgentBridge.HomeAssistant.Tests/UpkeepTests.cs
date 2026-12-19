@@ -1,7 +1,6 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.HomeAssistant;
-using AgentBridge.Host.Core.Updates;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
@@ -39,7 +38,7 @@ public sealed class UpkeepTests : IDisposable
         if (Directory.Exists(folder)) { Directory.Delete(folder, true); }
     }
 
-    HaConnector Connector(bool answers = false, IHostUpdates? updates = null, HaLauncher? launch = null,
+    HaConnector Connector(bool answers = false, HaLauncher? launch = null,
         Func<(UsageReport, long)>? usage = null, IReadOnlyList<string>? accounts = null) => new(new HaConnectorOptions
     {
         MachineName = Machine,
@@ -58,7 +57,7 @@ public sealed class UpkeepTests : IDisposable
             return Task.FromResult(new AnswerResult(answerOutcome));
         } : null,
         stop: answers ? (_, _) => Task.FromResult(new StopResult(StopOutcome.Ended)) : null,
-        launch: launch, updates: updates);
+        launch: launch);
 
     async Task Run(HaConnector c, double seconds)
     {
@@ -974,7 +973,6 @@ public sealed class UpkeepTests : IDisposable
     [Fact]
     public async Task Everything_this_connector_keeps_in_Home_Assistant_is_on_the_list_the_dashboards_forget_clears()
     {
-        var updates = new FakeUpdates();
         var launch = new HaLauncher(() => true, _ => Task.FromResult(new LaunchOptions
         {
             Agents = [new LaunchAgent { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot }],
@@ -991,7 +989,7 @@ public sealed class UpkeepTests : IDisposable
         var question = new Question { Id = "q1", Kind = QuestionKind.Form, Message = "Cut the release?", AskedAt = FakeSessions.T0, Fields = [Release] };
         sessions.Set(FakeSessions.Copilot(A, status: SessionStatus.Waiting) with { Question = question });
         sessions.Set(FakeSessions.Copilot(B, response: "Done"));
-        await using (var c = Connector(answers: true, updates: updates, launch: launch, usage: () => (report, 1), accounts: ["copilot_2"]))
+        await using (var c = Connector(answers: true, launch: launch, usage: () => (report, 1), accounts: ["copilot_2"]))
         {
             await Run(c, 30);
             // One that ends and is retired, leaving only empties behind.
@@ -1058,13 +1056,12 @@ public sealed class UpkeepTests : IDisposable
     public async Task A_machine_forgotten_while_its_host_runs_is_published_again_whole_and_one_forgotten_while_it_was_off_comes_back_when_it_starts()
     {
         sessions.Set(FakeSessions.Copilot(A));
-        var updates = new FakeUpdates();
         var wanted = new[]
         {
             Online, HaContract.MachineEntityId("sensor", "sessions", Slug), HaContract.MachineEntityId("update", "update", Slug),
             $"sensor.{NodeA}_status", $"sensor.{NodeA}_activity",
         };
-        await using (var c = Connector(updates: updates))
+        await using (var c = Connector())
         {
             await Run(c, 5);
             Assert.All(wanted, id => Assert.True(ha.Exists(id), id));
@@ -1079,7 +1076,7 @@ public sealed class UpkeepTests : IDisposable
 
         // Forgotten again while the host is stopped: the host starting is the machine coming back.
         foreach (var topic in HaContract.ForgetTopics(Slug, [NodeA])) { await ha.PublishAsync(topic, "", true); }
-        await using (var again = Connector(updates: updates))
+        await using (var again = Connector())
         {
             await Run(again, 5);
             Assert.All(wanted, id => Assert.True(ha.Exists(id), id));
