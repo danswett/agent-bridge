@@ -13,12 +13,16 @@ public static partial class InstallStateFile
     //    slots\1.2.3-abc-evil is not slots\1.2.3-abc, and in the file system's own case rule;
     //  - that folder's kept verification holds now (KeptVerification.Holds: every listed file there, with its length);
     //  - the image itself is, byte for byte, the file that was verified (KeptVerification.Matches: one file hashed).
+    // The image is opened once, and that one open file answers both "where is it" (its final path, asked of the open
+    // handle) and "what is in it" (its own bytes hashed): no second look by name can be steered to another file.
     // current\ has no kept verification, so a program in it is never accepted here, even while it is the only folder
     // named: the caller check keeps its own rule for the app beside the host.
     //
     // What this does NOT do: it does not ask who started the image. Whether the caller is an agent is the caller
     // check's own question (its ancestry), and a "yes" here is no answer to it.
     // Cost of one lookup: three small files read, one stat for each file of the folder, and one hash of the image.
+    // On macOS the final path is still found by name (no portable way to ask an open file), so there the place and the
+    // bytes are two looks; Windows and Linux ask the open file itself.
     public static bool InNamedFolder(string root, string image, out string? why)
     {
         try
@@ -27,7 +31,8 @@ public static partial class InstallStateFile
             if (named.Count == 0) { why ??= "no folder is named"; return false; }
             if (!Path.IsPathFullyQualified(image)) { why = "the image is not a full path"; return false; }
             if (Final(Path.GetFullPath(root)) is not { } realRoot) { why = "the installation's folder cannot be resolved"; return false; }
-            if (Final(image) is not { } real || !File.Exists(image)) { why = "the image cannot be resolved to a file"; return false; }
+            using var file = Open(image);
+            if (file is null || Final(file, image) is not { } real) { why = "the image cannot be resolved to a file"; return false; }
             foreach (var (folder, version) in named)
             {
                 // Where the folder must be once resolved: a named folder that leads anywhere else names nothing.
@@ -35,7 +40,7 @@ public static partial class InstallStateFile
                 if (Final(folder) is not { } realFolder || !string.Equals(realFolder, expected, Case)) { why = "a named folder leads somewhere else"; continue; }
                 if (real.Length <= expected.Length + 1 || real[expected.Length] != Path.DirectorySeparatorChar || !real.StartsWith(expected, Case)) { continue; }
                 if (version is null) { why = "current\\ has no kept verification, so nothing in it is accepted here"; return false; }
-                return KeptVerification.Holds(root, version, out why) && KeptVerification.Matches(root, version, real[(expected.Length + 1)..], out why);
+                return KeptVerification.Holds(root, version, out why) && KeptVerification.Matches(root, version, real[(expected.Length + 1)..], file, out why);
             }
             why ??= "the image is in no named folder";
             return false;
@@ -50,6 +55,33 @@ public static partial class InstallStateFile
 
     static StringComparison Case => OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
 
+    // The image opened for reading, following links to the file they finally lead to; null when it is no file that opens.
+    static FileStream? Open(string image)
+    {
+        try { return new FileStream(image, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    // Where the open file finally is: the system's answer for the handle on Windows, the process's own descriptor link
+    // on Linux, and the path followed by name elsewhere.
+    static string? Final(FileStream file, string image)
+    {
+        if (OperatingSystem.IsWindows()) { return FinalOf(file.SafeFileHandle); }
+        if (OperatingSystem.IsLinux())
+        {
+            var target = new FileInfo($"/proc/self/fd/{file.SafeFileHandle.DangerousGetHandle()}").LinkTarget;
+            return target is not null && Path.IsPathFullyQualified(target) && !target.EndsWith(" (deleted)", StringComparison.Ordinal) ? target : null;
+        }
+        return Final(image);
+    }
+
+    static string? FinalOf(SafeFileHandle handle)
+    {
+        var buffer = new char[1024];
+        var length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, 0);
+        return length is > 0 and < 1024 ? Path.TrimEndingDirectorySeparator(new string(buffer, 0, (int)length)) : null;
+    }
+
     // The path with every link in it followed to the end, or null when it does not resolve. On Windows the system's own
     // answer for an open handle (long names, the volume's real letter); elsewhere each segment is followed in turn.
     static string? Final(string path)
@@ -57,10 +89,7 @@ public static partial class InstallStateFile
         if (OperatingSystem.IsWindows())
         {
             using var handle = CreateFileW(path, 0, FileShare.ReadWrite | FileShare.Delete, 0, FileMode.Open, BackupSemantics, 0);
-            if (handle.IsInvalid) { return null; }
-            var buffer = new char[1024];
-            var length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, 0);
-            return length is > 0 and < 1024 ? Path.TrimEndingDirectorySeparator(new string(buffer, 0, (int)length)) : null;
+            return handle.IsInvalid ? null : FinalOf(handle);
         }
         var full = Path.GetFullPath(path);
         for (var hops = 0; hops < 40; hops++)

@@ -192,6 +192,29 @@ public sealed class InstallStateNamedTests : IDisposable
     }
 
     [Fact]
+    public void A_file_that_differs_from_a_verified_one_only_by_case_is_judged_by_its_own_bytes()
+    {
+        // A folder that tells case apart: always so on Linux, and on Windows by NTFS's per-folder case sensitivity.
+        var folder = Directory.CreateDirectory(Full(V1)).FullName;
+        if (OperatingSystem.IsWindows())
+        {
+            using var made = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("fsutil.exe", $"file setCaseSensitiveInfo \"{folder}\" enable")
+                { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true })!;
+            made.WaitForExit();
+        }
+        var ours = Program(folder);
+        var planted = Path.Combine(folder, "agentbridge.exe");
+        File.WriteAllText(planted, "PROGRAM");
+        if (File.ReadAllText(ours) != "program") { return; } // this machine's folder does not tell case apart: nothing to plant beside
+        Record(V1);
+
+        Assert.True(InstallStateFile.InNamedFolder(root, ours, out var why), why);
+        // Same length, a name the kept verification lists in another case: the planted file's own bytes are hashed, not the genuine file's.
+        Assert.False(InstallStateFile.InNamedFolder(root, planted, out why));
+        Assert.Contains("not the file that was verified", why);
+    }
+
+    [Fact]
     public void Links_are_followed_to_where_the_image_finally_is()
     {
         var ours = Program(Full(V1));
