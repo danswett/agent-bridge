@@ -67,7 +67,8 @@ public sealed class MergeJobWorkflowTests
         Assert.Equal(steps.Count - 2, steps.IndexOf(mint));
         Assert.Single(Regex.Matches(Text(merge), @"steps\.app\.outputs\.token"));
         Assert.Equal("${{ steps.app.outputs.token }}", Scalar(steps[^1]["env"], "GH_TOKEN"));
-        Assert.Matches(@"^""\$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality"" merge-step --repository ""\$GITHUB_REPOSITORY"" --repo \. --summary ""\$GITHUB_STEP_SUMMARY"" --output ""\$GITHUB_OUTPUT""$", Scalar(steps[^1], "run").Trim());
+        // exec, so the runner's cancel signal reaches merge-step itself, which starts no close and reopens one it began (review, Dec 19).
+        Assert.Matches(@"^exec ""\$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality"" merge-step --repository ""\$GITHUB_REPOSITORY"" --repo \. --summary ""\$GITHUB_STEP_SUMMARY"" --output ""\$GITHUB_OUTPUT""$", Scalar(steps[^1], "run").Trim());
         // Every job that reads the key anywhere reads it from the merge-rule environment, auto-arm.yml's arming included; ci.yml's
         // runner-pool reads it with no environment today (the owner's move of the key is in the pull request's description).
         var arm = ((YamlMappingNode)Workflow("auto-arm.yml")["jobs"])["arm"];
@@ -176,8 +177,7 @@ public sealed class MergeJobWorkflowTests
     [InlineData("ON", "true", "failure", false, true)]
     [InlineData("on", "true", "skipped", false, false)]
     [InlineData("on", "true", "cancelled", false, false)]
-    // A superseding event cancels the run; the merge job still runs (always(), as evaluate), so a refresh is never cut in half.
-    [InlineData("on", "true", "success", true, true)]
+    [InlineData("on", "true", "success", true, false)]
     [InlineData("on", null, "success", false, false)]
     [InlineData(null, "true", "success", false, false)]
     [InlineData("off", "true", "success", false, false)]

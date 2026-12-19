@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -39,7 +40,18 @@ static class MergeStepCommand
     internal const int MinRate = 500;
 
     [QualityCommand("merge-step", Usage)]
-    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output, a => GhCli.RunProcess(a, null));
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output)
+    {
+        // Review, Dec 19: the runner cancels a step with SIGINT, then SIGTERM (merge-rule.yml execs this, so they reach it).
+        // Either one is caught: no further pull request is judged and no close is started, and one begun is reopened.
+        using var stop = new CancellationTokenSource();
+        List<PosixSignalRegistration> caught = [];
+        foreach (var signal in new[] { PosixSignal.SIGINT, PosixSignal.SIGTERM })
+            try { caught.Add(PosixSignalRegistration.Create(signal, context => { context.Cancel = true; stop.Cancel(); })); }
+            catch (PlatformNotSupportedException) { }
+        try { return Run(args, output, a => GhCli.RunProcess(a, null), cancelled: () => stop.IsCancellationRequested); }
+        finally { caught.ForEach(c => c.Dispose()); }
+    }
 
     // D6 (Fable; Engineering R3, Dec 18): a pull request refused only for a stale tested base, its newest CI run done and older
     // than the bound, is closed and reopened, so its CI runs again on today's main. Never a draft, a stack base or another
@@ -48,14 +60,16 @@ static class MergeStepCommand
     internal const string StackBase = "query($owner: String!, $name: String!, $head: String!) { repository(owner: $owner, name: $name) { pullRequests(states: OPEN, baseRefName: $head, first: 1) { totalCount } } }";
 
     internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh,
-        Func<string, string?>? variable = null)
+        Func<string, string?>? variable = null, Func<bool>? cancelled = null)
     {
         variable ??= Environment.GetEnvironmentVariable;
+        cancelled ??= () => false;
         var maxAge = MergeRuleCommand.FreshnessMaxAge(variable("FRESHNESS_MAX_AGE_HOURS"));
         var refreshOn = variable("FRESHNESS_REFRESH")?.Trim().ToLowerInvariant() == "on";
         var limitText = variable("FRESHNESS_REFRESH_MAX");
         var limit = string.IsNullOrWhiteSpace(limitText) ? 2 : int.TryParse(limitText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var k) ? k : 0;
         var refreshed = 0;
+        var stuck = false;
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i + 1 < args.Count && args[i] is "--repository" or "--repo" or "--summary" or "--output"; i += 2)
             options.TryAdd(args[i], args[i + 1]);
@@ -96,6 +110,11 @@ static class MergeStepCommand
             {
                 output.WriteLine($"::error::not a pull request number: {pr}");
                 return 1;
+            }
+            if (cancelled())
+            {
+                output.WriteLine($"::warning::merge-step: the run was cancelled; #{pr} and any after it were not judged");
+                break;
             }
             if (!One(pr)) failed = 1;
         }
@@ -155,7 +174,8 @@ static class MergeStepCommand
             var stale = StaleOnly(said);
             if (!stale.Success) return true;
             var head = stale.Groups[1].Value;
-            var why = Unsafe(pull, head) ?? (refreshed >= limit ? $"this run has refreshed its limit of {limit}" : null) ?? Stacked(pull) ?? Recent(pr, head);
+            var why = Unsafe(pull, head) ?? (refreshed >= limit ? $"this run has refreshed its limit of {limit}" : null)
+                ?? (stuck ? "this run closed a pull request it could not reopen" : null) ?? Stacked(pull) ?? Recent(pr, head);
             if (why is not null)
             {
                 output.WriteLine($"#{pr} not refreshed at {head}: {why}");
@@ -178,26 +198,28 @@ static class MergeStepCommand
             var moved = now is null ? "it could not be read again" : Text(now["state"]) != "OPEN" ? "it is no longer open"
                 : Unsafe(now, head) ?? (StaleOnly(again!.Value.Said) is { Success: true } still && still.Groups[1].Value == head ? null
                     : $"arm-check no longer refuses it only as stale ({again.Value.Said.Split('\n').LastOrDefault(l => l.StartsWith("arm: ", StringComparison.Ordinal)) ?? again.Value.Said.Split('\n')[^1]})") ?? Stacked(now);
-            if (moved is not null)
+            if (moved is not null || cancelled())
             {
-                output.WriteLine($"#{pr} not refreshed at {head}: {moved} (read again just before closing)");
+                output.WriteLine($"#{pr} not refreshed at {head}: {moved ?? "the run was cancelled"} (read again just before closing)");
                 return true;
             }
+            // Review, Dec 19: the reopen follows the close at once, and a run whose reopen fails closes nothing more. The comment,
+            // with the head marker Recent reads, is posted after the reopen. Residual: a runner lost between the two calls.
             var endpoint = $"repos/{repository}/pulls/{pr}";
             if (Gh("api", "-X", "PATCH", endpoint, "-f", "state=closed").Exit != 0)
             {
                 output.WriteLine($"::warning::#{pr} not refreshed at {head}: GitHub refused to close it");
                 return false;
             }
-            // The comment, with its head marker, is posted while it is closed: Recent reads the marker, and one left closed says so.
-            if (Gh("api", $"repos/{repository}/issues/{pr}/comments", "-f", $"body=Closed and reopened by the merge step so CI runs again on today's main: {reason}. Nothing is needed from you, unless it is still closed: then reopen it. {Marker(head)}").Exit != 0)
-                output.WriteLine($"::warning::#{pr} refreshed, but its comment could not be posted");
             if (Gh("api", "-X", "PATCH", endpoint, "-f", "state=open").Exit != 0)
             {
+                stuck = true;
                 output.WriteLine($"::error::#{pr} was closed to refresh its CI and could not be reopened: reopen it by hand");
                 Summary($"- #{pr} was closed to refresh its CI at {head} and could NOT be reopened: reopen it by hand\n");
                 return false;
             }
+            if (Gh("api", $"repos/{repository}/issues/{pr}/comments", "-f", $"body=Closed and reopened by the merge step so CI runs again on today's main: {reason}. Nothing is needed from you. {Marker(head)}").Exit != 0)
+                output.WriteLine($"::warning::#{pr} refreshed, but its comment could not be posted");
             output.WriteLine($"#{pr} refreshed at {head}: {reason}");
             Summary($"- #{pr} refreshed at {head}: {reason}\n");
             return true;

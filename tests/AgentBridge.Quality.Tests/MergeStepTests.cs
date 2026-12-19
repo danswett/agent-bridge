@@ -29,7 +29,7 @@ public sealed class MergeStepTests : IDisposable
     // Calls names what gh was asked after the budget, the list and the snapshot; a kind in failing is refused with error.
     (int Exit, string Calls, string Log, string Summary) Run(Action<JsonNode>? change = null, string mainNow = Judged, string failing = "",
         string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000, string list = "7\n", string? poster = Poster, string? mainRaw = null,
-        IReadOnlyDictionary<string, string>? vars = null, string stack = "0\n", Func<JsonNode, string>? reread = null, string marks = "")
+        IReadOnlyDictionary<string, string>? vars = null, string stack = "0\n", Func<JsonNode, string>? reread = null, string marks = "", string cancelOn = "")
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
         pr["id"] = "PR_x"; pr["mergeStateStatus"] = "CLEAN"; pr["autoMergeRequest"] = null;
@@ -38,6 +38,7 @@ public sealed class MergeStepTests : IDisposable
         var checkpoint = new JsonObject { ["state"] = "SUCCESS", ["description"] = Generation, ["creator"] = new JsonObject { ["login"] = Poster } };
         var snapshot = new JsonObject { ["data"] = new JsonObject { ["repository"] = new JsonObject { ["pullRequest"] = pr,
             ["main"] = new JsonObject { ["target"] = new JsonObject { ["oid"] = snapshotMain, ["status"] = new JsonObject { ["context"] = checkpoint } } } } } }.ToJsonString();
+        var cancel = false;
         (int, string, string) Gh(IReadOnlyList<string> args)
         {
             var all = string.Join(' ', args);
@@ -45,6 +46,7 @@ public sealed class MergeStepTests : IDisposable
                 : all.Contains("state=open") ? "reopen" : all.Contains("--paginate") && all.Contains("/comments") ? "marks" : all.Contains("/comments") ? "comment" : all.Contains("pullRequests(states: OPEN") ? "list" : all.Contains("query=@") ? "snapshot" : all.Contains("/files?") ? "files"
                 : all.Contains("mergePullRequest(") ? "merge" : all.Contains("disablePullRequestAutoMerge") ? "disable" : all.Contains("refs/heads/main") ? "main" : "other";
             made.Add(kind + " " + all);
+            if (kind == cancelOn) cancel = true;
             if (kind == "snapshot" && reread is not null && made.Count(m => m.StartsWith("snapshot ", StringComparison.Ordinal)) > 1) return (0, reread(JsonNode.Parse(snapshot)!), "");
             if (failing.Split(' ').Contains(kind)) return (1, "", error);
             return (0, kind switch { "budget" => $"{points}\n", "list" => list, "snapshot" => snapshot, "main" => (mainRaw ?? MainNow(mainNow, poster)) + "\n", "merge" => Commit + "\n", "marks" => marks,
@@ -55,7 +57,7 @@ public sealed class MergeStepTests : IDisposable
         File.WriteAllText(summary, "");
         File.WriteAllText(outputs, "");
         using var log = new StringWriter();
-        var exit = MergeStepCommand.Run(["--repository", "o/r", "--repo", Root, "--summary", summary, "--output", outputs], log, Gh, n => vars?.GetValueOrDefault(n));
+        var exit = MergeStepCommand.Run(["--repository", "o/r", "--repo", Root, "--summary", summary, "--output", outputs], log, Gh, n => vars?.GetValueOrDefault(n), () => cancel);
         Assert.DoesNotContain(made, m => m.StartsWith("other", StringComparison.Ordinal) || m.Contains("enablePullRequestAutoMerge", StringComparison.Ordinal));
         return (exit, string.Join(' ', made.Select(m => m.Split(' ')[0]).Where(k => k is not ("budget" or "list" or "snapshot"))), log.ToString().ReplaceLineEndings("\n"), File.ReadAllText(summary));
     }
@@ -233,7 +235,7 @@ public sealed class MergeStepTests : IDisposable
     {
         var run = Run(Stale, vars: Fresh());
 
-        Assert.Equal((0, "stack marks stack close comment reopen"), (run.Exit, run.Calls));
+        Assert.Equal((0, "stack marks stack close reopen comment"), (run.Exit, run.Calls));
         Assert.Contains($"#7 refreshed at {Head}: {Reason}\n", run.Log, StringComparison.Ordinal);
         Assert.Equal($"- #7 refreshed at {Head}: {Reason}\n", run.Summary);
         Assert.Contains(made, m => m.StartsWith("close ", StringComparison.Ordinal) && m.Contains("-X PATCH repos/o/r/pulls/7 ", StringComparison.Ordinal));
@@ -302,9 +304,9 @@ public sealed class MergeStepTests : IDisposable
     // Not closed is a failed run; closed and not reopened is an error and a summary line naming it; an unposted comment is a warning.
     [Theory]
     [InlineData("close", 1, "stack marks stack close", "::warning::#7 not refreshed at " + Head + ": GitHub refused to close it\n", "")]
-    [InlineData("reopen", 1, "stack marks stack close comment reopen", "::error::#7 was closed to refresh its CI and could not be reopened: reopen it by hand\n",
+    [InlineData("reopen", 1, "stack marks stack close reopen", "::error::#7 was closed to refresh its CI and could not be reopened: reopen it by hand\n",
         "- #7 was closed to refresh its CI at " + Head + " and could NOT be reopened: reopen it by hand\n")]
-    [InlineData("comment", 0, "stack marks stack close comment reopen", "::warning::#7 refreshed, but its comment could not be posted\n", "- #7 refreshed at " + Head + ": " + Reason + "\n")]
+    [InlineData("comment", 0, "stack marks stack close reopen comment", "::warning::#7 refreshed, but its comment could not be posted\n", "- #7 refreshed at " + Head + ": " + Reason + "\n")]
     public void A_refresh_GitHub_refuses_is_named(string failing, int exit, string calls, string logged, string summarised)
     {
         var run = Run(Stale, failing: failing, vars: Fresh());
@@ -315,7 +317,7 @@ public sealed class MergeStepTests : IDisposable
 
     // Review, Dec 19: a reopen that starts no CI run leaves the old suites stale, so the next run would close and reopen it
     // again. Once a head a freshness window: a bot's marker for this head younger than the bound is no refresh, and a marker
-    // that can't be read is none either. The marker is in the comment posted while it is closed, and only a bot's counts.
+    // that can't be read is none either. The marker is in the comment posted after the reopen, and only a bot's counts.
     [Theory]
     [InlineData(-3.0, "", "it was refreshed at this head 3.0 h ago (once a head every 24 h)")]
     [InlineData(-30.0, "", "")]
@@ -333,7 +335,31 @@ public sealed class MergeStepTests : IDisposable
         Assert.Contains("repos/o/r/issues/7/comments?per_page=100", read, StringComparison.Ordinal);
         Assert.Contains($".user.type == \"Bot\" and (.body | contains(\"<!-- merge-step-refresh head={Head} -->\"))", read, StringComparison.Ordinal);
         if (why.Length == 0)
-            Assert.EndsWith($"unless it is still closed: then reopen it. <!-- merge-step-refresh head={Head} -->", made.Single(m => m.StartsWith("comment ", StringComparison.Ordinal)), StringComparison.Ordinal);
+            Assert.EndsWith($"Nothing is needed from you. <!-- merge-step-refresh head={Head} -->", made.Single(m => m.StartsWith("comment ", StringComparison.Ordinal)), StringComparison.Ordinal);
+    }
+
+    // Review, Dec 19 (Engineering): a cancelled run starts no close, judges no further pull request, and reopens one it closed;
+    // a run whose reopen fails closes nothing more.
+    [Theory]
+    [InlineData("budget", "", 0, "::warning::merge-step: the run was cancelled; #7 and any after it were not judged\n")]
+    [InlineData("marks", "stack marks stack", 0, "#7 not refreshed at " + Head + ": the run was cancelled (read again just before closing)\n")]
+    [InlineData("close", "stack marks stack close reopen comment", 1, "::warning::merge-step: the run was cancelled; #8 and any after it were not judged\n")]
+    public void A_cancelled_run_starts_no_close_and_finishes_one_it_began(string cancelOn, string calls, int reopens, string logged)
+    {
+        var run = Run(Stale, vars: Fresh(), list: "7\n8\n", cancelOn: cancelOn);
+
+        Assert.Equal((0, calls, reopens), (run.Exit, run.Calls, made.Count(m => m.StartsWith("reopen ", StringComparison.Ordinal))));
+        Assert.Contains(logged, run.Log, StringComparison.Ordinal);
+        Assert.DoesNotContain(made, m => m.Contains("number=8", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_run_whose_reopen_fails_closes_nothing_more()
+    {
+        var run = Run(Stale, vars: Fresh(), list: "7\n8\n", failing: "reopen");
+
+        Assert.Equal((1, 1), (run.Exit, made.Count(m => m.StartsWith("close ", StringComparison.Ordinal))));
+        Assert.Contains($"#8 not refreshed at {Head}: this run closed a pull request it could not reopen\n", run.Log, StringComparison.Ordinal);
     }
 
     // Review, Dec 18 (Q2 P2, Q2 R4b P2): the pull request is read and judged again just before the close; a push, a CI run,

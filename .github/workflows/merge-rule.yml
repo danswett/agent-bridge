@@ -372,10 +372,11 @@ jobs:
     # After each judgement, passed or failed: its statuses stand either way and each candidate is read afresh. Never after
     # a skipped one, but for one event: the checkpoint the carry job below has just carried to a merge commit (a status
     # whose target_url says carried-from), which is when the next candidate can merge. That event judges nothing, so it
-    # waits in no queue. always(), as evaluate: cancellation re-evaluates a running job's if, and the refresh (D6) closes and
-    # then reopens a pull request, which a superseding event must not cut in half (review, Dec 19). A merge is atomic either way.
+    # waits in no queue. !cancelled(), not always(): cancelling is safe (GitHub's merge is atomic; the next run reads again),
+    # and the step execs merge-step, so the runner's SIGINT/SIGTERM reaches it: it then starts no close (D6 refresh) and
+    # finishes one it began with its reopen (review, Dec 19).
     if: >-
-      always() && vars.MERGE_STEP == 'on' && vars.AUTO_ARM_ENABLED == 'true'
+      !cancelled() && vars.MERGE_STEP == 'on' && vars.AUTO_ARM_ENABLED == 'true'
       && (needs.evaluate.result == 'success' || needs.evaluate.result == 'failure'
       || github.event_name == 'status' && github.event.context == 'merge-rule-generation' && contains(github.event.target_url, 'carried-from='))
     # Its one merge, for the carry job, which trusts none of it.
@@ -454,7 +455,7 @@ jobs:
           FRESHNESS_REFRESH: ${{ vars.FRESHNESS_REFRESH }}
           FRESHNESS_REFRESH_MAX: ${{ vars.FRESHNESS_REFRESH_MAX }}
         run: >-
-          "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-step --repository "$GITHUB_REPOSITORY" --repo .
+          exec "$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality" merge-step --repository "$GITHUB_REPOSITORY" --repo .
           --summary "$GITHUB_STEP_SUMMARY" --output "$GITHUB_OUTPUT"
   # Carrying the checkpoint (publication barrier, S-A). Engineering, Dec 17: "put the carry in a THIRD job. The merge job
   # holds only the automation App's token, which merges. The carry job runs after it, in the merge-rule environment on
