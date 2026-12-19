@@ -132,8 +132,8 @@ internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal
                 // #6412: a pointer wider than the composer's one row is named and logged (once per pointer), not a silent not-current.
                 if (composer.Fits(target.Session, text) != false) { return "not-current"; }
                 if (!(narrow.TryGetValue(target.Session, out var logged) && logged == text)) { narrow[target.Session] = text; log($"doorbell refused: reason=width length={text.Length}"); }
-                // #6669 slice 1: journaled, so the sender, inbox show and expiry can say this mail was accepted but never rung.
-                if (!journal.Uncertain) { journal.Unrung(target.Session, pointer.First, pointer.Last, pointer.N); }
+                // #6669 slice 1: kept, so the sender, inbox show and expiry can say this mail was accepted but never rung.
+                journal.Unrung(target.Session, pointer.First, pointer.Last);
                 return "doorbell-width";
             }
             if (still?.Invoke() == false) { return "not-current"; }

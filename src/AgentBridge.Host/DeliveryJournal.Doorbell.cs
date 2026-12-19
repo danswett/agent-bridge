@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace AgentBridge.Host;
 
 // One doorbell's durable state (docs/design/doorbell-mailbox-delivery.md, section 1). Ring records never change
@@ -10,19 +12,47 @@ public sealed partial class DeliveryJournal
 {
     readonly Dictionary<string, List<DoorbellRing>> rings = new(StringComparer.Ordinal);
     // #6669 slice 1: mail a console too narrow for the pointer never rang (reason width). Closure is derived: a later ring covering it.
+    // Kept in a keyed sidecar, never the journal: an older host replaying an unknown record would hold mailbox history damaged.
     readonly Dictionary<string, List<(long First, long Last, DateTimeOffset At)>> unrung = new(StringComparer.Ordinal);
+    Action<string>? saveUnrung;
 
-    // Once per range: a restart's replay already holds the open one, so the same refusal adds nothing.
-    internal void Unrung(string session, long first, long last, int n)
+    // Status only: an unreadable or unauthentic sidecar is ignored and names no mail unrung.
+    internal void LoadUnrung(string? text, Action<string> save)
+    {
+        lock (gate)
+        {
+            saveUnrung = save;
+            var cut = text?.LastIndexOf("mac ", StringComparison.Ordinal) ?? -1;
+            if (cut < 0 || text![(cut + 4)..].TrimEnd() != UnrungMac(text[..cut])) { return; }
+            foreach (var f in text[..cut].Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => l.Split(' ')))
+            {
+                if (f.Length == 4 && long.TryParse(f[1], NumberStyles.None, CultureInfo.InvariantCulture, out var a) &&
+                    long.TryParse(f[2], NumberStyles.None, CultureInfo.InvariantCulture, out var b) &&
+                    long.TryParse(f[3], NumberStyles.None, CultureInfo.InvariantCulture, out var at))
+                { UnrungFor(f[0]).Add((a, b, DateTimeOffset.FromUnixTimeMilliseconds(at))); }
+            }
+        }
+    }
+
+    // Once per range: after a restart the sidecar already holds the open one, so the same refusal adds nothing.
+    internal void Unrung(string session, long first, long last)
     {
         lock (gate)
         {
             if (unrung.GetValueOrDefault(session) is [.., var u] && (u.First, u.Last) == (first, last) && !Rung(session, u.At, DateTimeOffset.MaxValue, null)) { return; }
-            var record = Sealed(session, new("system", Guid.NewGuid().ToString("D"), null, Now(), "normal", n), "unrung", "", new("doorbell", last, First: first), "width");
-            if (Uncertain || !RingApplies(record)) { throw new InvalidOperationException("Doorbell transition lacks durable evidence."); }
-            ApplyRing(AppendMailbox(record));
+            var now = Now();
+            UnrungFor(session).Add((first, last, now));
+            // Past the 7-day blob retention no expired mail is shown, so older ranges are forgotten.
+            foreach (var l in unrung.Values) { l.RemoveAll(x => x.At < now - TimeSpan.FromDays(8)); }
+            var body = string.Concat(unrung.SelectMany(p => p.Value.Select(x =>
+                string.Create(CultureInfo.InvariantCulture, $"{p.Key} {x.First} {x.Last} {x.At.ToUnixTimeMilliseconds()}\n"))));
+            saveUnrung?.Invoke(body + "mac " + UnrungMac(body) + "\n");
         }
     }
+
+    List<(long, long, DateTimeOffset)> UnrungFor(string session) => unrung.TryGetValue(session, out var l) ? l : unrung[session] = [];
+
+    string UnrungMac(string body) => Convert.ToHexStringLower(hmac.ComputeHash(StrictUtf8.GetBytes("mailbox-unrung\n" + body)));
 
     // Open at until: a width refusal covered m by then, and no ring that typed anything covered it after.
     bool Unrung(string session, long m, DateTimeOffset until) => unrung.GetValueOrDefault(session)?.Any(u => u.First <= m && m <= u.Last &&
@@ -63,11 +93,6 @@ public sealed partial class DeliveryJournal
     bool RingApplies(DeliveryJournalRecord r)
     {
         var list = rings.GetValueOrDefault(r.Session) ?? [];
-        if (r.State == "unrung")
-        {
-            return r.Reason == "width" && Guid.TryParseExact(r.Header.Id, "D", out _) && r.Mailbox is { First: long a, M: long b } && a > 0 && b >= a &&
-                r.Header.N is >= 1 and <= 999;
-        }
         if (r.State == "ring")
         {
             return Guid.TryParseExact(r.Header.Id, "D", out _) && list.All(x => !x.Pending && x.Id != r.Header.Id) &&
@@ -81,14 +106,8 @@ public sealed partial class DeliveryJournal
 
     void ApplyRing(DeliveryJournalRecord r)
     {
-        var f = r.Mailbox!;
-        if (r.State == "unrung")
-        {
-            if (!unrung.TryGetValue(r.Session, out var open)) { unrung[r.Session] = open = []; }
-            open.Add((f.First!.Value, f.M!.Value, r.RecordedAt));
-            return;
-        }
         if (!rings.TryGetValue(r.Session, out var list)) { rings[r.Session] = list = []; }
+        var f = r.Mailbox!;
         if (r.State == "ring")
         {
             list.Add(new(r.Header.Id, f.Tag!.Value, r.Header.N, f.First!.Value, f.M!.Value, f.Position!.Value, f.Pid!.Value,
