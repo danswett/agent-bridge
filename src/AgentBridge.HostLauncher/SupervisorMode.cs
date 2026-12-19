@@ -34,9 +34,11 @@ internal static class SupervisorMode
         return await RunAsync(root, ProfileFolders.DefaultRoot, LauncherLog.For(Path.Combine(ProfileFolders.DefaultRoot, "default")), stop.Token);
     }
 
-    // hosts: what a host op does (Hosts, unless a test names its own); refusal: who may ask (SupervisorCallers, likewise).
+    // hosts: what a host op does (Hosts, unless a test names its own); refusal: who may ask (SupervisorCallers, likewise);
+    // superviseTask: whether this supervisor's own sign-in task is registered and verified (SupervisorStart.Verified).
     internal static async Task<int> RunAsync(string root, string profiles, Action<string> log, CancellationToken stop,
-        Func<string, string, CancellationToken, Task>? hosts = null, Func<string, PipePeer, string?>? refusal = null)
+        Func<string, string, CancellationToken, Task>? hosts = null, Func<string, PipePeer, string?>? refusal = null,
+        Func<bool>? superviseTask = null)
     {
         if (!UpdateOwner.Supervisor(root))
         {
@@ -55,7 +57,7 @@ internal static class SupervisorMode
             return 0;
         }
         var state = new Watchers(profiles, hosts ?? ((op, profile, ct) => Hosts(root, profiles, log, op, profile, ct)),
-            refusal ?? Callers(root));
+            refusal ?? Callers(root), superviseTask ?? (() => OperatingSystem.IsWindows() && SupervisorStart.Verified(root)));
         LocalServer server;
         try { server = LocalServer.Start(SupervisorContract.Endpoint(root), state.HandleAsync, log); }
         catch (EndpointInUseException e)
@@ -177,7 +179,8 @@ internal static class SupervisorMode
         });
     }
 
-    sealed class Watchers(string profiles, Func<string, string, CancellationToken, Task> hosts, Func<string, PipePeer, string?> refusal)
+    sealed class Watchers(string profiles, Func<string, string, CancellationToken, Task> hosts, Func<string, PipePeer, string?> refusal,
+        Func<bool> superviseTask)
     {
         static readonly IReadOnlySet<string> HostOps = new HashSet<string>(StringComparer.Ordinal)
             { SupervisorContract.HostStart, SupervisorContract.HostStop, SupervisorContract.HostRestart };
@@ -192,11 +195,19 @@ internal static class SupervisorMode
         internal async Task BringUpAsync(Action<string> log, CancellationToken stop)
         {
             var all = Snapshot(profiles).Hosts;
-            // First every profile's own task, running or stopped, so that no later sign-in starts a host twice.
-            foreach (var host in all)
+            // First every profile's own task, running or stopped, so that no later sign-in starts a host twice; but only
+            // once the supervisor's own sign-in task is there to start them instead, or no sign-in would start any.
+            if (!superviseTask())
             {
-                try { await hosts(CutOver, host.Profile, stop); }
-                catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException)) { log($"supervise: {host.Profile}'s sign-in task was not cut over: {e.Message}"); }
+                log("supervise: the profiles' sign-in tasks keep their triggers, since the supervisor's own sign-in task is not registered as expected");
+            }
+            else
+            {
+                foreach (var host in all)
+                {
+                    try { await hosts(CutOver, host.Profile, stop); }
+                    catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException)) { log($"supervise: {host.Profile}'s sign-in task was not cut over: {e.Message}"); }
+                }
             }
             foreach (var host in all.Where(h => h.State == SupervisorHostState.NotRunning))
             {

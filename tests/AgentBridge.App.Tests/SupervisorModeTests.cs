@@ -22,7 +22,7 @@ public sealed class SupervisorModeTests : IDisposable
     public void Dispose() { try { Directory.Delete(home, true); } catch (IOException) { } }
 
     // No test reaches this machine's Task Scheduler: bring-up and host ops do nothing unless a test names its own.
-    Task<int> Run(CancellationToken stop) => SupervisorMode.RunAsync(Root, Profiles, m => { lock (logged) { logged.Add(m); } }, stop, (_, _, _) => Task.CompletedTask);
+    Task<int> Run(CancellationToken stop) => SupervisorMode.RunAsync(Root, Profiles, m => { lock (logged) { logged.Add(m); } }, stop, (_, _, _) => Task.CompletedTask, superviseTask: () => true);
 
     void Own() => File.WriteAllText(Path.Combine(Root, UpdateOwner.FileName), """{"Owner":"supervisor"}""");
 
@@ -182,7 +182,7 @@ public sealed class SupervisorModeTests : IDisposable
             Interlocked.Decrement(ref busy);
         }
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        var serving = SupervisorMode.RunAsync(Root, Profiles, m => { lock (logged) { logged.Add(m); } }, stop.Token, Hosts, (_, _) => null);
+        var serving = SupervisorMode.RunAsync(Root, Profiles, m => { lock (logged) { logged.Add(m); } }, stop.Token, Hosts, (_, _) => null, () => true);
         await using (var client = await LocalClient.ConnectAsync(SupervisorContract.Endpoint(Root), TimeSpan.FromSeconds(10)))
         {
             await Task.WhenAll(
@@ -205,8 +205,10 @@ public sealed class SupervisorModeTests : IDisposable
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
     }
 
-    [Fact]
-    public async Task As_it_starts_it_starts_each_host_that_is_down_and_not_stopped_and_one_failure_stops_no_other()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task As_it_starts_it_starts_each_host_that_is_down_and_not_stopped_and_one_failure_stops_no_other(bool superviseTask)
     {
         Own();
         File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(Profiles, "stopped")).FullName, HostLauncherContract.StopMarker), "");
@@ -224,7 +226,7 @@ public sealed class SupervisorModeTests : IDisposable
             return profile == "a-down" ? Task.FromException(new IOException("no")) : Task.CompletedTask;
         }
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-        var serving = SupervisorMode.RunAsync(Root, Profiles, m => { lock (logged) { logged.Add(m); } }, stop.Token, Hosts, (_, _) => null);
+        var serving = SupervisorMode.RunAsync(Root, Profiles, m => { lock (logged) { logged.Add(m); } }, stop.Token, Hosts, (_, _) => null, () => superviseTask);
         await using (var client = await LocalClient.ConnectAsync(SupervisorContract.Endpoint(Root), TimeSpan.FromSeconds(10)))
         {
             await client.CallAsync(SupervisorContract.HostStart, new { profile = "up" });
@@ -233,9 +235,35 @@ public sealed class SupervisorModeTests : IDisposable
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal([(SupervisorMode.AtStart, "a-down"), (SupervisorMode.AtStart, "b-down")], done.Where(d => d.Op == SupervisorMode.AtStart));
         Assert.Contains(logged, m => m.Contains("a-down's host was not started", StringComparison.Ordinal));
+        if (!superviseTask)
+        {
+            // S3c: until its own sign-in task is registered and verified, no profile's task loses its trigger.
+            Assert.DoesNotContain(done, d => d.Op == SupervisorMode.CutOver);
+            Assert.Contains(logged, m => m.Contains("sign-in tasks keep their triggers", StringComparison.Ordinal));
+            return;
+        }
         // S3c: every profile's own task is cut over first, running, stopped or down, and one failure stops no other.
         Assert.All(done.Take(4), d => Assert.Equal(SupervisorMode.CutOver, d.Op));
         Assert.Equal(["a-down", "b-down", "stopped", "up"], done.Take(4).Select(d => d.Profile).Order());
         Assert.Contains(logged, m => m.Contains("a-down's sign-in task was not cut over", StringComparison.Ordinal));
+    }
+
+    // S3c: a CLI ensure-running and the sign-in start racing for one root give exactly one supervisor; the other leaves.
+    [Fact]
+    public async Task Two_starts_racing_for_one_root_give_exactly_one_supervisor()
+    {
+        Own();
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        using var go = new Barrier(2);
+        var runs = Enumerable.Range(0, 2).Select(_ => Task.Run(() => { go.SignalAndWait(stop.Token); return Run(stop.Token); })).ToArray();
+        var first = await Task.WhenAny(runs).Unwrap().WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, first);
+        Assert.Equal(1, runs.Count(r => r.IsCompleted));
+        Assert.Single(logged, m => m.Contains("a supervisor is already running", StringComparison.Ordinal));
+        await using (await LocalClient.ConnectAsync(SupervisorContract.Endpoint(Root), TimeSpan.FromSeconds(10))) { }
+        await stop.CancelAsync();
+        var codes = await Task.WhenAll(runs).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal([0, 0], codes);
+        Assert.Single(logged, m => m.Contains("a supervisor is already running", StringComparison.Ordinal));
     }
 }

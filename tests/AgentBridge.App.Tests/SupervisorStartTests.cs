@@ -59,4 +59,31 @@ public sealed class SupervisorStartTests : IDisposable
         Assert.Contains("not there", Ensure(), StringComparison.Ordinal);
         Assert.Empty(tasks.Registered);
     }
+
+    [Fact]
+    public void Its_task_is_verified_only_as_Ensure_registers_it()
+    {
+        bool Verified() => SupervisorStart.Verified(root, tasks, "S-1-5-21-1");
+        Assert.False(Verified());
+        File.WriteAllText(Path.Combine(root, UpdateOwner.FileName), """{"Owner":"supervisor"}""");
+        Ensure();
+        Assert.True(Verified());
+        Assert.False(SupervisorStart.Verified(root + "2", tasks, "S-1-5-21-1"));
+
+        var name = SupervisorStart.TaskName(root, "S-1-5-21-1");
+        var xml = tasks.Registered[name];
+        foreach (var broken in new[]
+        {
+            xml.Replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>", StringComparison.Ordinal),
+            xml.Replace("LogonTrigger", "BootTrigger", StringComparison.Ordinal),
+            xml.Replace("<Arguments>supervise</Arguments>", "<Arguments>serve</Arguments>", StringComparison.Ordinal),
+            xml.Replace(SupervisorContract.Launcher, "other.exe", StringComparison.Ordinal),
+            "not xml",
+        })
+        {
+            Assert.NotEqual(xml, broken);
+            tasks.Registered[name] = broken;
+            Assert.False(Verified());
+        }
+    }
 }
