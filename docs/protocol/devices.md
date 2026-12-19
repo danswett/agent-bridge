@@ -360,6 +360,10 @@ signer is the add that made `by` active in the parents' state; "confirmed" is in
    subtree the removal does not keep, at most 256 come from each signer at this verifier and
    1,024 in all; otherwise it is refused `evidence`.
 
+The relay adds storage-local refusal codes, separate from these verifier checks:
+`removal-ancestry` bounds unstored removal ancestors, as specified under
+[The relay's copy](#the-relays-copy). It does not change the verifier's evidence rules.
+
 ### Quarantine
 
 An entry other than a removal, merge or genesis is quarantined on arrival when more than **8**
@@ -570,11 +574,47 @@ Both messages are text frames from an admitted device of any kind, counted again
 ```
 
 * One append carries 1 to 16 entries, offered in the order given (a parent before its child). Anything else is `{"error":"bad-request"}`; a store that could not be reached is `{"error":"unavailable"}` and nothing was kept.
+  A canonical `roster-append` text frame (starting with `{"t":"roster-append"`) has a separate
+  108 KiB envelope limit, so a maximum-size removal and its four ancestors fit together.
+  This per-message limit is distinct from the 108 KiB stored-byte reserve below.
+  Binary frames and text messages without a separate allowance retain the 65,561-byte
+  (`Wire.MaxFrame`) limit. A `roster-append` with noncanonical prefix spacing does not get
+  the larger envelope; above 65,561 bytes it closes with `frame-too-large`.
+  Other separately bounded control messages keep their limits. Exceeding any message's
+  limit closes the connection with `frame-too-large`.
 * The first entry kept for an account must be a genesis whose `account` is the account's id; its `generation` then fixes the log. Any other first entry is refused `genesis`, a genesis for another account `account`.
 * An entry that does not parse is refused with its parse code and an empty `hash`. Accepted and quarantined entries are kept; refused and duplicate ones are not.
 * An entry over a signer's budget or a cap is refused for now. A later removal in the same append that needs it as evidence (§3.3) brings it in: it is kept, ahead of the removal, and its result becomes `accepted` with reason `evidence`. So send such ancestors and the removal in one append, parent first.
 * `roster-get` is `{"error":"unavailable"}` too when the store cannot be reached. A stored log that does not decode or rebuild is never added to: an append says `unavailable`. So does an append that finds more than four others waiting on the account, and a request while the connection already has two roster requests running. Offering only entries already kept answers `duplicate` without replaying the log.
-* The log is bounded at 224 KiB stored; an append that would pass it is refused `cap`.
+* The log stays bounded at 224 KiB (229,376 bytes) stored. Ordinary entries stop at
+  116 KiB stored (`cap`), reserving space for one maximum-size removal and up to four
+  unstored ancestors, each at most 8 KiB fixed content, sent before it in the same append.
+  The fixed-content reserve is 46 KiB + 4 x 8 KiB = 78 KiB; base64url expansion and escaped
+  wrapper JSON raise the stored reserve to 108 KiB, including 4 KiB of encoding overhead.
+  A valid removal requiring more than four unstored ancestors, or any larger ancestor, is
+  refused `removal-ancestry`, never truncated. Only ancestors needed by an accepted removal
+  enter the reserve; their results become `accepted` with reason `evidence`.
+  This byte-reserve eligibility is relay-local, not itself the verifier's evidence-only
+  status. Before persistence, the complete signed log is replayed with normal protocol
+  semantics; actual cap/budget evidence still obeys §3.3's target/subtree, keep and signer
+  limits. Removals can use the full hard cap; once that reserve is spent, a removal exceeding
+  224 KiB is still refused `cap`.
+  Each entry is judged separately: a refused ordinary entry does not roll back an accepted
+  removal in that append. If a refused entry succeeds on retry, all its refused result slots
+  are updated and later children use its stored copy, not a second copy as unstored evidence.
+* The stored V1 `entries` list and `roster-get` contain the same complete parent-first log,
+  including byte-reserve ancestors. Clients verify the signed entries themselves, without
+  relay evidence markers. Older relays can replay and rewrite this log without losing removal
+  parents, but lack the ordinary-byte reserve and larger append-frame limit.
+  As a defensive compatibility check, any stored blob with a nonempty `evidence` list
+  outside `entries` is refused as `unavailable` on reads and appends, not reconstructed
+  or silently omitted. For an account stored in `enforce`, admission latches enforce
+  before reconstruction fails and returns `Unavailable`, including after restart;
+  record/message admission also refuses.
+  Observe-mode transport remains observe. This check does not imply a released relay wrote
+  that split format. This binary does not migrate split-format data:
+  preserve it for a separately reviewed migration retaining all signed ancestry, never
+  deleting evidence or resetting mode to regain availability.
 * The relay judges time by its own clock. That is defence in depth: a host applies the same rules on its own clock.
 
 ## Sealed record client operations
