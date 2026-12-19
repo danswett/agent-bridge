@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using AgentBridge.Blueprint.Briefs;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet.Grants;
 using AgentBridge.Local;
@@ -26,7 +27,9 @@ public static class FleetLaunchCommands
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PlacementReason = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? State = null,
         // #7524: "pending" on a started launch whose audit proof the target could not read; the launch is not refused or uncertain.
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Audit = null)
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Audit = null,
+        // shared-launch-brief.md T2: the role, provider and digest of the launch brief the prompt was composed with.
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] LaunchBriefDigest? Brief = null)
     {
         public int Version => 1;
         public string Action => "launch";
@@ -48,6 +51,7 @@ public static class FleetLaunchCommands
     {
         time ??= TimeProvider.System;
         var view = new View();
+        LaunchBriefDigest? brief = null;
         var exit = 2;
         var stage = "arguments";
         var sent = false;
@@ -58,6 +62,7 @@ public static class FleetLaunchCommands
             var (launch, profile, requestedWait) = await ParseAsync(args, input, openPromptFile, standardInput, root);
             wait = requestedWait;
             view = view with { Request = launch.Request, Grant = launch.Grant, Target = launch.Target ?? "local" };
+            brief = launch.Brief;
             if (string.IsNullOrWhiteSpace(token)) { view = view with { Reason = "person-required" }; exit = 4; }
             else
             {
@@ -172,7 +177,7 @@ public static class FleetLaunchCommands
             if (channel is not null) { await channel.DisposeAsync(); }
         }
         if (exit != 0) { error.WriteLine($"fleet launch: stage={stage} reason={view.Reason}"); }
-        output.WriteLine(JsonSerializer.Serialize(view, ProtocolJson.Options));
+        output.WriteLine(JsonSerializer.Serialize(view with { Brief = brief }, ProtocolJson.Options));
         return exit;
     }
 
@@ -189,6 +194,8 @@ public static class FleetLaunchCommands
         string? file = null;
         string? promptFile = null;
         string? role = null;
+        string? briefRole = null;
+        string? provider = null;
         TimeSpan? wait = null;
         for (var i = 2; i < args.Count; i++)
         {
@@ -214,6 +221,8 @@ public static class FleetLaunchCommands
             var value = args[++i];
             if (flag == "--profile") { profile = value; }
             else if (flag == "--role") { role = value; }
+            else if (flag == "--brief-role") { briefRole = value; }
+            else if (flag == "--provider") { provider = value; }
             else if (flag == "--json") { if (value.Length == 0) { Invalid(); } file = value; }
             else if (flag == "--prompt-file")
             {
@@ -237,7 +246,7 @@ public static class FleetLaunchCommands
                 values.TryAdd("name", "resume " + resumed);
             }
             if (new[] { "request", "name", "workspace", "agent" }.FirstOrDefault(k => !values.ContainsKey(k)) is { } missing) { throw new ArgumentRefused($"missing --{missing}"); }
-        }        if (!Identity.IsValidProfile(profile) || file is not null && (values.Count != 1 || promptFile is not null || role is not null)
+        }        if (!Identity.IsValidProfile(profile) || file is not null && (values.Count != 1 || promptFile is not null || role is not null || briefRole is not null || provider is not null)
             || promptFile is not null && values.ContainsKey("prompt")) { Invalid(); }
         FleetRoleLaunch? roleLaunch = null;
         if (role is not null)
@@ -273,6 +282,25 @@ public static class FleetLaunchCommands
             var (composed, tooLong) = FleetRoleCatalog.WithBrief(roleLaunch, values.GetValueOrDefault("prompt") as string);
             if (tooLong is not null) { throw new ArgumentRefused(tooLong); }
             values["prompt"] = composed!;
+        }
+        // shared-launch-brief.md T2 (Eng R3 ruling): the brief role is --brief-role or the catalog class's briefRole, which must agree.
+        // The provider is always stated with it, never taken from the repository; exactly one brief, and no fallback.
+        if (briefRole is not null && roleLaunch?.BriefRole is { } classBrief && classBrief != briefRole)
+        { throw new ArgumentRefused($"role {role} launches with brief role {classBrief}, not {briefRole}"); }
+        if (briefRole is not null && roleLaunch?.Brief is { Length: > 0 }) { throw new ArgumentRefused("--brief-role takes no catalog role brief; launch with one brief"); }
+        var launchBrief = briefRole ?? roleLaunch?.BriefRole;
+        // shared-launch-brief.md: a resume is not a new assignment, so it takes no launch brief.
+        if ((launchBrief is not null || provider is not null) && values.ContainsKey("resume"))
+        { throw new ArgumentRefused("--resume reopens a session, not a new assignment; leave out the launch brief and --provider"); }
+        if (launchBrief is not null && provider is null) { throw new ArgumentRefused("a launch brief needs --provider github or ado"); }
+        if (launchBrief is null && provider is not null) { throw new ArgumentRefused("--provider goes with --brief-role or a catalog role that has a briefRole"); }
+        if (launchBrief is not null)
+        {
+            // Composed once, before the request is bound, so its hash covers the brief.
+            var (brief, problem) = LaunchBrief.Compose(launchBrief, provider!, values.GetValueOrDefault("prompt") as string ?? "");
+            if (brief is null) { throw new ArgumentRefused(problem!); }
+            values["prompt"] = brief.Prompt;
+            values["brief"] = new LaunchBriefDigest(brief.Role, brief.Provider, brief.Digest);
         }
         JsonElement data;
         if (file is null) { data = JsonSerializer.SerializeToElement(values, ProtocolJson.Options); }

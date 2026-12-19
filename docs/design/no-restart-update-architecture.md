@@ -435,7 +435,7 @@ Rows cover the package and external deployments. "Restart now" and "Target" mean
 | `AgentBridge.FeedbackInbox` | cloud worker | no | no | A separate worker outside the machine package (docs/feedback-inbox.md). |
 | `AgentBridge.FeedbackDispatch` | cloud function | no | no | An Azure Function outside the machine package that dispatches the feedback workflows (docs/feedback-inbox.md). |
 | `AgentBridge.ScriptRun` | library | no | no | Only tests reference it today. It gets a real row when a shipped exe loads it. |
-| `AgentBridge.Blueprint` | library | no | no | The fleet launch brief pack and composer (docs/design/shared-launch-brief.md, T1). Only tests reference it today. It gets a real row when a shipped exe loads it. |
+| `AgentBridge.Blueprint` | library | with AgentBridge.Host | with AgentBridge.Host | The fleet launch brief pack and composer (docs/design/shared-launch-brief.md). The host composes `fleet launch --brief-role` with it (T2). |
 | `AgentBridge.Inbox` | library | no | no | The Copilot ACP inbox adapter (#6432). Only tests reference it today. It gets a real row when a shipped exe loads it. |
 | `AgentBridge.Relay` | cloud service | no | no | An Azure Container Apps revision swap with staging, prod and smoke rollback (docs/relay-deploy.md). Hosts reconnect. |
 | `pwa` | web assets | no | no | Pages. The new service worker fills its cache whole, then the app offers Reload (pwa/sw.js). |

@@ -308,6 +308,24 @@ public sealed class McpServerTests
         finally { Directory.Delete(folder, true); }
     }
 
+    // shared-launch-brief.md T2: MCP launch states no provider, so a class with a briefRole is refused, never launched without its brief.
+    [Fact]
+    public async Task A_role_with_a_brief_role_is_refused_and_reaches_nothing()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "mcp-role-brief-role-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{ "fleet": { "roles": { "lane": { "kind": "builder", "models": [ { "model": "m" } ], "briefRole": "builder" } } } }""");
+            var conn = new Conn("agent:m/s", "sessions.read", "sessions.launch");
+            var replies = await RunInAsync(With(conn), folder,
+                Call(1, "launch_agent_session", """{"agent":"claude","workspace":"App","role":"lane","prompt":"PR 42"}"""));
+            Assert.Contains("role lane launches with a launch brief", (string?)replies[0]["result"]!["content"]![0]!["text"]);
+            Assert.DoesNotContain("session.launch", conn.Ops);
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     [Theory]
     [InlineData("list_agent_sessions", """{"include":"all"}""")]
     [InlineData("read_agent_session", "{}")]
