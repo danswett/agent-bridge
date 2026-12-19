@@ -11,13 +11,15 @@ namespace AgentBridge.Quality;
 internal static class UpdateLabVerdictCommand
 {
     internal const string Usage = """
-          update-lab-verdict --run FILE --samples FILE --mode record|gate --out FILE [--limit-ms 5000] [--summary FILE] [--attempt 1|2] [--case NAME]
+          update-lab-verdict --run FILE --samples FILE --mode record|gate --out FILE [--limit-ms 5000] [--settle-ms 30000] [--summary FILE] [--attempt 1|2] [--case NAME]
               The update lab's verdict: pass, fail or invalid, from the harness's run record and the
               outside probe's readings, written to --out and appended to --summary. Exits 1 only for a fail
               under gate; an invalid run is reported as "lab not run" and never fails the job. --attempt 2 is
               the retry of an invalid run on a fresh runner: invalid again is "lab not run twice", a warning.
               --case judges the run as that case (update-lab-plan): a failure the case expects of today's
               product is a known gap, which never fails the job; any other failure is a fail.
+              The probe must keep reading --settle-ms past the last arrival and be seen alive at the end
+              (the after-phase probe-alive), or the run is invalid: the lab did not watch the whole update.
         """;
 
     internal const string PlanUsage = """
@@ -37,14 +39,15 @@ internal static class UpdateLabVerdictCommand
     [QualityCommand("update-lab-verdict", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output)
     {
-        var options = UpdateLabProbe.Options("update-lab-verdict", args, ["run", "samples", "mode", "out"], ["limit-ms", "summary", "attempt", "case"]);
+        var options = UpdateLabProbe.Options("update-lab-verdict", args, ["run", "samples", "mode", "out"], ["limit-ms", "settle-ms", "summary", "attempt", "case"]);
         var mode = options["mode"];
         _ = UpdateLabVerdict.ExitCode(UpdateLabVerdict.Pass, mode);
         var limit = UpdateLabProbe.Number(options, "limit-ms", (int)UpdateLabVerdict.LimitMs);
+        var settle = UpdateLabProbe.Number(options, "settle-ms", (int)UpdateLabCoverage.SettleMsDefault);
         var attempt = options.GetValueOrDefault("attempt", "1") is "1" or "2" ? options.GetValueOrDefault("attempt", "1")[0] - '0'
             : throw new ArgumentException("--attempt must be 1 or 2.");
         var @case = options.TryGetValue("case", out var name) ? UpdateLabCases.Find(name) : null;
-        var result = Judge(options["run"], options["samples"], limit, @case, out var record);
+        var result = Judge(options["run"], options["samples"], limit, new(settle), @case, out var record);
         // Judged against the target either way; a case adds where that stands against today's product.
         var standing = @case is null ? result.Verdict : UpdateLabCases.Standing(@case, result);
         var headline = UpdateLabVerdict.Headline(standing, mode, attempt);
@@ -65,7 +68,7 @@ internal static class UpdateLabVerdictCommand
         return UpdateLabVerdict.ExitCode(standing, mode);
     }
 
-    static UpdateLabResult Judge(string runFile, string samplesFile, long limit, UpdateLabCase? @case, out JsonElement? record)
+    static UpdateLabResult Judge(string runFile, string samplesFile, long limit, UpdateLabCoverage coverage, UpdateLabCase? @case, out JsonElement? record)
     {
         record = null;
         UpdateLabRun run;
@@ -74,6 +77,8 @@ internal static class UpdateLabVerdictCommand
             var text = File.ReadAllText(runFile);
             using (var document = JsonDocument.Parse(text)) record = document.RootElement.Clone();
             run = JsonSerializer.Deserialize<UpdateLabRun>(text, UpdateLabProbe.Json) ?? throw new JsonException();
+            // Null where the record has a list or a text is no record either: the judge reads every one.
+            if (!Whole(run)) throw new JsonException();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -82,7 +87,7 @@ internal static class UpdateLabVerdictCommand
         try
         {
             var samples = File.Exists(samplesFile) ? UpdateLabProbe.ReadSamples(File.ReadLines(samplesFile)) : [];
-            return UpdateLabVerdict.Judge(run, samples, limit, @case: @case);
+            return UpdateLabVerdict.Judge(run, samples, limit, @case: @case, coverage: coverage);
         }
         // Both messages are this tool's own (a line that is not a reading, a clock that went back): no system text.
         catch (InvalidDataException e) { return new(UpdateLabVerdict.Invalid, [e.Message], [], 0, 0); }
@@ -90,6 +95,14 @@ internal static class UpdateLabVerdictCommand
         {
             return new(UpdateLabVerdict.Invalid, ["the outside probe's readings cannot be read"], [], 0, 0);
         }
+    }
+
+    static bool Whole(UpdateLabRun run)
+    {
+        static bool Phases(IReadOnlyList<UpdateLabPhase>? phases) =>
+            phases is not null && phases.All(p => p is { Name: not null, Outcome: not null, Detail: not null });
+        return Phases(run.Setup) && Phases(run.After) && run.Updates is not null
+            && run.Updates.All(u => u is { Name: not null, Target: not null, AppAfter: not null, HostAfter: not null, From: not null });
     }
 
     internal static string Summary(UpdateLabResult result, string headline, long limit, JsonElement? record, UpdateLabCase? @case = null)

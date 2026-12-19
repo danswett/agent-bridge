@@ -238,4 +238,13 @@ public sealed class UpdateLabWorkflowTests
         Assert.Equal(["result.json", "run.json", "samples.jsonl"], ((YamlMappingNode)upload["with"])["path"].ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(path => { Assert.StartsWith("${{ runner.temp }}/update-lab/", path, StringComparison.Ordinal); return path[30..]; }));
     }
+    // #8399: the probe is asked whether it is still alive once the last offer has settled, and the lab's own fault there is invalid.
+    [Fact]
+    public void The_harness_checks_the_probe_is_alive_at_the_end_as_a_lab_fault()
+    {
+        var alive = Harness.IndexOf("        Phase after 'probe-alive' { if (-not $state.Probe -or $state.Probe.HasExited) { throw 'lab:probe-exited' } } 'invalid'\n", StringComparison.Ordinal);
+        var relay = Harness.IndexOf("Phase after 'relay-return'", StringComparison.Ordinal);
+        Assert.InRange(alive, relay, Harness.IndexOf("finally {", relay, StringComparison.Ordinal));
+        Assert.True(Harness.IndexOf("Set-Content $stopProbe 'stop'", StringComparison.Ordinal) > alive);
+    }
 }
