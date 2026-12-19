@@ -31,6 +31,30 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
     static readonly JsonSerializerOptions JournalJson = new() { RespectRequiredConstructorParameters = true };
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Action<string> Log { get; init; } = _ => { };
+    // Rollback health (U5): the previous pair counts as started only once its host answers on the profile's pipe (a refusal
+    // is an answer); until then the step stays undone, and recovery ends in terminal failed recovery at its deadline.
+    // Asked with what is left of the transaction's deadline, which it never waits past.
+    public Func<TimeSpan, bool> RollbackAnswers { get; init; } = _ => false;
+    // This machine's probe, bounded by wait: on a pool thread (the caller holds the package lock on its own thread).
+    public static Func<TimeSpan, bool> PipeAnswers(string profileFolder, TimeSpan most) => left =>
+    {
+        var wait = left < most ? left : most;
+        if (wait <= TimeSpan.Zero) { return false; }
+        var probe = Task.Run(async () =>
+        {
+            using var bounded = new CancellationTokenSource(wait);
+            try
+            {
+                await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(profileFolder), wait, bounded.Token).ConfigureAwait(false);
+                await channel.CallAsync(HostOps.Status).WaitAsync(bounded.Token).ConfigureAwait(false);
+                return true;
+            }
+            catch (HostErrorException) { return true; }
+            catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+        });
+        try { return probe.Wait(wait) && probe.Result; }
+        catch (AggregateException) { return false; }
+    };
 
     public UpdateReconciler.RecoveryActions Actions => new(StopFailedPair, StartPreviousPair, Account);
 
@@ -145,12 +169,12 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
             if (File.ReadAllText(marker) != LegacySwitch.MarkerText(record.Generation))
             {
                 if (!running) { Log("switch recovery: the host was stopped by a person; the previous pair is not started"); }
-                return running;
+                return running && Answers(record);
             }
             if (Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }
             File.Delete(marker);
         }
-        if (running) { return true; }
+        if (running) { return Answers(record); }
         if (Time.GetUtcNow() >= UpdateTransaction.Deadline(record)) { return false; }
         (start ?? ObserverHosts.Start)(ObserverHosts.RootAliasStart(root, profile)); // started while the lock is held
         return false;
@@ -174,6 +198,14 @@ public sealed class ObserverRecovery(string root, string profileFolder, string p
         }
         catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException) { }
         return (0, true);
+    }
+
+    bool Answers(UpdateTransaction.Record record)
+    {
+        var left = UpdateTransaction.Deadline(record) - Time.GetUtcNow();
+        if (left > TimeSpan.Zero && RollbackAnswers(left)) { return true; }
+        Log("switch recovery: the previous pair runs but its host does not answer on its pipe yet");
+        return false;
     }
 
     void Account(UpdateTransaction.Record record)
