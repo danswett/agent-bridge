@@ -620,12 +620,12 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(terminated);
     }
 
-    // Eng R5 and Fable: a stuck turn's keeper ended gracefully over a runtime the host saw idle marks what that runtime ingested closed by the
-    // host (outcome unknown, not Processed), so the session no longer holds an update once resumed; a runtime not idle as its keeper was asked to end leaves it in flight.
+    // Eng R5 and Fable (18:15, 18:29): a stuck turn the host ended marks what its runtime ingested closed by the host (outcome unknown, not
+    // Processed, never sent again) once its keeper is gone, the runtime seen idle or not, so the session no longer holds an update once resumed.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task A_stuck_turn_ended_gracefully_over_an_idle_runtime_settles_what_it_ingested(bool idle)
+    public async Task A_stuck_turn_the_host_ended_settles_what_it_ingested(bool idle)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var lines = new System.Collections.Concurrent.ConcurrentQueue<string>();
@@ -654,9 +654,8 @@ public sealed class HeadlessLauncherTests : IDisposable
         headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
 
         Assert.NotNull(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, () => idle));
-        Assert.Equal(idle ? new(AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested, false, InboxStore.TurnClosedByHost) : o.Receipt.Move(AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested),
-            Store()!.Outcome(op)!.Value.Receipt);
-        Assert.Equal(idle, lines.Any(l => l.Contains("marked closed by the host")));
+        Assert.Equal(new(AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested, false, InboxStore.TurnClosedByHost), Store()!.Outcome(op)!.Value.Receipt);
+        Assert.Contains(lines, l => l.Contains("marked closed by the host") && l.Contains(idle ? "runtime seen idle" : "runtime not seen idle"));
 
         Volatile.Write(ref running, true);
         var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);
@@ -664,7 +663,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
         headless.Committed(key, session);
         Assert.Null(await resuming);
-        Assert.Equal(idle ? null : session, Store()!.SuspendAll([(key, Keeper.Identity)]).Busy);
+        Assert.Null(Store()!.SuspendAll([(key, Keeper.Identity)]).Busy);
     }
 
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings

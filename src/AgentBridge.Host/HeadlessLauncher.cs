@@ -516,9 +516,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // end and waited out, so a new keeper resumes the session as after an update. Ending gracefully, the keeper withdraws what it held behind
     // the turn as proven no-effect and the new keeper's reconcile dispatches it again. Null, and nothing changed, unless that keeper still
     // reports that turn; a suspended row whose spawn settings were not kept is given up. idle: the host's own reading of the session's runtime,
-    // re-checked as the keeper is asked to end (idle, nothing running or asked). Only when it was, and the keeper, asked, was seen to exit, is
-    // what that runtime ingested marked closed by the host (Eng R5, Fable): it keeps its state, outcome unknown, is never sent again and no
-    // longer holds an update. Else it stays in flight and recovery decides.
+    // re-checked as the keeper is asked to end (idle, nothing running or asked), and logged. Once the keeper is gone, what that runtime ingested
+    // is marked closed by the host (Eng R5, Fable): it keeps its state, outcome unknown, is never sent again and no longer holds an update.
     public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct, Func<bool>? idle = null)
     {
         if (Existing() is not { } current || current.LaunchOf(session) is not { } request
@@ -536,7 +535,6 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
         // Never ended by its pid: only its own graceful end withdraws what it held behind the turn as proven no-effect; a hard end would
         // leave those keeper:submitting, never sent again. Like an update's KeepersEndedAsync, it is waited for however long that takes.
-        var exited = false;
         if (Process(keeper) is { } process && alive is not null)
         {
             var waited = System.Diagnostics.Stopwatch.StartNew();
@@ -546,11 +544,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 if (!told && waited.Elapsed >= StuckExit) { told = true; log($"launch {tag}: its keeper has not exited since its stuck turn was suspended; the session resumes once it does"); }
                 await Task.Delay(KeeperCheck, ct);
             }
-            exited = true;
         }
-        if (asked && exited && idleAtEnd && current.CloseTurnByHost(session) is > 0 and var closed)
+        // Its keeper gone, gracefully or not, the turn is over: nothing may stay in flight for it and hold an update (Fable, Eng R5 18:29). Only
+        // what reached RuntimeIngested is closed; one left keeper:submitting is the journal reconcile's.
+        if (current.CloseTurnByHost(session) is > 0 and var closed)
         {
-            log($"launch {tag}: {closed} message(s) its runtime ingested in stuck turn {turn} marked closed by the host (idle-unanswered, outcome unknown)");
+            log($"launch {tag}: {closed} message(s) its runtime ingested in stuck turn {turn} marked closed by the host (outcome unknown; runtime {(idleAtEnd ? "seen idle" : "not seen idle")} as its keeper was asked to end)");
         }
         if (ReadSpawn(request, session) is { } kept) { return kept; }
         GiveUpResume(request, session, "its spawn settings were not kept");

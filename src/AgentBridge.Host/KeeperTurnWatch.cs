@@ -92,23 +92,25 @@ public sealed class KeeperTurnWatch
 
     static string Short(string id) => id.Length > 8 ? id[..8] : id;
 
-    // A stuck turn's resume that fails is tried again after each wait (Fable: never a remembered give-up), the launch kept suspended between
-    // tries; the last try is not retryable and gives it up visibly (the session's error raised). A refusal that is not a retry (the account,
-    // a holder) ends it at once.
+    // A stuck turn's resume that fails is tried again after each wait, the last repeated for as long as it fails (Fable, Eng R5: never a
+    // remembered give-up), the launch kept suspended between tries; stalled is told once the backoff is spent, so it stays visible. A refusal
+    // that is not a retry (the account, a holder) ends it at once.
     public static readonly TimeSpan[] Backoff = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(4), TimeSpan.FromMinutes(8), TimeSpan.FromMinutes(15)];
 
     public static async Task<string?> ResumeWithBackoffAsync(string session, Func<bool, CancellationToken, Task<string?>> resume,
-        IReadOnlyList<TimeSpan> backoff, Action<string> log, CancellationToken ct)
+        IReadOnlyList<TimeSpan> backoff, Action<string> log, CancellationToken ct, Action<string>? stalled = null)
     {
         for (var i = 0; ; i++)
         {
-            var retry = i < backoff.Count;
             string? failed;
-            try { failed = await resume(retry, ct); }
-            catch (Exception e) when (retry && e is not (OutOfMemoryException or OperationCanceledException)) { failed = HeadlessStart.RetryPrefix + e.GetType().Name; }
-            if (failed is null || !retry || !failed.StartsWith(HeadlessStart.RetryPrefix, StringComparison.Ordinal)) { return failed; }
-            log($"[keeper-turn] {Short(session)} resume failed ({failed[HeadlessStart.RetryPrefix.Length..]}); trying again in {backoff[i].TotalMinutes:0.#} min ({i + 1} of {backoff.Count})");
-            await Task.Delay(backoff[i], ct);
+            try { failed = await resume(true, ct); }
+            catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException)) { failed = HeadlessStart.RetryPrefix + e.GetType().Name; }
+            if (failed is null || !failed.StartsWith(HeadlessStart.RetryPrefix, StringComparison.Ordinal)) { return failed; }
+            var why = failed[HeadlessStart.RetryPrefix.Length..];
+            var wait = backoff[Math.Min(i, backoff.Count - 1)];
+            log($"[keeper-turn] {Short(session)} resume failed ({why}); trying again in {wait.TotalMinutes:0.#} min (try {i + 1})");
+            if (i == backoff.Count - 1) { stalled?.Invoke(why); }
+            await Task.Delay(wait, ct);
         }
     }
 }
