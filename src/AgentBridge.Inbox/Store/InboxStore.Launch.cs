@@ -143,8 +143,8 @@ public sealed partial class InboxStore
         return true;
     });
 
-    // Gives up a still-starting, unregistered row at this nonce (the keeper reconnect, NATIVE Dec 14: a host restart lost the spawn
-    // parameters, which are never persisted); false means a registration, a replacement or an earlier give-up won.
+    // Gives up a still-starting, unregistered row at this nonce (the keeper reconnect, NATIVE Dec 14: after a host restart, the spawn
+    // parameters are not used for a row that never registered); false means a registration, a replacement or an earlier give-up won.
     public bool GiveUpStarting(Guid requestId, Guid nonce) => Progress(() =>
     {
         using var t = Begin();
@@ -223,8 +223,14 @@ public sealed partial class InboxStore
         using var t = Begin();
         if (Exec($"UPDATE launches SET nonce = $1 WHERE request = $0 AND keeper LIKE '{LaunchRow.SuspendedMark} %'", requestId, fresh) != 1) { return false; }
         Commit();
+        lock (resumes) { resumes.Add((requestId, fresh)); }
         return true;
     });
+
+    // The nonces Resume gave out in this host's lifetime: a registered row is failed only from one of them, so a launch never suspended (its
+    // first keeper's nonce) is never marked resume-failed. A resume does not outlive its host: the next host resumes only suspended rows. The set is process-wide (resume nonces are
+    // fresh) because the host reopens the store on an account switch while a resume's session/load may still be pending.
+    static readonly HashSet<(Guid Request, Guid Nonce)> resumes = [];
 
     // The resumed keeper could not load its session (or never registered): the row keeps the session, marked failed, so it is not loaded again.
     // From the resume's nonce only, suspended or registered by that resume's keeper; false when another state won.
@@ -232,6 +238,7 @@ public sealed partial class InboxStore
     {
         using var t = Begin();
         if (Launch(requestId) is not { Session: { } session } row || row.Nonce != nonce || row.ResumeFailed || row.GivenUp) { return false; }
+        lock (resumes) { if (!row.Suspended && !resumes.Contains((requestId, nonce))) { return false; } }
         Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND nonce = $2", requestId, $"{LaunchRow.FailedMark} {session}", nonce);
         Commit();
         return true;
