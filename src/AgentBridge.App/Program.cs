@@ -25,6 +25,9 @@ public static class Program
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { AppLog.Write($"run marker not marked for the update: {error.GetType().Name}"); }
     }
 
+    // #8272: the stable entry to start once this app has ended, set by the restart for an update (the supervisor, #8401).
+    internal static string? RelaunchWith { get; set; }
+
     [STAThread]
     static int Main(string[] args)
     {
@@ -98,6 +101,14 @@ public static class Program
             new App(options, single, installed);
         });
         ToastActivator.Stop();
+        // #8272: a restart for an update starts the stable entry once this app's lock is let go, so the new start
+        // is not turned away as a second one.
+        if (RelaunchWith is { } stable)
+        {
+            single.Dispose();
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(stable, ["--profile", options.Profile, "--background"]) { UseShellExecute = false })?.Dispose(); }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException) { AppLog.Write($"restart for an update not started: {e.GetType().Name}"); }
+        }
         // Said in the self-test's log: on CI, a run whose result showed no failure once ended with
         // exit code 1, and this tells the app's own code from what happened after it.
         if (options.SelfTest is not null) { AppLog.Write($"self-test: the app ends with exit code {App.ExitCode}"); }
@@ -165,10 +176,13 @@ sealed class SingleInstance : IDisposable
 
     public void Dispose()
     {
+        if (disposed) { return; }
+        disposed = true;
         try { mutex.ReleaseMutex(); } catch (ApplicationException) { }
         mutex.Dispose();
         Show.Dispose();
     }
+    bool disposed;
 }
 
 // What installing, updating and uninstalling do beyond Velopack's own copying.

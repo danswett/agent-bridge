@@ -22,6 +22,7 @@ public partial class App : Application
     MainWindow? window;
     TrayIcon? tray;
     DispatcherTimer? timer;
+    IdleRelaunch.Store? relaunchDrafts;
     DispatcherTimer? updateTimer;
     AutoUpdater? autoUpdater;
     UpdateReporter? updateReporter;
@@ -355,11 +356,20 @@ public partial class App : Application
         tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, Quit,
             () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
             async session => tray?.ShowInfo(await session.PressAsync()));
+        // #8272: after a restart for an update, what it could not keep is said once, in full in the log; the reply
+        // words it kept go back into their cards' empty boxes as those cards appear, for two minutes.
+        relaunchDrafts = new IdleRelaunch.Store(manager.Layout.ProfileFolder);
+        foreach (var lost in relaunchDrafts.Lost) { AppLog.Write($"restart for an update did not keep: {lost}"); }
+        if (relaunchDrafts.Damaged) { AppLog.Write("restart for an update: its saved drafts could not be read; replaced at the next save"); }
+        if (relaunchDrafts.TakeLost() is { } notKept) { tray.ShowInfo(notKept); }
+        var restoreUntil = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(2);
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
             main.Tick();
             window.TryShowRecovery();
+            if (relaunchDrafts?.Pending.Count > 0 && DateTimeOffset.UtcNow < restoreUntil
+                && relaunchDrafts.Restore(main.AllCards) is > 0 and var put) { AppLog.Write($"restart for an update: {put} reply draft(s) put back"); }
             if (link is RelayFleetLink relay)
             {
                 _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());

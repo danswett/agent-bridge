@@ -394,6 +394,7 @@ public sealed partial class SessionCardViewModel : Observable
     // parked while the host took none, words kept from a question that went, or an unsaved fleet label.
     public bool HasDraft => orphanText is not null || parkedReply?.HasDraft == true || reply?.HasDraft == true || question?.HasDraft == true
         || fleetName?.HasDraft == true;
+    internal bool HasParkedDraft => parkedReply?.HasDraft == true;
     public void DismissOrphan() { OrphanText = null; OrphanNote = null; }
 
     // What became of an answer whose question has gone from the card.

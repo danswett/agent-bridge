@@ -1486,6 +1486,35 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Null(UpdateQuit.Refusal(cards, deliveries));
     }
     [Fact]
+    public void A_restart_for_an_update_keeps_reply_words_says_what_it_cannot_and_puts_words_back_only_into_empty_boxes()
+    {
+        var writing = new SessionCardViewModel(Make.Session("s1") with { DisplayTitle = "Writing" }, Context());
+        var answering = new SessionCardViewModel(Make.Session("s2", question: Make.Free()) with { DisplayTitle = "Answering" }, Context());
+        var idle = new SessionCardViewModel(Make.Session("s3"), Context());
+        writing.Reply!.Text = "half a reply";
+        answering.Question!.FreeText = "Because";
+
+        var carried = IdleRelaunch.Carry([writing, answering, idle], [deliveries], ["the Launch form"]);
+        Assert.Equal(new Dictionary<string, string> { ["s1"] = "half a reply" }, carried.Drafts);
+        Assert.Equal(["an answer you were writing in \u201CAnswering\u201D", "the Launch form"], carried.Lost);
+
+        var folder = Directory.CreateTempSubdirectory("idle-relaunch-cards-").FullName;
+        try
+        {
+            new IdleRelaunch.Store(folder).Save(carried with { Drafts = new Dictionary<string, string> { ["s1"] = "half a reply", ["s3"] = "other" } });
+            var store = new IdleRelaunch.Store(folder);
+            var again = new SessionCardViewModel(Make.Session("s1"), Context());
+            var typed = new SessionCardViewModel(Make.Session("s3"), Context());
+            typed.Reply!.Text = "typed since";
+            Assert.Equal(1, store.Restore([again, typed]));
+            Assert.Equal("half a reply", again.Reply!.Text);
+            Assert.Equal("typed since", typed.Reply!.Text);
+            Assert.Equal(["s3"], new IdleRelaunch.Store(folder).Pending.Keys);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
     public async Task A_reply_on_its_way_to_another_machine_keeps_an_update_from_quitting_the_app()
     {
         var reply = new TaskCompletionSource<ReplyResult>();
