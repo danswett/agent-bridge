@@ -283,6 +283,39 @@ public sealed partial class MainWindow : Window
         finally { architectureNotices.Closed(notice, answered)?.Invoke(); }
     }
 
+    // #8272: what a restart for an update could not keep, shown in full until the person closes it (the tray balloon is
+    // only its start); closing it is the dismissal, after which it is not said again.
+    readonly StartupNotice<string> relaunchNotices = new();
+    Action? relaunchDismissed;
+
+    internal void OfferRelaunchNotice(string text, Action dismissed)
+    {
+        relaunchDismissed = dismissed;
+        relaunchNotices.Offer(text);
+        TryShowRecovery();
+    }
+
+    async Task ShowRelaunchNoticeAsync(string text, XamlRoot root)
+    {
+        var answered = false;
+        var dialog = new ContentDialog
+        {
+            XamlRoot = root,
+            Title = "Restarted for an update",
+            Content = new ScrollViewer { Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true }, MaxHeight = 400 },
+            CloseButtonText = "OK",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        try
+        {
+            await dialog.ShowAsync();
+            answered = true;
+            relaunchDismissed?.Invoke();
+        }
+        catch (Exception e) when (e is COMException or InvalidOperationException) { AppLog.Write($"restart notice: cannot open dialog: {e.GetType().Name}"); }
+        finally { relaunchNotices.Closed(text, answered)?.Invoke(); }
+    }
+
     internal void TryShowRecovery()
     {
         if (Root.XamlRoot is { } at && architectureNotices.Take(IsInFront && !closed && !feedbackDialogOpen
@@ -292,6 +325,13 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (architectureNotices.Showing) { return; }
+        if (Root.XamlRoot is { } on && relaunchNotices.Take(IsInFront && !closed && !feedbackDialogOpen
+            && VisualTreeHelper.GetOpenPopupsForXamlRoot(on).Count == 0) is { } said)
+        {
+            _ = ShowRelaunchNoticeAsync(said, on);
+            return;
+        }
+        if (relaunchNotices.Showing) { return; }
         if (createRecoveryDialog is { } create
             && Root.XamlRoot is { } root
             && recoveryOffer.Take(IsInFront, !closed && !feedbackDialogOpen

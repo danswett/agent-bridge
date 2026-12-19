@@ -31,15 +31,18 @@ public sealed class CardTests : IAsyncLifetime
         File.Delete(folds);
     }
 
-    CardContext Context(FoldStore? store = null, Func<IReadOnlyList<string>>? caps = null) => new()
+    CardContext Context(FoldStore? store = null, Func<IReadOnlyList<string>>? caps = null, string machine = "") => new()
     {
         Deliveries = deliveries,
         Folds = store ?? new FoldStore(folds),
         Capabilities = caps ?? (() => connection.Capabilities),
         MachineName = () => "Test PC",
+        MachineKey = machine,
         Host = connection,
         Time = clock,
     };
+
+    static string K(string id, string host = "") => IdleRelaunch.Key(host, id);
 
     QuestionViewModel Question(Question q, IReadOnlyList<string>? caps = null) => new(q, "s1", AgentKind.Copilot, caps ?? connection.Capabilities, deliveries, "Test PC");
 
@@ -1484,6 +1487,107 @@ public sealed class CardTests : IAsyncLifetime
         reply.SetResult(new ReplyResult(AnswerOutcome.Delivered));
         await Wait.UntilAsync(() => !deliveries.AnyOnItsWay, "delivered");
         Assert.Null(UpdateQuit.Refusal(cards, deliveries));
+    }
+    [Fact]
+    public void A_restart_for_an_update_keeps_reply_words_says_what_it_cannot_and_puts_words_back_only_into_empty_boxes()
+    {
+        var writing = new SessionCardViewModel(Make.Session("s1") with { DisplayTitle = "Writing" }, Context());
+        var answering = new SessionCardViewModel(Make.Session("s2", question: Make.Free()) with { DisplayTitle = "Answering" }, Context());
+        var idle = new SessionCardViewModel(Make.Session("s3"), Context());
+        writing.Reply!.Text = "half a reply";
+        answering.Question!.FreeText = "Because";
+
+        var carried = IdleRelaunch.Carry([writing, answering, idle], [deliveries], ["the Launch form"]);
+        Assert.Equal([K("s1")], carried.Drafts.Keys);
+        Assert.Equal(new IdleRelaunch.Draft("Writing", "half a reply"), carried.Drafts[K("s1")]);
+        Assert.Equal(["an answer you were writing in \u201CAnswering\u201D", "the Launch form"], carried.Lost);
+
+        var folder = Directory.CreateTempSubdirectory("idle-relaunch-cards-").FullName;
+        try
+        {
+            var drafts = new Dictionary<string, IdleRelaunch.Draft> { [K("s1")] = new("Writing", "half a reply"), [K("s3")] = new("Other", "other") };
+            Assert.True(new IdleRelaunch.Store(folder).Save(carried with { Drafts = drafts }, "t1"));
+            var store = new IdleRelaunch.Store(folder, "t1");
+            var again = new SessionCardViewModel(Make.Session("s1"), Context());
+            var typed = new SessionCardViewModel(Make.Session("s3"), Context());
+            typed.Reply!.Text = "typed since";
+            Assert.Equal(1, store.Restore([again, typed]));
+            Assert.Equal("half a reply", again.Reply!.Text);
+            Assert.Equal("typed since", typed.Reply!.Text);
+            Assert.Equal([K("s3")], store.Pending.Keys);
+            // When the restore window closes, what was not put back is listed by session and its words go.
+            Assert.True(store.EndRestore());
+            Assert.Contains("words you were writing in \u201COther\u201D", store.Lost);
+            Assert.DoesNotContain("other\"", File.ReadAllText(Path.Combine(folder, IdleRelaunch.FileName)));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public void A_restart_puts_each_draft_back_on_its_own_host_when_two_hosts_have_the_same_session_id()
+    {
+        var here = new SessionCardViewModel(Make.Session("s1") with { DisplayTitle = "Here" }, Context(machine: "pc-a"));
+        var there = new SessionCardViewModel(Make.Session("s1") with { DisplayTitle = "There" }, Context(machine: "pc-b"));
+        here.Reply!.Text = "words for a";
+        there.Reply!.Text = "words for b";
+
+        var carried = IdleRelaunch.Carry([here, there], [deliveries]);
+        Assert.Equal(2, carried.Drafts.Count);
+        Assert.Equal("words for a", carried.Drafts[K("s1", "pc-a")].Text);
+        Assert.Equal("words for b", carried.Drafts[K("s1", "pc-b")].Text);
+
+        var folder = Directory.CreateTempSubdirectory("idle-relaunch-hosts-").FullName;
+        try
+        {
+            Assert.True(new IdleRelaunch.Store(folder).Save(carried, "t1"));
+            var store = new IdleRelaunch.Store(folder, "t1");
+            var againB = new SessionCardViewModel(Make.Session("s1"), Context(machine: "pc-b"));
+            Assert.Equal(1, store.Restore([againB]));
+            Assert.Equal("words for b", againB.Reply!.Text);
+            Assert.Equal([K("s1", "pc-a")], store.Pending.Keys);
+            var againA = new SessionCardViewModel(Make.Session("s1"), Context(machine: "pc-a"));
+            Assert.Equal(1, store.Restore([againA]));
+            Assert.Equal("words for a", againA.Reply!.Text);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public async Task A_restart_names_a_reply_on_its_way_keeps_only_words_typed_beyond_it_and_gives_a_failed_reply_its_words_back()
+    {
+        var reply = new TaskCompletionSource<ReplyResult>();
+        host.OnAsync(Ops.SessionReply, async _ => await reply.Task.ConfigureAwait(ConfigureAwaitOptions.ForceYielding));
+        var card = new SessionCardViewModel(Make.Session("s1") with { DisplayTitle = "Busy" }, Context());
+        card.Reply!.Text = "Done";
+        card.Reply!.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 1, "the reply");
+        card.Reply!.Text = "Done and then";
+
+        var carried = IdleRelaunch.Carry([card], [deliveries]);
+        Assert.Equal("and then", carried.Drafts[K("s1")].Text);
+        Assert.Equal(["a reply on its way in \u201CBusy\u201D; check that it arrived"], carried.Lost);
+
+        reply.SetException(new InvalidOperationException("no"));
+        await Wait.UntilAsync(() => card.Reply!.Failed, "the failed reply");
+        card.Reply!.Text = "";
+        carried = IdleRelaunch.Carry([card], [deliveries]);
+        Assert.Equal("Done", carried.Drafts[K("s1")].Text);
+        Assert.Equal(["a reply in \u201CBusy\u201D that had failed to send: its words are back; send it again"], carried.Lost);
+    }
+
+    [Fact]
+    public void A_restart_keeps_the_words_of_a_reply_set_aside_while_the_host_took_no_replies()
+    {
+        var caps = new List<string>(connection.Capabilities);
+        var card = new SessionCardViewModel(Make.Session("s1") with { DisplayTitle = "Aside" }, Context(caps: () => caps));
+        card.Reply!.Text = "set aside";
+        caps.Remove(Capabilities.SessionsReply);
+        card.Update(Make.Session("s1") with { DisplayTitle = "Aside" });
+        Assert.Null(card.Reply);
+
+        var carried = IdleRelaunch.Carry([card], [deliveries]);
+        Assert.Equal(new IdleRelaunch.Draft("Aside", "set aside"), carried.Drafts[K("s1")]);
+        Assert.Empty(carried.Lost);
     }
     [Fact]
     public async Task A_reply_on_its_way_to_another_machine_keeps_an_update_from_quitting_the_app()
