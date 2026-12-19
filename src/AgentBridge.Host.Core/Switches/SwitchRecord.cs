@@ -37,8 +37,9 @@ public sealed record SwitchEntry
     public bool Has(string phase) => Marks.ContainsKey(phase);
     public SwitchEntry With(string phase, SwitchMark mark) => this with { Marks = new Dictionary<string, SwitchMark>(Marks) { [phase] = mark } };
     // A departure nobody has come back from yet, as it was recorded: also one whose next host started and never got as
-    // far as serving (stopped while starting, crashed, killed), which must not restart the clock. Null otherwise.
-    public SwitchEntry? Unfinished() => !Has(SwitchRecord.Closed) || Has(Kind == SwitchRecord.Window ? SwitchRecord.Shown : SwitchRecord.Stores) ? null : this with
+    // far as serving (stopped while starting, crashed, killed), which must not restart the clock. A host is back only
+    // with both its pipe listening and its stores open, as Summarize counts it. Null otherwise.
+    public SwitchEntry? Unfinished() => !Has(SwitchRecord.Closed) || (Kind == SwitchRecord.Window ? Has(SwitchRecord.Shown) : Has(SwitchRecord.Stores) && Has(SwitchRecord.Pipe)) ? null : this with
     {
         To = null, Layout = null, Arch = null, Pid = null,
         Marks = Marks.Where(m => m.Key is SwitchRecord.Asked or SwitchRecord.Closed or SwitchRecord.Exited).ToDictionary(m => m.Key, m => m.Value),
@@ -107,7 +108,8 @@ public static class SwitchRecord
     static void WriteBytes(string path, byte[] bytes)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var staging = $"{path}.{Environment.ProcessId}.tmp";
+        // Its own staging file per write: the launcher's exit callbacks can overlap, and two writes never share one.
+        var staging = $"{path}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp";
         try
         {
             File.WriteAllBytes(staging, bytes);
@@ -121,7 +123,12 @@ public static class SwitchRecord
     public static TimeSpan? Between(SwitchEntry e, string a, string b)
     {
         if (!e.Marks.TryGetValue(a, out var from) || !e.Marks.TryGetValue(b, out var to)) { return null; }
-        if (from.Run is not null && from.Run == to.Run && from.Mono is { } m0 && to.Mono is { } m1) { return TimeSpan.FromMilliseconds(m1 - m0); }
+        if (from.Run is not null && from.Run == to.Run && from.Mono is { } m0 && to.Mono is { } m1)
+        {
+            // A damaged record's marks can overflow: no measurement, never a throw or a wrapped time.
+            try { return TimeSpan.FromMilliseconds(checked(m1 - m0)); }
+            catch (Exception overflow) when (overflow is OverflowException or ArgumentOutOfRangeException) { return null; }
+        }
         var wall = to.At - from.At;
         return wall < TimeSpan.Zero ? null : wall;
     }
@@ -149,13 +156,14 @@ public static class SwitchRecord
 
     // The launcher saw the host's process end (HostSupervisor). A planned departure gets its exit time; a crash, which
     // nobody announced, becomes a departure of its own, so the restart after it is measured too. A record that a running
-    // host is completing (another host has the profile, and the one that ended was not it) is never touched. Never throws.
-    public static void HostExited(string folder, int code, bool crash, TimeProvider time, Func<int, DateTimeOffset, bool>? alive = null)
+    // host is completing (another host has the profile, and the one that ended was not it) is never touched. exited: the
+    // mark taken when the launcher saw the end, so the pool's delay is not counted as downtime. Never throws.
+    public static void HostExited(string folder, int code, bool crash, TimeProvider time, Func<int, DateTimeOffset, bool>? alive = null, SwitchMark? exited = null)
     {
         try
         {
             var path = Path.Combine(folder, HostFile);
-            var now = Now(time);
+            var now = exited ?? Now(time);
             var found = Read(path);
             if (found is { Pid: { } pid } && found.Marks.TryGetValue(Started, out var began) && (alive ?? Alive)(pid, began.At)) { return; }
             var pending = found?.Unfinished();

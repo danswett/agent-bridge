@@ -196,6 +196,28 @@ public sealed class WindowSwitchTests : IDisposable
         Assert.Equal(["switch: host 5", "switch: host 9"], logged);
     }
 
+    // Q2 P2 (#8446): an app started in the tray (sign-in, a toast) and opened later still completes the return the last
+    // app's open window left, measured to when it was opened.
+    [Fact]
+    public async Task A_start_in_the_tray_opened_later_completes_the_return_the_last_open_window_left()
+    {
+        var old = App("old", "0.1.1");
+        After(60);
+        old.Closing("quit", open: true);
+        await old.Flushed;
+        After(1.1);
+        var tray = App("tray", "0.1.2");
+        await tray.Flushed;
+        Assert.Null(tray.Last);
+        After(30);
+        tray.Shown();
+        tray.Shown();
+        await tray.Flushed;
+
+        Assert.Equal([$"switch: window gone 31.1 s (close->start 1.1, start->shown 30.0) 0.1.1 -> 0.1.2 cause=quit by=? layout=slot arch={Arch}"], logged);
+        Assert.Null(SwitchRecord.Read(File_)!.Unfinished());
+    }
+
     // The app's own start and quit cannot be run here (a window, a real updater), so their wiring is read.
     [Theory]
     [InlineData("Program.cs", "        WindowClosing?.Invoke(\"update\");")]
@@ -203,6 +225,9 @@ public sealed class WindowSwitchTests : IDisposable
     [InlineData("App.xaml.cs", "cause => windowSwitch.Closing(cause, window?.IsOpen == true);")]
     [InlineData("App.xaml.cs", "        if (!options.Background && !options.ToastActivated) { window.Activate(); Usable(); }")]
     [InlineData("App.xaml.cs", "                if (a.WindowOpen) { window.Activate(); Usable(); }")]
+    // Every later opening (the tray, a second start's Show, a toast, the tray's feedback) goes through ShowInFront.
+    [InlineData("App.xaml.cs", "        window.Brought = Usable;")]
+    [InlineData("MainWindow.xaml.cs", "        TrayIcon.SetForegroundWindow(Handle);\n        Brought?.Invoke();")]
     [InlineData("App.xaml.cs", "            appUpdate.Measured = () => windowSwitch?.Said(connection.Status?.LastSwitch);")]
     [InlineData("App.xaml.cs", "            if (windowSwitch is not null) { windowSwitch.Changed = () => ui.Post(appUpdate.Changed); }")]
     [InlineData("App.xaml.cs", "            connection.Changed += () => { if (hostSwitch.Heard(connection.Status?.LastSwitch)) { appUpdate.Changed(); } };")]
@@ -211,6 +236,6 @@ public sealed class WindowSwitchTests : IDisposable
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
 
-        Assert.Contains(line, File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", file)));
+        Assert.Contains(line, File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", file)).ReplaceLineEndings("\n"));
     }
 }
