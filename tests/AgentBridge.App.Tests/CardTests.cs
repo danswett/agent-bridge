@@ -305,7 +305,7 @@ public sealed class CardTests : IAsyncLifetime
         {
             await card.Queue.RefreshAsync();
             Assert.Equal("4", card.Queue.Badge);
-            Assert.Contains("4 queued messages", card.RowLabel);
+            Assert.Contains("4 waiting to be typed", card.RowLabel);
             Assert.Null(card.Session.Queue);
             var sent = Assert.Single(host.Sent(Ops.SessionGet));
             Assert.Equal(card.Id, sent.GetProperty("id").GetString());

@@ -1091,7 +1091,8 @@ owner changes them too.
   words, "15 waiting to be typed, oldest 25m" (no age when the host sends none), before the lane
   or draft fact. Both apps read the host's own count, in the same words. Neither shows a figure
   while the machine's rows are not its host's word: offline, reconnecting, or back but with its
-  snapshot not yet confirmed (the phone's `stale`, the app's `Machine.Current`).
+  snapshot not yet confirmed (the phone's `stale`, the app's `Machine.Current`). The app's
+  Queue tab badge and note count in the same words ("3 waiting to be typed").
 - **Line 2 is one line,** cut short at its end; the title is too. Every fact is still in the
   session's header or Details, and the row reads in full to a screen reader (§9.2).
 
