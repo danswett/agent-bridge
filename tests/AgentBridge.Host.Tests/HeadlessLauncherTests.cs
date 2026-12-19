@@ -99,6 +99,22 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Null(headless.Admits());
     }
 
+    // CK R2: a keeper is told of a claude only while agents.headless.claude is on and the claude found is one a keeper can start.
+    [Theory]
+    [InlineData(true, @"C:\fake\claude.exe", @"C:\fake\claude.exe")]
+    [InlineData(false, @"C:\fake\claude.exe", null)]
+    [InlineData(true, null, null)]
+    [InlineData(true, "claude.exe", null)]
+    [InlineData(true, @"C:\Users\x\AppData\Roaming\npm\claude.cmd", null)]
+    public void The_details_name_a_claude_only_when_its_switch_is_on_and_it_can_be_started(bool enabled, string? found, string? named)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => Keeper, claude: () => found, claudeEnabled: () => enabled);
+
+        Assert.Equal(new KeeperHostDetails("acct", root, @"C:\fake\copilot.exe", named), headless.Details());
+    }
+
     [Fact]
     public async Task A_launch_starts_one_keeper_and_answers_started_with_the_session_its_keeper_named()
     {

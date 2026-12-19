@@ -25,6 +25,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     readonly Func<string?> account;
     readonly string root;
     readonly Func<string?> copilot;
+    readonly Func<string?> claude;
+    readonly Func<bool> claudeEnabled;
     readonly Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper;
     readonly Func<KeeperProcess, bool>? alive;
     // Ends a keeper given up unnamed (F25 #7807); true when it was ended. Null: a keeper is only ever watched, never ended.
@@ -90,10 +92,15 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // store: the signed-in account's store, opened on demand; copilot: the Copilot CLI this host launches; startKeeper: starts
     // `agent-bridge-host keeper <arguments>` for a launch and returns the process it started (KeeperProcesses.Start); alive: whether that
     // keeper still runs (null: not known, so a launch that never names a session is not given up); terminate: ends that keeper.
+    // claude and claudeEnabled: the Claude executable this host launches and the person's agents.headless.claude; for now they only
+    // decide whether the keeper's ack names a claude, since no launch path admits Claude yet.
     public HeadlessLauncher(Func<bool> enabled, Func<InboxStore?> store, Func<string?> account, string root, Func<string?> copilot,
         Func<HeadlessStart, IReadOnlyList<string>, KeeperProcess> startKeeper, Func<DateTimeOffset>? clock = null, Action<string>? log = null,
-        Func<KeeperProcess, bool>? alive = null, Func<int, ProcessAncestry>? ancestry = null, Func<KeeperProcess, bool>? terminate = null)
+        Func<KeeperProcess, bool>? alive = null, Func<int, ProcessAncestry>? ancestry = null, Func<KeeperProcess, bool>? terminate = null,
+        Func<string?>? claude = null, Func<bool>? claudeEnabled = null)
     {
+        this.claude = claude ?? (() => null);
+        this.claudeEnabled = claudeEnabled ?? (() => false);
         this.enabled = enabled;
         this.store = store;
         this.account = account;
@@ -169,8 +176,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public KeeperRegistration? Registration() => Compose()?.Registration;
 
     // What a registered keeper is told (none of it secret), known after a host restart so a keeper that outlived it registers again.
+    // The claude path is named only while agents.headless.claude is on, and only one a keeper can run (never a shim, never a guess).
     public KeeperHostDetails? Details() =>
-        account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli ? new(signedIn, root, cli) : null;
+        account() is { Length: > 0 } signedIn && copilot() is { Length: > 0 } cli
+            ? new(signedIn, root, cli, claudeEnabled() && claude() is { } path && ClaudePermissions.Executable(path) ? path : null) : null;
 
     public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
 
