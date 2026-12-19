@@ -74,23 +74,94 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     [Theory]
     [InlineData("isolated")]
     [InlineData("agency")]
-    // X4 (K3a): the protocol now lets a headless Codex launch, with or without Plan mode, through its own check. Until the host's
-    // route takes Codex (K3d) the host still refuses it here, and nothing starts.
+    // X4: the protocol lets a headless Codex launch, with or without Plan mode, through its own check; the route takes Codex only
+    // with agents.headless.codex on (below), so with it unset the host refuses it here, and nothing starts.
     [InlineData("codex")]
     [InlineData("codex-plan")]
     public async Task The_pilot_takes_only_a_new_copilot_session_in_a_plain_workspace(string which)
     {
+        locator.Installed["codex"] = @"C:\fake\codex.exe";
         var taken = new Taken();
         var config = which == "isolated" ? Config(c => c with { Workspaces = [c.Workspaces[0] with { Isolate = true }] }) : Config();
         var asked = Request() with { Agent = which switch { "agency" => "agency", "codex" or "codex-plan" => "codex", _ => "copilot" }, Plan = which == "codex-plan" ? true : null };
         var codex = which.StartsWith("codex", StringComparison.Ordinal);
-        // Codex installed, so the launch passes "offered" and is refused by the headless route's own guard, not before it.
-        if (codex) { Assert.Null(LaunchProtocol.Check(asked)); locator.Installed["codex"] = @"C:\fake\codex.exe"; }
+        if (codex) { Assert.Null(LaunchProtocol.Check(asked)); }
         var result = await Launcher(config, headless: taken).LaunchAsync(asked, "phone");
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
-        if (codex) { Assert.Equal("a headless launch is a new Copilot session in a plain approved workspace", result.Reason); }
+        // Codex installed (above), so the launch passes "offered" and is refused by the route's own Codex switch, not before it.
+        if (codex) { Assert.Equal("agents.headless.codex is off on this host", result.Reason); }
         Assert.Empty(taken.Seen);
         Assert.Empty(starter.Specs);
+    }
+
+    // X4 (K3d): with the person's agents.headless.codex stated on, a headless Codex launch goes to the headless path as Codex:
+    // Codex's executable, Plan mode only when asked, and nothing of Copilot's account.
+    static LaunchRequest CodexRequest(bool plan = false) => Request() with { Agent = "codex", Permissions = LaunchProtocol.AllowAll, Plan = plan ? true : null };
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task With_its_switch_on_a_headless_Codex_launch_goes_to_the_headless_path_as_Codex_and_never_starts_a_console(bool planning)
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.exe";
+        var taken = new Taken();
+        // An account check that would refuse: it is Copilot's, and a Codex launch is not put to it.
+        var result = await Launcher(Config(), headless: taken, headlessCodexOn: () => true, account: new Account(LaunchAccount.Refuse("no premium interactions left")))
+            .LaunchAsync(CodexRequest(planning), "phone");
+
+        Assert.Equal((LaunchOutcome.Unconfirmed, "keeper starting"), (result.Outcome, result.Reason));
+        var start = Assert.Single(taken.Seen);
+        Assert.Equal(("codex", planning, true, Config().Workspaces[0].Path), (start.Agent, start.Plan, start.AllowAll, start.Directory));
+        Assert.EndsWith("codex.exe", start.Copilot, StringComparison.OrdinalIgnoreCase);
+        // Removed, not just left unset: the keeper inherits the host's environment, which may carry a Copilot token of its own.
+        Assert.True(start.Environment.TryGetValue("COPILOT_GITHUB_TOKEN", out var token) && token is null);
+        Assert.Empty(starter.Specs);
+    }
+
+    public static TheoryData<string, string> CodexRefused => new()
+    {
+        { "off", "agents.headless.codex is off on this host" },
+        { "copilot-on-only", "agents.headless.codex is off on this host" },
+        { "ask", "nothing answers its approval requests yet" },
+        { "isolated", "plain approved workspace" },
+    };
+
+    [Theory, MemberData(nameof(CodexRefused))]
+    public async Task A_headless_Codex_launch_is_refused_by_name_before_anything_is_prepared(string how, string why)
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.exe";
+        var taken = new Taken();
+        var config = how == "isolated" ? Config(c => c with { Workspaces = [c.Workspaces[0] with { Isolate = true }] }) : Config();
+        var request = how == "ask" ? CodexRequest() with { Permissions = LaunchProtocol.Ask } : CodexRequest(plan: true);
+        var result = await Launcher(config, headless: taken, headlessOn: () => true, headlessCodexOn: how is "off" or "copilot-on-only" ? (how == "off" ? null : () => false) : () => true)
+            .LaunchAsync(request, "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains(why, result.Reason);
+        Assert.Empty(taken.Seen);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Fact]
+    public async Task Launch_options_say_which_agents_are_offered_headless_each_by_its_own_switch()
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.exe";
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        async Task<(bool? Top, bool? Copilot, bool? Codex, bool? Plan, bool? Claude)> Offered(Func<bool>? copilot, Func<bool>? codex, IHeadlessLauncher? headless)
+        {
+            var o = await Launcher(Config(), headless: headless, headlessOn: copilot, headlessCodexOn: codex).OptionsAsync();
+            LaunchAgent A(string id) => o.Agents.Single(a => a.Id == id);
+            return (o.Headless, A("copilot").Headless, A("codex").Headless, A("codex").Plan, A("claude").Headless ?? A("claude").Plan);
+        }
+        Assert.Equal((true, true, true, true, (bool?)null), await Offered(() => true, () => true, new Taken()));
+        Assert.Equal((true, true, (bool?)null, (bool?)null, (bool?)null), await Offered(() => true, null, new Taken()));
+        Assert.Equal(((bool?)null, (bool?)null, true, true, (bool?)null), await Offered(() => false, () => true, new Taken()));
+        // No headless path, or one not composed: nothing is offered whatever the switches say.
+        Assert.Equal(((bool?)null, (bool?)null, (bool?)null, (bool?)null, (bool?)null), await Offered(() => true, () => true, null));
+        Assert.Equal(((bool?)null, (bool?)null, (bool?)null, (bool?)null, (bool?)null), await Offered(() => true, () => true, new Taken { Composed = false }));
+        // A launch store with no room admits no headless launch, so no agent is offered one (#7634's backpressure).
+        Assert.Equal(((bool?)null, (bool?)null, (bool?)null, (bool?)null, (bool?)null),
+            await Offered(() => true, () => true, new Taken { Refuses = "the headless launch store has no room (backpressure: launches)" }));
     }
 
     // Owner decision (Dec 15, headless by default): an agent's ungranted fleet launch that leaves headless unset is headless whenever this host

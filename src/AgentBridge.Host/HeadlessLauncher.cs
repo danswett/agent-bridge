@@ -194,25 +194,30 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     static bool IsShim(string path) => Path.GetExtension(path) is var e && (e.Equals(".cmd", StringComparison.OrdinalIgnoreCase) || e.Equals(".bat", StringComparison.OrdinalIgnoreCase));
 
     // Why a headless Codex launch cannot be started on this host now; null when it can.
-    string? CodexRefusal(HeadlessStart start) =>
+    string? CodexRefusal(HeadlessStart start) => CodexUnservable() ?? (!start.AllowAll ? CodexNeedsAllowAll : null);
+
+    // The host's own Codex conditions, whatever the launch asks (Admits reads the same, so launch.options never offers what LaunchAsync refuses).
+    string? CodexUnservable() =>
         !codexEnabled() ? CodexOff
         : codex() is not { Length: > 0 } path ? CodexMissing
         : IsShim(path) ? CodexShim
         : CodexRunnable(path) is null ? CodexMissing
-        : !start.AllowAll ? CodexNeedsAllowAll
         : null;
 
     public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
 
     // What LaunchAsync would refuse a new launch for before spawning anything, read without starting or persisting.
     // A store that cannot be opened or measured is a fixed reason, never a throw: the caller then launches typed.
-    public string? Admits()
+    public string? Admits() => Admits(KeeperArguments.Copilot);
+
+    public string? Admits(string agent)
     {
         try
         {
             // Never creates the store (launch.options asks too): one made for an account the host later leaves makes HostInbox.Owns fail
             // closed. A host with no store yet has room.
-            return !enabled() ? Off
+            // Each agent's own conditions (its agents.headless.<agent>; for Codex also an executable a keeper can run), then what its launches share: the account, the inbox side and the store's room.
+            return (agent == KeeperArguments.Codex ? CodexUnservable() : !enabled() ? Off : null) is { } refused ? refused
                 : account() is not { Length: > 0 } signedIn ? "this host is not signed in to an account"
                 : !Composed ? NotComposed
                 : !File.Exists(InboxStore.FileOf(root, signedIn)) ? null
