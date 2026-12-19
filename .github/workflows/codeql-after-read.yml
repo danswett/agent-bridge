@@ -1,0 +1,76 @@
+name: CodeQL after a read
+
+# Re-runs a pull request's deferred CodeQL run when its head gets its first read (#CODEQL_PR;
+# codeql.yml's header). codeql.yml's `languages` job cancels a pull request run whose head has
+# languages to analyse but no success independent-review or independent-review-2 status. When such
+# a receipt lands, this re-runs that run: same event, same head, and its `languages` job then finds
+# the receipt and analyses. A run that is still queued, or whose `languages` job got past the check,
+# is left alone. A head that is no longer its pull request's head is left alone too: re-running it
+# would join the pull request's concurrency group and cancel the newer head's run.
+#
+# Only status events from a token other than GITHUB_TOKEN start this; the job's `if` drops every
+# other context and state, so they take no runner. It runs main's copy, checks nothing out and runs
+# no pull request code: it reads the API and re-runs one run.
+
+on:
+  status:
+
+permissions: {}
+
+jobs:
+  rerun:
+    if: >-
+      github.event.state == 'success' &&
+      (github.event.context == 'independent-review' || github.event.context == 'independent-review-2')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # re-run the deferred CodeQL run
+      pull-requests: read # find the open pull request whose head this is
+    concurrency:
+      group: codeql-after-read-${{ github.event.sha }}
+      cancel-in-progress: false
+    steps:
+      - name: Re-run the head's deferred CodeQL run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          pr=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '[.[] | select(.state == "open" and .base.ref == "main" and .head.sha == env.SHA)][0].number // empty')
+          if [ -z "$pr" ]; then
+            echo "$SHA is not the head of an open pull request into main: nothing to re-run." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          # The cancel in `languages` takes a few seconds to land; wait out that window, never a queue.
+          for _ in 1 2 3 4 5 6 7 8 9; do
+            run=$(gh api "repos/$REPO/actions/workflows/codeql.yml/runs?event=pull_request&head_sha=$SHA&per_page=1" --jq '.workflow_runs[0] | select(.) | "\(.id) \(.status) \(.conclusion)"')
+            if [ -z "$run" ]; then
+              echo "No CodeQL run on $SHA (pull request #$pr) yet: its first run will find the receipt." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            read -r id status conclusion <<< "$run"
+            languages=$(gh api "repos/$REPO/actions/runs/$id/jobs" --jq '.jobs[] | select(.name == "languages") | "\(.status) \(.conclusion)"')
+            case "$languages" in
+              ""|"queued "*|"waiting "*|"pending "*|"completed success")
+                echo "CodeQL run $id on $SHA: languages is ${languages:-not started}; it reads the receipt itself." >> "$GITHUB_STEP_SUMMARY"
+                exit 0 ;;
+            esac
+            if [ "$status" = completed ]; then
+              if [ "$conclusion" != cancelled ] && [ "$conclusion" != failure ]; then
+                echo "CodeQL run $id on $SHA ended $conclusion: nothing to re-run." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              head=$(gh api "repos/$REPO/pulls/$pr" --jq '.head.sha')
+              if [ "$head" != "$SHA" ]; then
+                echo "Pull request #$pr moved on to $head: $SHA's run stays deferred." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              gh run rerun "$id" --repo "$REPO"
+              echo "Re-ran deferred CodeQL run $id on $SHA (pull request #$pr)." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 20
+          done
+          echo "CodeQL run $id on $SHA was still finishing after 3 minutes; the next receipt or a push re-runs it." >> "$GITHUB_STEP_SUMMARY"

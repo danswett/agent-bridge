@@ -16,6 +16,11 @@ name: CodeQL
 # not found"): it never claims that language has no alerts. Nothing on main is closed either,
 # because main's own runs still upload every language. A draft runs nothing; ready for review
 # runs it on the same head (ci.yml's fast ring, quality/README.md §2).
+#
+# A pull request head with languages to analyse waits for its first read (#8471): until the head
+# has a success independent-review or independent-review-2 status, `languages` cancels the run,
+# which merge-rule reads as a failure. codeql-after-read.yml re-runs it when the first receipt
+# lands. Most pushes are superseded before they are read, so most heads never queue an analysis.
 
 on:
   push:
@@ -43,6 +48,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       pull-requests: read # list the pull request's changed files
+      statuses: read # look for a read receipt on the head
+      actions: write # cancel this run while the head has no read
     outputs:
       languages: ${{ steps.pick.outputs.languages }}
     steps:
@@ -51,6 +58,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
           REPO: ${{ github.repository }}
         run: |
           all='["csharp","javascript-typescript","actions"]'
@@ -77,6 +85,23 @@ jobs:
             fi
             if grep -qiE '^\.github/|(^|/)action\.ya?ml$' "$RUNNER_TEMP/files"; then
               picked+=(actions)
+            fi
+          fi
+          # Read first (#8471): a head with languages to analyse and no success receipt yet
+          # (independent-review or independent-review-2, live) cancels this run instead. Merge-rule
+          # reads a cancelled CodeQL as failure, so this never passes a head; codeql-after-read.yml
+          # re-runs it when the first receipt lands. Most heads are superseded before any read.
+          if [ "${#picked[@]}" -gt 0 ]; then
+            reads=$(gh api "repos/$REPO/commits/$SHA/status" --paginate --jq '.statuses[] | select(.state == "success" and (.context == "independent-review" or .context == "independent-review-2")) | .context' | wc -l)
+            if [ "$reads" -eq 0 ]; then
+              {
+                echo "Deferred: $SHA has no success independent-review receipt yet; nothing is analysed."
+                echo "The first receipt re-runs this run (codeql-after-read.yml). Until then merge-rule reads CodeQL as cancelled."
+              } >> "$GITHUB_STEP_SUMMARY"
+              gh run cancel "$GITHUB_RUN_ID" --repo "$REPO"
+              # The cancel normally lands first; if it doesn't, fail, which merge-rule also never passes.
+              sleep 120
+              exit 1
             fi
           fi
           json=$(printf '%s\n' "${picked[@]}" | jq -R . | jq -sc 'map(select(length > 0))')
