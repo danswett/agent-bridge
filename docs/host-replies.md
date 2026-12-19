@@ -13,6 +13,8 @@ Authenticated person-app Copilot text replies now enter the existing durable typ
 including while working or while the composer cannot be read. `outcome: "queued"` means
 the protected payload and journal accepted the reply, not that any key was sent.
 The lane waits for its existing verified-empty safe point; this does not relax a submit guard.
+The lane types each reply as written, one reply per turn, as the direct path does: the
+`[ab:…]` kernel frame stays in the journal and never reaches the person's transcript.
 Retries bind the request UUID to its sender, target and normalized body.
 Restart recovery revalidates the accepted host account, exact process incarnation and
 original person pin generation (or the original local/pins-off admission), not agent grants.
