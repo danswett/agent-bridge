@@ -103,6 +103,26 @@ public sealed class McpReconcileTests : IDisposable
     }
 
     [WindowsFact("the MCP shim is registered only on Windows")]
+    public void An_entry_repaired_to_the_host_itself_keeps_the_keys_someone_added_on_every_later_pass()
+    {
+        File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":false}}""");
+        File.WriteAllText(Claude, "{\"mcpServers\":{\"slipgates\":" + Entry(Old(), ",\"env\":{\"MINE\":\"1\"},\"custom\":true") + "}}");
+        var host = Host();
+
+        var line = Assert.Single(host.ReconcileMcp());
+
+        // Before, the read-back found an entry owned only by its record and rewrote it whole, dropping env and custom.
+        Assert.Contains("now runs", line);
+        var entry = Slipgates(Claude);
+        Assert.Equal(host.Mcp().Command, (string?)entry["command"]);
+        Assert.Equal("1", (string?)entry["env"]!["MINE"]);
+        Assert.True((bool)entry["custom"]!);
+        var bytes = File.ReadAllBytes(Claude);
+        Assert.Empty(Host().ReconcileMcp());
+        Assert.Equal(bytes, File.ReadAllBytes(Claude));
+    }
+
+    [WindowsFact("the MCP shim is registered only on Windows")]
     public void A_config_that_does_not_parse_is_never_written_and_does_not_stop_another_agents_repair()
     {
         File.WriteAllText(Copilot, "{\"mcpServers\":{\"slipgates\":{broken");

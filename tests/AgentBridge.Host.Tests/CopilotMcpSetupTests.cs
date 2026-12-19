@@ -334,6 +334,13 @@ public sealed class CopilotMcpSetupTests : IDisposable
         Assert.False(keptAwake);
         Assert.Equal("{broken", File.ReadAllText(Config));
         Assert.Null(control.Status().McpRegistration);
+        // Off again with the entry still broken: the MCP cleanup does not stop the rest of that save either.
+        var again = Assert.IsType<SettingsResult>(await control.HandleAsync(null!, HostOps.Settings,
+            JsonSerializer.SerializeToElement(new SettingsRequest(AgentMessagingScope: "off", DevBoxKeepAwake: true), ProtocolJson.Options)));
+        Assert.StartsWith("Agent messaging is off. ", again.McpProblem);
+        Assert.True(keptAwake);
+        Assert.True(control.Status().Settings.DevBoxKeepAwake);
+        Assert.Equal("{broken", File.ReadAllText(Config));
         File.WriteAllBytes(Config, before);
         var saved = File.ReadAllBytes(Path.Combine(Profile, "config.json"));
         await Scope(control, "off");

@@ -525,7 +525,10 @@ public sealed partial class StandaloneHooks(
                     plan.Apply();
                     // Read again: a writer that replaced the file between the write and now would have put the old entry back.
                     if (Planned().Notice is not null) { throw new DurableFile.ChangedMeanwhileException(config); }
-                    line = $"[{ReconcileMcpCode}] {agent}: slipgates in {config} now runs {command.Command}";
+                    line = CopilotMcpRegistration.Runs(config, command.Command, command.Args)
+                        ? $"[{ReconcileMcpCode}] {agent}: slipgates in {config} now runs {command.Command}"
+                        : $"[{ReconcileMcpCode}] {agent}: slipgates in {config} was repaired, then the file was rewritten without it;"
+                            + " the agent has no slipgates MCP server until setup registers it again";
                     break;
                 }
                 catch (IOException) when (attempt < 4) { Thread.Sleep(150 * attempt); }

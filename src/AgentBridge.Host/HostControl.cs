@@ -465,15 +465,25 @@ public sealed class HostControl
     {
         if (request.RegisterMcp && (options.AgentSetup is null || (request.AgentMessagingScope ?? Configured().AgentMessagingScope) != "same-person"))
             throw new InvalidOperationException("MCP setup requires a current host and agent messaging turned on.");
+        string? mcpProblem = null;
         // The scope asked for is the one in force (a kill counts): nothing is written and nothing is logged for it.
         if (request.AgentMessagingScope is { } sameScope && Configured().AgentMessagingScope == sameScope)
         {
-            if (sameScope == "off") { options.AgentSetup?.MessagingMcp(false, ownedOnly: true); }
+            // An entry the host will not remove does not stop the rest of this save, as on any other scope save (#8397).
+            if (sameScope == "off")
+            {
+                try { options.AgentSetup?.MessagingMcp(false, ownedOnly: true); }
+                catch (Exception e) when (e is InvalidOperationException or IOException or UnauthorizedAccessException)
+                {
+                    log($"agent messaging is off but its MCP entry was left as it is: {e.Message}");
+                    mcpProblem = $"Agent messaging is off. The {Product.Name} MCP entry was left as it is: {e.Message}";
+                }
+            }
             request = request with { AgentMessagingScope = null };
             if (request == new SettingsRequest() && devices is null)
             {
                 var unchanged = Configured();
-                return new SettingsResult(unchanged, NeedsRestart(unchanged));
+                return new SettingsResult(unchanged, NeedsRestart(unchanged), McpProblem: mcpProblem);
             }
         }
         // Made from a list that is no longer the one saved: nothing is changed, and the caller
@@ -482,7 +492,7 @@ public sealed class HostControl
             && !(before.RemoteFolderTrustDevices ?? []).ToHashSet(StringComparer.Ordinal).SetEquals(was.Where(d => d is not null)))
         {
             log("settings not changed by the app: the devices approved for folder trust changed meanwhile");
-            return new SettingsResult(before, NeedsRestart(before), Conflict: true);
+            return new SettingsResult(before, NeedsRestart(before), Conflict: true, McpProblem: mcpProblem);
         }
         // The keep-awake is applied to the running service as well as saved, so what is saved must
         // read back as asked: a file the host rejects for another setting reads as all defaults,
@@ -528,7 +538,6 @@ public sealed class HostControl
         }
         // MCP failure must not leave the live host using permissions already revoked in config.
         AgentMcpRegistrationNotice? mcp = null;
-        string? mcpProblem = null;
         if (request.AgentMessagingScope is not null || request.RegisterMcp)
         {
             try { mcp = options.AgentSetup?.MessagingMcp(Configured().AgentMessagingScope == "same-person", ownedOnly: !request.RegisterMcp); }

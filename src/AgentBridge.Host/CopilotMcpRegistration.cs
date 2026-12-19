@@ -68,6 +68,23 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         catch (Exception e) when (e is ArgumentException or NotSupportedException or IOException) { return false; }
     }
 
+    // Whether the config's slipgates entry runs exactly this command line. A repair's read-back uses it: a plan with no
+    // notice means the entry is current OR gone, and a writer that dropped the entry must not read as a repair.
+    internal static bool Runs(string path, string command, string[] args)
+    {
+        try
+        {
+            var bytes = Read(path);
+            if (bytes == null) return false;
+            using var document = Parse(bytes);
+            return document.RootElement.TryGetProperty("mcpServers", out var servers) && servers.ValueKind == JsonValueKind.Object
+                && servers.TryGetProperty(Name, out var entry) && entry.ValueKind == JsonValueKind.Object
+                && entry.TryGetProperty("command", out var c) && c.ValueKind == JsonValueKind.String && c.GetString() == command
+                && entry.TryGetProperty("args", out var a) && JsonElement.DeepEquals(a, JsonSerializer.SerializeToElement(args));
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or IOException or UnauthorizedAccessException) { return false; }
+    }
+
     // repairOnly (serve start, any agent): only an entry that is already there is brought up to date; nothing is
     // registered or removed, and a missing entry is nobody's problem.
     public static CopilotMcpRegistration Plan(string home, string profile, string executable, bool install, bool refreshOnly = false, string? configPath = null, string[]? args = null, string? direct = null, bool repairOnly = false)
@@ -147,8 +164,11 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
             // An entry that is ours by shape is repaired in place: only a command or args that is not the current one is
             // written, so every other key a person or the agent's CLI added (env, tools, type, anything unknown) stays,
             // and a current entry keeps its bytes.
+            // An entry owned by its record is repaired the same way: once a repair falls back from the shim to the host
+            // itself, the entry is no longer ours by shape, and a full rewrite on the next pass dropped its added keys.
             byte[]? repaired = null;
-            if (shape)
+            if (shape || owner != null && existing is { ValueKind: JsonValueKind.Object } kept
+                && kept.TryGetProperty("command", out _) && kept.TryGetProperty("args", out _))
             {
                 repaired = bytes;
                 foreach (var part in Properties(bytes, property!.ValueStart, out _).Where(p => p.Name is "command" or "args").OrderByDescending(p => p.Start))
