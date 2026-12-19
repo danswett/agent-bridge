@@ -191,7 +191,9 @@ export class LaunchPanel {
   // launched sessions with, not suggested again though their sessions may not be listed yet.
   #nameEdited = false;
   // May start agents (ui.md 6.15 rule 4): changed by the person since the last press, so a start does not tick it again.
-  #mayStartEdited = false;
+  // Edits of May start agents, and the count when each machine's last launch was pressed: a start ticks it again only if unchanged since.
+  #mayStartEdits = 0;
+  #mayStartAt = new Map();
   #launchedNames = new Set();
 
   // titles: every machine's listed live sessions' titles (a session launched with a fleet name is listed under it).
@@ -275,7 +277,7 @@ export class LaunchPanel {
     // Plan mode (owner, Dec 16): an explicit choice for each launch, never a default.
     e.plan = h('input', { type: 'checkbox', name: 'plan' });
     // May start agents (#2777): the session gets the agent launch scope. Ticked by default (owner ruling, Dec 14).
-    e.mayStart = h('input', { type: 'checkbox', name: 'mayStart', onchange: () => { this.#mayStartEdited = true; this.#drawMore(); } });
+    e.mayStart = h('input', { type: 'checkbox', name: 'mayStart', onchange: () => { this.#mayStartEdits++; this.#drawMore(); } });
     e.mayStart.checked = true;
     // The job a person gives a coordinator session they launch (#4318); blank for a worker.
     e.role = h('input', { type: 'text', name: 'role', maxlength: 64, autocomplete: 'off', placeholder: 'Leave blank for a worker. A lead, Quality or SRE session: its role name',
@@ -286,7 +288,7 @@ export class LaunchPanel {
     e.fleetName = h('input', { type: 'text', name: 'fleetName', maxlength: 64, autocomplete: 'off', placeholder: 'Optional. The name agents find this session by',
       'aria-describedby': 'launch-fleet-name-error', oninput: () => { this.#nameEdited = true; this.#drawNameError(); } });
     e.nameError = h('span', { class: 'note warn launch-name-error', id: 'launch-fleet-name-error', hidden: true });
-    for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName]) { c.classList.add('text-input'); }
+    for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName, e.role]) { c.classList.add('text-input'); }
     // A remembered choice no longer offered, said once at its control (ui.md 6.15 rule 4).
     e.gone = Object.fromEntries(['agent', 'workspace', ...TUNING].map((k) => [k, h('span', { class: 'note launch-gone', hidden: true })]));
     e.fields = {
@@ -901,7 +903,7 @@ export class LaunchPanel {
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
       return;
     }
-    this.#mayStartEdited = false;
+    const edits = this.#mayStartEdits;
     if (launch.transfer) {
       // Signed once, for this press: a resend carries the same command, which the machine the
       // session is on acts on once.
@@ -927,7 +929,8 @@ export class LaunchPanel {
     this.#jumped = null;
     this.#localLine = null;
     this.launched(target.hostId);
-    this.service.submit({ hostId: target.hostId, launch });
+    const sent = this.service.submit({ hostId: target.hostId, launch });
+    if (sent) { this.#mayStartAt.set(target.hostId, { request: sent.request, edits }); }
   }
 
 
@@ -1155,6 +1158,12 @@ export class LaunchPanel {
     if (entry?.state === 'done' && hostId && entry.outcome === 'unconfirmed' && entry.detail?.trust?.id) {
       this.#asked.set(hostId, { question: entry.detail.trust, prompt: entry.answer?.prompt ?? null, fleetName: entry.answer?.fleetName ?? null, request: entry.request });
     }
+    // May start agents is ticked again once for that launch's start, here or seen on coming back to its machine.
+    const press = this.#mayStartAt.get(hostId);
+    if (entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome) && press?.request === entry.request) {
+      this.#mayStartAt.delete(hostId);
+      if (press.edits === this.#mayStartEdits) { this.els.mayStart.checked = true; }
+    }
   }
 
   #asked = new Map();
@@ -1244,10 +1253,9 @@ export class LaunchPanel {
     // unless ticked again (Try again resends the launch as it was), and ticked again after a launch starts. Codex's is off after either.
     const failed = entry?.state === 'failed' || (entry?.state === 'done' && entry.outcome === 'refused');
     const started = entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome);
-    if (started && !this.#mayStartEdited) { this.els.mayStart.checked = true; }
     if (failed || started) { this.#headlessFor = { copilot: started, codex: false }; this.#drawHeadless(); }
     if (entry?.state !== 'done') { return; }
-    if (entry.outcome === 'started') { this.els.prompt.value = ''; this.els.role.value = ''; this.#drawCount(); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
+    if (entry.outcome === 'started') { this.#clearPrompt(entry.answer?.prompt); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A
     // busy that names a folder-trust question may name one that can be answered now, which the
     // choices shown from before may still list as not.
