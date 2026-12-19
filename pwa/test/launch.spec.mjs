@@ -213,7 +213,7 @@ test.describe('on a phone', () => {
     await expect(panel(page).locator('.launch-more-summary')).toHaveText(`Resume: ${title}`);
   });
 
-  // The fleet name box (#7614): a new session's name, trimmed; one the host would refuse is not sent; it clears once its session
+  // The fleet name box (#7614): a new session's name, as typed; one the host would refuse is not sent; it clears once its session
   // started, as that session holds it; resuming has none.
   test('a fleet name goes with a new session, and a name the host would refuse or a resume sends none', async ({ page }) => {
     await openDemo(page);
@@ -223,7 +223,14 @@ test.describe('on a phone', () => {
     await expect(status(page)).toContainText('a fleet name is 1 to 64');
     expect(await log(page)).toEqual([]);
 
+    // Spaces at either end are refused, as the host refuses them, not trimmed away (#7713).
     await field(page, 'fleetName').fill(' SG Headless 1 ');
+    await expect(panel(page).locator('.launch-name-error')).toHaveText('A fleet name has no space at either end.');
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Not launched: a fleet name has no space at either end.');
+    expect(await log(page)).toEqual([]);
+
+    await field(page, 'fleetName').fill('SG Headless 1');
     await launchButton(page).tap();
     await expect(status(page)).toHaveText('Session started in a new worktree.');
     expect((await log(page))[0].fleetName).toBe('SG Headless 1');
@@ -272,6 +279,33 @@ test.describe('on a phone', () => {
     await launchButton(page).tap();
     await expect(status(page)).toHaveText('Session started in a new worktree.');
     expect((await log(page)).at(-1).fleetName).toBeUndefined();
+  });
+
+  test('a session that takes the typed fleet name marks the box at once, before Launch is pressed', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    const name = field(page, 'fleetName');
+    await name.fill('Taken later');
+    await expect(name).not.toHaveAttribute('aria-invalid', 'true');
+    await page.evaluate(() => { const at = new Date().toISOString(); window.agentBridgeDemo.upsert({ id: 'taker-1', agent: 'copilot', title: 'Taken later', cwd: 'C:\\Users\\demo\\repos\\agent-bridge', status: 'idle', statusSince: at, startedAt: at, updatedAt: at, processId: 4301 }); });
+    await expect(panel(page).locator('.launch-name-error')).toHaveText('A live session is already named Taken later.');
+    await expect(name).toHaveAttribute('aria-invalid', 'true');
+  });
+
+  test('a launch that starts after another machine was picked still holds its fleet name: it is not suggested again', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'fleetName')).toHaveValue('Copilot agent-bridge');
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await expect.poll(async () => (await log(page)).length).toBe(1);
+    await page.evaluate(() => window.agentBridgeDemo.launchPanel.setTarget(null));
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    await page.waitForTimeout(300);
+    await page.evaluate(() => window.agentBridgeDemo.retarget());
+    await field(page, 'agent').selectOption('codex');
+    await field(page, 'agent').selectOption('copilot');
+    await expect(field(page, 'fleetName')).toHaveValue('Copilot agent-bridge 2');
   });
 
   test('resuming a session reopens it in its own folder: no workspace is sent, and it leaves the list', async ({ page }) => {
@@ -568,6 +602,23 @@ test.describe('on a phone', () => {
     await expect(field(page, 'model')).toBeFocused();
   });
 
+  test('picking another value for the setting a refusal named ends "doesn\'t offer" there; another setting does not (ui.md §6.15 rule 8)', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await page.evaluate(() => window.agentBridgeDemo.scriptLaunches({ outcome: 'refused', reason: "model not offered by Demo machine: 'gpt-x' for Copilot; it offers a" }));
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer gpt-x.");
+    await field(page, 'prompt').fill('hello');
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer gpt-x.");
+    const model = field(page, 'model');
+    const other = await model.evaluate((s) => [...s.options].find((o) => !o.selected)?.value);
+    await model.selectOption(other);
+    await expect(status(page)).toHaveText('');
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    // A redraw from the machine's list does not bring it back.
+    await page.evaluate(() => { const at = new Date().toISOString(); window.agentBridgeDemo.upsert({ id: 'redraw-7968', agent: 'copilot', title: 'Redraw.', cwd: 'C:\\Users\\demo\\repos\\notes', status: 'idle', statusSince: at, startedAt: at, updatedAt: at, processId: 4300, activity: { turnCount: 0 } }); });
+    await expect(status(page)).toHaveText('');
+  });
   test('a refusal naming an effort the refreshed choices no longer list leaves focus on Launch, not on a hidden picker (#7712)', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);

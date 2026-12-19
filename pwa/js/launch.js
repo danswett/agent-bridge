@@ -26,13 +26,16 @@ export const approveRoute = (name, os) => (os === 'windows'
   : `at ${name}, run: agent-bridge-host workspace add <folder>`);
 // ui.md 6.15 rule 8 (#7712): what a refusal is, read from the host's code where it gives one, else
 // its fixed phrasing; anything else is 'other', shown in the host's words. control: the picker named.
-const NOT_OFFERED = /^(agent|workspace|profile|model|effort|context) not offered by .*?(?:: '([^']*)')?(?: for [^;]*)?; it offers/;
+// A workspace refusal names no value; any other always quotes one after the machine's name, which
+// may itself say " for ", so the value is required there, never optional.
+const NOT_OFFERED = /^(agent|profile|model|effort|context) not offered by .*: '([^']*)'(?: for [^;]*)?; it offers/;
+const NO_WORKSPACE = /^(workspace) not offered by [^;]*; it offers/;
 const UNKNOWN = /^Unknown (agent|workspace|profile|model|effort|context) '([^']*)'/;
 export function classifyRefusal(reason, code) {
   if (code === 'kill-switch' || /^(launching is turned off|agent launch is off)/.test(reason ?? '')) { return { kind: 'off' }; }
   if (!reason) { return { kind: 'other' }; }
   if (reason.startsWith('no workspace is approved')) { return { kind: 'noFolder', control: 'workspace' }; }
-  const m = NOT_OFFERED.exec(reason) ?? UNKNOWN.exec(reason);
+  const m = NOT_OFFERED.exec(reason) ?? NO_WORKSPACE.exec(reason) ?? UNKNOWN.exec(reason);
   return m ? { kind: 'notOffered', control: m[1], value: m[2] || null } : { kind: 'other' };
 }
 // ui.md 6.15 rule 5 (#7713): a fleet name suggested from the agent and workspace, in the host's characters only, with " 2", " 3" past
