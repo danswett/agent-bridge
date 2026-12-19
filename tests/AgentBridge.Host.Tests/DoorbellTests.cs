@@ -103,24 +103,34 @@ public sealed class DoorbellTests : IDisposable
         Assert.Single(journal.Rings(S)); Assert.Single(composer.Typed);
     }
 
-    // #6669 slice 1: a console too narrow for the pointer journals "accepted, not rung" once per range, across a restart too;
-    // a later ring covering the mail closes it.
+    // #6669 slice 1: a console too narrow for the pointer keeps "accepted, not rung" once per range, across a restart too;
+    // a later ring covering the mail closes it. It is kept in a keyed sidecar, so the journal an older host replays gains nothing.
     [Fact]
-    public void A_width_refusal_journals_unrung_once_per_range_and_a_covering_ring_closes_it()
+    public void A_width_refusal_keeps_unrung_once_per_range_outside_the_journal_and_a_covering_ring_closes_it()
     {
-        int Unrung() => lines.Count(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!.State == "unrung");
+        var sidecar = Path.Combine(folder, "mailbox", "unrung.txt");
+        int Unrung() => File.ReadAllLines(sidecar).Count(l => !l.StartsWith("mac ", StringComparison.Ordinal));
         using var journal = Journal(); var (store, ringer) = Open(journal);
         var first = Item(); store.Accept(first, "agent", "normal");
+        var journaled = lines.Count;
         composer.WidthFits = false;
         Assert.Equal("doorbell-width", ringer.Ring(target, 1)); Assert.Equal("doorbell-width", ringer.Ring(target, 2));
+        Assert.Equal(journaled, lines.Count);
         Assert.Equal(1, Unrung()); Assert.True(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
-        store.Accept(Item(), "agent", "normal");
-        Assert.Equal("doorbell-width", ringer.Ring(target, 3)); Assert.Equal(2, Unrung());
+        store.Accept(Item(), "agent", "normal"); journaled = lines.Count;
+        Assert.Equal("doorbell-width", ringer.Ring(target, 3)); Assert.Equal(2, Unrung()); Assert.Equal(journaled, lines.Count);
         using (var replayed = Journal(lines))
         {
             var (_, again) = Open(replayed);
             Assert.True(replayed.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
             Assert.Equal("doorbell-width", again.Ring(target, 4)); Assert.Equal(2, Unrung()); Assert.False(replayed.MailboxDamaged);
+        }
+        // An altered sidecar is not authentic, so it names no mail unrung.
+        File.WriteAllText(sidecar, File.ReadAllText(sidecar).Replace(" 1 ", " 2 ", StringComparison.Ordinal));
+        using (var forged = Journal(lines))
+        {
+            Open(forged);
+            Assert.False(forged.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
         }
         composer.WidthFits = true;
         Assert.Equal("rung", ringer.Ring(target, 5));
