@@ -32,6 +32,9 @@ public sealed partial class LaunchView : UserControl
     {
         if (e.PropertyName == nameof(LaunchViewModel.TrustQuestions)) { WatchCards(); return; }
         if (e.PropertyName != nameof(LaunchViewModel.StatusText) || string.IsNullOrEmpty(viewModel?.StatusText)) { return; }
+        // A launch that failed stops the person and needs them to act: said assertively; progress and success politely (9.1 A6).
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetLiveSetting(StatusLine, viewModel.StatusTone == Tone.Bad
+            ? Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Assertive : Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
         Announce(StatusLine);
     }
 
@@ -69,6 +72,8 @@ public sealed partial class LaunchView : UserControl
         DispatcherQueue.TryEnqueueGuarded(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(line)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
 
     public static Brush ProblemBrush() => Ui.ToneBrush(Tone.Bad);
+    public static Style LaunchStyle(bool canLaunch) => Ui.ActionStyle(busy: !canLaunch);
+    public static string LaunchStatus(bool canLaunch) => canLaunch ? "" : "Launching\u2026";
     public static Brush NoteBrush(bool warns) => warns ? Ui.Brush("AbNeedsText") : Ui.Brush("AbText2");
     public static bool Has(string? text) => !string.IsNullOrEmpty(text);
 

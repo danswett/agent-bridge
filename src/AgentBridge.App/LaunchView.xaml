@@ -117,6 +117,7 @@
                 <StackPanel Spacing="12" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowForm), Mode=OneWay}">
                     <ComboBox
                         Tag="agent" Header="Agent" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchAgent"
+                            AutomationProperties.HelpText="{x:Bind ViewModel.AgentNote, Mode=OneWay}"
                         ItemTemplate="{StaticResource ChoiceTemplate}"
                         ItemsSource="{x:Bind ViewModel.Agents, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Agent, Mode=OneWay}"
                         SelectionChanged="OnPicked" />
@@ -125,6 +126,7 @@
                         Text="{x:Bind ViewModel.AgentNote, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(ViewModel.AgentNote), Mode=OneWay}" />
                     <ComboBox
                         Tag="workspace" Header="Workspace" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchWorkspace"
+                            AutomationProperties.HelpText="{x:Bind ViewModel.WorkspaceNote, Mode=OneWay}"
                         ItemTemplate="{StaticResource ChoiceTemplate}"
                         ItemsSource="{x:Bind ViewModel.Workspaces, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Workspace, Mode=OneWay}"
                         SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowWorkspace), Mode=OneWay}" />
@@ -138,6 +140,7 @@
                     <TextBox
                         Header="First message"
                         AutomationProperties.AutomationId="LaunchPrompt"
+                        AutomationProperties.HelpText="{x:Bind ViewModel.CountText, Mode=OneWay}"
                         AcceptsReturn="True" TextWrapping="Wrap" MinHeight="110" MaxHeight="320"
                         ScrollViewer.VerticalScrollBarVisibility="Auto"
                         PlaceholderText="{x:Bind ViewModel.PromptPlaceholder, Mode=OneWay}"
@@ -150,6 +153,7 @@
                     <TextBox
                         Header="Fleet name"
                         AutomationProperties.AutomationId="LaunchFleetName"
+                        AutomationProperties.HelpText="{x:Bind ViewModel.FleetNameError, Mode=OneWay}"
                         MaxLength="64"
                         PlaceholderText="Optional. The name agents find this session by"
                         Visibility="{x:Bind local:Ui.Show(ViewModel.ShowFleetName), Mode=OneWay}"
@@ -193,6 +197,7 @@
                                 SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowProfile), Mode=OneWay}" />
                             <ComboBox
                                 Tag="model" Header="Model" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchModel"
+                                    AutomationProperties.HelpText="{x:Bind ViewModel.ModelNote, Mode=OneWay}"
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
                                 ItemsSource="{x:Bind ViewModel.Models, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Model, Mode=OneWay}"
                                 SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowModel), Mode=OneWay}" />
@@ -201,6 +206,7 @@
                                 Text="{x:Bind ViewModel.ModelNote, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(ViewModel.ModelNote), Mode=OneWay}" />
                             <ComboBox
                                 Tag="effort" Header="Effort" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchEffort"
+                                    AutomationProperties.HelpText="{x:Bind ViewModel.EffortNote, Mode=OneWay}"
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
                                 ItemsSource="{x:Bind ViewModel.Efforts, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Effort, Mode=OneWay}"
                                 SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowEffort), Mode=OneWay}" />
@@ -209,6 +215,7 @@
                                 Text="{x:Bind ViewModel.EffortNote, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(ViewModel.EffortNote), Mode=OneWay}" />
                             <ComboBox
                                 Tag="context" Header="Context" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchContext"
+                                    AutomationProperties.HelpText="{x:Bind ViewModel.ContextNote, Mode=OneWay}"
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
                                 ItemsSource="{x:Bind ViewModel.Contexts, Mode=OneWay}" SelectedItem="{x:Bind ViewModel.Context, Mode=OneWay}"
                                 SelectionChanged="OnPicked" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowContext), Mode=OneWay}" />
@@ -244,10 +251,12 @@
                                 Text="{x:Bind ViewModel.CoordinatorRole, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                         </StackPanel>
                     </Expander>
+                    <!-- Never disabled (ui.md 6.15 rule 8, 9.1 A4): on its way, it keeps focus, says it is busy and a press does nothing. -->
                     <Button
-                        Style="{StaticResource AccentButtonStyle}" Content="Launch"
+                        Style="{x:Bind local:LaunchView.LaunchStyle(ViewModel.CanLaunch), Mode=OneWay}" Content="Launch"
                         AutomationProperties.AutomationId="LaunchButton"
-                        IsEnabled="{x:Bind ViewModel.CanLaunch, Mode=OneWay}" Click="OnLaunch" />
+                        AutomationProperties.ItemStatus="{x:Bind local:LaunchView.LaunchStatus(ViewModel.CanLaunch), Mode=OneWay}"
+                        Click="OnLaunch" />
                     <!-- Why the form cannot go as it is: apart from the last launch's outcome below. -->
                     <TextBlock
                         x:Name="ProblemLine"
