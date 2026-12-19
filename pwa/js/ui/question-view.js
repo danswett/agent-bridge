@@ -20,6 +20,9 @@ import {
   tapToAnswer, utf8Bytes,
 } from '../answers.js';
 
+// Said when this device can't work out the digest Approve must name (no crypto.subtle, say).
+const NOT_SENT_INPUT = "not sent: this device can't check what Approve lets run. Deny here, or answer at the machine";
+
 const TYPE_LABEL = { choice: 'Choose one', multi: 'Choose any', boolean: 'Yes or no', text: 'Text answer', number: 'Number' };
 
 // A default can be any JSON value; it is shown as text, never interpreted.
@@ -776,9 +779,12 @@ export class QuestionPanel {
     const { answer: prepared, problem, field } = prepareAnswer(q, this.state, sessionId);
     if (problem) { this.#fail(problem, field); return; }
     // Approve names the Input drawn (inputShown); its digest is usually known by the time of a tap, and
-    // when it is not, the tap goes once it is.
+    // when it is not, the tap goes once it is. A digest this device can't work out is said, never a
+    // silent tap: nothing went, and Approve can't go from here.
     if (needsInputShown(q, prepared, this.capabilities) && this.#inputShown === null) {
-      this.#inputDigest.then(() => { if (!this.#gone && this.#inputShown !== null) { this.#send({ tapped }); } }, () => {});
+      this.#inputDigest.then(
+        () => { if (!this.#gone && this.#inputShown !== null) { this.#send({ tapped }); } },
+        () => { if (!this.#gone) { this.#fail(NOT_SENT_INPUT, null); } });
       return;
     }
     const answer = withInputShown(q, prepared, this.capabilities, this.#inputShown);

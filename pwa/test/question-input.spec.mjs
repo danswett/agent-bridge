@@ -95,3 +95,13 @@ test('an Input changed at the machine after Approve went is refused, and the row
   await page.evaluate(() => window.agentBridgeDemo.host.releaseBefore('typing'));
   await expect(q.locator('.answer-status')).toContainText('reads differently now from what was shown');
 });
+
+test('an Input this device cannot digest is said on Approve, and nothing goes', async ({ page }) => {
+  await openDemo(page);
+  await page.evaluate(() => { crypto.subtle.digest = () => Promise.reject(new Error('no digest')); });
+  const q = await ask(page, approval(PUSH));
+  await open(page, COPILOT);
+  await q.getByRole('button', { name: 'Approve once' }).tap();
+  await expect(q.locator('.answer-error')).toContainText("can't check what Approve lets run");
+  expect(await log(page)).toHaveLength(0);
+});
