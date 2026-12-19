@@ -15,12 +15,18 @@ public sealed class KeeperQuestionOp(Func<HeadlessLaunch?> launch, KeeperQuestio
     public const string Op = "keeper.question";
     // Longer than any turn id the adapter makes.
     internal const int MaxTurn = 128;
+    // L2: the second shape, {request, session, epoch, state: "refused", reason}, for a form the keeper's runtime cancelled; the reason is one of
+    // the adapter's fixed few, so no form content ever reaches the host.
+    public const string RefusedState = "refused";
+    public static readonly IReadOnlySet<string> RefusedReasons = new HashSet<string>(StringComparer.Ordinal)
+    { "mode", "forms-off", "no-session", "other-session", "duplicate", "cancelling", "capacity", "no-turn", "no-tool-call", "unreadable" };
 
     readonly Func<IProtocolChannel, KeeperProcess?> client = client ?? KeeperRegisterOp.PipeClient;
 
     public object Handle(IProtocolChannel channel, JsonElement data)
     {
         if (launch() is not { } headless) { return Refused("unavailable", "headless launch is not available on this host"); }
+        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("state", out _)) { return HandleRefused(channel, headless, data); }
         if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Count() != 5
             || Id(data, "request") is not { } request || Text(data, "session") is not { Length: > 0 } session
             || Id(data, "question") is not { } question || Id(data, "epoch") is not { } epoch
@@ -31,6 +37,19 @@ public sealed class KeeperQuestionOp(Func<HeadlessLaunch?> launch, KeeperQuestio
         if (client(channel) is not { } keeper) { return Refused(KeeperRegistration.NotSpawned, "the keeper process could not be read"); }
         if (!headless.Keeps(request, keeper.Identity, session)) { return Refused("wrong-keeper", "this keeper does not keep that session"); }
         questions.Open(session, question, epoch, turn);
+        return new { result = "recorded" };
+    }
+
+    object HandleRefused(IProtocolChannel channel, HeadlessLaunch headless, JsonElement data)
+    {
+        if (data.EnumerateObject().Count() != 5 || Id(data, "request") is not { } request || Text(data, "session") is not { Length: > 0 } session
+            || Id(data, "epoch") is null || Text(data, "state") != RefusedState || Text(data, "reason") is not { } reason || !RefusedReasons.Contains(reason))
+        {
+            return Refused("bad-argument", "a refused keeper.question takes exactly a request, a session, an epoch, state refused and a known reason");
+        }
+        if (client(channel) is not { } keeper) { return Refused(KeeperRegistration.NotSpawned, "the keeper process could not be read"); }
+        if (!headless.Keeps(request, keeper.Identity, session)) { return Refused("wrong-keeper", "this keeper does not keep that session"); }
+        questions.Refuse(session, reason, DateTimeOffset.UtcNow);
         return new { result = "recorded" };
     }
 
@@ -67,4 +86,21 @@ public sealed class KeeperQuestions
     }
 
     public Asked? Find(string session, Guid question) { lock (gate) { return open.GetValueOrDefault((session, question)); } }
+
+    // L2: the latest form each session's keeper reported cancelled, its reason and time only; bounded like the open forms.
+    public sealed record Cancelled(string Reason, DateTimeOffset At);
+    readonly Dictionary<string, Cancelled> cancelled = [];
+    readonly Queue<string> cancelledOrder = new();
+
+    public void Refuse(string session, string reason, DateTimeOffset at)
+    {
+        lock (gate)
+        {
+            if (!cancelled.ContainsKey(session)) { cancelledOrder.Enqueue(session); }
+            cancelled[session] = new(reason, at);
+            while (cancelled.Count > Capacity && cancelledOrder.TryDequeue(out var oldest)) { cancelled.Remove(oldest); }
+        }
+    }
+
+    public Cancelled? Refused(string session) { lock (gate) { return cancelled.GetValueOrDefault(session); } }
 }

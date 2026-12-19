@@ -31,7 +31,42 @@ public sealed class KeeperQuestionReportsTests
         public Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
             throw new NotSupportedException();
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
-        public string[] Questions() { lock (Reports) { return [.. Reports.Select(r => r.GetProperty("question").GetString()!)]; } }
+        public string[] Questions() { lock (Reports) { return [.. Reports.Where(r => r.TryGetProperty("question", out _)).Select(r => r.GetProperty("question").GetString()!)]; } }
+        public string[] Refusals() { lock (Reports) { return [.. Reports.Where(r => r.TryGetProperty("state", out _)).Select(r => r.GetProperty("reason").GetString()!)]; } }
+    }
+
+    // L2: a form the runtime cancelled is told once, with its reason only; one before the naming waits for it, and a reconnect never repeats it.
+    [Fact]
+    public async Task A_refused_form_is_reported_once_with_its_reason_and_one_before_the_naming_waits_for_it()
+    {
+        var (request, epoch) = (Guid.NewGuid(), Guid.NewGuid());
+        string? named = null;
+        var current = new Conn();
+        var reports = new KeeperQuestionReports(request, () => named, epoch, () => current, _ => { }) { Retry = TimeSpan.FromMilliseconds(10) };
+        var events = Channel.CreateUnbounded<RuntimeEvent>();
+        using var stop = new CancellationTokenSource();
+        var running = reports.RunAsync(events.Reader.ReadAllAsync(), stop.Token);
+
+        events.Writer.TryWrite(new(1, "question-refused:forms-off", null, "acp-turn-1", null, null));
+        await Task.Delay(50);
+        Assert.Empty(current.Reports);
+        named = "sess_1";
+        await reports.ReportAllAsync(current, default);
+        Assert.Equal(["forms-off"], current.Refusals());
+        var report = current.Reports[0];
+        Assert.Equal((request.ToString("D"), "sess_1", epoch.ToString("D"), "refused", 5),
+            (report.GetProperty("request").GetString(), report.GetProperty("session").GetString(), report.GetProperty("epoch").GetString(),
+             report.GetProperty("state").GetString(), report.EnumerateObject().Count()));
+
+        events.Writer.TryWrite(new(2, "question-refused:unreadable", null, "acp-turn-1", Guid.NewGuid(), null));
+        await Until(() => current.Refusals().Length == 2);
+        Assert.Equal(["forms-off", "unreadable"], current.Refusals());
+        var renamed = new Conn();
+        await reports.ReportAllAsync(renamed, default);
+        Assert.Empty(renamed.Reports);
+
+        stop.Cancel();
+        await running;
     }
 
     [Fact]

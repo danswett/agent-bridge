@@ -101,6 +101,35 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(new KeeperQuestions.Asked(epoch, "acp-turn-1"), questions.Find(Session, question));
     }
 
+    // L2: a form the runtime cancelled is reported as {state: refused, reason}, the reason from a closed list, by the session's keeper only.
+    [Fact]
+    public async Task Only_the_sessions_keeper_reports_a_refused_form_and_the_host_keeps_its_reason_alone()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        var epoch = Guid.NewGuid();
+        JsonElement Refused(string reason, object? more = null) => JsonSerializer.SerializeToElement(more ?? new
+        { request = request.ToString("D"), session = Session, epoch = epoch.ToString("D"), state = "refused", reason });
+        var questions = new KeeperQuestions();
+        var op = new KeeperQuestionOp(() => launch, questions, _ => Keeper);
+
+        var unnamed = op.Handle(new Chan(), Refused("capacity"));
+        Assert.Equal(("refused", "wrong-keeper"), (Of(unnamed, "result"), Of(unnamed, "reason")));
+        new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(new Chan(), Named(request));
+        var unknown = op.Handle(new Chan(), Refused("my secret field value"));
+        var extra = op.Handle(new Chan(), Refused("", new
+        { request = request.ToString("D"), session = Session, epoch = epoch.ToString("D"), state = "refused", reason = "capacity", text = "x" }));
+        Assert.Equal(("refused", "bad-argument"), (Of(unknown, "result"), Of(unknown, "reason")));
+        Assert.Equal(("refused", "bad-argument"), (Of(extra, "result"), Of(extra, "reason")));
+        Assert.Null(questions.Refused(Session));
+
+        Assert.Equal("recorded", Of(op.Handle(new Chan(), Refused("capacity")), "result"));
+        Assert.Equal("capacity", questions.Refused(Session)?.Reason);
+        Assert.Equal("recorded", Of(op.Handle(new Chan(), Refused("unreadable")), "result"));
+        Assert.Equal("unreadable", questions.Refused(Session)?.Reason);
+    }
+
     [Fact]
     public void The_hosts_open_forms_are_bounded_oldest_first_and_a_form_reported_again_is_replaced()
     {

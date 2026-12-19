@@ -896,6 +896,19 @@ reported epoch and turn and wakes the keeper ([inbox-contract.md](inbox-contract
 form closing on the runtime is still appended, since the entry outlives the form, and the keeper's fence settles it `stale:question`. Windows
 only.
 
+A form the runtime cancelled without showing it (L2: forms off for the session, a mode other than `form`, or one the adapter refuses, which
+it answers `cancel`) is reported once in a second shape, its reason alone and never its content:
+
+```json
+{ "id": 4, "op": "keeper.question", "data": { "request": "<launch request id>", "session": "<session id>", "epoch": "<runtime epoch UUID>", "state": "refused", "reason": "forms-off" } }
+```
+
+`reason` is one of `mode`, `forms-off`, `no-session`, `other-session`, `duplicate`, `cancelling`, `capacity`, `no-turn`, `no-tool-call` and
+`unreadable`; any other value, or any field more or fewer, is `bad-argument`. The same keeper check applies, and the host keeps the latest
+per session in memory (at most 1024 sessions). The keeper holds up to 16 refusals until its session is named, retries one each second while
+its connection is lost, and drops each once the host records or refuses it, so a reconnect never repeats one. A host without this
+shape refuses it `bad-argument`, which the keeper logs and does not retry.
+
 ### `inbox.register` (#6156)
 
 How the bridge MCP server proves its session's reader ([design §5](../design/doorbell-mailbox-delivery.md#5-fallback-and-migration), proven reader).
