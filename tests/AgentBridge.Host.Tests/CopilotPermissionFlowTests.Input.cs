@@ -22,8 +22,8 @@ public sealed partial class CopilotPermissionFlowTests
         var over = new WithInput(source, Call);
         var refused = await InputAnswerer(over).AnswerAsync(Request("approve"));
         var other = await InputAnswerer(over).AnswerAsync(Request("approve") with { InputShown = QuestionInputs.Shown("git push") });
-        Assert.Equal((AnswerOutcome.Refused, QuestionInputs.NotShown), (refused.Outcome, refused.Reason));
-        Assert.Equal((AnswerOutcome.Refused, QuestionInputs.Changed), (other.Outcome, other.Reason));
+        Assert.Equal((AnswerOutcome.Refused, QuestionInputs.NotShown, AnswerReasons.InputNotShown), (refused.Outcome, refused.Reason, refused.Code));
+        Assert.Equal((AnswerOutcome.Refused, QuestionInputs.Changed, AnswerReasons.InputChanged), (other.Outcome, other.Reason, other.Code));
         Assert.Empty(injector.Plans);
 
         Completes("approved");

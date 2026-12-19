@@ -829,6 +829,8 @@ client that doesn't know a code reads it as absent: no disabled Other, and the `
 |---|---|---|
 | `otherNotSendable` | "Your own answer can't be sent from here yet. Pick an option, or answer at the machine." | On a field: Other, its label unchanged, disabled, and the sentence as one muted line under the choices and as their accessible description. On a refusal: "Not sent · " and the sentence |
 | `formReset` | "The session moved on from this question. Your answer was not delivered." | On a `stale` answer only: the host had left the form part answered, cancelled it (one Esc), and the session asked something else or nothing again, so none of the answer reached the agent ([#1123](https://github.com/danswett/agent-bridge/issues/1123)). "Not sent: " and the sentence, never "answered elsewhere" |
+| `inputNotShown` | "this approval carries the call it lets run, which this app does not show: deny it, update the app, or answer at the machine" | On a `refused` Approve of a question with `input` sent without `inputShown`. Until a client knows it, the refusal as any other, its `reason` on the question |
+| `inputChanged` | "the call this approval lets run reads differently now from what was shown; read it again" | On a `refused` Approve whose `inputShown` does not name the question's `input` as it now stands. Until a client knows it, the refusal as any other, its `reason` on the question |
 
 `otherNotSendable` is a **temporary exception to #876** ("offer Other exactly when the CLI
 does"), decided by Product for #510: Copilot CLI 1.0.105 offers Other on a lone option list,
