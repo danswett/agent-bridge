@@ -310,7 +310,9 @@ public static class SpoolContract
             else { Directory.CreateDirectory(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
             for (var slot = 0; slot < MaxFailures; slot++)
             {
-                if (new FileInfo(FailureSlot(directory, slot)) is { Exists: true } old && FailureExpired(old.LastWriteTimeUtc, now)) { old.Delete(); }
+                // Per slot: one expired note held open or locked must not stop a free slot taking this failure.
+                try { if (new FileInfo(FailureSlot(directory, slot)) is { Exists: true } old && FailureExpired(old.LastWriteTimeUtc, now)) { old.Delete(); } }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
             if (Enumerable.Range(0, MaxFailures).All(slot => File.Exists(FailureSlot(directory, slot)))) { return false; }
             var buffer = new ArrayBufferWriter<byte>(256);
@@ -325,11 +327,12 @@ public static class SpoolContract
             Span<byte> suffix = stackalloc byte[4];
             RandomNumberGenerator.Fill(suffix);
             var temp = Path.Combine(directory, FileName(now, pid, suffix) + ".tmp");
-            // Once more on a failed write: a transient sharing or disk error should not lose the only record of the crash.
-            try { WritePrivate(temp, buffer.WrittenSpan); }
-            catch (IOException) { WritePrivate(temp, buffer.WrittenSpan); }
             try
             {
+                // Once more on a failed write: a transient sharing or disk error should not lose the only record of the crash.
+                // WritePrivate removes its own partial file, and the finally below removes anything either attempt left.
+                try { WritePrivate(temp, buffer.WrittenSpan); }
+                catch (IOException) { WritePrivate(temp, buffer.WrittenSpan); }
                 File.SetLastWriteTimeUtc(temp, now.UtcDateTime);
                 for (var slot = 0; slot < MaxFailures; slot++)
                 {

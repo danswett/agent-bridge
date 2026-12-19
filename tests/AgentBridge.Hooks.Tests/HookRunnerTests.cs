@@ -461,6 +461,22 @@ public sealed class HookRunnerTests : IDisposable
         Assert.False(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 8));
     }
 
+    [Fact]
+    public void An_expired_note_that_cannot_be_deleted_does_not_stop_a_free_slot()
+    {
+        // Only Windows refuses to delete a file held open without delete sharing.
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 1));
+        File.SetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 0), (_now - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        using (new FileStream(SpoolContract.FailureSlot(folder, 0), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 2));
+        }
+        Assert.True(File.Exists(SpoolContract.FailureSlot(folder, 1)));
+        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+    }
+
     [Theory]
     [InlineData("""{"v":1,"version":"1.2.3","type":"System.Exception","message":"x"}""")]
     [InlineData("""{"v":2,"version":"1.2.3","type":"System.Exception"}""")]
