@@ -160,20 +160,46 @@ public sealed class KeeperChannelsTests
         Assert.Equal((0, 2), (looked, resolved));
     }
 
-    // A session the store cannot name yet (or a store fault) is retried on the keeper's next report, and the report itself is still taken.
+    // A session the store cannot name yet (or a store fault) is retried on a report at least SessionRetry later, not on every report (#8458
+    // read, P3), and the report itself is still taken.
     [Fact]
     public void A_turn_whose_session_cannot_be_resolved_yet_is_resolved_on_a_later_report()
     {
         var fail = true;
-        var channels = new KeeperChannels(_ => null, r => fail ? throw new InvalidOperationException("store") : Session);
+        var asked = 0;
+        var channels = new KeeperChannels(_ => null, r => { asked++; return fail ? throw new InvalidOperationException("store") : Session; });
         var keeper = new Chan();
         channels.Registered(request, keeper);
         var now = DateTimeOffset.Parse("2026-12-16T18:01:00Z");
         Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1"), now)));
         Assert.Null(channels.OpenTurnSince(Session, now));
         fail = false;
-        channels.Report(keeper, Turn(request, "acp-turn-1"), now);
+        for (var i = 0; i < 10; i++) { Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1"), now + TimeSpan.FromSeconds(i)))); }
+        Assert.Null(channels.OpenTurnSince(Session, now));
+        Assert.Equal(1, asked);
+        channels.Report(keeper, Turn(request, "acp-turn-1"), now + KeeperChannels.SessionRetry);
+        Assert.NotNull(channels.OpenTurnSince(Session, now + KeeperChannels.SessionRetry));
+        Assert.Equal(2, asked);
+    }
+
+    // A launch's turn ending never forgets the session's turn under a newer launch that took the session over.
+    [Fact]
+    public void An_older_launchs_turn_ending_leaves_a_newer_launchs_turn()
+    {
+        var newer = Guid.Parse("5f0c2a7e-1b3d-4e5f-8a9b-0c1d2e3f4a5b");
+        var channels = new KeeperChannels(s => s == Session ? newer : null, _ => Session);
+        var (old, now) = (new Chan(), DateTimeOffset.Parse("2026-12-16T18:01:00Z"));
+        var fresh = new Chan();
+        channels.Registered(request, old);
+        channels.Registered(newer, fresh);
+        channels.Report(old, Turn(request, "acp-turn-1"), now);
+        channels.Report(fresh, Turn(newer, "acp-turn-9"), now);
+        channels.Report(old, Turn(request, null), now);
         Assert.NotNull(channels.OpenTurnSince(Session, now));
+        old.Closing.SetResult();
+        Assert.NotNull(channels.OpenTurnSince(Session, now));
+        channels.Report(fresh, Turn(newer, null), now);
+        Assert.Null(channels.OpenTurnSince(Session, now));
     }
 
     // A connection that broke between the open check and the send is the same as none: the stop then terminates the keeper.

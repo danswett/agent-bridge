@@ -519,6 +519,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // was told to end and may exit at any moment). Raised to the person; never words from the session.
     public Action<string, string>? StuckNotice { get; set; }
 
+    // The stuck turn (launch, turn, start) each session was last told its keeper could not be reached for.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, (Guid Request, string Turn, DateTimeOffset Since)> unreachedNoticed = new(StringComparer.Ordinal);
+
     void Notice(string session, string why)
     {
         try { StuckNotice?.Invoke(session, why); }
@@ -563,10 +566,15 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             const string Unreached = "its keeper could not be reached to end it";
             var undone = current.Unsuspend(request, keeper, was);
             log($"launch {tag}: {(undone ? "registered to its keeper again" : "its suspension had already changed")}; its stuck turn {turn} is tried again later");
+            // Raised once per stuck turn, not on every retry after the watch's backoff (#8458 read, P3).
+            var stuck = (request, turn, since);
+            if (unreachedNoticed.TryGetValue(session, out var noticed) && noticed == stuck) { failed?.Invoke(Unreached); return null; }
+            unreachedNoticed[session] = stuck;
             Notice(session, Unreached);
             failed?.Invoke(Unreached);
             return null;
         }
+        unreachedNoticed.TryRemove(session, out _);
         // Never ended by its pid: only its own graceful end withdraws what it held behind the turn as proven no-effect; a hard end would
         // leave those keeper:submitting, never sent again. Like an update's KeepersEndedAsync, it is waited for however long that takes.
         if (Process(keeper) is { } process && alive is not null)
