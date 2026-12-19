@@ -34,14 +34,17 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
     readonly Lock sync = new();
     readonly Dictionary<long, CutSend> inFlight = [];
     Task<IReadOnlyList<CutSend>>? previous;
-    Task writes = Task.CompletedTask;
+    Task writes = Task.CompletedTask, saying = Task.CompletedTask;
+    CutSend[]? pending;
+    TaskCompletionSource? pendingDone;
     long last, askedAt;
-    bool owns, asked;
+    bool owns, asked, writing;
     int said;
 
-    // Tests: runs as a write begins, so one can be held; and the last write queued, so one can be waited for.
+    // Tests: runs as a write begins, so one can be held; and every write queued so far, late marks' removals too, has run.
     internal Action? Writing { get; init; }
-    internal Task Written { get { lock (sync) { return writes; } } }
+    internal Task Written => Quiet();
+    async Task Quiet() { for (Task all; ; await all.ConfigureAwait(false)) { lock (sync) { if (writes.IsCompleted && saying.IsCompleted) { return; } all = Task.WhenAll(writes, saying); } } }
 
     sealed record Marks(IReadOnlyList<CutSend?>? Sends);
 
@@ -80,7 +83,8 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
             return cut;
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return []; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or NotSupportedException)
+        // Copilot on #8508: a time that is not one (FormatException from UtcTimeConverter) is an unreadable mark too.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or NotSupportedException or FormatException)
         {
             Say($"the last host's typed-send marks could not be read ({e.GetType().Name}); whether it was ended while typing is not known");
             return [];
@@ -88,41 +92,83 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
         finally { Remove(); }
     }
 
-    // Before the worker starts. 0 when nothing was marked: the installation is not the supervisor's, or the bound is reached.
-    async ValueTask<long> BeginAsync(int processId)
+    // Before the worker starts, for WriteWithin at most. Copilot on #8508: the switch file's and the sessions' reads too. A mark may land after the
+    // send has begun; End takes it out whenever it lands (0, nothing was marked: not the supervisor's, or the bound is reached).
+    async ValueTask<Task<long>> BeginAsync(int processId)
     {
-        long id = 0;
+        var timeout = Task.Delay(WriteWithin, time);
+        var marking = Task.Run(() => MarkAsync(processId));
         try
         {
-            if (!Owns()) { return 0; }
-            string[] sessions;
-            try { sessions = [.. sessionsOf(processId).Take(MostSessions)]; }
-            catch (Exception e) when (e is not OutOfMemoryException) { sessions = []; }
-            Task written;
-            lock (sync)
-            {
-                if (inFlight.Count >= Most) { return 0; }
-                inFlight[id = ++last] = new(processId, sessions, time.GetUtcNow());
-                written = Flush();
-            }
-            await written.WaitAsync(WriteWithin, time).ConfigureAwait(false);
+            if (await Task.WhenAny(marking, timeout).ConfigureAwait(false) != marking) { throw new TimeoutException(); }
+            await marking.ConfigureAwait(false);
         }
-        catch (Exception e) when (e is not OutOfMemoryException) { SayOnce($"a typed send was not marked before it began ({e.GetType().Name}); it is typed all the same"); }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            // Copilot on #8508: said off this thread, so a log that blocks cannot hold the send either.
+            Track(Task.Run(() => SayOnce($"a typed send was not marked before it began ({e.GetType().Name}); it is typed all the same")));
+        }
+        return marking;
+    }
+
+    async Task<long> MarkAsync(int processId)
+    {
+        if (!Owns()) { return 0; }
+        string[] sessions;
+        try { sessions = [.. sessionsOf(processId).Take(MostSessions)]; }
+        catch (Exception e) when (e is not OutOfMemoryException) { sessions = []; }
+        long id;
+        Task written;
+        lock (sync)
+        {
+            if (inFlight.Count >= Most) { return 0; }
+            inFlight[id = ++last] = new(processId, sessions, time.GetUtcNow());
+            written = Flush();
+        }
+        await written.ConfigureAwait(false);
         return id;
     }
 
-    void End(long id)
+    // Copilot on #8508: once the worker is known to have gone. A worker whose end is unknown keeps its mark, so a host
+    // ended later still says the send may not have arrived.
+    void End(Task<long> marking, Task? gone = null)
     {
-        if (id == 0) { return; }
-        lock (sync) { if (inFlight.Remove(id)) { Flush(); } }
+        if (gone is { IsCompletedSuccessfully: false }) { _ = gone.ContinueWith(g => { if (g.IsCompletedSuccessfully) { End(marking); } }, TaskScheduler.Default); return; }
+        if (!marking.IsCompleted) { Track(marking.ContinueWith(_ => End(marking), TaskScheduler.Default)); return; }
+        if (!marking.IsCompletedSuccessfully || marking.Result == 0) { return; }
+        lock (sync) { if (inFlight.Remove(marking.Result)) { Flush(); } }
     }
 
-    // Under sync, where it only queues: the writes run one after another, each with the sends in flight when it was queued.
+    // Under sync, where it only queues. Copilot on #8508: coalesced, so a write that hangs holds back one snapshot, the
+    // latest, and never a growing chain of them; a write starts only after the last host's marks are read.
     Task Flush()
     {
         _ = PreviousLocked();
-        var now = inFlight.Values.ToArray();
-        return writes = writes.ContinueWith(_ => Write(now), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        pending = [.. inFlight.Values];
+        pendingDone ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!writing)
+        {
+            writing = true;
+            _ = previous!.ContinueWith(_ => WriteAll(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+        }
+        return writes = pendingDone.Task;
+    }
+
+    void WriteAll()
+    {
+        while (true)
+        {
+            CutSend[] now;
+            TaskCompletionSource done;
+            lock (sync)
+            {
+                if (pending is null) { writing = false; return; }
+                (now, done, pending, pendingDone) = (pending, pendingDone!, null, null);
+            }
+            try { Write(now); }
+            catch (Exception e) when (e is not OutOfMemoryException) { SayOnce($"typed sends are not being marked ({e.GetType().Name}); they are typed all the same"); }
+            finally { done.TrySetResult(); }
+        }
     }
 
     void Write(CutSend[] now)
@@ -154,6 +200,9 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
         return now;
     }
 
+    // Only what is still running is kept, so the chain never grows.
+    void Track(Task work) { lock (sync) { saying = saying.IsCompleted ? work : Task.WhenAll(saying, work); } }
+
     void SayOnce(string message) { if (Interlocked.Exchange(ref said, 1) == 0) { Say(message); } }
 
     void Say(string message)
@@ -168,8 +217,11 @@ internal sealed class TypedSendMarks(string folder, Func<bool> supervisorOwns, F
         public async Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
             var mark = await marks.BeginAsync(processId).ConfigureAwait(false);
-            try { return await inner.InjectAsync(processId, plan, cancellationToken).ConfigureAwait(false); }
-            finally { marks.End(mark); }
+            InjectionResult result;
+            try { result = await inner.InjectAsync(processId, plan, cancellationToken).ConfigureAwait(false); }
+            catch (InjectorWorkerException e) { marks.End(mark, e.Exited); throw; } // any other: whether a worker types on is not known
+            marks.End(mark);
+            return result;
         }
 
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => inner.ReadScreenAsync(processId, cancellationToken);

@@ -93,6 +93,41 @@ public sealed class SupervisorHandOverTests
         Assert.Equal(1, Volatile.Read(ref stops));
     }
 
+    // Copilot on #8507: the answer may stall on the pipe, so the close comes with the ask, before any reply is sent; and a
+    // doorbell or an input clear, which type outside a delivery, are fenced by it too.
+    [Fact]
+    public void The_ask_itself_closes_the_host_to_deliveries_restarts_and_typing_outside_a_delivery()
+    {
+        var planned = Planned();
+        var handOver = HandOver(planned);
+
+        Assert.NotNull(handOver.Accept());
+
+        Assert.Null(gate.TryEnterDelivery());
+        Assert.False(gate.TryTypeNow());
+        Assert.True(planned.RestartToken().IsCancellationRequested);
+        Assert.Equal(0, Volatile.Read(ref stops));
+    }
+
+    // Copilot on #8507: a log that blocks must not keep a host past the time it gave; nothing is written on the way out.
+    [Fact]
+    public async Task The_deadline_exits_even_while_the_log_is_stuck()
+    {
+        using var stuck = new ManualResetEventSlim(false);
+        var blocking = false;
+        var handOver = new SupervisorHandOver(() => true, _ => Task.FromResult(true), () => { }, () => Interlocked.Increment(ref exits),
+            time, _ => { if (Volatile.Read(ref blocking)) { stuck.Wait(Patience); } });
+        handOver.Accept();
+        await handOver.LeaveAsync();
+        Volatile.Write(ref blocking, true);
+
+        var advancing = Task.Run(() => time.Advance(SupervisorHandOver.LeaveWithin));
+        try { await advancing.WaitAsync(TimeSpan.FromSeconds(5)); }
+        finally { stuck.Set(); }
+
+        Assert.Equal(1, Volatile.Read(ref exits));
+    }
+
     [Fact]
     public async Task A_quiet_host_stops_at_once_and_says_nothing_was_in_progress()
     {
