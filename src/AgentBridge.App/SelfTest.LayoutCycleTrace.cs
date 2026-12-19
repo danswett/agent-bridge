@@ -12,7 +12,7 @@ static partial class SelfTest
 {
     const string CycleProbe = "LayoutCycleProbe";
 
-    static void CheckLayoutCycleTrace(MainWindow window, Action<bool, string> check)
+    static async Task CheckLayoutCycleTrace(MainWindow window, Action<bool, string> check)
     {
         var root = (Panel)window.RootElement;
         var probe = new Border { Name = CycleProbe, Width = 10, Height = 10, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
@@ -31,7 +31,7 @@ static partial class SelfTest
             root.Children.Remove(probe);
             root.UpdateLayout();
             LayoutCycleCapture.Cycled();
-            var written = LayoutCycleCapture.LastFlush.Wait(TimeSpan.FromSeconds(10));
+            var written = await Settled(LayoutCycleCapture.WhenIdle());
             var summary = LayoutCycleCapture.LastSummary;
             var named = summary.FirstOrDefault(l => l.StartsWith("  element ", StringComparison.Ordinal) && l.Contains($"'{CycleProbe}'", StringComparison.Ordinal));
             check(written && cycled && summary.Count > 0 && summary[0].StartsWith("layout cycle trace:", StringComparison.Ordinal) && named is not null
@@ -42,7 +42,14 @@ static partial class SelfTest
         {
             probe.SizeChanged -= Toggle;
             root.Children.Remove(probe);
-            LayoutCycleCapture.Disarm();
+            await Settled(LayoutCycleCapture.Disarm());
         }
+    }
+
+    // The capture flushes and disarms on the thread pool; a capture that hangs fails the check rather than the run.
+    static async Task<bool> Settled(Task capture)
+    {
+        try { await capture.WaitAsync(TimeSpan.FromSeconds(10)); return true; }
+        catch (TimeoutException) { return false; }
     }
 }
