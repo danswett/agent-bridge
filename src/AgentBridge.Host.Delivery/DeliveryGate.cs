@@ -423,7 +423,7 @@ public sealed class DeliveryGate
         lock (state)
         {
             Expire();
-            if (exclusion is not null || stopping is not null || IsUncertain) { typing.Release(); return false; }
+            if (exclusion is not null || stopping is not null || closedForGood || IsUncertain) { typing.Release(); return false; }
             isTyping = true;
         }
         return true;

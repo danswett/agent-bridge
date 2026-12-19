@@ -24,6 +24,7 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
     readonly Lock sync = new();
     long? accepted;
     ITimer? deadline;
+    Task<bool>? closing;
     int leaving;
 
     // The switch file, read at each ask and never cached: it alone decides, at the moment of asking.
@@ -43,8 +44,15 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
             accepted ??= time.GetTimestamp();
             // The clock before anything else, so nothing after this line can keep the host. A second ask finds it running
             // and does not start it again: asking twice must not buy more time.
-            deadline ??= time.CreateTimer(_ => Exit(), null, LeaveWithin, Timeout.InfiniteTimeSpan);
+            deadline ??= time.CreateTimer(_ => exit(), null, LeaveWithin, Timeout.InfiniteTimeSpan);
             left = LeaveWithin - time.GetElapsedTime(accepted.Value);
+            // Copilot on #8507: closed with the ask, before the answer is sent (it may stall on the pipe). The close is the
+            // synchronous start of closeToNewWork, which never calls back here; LeaveAsync waits for the rest.
+            if (first)
+            {
+                try { closing = closeToNewWork(Grace); }
+                catch (Exception e) when (e is not OutOfMemoryException) { closing = Task.FromException<bool>(e); }
+            }
         }
         Say(first ? $"handing over: asked to leave; out within {LeaveWithin.TotalSeconds:0.#} s whatever is in progress" : "handing over: asked again; already leaving");
         return new(true, (int)Math.Max(0, left.TotalMilliseconds));
@@ -58,7 +66,7 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
         {
             // Closed to new deliveries from here; the wait is only for those already typing, and is bounded twice over.
             // False is what refuses a host.stop. Here it is only said: the stop below follows either way.
-            if (!await closeToNewWork(Grace).WaitAsync(Grace + Grace, time).ConfigureAwait(false))
+            if (!await (Volatile.Read(ref closing) ?? Task.FromResult(true)).WaitAsync(Grace + Grace, time).ConfigureAwait(false))
             { Say($"handing over: a delivery or typing was still in progress after {Grace.TotalSeconds:0.#} s; leaving all the same"); }
         }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -69,33 +77,21 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
         catch (Exception e) when (e is not OutOfMemoryException) { Say($"handing over: the stop failed ({e.GetType().Name}); the host exits at its deadline"); }
     }
 
-    void Exit()
-    {
-        Say($"handing over: still here {LeaveWithin.TotalSeconds:0.#} s after the ask; exiting now");
-        exit();
-    }
-
-    // A log that cannot be written must not turn the answer into an error, or keep the host.
+    // A log that cannot be written must not turn the answer into an error. The deadline writes nothing (Copilot on #8507:
+    // a log that blocks must not keep a host past the time it gave).
     void Say(string message)
     {
         try { log(message); }
         catch (Exception e) when (e is not OutOfMemoryException) { }
     }
 
-    // The real way out. Exit code 0, a stop on purpose, so today's launcher does not start this version again
-    // (HostSupervisor): the supervisor starts the next host.
+    // The real way out, at the deadline itself (Copilot on #8507: no exit handlers, which may hang, and no second wait).
+    // Exit code 0, a stop on purpose, so today's launcher does not start this version again (HostSupervisor): the
+    // supervisor starts the next host. Process.Kill would end it with -1, which the launcher reads as a crash.
     public static void ExitNow()
     {
-        // Environment.Exit runs exit handlers, and one that hangs would keep a host that said it was leaving. The fallback
-        // keeps exit code 0 too: Process.Kill ends a process with -1, which the launcher reads as a crash and restarts.
-        _ = Task.Delay(TimeSpan.FromMilliseconds(300)).ContinueWith(_ => Terminate(), TaskScheduler.Default);
-        Environment.Exit(0);
-    }
-
-    static void Terminate()
-    {
         if (OperatingSystem.IsWindows()) { TerminateProcess(GetCurrentProcess(), 0); }
-        else { using var self = System.Diagnostics.Process.GetCurrentProcess(); self.Kill(); }
+        else { Environment.Exit(0); }
     }
 
     [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
