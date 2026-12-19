@@ -66,9 +66,13 @@ jobs:
           persist-credentials: false
       - name: Main's commit, which the built evaluator is keyed to
         id: main
+        # An assignment, so bash -e stops the job if git can't name the commit (an echo would hide it), and a full
+        # 40-hex commit, so a broken checkout never keys an empty-SHA evaluator shared across revisions.
         run: |
           set -euo pipefail
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          sha=$(git rev-parse HEAD)
+          [[ $sha =~ ^[0-9a-f]{40}$ ]] || { echo "::error::main's commit is not a 40-hex SHA: '$sha'"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       # merge-rule.yml's built evaluator (it holds arm-check), under merge-rule.yml's own key: main's exact commit and rules,
       # so a hit is what building main gives. Only main's workflows write main's cache scope. A miss builds and saves it.
       - name: Restore main's built evaluator
