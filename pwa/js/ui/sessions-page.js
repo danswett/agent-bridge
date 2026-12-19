@@ -242,7 +242,7 @@ export class SessionsPage {
       session: (hostId, id) => hosts.sessions.get(hostId, id),
     });
     this.launchOptions.watch((hostId) => this.launchPanel.cacheChanged(hostId));
-    this.order = new SessionOrder({ storage });
+    this.order = new SessionOrder({ storage, account: replyScope });
     const media = (q) => globalThis.matchMedia?.(q) ?? { matches: false, addEventListener() {} };
     this.wide = media(WIDE);
     this.phone = globalThis.matchMedia ? phoneMedia(globalThis, PHONE) : media(PHONE);
