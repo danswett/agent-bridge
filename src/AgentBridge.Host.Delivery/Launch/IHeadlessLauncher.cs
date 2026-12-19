@@ -51,6 +51,9 @@ public sealed record HeadlessStart(LaunchRequest Request, Guid Key, string Peer,
     public Action<string>? Committed { get; init; }
     // The keeper is gone without naming a session: nothing was started, and what the launch prepared is given up.
     public Action? Ended { get; init; }
+    // The launch's effort and context (#8288 row 5): the keeper applies them after its session starts. Null: the runtime's default.
+    public string? Effort { get; init; }
+    public string? Context { get; init; }
     // The keeper process started (pid and start time): the launch's agent credential is bound to it (H2).
     public Action<int, DateTimeOffset>? Spawned { get; init; }
     // A remote launch's slot proof (#7338 follow-up), asked again just before the keeper is spawned: a refusal there starts no keeper.
