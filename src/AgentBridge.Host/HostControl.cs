@@ -431,6 +431,11 @@ public sealed class HostControl
                 return new { result = options.EnrollCode(data.ValueKind == JsonValueKind.Object && data.TryGetProperty("code", out var code) ? code.GetString() ?? "" : "") };
             case HostOps.EnrollFinish when options.EnrollFinish is not null:
                 return new { state = await options.EnrollFinish() };
+            case AgentBridge.Local.Updates.HostUpdateOps.HandOver:
+                // #8403: answered at once and never refused (SupervisorHandOver): no fence, latch, turn or earlier ask is consulted.
+                // Null, where the installation is not the supervisor's, is the "unknown op" a host from before this op answers.
+                return HandOver?.Accept() is { } leaving
+                    ? new ChannelReply(leaving, asker => { _ = HandOver.LeaveAsync(); return Task.CompletedTask; }, RunsIfUnsent: true) : null;
             default:
                 return null;
         }
@@ -695,6 +700,10 @@ public sealed class HostControl
     // Anything outside the ops that changes what the status says (agent-ha-bridge starting,
     // say) is announced by whoever notices it.
     public void Refresh() => Changed();
+
+    // #8403: the supervisor's hand-over, given once the host can stop; null where it has none. Set after construction and
+    // read by host.handover alone, so the options the host's other stops are made from stay as they were.
+    internal SupervisorHandOver? HandOver { get; set; }
 
     sealed class Subscriber
     {

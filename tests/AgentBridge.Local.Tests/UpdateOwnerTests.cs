@@ -41,4 +41,16 @@ public sealed class UpdateOwnerTests : IDisposable
         Directory.CreateDirectory(Path.Combine(root, "as-a-folder", UpdateOwner.FileName));
         Assert.False(UpdateOwner.Supervisor(Path.Combine(root, "as-a-folder")));
     }
+
+    // The host asks from the folder it runs in: the old in-place folder, or a version folder two levels down.
+    [Theory]
+    [InlineData("current")]
+    [InlineData("CURRENT/")]
+    [InlineData("slots/0.1.2-abc")]
+    [InlineData("versions/0.1.2/")]
+    public void The_installation_of_a_payload_folder_is_the_root_it_sits_under(string payload) =>
+        Assert.Equal(Path.GetFullPath(root), UpdateOwner.RootOf(Path.Combine(root, payload)));
+
+    [Fact]
+    public void A_folder_with_nothing_above_it_is_in_no_installation() => Assert.Null(UpdateOwner.RootOf(Path.GetPathRoot(root)!));
 }
