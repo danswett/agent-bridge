@@ -17,6 +17,8 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
     [InlineData("mode must be record or gate, not 'off'.", "--run", "r", "--samples", "s", "--mode", "off", "--out", "o")]
     [InlineData("--limit-ms must be a whole number above zero.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--limit-ms", "0")]
     [InlineData("--limit-ms must be a whole number above zero.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--limit-ms", "-5")]
+    [InlineData("--baseline-readings must be a whole number above zero.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--baseline-readings", "0")]
+    [InlineData("--settle-ms must be a whole number above zero.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--settle-ms", "x")]
     [InlineData("--attempt must be 1 or 2.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--attempt", "0")]
     [InlineData("--attempt must be 1 or 2.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--attempt", "3")]
     [InlineData("--attempt must be 1 or 2.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--attempt", "12")]
@@ -40,7 +42,9 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         using var output = new StringWriter();
         var summaryFile = Path.Combine(scratch, "summary.md");
         File.WriteAllText(summaryFile, "before\n");
-        var exit = Program.Run(["update-lab-verdict", "--run", runFile, "--samples", samplesFile, "--mode", mode, "--out", resultFile, "--summary", summaryFile, .. more], output);
+        // These short fixtures have two readings before their offer and end 200 ms after the arrival: the coverage a real run needs is asked for by name.
+        string[] watched = more.Contains("--settle-ms") ? [] : ["--baseline-readings", "2", "--settle-ms", "1"];
+        var exit = Program.Run(["update-lab-verdict", "--run", runFile, "--samples", samplesFile, "--mode", mode, "--out", resultFile, "--summary", summaryFile, .. watched, .. more], output);
         // The job log gets what the summary gets, and after it only a warning for the run's page.
         var (said, summary) = (output.ToString(), File.ReadAllText(summaryFile)["before\n".Length..]);
         Assert.StartsWith(summary, said, StringComparison.Ordinal);
@@ -54,7 +58,7 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         {"schemaVersion":1,"arch":"x64","versions":{"published":"0.1.1","candidate":"abc123"},"notes":{"sessions":"not-run: needs credentials"},
          "setup":[{"name":"install","outcome":"pass","detail":"0.1.1"}],
          "updates":[{"name":"n","target":"0.1.2","offeredUtc":"2026-12-18T09:00:00.2000000Z","reachedUtc":"2026-12-18T09:00:00.7000000Z","waitSeconds":1200,"appAfter":"0.1.2","hostAfter":"0.1.2"}],
-         "after":[{"name":"uninstall","outcome":"pass","detail":""}]}
+         "after":[{"name":"uninstall","outcome":"pass","detail":""}],"lab":[{"name":"probe-alive","outcome":"pass","detail":""}]}
         """;
     static string Readings(string states) => string.Join('\n', states.Select((c, i) =>
         UpdateLabProbe.Line(new(i * 100, Start.AddMilliseconds(i * 100), c != 'h', c != 'h', true))));
@@ -180,6 +184,30 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         var (again, _, undecided) = Verdict("gate", Run, readings);
         Assert.Equal((0, "invalid", false, JsonValueKind.Undefined), (again, undecided.GetProperty("verdict").GetString(), undecided.GetProperty("final").GetBoolean(),
             undecided.TryGetProperty("stalled", out var none) ? none.ValueKind : JsonValueKind.Undefined));
+    }
+
+    [Fact]
+    public void A_run_the_probe_did_not_watch_whole_is_not_run_by_default_and_the_labs_own_troubles_are_said_beside_a_proved_fail()
+    {
+        // Left to the defaults, ten readings over one second are no watch of an update: twenty before the offer and thirty seconds after the arrival.
+        var (exit, summary, result) = Verdict("gate", Run, Readings("...hh....."), "--settle-ms", "30000");
+        Assert.Equal((0, "invalid", false), (exit, result.GetProperty("verdict").GetString(), result.GetProperty("final").GetBoolean()));
+        Assert.Equal(["the lab did not watch the whole update: 2 readings before the first offer (at least 20)",
+            "the lab did not watch the whole update: the readings stopped 200 ms after n arrived (at least 30000 ms)"], result.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()));
+        Assert.Contains("\n- the lab did not watch the whole update: 2 readings before the first offer (at least 20)\n", summary, StringComparison.Ordinal);
+        // The probe not seen alive at the end leaves the same run unwatched; a null list of the lab's phases is no record.
+        var dead = Run.Replace("\"lab\":[{\"name\":\"probe-alive\",\"outcome\":\"pass\",\"detail\":\"\"}]", "\"lab\":[]", StringComparison.Ordinal);
+        Assert.Equal("the lab did not watch the whole update: the probe was not seen alive at the end", Assert.Single(Verdict("gate", dead, Readings("...hh.....")).Result.GetProperty("reasons").EnumerateArray()).GetString());
+        Assert.Equal("the harness left no run record that can be read", Assert.Single(Verdict("gate", Run.Replace("\"lab\":[{", "\"lab\":[null,{", StringComparison.Ordinal), Readings("...hh.....")).Result.GetProperty("reasons").EnumerateArray()).GetString());
+        // A proved fail beside a lab that broke and a relay that was down: a fail, with both said as the lab's.
+        var broke = dead.Replace("\"reachedUtc\":\"2026-12-18T09:00:00.7000000Z\"", "\"reachedUtc\":null", StringComparison.Ordinal)
+            .Replace("\"lab\":[]", "\"lab\":[{\"name\":\"harness\",\"outcome\":\"fail\",\"detail\":\"command-failed\"}]", StringComparison.Ordinal)
+            .Replace("{\"name\":\"uninstall\",\"outcome\":\"pass\",\"detail\":\"\"}", "{\"name\":\"relay-return\",\"outcome\":\"not-checked\",\"detail\":\"lab-relay-down\"}", StringComparison.Ordinal);
+        var (failed, said, fail) = Verdict("gate", broke, Readings("...hh....."));
+        Assert.Equal((1, "fail"), (failed, fail.GetProperty("verdict").GetString()));
+        Assert.Equal(["lab: harness fail (command-failed)", "the lab did not watch the whole update: the probe was not seen alive at the end", "after: relay-return not checked (lab-relay-down)"],
+            fail.GetProperty("beside").EnumerateArray().Select(b => b.GetString()));
+        Assert.Contains("\n- n: never reached 0.1.2 within 1200 s (last read: app 0.1.2, host 0.1.2)\n\nBeside the verdict, the lab's own: lab: harness fail (command-failed).\n", said, StringComparison.Ordinal);
     }
 
     [Fact]
