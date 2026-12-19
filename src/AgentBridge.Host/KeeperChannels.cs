@@ -18,6 +18,11 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     // The session of each launch with a turn open, resolved once from the store when its keeper first reports it (Fable's read of #8463: the
     // fleet row reads turns from memory alone, never the store); forgotten with the turn.
     readonly ConcurrentDictionary<string, Guid> open = new(StringComparer.Ordinal);
+    // open's reverse (launch -> session), so remembering and forgetting a turn never scan it; and, for a launch whose session the store
+    // could not name yet, when it is asked again (a keeper reports every few seconds; the store is not read on each).
+    readonly ConcurrentDictionary<Guid, string> named = new();
+    readonly ConcurrentDictionary<Guid, DateTimeOffset> retryAt = new();
+    public static readonly TimeSpan SessionRetry = TimeSpan.FromSeconds(30);
     public Action<string> Log { get; init; } = _ => { };
 
     public void Registered(Guid request, IProtocolChannel channel)
@@ -59,7 +64,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
         }
         var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch);
         turns[request] = (turn, now);
-        Remember(request);
+        Remember(request, now);
         if (was.Turn?.Turn != id)
         {
             if (was.Turn is { } previous) { Log($"[keeper-turn] launch {request:D} turn {previous.Turn} ended"); }
@@ -80,19 +85,25 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, stri
     public DateTimeOffset? OpenTurnSince(string session, DateTimeOffset now) =>
         open.TryGetValue(session, out var request) && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Turn.Since : null;
 
-    // Once per open turn (a later report retries one the store could not name yet); a store fault never refuses the keeper's report.
-    void Remember(Guid request)
+    // Once per open turn (a report at least SessionRetry later retries one the store could not name yet); a store fault never refuses the
+    // keeper's report.
+    void Remember(Guid request, DateTimeOffset now)
     {
-        if (sessionOf is null || open.Values.Contains(request)) { return; }
+        if (sessionOf is null || named.ContainsKey(request) || retryAt.TryGetValue(request, out var at) && now < at) { return; }
         string? session;
         try { session = sessionOf(request); }
-        catch (Exception e) when (e is not OutOfMemoryException) { Log($"[keeper-turn] launch {request:D}: its session could not be read ({e.GetType().Name})"); return; }
-        if (session is not null) { open[session] = request; }
+        catch (Exception e) when (e is not OutOfMemoryException) { session = null; Log($"[keeper-turn] launch {request:D}: its session could not be read ({e.GetType().Name})"); }
+        if (session is null) { retryAt[request] = now + SessionRetry; return; }
+        retryAt.TryRemove(request, out _);
+        named[request] = session;
+        open[session] = request;
     }
 
     void Forget(Guid request)
     {
-        foreach (var entry in open) { if (entry.Value == request) { open.TryRemove(entry); } }
+        retryAt.TryRemove(request, out _);
+        // Only this launch's entry: a newer launch that has taken the session over keeps its own.
+        if (named.TryRemove(request, out var session)) { open.TryRemove(new(session, request)); }
     }
 
     // StopOptions.InboxEnd: true once the keeper was asked to end its runtime.

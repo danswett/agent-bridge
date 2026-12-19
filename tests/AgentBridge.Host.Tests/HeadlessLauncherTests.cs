@@ -672,6 +672,11 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(["its keeper could not be reached to end it"], failed);
         Assert.Equal([(session, "its keeper could not be reached to end it")], notices);
 
+        // Tried again after the watch's backoff and still unreached: failed is told each time, the person once per stuck turn (#8458 read, P3).
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, failed: failed.Add));
+        Assert.Equal(2, failed.Count);
+        Assert.Single(notices);
+
         channel.Fails = null;
         File.Delete(Path.Combine(root, "launches", key.ToString("N") + ".json"));
         Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, failed: failed.Add));
