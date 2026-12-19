@@ -100,6 +100,8 @@ export class SessionOrder {
       }
     } catch { this.#usable = false; }
     this.#state = read(raw);
+    // A record staged before a reload was never drawn, and the sync engine that staged it is gone.
+    if (this.#state.staged) { this.#draw(); this.#save(false); }
     this.#told = JSON.stringify(this.#state.pinned);
   }
 
@@ -251,6 +253,8 @@ export class SessionOrder {
       this.#writeGroup('membership', k, null);
       delete s.groupListed[k];
     }
+    // The lifted rows' places roam too, or another device draws them where they were.
+    for (const k of moved) { this.#project(k); }
     this.#writeGroup('groups', id, null, true);
     s.collapsedGroups = s.collapsedGroups.filter((key) => key !== id);
     this.#save();
@@ -517,17 +521,22 @@ export class SessionOrder {
       },
       applyBatch: (text) => {
         kept();
-        const remote = toMergeForm(parseOrder(text));
-        s.groupRecords = mergeOrder(mergeOrder(s.groupRecords, s.staged), remote);
-        s.staged = null;
-        const lists = arrangeRows(s.groupRecords, { pinned: s.pinned, order: s.order });
-        s.pinned = lists.pinned;
-        s.order = lists.order;
-        const live = (id) => s.groupRecords.groups[id] && !s.groupRecords.groups[id].tombstone;
-        s.collapsedGroups = s.collapsedGroups.filter(live);
+        this.#draw(toMergeForm(parseOrder(text)));
         this.#save(false);
       },
     });
+  }
+
+  // Draws the staged registers, and remote ones if given, into the list.
+  #draw(remote = null) {
+    const s = this.#state;
+    s.groupRecords = mergeOrder(mergeOrder(s.groupRecords, s.staged), remote);
+    s.staged = null;
+    const lists = arrangeRows(s.groupRecords, { pinned: s.pinned, order: s.order });
+    s.pinned = lists.pinned;
+    s.order = lists.order;
+    const live = (id) => s.groupRecords.groups[id] && !s.groupRecords.groups[id].tombstone;
+    s.collapsedGroups = s.collapsedGroups.filter(live);
   }
 
   #tellPins() {
