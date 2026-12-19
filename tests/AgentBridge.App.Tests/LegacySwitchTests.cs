@@ -35,7 +35,8 @@ public sealed class LegacySwitchTests : IDisposable
         (bool Up, bool Locked)? atStart = null;
         var started = await Switch().RunAsync(7, _ => { Assert.Equal(LegacySwitch.MarkerText(7), File.ReadAllText(Marker)); legacy.Asked.SetResult(); return Task.CompletedTask; },
             () => legacy.Up, () => { using var stop = HostLauncherContract.LockStopMarker(folder, TimeSpan.Zero); atStart = (legacy.Up, stop is null); },
-            DateTimeOffset.UtcNow.AddSeconds(10)).WaitAsync(TimeSpan.FromSeconds(10));
+            // Generous: a stalled runner (24 s in #8320) passed a 10 s deadline before the pair could end.
+            DateTimeOffset.UtcNow.AddSeconds(60)).WaitAsync(TimeSpan.FromSeconds(60));
 
         Assert.True(started);
         // Started once the pair had ended, while no Stop could be written.
