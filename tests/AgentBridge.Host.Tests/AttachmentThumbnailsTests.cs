@@ -168,38 +168,49 @@ public sealed class AttachmentThumbnailsTests : IDisposable
     [Fact]
     public async Task Beyond_four_decodes_at_once_it_is_busy()
     {
-        using var release = new ManualResetEventSlim();
+        // Held until released, never by a deadline: a slow runner could outlast one and free a slot (#8390).
+        var release = new ManualResetEventSlim();
         var running = 0;
-        codec.Next = () => { Interlocked.Increment(ref running); release.Wait(TimeSpan.FromSeconds(10)); return null; };
-        var held = Enumerable.Range(0, AttachmentThumbnails.Decodes).Select(_ => Get(Stage())).ToList();
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        while (Volatile.Read(ref running) < AttachmentThumbnails.Decodes && DateTime.UtcNow < deadline) { await Task.Delay(10); }
-        Assert.Equal(ThumbnailProtocol.Busy, (await Get(Stage())).Outcome);
-        release.Set();
-        Assert.All(await Task.WhenAll(held), r => Assert.Equal(ThumbnailProtocol.TooLarge, r.Outcome));
+        codec.Next = () => { Interlocked.Increment(ref running); release.Wait(); return null; };
+        try
+        {
+            var held = Enumerable.Range(0, AttachmentThumbnails.Decodes).Select(_ => Get(Stage())).ToList();
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (Volatile.Read(ref running) < AttachmentThumbnails.Decodes && DateTime.UtcNow < deadline) { await Task.Delay(10); }
+            Assert.Equal(ThumbnailProtocol.Busy, (await Get(Stage())).Outcome);
+            release.Set();
+            Assert.All(await Task.WhenAll(held), r => Assert.Equal(ThumbnailProtocol.TooLarge, r.Outcome));
+        }
+        finally { release.Set(); }
     }
 
     [Fact]
     public async Task A_decode_past_the_timeout_is_too_large_once_and_holds_its_slot_until_it_ends()
     {
-        using var release = new ManualResetEventSlim();
-        codec.Next = () => { release.Wait(TimeSpan.FromSeconds(10)); return null; };
+        // Held until released, never by a deadline: a slow runner could outlast one and free a slot (#8390).
+        var release = new ManualResetEventSlim();
+        codec.Next = () => { release.Wait(); return null; };
         var quick = new AttachmentThumbnails(root, codec, timeout: TimeSpan.FromMilliseconds(50));
         Task<ThumbnailResult> Ask(string reference) => quick.GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts(reference));
-        var slow = Stage();
-        Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
-        var started = DateTime.UtcNow.AddSeconds(10);
-        while (codec.Calls == 0 && DateTime.UtcNow < started) { await Task.Delay(10); }
-        Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
-        Assert.Equal(1, codec.Calls);
-        for (var i = 1; i < AttachmentThumbnails.Decodes; i++) { Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(Stage())).Outcome); }
-        Assert.Equal(ThumbnailProtocol.Busy, (await Ask(Stage())).Outcome);
-        codec.Next = null;
-        release.Set();
-        var deadline = DateTime.UtcNow.AddSeconds(10);
-        var freed = await Ask(Stage());
-        while (freed.Outcome == ThumbnailProtocol.Busy && DateTime.UtcNow < deadline) { await Task.Delay(10); freed = await Ask(Stage()); }
-        Assert.Null(freed.Outcome);
+        try
+        {
+            var slow = Stage();
+            Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
+            var started = DateTime.UtcNow.AddSeconds(10);
+            while (codec.Calls == 0 && DateTime.UtcNow < started) { await Task.Delay(10); }
+            Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(slow)).Outcome);
+            Assert.Equal(1, codec.Calls);
+            for (var i = 1; i < AttachmentThumbnails.Decodes; i++) { Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(Stage())).Outcome); }
+            Assert.Equal(ThumbnailProtocol.Busy, (await Ask(Stage())).Outcome);
+            codec.Next = null;
+            release.Set();
+            // A freed slot's decode can itself miss the 50 ms on a slow runner; that one is too-large, so ask again.
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            var freed = await Ask(Stage());
+            while (freed.Outcome is ThumbnailProtocol.Busy or ThumbnailProtocol.TooLarge && DateTime.UtcNow < deadline) { await Task.Delay(10); freed = await Ask(Stage()); }
+            Assert.Null(freed.Outcome);
+        }
+        finally { release.Set(); }
     }
 
     [Fact]
