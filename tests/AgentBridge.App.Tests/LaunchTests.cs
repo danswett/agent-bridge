@@ -123,17 +123,20 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.True(launch.Headless);
         options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
         await launch.RefreshAsync();
-        ui.Post(() => launch.Agent = Pick(launch.Agents, "codex"));
+        // Allow all first, so Codex and the new worktree below hide the tick on their own, not for Ask (#8558).
+        ui.Post(() => { launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Agent = Pick(launch.Agents, "codex"); });
         Assert.False(launch.ShowHeadless);
-        ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
+        Assert.False(launch.ShowHeadlessNeedsAllowAll);
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "bridge"); });
         Assert.False(launch.ShowHeadless); // the first workspace is a new worktree
+        Assert.False(launch.ShowHeadlessNeedsAllowAll);
         Assert.Null(launch.Settings().Headless);
 
         Assert.True(launch.ShowEffort); // a console launch into the new worktree keeps its effort
 
         var changed = new List<string?>();
         launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
-        ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); launch.Effort = Pick(launch.Efforts, "high"); });
+        ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Effort = Pick(launch.Efforts, "high"); });
         Assert.Contains(nameof(launch.ShowHeadless), changed);
         // Ticked, the effort is hidden and not sent (the headless runtime applies only the model); unticked, it is back as picked.
         Assert.False(launch.ShowEffort);
