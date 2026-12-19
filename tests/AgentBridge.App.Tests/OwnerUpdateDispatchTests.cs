@@ -55,6 +55,72 @@ public sealed class OwnerUpdateDispatchTests
         await fixture.Row.InstallNowAsync(_ => Task.FromResult(outcome != UpdateAck.Confirm));
         Assert.Equal(expected, AgentBridge.App.Core.FleetView.UpdateAll.Ended(fixture.Row));
     }
+    // #8208 (#7774 races). A machine's own Check is held while Update all machines runs: it could interrupt a turn or its confirmation.
+    [Fact]
+    public async Task A_machines_own_Check_is_held_while_Update_all_machines_runs()
+    {
+        await using var fixture = await Fixture.OpenAsync();
+        fixture.Dispatch.Check = _ => new UpdateCommandResult(UpdateAck.Accepted);
+        fixture.Row.Held = true;
+        Assert.False(fixture.Row.CanCheck);
+        fixture.Row.Check();
+        Assert.Empty(fixture.Dispatch.Checks);
+        fixture.Row.Held = false;
+        Assert.True(fixture.Row.CanCheck);
+    }
+    // The host accepts a Check before its app takes it, so that answer is no sign the check ran: a turn waits until the machine is seen
+    // to finish it (a newer checkedAt, a last naming it, or its request seen and then gone).
+    [Fact]
+    public async Task A_check_is_under_way_until_the_machine_is_seen_to_finish_it_not_from_its_queued_answer()
+    {
+        await using var fixture = await Fixture.OpenAsync();
+        fixture.Connection.Changed += fixture.Row.Changed;
+        var idle = fixture.Dispatch.State with { CheckedAt = Make.T0 };
+        await fixture.PublishAsync(idle);
+        fixture.Dispatch.Check = _ => new UpdateCommandResult(UpdateAck.Accepted) { State = fixture.Connection.Update };
+        async Task<string> AskAsync()
+        {
+            await fixture.Row.AskAsync(UpdateProtocol.Check);
+            Assert.True(fixture.Row.Checking);
+            return fixture.Dispatch.Checks[^1].Request!;
+        }
+
+        await AskAsync();
+        await fixture.PublishAsync(idle = idle with { CheckedAt = Make.T0.AddMinutes(1) });
+        Assert.False(fixture.Row.Checking);
+
+        var second = await AskAsync();
+        await fixture.PublishAsync(idle with { Progress = 1 });
+        Assert.True(fixture.Row.Checking);
+        await fixture.PublishAsync(idle = idle with { Last = new UpdateResult { Request = second, Outcome = UpdateOutcome.Current, At = Make.T0 } });
+        Assert.False(fixture.Row.Checking);
+
+        var third = await AskAsync();
+        await fixture.PublishAsync(idle with { Request = third, Phase = UpdatePhase.Checking });
+        Assert.True(fixture.Row.Checking);
+        await fixture.PublishAsync(idle with { Progress = 2 });
+        Assert.False(fixture.Row.Checking);
+    }
+    // The press is followed from when it is sent: a result before the host's answer, then replaced by a later one, still ends the turn.
+    [Fact]
+    public async Task Update_all_machines_keeps_a_result_that_came_before_the_hosts_answer()
+    {
+        await using var fixture = await Fixture.OpenAsync();
+        var answer = new TaskCompletionSource<UpdateCommandResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.Dispatch.Install = (_, _) => answer.Task;
+        var turn = new AgentBridge.App.Core.FleetView.UpdateAllTurn(fixture.Row.Key) { Phase = AgentBridge.App.Core.FleetView.UpdateAll.UnderWay };
+        var press = fixture.PressAsync();
+        await Wait.UntilAsync(() => fixture.Dispatch.Presses.Count == 1, "the press sent");
+        AgentBridge.App.Core.FleetView.UpdateAll.Sending(turn, fixture.Row);
+        AgentBridge.App.Core.FleetView.UpdateAll.Follow(turn, fixture.Dispatch.State with
+        { Last = new UpdateResult { Request = fixture.Requests[0], Outcome = UpdateOutcome.Updated, At = Make.T0 } });
+        answer.SetResult(new UpdateCommandResult(UpdateAck.Accepted));
+        await press.WaitAsync(TimeSpan.FromSeconds(10));
+        AgentBridge.App.Core.FleetView.UpdateAll.Answered(turn, fixture.Row);
+        AgentBridge.App.Core.FleetView.UpdateAll.Follow(turn, fixture.Dispatch.State with
+        { Last = new UpdateResult { Request = Guid.NewGuid().ToString(), Outcome = UpdateOutcome.Updated, At = Make.T0 } });
+        Assert.Equal(AgentBridge.App.Core.FleetView.UpdateAll.Updated, turn.Phase);
+    }
     [Fact]
     public async Task Unanswered_confirmation_is_reported_before_60_seconds_without_duplicate_dispatch()
     {
@@ -378,6 +444,8 @@ public sealed class OwnerUpdateDispatchTests
         public CancellationToken DispatchToken { get; private set; }
         public Func<UpdateCommand, TimeSpan?, Task<UpdateCommandResult>> Install { get; set; } =
             (_, _) => throw new InvalidOperationException("No fake update answer configured.");
+        public List<UpdateCommand> Checks { get; } = [];
+        public Func<UpdateCommand, UpdateCommandResult> Check { get; set; } = _ => throw new InvalidOperationException("No fake check answer configured.");
         public string PeerId => "desk";
         public string PeerName => "Desk PC";
         public string PeerKind => "host";
@@ -392,6 +460,7 @@ public sealed class OwnerUpdateDispatchTests
             object result = op switch
             {
                 UpdateProtocol.Install => await TakeAsync(Assert.IsType<UpdateCommand>(data), timeout),
+                UpdateProtocol.Check => Check(Recorded(Checks, Assert.IsType<UpdateCommand>(data))),
                 Ops.Hello => new HelloResult(1, new MachineInfo("desk", "Desk PC", "windows", "0.1.0"), [UpdateProtocol.Capability, Capabilities.HelloChanged]),
                 UpdateProtocol.Subscribe => State,
                 Ops.SessionsSubscribe => new { },
@@ -399,6 +468,7 @@ public sealed class OwnerUpdateDispatchTests
             };
             return JsonSerializer.SerializeToElement(new { ok = true, result }, ProtocolJson.Options);
         }
+        static UpdateCommand Recorded(List<UpdateCommand> log, UpdateCommand press) { log.Add(press); return press; }
         async Task<UpdateCommandResult> TakeAsync(UpdateCommand press, TimeSpan? timeout)
         {
             Presses.Add(press);

@@ -38,6 +38,19 @@ namespace AgentBridge.App.Core.FleetView
             _ => u.Note == UpdateNowWords.NotSent ? NotSent : NoAnswer,
         };
 
+        // A turn follows its press from when it is sent, not from the host's answer (#8208): the machine can finish, and a later
+        // event replace its last, before that answer comes back.
+        internal static void Sending(UpdateAllTurn turn, MachineUpdateViewModel? u)
+        {
+            if (turn.Phase == UnderWay && u is { NowInFlight: true, NowRequest: { } r } && r != turn.Request) { (turn.Request, turn.Seen) = (r, false); }
+        }
+
+        // The answer ends a turn still under way; one the machine was already seen to end keeps that.
+        internal static void Answered(UpdateAllTurn turn, MachineUpdateViewModel u)
+        {
+            if (turn.Phase == UnderWay) { (turn.Phase, turn.Request) = (Ended(u), u.NowRequest ?? turn.Request); }
+        }
+
         // A press under way or unanswered ends once the machine's result names its request; one replaced by a newer Update now, once
         // the machine was seen carrying it out, is not updated.
         internal static void Follow(UpdateAllTurn turn, UpdateState? s)
@@ -86,7 +99,7 @@ namespace AgentBridge.App.Core
                     turn.Phase = UpdateAll.UnderWay;
                     DrawUpdateAll();
                     await InstallMachineUpdateNowAsync(u, confirm);
-                    (turn.Phase, turn.Request) = (UpdateAll.Ended(u), u.NowRequest);
+                    UpdateAll.Answered(turn, u);
                     DrawUpdateAll();
                 }
             }
@@ -108,7 +121,13 @@ namespace AgentBridge.App.Core
         // card's place in the run, and the summary line.
         void DrawUpdateAll()
         {
-            foreach (var turn in updateAllTurns) { UpdateAll.Follow(turn, MachineUpdates.FirstOrDefault(u => u.Key == turn.Key)?.Shown); }
+            foreach (var turn in updateAllTurns)
+            {
+                var row = MachineUpdates.FirstOrDefault(u => u.Key == turn.Key);
+                UpdateAll.Sending(turn, row);
+                UpdateAll.Follow(turn, row?.Shown);
+            }
+            foreach (var u in MachineUpdates) { u.Held = updatingAll; }
             var shown = updatingAll || FleetCards.Count(Pending) >= 2;
             foreach (var card in FleetCards)
             {

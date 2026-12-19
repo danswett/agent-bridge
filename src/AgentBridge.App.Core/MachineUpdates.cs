@@ -97,7 +97,7 @@ public sealed class MachineUpdateViewModel : Observable
     };
 
     bool Settled => State is { Installer: true, Phase: UpdatePhase.Idle };
-    public bool CanCheck => !busy && Settled;
+    public bool CanCheck => !busy && !held && Settled;
     public bool CanInstall => !busy && Settled && State?.Available is not null;
     public string InstallName => $"Install {State?.Available ?? "the update"} on {Name}";
     public string CheckName => $"Check {Name} for updates";
@@ -119,7 +119,17 @@ public sealed class MachineUpdateViewModel : Observable
     internal string? NowRequest => nowRequest;
     internal UpdateCommandResult? NowResult { get; private set; }
     internal UpdateState? Shown => State;
-    internal bool Checking => busy || State?.Phase == UpdatePhase.Checking;
+    internal bool Checking => busy || State?.Phase == UpdatePhase.Checking || CheckAsked;
+    internal bool NowInFlight => nowInFlight;
+    // Set while Update all machines runs (#8208): a check of its own could cut into a turn or its confirmation.
+    internal bool Held { get => held; set { if (held != value) { held = value; Raise(nameof(CanCheck)); } } }
+    bool held;
+    // A check the machine accepted, until it is seen to finish (#8208). The host answers with its last reported state before its
+    // app takes the ask, so that answer says nothing: the check ends with a newer checkedAt, a last naming it, or its request
+    // seen and then gone (v1-update.md), or with the connection.
+    (string Request, long Connection, DateTimeOffset? CheckedAt, bool Seen)? asked;
+    bool CheckAsked => asked is { } a && a.Connection == machine.Host.ConnectionNumber && machine.Host.Update is var s
+        && s?.Last?.Request != a.Request && s?.CheckedAt == a.CheckedAt && !(a.Seen && s?.Request != a.Request);
     bool NowAvailable => !retired && !busy && !machine.IsLocal && !machine.Offline
         && machine.Host.State == LinkState.Connected && machine.Host.Can(UpdateProtocol.Capability)
         && State is { CanUpdateNow: true, Available: not null };
@@ -181,7 +191,7 @@ public sealed class MachineUpdateViewModel : Observable
 
     internal void Retire() { retired = true; CancelNow(); }
 
-    public void Check() => _ = AskAsync(UpdateProtocol.Check);
+    public void Check() { if (!held) { _ = AskAsync(UpdateProtocol.Check); } }
     public void Install() => _ = AskAsync(UpdateProtocol.Install);
 
     public async Task InstallNowAsync(Func<MachineUpdateNowPrompt, Task<bool>> confirm)
@@ -252,6 +262,11 @@ public sealed class MachineUpdateViewModel : Observable
                 replyOf = before;
                 replyConnection = connection;
             }
+            if (op == UpdateProtocol.Check && result.Outcome == UpdateAck.Accepted && connection == machine.Host.ConnectionNumber)
+            {
+                asked = (command.Request!, connection, before?.CheckedAt, false);
+                asked = CheckAsked ? asked.Value with { Seen = machine.Host.Update?.Request == command.Request } : null;
+            }
             requestNote = result.Outcome == UpdateAck.Accepted && command.Now is not null && result.State is null or { Phase: UpdatePhase.Idle };
             note = result.Outcome == UpdateAck.Accepted ? requestNote ? "Update requested." : null
                 : command.Now is not null ? result.Outcome == UpdateAck.Confirm ? null : UpdateNowWords.NotUpdated(result.Code, result.RetryAt ?? State?.UpdateNowAt)
@@ -282,6 +297,7 @@ public sealed class MachineUpdateViewModel : Observable
     internal void Changed()
     {
         if (!NowCurrent) { Close(); }
+        if (asked is { } a) { asked = !CheckAsked ? null : a with { Seen = a.Seen || machine.Host.Update?.Request == a.Request }; }
         Raise(nameof(CanUpdateNow));
         Raise(nameof(Name));
         Raise(nameof(StatusText));
