@@ -1,0 +1,7 @@
+{"Order":12,"Args":[],"Code":null,"Text":"--injector","Usage":[
+  "  codex-clear-lab --injector EXE --case codex-clear-wrapped|codex-clear-short [--codex CMD] [--cwd DIR]",
+  "      Lab only (codex-clear-lab.yml on a hosted runner): starts Codex in a new 100x30 console, types the",
+  "      case's words without submitting, then presses Clear (agent-bridge-keys 4) up to 16 times. Passes",
+  "      when the box empties, every read was a start of the words and none reached CODEX_HOME. Never",
+  "      presses Enter. Never run it on a machine running the bridge."
+]}

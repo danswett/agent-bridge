@@ -23,3 +23,8 @@ rules:
       # No later step in the macOS job reads the stored token or uploads the checkout; apple/**
       # is outside this slice, so its workflow is left unchanged.
       - apple.yml:25
+  adhoc-packages:
+    ignore:
+      # The lab installs Codex at a pinned version (CODEX_VERSION) on a disposable hosted runner;
+      # the package is the thing under test and no repository lockfile holds it.
+      - codex-clear-lab.yml:52
