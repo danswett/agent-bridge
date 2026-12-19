@@ -52,6 +52,8 @@ public class SupervisorContractTests
     [InlineData("""{"v":"1"}""")]
     [InlineData("""[1]""")]
     [InlineData("""{"v":1,"hosts":7}""")]
+    [InlineData("""{"v":1,"nextAt":"not a time"}""")]
+    [InlineData("""{"v":1,"hosts":[{"profile":"a","startedAt":"2026-13-45"}]}""")]
     public void A_status_without_a_version_or_with_a_wrong_shape_is_none(string json) =>
         Assert.Null(SupervisorContract.ReadStatus(JsonDocument.Parse(json).RootElement));
 
