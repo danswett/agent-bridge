@@ -1139,6 +1139,8 @@ public sealed partial class ReplyService : ISessionReplier
                     log($"not typing a lane handoff into {name} {Short(session.Id)}: its input box changed between two looks (check={busy})");
                     return Done(Refused($"{name}'s input box changed while the host looked, so someone may be using it; nothing was reserved or typed") with { Refusal = ReplyRefusal.Busy });
                 }
+                // The look's wait can outlast the lane's screen evidence; refresh it so the fence judges the screen now.
+                await RefreshFenceAsync(refreshCurrent);
                 if (Fence() is { } moved) { return Done(Stale(moved)); }
                 // #6158: read geometry trims the batch and gates the summary; unlike Copilot's, a false never refuses the head.
                 limitHandoff?.Invoke(box.Fit(agent, rows));

@@ -1296,6 +1296,27 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Contains(logged, l => l.Contains("changed between two looks (check=typed)", StringComparison.Ordinal));
     }
 
+    // #8537 review (CCR r4987201999): the quiet look's wait and second read can outlast the lane's screen evidence, which the
+    // fence would then read as stale on every retry; the evidence is refreshed after the look, before the fence is checked.
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task A_lane_handoff_refreshes_its_screen_evidence_after_the_quiet_look(string id)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle(null);
+        var refreshed = clock.GetTimestamp();
+        var reserved = false;
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = "journal envelope q1 short",
+            RequireIdle = true, RequireEmptyBox = true,
+            RefreshStillCurrent = () => { refreshed = clock.GetTimestamp(); return Task.CompletedTask; },
+            StillCurrent = () => clock.GetElapsedTime(refreshed) < TimeSpan.FromMilliseconds(500),
+            HandoffText = () => { reserved = true; return "journal envelope q1 short"; } }, Peer);
+        Assert.True(reserved, $"{result.Outcome}: {result.Reason}");
+        Assert.NotEmpty(console.Plans);
+    }
+
     // #6158 F1: a Claude or Codex lane handoff reads the box's geometry too, so the batch trims to it and a summary can ride.
     [Theory]
     [InlineData(ClaudeId)]
