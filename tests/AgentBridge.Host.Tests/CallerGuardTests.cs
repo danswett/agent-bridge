@@ -111,6 +111,7 @@ public sealed class CallerGuardTests
     [InlineData(true, 1, @"C:\Windows\System32\OpenConsole.exe", @"C:\Windows\System32\svchost.exe")]
     [InlineData(true, 1, @"C:\Windows\System32\conhost.exe", @"C:\Windows\System32\svchost.exe")]
     [InlineData(true, 1, @"C:\Windows\System32\svchost.exe", "")]
+    [InlineData(true, 1, @"C:\Windows\System32\svchost.exe", "services")]
     [InlineData(true, 1, "", "")]
     [InlineData(false, 1, @"C:\Windows\System32\taskhostw.exe", "")]
     [InlineData(false, 1, @"C:\Windows\System32\taskeng.exe", "")]
@@ -118,6 +119,7 @@ public sealed class CallerGuardTests
     [InlineData(false, 1, @"C:\Windows\System32\services.exe", "")]
     [InlineData(true, 1, @"C:\Windows\System32\OpenSSH\sshd.exe", @"C:\Windows\System32\services.exe")]
     [InlineData(true, 0, @"C:\Windows\System32\OpenSSH\sshd.exe", @"C:\Windows\System32\services.exe")]
+    [InlineData(false, -1, @"C:\Windows\System32\OpenSSH\sshd.exe", @"C:\Windows\System32\services.exe")]
     [InlineData(false, 1, @"C:\Windows\System32\wscript.exe", "scheduler")]
     [InlineData(false, 0, @"C:\Windows\explorer.exe", "")]
     [InlineData(false, -1, @"C:\Windows\explorer.exe", "")]
@@ -129,6 +131,8 @@ public sealed class CallerGuardTests
         List<PeerProcess> chain = [P(30, host, 9), P(25, @"C:\Program Files\PowerShell\7\pwsh.exe", 5), P(24, @"C:\Windows\System32\cmd.exe", 4)];
         if (above.Length > 0) { chain.Add(P(above.EndsWith("svchost.exe") ? 6 : 20, above, 3)); }
         if (top == "scheduler") { chain.Add(P(7, @"C:\Windows\System32\svchost.exe", 1)); }
+        // A whole chain: a svchost that is not the Task Scheduler (DcomLaunch, say) sits under services.exe and wininit.exe.
+        else if (top == "services") { chain.Add(P(8, @"C:\Windows\System32\services.exe", 1)); chain.Add(P(2, @"C:\Windows\System32\wininit.exe", 0)); }
         else if (top.Length > 0) { chain.Add(P(8, top, 1)); }
 
         var caller = guard.Classify(chain);

@@ -152,13 +152,17 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
             if (file is null) { continue; }
             if (PersonSide.Contains(file)) { launcher = process; break; }
             if (Unattended.Contains(file)) { why = $"started by {file}, pid {process.Id}"; break; }
-            if (tasks is { } pid && process.Id == pid && file.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase))
-            { why = $"started by the Task Scheduler, pid {pid}"; break; }
+            // Any svchost ends the walk: only the Task Scheduler's is nobody; above every svchost sit services and wininit.
+            if (file.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                if (tasks is { } pid && process.Id == pid) { why = $"started by the Task Scheduler, pid {pid}"; }
+                break;
+            }
         }
-        if (launcher is not null && string.Equals(AgentAncestry.FileName(launcher.Image), "sshd.exe", StringComparison.OrdinalIgnoreCase)) { return null; }
-        // Session 0 has no desktop. A caller whose session cannot be read has most likely gone.
+        // Session 0 has no desktop. A caller whose session cannot be read has most likely gone, ssh or not.
         if (sessionOf(chain[0].Id) is not { } session) { return "its session could not be read"; }
-        if (session == 0) { return "session 0"; }
+        var ssh = launcher is not null && string.Equals(AgentAncestry.FileName(launcher.Image), "sshd.exe", StringComparison.OrdinalIgnoreCase);
+        if (session == 0 && !ssh) { return "session 0"; }
         return why;
     }
 
