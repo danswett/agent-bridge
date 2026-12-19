@@ -6,8 +6,8 @@ offline cache and pending-edit queue; collapse stays per device. Sync stays off 
 enforcement and the [account key](account-key.md) activation prerequisites. What roams is in
 [session-order-roaming.md](../design/session-order-roaming.md) §§2-5 and §9; this file is the byte
 level. The relay's store for these records is slice S3 (#3044), the epoch key and its wrap are K1
-([account-key.md](account-key.md)), and sealing and opening them in code is K2. **This slice holds no relay
-code and no key code.** The worked examples are [vectors/order-records.json](vectors/order-records.json).
+([account-key.md](account-key.md)), and sealing and opening them in code is K2. This file defines only the
+bytes; the relay, key and seal code live in those slices. The worked examples are [vectors/order-records.json](vectors/order-records.json).
 
 The relay sees ciphertext, a size, a version and a time, nothing else. Hosts never hold the key.
 

@@ -238,6 +238,7 @@ private func peer(_ relay: Relay) async throws -> (order: SessionOrder, roam: Or
     let floors = kept[floorsName].map { String(decoding: $0, as: UTF8.self) } ?? ""
     #expect(floors.contains("\"next\":\""), "the PWA's floors, counters as text")
     #expect(device(SessionOrder(), keys: keys, prefs: prefs, timers: Timers()).enabled, "kept for the next start")
+    await keys.put(Data([1]), name: AccountKeyP1.storeName(account))
 
     try await roam.setEnabled(false)
     #expect(roam.state == .off && prefs.string(forKey: OrderRoaming.switchKey(account)) == "off")

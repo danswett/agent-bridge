@@ -224,8 +224,10 @@ public final class OrderRoaming {
     }
 
     /// The floors stay: they never decrease (account-key.md §3.1), so a key wrapped back later continues them.
+    /// Also deletes a key kept under AccountKeyP1's own name, as it was before the PWA's name was used.
     private func forget(_ account: String) async throws {
         try await keys.delete(Self.storeName("keyring", account))
+        try await keys.delete(AccountKeyP1.storeName(account))
     }
 
     private struct FloorsUnreadable: Error {}
