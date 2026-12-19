@@ -4,20 +4,22 @@ import assert from 'node:assert/strict';
 import { Coalesced, idleFill } from '../../js/ui/draw-pace.js';
 
 function clock() {
-  const c = { now: 0, timers: [], frames: [] };
-  c.later = (fn, ms) => { c.timers.push({ fn, at: c.now + ms }); };
-  c.frame = (fn) => { c.frames.push(fn); };
+  const c = { now: 0, timers: [], frames: [], ids: 0 };
+  c.later = (fn, ms) => { const id = ++c.ids; c.timers.push({ fn, at: c.now + ms, id }); return id; };
+  c.clearLater = (id) => { c.timers = c.timers.filter((t) => t.id !== id); };
+  c.frame = (fn) => { const id = ++c.ids; c.frames.push({ fn, id }); return id; };
+  c.clearFrame = (id) => { c.frames = c.frames.filter((f) => f.id !== id); };
   c.advance = (ms) => {
     c.now += ms;
     for (const t of c.timers.filter((x) => x.at <= c.now)) { c.timers.splice(c.timers.indexOf(t), 1); t.fn(); }
   };
-  c.paint = () => { for (const fn of c.frames.splice(0)) { fn(); } };
+  c.paint = () => { for (const f of c.frames.splice(0)) { f.fn(); } };
   return c;
 }
 
 function paced(c, gap = 150) {
   const drawn = [];
-  const pace = new Coalesced((v) => drawn.push([c.now, v]), { gap, now: () => c.now, later: c.later, frame: c.frame });
+  const pace = new Coalesced((v) => drawn.push([c.now, v]), { gap, now: () => c.now, later: c.later, frame: c.frame, clearLater: c.clearLater, clearFrame: c.clearFrame });
   return { pace, drawn };
 }
 
@@ -79,6 +81,38 @@ test('flush draws now, the waiting draw is dropped, and the next change is not h
   c.advance(200);
   c.paint();
   assert.deepEqual(drawn, [[0, 'a'], [0, 'b'], [10, 'd']], 'the draw dropped by the flush stays dropped');
+});
+
+test('cancel clears a waiting timer or frame, so a removed card is not drawn again', () => {
+  for (const at of ['timer', 'frame']) {
+    const c = clock();
+    const { pace, drawn } = paced(c);
+    pace.set('a');
+    c.advance(10);
+    pace.set('b');
+    if (at === 'frame') { c.advance(140); }
+    pace.cancel();
+    assert.deepEqual([c.timers.length, c.frames.length], [0, 0], `the ${at} is cleared`);
+    c.advance(500);
+    c.paint();
+    assert.deepEqual(drawn, [[0, 'a']], `nothing drawn after a cancel while the ${at} waits`);
+    pace.set('c');
+    assert.deepEqual(drawn, [[0, 'a']], 'a cancelled pace draws nothing more');
+  }
+});
+
+test('a gap that is not a finite, non-negative number is refused, never scheduled', () => {
+  for (const gap of [NaN, -1, Infinity, '150', null]) {
+    const c = clock();
+    assert.throws(() => paced(c, gap), RangeError, String(gap));
+  }
+});
+
+test('a session card cancels its paced reply when it is disposed', async () => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../../js/ui/session-card.js', import.meta.url), 'utf8');
+  const dispose = source.match(/\n {2}dispose\(\) \{[\s\S]*?\r?\n {2}\}\r?\n/)?.[0] ?? '';
+  assert.match(dispose, /this\.#response\.cancel\(\)/);
 });
 
 test('filling earlier reads no layout on the drawing path, only when idle', () => {
