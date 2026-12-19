@@ -372,9 +372,10 @@ jobs:
     # After each judgement, passed or failed: its statuses stand either way and each candidate is read afresh. Never after
     # a skipped one, but for one event: the checkpoint the carry job below has just carried to a merge commit (a status
     # whose target_url says carried-from), which is when the next candidate can merge. That event judges nothing, so it
-    # waits in no queue. !cancelled(), not always(): cancelling is safe (GitHub's merge is atomic; the next run reads again).
+    # waits in no queue. always(), as evaluate: cancellation re-evaluates a running job's if, and the refresh (D6) closes and
+    # then reopens a pull request, which a superseding event must not cut in half (review, Dec 19). A merge is atomic either way.
     if: >-
-      !cancelled() && vars.MERGE_STEP == 'on' && vars.AUTO_ARM_ENABLED == 'true'
+      always() && vars.MERGE_STEP == 'on' && vars.AUTO_ARM_ENABLED == 'true'
       && (needs.evaluate.result == 'success' || needs.evaluate.result == 'failure'
       || github.event_name == 'status' && github.event.context == 'merge-rule-generation' && contains(github.event.target_url, 'carried-from='))
     # Its one merge, for the carry job, which trusts none of it.

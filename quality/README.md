@@ -2040,13 +2040,16 @@ A green run says nothing about a main it never saw.
   (its stale line, above) is closed and reopened so CI runs on a new merge with current main, with one comment saying why, when
   `FRESHNESS_REFRESH` is `on`; otherwise merge-step logs `#<n> would refresh at <head>: ...`. It never refreshes a draft, one from
   another repository, one another open pull request is based on, one that conflicts with main (`DIRTY`: GitHub runs no CI on it, so
-  a refresh would only repeat), one whose CI is queued or running, or one whose suites it can't
-  all read; anything it can't read is no refresh, logged `#<n> not refreshed at <head>: <why>`. At most `FRESHNESS_REFRESH_MAX`
+  a refresh would only repeat), one whose CI is queued or running, one it refreshed at the same head less than
+  `FRESHNESS_MAX_AGE_HOURS` ago (its comment's head marker: a reopen that starts no CI run is not closed again each run), or one
+  whose suites it can't all read; anything it can't read is no refresh, logged `#<n> not refreshed at <head>: <why>`. At most `FRESHNESS_REFRESH_MAX`
   (default 2; a value that isn't a count refreshes none) a run, oldest first. Just before the close it reads the pull request again and
   judges it again: arm-check must still refuse it only as stale at the same head, and the guards and the stack-base read must
   still pass, so a push, CI run, hold or failed receipt since the snapshot is not closed; GitHub's close takes no expected head, so a push
-  in the moment between that read and the close is the residual. One closed and not reopened is an `::error::` and a
-  summary line: reopen it by hand. Turn it on after `FRESHNESS_RULE=on` and `MERGE_STEP=on`; to stop, set it to `off`.
+  in the moment between that read and the close is the residual. Its comment is posted between the close and the reopen, and the
+  merge job runs on through a superseding run's cancellation (`always()`), so a refresh is not cut in half. One GitHub won't
+  reopen is an `::error::` and a summary line; one left closed by a lost runner has only its comment, which says to reopen it by hand.
+  Turn it on after `FRESHNESS_RULE=on` and `MERGE_STEP=on`; to stop, set it to `off`.
   By hand, as before: close and reopen it (never one another open pull request is based on), then re-arm with
   `gh pr merge --auto --squash --match-head-commit <head>`. A re-run does not help: it tests the old merge commit again.
 Neither freshness nor CI/review carry-over releases a held phase or admits a PR.

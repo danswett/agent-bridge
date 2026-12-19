@@ -155,7 +155,7 @@ static class MergeStepCommand
             var stale = StaleOnly(said);
             if (!stale.Success) return true;
             var head = stale.Groups[1].Value;
-            var why = Unsafe(pull, head) ?? (refreshed >= limit ? $"this run has refreshed its limit of {limit}" : null) ?? Stacked(pull);
+            var why = Unsafe(pull, head) ?? (refreshed >= limit ? $"this run has refreshed its limit of {limit}" : null) ?? Stacked(pull) ?? Recent(pr, head);
             if (why is not null)
             {
                 output.WriteLine($"#{pr} not refreshed at {head}: {why}");
@@ -189,6 +189,9 @@ static class MergeStepCommand
                 output.WriteLine($"::warning::#{pr} not refreshed at {head}: GitHub refused to close it");
                 return false;
             }
+            // The comment, with its head marker, is posted while it is closed: Recent reads the marker, and one left closed says so.
+            if (Gh("api", $"repos/{repository}/issues/{pr}/comments", "-f", $"body=Closed and reopened by the merge step so CI runs again on today's main: {reason}. Nothing is needed from you, unless it is still closed: then reopen it. {Marker(head)}").Exit != 0)
+                output.WriteLine($"::warning::#{pr} refreshed, but its comment could not be posted");
             if (Gh("api", "-X", "PATCH", endpoint, "-f", "state=open").Exit != 0)
             {
                 output.WriteLine($"::error::#{pr} was closed to refresh its CI and could not be reopened: reopen it by hand");
@@ -197,9 +200,23 @@ static class MergeStepCommand
             }
             output.WriteLine($"#{pr} refreshed at {head}: {reason}");
             Summary($"- #{pr} refreshed at {head}: {reason}\n");
-            if (Gh("api", $"repos/{repository}/issues/{pr}/comments", "-f", $"body=Closed and reopened by the merge step so CI runs again on today's main: {reason}. Nothing is needed from you.").Exit != 0)
-                output.WriteLine($"::warning::#{pr} refreshed, but its comment could not be posted");
             return true;
+        }
+
+        static string Marker(string head) => $"<!-- merge-step-refresh head={head} -->";
+
+        // Review, Dec 19 (thread on e6ff20ca): a reopen that starts no CI run leaves the old suites stale, so every run would
+        // close and reopen it again. D6 is once a head a freshness window: a bot's marker for this head younger than the bound
+        // is no refresh. Only a bot (an App) posts as one, and a forged marker could only prevent a refresh.
+        string? Recent(string pr, string head)
+        {
+            var marks = Gh("api", "--paginate", $"repos/{repository}/issues/{pr}/comments?per_page=100", "--jq",
+                $".[] | select(.user.type == \"Bot\" and (.body | contains(\"{Marker(head)}\"))) | .created_at");
+            var ages = marks.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(t => DateTimeOffset.TryParse(t, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) ? (DateTimeOffset.UtcNow - at).TotalHours : (double?)null).ToList();
+            return marks.Exit != 0 || ages.Any(a => a is null) ? "whether it was refreshed at this head is unreadable"
+                : ages.Count > 0 && ages.Min() < maxAge ? string.Create(CultureInfo.InvariantCulture, $"it was refreshed at this head {ages.Min():0.0} h ago (once a head every {maxAge:0.#} h)")
+                : null;
         }
 
         // Why the pull request as read may be a stack base, or null when no open pull request is based on its branch.

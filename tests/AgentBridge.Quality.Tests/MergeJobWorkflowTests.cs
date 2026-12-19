@@ -176,7 +176,8 @@ public sealed class MergeJobWorkflowTests
     [InlineData("ON", "true", "failure", false, true)]
     [InlineData("on", "true", "skipped", false, false)]
     [InlineData("on", "true", "cancelled", false, false)]
-    [InlineData("on", "true", "success", true, false)]
+    // A superseding event cancels the run; the merge job still runs (always(), as evaluate), so a refresh is never cut in half.
+    [InlineData("on", "true", "success", true, true)]
     [InlineData("on", null, "success", false, false)]
     [InlineData(null, "true", "success", false, false)]
     [InlineData("off", "true", "success", false, false)]
