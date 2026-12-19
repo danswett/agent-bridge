@@ -535,6 +535,89 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(new[] { connected, broken }.Order(), headless.Suspended().Select(s => s.Key).Order());
     }
 
+    async Task<Guid> Named(HeadlessLauncher headless)
+    {
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        return key;
+    }
+
+    // #8439 part 2: one keeper on an older release, between turns, is suspended, asked to end and resumed alone; a keeper in a turn and one
+    // on this host's release are left as they are.
+    [Fact]
+    public async Task A_refresh_ends_one_older_keeper_between_turns_and_resumes_only_it()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (idle, busy, current) = (await Named(headless), await Named(headless), await Named(headless));
+        var (idleChannel, busyChannel, currentChannel) = (new KeeperChannelsTests.Chan(), new KeeperChannelsTests.Chan(), new KeeperChannelsTests.Chan());
+        headless.Channels.Registered(idle, idleChannel, "1.0.0");
+        headless.Channels.Registered(busy, busyChannel, "1.0.0");
+        headless.Channels.Registered(current, currentChannel, "1.0.1");
+        headless.Channels.Report(busyChannel, KeeperChannelsTests.Turn(busy, "acp-turn-1"), DateTimeOffset.UtcNow);
+        var resumed = new List<Guid>();
+
+        Assert.Equal(idle, await headless.RefreshAsync("1.0.1", (key, _) => { resumed.Add(key); return Task.CompletedTask; }, CancellationToken.None));
+        Assert.Equal([idle], resumed);
+        Assert.Equal(["keeper.end"], idleChannel.Sent);
+        Assert.Empty(busyChannel.Sent);
+        Assert.Empty(currentChannel.Sent);
+        Assert.Equal((true, true, true), (Store()!.Launch(idle)!.Suspended, Store()!.Launch(busy)!.Registered, Store()!.Launch(current)!.Registered));
+    }
+
+    // A keeper never between turns past NeverIdleAfter is reported once and never ended (Eng, #8439: nothing ends an open turn until #8600).
+    [Fact]
+    public async Task A_keeper_never_between_turns_is_reported_once_and_never_ended()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = DateTimeOffset.UtcNow;
+        var lines = new List<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now, log: lines.Add)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        var busy = await Named(headless);
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(busy, channel, "1.0.0");
+        async Task Look()
+        {
+            headless.Channels.Report(channel, KeeperChannelsTests.Turn(busy, "acp-turn-1"), now);
+            Assert.Null(await headless.RefreshAsync("1.0.1", (_, _) => throw new InvalidOperationException("resumed"), CancellationToken.None));
+        }
+
+        await Look();
+        now += HeadlessLauncher.NeverIdleAfter - TimeSpan.FromSeconds(1);
+        await Look();
+        Assert.DoesNotContain(lines, l => l.Contains("has not been between turns", StringComparison.Ordinal));
+        now += TimeSpan.FromSeconds(2);
+        await Look();
+        now += TimeSpan.FromMinutes(5);
+        await Look();
+        Assert.Single(lines, l => l.Contains($"launch {busy:D} on release 1.0.0 has not been between turns", StringComparison.Ordinal));
+        Assert.Empty(channel.Sent);
+        Assert.True(Store()!.Launch(busy)!.Registered);
+    }
+
+    // One refresh at a time per host, and never beside an update's suspension: an update asked meanwhile waits (null, as for a busy session).
+    [Fact]
+    public async Task An_update_waits_while_a_refresh_is_resuming()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var key = await Named(headless);
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan(), "1.0.0");
+        var resuming = new TaskCompletionSource();
+        var refresh = headless.RefreshAsync("1.0.1", (_, _) => resuming.Task, CancellationToken.None);
+
+        Assert.Null(await headless.SuspendForUpdateAsync());
+        Assert.Null(await headless.RefreshAsync("1.0.1", (_, _) => throw new InvalidOperationException("twice"), CancellationToken.None));
+        resuming.SetResult();
+        Assert.Equal(key, await refresh);
+        Assert.NotNull(await headless.SuspendForUpdateAsync());
+    }
+
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
     // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
     [Fact]

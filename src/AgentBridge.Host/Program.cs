@@ -1482,6 +1482,23 @@ async Task<int> ServeAsync(HostHandover handover)
         return null;
     };
     lanePump?.Start();
+    // #8439 part 2: a keeper on an older release than this host's is refreshed at idle, one at a time (HeadlessLauncher.RefreshAsync).
+    if (local is not null)
+    {
+        _ = Task.Run(async () =>
+        {
+            while (!stop.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(TimeSpan.FromMinutes(1), stop.Token);
+                    await headless.RefreshAsync(hostVersion, launcher.ResumeRefreshedAsync, stop.Token);
+                }
+                catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
+                catch (Exception e) when (e is not OutOfMemoryException) { Log($"[keeper-release] a keeper refresh stopped: {e.GetType().Name}"); }
+            }
+        });
+    }
     // The try covers the loop below; its body is left at its old indent so this stays a small diff.
     try
     {

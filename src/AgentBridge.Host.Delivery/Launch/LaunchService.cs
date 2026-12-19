@@ -1378,6 +1378,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: resuming suspended sessions stopped: {e.GetType().Name}"); }
     }
 
+    // #8439 part 2: the one launch whose keeper a refresh suspended, resumed as an update's is (its account and credential made again).
+    public async Task ResumeRefreshedAsync(Guid key, CancellationToken ct)
+    {
+        if (options.Headless is not { } headless || headless.Suspended().FirstOrDefault(s => s.Key == key) is not { } s) { return; }
+        await ResumeOneAsync(headless, s, "to refresh its keeper's release", ct);
+    }
+
     // The HA reply address a launched agent is given, when that path is on.
     Uri? ReplyUrl() => options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null;
 
