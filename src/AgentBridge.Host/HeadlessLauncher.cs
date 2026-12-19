@@ -430,13 +430,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         try
         {
-            if (!Directory.Exists(root)) { return found; }
+            // Listed, not probed with Exists: Exists answers false for a folder or file it cannot read, which would read as none suspended.
             foreach (var store in Directory.GetDirectories(root).Where(d => InboxStore.IsStoreFolder(Path.GetFileName(d))))
             {
-                if (Path.Combine(store, "inbox.db") is var file && File.Exists(file)) { found.UnionWith(InboxStore.SuspendedSessions(file)); }
+                foreach (var file in Directory.EnumerateFiles(store, "inbox.db")) { found.UnionWith(InboxStore.SuspendedSessions(file)); }
             }
             return found;
         }
+        catch (DirectoryNotFoundException) when (!Directory.Exists(root)) { return found; }
         catch (Exception e)
         {
             log($"headless: suspended sessions unreadable ({e.GetType().Name})");
