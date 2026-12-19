@@ -101,6 +101,48 @@ public sealed class UpdateSwitchNoticeTests : IDisposable
     }
 
     [Fact]
+    public void A_release_already_told_is_not_told_again_after_another_one_fails()
+    {
+        using (var notice = Notice())
+        {
+            var updates = Updates(notice);
+            using var app = new AppChannel();
+            updates.Report(app, Failed("host-start", "the host exited at start", to: "0.3.0"));
+            updates.Report(app, Failed("host-start", "the host exited at start", to: "0.4.0"));
+            updates.Report(app, Failed("host-start", "the host exited at start", to: "0.3.0"));
+        }
+        using var again = Notice();
+        using var app2 = new AppChannel();
+        Updates(again).Report(app2, Failed("host-start", "the host exited at start", to: "0.3.0"));
+        time.Advance(TimeSpan.FromHours(3));
+
+        Assert.Equal(["0.3.0", "0.4.0"], notices.Sent.Select(s => s.Body.Split(' ')[5].TrimEnd('.')));
+    }
+
+    [Fact]
+    public void A_notice_whose_sending_cannot_be_recorded_is_not_sent_until_it_can_be()
+    {
+        var record = Path.Combine(folder, UpdateSwitchNotice.FileName);
+        Directory.CreateDirectory(record);
+        using (var notice = Notice())
+        {
+            using var app = new AppChannel();
+            Updates(notice).Report(app, Failed("host-start", "the host exited at start", to: "0.3.0"));
+            time.Advance(TimeSpan.FromHours(3));
+            Assert.Empty(notices.Sent);
+        }
+        Directory.Delete(record);
+
+        for (var start = 0; start < 2; start++)
+        {
+            using var again = Notice();
+            using var app = new AppChannel();
+            Updates(again).Report(app, Failed("host-start", "the host exited at start", to: "0.3.0"));
+        }
+        Assert.Contains("0.3.0", Assert.Single(notices.Sent).Body);
+    }
+
+    [Fact]
     public void A_failure_from_long_ago_that_the_app_reports_again_says_nothing()
     {
         time.Advance(TimeSpan.FromDays(2));

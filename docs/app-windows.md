@@ -1411,7 +1411,8 @@ controls consume that same contract; this extraction does not disable or remove 
   also told once to the person's other devices, as a quiet machine notice from the host (#8418):
   at once for `host-start`, whose release is not tried again, and after 75 minutes for
   `restarting`, unless the app's own retries bring the release up first. Each release is told at
-  most once per machine (`update-switch-notice.json` in the host's profile). A
+  most once per machine (`update-switch-notice.json` in the host's profile lists the releases
+  told, and is written before the notice is sent: one that can't be written is not sent). A
   press the app comes to more than ten minutes after it was made has lapsed at the host and is
   refused, not carried out late. The presses being carried
   out are kept too (`updateInstallAsked`, `updateCheckAsked`): one left unfinished when the app

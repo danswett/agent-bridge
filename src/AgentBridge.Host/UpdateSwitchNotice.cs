@@ -26,10 +26,15 @@ public sealed class UpdateSwitchNotice : IDisposable
     readonly Action<string> log;
     readonly TimeProvider time;
     readonly object gate = new();
-    Record? record;
+    Journal journal = Empty;
     ITimer? timer;
 
-    sealed record Record(string Release, string Reason, DateTimeOffset Due, bool Sent);
+    // Pending: the notice held or due. Told: each release already said on this machine (newest last,
+    // ToldMax of them), kept apart from Pending so a later release never makes it forget an earlier one.
+    sealed record Pending(string Release, string Reason, DateTimeOffset Due);
+    sealed record Journal(Pending? Pending, string[] Told);
+    static readonly Journal Empty = new(null, []);
+    const int ToldMax = 50;
 
     public UpdateSwitchNotice(string folder, IManageNotices notices, string machineName, Action<string>? log = null, TimeProvider? time = null)
     {
@@ -38,7 +43,11 @@ public sealed class UpdateSwitchNotice : IDisposable
         this.machineName = machineName;
         this.log = log ?? (_ => { });
         this.time = time ?? TimeProvider.System;
-        try { record = File.Exists(path) ? JsonSerializer.Deserialize<Record>(File.ReadAllText(path)) : null; }
+        try
+        {
+            var read = File.Exists(path) ? JsonSerializer.Deserialize<Journal>(File.ReadAllText(path)) : null;
+            journal = read is null ? Empty : read with { Told = read.Told ?? [] };
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
         {
             this.log($"update: the switch notice record could not be read ({e.GetType().Name}); starting afresh");
@@ -50,10 +59,11 @@ public sealed class UpdateSwitchNotice : IDisposable
     {
         lock (gate)
         {
-            if (record is { Sent: false } held && (state.Last?.Outcome == UpdateOutcome.Updated || Same(state.Current, held.Release)))
+            if (journal.Pending is { } held && (state.Last?.Outcome == UpdateOutcome.Updated || Same(state.Current, held.Release)))
             {
                 log($"update: {held.Release} came up; nothing to tell the other devices");
-                Save(null);
+                Save(journal with { Pending = null });
+                Schedule();
                 return;
             }
             if (state.Last is not { Outcome: UpdateOutcome.Failed, Step: "restarting" or "host-start" } last) { return; }
@@ -61,11 +71,11 @@ public sealed class UpdateSwitchNotice : IDisposable
             // knew to say it) is old news.
             if (last.At < time.GetUtcNow() - Stale) { return; }
             var release = last.To is { Length: > 0 } to && !Same(to, state.Current) ? to : state.Available ?? "a new release";
-            if (record is { } known && Same(known.Release, release)) { return; }
+            if (journal.Told.Any(t => Same(t, release)) || journal.Pending is { } known && Same(known.Release, release)) { return; }
             var reason = last.Reason is { Length: > 0 } r ? r : "no reason given";
             if (reason.Length > ReasonMax) { reason = reason[..ReasonMax] + "…"; }
             var due = last.Step == "host-start" ? time.GetUtcNow() : last.At + RetryGrace;
-            Save(new Record(release, reason, due, false));
+            Save(journal with { Pending = new Pending(release, reason, due) });
             Schedule();
         }
     }
@@ -78,18 +88,26 @@ public sealed class UpdateSwitchNotice : IDisposable
     {
         timer?.Dispose();
         timer = null;
-        if (record is not { Sent: false } held) { return; }
+        if (journal.Pending is not { } held) { return; }
         var wait = held.Due - time.GetUtcNow();
         if (wait <= TimeSpan.Zero) { Send(); return; }
-        timer = time.CreateTimer(_ => { lock (gate) { if (record is { Sent: false } r && r.Due <= time.GetUtcNow()) { Send(); } } },
+        timer = time.CreateTimer(_ => { lock (gate) { if (journal.Pending is { } p && p.Due <= time.GetUtcNow()) { Send(); } } },
             null, wait, Timeout.InfiniteTimeSpan);
     }
 
-    // Under gate. Recorded as said before it is sent: a crash between says it never rather than twice.
+    // Under gate. Recorded as told, on disk, before it is sent: a crash between says it never rather
+    // than twice, and one that can't be recorded isn't sent (held in memory only, so the next start,
+    // reading the app's report again, tries again).
     void Send()
     {
-        var held = record!;
-        Save(held with { Sent = true });
+        var before = journal;
+        var held = before.Pending!;
+        if (!Save(new Journal(null, [.. before.Told.Append(held.Release).TakeLast(ToldMax)])))
+        {
+            journal = before;
+            log($"update: the other devices were not told the switch to {held.Release} didn't take: it could not be recorded as told");
+            return;
+        }
         log($"update: telling the other devices the switch to {held.Release} didn't take");
         var body = $"{machineName} could not switch to {held.Release}. The update failed: {Sentence(held.Reason)}";
         _ = notices.Notify("", machineName, body).ContinueWith(t => log($"update: the switch notice was not sent ({t.Exception!.InnerException?.GetType().Name})"),
@@ -98,17 +116,20 @@ public sealed class UpdateSwitchNotice : IDisposable
 
     static string Sentence(string s) => ".!?…".Contains(s[^1]) ? s : s + ".";
 
-    void Save(Record? next)
+    // Memory follows every change; whether it reached the disk is returned, and only sending depends on it.
+    bool Save(Journal next)
     {
-        record = next;
+        journal = next;
         try
         {
-            if (next is null) { File.Delete(path); }
+            if (next is { Pending: null, Told: [] }) { File.Delete(path); }
             else { DurableText.Replace(path + ".tmp", path, JsonSerializer.Serialize(next)); }
+            return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
             log($"update: the switch notice record could not be saved ({e.GetType().Name})");
+            return false;
         }
     }
 
