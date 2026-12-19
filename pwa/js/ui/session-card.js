@@ -1583,6 +1583,7 @@ export class SessionCard {
     this.delegates.dispose();
     this.turns.dispose();
     this.#follow.dispose();
+    this.#response.cancel();
     this.#messageTimes.stop();
     this.detail.dispose();
     this.#moves?.stop();

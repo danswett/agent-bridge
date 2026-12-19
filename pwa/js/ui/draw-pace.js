@@ -4,43 +4,70 @@
 // Draws a value at most once per `gap` ms: a change after a quiet spell is drawn at once, and changes
 // inside the gap are drawn once, with the latest value, on the first frame after it ends.
 export class Coalesced {
-  #draw; #gap; #now; #later; #frame;
+  #draw; #gap; #now; #later; #frame; #clearLater; #clearFrame;
   #last = -Infinity;
   #value;
   #drawn;
   #waiting = false;
   #generation = 0;
+  #timer = null;
+  #frameId = null;
+  #cancelled = false;
 
-  constructor(draw, { gap = 150, now = () => performance.now(), later = (fn, ms) => setTimeout(fn, ms), frame = (fn) => requestAnimationFrame(fn) } = {}) {
+  constructor(draw, {
+    gap = 150, now = () => performance.now(), later = (fn, ms) => setTimeout(fn, ms), frame = (fn) => requestAnimationFrame(fn),
+    clearLater = (id) => clearTimeout(id), clearFrame = (id) => cancelAnimationFrame(id),
+  } = {}) {
+    if (typeof gap !== 'number' || !Number.isFinite(gap) || gap < 0) { throw new RangeError(`draw gap must be a finite, non-negative number: ${gap}`); }
     this.#draw = draw;
     this.#gap = gap;
     this.#now = now;
     this.#later = later;
     this.#frame = frame;
+    this.#clearLater = clearLater;
+    this.#clearFrame = clearFrame;
   }
 
   set(value) {
+    if (this.#cancelled) { return; }
     this.#value = value;
     if (this.#waiting || value === this.#drawn) { return; }
     const wait = this.#last + this.#gap - this.#now();
     if (wait <= 0) { this.#run(); return; }
     this.#waiting = true;
     const generation = this.#generation;
-    this.#later(() => this.#frame(() => {
-      if (generation !== this.#generation) { return; }
-      this.#waiting = false;
-      this.#run();
-    }), wait);
+    this.#timer = this.#later(() => {
+      this.#timer = null;
+      this.#frameId = this.#frame(() => {
+        this.#frameId = null;
+        if (generation !== this.#generation) { return; }
+        this.#waiting = false;
+        this.#run();
+      });
+    }, wait);
   }
 
   // Drawn now (for example the view just shown); a draw still waiting is dropped. A one-off, it
   // does not hold back the next change.
   flush(value) {
+    if (this.#cancelled) { return; }
+    this.#drop();
     this.#value = value;
-    this.#generation++;
-    this.#waiting = false;
     this.#drawn = value;
     this.#draw(value);
+  }
+
+  // The card is gone: a draw still waiting is cleared, and nothing is drawn again.
+  cancel() {
+    this.#cancelled = true;
+    this.#drop();
+  }
+
+  #drop() {
+    this.#generation++;
+    this.#waiting = false;
+    if (this.#timer !== null) { this.#clearLater(this.#timer); this.#timer = null; }
+    if (this.#frameId !== null) { this.#clearFrame(this.#frameId); this.#frameId = null; }
   }
 
   #run() {
