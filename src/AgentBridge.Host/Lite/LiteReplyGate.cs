@@ -161,8 +161,10 @@ public static class LiteComposition
                 Seen = t => source.CaptureStopSafety()?.Sessions.FirstOrDefault(e => e.Session.Id == t.Session) is { TranscriptRead: true, Process: { StartedAt: { } at } p, Session: { Activity: { } a } s }
                     && p.Id == t.Pid && at.UtcTicks == t.StartedAt ? (a.UserMessage, Consumed(s, a.Turn is { } turn && turns.TryGetValue(t.Session, out var before) && turn != before)) : null,
                 Time = time, Current = adverts.Incarnation, Log = log,
+                Inherit = e => queue.TryLoad(e.Id) is { } item && item.Process.StartedAt is { } was && source.ProcessOf(item.Target) is { Id: > 0, StartedAt: { } at } live &&
+                    live != item.Process && was <= at ? recovery(item with { Process = live }) : null,
             };
-            opened(new MailboxReader(store, journal, queue, item => Writable() && delivery.Readable(item.Request, () => recovery(item).Current()), () => source.Snapshot()
+            opened(new MailboxReader(store, journal, queue, item => Writable() && delivery.Readable(item, () => recovery(item).Current()), () => source.Snapshot()
                 .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log));
             delivery.Sweep = store.StartSweep(); // the lane drains it before it closes the journal
             return delivery;

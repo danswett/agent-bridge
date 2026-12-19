@@ -188,6 +188,39 @@ public sealed partial class MailboxActivationTests
         Assert.False(reader.Authorized(owned));
     }
 
+    // QL R11b, #6760: the production fences pin the incarnation that filed a message, so a resume's next judgement dropped its
+    // unread reliable mail as revoked. It is the newer incarnation's, judged on that one; mail with a TTL still goes.
+    [WindowsTheory("mailbox reader composition uses Windows process attribution")]
+    [InlineData("urgent")]
+    [InlineData("normal")]
+    [InlineData("fyi")]
+    public async Task A_resumed_session_keeps_its_unread_reliable_mail_on_the_production_fences(string priority)
+    {
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(Path.Combine(folder, "config.json"), """{"messageDelivery":{"mailbox":"all"}}""");
+        var deliveryGate = new DeliveryGate(time);
+        var launcher = new LaunchService(deliveryGate, source, null!, console, null!, null!, null!,
+            new LaunchServiceOptions { CopilotHome = folder, ClaudeHome = folder, CodexHome = folder });
+        using var key = P256KeyPair.Generate();
+        var lite = LiteComposition.Create(source, typed, console, () => new() { LaneDelivery = true }, () => true,
+            () => "account", launcher, folder, key, logs.Add, gate: deliveryGate);
+        using var lane = lite.Composition!;
+        await using var pump = lite.Pump!;
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { }, time: time);
+        var mailbox = lane.OpenMailbox!(journal, () => true)!;
+        using var sweep = mailbox.Sweep;
+        var store = new MailboxStore(folder, journal, new DeliveryQueueStore(folder), logs.Add, time);
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(new(Guid.NewGuid(), S, S, new("peer"), "words", "account", source.Process!, time.GetUtcNow()), "agent", priority));
+        mailbox.Authorized(S);
+        Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
+
+        source.Process = new(43, Started.AddSeconds(1));
+        source.Change();
+        mailbox.Authorized(S);
+
+        Assert.Equal(priority == "fyi" ? "dropped" : "mailboxed", Assert.Single(journal.Mailbox(S)).State); // only an fyi notice expires (#6415)
+    }
+
     sealed class WindowsTheoryAttribute : TheoryAttribute
     {
         public WindowsTheoryAttribute(string why)

@@ -21,6 +21,13 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal void Forget(Guid id) => authority.TryRemove(id, out _);
     // #6192: a read consults the retained offer fence, not a reconstruction; `unknown` judges mail with none (a restart's recovery).
     internal bool Readable(Guid id, Func<bool> unknown) => authority.TryGetValue(id, out var a) ? !a.Revoked() && a.Current() : unknown(); // revocation first: it latches
+    // #6760: the same, but a reliable message a newer incarnation of its session inherits is judged on that incarnation (Inherited).
+    internal bool Readable(DeliveryQueueItem item, Func<bool> unknown) => journal.Mailbox(item.Target).FirstOrDefault(e => e.Id == item.Request) is { } e &&
+        Inherited(e) is { } a ? !a.Revoked() && a.Current() : Readable(item.Request, unknown);
+    // #6760 (QL R11b): every offer's and restart's fence pins the incarnation that filed the message, so a resume revoked its unread
+    // reliable mail. Inherit is its authority rebuilt on the session's live, newer incarnation (null when there is none); mail with a TTL keeps its own.
+    internal Func<MailboxEntry, (Func<bool> Current, Func<bool> Revoked)?>? Inherit { get; init; }
+    (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e) => MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null ? Inherit?.Invoke(e) : null;
 
     internal readonly record struct Choice(MessageRoute Route, DoorbellTarget Incarnation, string? Code = null); // Code: the shared store's typed refusal (#5865 section 5)
 
@@ -243,7 +250,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         return known.All(a => !a.Revoked()) && known.Any(a => a.Current());
     }
 
-    (Func<bool> Current, Func<bool> Revoked)? Known(MailboxEntry e) => authority.TryGetValue(e.Id, out var a) ? a
+    (Func<bool> Current, Func<bool> Revoked)? Known(MailboxEntry e) => Inherited(e) is { } inherited ? inherited : authority.TryGetValue(e.Id, out var a) ? a
         : recover(e) is { } r ? authority[e.Id] = r : null;
     // #6813: what the reader would show by this message's own authority (Readable's rule); the doorbell counts only these.
     bool Countable(MailboxEntry e) => Known(e) is { } a && !a.Revoked() && a.Current();
