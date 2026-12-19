@@ -83,9 +83,12 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var taken = new Taken();
         var config = which == "isolated" ? Config(c => c with { Workspaces = [c.Workspaces[0] with { Isolate = true }] }) : Config();
         var asked = Request() with { Agent = which switch { "agency" => "agency", "codex" or "codex-plan" => "codex", _ => "copilot" }, Plan = which == "codex-plan" ? true : null };
-        if (which.StartsWith("codex", StringComparison.Ordinal)) { Assert.Null(LaunchProtocol.Check(asked)); }
+        var codex = which.StartsWith("codex", StringComparison.Ordinal);
+        // Codex installed, so the launch passes "offered" and is refused by the headless route's own guard, not before it.
+        if (codex) { Assert.Null(LaunchProtocol.Check(asked)); locator.Installed["codex"] = @"C:\fake\codex.exe"; }
         var result = await Launcher(config, headless: taken).LaunchAsync(asked, "phone");
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        if (codex) { Assert.Equal("a headless launch is a new Copilot session in a plain approved workspace", result.Reason); }
         Assert.Empty(taken.Seen);
         Assert.Empty(starter.Specs);
     }
