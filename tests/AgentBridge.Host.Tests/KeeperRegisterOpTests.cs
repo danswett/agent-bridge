@@ -4,6 +4,7 @@ using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
 using AgentBridge.Local;
 using AgentBridge.Transport;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 // L1a-2b (inbox-contract §6, §7.6, r-t): the keeper.register pipe op. The keeper is the pipe client; its pid and start time, read by the host
@@ -153,10 +154,9 @@ public sealed class KeeperRegisterOpTests : IDisposable
     }
 
     // X4 (K2): the ack names a codex only on a host that serves Codex keepers; otherwise it is exactly the ack it was.
-    [Fact]
+    [WindowsFact("keeper registration runs on Windows")]
     public async Task The_ack_names_a_codex_only_when_the_host_has_one()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
         var plain = JsonSerializer.SerializeToElement(await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce)));
         Assert.Equal(["result", "account", "store", "copilot"], plain.EnumerateObject().Select(p => p.Name));
