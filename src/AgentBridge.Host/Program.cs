@@ -980,6 +980,8 @@ async Task<int> ServeAsync(HostHandover handover)
         var (band, state) = AgentBridge.Host.Core.Load.LoadBand.Of(record);
         return new(band, state, state == "unavailable" ? null : record.SampledAt, now);
     }
+    // Keeper-turn-never-ends (b): a stuck session suspended for its recovery keeps the row's attention until it runs again.
+    var stuckRecoveries = new KeeperTurnWatch.Recoveries();
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
         name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf, replaces: launcher.ReplacesOf,
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
@@ -1006,7 +1008,7 @@ async Task<int> ServeAsync(HostHandover handover)
         // Roster cut 7b (#6122): a Copilot execution's CLI version, used only with rosterExecutionIdentityV1 (off today).
         cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of,
         // Keeper-turn-never-ends (b): a keeper's turn open over an idle runtime raises the row's attention, by KeeperTurnWatch's own test.
-        keeperStuck: s => KeeperTurnWatch.Stuck(s, () => headless.Channels.OpenTurnSince(s.Id, DateTimeOffset.UtcNow), DateTimeOffset.UtcNow));
+        keeperStuck: s => stuckRecoveries.Holds(s) || KeeperTurnWatch.Stuck(s, () => headless.Channels.OpenTurnSince(s.Id, DateTimeOffset.UtcNow), DateTimeOffset.UtcNow));
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetPublication.Published = rosterStats.Published;
     fleetNames.Committed += fleetPublication.MetadataCommitted;
@@ -1484,12 +1486,19 @@ async Task<int> ServeAsync(HostHandover handover)
                     since => source.Snapshot().FirstOrDefault(s => s.Id == session) is { } s && KeeperTurnWatch.Stuck(s, since, DateTimeOffset.UtcNow, KeeperTurnWatch.After)
                         && KeeperTurnWatch.Current(source.TranscriptBytesRead(session), source.Files(session)?.Transcript),
                     why => cause = why) is { } suspended
-                    ? await KeeperTurnWatch.ResumeWithBackoffAsync(session, (retry, c) => launcher.ResumeStuckAsync(suspended, retry, c), KeeperTurnWatch.Backoff, Log, ct,
-                        why => _ = push?.NotifyMachine("", machine.Name, "A Copilot session whose turn never ended has not resumed yet. The host keeps trying every 15 minutes.", silent: false))
+                    ? await Resumed(session, KeeperTurnWatch.ResumeWithBackoffAsync(session, (retry, c) => launcher.ResumeStuckAsync(suspended, retry, c), KeeperTurnWatch.Backoff, Log, ct,
+                        why => _ = push?.NotifyMachine("", machine.Name, "A Copilot session whose turn never ended has not resumed yet. The host keeps trying every 15 minutes.", silent: false)))
                     : cause is not null ? HeadlessStart.RetryPrefix + cause
                     : "its keeper no longer reports that turn, its runtime is no longer seen stuck, or it could not be suspended";
             },
             log: Log);
+        async Task<string?> Resumed(string session, Task<string?> resume)
+        {
+            stuckRecoveries.Suspended(session, DateTimeOffset.UtcNow);
+            var failed = await resume;
+            if (failed is null) { stuckRecoveries.Resumed(session); }
+            return failed;
+        }
         _ = stuckTurns.RunAsync(TimeSpan.FromMinutes(1), stop.Token);
     }
     suspendKeepers = async () =>

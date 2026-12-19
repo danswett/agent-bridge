@@ -69,6 +69,29 @@ public sealed class KeeperTurnWatch
         catch (Exception e) when (e is not OutOfMemoryException) { return false; }
     }
 
+    // Fable's read of #8463 (P2): a stuck session whose launch was suspended has lost its keeper's report, so the fleet row holds its attention
+    // here, in memory, until it runs again: through each failed resume and after one refused for good, until the session is resumed or is
+    // seen working after it was suspended (a person relaunched it). Forgotten when the host restarts, which resumes suspended launches anyway.
+    public sealed class Recoveries
+    {
+        readonly Lock gate = new();
+        readonly Dictionary<string, DateTimeOffset> held = new(StringComparer.Ordinal);
+
+        public void Suspended(string session, DateTimeOffset at) { lock (gate) { held[session] = at; } }
+
+        public void Resumed(string session) { lock (gate) { held.Remove(session); } }
+
+        public bool Holds(Session s)
+        {
+            lock (gate)
+            {
+                if (!held.TryGetValue(s.Id, out var at)) { return false; }
+                if (s.Status == SessionStatus.Working && s.StatusSince > at) { held.Remove(s.Id); return false; }
+                return true;
+            }
+        }
+    }
+
     // Each recovery runs on its own: one waiting out a keeper slow to exit never holds up another session's.
     public Task SweepAsync(CancellationToken ct)
     {
