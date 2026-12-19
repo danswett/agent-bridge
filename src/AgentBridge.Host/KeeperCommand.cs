@@ -84,11 +84,12 @@ public static class KeeperCommand
                     Func<KeeperTurn?>? turns = null;
                     if (launch.Agent == KeeperArguments.Claude)
                     {
-                        // CK R1: `claude -p` over stream-json, under the session id this keeper chose. Its questions are not reported to
-                        // the host yet and it has no turn report or watch: a permission it asks waits for a person, unseen, until those
-                        // land (R3, R5), and no launch path starts a Claude keeper before then (R6).
+                        // CK R1: `claude -p` over stream-json, under the session id this keeper chose. R5 (P6b3): each question it asks (a
+                        // permission, or AskUserQuestion's form) is reported to the host with what it asks, shown on the session and answered
+                        // through the inbox. It has no turn report or watch yet (R3), and no launch path starts a Claude keeper (R6).
                         var claude = ClaudeAdapter(claudeSession, runtime);
                         (adapter, sessionId) = (claude, () => claude.SessionId);
+                        forms = new KeeperQuestionReports(launch.RequestId, sessionId, claude.RuntimeEpoch, () => link.Current, error.WriteLine, adapter: claude);
                     }
                     else
                     {

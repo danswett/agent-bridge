@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Text.Json;
 using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Inbox.Adapters.Copilot;
 using AgentBridge.Inbox.Contract;
@@ -64,12 +65,13 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         try
         {
             if (inbox.OrCreate() is not { } store) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, Unavailable)); }
-            var question = CopilotAcpAdapter.FormQuestionId(request.Id, request.Question);
+            var question = QuestionKey(request);
             var replies = new InboxReplies(owner, () => store, session => _ = WakeAsync(session), clock);
-            if (replies.Answered(request, peer, question) is { } known) { return Task.FromResult(known); }
+            if (Known(replies, request, peer, question) is { } known) { return Task.FromResult(known); }
             if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:not-owned")); }
             if (OpenQuestion?.Invoke(request.Id, question) is not { } open) { return Task.FromResult(new AnswerResult(AnswerOutcome.Busy, "inbox:question-not-open")); }
-            return Task.FromResult(replies.Answer(request, peer, question, open.Epoch, open.Turn));
+            var said = open.Content?.Kind == AskedKind.Approval ? KeeperDecision(request) ?? request : request;
+            return Task.FromResult(replies.Answer(said, peer, question, open.Epoch, open.Turn));
         }
         catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
         {
@@ -85,14 +87,36 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         if (account() is not { Length: > 0 } owner) { return null; }
         try
         {
-            return inbox.OrCreate() is not { } store ? null
-                : new InboxReplies(owner, () => store, _ => { }, clock).Answered(request, peer, CopilotAcpAdapter.FormQuestionId(request.Id, request.Question));
+            return inbox.OrCreate() is not { } store ? null : Known(new InboxReplies(owner, () => store, _ => { }, clock), request, peer, QuestionKey(request));
         }
         catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
         {
             log($"inbox: an answer's outcome for {request.Id} could not be read ({e.GetType().Name})");
             return null;
         }
+    }
+
+    // R5 (P6b3): the bridge question id its keeper reported. A Claude keeper's question is shown under that id (KeeperQuestions.Shown), a
+    // UUID; a Copilot form is shown under its ask_user tool call id, never one, and keyed as its keeper keys it (FormQuestionId).
+    static Guid QuestionKey(AnswerRequest request) =>
+        Guid.TryParseExact(request.Question, "D", out var id) && id != Guid.Empty ? id : CopilotAcpAdapter.FormQuestionId(request.Id, request.Question);
+
+    // A Claude permission shows the host's own decision (approve once or deny) and its keeper takes Allow or Deny (AskedQuestion): that one
+    // field, said as the keeper takes it. Null for any other answer.
+    internal static AnswerRequest? KeeperDecision(AnswerRequest request)
+    {
+        if (request.Text is not null || request.Fields is not { Count: 1 } fields || !fields.TryGetValue(AskedQuestion.Decision, out var value)
+            || value.ValueKind != JsonValueKind.String) { return null; }
+        var said = value.GetString() switch { "approve" => AskedQuestion.Allow, "deny" => AskedQuestion.Deny, _ => null };
+        return said is null ? null : request with { Fields = new Dictionary<string, JsonElement> { [AskedQuestion.Decision] = JsonSerializer.SerializeToElement(said) } };
+    }
+
+    // A retry's retained outcome; a Claude permission's was admitted as its keeper takes it, and a retry after its question went (or a host
+    // restart) no longer says which, so as said is tried, then as its keeper takes it.
+    static AnswerResult? Known(InboxReplies replies, AnswerRequest request, string? peer, Guid question)
+    {
+        var known = replies.Answered(request, peer, question);
+        return known is { Reason: "identity-conflict" } && KeeperDecision(request) is { } decision ? replies.Answered(decision, peer, question) ?? known : known;
     }
 
     // The envelope names the account, and the store refuses another account's (busy), so a sign-in change never moves input across accounts.

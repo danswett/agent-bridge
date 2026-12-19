@@ -103,6 +103,51 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(AnswerOutcome.Refused, (await delivery.AnswerAsync(request, "phone", default)).Outcome);
     }
 
+    // R5 (P6b3): a Claude keeper's question is shown under its bridge id, so an answer names that id; a permission's approve or deny is said
+    // to the keeper as Allow or Deny, a form's fields as given, and a retry after the question went is told what came of it, not refused.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_claude_keepers_question_is_answered_under_its_id_a_permission_said_as_allow_or_deny()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1", "s2");
+        var questions = new KeeperQuestions();
+        delivery.OpenQuestion = questions.Find;
+        var (epoch, permission, form) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        AskedQuestion Approval() => new("toolu_1", AskedKind.Approval, "Bash", [new(AskedQuestion.Decision, null, null, AskedType.Choice,
+            [new(AskedQuestion.Allow, null), new(AskedQuestion.Deny, null)], false)], "ls");
+        AnswerRequest Answer(Guid question, string field, string value, string session = "s1") => new()
+        {
+            Id = session, Question = question.ToString("D"), Request = Guid.NewGuid().ToString(),
+            Fields = new Dictionary<string, System.Text.Json.JsonElement> { [field] = System.Text.Json.JsonSerializer.SerializeToElement(value) },
+        };
+        string Sent(AnswerRequest r) => Encoding.UTF8.GetString(inbox.OrCreate()!.Load(Guid.Parse(r.Request))!.Fields.Payload.Span);
+
+        var approve = Answer(permission, "decision", "approve");
+        Assert.Equal(new AnswerResult(AnswerOutcome.Busy, "inbox:question-not-open"), await delivery.AnswerAsync(approve, "phone", default));
+        questions.Open("s1", permission, epoch, "turn-1", Approval());
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.AnswerAsync(approve, "phone", default)).Outcome);
+        Assert.Equal("""{"decision":"Allow"}""", Sent(approve));
+        var sent = inbox.OrCreate()!.Load(Guid.Parse(approve.Request))!;
+        Assert.Equal(((Guid?)permission, "turn-1", epoch), (sent.Fields.QuestionId, sent.Fields.ExpectedTurnId, sent.Fields.Destination.RuntimeEpoch));
+
+        questions.Close("s1", permission, epoch, "turn-1");
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.AnswerAsync(approve, "phone", default)).Outcome);
+        Assert.Equal(AnswerOutcome.Queued, delivery.Answered(approve, "phone")?.Outcome);
+        Assert.Equal(new AnswerResult(AnswerOutcome.Refused, "identity-conflict"), await delivery.AnswerAsync(approve, "laptop", default));
+
+        var again = Guid.NewGuid();
+        questions.Open("s1", again, epoch, "turn-2", Approval());
+        var deny = Answer(again, "decision", "deny");
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.AnswerAsync(deny, "phone", default)).Outcome);
+        Assert.Equal("""{"decision":"Deny"}""", Sent(deny));
+
+        // A session's two answer slots are both taken (nothing settles them here): another session's form.
+        questions.Open("s2", form, epoch, "turn-3", new("toolu_3", AskedKind.Form, "Which?", [new("Pick", null, null, AskedType.Choice, [new("approve", null)], true)]));
+        var picked = Answer(form, "Pick", "approve", "s2");
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.AnswerAsync(picked, "phone", default)).Outcome);
+        Assert.Equal("""{"Pick":"approve"}""", Sent(picked));
+    }
+
     // The prompt belongs to the account it launched under: signed out or signed in as another, it waits (busy) and goes nowhere else.
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_first_prompt_waits_for_its_own_account_and_a_launch_with_none_held_appends_nothing()

@@ -904,7 +904,12 @@ null), keeps it with the report, and refuses anything else `bad-argument` and ke
 `question` (status `waiting`), with id the bridge question UUID: an approval as the host's own (`decision`, approve once or deny) with the call as
 `input`, a form with the keeper's fields in its order (an option's description listed under its field's). The first still open is shown, with
 `waiting` the count when more are; it goes when it closes, or once the connection it was said on closes (a keeper lost), and comes back
-when the keeper reports it again, asked when it first was. A Copilot session still shows what its own events say. A keeper whose adapter can say what
+when the keeper reports it again, asked when it first was. It is answered as a headless Copilot form is, through the inbox (`answer` names its
+UUID, and is busy `inbox:question-not-open` while no keeper reports it): a form, or an approval held to the gates a typed one has (`input`
+shown, `inputShown`; an escaped message confirmed); the host says `approve` and `deny` to the keeper as `Allow` and `Deny`, and a retry of
+one admitted is told its outcome, said either way. A Claude keeper reports its permissions and AskUserQuestion forms. A Copilot session's
+permission is still not answered through the inbox (`inbox:answer-unsupported`), nor any Codex question. A Copilot session still shows what
+its own events say. A keeper whose adapter can say what
 its questions ask (`IQuestionSource`, [inbox-contract.md](inbox-contract.md) §6) reads the `keeper.session` ack of each connection it names
 its session on. Only an ack carrying `"questionContent": true` (JSON true; absent, false or any other kind is a host that does not take it)
 makes the keeper add one optional member to the reports it sends on that connection, until it names its session again:

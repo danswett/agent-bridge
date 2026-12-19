@@ -236,7 +236,7 @@ public sealed class AnswerService : ISessionAnswerer
         // Nothing here types or claims a typing slot, so the ledger and first-answer memory are not used: the store keys it by its request.
         if (options.InputOwnership?.InboxOwns(request.Id) == true)
         {
-            return options.InboxAnswer is { } inbox ? InboxAsync(request, key, sender, prepare, inbox, cancellationToken) : Task.FromResult(Refused(IInputOwnership.ConsoleRetired));
+            return options.InboxAnswer is { } inbox ? InboxAsync(request, key, sender, prepare, inbox, confirmed, cancellationToken) : Task.FromResult(Refused(IInputOwnership.ConsoleRetired));
         }
         // The same answer to the same prompt under another request UUID (the phone reloaded, the
         // first one's record gone), from the same sender, is that first request sent again: it is
@@ -278,10 +278,12 @@ public sealed class AnswerService : ISessionAnswerer
         }
     }
 
-    // The question it answers is checked as a typed answer's is (the session's own, the fields its form has); a Copilot form only, since a
-    // headless session's permission requests are not routed. Queued and unconfirmed leave an audit prepared for them open, as typing does.
+    // The question it answers is checked as a typed answer's is (the session's own, the fields its form has); a Copilot form, or (R5, P6b3) a
+    // Claude form or permission its keeper reported, since a headless Copilot session's permission requests are not routed. A Claude approval
+    // is held to the escaped confirmation (EscapedRefusal) and the input gate as a typed one is. Queued and unconfirmed leave an audit prepared
+    // for them open, as typing does.
     async Task<AnswerResult> InboxAsync(AnswerRequest request, Guid key, string? sender, Func<Guid, Session, Question, Action<AnswerOutcome>?>? prepare,
-        Func<AnswerRequest, string?, CancellationToken, Task<AnswerResult>> inbox, CancellationToken cancellationToken)
+        Func<AnswerRequest, string?, CancellationToken, Task<AnswerResult>> inbox, IEscapedConfirmation? confirmed, CancellationToken cancellationToken)
     {
         var result = await InboxCoreAsync();
         log($"answer {key.ToString()[..8]} to {Short(request.Id)} through its inbox: {result.Outcome.ToString().ToLowerInvariant()}{(result.Reason is null ? "" : $" ({result.Reason})")}");
@@ -292,8 +294,13 @@ public sealed class AnswerService : ISessionAnswerer
             if (options.InboxAnswered?.Invoke(request, sender) is { } known) { return known; }
             if (source.GetForDelivery(request.Id) is not { } session) { return Stale("the session has ended"); }
             if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
-            if (session.Agent != AgentKind.Copilot || question.Kind != QuestionKind.Form) { return Refused("inbox:answer-unsupported: only a form is answered for a headless session"); }
+            if (!(session.Agent == AgentKind.Copilot && question.Kind == QuestionKind.Form)
+                && !(session.Agent == AgentKind.Claude && question.Kind is QuestionKind.Form or QuestionKind.Approval))
+            {
+                return Refused("inbox:answer-unsupported: only a form, or a Claude permission, is answered for a headless session");
+            }
             if (Answers.Check(question, request) is { } invalid) { return Refused(invalid); }
+            if (question.Kind == QuestionKind.Approval && EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
             if (InputRefusal(question, request) is { } unshown) { return Refused(unshown); }
             Action<AnswerOutcome>? terminal = null;
             if (prepare is not null && (terminal = prepare(key, session, question)) is null) { return Refused("auditUnwritable: the approval audit could not be written; nothing was sent"); }

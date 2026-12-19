@@ -150,4 +150,66 @@ public sealed class ReplyInputOwnershipTests : IDisposable
         if (how == "routed") { Assert.Equal((request, "phone"), Assert.Single(routed)); } else { Assert.Empty(routed); }
         Assert.Equal(0, injector.Calls);
     }
+
+    // R5 (P6b3): a headless Claude session's question (its keeper's, KeeperQuestion) is answered through the inbox: a form, or a permission
+    // held to the same gates a typed approval is (its Input shown, an escaped one confirmed); Deny always goes. A Copilot permission is still
+    // not routed. Nothing is typed.
+    [Theory]
+    [InlineData("approve", AnswerOutcome.Delivered)]
+    [InlineData("deny", AnswerOutcome.Delivered)]
+    [InlineData("form", AnswerOutcome.Delivered)]
+    [InlineData("input-not-shown", AnswerOutcome.Refused)]
+    [InlineData("escaped-unconfirmed", AnswerOutcome.Refused)]
+    [InlineData("escaped-deny", AnswerOutcome.Delivered)]
+    [InlineData("copilot-permission", AnswerOutcome.Refused)]
+    public async Task A_headless_claude_sessions_question_goes_to_the_inbox_route_under_the_gates_a_typed_one_has(string how, AnswerOutcome outcome)
+    {
+        var session = Guid.NewGuid().ToString();
+        var copilot = how == "copilot-permission";
+        if (copilot)
+        {
+            Fixture.Append(f.CopilotSession(session, 100), Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Permission("r1", "c1", Copilot.Prompts["commands"], 3));
+            f.Processes.Run(AgentKind.Copilot, 100);
+        }
+        else
+        {
+            var transcript = f.ClaudeTranscript(session);
+            f.ClaudeRegistration(session, 100, transcript);
+            Fixture.Append(transcript, Claude.User("go", 1));
+            f.Processes.Run(AgentKind.Claude, 100);
+        }
+        var id = Guid.NewGuid().ToString("D");
+        var escaped = how.StartsWith("escaped", StringComparison.Ordinal);
+        var asked = how == "form"
+            ? new Question
+            {
+                Id = id, Kind = QuestionKind.Form, Message = "Which?", AskedAt = DateTimeOffset.UtcNow,
+                Fields = [new Field { Name = "Pick", Type = FieldType.Choice, Options = [new("a"), new("b")], Required = true }],
+            }
+            : AgentBridge.Host.Core.Parsing.QuestionMapper.Approval(id, escaped ? "Allow **Bash** `rm\u202Ex`?" : "Allow **Bash**?", DateTimeOffset.UtcNow)
+                with { Input = escaped ? null : "ls -la" };
+        await using var source = f.Source();
+        source.KeeperQuestion = s => s == session ? asked : null;
+        await source.RefreshAsync();
+        await source.KeeperQuestionChangedAsync(session);
+        var routed = new List<AnswerRequest>();
+        var injector = new Untouched();
+        var answers = new AnswerService(new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), injector,
+            new AnswerOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, InputOwnership = new Owners(session),
+                InboxAnswer = (r, _, _) => { routed.Add(r); return Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)); } });
+        var (field, value) = how switch { "form" => ("Pick", "b"), "deny" or "escaped-deny" => ("decision", "deny"), _ => ("decision", "approve") };
+        var request = new AnswerRequest
+        {
+            Id = session, Question = copilot ? (source.Get(session)?.Question?.Id ?? id) : id, Request = Guid.NewGuid().ToString(),
+            Fields = new Dictionary<string, System.Text.Json.JsonElement> { [field] = System.Text.Json.JsonSerializer.SerializeToElement(value) },
+            InputShown = how is "approve" ? QuestionInputs.Shown("ls -la") : null,
+        };
+
+        var result = await answers.AnswerAsync(request, sender: "phone");
+
+        Assert.Equal(outcome, result.Outcome);
+        if (!copilot) { Assert.Equal(asked, source.Get(session)!.Question); } else { Assert.StartsWith("inbox:answer-unsupported", result.Reason); }
+        Assert.Equal(outcome == AnswerOutcome.Delivered ? [request] : [], routed);
+        Assert.Equal(0, injector.Calls);
+    }
 }
