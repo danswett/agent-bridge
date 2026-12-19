@@ -34,6 +34,11 @@ internal static class UpdateLabCases
 
     static readonly UpdateLabOffer N = new("n", "n", "n"), Next = new("n+1", "next", "next");
 
+    // Before All: static fields start in the order they are written.
+    static readonly string[] AfterGaps = ["after:host-log-refusals", "after:slot-notes"];
+    // Started again by hand, the app may not come back to take N+1; an app that does not start at all is a finding, not a gap.
+    static readonly string[] KeptGaps = ["n:host-away", "n:window-gone", "n+1:never-reached", "n+1:host-away", "n+1:window-gone", "n+1:still-away"];
+
     public static readonly IReadOnlyList<UpdateLabCase> All =
     [
         new(Main, "Nothing: N is offered, then N+1, and the copy is only watched.", [N, Next], Slow("n", "n+1"),
@@ -72,7 +77,46 @@ internal static class UpdateLabCases
             [new("bad", "bad", "n", UpdateLabOffer.Stay, Timed: false, WaitSeconds: 900), Next], ["bad:moved", "bad:still-away", .. Slow("n+1")],
             "The machine is left on the bad version with no host: there is no proof of health and no way back (audit C4).",
             "The switch is a trial (R4): the copy returns to the version that worked by itself, and then takes the good N+1."),
+        // #8485's five real-machine checks, here because no disposable machine was free (SRE R8): the host must trust
+        // exactly the app the launcher starts, plus Previous. After the offers the host's own log is read for refusals
+        // of its own app and for the slot notes #8485 writes; today's main has neither the trust rule nor the notes.
+        new("slotted-update", "Slots are turned on (agent-bridge-hostw slots on) before N is offered, then N+1 is offered." + NotExercised,
+            [N with { Before = ["slots-on"] }, Next], [.. Slow("n", "n+1"), .. AfterGaps],
+            "Both arrive, but the host may refuse the app in the new slot as not the app beside it (CallerGuard)." + SlowToday,
+            "Both arrive in slots, the host trusts the app the pointer names and refuses nothing of its own (#8485)."),
+        new("junction-root", "The copy is started through a junction to its install folder and slots are turned on before N, then N+1." + NotExercised,
+            [N with { Before = ["install-through-junction", "slots-on"] }, Next], [.. Slow("n", "n+1"), .. AfterGaps],
+            "A root reached through a link may not match the slot paths the host compares, so the app may be refused." + SlowToday,
+            "The host resolves its root to its final path and trusts the slot app the same as without the junction (#8485)."),
+        new("first-conversion", "N is installed in place, then slots are turned on before N+1, the first update that lands in a slot." + NotExercised,
+            [N, Next with { Before = ["slots-on"] }], [.. Slow("n", "n+1"), .. AfterGaps],
+            "The first slot update may leave the host trusting only current, refusing the app in the new slot." + SlowToday,
+            "The conversion lands N+1 in a slot and the host trusts it at once with no refusal (#8485)."),
+        new("kept-file-deleted", KeptStages("the slot's kept verification file is deleted"),
+            [N with { Before = ["slots-on"] }, Next with { Before = ["end-app", "delete-kept-verification", "start-app-from-entry"] }],
+            [.. KeptGaps, .. AfterGaps],
+            "The host may refuse an app whose kept verification is gone, and the next update may not arrive." + SlowToday,
+            "Current with no kept file is accepted as on main and logged once; the launcher writes it again; N+1 arrives (ruling A)."),
+        new("kept-file-corrupt", KeptStages("the slot's kept verification file is overwritten with {}"),
+            [N with { Before = ["slots-on"] }, Next with { Before = ["end-app", "corrupt-kept-verification", "start-app-from-entry"] }],
+            [.. KeptGaps, .. AfterGaps],
+            "The host may refuse an app whose kept verification does not parse, and the next update may not arrive." + SlowToday,
+            "The launcher verifies the slot again and rewrites the kept file, the host trusts the app, and N+1 arrives (ruling A)."),
+        new("pointer-truncated", KeptStages("the slot pointer active-slot.json is cut to half its length"),
+            [N with { Before = ["slots-on"] }, Next with { Before = ["end-app", "truncate-pointer", "start-app-from-entry"] }],
+            [.. KeptGaps, .. AfterGaps],
+            "A damaged pointer may leave the machine with an app the host refuses, neither updated nor managed." + SlowToday,
+            "The host accepts the app the launcher falls back to, says so in its log, and N+1 still arrives (ruling B)."),
+        new("inplace-slots-off", "N and then N+1 are offered to a copy that never turns slots on, the control for the slot cases." + NotExercised,
+            [N, Next], [.. Slow("n", "n+1"), "after:host-log-refusals"],
+            "Both arrive in place; the host may still refuse its own app after a switch (CallerGuard)." + SlowToday,
+            "Both arrive in place with no refusal and no slot note at all: without slots nothing changes (#8485)."),
     ];
+
+    // What a person does that a slot case does not do: the lab drives the copy from outside, with no UI automation.
+    const string NotExercised = " Not exercised: Stop, Restart, sign-in and Settings.";
+    static string KeptStages(string fault) =>
+        $"Slots are turned on before N; before N+1 the app is ended, {fault}, and the app is started again from its entry." + NotExercised;
 
     public static UpdateLabCase Find(string name) => All.FirstOrDefault(c => c.Name == name)
         ?? throw new ArgumentException($"case must be one of {string.Join(", ", All.Select(c => c.Name))}, not '{name}'.");
