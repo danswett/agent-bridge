@@ -557,4 +557,31 @@ public sealed class SessionHistoryRepliesTests
         }
         finally { card.Detach(); }
     }
+
+    // #4581: a reply part held with no time yet (a provisional one) has none, never the year 1 drawn as its time.
+    [Fact]
+    public async Task A_live_reply_with_no_time_yet_has_none()
+    {
+        await using var host = Serving(() => 0);
+        host.Start();
+        await using var connection = host.Connect();
+        await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+        var live = Snapshot("owner", "Question", "Second.", "owner");
+        live = live with { Activity = live.Activity with { ResponseId = "second" } };
+        var card = Card(connection, live);
+        try
+        {
+            _ = card.Stored;
+            host.On(HistoryProtocol.Op, (JsonElement _) => new HistoryResult
+            {
+                Turns = [new HistoryTurn { Id = "owner", At = T0, Parts = [
+                    new HistoryPart { Id = "first", Kind = HistoryPartKind.Response, Text = "First.", At = default },
+                    new HistoryPart { Id = "second", Kind = HistoryPartKind.Response, Text = "Second.", At = T0.AddMinutes(5) }] }],
+            });
+            await card.Stored!.LoadNewestAsync();
+            card.Update(card.Session);
+            Assert.Equal([("First.", (DateTimeOffset?)null), ("Second.", T0.AddMinutes(5))], card.Replies);
+        }
+        finally { card.Detach(); }
+    }
 }
