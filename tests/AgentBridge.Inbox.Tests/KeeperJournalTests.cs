@@ -19,9 +19,11 @@ public sealed class KeeperJournalTests : IDisposable
 
     public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
 
+    InboxStore Open() => OperatingSystem.IsWindows() ? InboxStore.Open(root, "acct", () => now) : InboxStore.Open(root, "acct", () => now, (key, _) => key);
+
     (InboxHost Host, KeeperJournal Keeper) Start(IInboxAdapter? rt = null)
     {
-        var store = OperatingSystem.IsWindows() ? InboxStore.Open(root, "acct", () => now) : InboxStore.Open(root, "acct", () => now, (key, _) => key);
+        var store = Open();
         var keeper = new KeeperJournal(store, rt ?? runtime);
         return (new InboxHost(store, "acct", keeper, () => now), keeper);
     }
@@ -298,6 +300,11 @@ public sealed class KeeperJournalTests : IDisposable
             var send = host.DispatchAsync(id);
             Assert.Equal(KeeperState.Held, host.Store.Submission(id)!.State);
             if (at == "submitting") { first.Gate!.SetResult(); Assert.True((await send).Receipt!.Reconciling); } // the write began, then the keeper died
+        }
+        using (var dead = Open()) // what the dead keeper left on disk, before any replacement reads it
+        {
+            var left = dead.Submission(id)!;
+            Assert.Equal((at == "held" ? KeeperState.Held : KeeperState.Submitting, 1L, (AdapterResult?)null), (left.State, left.Attempt, left.Result));
         }
         var second = new Signalling();
         (host, _) = Start(second);
