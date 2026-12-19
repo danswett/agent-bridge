@@ -185,7 +185,9 @@ public sealed class TypedSendMarksTests : IDisposable
         }
         release.Set();
         await Gone(marks);
-        Assert.InRange(writes, 2, 4);
+        // Uncoalesced, ten sends would write about 21 times (an add and a removal each, and the hung one). How the last
+        // removals fall around the released write is timing, so 4 or 5 are both seen; a ceiling of 4 failed about 1 in 7.
+        Assert.InRange(writes, 2, 6);
     }
 
     // Copilot on #8508: a worker whose exit is not yet known may still be typing, so its mark stays until it has gone.
