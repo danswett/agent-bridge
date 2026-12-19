@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { readSession } from '../../js/protocol.js';
-import { FOLD_AFTER, NAME_MAX, aloud, askToStopText, backgroundCounts, cleanLabel, delegateEvents, delegateFold, delegateList, delegateName, delegateTime, delegateTitle, descendants, eventParts, mainVoice } from '../../js/attribution.js';
+import { FOLD_AFTER, NAME_MAX, aloud, askToStopText, backgroundCounts, cleanLabel, delegateEvents, delegateFold, delegateGaps, earlierLabel, delegateList, delegateName, delegateTime, delegateTitle, descendants, eventParts, mainVoice } from '../../js/attribution.js';
 import { clock } from '../../js/ui/time.js';
 
 const here = (p) => fileURLToPath(new URL(p, import.meta.url));
@@ -424,6 +424,58 @@ test('the conversation hears only the main agent\'s own delegates, in the order 
     'Delegate Review · ran 1m, reported back · 12m',
     'Delegate No start · reported back · 11m',
   ]);
+});
+
+// The lines of each gap between the turns shown (D1), by the turn above each gap.
+const gapped = (subagents, marks, opts) => {
+  const { earlier, gaps } = delegateGaps({ subagents }, marks, NOW, opts);
+  return { earlier: earlier.map((l) => words(l)), gaps: Object.fromEntries([...gaps].map(([id, ls]) => [id, ls.map((l) => words(l))])) };
+};
+const TURNS = [{ id: 't1', at: minsAgo(60) }, { id: 't2', at: minsAgo(20) }];
+
+test('each line sits in the gap after the last turn sent at or before it, and a delegate that reports back in a later gap is a start there and its own merged line here (D1, D2)', () => {
+  assert.deepEqual(gapped([
+    { id: 'a', name: 'A', status: 'ended', outcome: 'done', startedAt: minsAgo(50), endedAt: minsAgo(40) },
+    { id: 'b', name: 'B', status: 'ended', outcome: 'failed', startedAt: minsAgo(30), endedAt: minsAgo(10) },
+    { id: 'c', name: 'C', status: 'working', startedAt: minsAgo(5) },
+  ], TURNS), { earlier: [], gaps: {
+    t1: ['Delegate A · ran 10m, reported back · 40m', 'Started delegate B · 30m'],
+    t2: ['Delegate B · ran 20m, failed · 10m', 'Started delegate C · 5m'],
+  } });
+  // A start at a turn's sent time is in that turn; a report-back is just above the turn it started.
+  assert.deepEqual(gapped([
+    { id: 'a', name: 'A', status: 'working', startedAt: minsAgo(20) },
+    { id: 'b', name: 'B', status: 'ended', outcome: 'done', startedAt: minsAgo(50), endedAt: minsAgo(20) },
+  ], TURNS).gaps, { t1: ['Delegate B · ran 30m, reported back · 20m'], t2: ['Started delegate A · 20m'] });
+});
+
+test('a shared start stays whole in its gap while one of it reports back in a later gap', () => {
+  const back = gapped([
+    { id: 'a', name: 'A', status: 'ended', outcome: 'done', startedAt: minsAgo(30), endedAt: minsAgo(10) },
+    { id: 'b', name: 'B', status: 'working', startedAt: minsAgo(29.5) },
+  ], TURNS);
+  assert.deepEqual(back.gaps, { t1: ['Started A and B · 30m'], t2: ['Delegate A · ran 20m, reported back · 10m'] });
+});
+
+test('lines before the oldest turn shown go into Earlier until the start is reached; a turn with no sent time takes none; with no timed turn every line is the latest gap\'s (D4)', () => {
+  const list = [
+    { id: 'a', name: 'A', status: 'ended', outcome: 'done', startedAt: minsAgo(90), endedAt: minsAgo(80) },
+    { id: 'b', name: 'B', status: 'ended', outcome: 'failed', startedAt: minsAgo(75), endedAt: minsAgo(70) },
+    { id: 'c', name: 'C', status: 'working', startedAt: minsAgo(65) },
+  ];
+  const { earlier } = delegateGaps({ subagents: list }, TURNS, NOW);
+  assert.deepEqual(earlier.map((l) => words(l)), ['Delegate A · ran 10m, reported back · 1h 20m', 'Delegate B · ran 5m, failed · 1h 10m', 'Started delegate C · 1h 5m']);
+  assert.equal(earlierLabel(earlier), 'Earlier · 3 delegates started, 1 reported back, 1 failed');
+  assert.equal(earlierLabel(earlier.slice(2)), 'Earlier · 1 delegate started');
+  assert.equal(earlierLabel([]), null);
+  // The start reached: nothing is earlier than the first turn.
+  assert.deepEqual(gapped(list, TURNS, { start: true }), { earlier: [], gaps: { t1: ['Delegate A · ran 10m, reported back · 1h 20m', 'Delegate B · ran 5m, failed · 1h 10m', 'Started delegate C · 1h 5m'] } });
+  // Time is never guessed: an untimed turn takes no line, so its lines stay with the turn before it.
+  const late = [{ id: 'a', name: 'A', status: 'working', startedAt: minsAgo(5) }];
+  assert.deepEqual(gapped(late, [TURNS[0], { id: 't2', at: null }]).gaps, { t1: ['Started delegate A · 5m'] });
+  // No turn with a time (no history): every line is the latest gap's, as delegateEvents has them.
+  assert.deepEqual(gapped(list, [{ id: 't9', at: null }]), { earlier: [], gaps: { null: delegateEvents({ subagents: list }, NOW).map((l) => words(l)) } });
+  assert.deepEqual(gapped(list, []).gaps, { null: delegateEvents({ subagents: list }, NOW).map((l) => words(l)) });
 });
 
 test('each line gives its absolute time in the viewer\'s own time zone, with no zone after it, for its tooltip and accessible name', () => {
