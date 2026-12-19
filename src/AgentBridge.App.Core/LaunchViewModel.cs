@@ -287,7 +287,13 @@ public sealed partial class LaunchViewModel : Observable
     public bool ShowForm => options is not null && !InspectOnly;
     public bool ShowResume { get; private set; }
     public bool ShowResumeIncomplete => ShowForm && options?.ResumableIncomplete is not null;
-    public string ResumeIncompleteText => ResumeIncompleteNotice;
+    public string ResumeIncompleteText => ResumeIncomplete(options?.ResumableIncomplete?.Reason);
+
+    // Eng R5 (Dec 18): a host that could not read which sessions are running says so; any other reason reads as the deadline notice.
+    public static string ResumeIncomplete(string? reason) =>
+        reason is not null && reason.StartsWith("unreadable: ", StringComparison.Ordinal) && reason.Length > "unreadable: ".Length
+            ? $"Can't check running sessions: {reason["unreadable: ".Length..]}. Reload choices to try again."
+            : ResumeIncompleteNotice;
     public bool ShowWorkspace { get; private set; }
     public bool ShowProfile { get; private set; }
     public bool ShowModel { get; private set; }
@@ -676,7 +682,7 @@ public sealed partial class LaunchViewModel : Observable
         finally { filling = false; }
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);
@@ -865,7 +871,8 @@ public sealed partial class LaunchViewModel : Observable
         // What it offers has changed: a resumed session is no longer resumable, a worktree counts.
         // An outcome naming a folder-trust question (a busy one, say) is listed again too: whether
         // this app may answer it is the machine's listing's word, for this machine through the relay.
-        if (m == machine && shown && (outcome is "started" or "unconfirmed" || Result(d)?.Trust is not null)) { _ = RefreshAsync(); }
+        // A still-headless refusal means the Resume list offered a session it should not have.
+        if (m == machine && shown && (outcome is "started" or "unconfirmed" || Result(d)?.Trust is not null || outcome == "refused" && StillHeadless(d) is not null)) { _ = RefreshAsync(); }
     }
 
     // An outcome this app does not know may still mean a session started, so it reads as
@@ -921,6 +928,7 @@ public sealed partial class LaunchViewModel : Observable
             "busy" when e.Payload is LaunchRequest { Resume: not null } && e.Reason is { } w && w.StartsWith("Held:", StringComparison.Ordinal)
                 => ($"{(string.IsNullOrEmpty(machineName) ? "The machine" : machineName)} is still finding its sessions. Try Launch again in a moment.", Tone.Progress),
             "busy" => (BusyText(e.Reason), Tone.Warn),
+            "refused" when StillHeadless(e) is { } text => (text, Tone.Warn),
             "refused" => ($"Not launched: {Sentence(e.Reason ?? "the machine refused it")}", Tone.Bad),
             _ => ($"Couldn't launch{(e.Reason is { } f ? $": {Sentence(f)}" : ". Check at the machine.")}{Again(e, machineName)}", Tone.Bad),
         };
@@ -935,6 +943,15 @@ public sealed partial class LaunchViewModel : Observable
     }
 
     static string NameOr(string? name) => string.IsNullOrEmpty(name) ? "The machine" : name;
+
+    // Chief S54 (Dec 18, owner P1): a resume of a session its keeper still holds, in plain words. A host from before says only the code, without the session.
+    const string ConsoleRetired = "unsupported:console-retired";
+    static string? StillHeadless(Delivery e)
+    {
+        var r = Result(e);
+        if (r?.Code != ConsoleRetired && e.Reason != ConsoleRetired) { return null; }
+        return r?.Session is not null ? "This session is still running headless. Open it instead." : "This session is still running headless. Open it from the list instead.";
+    }
 
     // What Try again sends: the launch as it was pressed, which the form may no longer show.
     static string Again(Delivery e, string? machineName)

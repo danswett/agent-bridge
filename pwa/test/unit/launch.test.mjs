@@ -9,7 +9,7 @@ import { LINGER_READ_MS } from '../../js/ui/receipt.js';
 import { LaunchService } from '../../js/launch-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
 import { checkLaunch, flattenPrompt, readLaunchOptions, readLaunchResult, readTrustResult, MAX_PROMPT } from '../../js/launch.js';
-import { describeLaunch, describeTrust, launchPending, RESUMABLE_INCOMPLETE_NOTE } from '../../js/ui/launch-view.js';
+import { describeLaunch, describeTrust, launchPending, RESUMABLE_INCOMPLETE_NOTE, resumableIncompleteNote } from '../../js/ui/launch-view.js';
 
 const flush = () => new Promise((r) => setImmediate(r));
 const REQUEST = '2b6e1f0a-7c3d-4e5f-8a9b-0c1d2e3f4a5b';
@@ -145,6 +145,13 @@ test('the incomplete resumable notice matches the shared client wording', () => 
   assert.equal(RESUMABLE_INCOMPLETE_NOTE, "Some sessions weren't checked in time. Reload choices to try again.");
 });
 
+test('an unreadable ownership store says running sessions could not be checked', () => {
+  assert.equal(resumableIncompleteNote('unreadable: IOException'), "Can't check running sessions: IOException. Reload choices to try again.");
+  for (const other of ['deadline', 'unreadable: ', null, undefined, 'x unreadable: y']) {
+    assert.equal(resumableIncompleteNote(other), RESUMABLE_INCOMPLETE_NOTE);
+  }
+});
+
 test('launch options drop absent or malformed resumable omissions', () => {
   const olderHost = readLaunchOptions({});
   assert.equal(Object.hasOwn(olderHost, 'resumableIncomplete'), false);
@@ -234,6 +241,13 @@ test('what a launch says matches its outcome, and a started session says where i
   assert.equal(describeLaunch(done('unconfirmed', { reason: 'it is asking whether to trust its folder; answer that at the machine' })).tone, 'warn');
   assert.match(describeLaunch(done('busy', { reason: 'a session is waiting at its trust prompt' })).text, /^Not launched: a session is waiting at its trust prompt\. Try again/);
   assert.equal(describeLaunch(done('refused', { reason: 'no workspace is approved' })).text, 'Not launched: no workspace is approved.');
+  // Chief S54 (Dec 18): a session still running headless, in plain words; a host from before sends the code alone, without the session.
+  // #8484 review: through the decoder, as the wire reply reaches the view, so the code survives it.
+  const headless = { outcome: 'refused', reason: 'This session is still running headless. Open it instead.', code: 'unsupported:console-retired', session: 's1' };
+  assert.equal(readLaunchResult(headless).code, 'unsupported:console-retired');
+  assert.deepEqual(describeLaunch(done('refused', { reason: headless.reason, detail: readLaunchResult(headless) })),
+    { text: 'This session is still running headless. Open it instead.', tone: 'warn' });
+  assert.equal(describeLaunch(done('refused', { reason: 'unsupported:console-retired' })).text, 'This session is still running headless. Open it from the list instead.');
   assert.equal(describeLaunch(done('failed', { reason: 'it exited' })).tone, 'bad');
   assert.equal(describeLaunch({ state: 'waiting' }, { machineName: 'Desk' }).tone, 'progress');
   assert.match(describeLaunch({ state: 'sending' }, { machineName: 'Desk' }).text, /on Desk/);

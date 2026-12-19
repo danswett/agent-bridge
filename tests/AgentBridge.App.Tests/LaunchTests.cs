@@ -435,6 +435,34 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal(Tone.Warn, launch.StatusTone);
     }
 
+    // Chief S54 (Dec 18, owner P1): plain words in place of the code, and the session to open; a host from before sends the code alone.
+    [Theory]
+    [InlineData(true, "This session is still running headless. Open it instead.")]
+    [InlineData(false, "This session is still running headless. Open it from the list instead.")]
+    public async Task A_resume_of_a_session_still_running_headless_says_so_and_offers_to_open_it(bool current, string expected)
+    {
+        outcome = _ => current
+            ? new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" }
+            : new LaunchResult(LaunchOutcome.Refused, "unsupported:console-retired");
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        Assert.Equal((expected, Tone.Warn, current), (launch.StatusText, launch.StatusTone, launch.ShowOpen));
+    }
+
+    // #8484 review: the refusal means the Resume list was stale, so the choices reload and the session drops off it.
+    [Fact]
+    public async Task A_still_headless_refusal_reloads_the_choices()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        var asked = Volatile.Read(ref optionsAsked);
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" };
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > asked, "choices reloaded");
+    }
+
     [Fact]
     public async Task A_launch_whose_response_is_lost_is_sent_again_with_the_same_request_and_starts_once()
     {
@@ -549,6 +577,16 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal("Some sessions weren't checked in time. Reload choices to try again.", launch.ResumeIncompleteText);
         Assert.True(launch.ShowReload && launch.CanReload);
         Assert.Equal("Reload choices", launch.ReloadText);
+    }
+
+    [Fact]
+    public async Task An_unreadable_ownership_store_says_running_sessions_could_not_be_checked()
+    {
+        options = options with { Resumable = [], ResumableIncomplete = new(2, "unreadable: IOException") };
+        await launch.RefreshAsync();
+
+        Assert.True(launch.ShowResumeIncomplete);
+        Assert.Equal("Can't check running sessions: IOException. Reload choices to try again.", launch.ResumeIncompleteText);
     }
 
     [Fact]

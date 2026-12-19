@@ -8,4 +8,11 @@ public interface IInputOwnership
     const string ConsoleRetired = "unsupported:console-retired";
 
     bool InboxOwns(string sessionId);
+
+    // One read that tells "owned" from "can't tell" (Q13 P1, Eng R5, Dec 18): Unreadable is a short cause (an exception type, never a
+    // path) when the gate could not be read, and InboxOwns then fails closed; a caller says it could not check rather than that a session
+    // is owned. Per call, so a concurrent read that succeeds cannot clear another's cause.
+    OwnershipRead Read(string sessionId) => new(InboxOwns(sessionId), null);
 }
+
+public readonly record struct OwnershipRead(bool Owned, string? Unreadable);
