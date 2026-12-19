@@ -101,6 +101,16 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         return kind == AgentKind.Copilot && MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Probe(session) is not null ? target : null;
     }
 
+    // #8536: a covered Claude incarnation on a healthy mailbox whose reader never registered (its MCP inbox never read) keeps the typed
+    // route with no probe to end it; the send result says why, never a silent fallback.
+    internal const string NoReaderText = "doorbell off: this session has never read its inbox (MCP disconnected?)";
+    internal bool NoReader(string session)
+    {
+        if (Current?.Invoke(session) is not { } target || Health != MailboxHealth.Healthy || readers.Proven(target)) { return false; }
+        var setting = mode(); var kind = agent(session);
+        return kind != AgentKind.Copilot && MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Format(new(0, 1, 1, 1, session)) is not null;
+    }
+
     // Whether the session's typed backlog may move to its mailbox now (MayMigrate), as Migrate decides it.
     internal bool Files(string session)
     {

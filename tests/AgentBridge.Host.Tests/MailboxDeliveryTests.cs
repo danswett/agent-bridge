@@ -477,6 +477,23 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(why == "proven" ? 0 : 1, typed.Count);
     }
 
+    // #8536: a Claude session whose inbox reader never registered is typed to, and its send result says why no doorbell carries it.
+    [Theory, InlineData("claude"), InlineData("proven"), InlineData("copilot"), InlineData("off")]
+    public async Task Typed_mail_to_a_Claude_session_that_never_read_its_inbox_says_its_doorbell_is_off(string why)
+    {
+        bound = _ => target;
+        if (why != "proven") { doors.Close(target); }
+        (mode, agent) = (why == "off" ? MessageDeliverySettings.Off : mode, why == "copilot" ? agent : AgentKind.Claude);
+        var rig = Open();
+        var id = Guid.NewGuid();
+        var said = why == "claude";
+        Assert.Equal(said, Offer(rig, id: id).Reason?.EndsWith("; " + MailboxDelivery.NoReaderText, StringComparison.Ordinal) == true);
+        await rig.Lane.DeliverNextAsync(S);
+        var after = rig.Lane.Query(id, S, new("peer"));
+        Assert.Equal(said, after.Reason?.Contains(MailboxDelivery.NoReaderText, StringComparison.Ordinal) == true);
+        if (said) { Assert.Equal((DeliveryOfferState.Delivered, MailboxDelivery.NoReaderText), (after.State, after.Reason)); }
+    }
+
     [Fact]
     public async Task Fresh_mail_and_a_reconnected_reader_reconcile_without_inheriting_a_settled_hint_delay()
     {

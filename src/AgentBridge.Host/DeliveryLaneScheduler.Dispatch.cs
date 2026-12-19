@@ -263,6 +263,9 @@ internal sealed partial class DeliveryLaneScheduler
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
                 state == DeliveryOfferState.Queued ? DraftHeld(target) ? HeldText : QueuedText :
                 state == DeliveryOfferState.Dropped ? "Restart: pending payload unavailable." : null))).Trim();
+            // #8536: typed work to a covered session whose inbox reader never registered says why no doorbell carries it.
+            if (state != DeliveryOfferState.Refused && Mailbox?.NoReader(target) == true)
+            { text = text.Length > 0 ? $"{text}; {MailboxDelivery.NoReaderText}" : MailboxDelivery.NoReaderText; }
             var overdue = state is DeliveryOfferState.Queued or DeliveryOfferState.Pending && time.GetUtcNow() - record.Header.At > OverdueAfter;
             return new(state, text.Length > 0 ? text : null,
                 terminal?.Code ?? (terminal?.Outcome == "targetEnded" ||
