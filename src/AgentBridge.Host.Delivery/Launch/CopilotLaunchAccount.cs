@@ -8,11 +8,11 @@ namespace AgentBridge.Host.Delivery;
 // have none), then asks GitHub with that same token who it is and whether it has quota. The
 // decision is on the data returned; the only clock is the HTTP client's own last-resort timeout,
 // reported as a fault, never as an answer (#1511). The token is never logged or put in a reason:
-// only its length and the account's login are. signedIn is the login the Copilot CLI last signed in as
-// (config.json lastLoggedInUser): on that sign-in the host holds no token and asks GitHub nothing, and the
-// launch.copilotAccount pin is checked against the login alone.
+// only its length and the account's login are. signedIn is the account the Copilot CLI last signed in as
+// (config.json lastLoggedInUser): on that sign-in the host holds no token and asks GitHub nothing. Only a
+// github.com sign-in is launched on, so the launch.copilotAccount pin names one account, never a GHE namesake.
 public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readToken = null, Action<string>? log = null,
-    Func<string?>? signedIn = null) : ILaunchAccount
+    Func<(string Login, string? Host)?>? signedIn = null) : ILaunchAccount
 {
     public const string Variable = "COPILOT_GITHUB_TOKEN";
 
@@ -21,7 +21,7 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
 
     readonly Func<string?> read = readToken ?? UserToken;
     readonly Action<string> say = log ?? (_ => { });
-    readonly Func<string?> cli = signedIn ?? (() => null);
+    readonly Func<(string Login, string? Host)?> cli = signedIn ?? (() => null);
 
     // The user-level value on Windows, where it is stored; elsewhere the environment is all there is.
     public static string? UserToken() =>
@@ -47,13 +47,19 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
             return Verify(token, auth, expectedLogin, cancellationToken);
         }
         var mode = auth == CopilotAuth.Cli ? "cli" : "auto";
-        var login = cli()?.Trim();
+        var signed = cli();
+        var login = signed?.Login.Trim();
         var fix = expectedLogin is { Length: > 0 } ? $"run copilot and /login as {expectedLogin}" : "run copilot and /login";
         if (string.IsNullOrEmpty(login))
         {
             return Task.FromResult(LaunchAccount.Refuse(auth == CopilotAuth.Cli
                 ? $"the Copilot CLI is not signed in on this machine (its config.json names no lastLoggedInUser), so no Copilot session was started; {fix}"
                 : $"there is no Copilot account to launch with: {Variable} is not set and the Copilot CLI is not signed in, so no Copilot session was started; {fix}, or set {Variable} to a token"));
+        }
+        if (!string.Equals(signed!.Value.Host?.Trim().TrimEnd('/'), "https://github.com", StringComparison.OrdinalIgnoreCase))
+        {
+            var where = signed.Value.Host is { Length: > 0 } h ? $"on {h}" : "on a host its config.json does not name";
+            return Task.FromResult(LaunchAccount.Refuse($"the Copilot CLI is signed in as {login} {where}, not github.com, so no Copilot session was started; {fix} on github.com"));
         }
         if (expectedLogin is { Length: > 0 } && !string.Equals(login, expectedLogin, StringComparison.OrdinalIgnoreCase))
         {

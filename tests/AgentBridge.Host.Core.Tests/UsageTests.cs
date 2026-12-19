@@ -188,7 +188,7 @@ public sealed class UsageTests : IDisposable
     {
         Assert.Null(CopilotUsageCollector.LastLoggedIn(f.CopilotHome));
         CopilotConfig("first", Login);
-        Assert.Equal(Login, CopilotUsageCollector.LastLoggedIn(f.CopilotHome));
+        Assert.Equal((Login, "https://github.com"), CopilotUsageCollector.LastLoggedIn(f.CopilotHome));
         File.WriteAllText(Path.Combine(f.CopilotHome, "config.json"), "{\"loggedInUsers\":[{\"login\":\"first\"}]}");
         Assert.Null(CopilotUsageCollector.LastLoggedIn(f.CopilotHome));
     }

@@ -25,8 +25,8 @@ public sealed class CopilotLaunchAccountTests
     static Http Answers(string login, string quota) =>
         new(uri => uri == Who ? Json($$"""{"login":"{{login}}"}""") : Json(quota));
 
-    static CopilotLaunchAccount Account(Http http, string? token = Token, List<string>? log = null, string? cli = null) =>
-        new(http, () => token, log is null ? null : log.Add, () => cli);
+    static CopilotLaunchAccount Account(Http http, string? token = Token, List<string>? log = null, string? cli = null, string? host = "https://github.com") =>
+        new(http, () => token, log is null ? null : log.Add, () => cli is null ? null : (cli, host));
 
     // #6893: auto spends the PAT when it is set and the CLI's own sign-in when it is not; cli ignores the PAT. On the
     // sign-in the host holds no token and asks GitHub nothing.
@@ -77,6 +77,18 @@ public sealed class CopilotLaunchAccountTests
         if (said is null) { Assert.True(result is { Refusal: null, Token: null, CliSignIn: true }); }
         else { Assert.Contains(said, result.Refusal); Assert.False(result.CliSignIn); }
         Assert.Empty(http.Calls);
+    }
+
+    // Q6: the pin names a github.com account. A GHE sign-in with the same login, or one whose host is not named, is refused.
+    [Theory]
+    [InlineData("https://ghe.example", "signed in as octo-pat on https://ghe.example, not github.com")]
+    [InlineData(null, "signed in as octo-pat on a host its config.json does not name, not github.com")]
+    public async Task A_CLI_sign_in_not_on_github_com_is_refused_whatever_its_login(string? host, string said)
+    {
+        var result = await Account(Answers("octo-pat", "{}"), token: null, cli: "octo-pat", host: host).CheckAsync("octo-pat", CopilotAuth.Cli, CancellationToken.None);
+
+        Assert.Contains(said, result.Refusal);
+        Assert.False(result.CliSignIn);
     }
 
     [Fact]
