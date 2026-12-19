@@ -67,16 +67,28 @@ public sealed class AcpRuntimeTests
         Assert.Equal(ReceiptState.Processed, (await adapter.QueryOutcomeAsync(env.Fields.OperationId, default)).State);
     }
 
-    // A runtime's stderr is no longer thrown away: its last lines (by length only, never their words) and its exit land in the trace the
-    // keeper dumps on a fault.
+    // A runtime's stderr is no longer thrown away, but only its shape is kept: a line's number, its byte length and any allow-listed error
+    // signature, never its words. A line that echoes a path or a secret must never reach the trace the keeper dumps into its log.
     [Fact]
-    public async Task A_runtime_traces_its_stderr_by_length_and_its_exit()
+    public async Task A_runtime_traces_its_stderr_by_shape_alone_and_its_exit()
     {
-        await using var runtime = AcpRuntime.Start(Pwsh("[Console]::Error.WriteLine('policy could not load'); exit 3"));
+        const string leak = @"ENOENT: open C:\Users\victim\secret.txt token=ghp_FAKEsecret123";
+        await using var runtime = AcpRuntime.Start(Pwsh($"[Console]::Error.WriteLine('{leak}'); [Console]::Error.WriteLine('policy could not load'); exit 3"));
         Assert.Equal(3, await runtime.Exited.WaitAsync(TimeSpan.FromSeconds(60)));
         var deadline = DateTime.UtcNow.AddSeconds(30);
-        while (runtime.Trace.Since(0).Count < 2 && DateTime.UtcNow < deadline) { await Task.Delay(50); }
-        Assert.Equal<string>(["runtime exited 3", "stderr: a line (21 chars)"], [.. runtime.Trace.Since(0).Select(l => l.Line[13..]).Order()]);
+        while (runtime.Trace.Since(0).Count < 3 && DateTime.UtcNow < deadline) { await Task.Delay(50); }
+        var lines = runtime.Trace.Since(0).Select(l => l.Line[13..]).ToList();
+        Assert.DoesNotContain(lines, l => l.Contains("ghp_", StringComparison.Ordinal) || l.Contains("victim", StringComparison.Ordinal)
+            || l.Contains("secret", StringComparison.Ordinal) || l.Contains("policy", StringComparison.Ordinal));
+        Assert.Equal<string>(["runtime exited 3", $"stderr: line 1, {leak.Length} bytes, signs ENOENT", "stderr: line 2, 21 bytes"], [.. lines.Order()]);
+    }
+
+    [Fact]
+    public void A_stderr_shape_counts_utf8_bytes_and_names_only_allow_listed_signatures()
+    {
+        Assert.Equal("stderr: line 4, 10 bytes", AcpRuntime.StderrShape(4, "héllo ✓"));
+        Assert.Equal("stderr: line 1, 46 bytes, signs unauthorized rate-limit", AcpRuntime.StderrShape(1, "HTTP 401 Unauthorized; rate limit for user bob"));
+        Assert.Equal("stderr: line 2, 9 bytes", AcpRuntime.StderrShape(2, "/home/bob"));
     }
 
     [Fact]

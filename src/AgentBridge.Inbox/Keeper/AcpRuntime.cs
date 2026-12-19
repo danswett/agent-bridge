@@ -38,9 +38,12 @@ public sealed class AcpRuntime : IAcpLines, IAsyncDisposable
         var process = new Process { StartInfo = info, EnableRaisingEvents = true };
         var runtime = new AcpRuntime(process);
         process.Exited += (_, _) => runtime.Exit(process.ExitCode);
-        // Diagnostics only, kept in the bounded trace by length alone (it can echo a prompt, a path or a secret); drained so a chatty child
+        // Diagnostics only, kept in the bounded trace by shape alone (it can echo a prompt, a path or a secret); drained so a chatty child
         // can never block on a full stderr pipe.
-        process.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) { runtime.Trace.Add($"stderr: a line ({e.Data.Length} chars)"); } };
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (!string.IsNullOrWhiteSpace(e.Data)) { runtime.Trace.Add(StderrShape(Interlocked.Increment(ref runtime.stderrLines), e.Data)); }
+        };
         if (!process.Start()) { process.Dispose(); throw new InvalidOperationException("acp:runtime-not-started"); }
         process.BeginErrorReadLine();
         if (process.HasExited) { runtime.Exit(process.ExitCode); }
@@ -48,6 +51,27 @@ public sealed class AcpRuntime : IAcpLines, IAsyncDisposable
     }
 
     void Exit(int code) { if (exited.TrySetResult(code)) { Trace.Add($"runtime exited {code}"); } }
+
+    int stderrLines;
+
+    // Known error signatures a stderr line may carry. Only the fixed name on the right is ever logged, never the line's own text.
+    static readonly (string Token, string Name)[] Signatures =
+    [
+        ("ENOENT", "ENOENT"), ("EACCES", "EACCES"), ("EPERM", "EPERM"), ("ECONNREFUSED", "ECONNREFUSED"), ("ECONNRESET", "ECONNRESET"),
+        ("ETIMEDOUT", "ETIMEDOUT"), ("ENOTFOUND", "ENOTFOUND"), ("EADDRINUSE", "EADDRINUSE"), ("EPIPE", "EPIPE"),
+        ("unauthorized", "unauthorized"), ("forbidden", "forbidden"), ("not authenticated", "not-authenticated"),
+        ("not logged in", "not-authenticated"), ("expired", "expired"), ("rate limit", "rate-limit"), ("out of memory", "out-of-memory"),
+        ("timed out", "timed-out"), ("unhandled", "unhandled"), ("TypeError", "TypeError"), ("SyntaxError", "SyntaxError"),
+        ("panic", "panic"), ("fatal", "fatal"),
+    ];
+
+    // A stderr line's shape: its number, its UTF-8 byte length and any allow-listed signatures, so nothing the agent wrote is logged.
+    public static string StderrShape(int number, string line)
+    {
+        var names = Signatures.Where(s => line.Contains(s.Token, StringComparison.OrdinalIgnoreCase)).Select(s => s.Name).Distinct().ToList();
+        var shape = $"stderr: line {number}, {Utf8.GetByteCount(line)} bytes";
+        return names.Count == 0 ? shape : $"{shape}, signs {string.Join(' ', names)}";
+    }
 
     public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await process.StandardOutput.ReadLineAsync(ct);
 
