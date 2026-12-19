@@ -90,10 +90,12 @@ public sealed class AcpClient(IAcpLines lines)
             Closed?.Invoke();
         }
     });
-    // A value the trace may show: a string cut to 40 characters, a number, or its JSON kind.
+    // A value the trace may show: a string only when it is a short identifier (a method, an update kind, a stop reason, an id), else its
+    // length; a number; or its JSON kind. Agent words never reach the log this way.
     static string Shape(JsonElement v) => v.ValueKind switch
     {
-        JsonValueKind.String => v.GetString() is { } s && s.Length <= 40 ? s : (v.GetString() ?? "")[..40],
+        JsonValueKind.String => v.GetString() is { Length: > 0 and <= 40 } s && s.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.' or '/' or ':')
+            ? s : $"string({v.GetString()?.Length ?? 0})",
         JsonValueKind.Number => v.GetRawText(),
         var k => k.ToString().ToLowerInvariant(),
     };

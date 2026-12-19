@@ -38,8 +38,9 @@ public sealed class AcpRuntime : IAcpLines, IAsyncDisposable
         var process = new Process { StartInfo = info, EnableRaisingEvents = true };
         var runtime = new AcpRuntime(process);
         process.Exited += (_, _) => runtime.Exit(process.ExitCode);
-        // Diagnostics only, kept in the bounded trace; drained so a chatty child can never block on a full stderr pipe.
-        process.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) { runtime.Trace.Add("stderr: " + e.Data); } };
+        // Diagnostics only, kept in the bounded trace by length alone (it can echo a prompt, a path or a secret); drained so a chatty child
+        // can never block on a full stderr pipe.
+        process.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) { runtime.Trace.Add($"stderr: a line ({e.Data.Length} chars)"); } };
         if (!process.Start()) { process.Dispose(); throw new InvalidOperationException("acp:runtime-not-started"); }
         process.BeginErrorReadLine();
         if (process.HasExited) { runtime.Exit(process.ExitCode); }

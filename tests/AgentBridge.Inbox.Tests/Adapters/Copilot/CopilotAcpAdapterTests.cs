@@ -872,10 +872,11 @@ public sealed class CopilotAcpAdapterTests
         var prompt = await Prompted("working");
         agent.Update("agent_message_chunk");
         agent.Update("agent_message_chunk");
+        agent.Update("my token is hunter2");
         agent.Reply(prompt, "{}");
         Assert.Equal<string>(["keeper: acp-prompt-unknown: no readable answer (malformed, or the transport closed) (acp-turn-1)", "trace: out: initialize id 0",
             "trace: in: result id 0", "trace: out: session/new id 1", "trace: in: result id 1", "trace: out: session/prompt id 2",
-            "trace: in: session/update agent_message_chunk (x2)", "trace: in: result id 2"], await Logged(log, 8));
+            "trace: in: session/update agent_message_chunk (x2)", "trace: in: session/update string(19)", "trace: in: result id 2"], await Logged(log, 9));
         agent.Close();
         var closed = await Logged(log, 2);
         Assert.StartsWith("keeper: acp-prompt-unknown: ", closed[0]);
