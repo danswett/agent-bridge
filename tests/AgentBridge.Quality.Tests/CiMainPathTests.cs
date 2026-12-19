@@ -194,20 +194,38 @@ public sealed class CiMainPathTests
         var stream = new YamlStream();
         stream.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci-after-review.yml"))));
         var root = (YamlMappingNode)stream.Documents[0].RootNode;
-        Assert.Equal(["status"], ((YamlMappingNode)root["on"]).Children.Keys.Select(k => k.ToString()));
+        var on = (YamlMappingNode)root["on"];
+        Assert.Equal(["status", "workflow_run"], on.Children.Keys.Select(k => k.ToString()));
+        // The CI run's own finish is the durable wakeup: a plan or cancel outlasting the status wakeup's wait is promoted then.
+        var finished = (YamlMappingNode)on["workflow_run"];
+        Assert.Equal(["CI"], ((YamlSequenceNode)finished["workflows"]).Children.Select(n => n.ToString()));
+        Assert.Equal(["completed"], ((YamlSequenceNode)finished["types"]).Children.Select(n => n.ToString()));
         Assert.Empty((YamlMappingNode)root["permissions"]);
         var job = (YamlMappingNode)((YamlMappingNode)root["jobs"])["rerun"];
         Assert.Equal(["actions=write", "contents=read", "pull-requests=read", "statuses=read"],
             ((YamlMappingNode)job["permissions"]).Children.Select(p => $"{p.Key}={p.Value}").Order(StringComparer.Ordinal));
         var condition = job["if"].ToString();
         foreach (var part in new[] { "vars.AB_CI_TEST_AFTER_REVIEW == 'true'", "github.event.state == 'success'",
-                     "github.event.context == 'independent-review'", "github.event.context == 'independent-review-2'" })
+                     "github.event.context == 'independent-review'", "github.event.context == 'independent-review-2'",
+                     "github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request'" })
             Assert.Contains(part, condition);
+        Assert.Equal("false", ((YamlMappingNode)job["concurrency"])["cancel-in-progress"].ToString());
         var script = string.Join('\n', ((YamlSequenceNode)job["steps"]).Children.Cast<YamlMappingNode>()
             .Where(s => s.Children.ContainsKey("run")).Select(s => s["run"].ToString()));
         Assert.DoesNotContain("${{", script);
         var both = script.IndexOf("if [ \"$n\" != \"2\" ]", StringComparison.Ordinal);
-        Assert.True(both >= 0 && both < script.IndexOf("gh run rerun", StringComparison.Ordinal));
+        var rerun = script.IndexOf("gh run rerun", StringComparison.Ordinal);
+        Assert.True(both >= 0 && both < rerun);
+        // A push while it waits (A to B) must not let A's cancel or re-run take CI's per-pull-request group from B:
+        // the pull request's head and the run's attempt are checked again just before each.
+        var cancel = script.IndexOf("gh run cancel", StringComparison.Ordinal);
+        var recheck = script.IndexOf("current ||", StringComparison.Ordinal);
+        Assert.True(recheck >= 0 && recheck < cancel);
+        var again = script.IndexOf("current ||", cancel, StringComparison.Ordinal);
+        Assert.True(again > cancel && again < rerun);
+        // A plan or cancel still going when the wait runs out ends the job cleanly: the run's finish decides.
+        Assert.Contains("the run's own finish will promote it", script);
+        Assert.Contains("/attempts/$attempt/jobs", script);
     }
 
     [Theory]

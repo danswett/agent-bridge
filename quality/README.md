@@ -264,7 +264,11 @@ switched without a PR). A ready same-repo PR also runs only the fast ring until 
 `quality-gate (fast ring)`, as a draft's does. If the step can't read the statuses, it fails open to the full ring.
 When the second receipt lands, `ci-after-review.yml` (main's copy, on that `status`) re-runs the head's fast-ring
 CI run in full. If the run is still going, it cancels it first. The re-run plans again, sees both receipts and runs
-ring 1, so the required `quality-gate` still only ever comes from a full run.
+ring 1, so the required `quality-gate` still only ever comes from a full run. The run's own finish (`workflow_run`
+of CI) is a second wakeup making the same check, so a run whose plan or cancel outlasts the status wakeup's 3-minute
+wait is promoted when it finishes. Both act only on the run's current attempt, and only while the PR is still open
+and ready with this commit as its head, checked again just before the cancel and the re-run: a push in between
+leaves the old run alone.
 
 Escalations within ring 1:
 

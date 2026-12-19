@@ -1988,7 +1988,8 @@ public partial class MergeRuleTests
             }
             else if (name == "CI after review")
             {
-                Assert.Equal(["status"], triggers);
+                Assert.Equal(["status", "workflow_run"], triggers);
+                Assert.Equal(["CI"], ((YamlSequenceNode)((YamlMappingNode)on.Children[new YamlScalarNode("workflow_run")]).Children[new YamlScalarNode("workflows")]).Children.Select(n => n.ToString()));
             }
             else
             {
