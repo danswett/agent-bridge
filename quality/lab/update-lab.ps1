@@ -442,4 +442,16 @@ finally {
 }
 $summary = if ($env:GITHUB_STEP_SUMMARY) { @('--summary', $env:GITHUB_STEP_SUMMARY) } else { @() }
 dotnet $quality update-lab-verdict --run $runFile --samples $samples --mode $Mode.ToLowerInvariant() --attempt $Attempt --case $Case --out (Join-Path $Out 'result.json') @summary
-exit $LASTEXITCODE
+$code = $LASTEXITCODE
+# The three files uploaded are chosen by name. The candidate ran as this same account and could
+# have written to them, so each is held to a size a real run cannot reach, and one that is not a
+# plain file is not uploaded at all.
+foreach ($cap in @{ 'result.json' = 2MB; 'run.json' = 2MB; 'samples.jsonl' = 64MB }.GetEnumerator()) {
+    $file = Get-Item -LiteralPath (Join-Path $Out $cap.Key) -Force -ErrorAction SilentlyContinue
+    if ($file -and ($file.LinkType -or $file.PSIsContainer -or $file.Length -gt $cap.Value)) {
+        Remove-Item -LiteralPath $file.FullName -Recurse -Force
+        Set-Content -LiteralPath $file.FullName '{"removed":"not a plain file within the lab''s upload cap"}'
+        Write-Host "::warning title=Update lab ${Arch}::$($cap.Key) was not a plain file within its upload cap and was replaced"
+    }
+}
+exit $code
