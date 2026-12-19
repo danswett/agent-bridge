@@ -74,6 +74,7 @@ public sealed class SupervisorHandOverTests
         Assert.Contains(logged, m => m.Contains("still in progress"));
         Assert.Null(gate.TryEnterDelivery());
         Assert.Null(gate.TryExclude(TimeSpan.FromSeconds(5), out _));
+        Assert.False(gate.TryTypeNow()); // a doorbell or an input clear types outside a delivery (Copilot on #8507)
         Assert.True(planned.RestartToken().IsCancellationRequested);
         Assert.False(planned.TryCommitRestart(CancellationToken.None, () => { }));
     }
