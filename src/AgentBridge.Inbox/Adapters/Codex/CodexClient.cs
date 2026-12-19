@@ -31,6 +31,9 @@ public sealed class CodexClient(IAcpLines lines)
                 var (m, hasId) = (doc.RootElement, doc.RootElement.TryGetProperty("id", out var id));
                 if (m.TryGetProperty("method", out var method))
                 {
+                    // A method that is not a string names nothing this client knows: passed over, as any unknown method is. Reading it
+                    // as text threw, and that closed the transport under work in flight (review of #8051).
+                    if (method.ValueKind != JsonValueKind.String) { continue; }
                     var p = m.TryGetProperty("params", out var given) ? given.Clone() : default;
                     if (hasId) { Requested?.Invoke(id.Clone(), method.GetString()!, p); } else { Notified?.Invoke(method.GetString()!, p); }
                 }
@@ -59,12 +62,20 @@ public sealed class CodexClient(IAcpLines lines)
     }
     public Task NotifyAsync(string method, CancellationToken ct) => WriteAsync($"{{\"method\":\"{method}\"}}", ct);
     // Answers a request the server made, by its id exactly as the server wrote it. `result` is one JSON object, unindented.
-    public Task RespondAsync(JsonElement id, string result, CancellationToken ct) => WriteAsync("{\"id\":" + id.GetRawText() + ",\"result\":" + result + "}", ct);
-    async Task WriteAsync(string line, CancellationToken ct)
+    // still: asked once this write holds the line, immediately before it is written; false and nothing is written (the answer is false).
+    // An answer can wait here behind another write, and the request it answers may be settled by the server meanwhile.
+    public Task<bool> RespondAsync(JsonElement id, string result, CancellationToken ct, Func<bool>? still = null) =>
+        WriteAsync("{\"id\":" + id.GetRawText() + ",\"result\":" + result + "}", ct, still);
+    async Task<bool> WriteAsync(string line, CancellationToken ct, Func<bool>? still = null)
     {
         // Method names are fixed ASCII literals and the source-generated params JSON is unindented, so the line has no embedded newline.
         await writes.WaitAsync(ct);
-        try { await (closed ? throw new IOException("codex transport closed") : lines.WriteLineAsync(line, ct)); }
+        try
+        {
+            if (still?.Invoke() == false) { return false; }
+            await (closed ? throw new IOException("codex transport closed") : lines.WriteLineAsync(line, ct));
+            return true;
+        }
         finally { writes.Release(); }
     }
 }
