@@ -201,6 +201,26 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(next, after.Target);
     }
 
+    // The fleet, Dec 18, 2026: slots {first bootstrap, active, target already prepared by a failed try}, the pointer's
+    // previous and the ledger both naming the first bootstrap, and its package the only one gone (the download's sweep
+    // took it once no launcher held it; the active slot's was held and stayed). Every install then stopped at the
+    // ledger's pin with "Slot package no longer matches its release digest.", on each retry, for a correct target.
+    [Fact]
+    public void An_update_installs_when_only_the_first_bootstraps_package_is_gone_and_the_active_slots_is_there()
+    {
+        var first = Activated("first");
+        var active = Activated("second");
+        Assert.Equal(first, SlotMigration.Ledger(Path.Combine(Root, "stable-entry.json")));
+        Assert.Equal([active, first], new SlotPointer(Root).Targets());
+        File.Delete(Path.Combine(Root, first.Package));
+        Assert.True(File.Exists(Path.Combine(Root, active.Package)));
+        var package = MigrationPackage("third");
+        var prepared = Migration().Prepare(package.File, Version, package.Digest);
+        Assert.Equal(prepared, Migration().Activate(package.File, Version, package.Digest));
+        using var after = SlotEntry.Resolve(Root, "AgentBridge.exe");
+        Assert.Equal(prepared, after.Target);
+    }
+
     [Theory]
     [InlineData("tampered")]
     [InlineData("dropped-in")]
