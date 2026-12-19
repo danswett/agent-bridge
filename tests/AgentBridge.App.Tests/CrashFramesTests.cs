@@ -298,14 +298,10 @@ public sealed class CrashFramesTests : IDisposable
         while (pending.TryPop(out var name))
         {
             if (!reached.Add(name)) { continue; }
-            foreach (var call in methods[name].SelectMany(m => m.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.InvocationExpressionSyntax>()))
+            // Every name, not just invocations: a method group handed to the dispatcher and `presenter?.Restore()` count too.
+            foreach (var used in methods[name].SelectMany(m => m.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.SimpleNameSyntax>()))
             {
-                var called = call.Expression switch
-                {
-                    Microsoft.CodeAnalysis.CSharp.Syntax.MemberAccessExpressionSyntax member => member.Name.Identifier.ValueText,
-                    Microsoft.CodeAnalysis.CSharp.Syntax.SimpleNameSyntax simple => simple.Identifier.ValueText,
-                    _ => "",
-                };
+                var called = used.Identifier.ValueText;
                 if (methods.Contains(called) || called is "MoveAndResize" or "Move" or "Resize" or "Restore" or "Maximize") { pending.Push(called); }
             }
         }
