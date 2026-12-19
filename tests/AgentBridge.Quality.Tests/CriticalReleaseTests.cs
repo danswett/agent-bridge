@@ -28,8 +28,9 @@ public class CriticalReleaseTests
         .Single(s => s.Children.TryGetValue(new YamlScalarNode("name"), out var n) && n.ToString().StartsWith(namePrefix, StringComparison.Ordinal));
 
     static (int Code, string Output) RunGuard(string critical, string reason, string reference, string force = "false",
-        string release = "none", Dictionary<string, string>? api = null) => RunStep("plan", "A run by hand", api,
-            ("CRITICAL", critical), ("REASON", reason), ("REF", reference), ("FORCE", force), ("RELEASE", release), ("RUN_ID", "42"));
+        string release = "none", Dictionary<string, string>? api = null, string commit = "", string head = "") => RunStep("plan", "A run by hand", api,
+            ("CRITICAL", critical), ("REASON", reason), ("REF", reference), ("FORCE", force), ("RELEASE", release), ("RUN_ID", "42"),
+            ("COMMIT", commit), ("HEAD_SHA", head == "" ? Sha : head));
 
     static (int Code, string Output) RunStep(string job, string step, Dictionary<string, string>? api, params (string, string)[] env)
     {
@@ -41,8 +42,10 @@ public class CriticalReleaseTests
         // answers each read (after --jq) from the first key its path contains, and fails a read no key names.
         var fake = api is null ? "gh() { echo 'gh was called'; return 1; }\n"
             : "gh() { echo \"gh $2\" >&2; case \"$2\" in " + string.Concat(api.Select(a => $"*'{a.Key}'*) echo '{a.Value}' ;; ")) + "*) return 1 ;; esac; }\n";
-        // git answers main's head from MAIN_HEAD, as the publish job's main-head checkout would.
-        var script = fake + "git() { echo \"$MAIN_HEAD\"; }\n" + Step(job, step)["run"];
+        // git answers main's head from MAIN_HEAD, as the publish job's main-head checkout would; its first-parent line from
+        // MAIN_LINE, the subjects after the commit from MAIN_LOG, and is-ancestor fails when NOT_ANCESTOR is set.
+        var script = fake + "git() { case \"$3\" in rev-list) printf '%s\\n' $MAIN_LINE ;; log) printf '%s\\n' \"$MAIN_LOG\" ;; " +
+            "merge-base) [ -z \"$NOT_ANCESTOR\" ] ;; *) echo \"$MAIN_HEAD\" ;; esac; }\n" + Step(job, step)["run"];
         var start = new ProcessStartInfo(bash, ["-c", script]) { RedirectStandardOutput = true, RedirectStandardError = true };
         foreach (var (key, value) in env.Concat([("SHA", Sha), ("REPO", "danswett/agent-bridge"), ("RUNNER_TEMP", Path.GetTempPath())]))
             start.Environment[key] = value;
@@ -81,7 +84,7 @@ public class CriticalReleaseTests
     {
         ["ci.yml/runs?head_sha="] = "success", ["full.yml/runs"] = "success", ["event=schedule"] = "9 success",
         ["runs/9/jobs"] = "product (ubuntu-latest, 2/4)",
-        ["/releases?"] = "v0.1.100", ["/commits/v0.1.100"] = new string('b', 40),
+        ["/releases?"] = "v0.1.100", ["/commits/v0.1.100"] = new string('b', 40), ["/compare/"] = "ahead",
         ["event=workflow_dispatch"] = "101 completed success\n102 in_progress null\n103 completed success",
     };
 
@@ -114,6 +117,27 @@ public class CriticalReleaseTests
         var (code, output) = RunGuard("false", "", "refs/heads/main", release: release, api: api);
         Assert.True(code != 0, output);
         Assert.Contains(says, output, StringComparison.Ordinal);
+    }
+
+    // Fable plan 6.1: the train may name a commit behind main's head, which must be on main's line and follow the latest release.
+    [Theory]
+    [InlineData("train", "", "", null)]
+    [InlineData("dev", "", "", "commit is the train's alone")]
+    [InlineData("train", "abc", "", "commit is a full commit id")]
+    [InlineData("train", "", "diverged", "doesn't follow")]
+    [InlineData("train", "behind", "", "a train releases a commit on main")]
+    public void A_train_may_release_a_validated_commit_behind_main_s_head(string release, string commit, string afterRelease, string? says)
+    {
+        var head = new string('c', 40);
+        var api = Green();
+        api[$"/compare/{Sha}...{head}"] = commit == "behind" ? "behind" : "ahead";
+        api.Remove("/compare/");
+        api[$"/compare/{new string('b', 40)}...{Sha}"] = afterRelease == "" ? "ahead" : afterRelease;
+        var (code, output) = RunGuard("false", "", "refs/heads/main", release: release, api: api,
+            commit: commit is "" or "behind" ? Sha : commit, head: head);
+        Assert.True((says is null) == (code == 0), output);
+        if (says is null) Assert.Contains($"compare/{Sha}...{head}", output, StringComparison.Ordinal);
+        else Assert.Contains(says, output, StringComparison.Ordinal);
     }
 
     // The permanent win-arm64 waiver (#2454): Dec 15, one app-installer (win-arm64) failure in the daily ring held the train 20 hours.
@@ -241,6 +265,25 @@ public class CriticalReleaseTests
         Assert.True(code != 0, output);
         Assert.Contains(says, output, StringComparison.Ordinal);
         Assert.Contains("nothing publishes", output, StringComparison.Ordinal);
+    }
+
+    // A train's commit behind a red head (Fable plan 6.1): the head's R0 and R1 don't hold it, but it must still be on main's
+    // first-parent line with no revert after it, and follow the latest release.
+    [Theory]
+    [InlineData("", "Fix the relay", "", null)]
+    [InlineData("off", "Fix the relay", "", "is not on main's first-parent line")]
+    [InlineData("", "Revert \"Fix the relay\" (#9)", "", "a revert landed on main after")]
+    [InlineData("", "Fix the relay", "yes", "doesn't follow v0.1.100's commit")]
+    public void Under_the_publish_lock_a_train_publishes_a_commit_behind_main_s_head_only_on_its_line(string off, string log, string notAncestor, string? says)
+    {
+        var head = new string('c', 40);
+        var api = Green();
+        api["ci.yml/runs?head_sha="] = "failure";
+        var (code, output) = RunStep("publish", "A release dispatch publishes only", api, ("MAIN_HEAD", head), ("MODE", "train"),
+            ("MAIN_LINE", off == "" ? $"{head} {Sha}" : head), ("MAIN_LOG", log), ("NOT_ANCESTOR", notAncestor));
+        Assert.True((says is null) == (code == 0), output);
+        Assert.DoesNotContain("head_sha=", output, StringComparison.Ordinal);
+        if (says is not null) Assert.Contains(says, output, StringComparison.Ordinal);
     }
 
     [Fact]
