@@ -381,7 +381,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [InlineData("""{"agents":{"headless":{"copilot":"true"}}}""")]
     [InlineData("""{"agents":{"headless":{"copilot":1}}}""")]
     [InlineData("""{"agents":{"headless":true}}""")]
-    [InlineData("""{"agents":{"headless":{"copilot":true,"claude":true}}}""")]
+    [InlineData("""{"agents":{"headless":{"copilot":true,"gemini":true}}}""")]
     public void A_malformed_headless_setting_is_a_problem_never_on(string config)
     {
         Directory.CreateDirectory(root);

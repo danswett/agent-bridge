@@ -37,6 +37,10 @@ public sealed record AgentPolicy
     // Copilot launches and adoptions on this host. On unless stated false (owner, Dec 15: headless is the default); turning it
     // off never strands an inbox-owned or adopting session.
     public bool HeadlessCopilot { get; init; }
+    // agents.headless.claude (CK2): the same switch for headless Claude launches (a keeper running `claude -p`). OFF unless
+    // stated true, whatever agents.enabled says: a headless Claude session has not been run end to end on a real machine,
+    // and nothing routes its permission questions to a person yet. Nothing reads it yet either: no launch is admitted by it.
+    public bool HeadlessClaude { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -105,6 +109,8 @@ public sealed record AgentPolicy
                     foreach (var h in headless.EnumerateObject())
                     {
                         if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; headlessStated = true; }
+                        // Its own value and nothing of Copilot's: stating claude leaves copilot unstated, still following agents.enabled.
+                        else if (h.Name == "claude") { policy = policy with { HeadlessClaude = Bool(h.Value, "agents.headless.claude", problems) }; }
                         else { Unknown($"agents.headless.{h.Name}", problems); }
                     }
                     break;
