@@ -149,7 +149,9 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         if (request.Clear is not null || !Guid.TryParseExact(request.Request, "D", out var key)) { return await replies.ReplyAsync(request, peer, ct); }
         if (Attachments is not { } files) { return new(AnswerOutcome.Refused, "this host does not take attachments; send the reply without them"); }
         var from = peer ?? "";
-        var ids = string.Join(",", request.Attachments!.Select(a => a.Id.ToLowerInvariant()));
+        // A signed send's file facts are part of what it is: different facts under the same ids claim afresh, so the store checks them.
+        var ids = string.Join("\n", request.Attachments!.Select(a => a.Signed is { } s
+            ? $"{a.Id.ToLowerInvariant()}\0{s.Size}\0{s.Sha256}\0{s.Name}" : a.Id.ToLowerInvariant()));
         await staging.WaitAsync(ct);
         try
         {
