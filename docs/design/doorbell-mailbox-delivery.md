@@ -56,6 +56,11 @@ One exception (#6215): a queued owner reply (the app's typed lane path) that the
 `owner` mail when the mailbox covers its session, and after a restart it is judged on the owner reply queue's own fence,
 never a Lite grant. Where the mailbox does not cover the session it is refused at offer (`tooLargeToVerify`, naming about
 how many characters fit now), so the person sees the refusal instead of a queued reply that is refused at handoff.
+The host files its own notice for one session through `SystemNotices.Notify(session, key, text)`: `system` class, normal
+priority, mailbox only and never typed. Its UUID is the journal's keyed derivation of the session and key (no agent can
+predict and take it first), so a repeat is `Known`, not filed twice.
+It is `Ended` only when the session has no process, and otherwise `Unavailable` with a code (`notMailbox`, `storeFull`,
+`lowDisk`, `mailbox-damaged`, ...) that writes no journal record, so a later try may still file it.
 Not messages, and unchanged: words a person types at the machine (`console`), answers to an
 agent's question, approvals and trust prompts. Ingress limits do not change: the Lite path stays
 at 4096 characters per message. The mailbox removes only the composer-size bound at delivery.

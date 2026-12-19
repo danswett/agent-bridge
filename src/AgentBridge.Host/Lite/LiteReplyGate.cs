@@ -65,7 +65,7 @@ public static class LiteComposition
         IReplyTargetGate[] gates = [new AllowlistedAllTargetsGate(launches, currentSettings)];
         // The lane (S4) exists only when the host supplies its delivery gate. It stays off until laneDelivery is on; the one pump
         // wakes on the composition's Offered event, and S6 owns stopping it.
-        LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null;
+        LaneComposition? lane = null; DeliveryDispatchPump? pump = null; LaneNoticeSink? notices = null; SystemNotices? system = null;
         Func<AgentMessagingSettings> fenceSettings = () => lane is null ? currentSettings() : lane.ReadSettings();
         // #6392: restrictions come from the fence's one settings snapshot, not a config.json read per member.
         Func<bool> open = () => fenceSettings().RestrictionsOff;
@@ -99,11 +99,12 @@ public static class LiteComposition
                 } };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
+            system = new SystemNotices(lane, source, account, TimeProvider.System);
         }
         var busyStore = new BusyQueueStore(TimeProvider.System);
         return new LiteDeliver(gates, source, replier, injector, log, targetFence: targetFence, account: account) { Receiver = new(Wire.DeviceId(key.Public), Path.GetFileName(Path.TrimEndingDirectorySeparator(folder))), Drivers = drivers, ClaudeBusyQueue = () => modeOn() && currentSettings().ClaudeBusyQueue, EmptyComposerOnly = StrictComposer(launches), BusyStore = busyStore, Watcher = new BusyQueueWatcher(busyStore, TimeProvider.System), ArmKeeper = new BusyQueueArmKeeper(busyStore, TimeProvider.System), Composition = lane, Pump = pump, Inbox = inbox,
             // L5 activation cut 2: mail to an inbox-owned session is an inbox append (HostInboxDelivery), never typed or put in the lane.
-            InputOwnership = inboxReply is null ? null : ownership, InboxReply = inboxReply, Notices = notices };
+            InputOwnership = inboxReply is null ? null : ownership, InboxReply = inboxReply, Notices = notices, SystemNotices = system };
     }
 
     // #6215: owner mail (a queued owner reply filed because the composer could not show it) recovers on the owner queue's fence
