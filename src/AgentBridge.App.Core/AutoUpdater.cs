@@ -501,6 +501,7 @@ public sealed class AutoUpdater
                 Unavailable = installed is null ? NotInstalled : null,
                 Available = available,
                 Notes = available is not null ? updater.PendingNotes : null,
+                Skipped = available is null ? updater.SkippedPrerelease : null,
                 CheckedAt = updater.FoundAsOf,
                 CheckSource = updater.CheckSource,
                 GitHubRemaining = updater.GitHubRemaining,

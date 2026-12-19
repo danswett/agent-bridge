@@ -158,6 +158,7 @@ review, Low). A client sends it only to a machine whose state says `canUpdateNow
 | `unavailable` | string? | Why nothing can be asked now (`"the Slipgates app is not running on this machine, and it is what installs updates"`, `"this copy of the app was not installed by its updater, so it cannot update"`) |
 | `available` | string? | The newer release the last check found, from a device's press, the app's own schedule or its Settings; still there if its download failed, gone once a check finds nothing newer or the app's Include pre-releases changes. Before any check, or while the feed refuses, a release an earlier run of the app downloaded |
 | `notes` | string? | Its release notes |
+| `skipped` | string? | With `available` null and the app's Include pre-releases off: a newer pre-release on the list for this machine's channel that the last check passed over, so devices say so rather than "Up to date" (#8409). At most 64 characters |
 | `checkedAt` | time? | As of when the last successful check's list was fetched; a relay list includes its cache age. Age is `max(0, now - checkedAt)`, not time since this machine read the list |
 | `checkSource` | string? | `cdn` or `github` for that successful check, including a shared cached list; unknown/older hosts omit it. A failed check does not replace it |
 | `gitHubRemaining` | int? | Last directly observed GitHub API remaining quota, including 0 on a refusal; absent when unknown, never inferred from a relay |

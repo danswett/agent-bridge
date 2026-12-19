@@ -361,6 +361,40 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.Equal(1, github.Requests);
     }
 
+    // #8409: with pre-releases off, a newer pre-release on the list is what the check skipped, so the machine can say so
+    // rather than read "Up to date" while releases exist that it will never take.
+    [Theory]
+    [InlineData(false, "0.1.600", "0.1.602")]
+    [InlineData(true, "0.1.600", null)]
+    [InlineData(false, "0.1.602", null)]
+    public async Task With_pre_releases_off_a_newer_pre_release_on_the_list_is_what_the_check_skipped(bool prereleases, string installed, string? skipped)
+    {
+        var packages = Directory.CreateDirectory(Path.Combine(root, "packages")).FullName;
+        var copy = new TestVelopackLocator("AgentBridgeApp", installed, packages, null, null, null, "win");
+        static string Download(string version, string file) => $"https://github.com/danswett/agent-bridge/releases/download/v{version}/{file}";
+        static string Release(string version, bool pre) => $$"""
+            {"name":"Slipgates {{version}}","tag_name":"v{{version}}","prerelease":{{(pre ? "true" : "false")}},"published_at":"2026-12-19T1{{version[^1]}}:00:00Z","assets":[
+              {"name":"releases.win.json","url":"https://api.github.com/repos/danswett/agent-bridge/releases/assets/1","browser_download_url":"{{Download(version, "releases.win.json")}}","content_type":"application/json"}]}
+            """;
+        static string Feed(string version) =>
+            $$"""{"Assets":[{"PackageId":"AgentBridgeApp","Version":"{{version}}","Type":"Full","FileName":"AgentBridgeApp-{{version}}-full.nupkg","SHA1":"0000000000000000000000000000000000000000","SHA256":"0000000000000000000000000000000000000000000000000000000000000000","Size":1}]}""";
+        var github = new FakeGitHub
+        {
+            Answer = () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($"[{Release("0.1.602", true)},{Release("0.1.601", false)}]") },
+        };
+        using var discovery = new ReleaseDiscovery(Path.Combine(root, "app"), github, random: () => 0, cdn: false);
+        var feeds = new FakeDownloads(new()
+        {
+            [Download("0.1.602", "releases.win.json")] = Feed("0.1.602"),
+            [Download("0.1.601", "releases.win.json")] = Feed("0.1.601"),
+        });
+        var source = new DiscoveredGithubSource(VelopackHostUpdates.Repository, prereleases, discovery, feeds, installed: () => installed);
+
+        await new UpdateManager(source, null, copy).CheckForUpdatesAsync();
+
+        Assert.Equal(skipped, source.Skipped);
+    }
+
     // A list whose releases have a field of the wrong type is GitHub's answer that couldn't be
     // read, backed off and never kept, rather than a JsonException from the cache at every check.
     [Theory]

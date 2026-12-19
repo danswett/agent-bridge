@@ -33,6 +33,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
         public string? Found = "0.2.0";
         public string? Ready { get; set; }
         public string? InstalledVersion => "0.1.0";
+        public string? SkippedPrerelease { get; set; }
         public Task<string?> CheckAsync() => CheckFails is { } e ? Task.FromException<string?>(e) : Task.FromResult(Found);
         // The percentages a download reports, as Velopack's do; by default only its end.
         public int[] Steps = [100];
@@ -3089,6 +3090,16 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal(AppUpdateViewModel.DidNotInstall(why, again: true), settings.UpdateStatus);
         Assert.False(updater.Applied);
         Assert.Empty(host.Sent(HostOps.Stop));
+    }
+
+    [Fact]
+    public async Task A_check_that_skipped_a_newer_pre_release_does_not_say_up_to_date()
+    {
+        await Connected();
+        updater.Found = null;
+        updater.SkippedPrerelease = "0.3.0";
+        await settings.CheckForUpdatesAsync();
+        Assert.Equal("Running 0.1.0; 0.3.0 is a pre-release, which this machine does not take while Include pre-releases is off.", settings.UpdateStatus);
     }
 
     [Fact]

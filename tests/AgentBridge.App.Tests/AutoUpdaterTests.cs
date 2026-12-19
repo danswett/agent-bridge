@@ -99,6 +99,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         public DateTimeOffset? DiscoveredAt { get; set; }
         public string? CheckSource { get; set; }
         public int? GitHubRemaining { get; set; }
+        public string? SkippedPrerelease { get; set; }
         public DateTimeOffset? GitHubQuotaAt { get; set; }
         public string? PendingNotes => Found is null ? null : $"What {Found} changes";
         public int Probes;
@@ -3280,6 +3281,28 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Null(state.CheckSource);
         Assert.Null(state.GitHubRemaining);
         Assert.Null(state.GitHubQuotaAt);
+    }
+
+    [Fact]
+    public void A_skipped_pre_release_is_kept_to_a_version_s_length()
+    {
+        Assert.Equal("0.6.0", UpdateProtocol.Fit(new UpdateState { Skipped = "0.6.0" }).Skipped);
+        Assert.True(UpdateProtocol.Fit(new UpdateState { Skipped = new string('9', 500) }).Skipped!.Length <= 64);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_check_that_skipped_a_newer_pre_release_reports_it_with_nothing_available()
+    {
+        prefs = prefs with { AutoUpdate = false };
+        updater.Found = null;
+        updater.SkippedPrerelease = "0.3.0";
+        await StartAsync();
+
+        await AskedAsync(UpdateAskKind.Check);
+        await TwoIdleTicksAsync();
+
+        Assert.Equal(((string?)null, "0.3.0"), (auto.State.Available, auto.State.Skipped));
     }
 
     [Fact]

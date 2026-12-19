@@ -191,6 +191,10 @@ public sealed class AppUpdateViewModel : Observable
 
     // Keep the summary, but show the exact refusal too (#2869): a generic error alone left a
     // person's press impossible to diagnose. This is the machine's authenticated update UI.
+    // What a check that passed over a newer pre-release says in place of "Up to date" (#8409).
+    public static string SkippedLine(string? current, string skipped) =>
+        $"Running {current}; {skipped} is a pre-release, which this machine does not take while Include pre-releases is off.";
+
     public static string DidNotInstall(string why, bool again)
     {
         var reason = Reason(why);

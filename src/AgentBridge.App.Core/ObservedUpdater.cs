@@ -89,6 +89,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     public DateTimeOffset? FoundAsOf { get; private set; }
     public string? CheckSource { get; private set; }
     public int? GitHubRemaining => inner.GitHubRemaining;
+    public string? SkippedPrerelease => inner.SkippedPrerelease;
     public DateTimeOffset? GitHubQuotaAt => inner.GitHubQuotaAt;
     public DateTimeOffset? DiscoveredAt => inner.DiscoveredAt;
     public HaltPolicySnapshot? HaltPolicy => inner.HaltPolicy;

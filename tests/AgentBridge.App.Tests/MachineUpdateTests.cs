@@ -96,6 +96,17 @@ public sealed class MachineUpdateTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_machine_that_skipped_a_newer_pre_release_does_not_call_itself_up_to_date()
+    {
+        var row = await ListedAsync();
+
+        await remoteHost.SendAsync(UpdateProtocol.Event, Found with { Available = null, Skipped = "0.6.0" });
+
+        await Wait.UntilAsync(() => TestUi.Read(() => row.StatusText).StartsWith("Running 0.4.0; 0.6.0 is a pre-release", StringComparison.Ordinal), "the skipped pre-release");
+        Assert.DoesNotContain("Up to date", TestUi.Read(() => row.StatusText));
+    }
+
+    [Fact]
     public async Task A_machine_whose_update_needs_you_says_so_in_any_phase()
     {
         var row = await ListedAsync();

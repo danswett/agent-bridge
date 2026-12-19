@@ -1263,7 +1263,9 @@ function updateRow(updates, id, name, now, together = false, online = true) {
   let said = updateLine(s, now);
   if (idle) {
     said = s.available ? `Update available \u00b7 ${s.available} (running ${s.current ?? 'an older release'})`
-      : Number.isFinite(Date.parse(s.checkedAt)) ? `Up to date \u00b7 ${s.current ?? 'unknown'}` : 'Not checked yet';
+      : !Number.isFinite(Date.parse(s.checkedAt)) ? 'Not checked yet'
+      : s.skipped ? `Pre-release skipped \u00b7 ${s.skipped} (running ${s.current ?? 'unknown'})`
+      : `Up to date \u00b7 ${s.current ?? 'unknown'}`;
   }
   const checking = s.phase === 'checking';
   if (checking && !s.waiting) { said = 'Checking\u2026'; }

@@ -20,6 +20,8 @@ public interface IUpdater
     DateTimeOffset? DiscoveredAt => null;
     string? CheckSource => null;
     int? GitHubRemaining => null;
+    // A newer pre-release the last check passed over while "Include pre-releases" is off (#8409).
+    string? SkippedPrerelease => null;
     DateTimeOffset? GitHubQuotaAt => null;
     // Optional verified snapshot; null is unknown, never evidence that no releases are halted.
     HaltPolicySnapshot? HaltPolicy => null;
@@ -799,7 +801,10 @@ public sealed partial class SettingsViewModel : Observable
     // it fails, for the person to try again, as the banner's is (AutoUpdater.InstallAsync).
     string? Downloaded => updater.InstalledVersion is not null ? updater.Ready : null;
     static string Ready(string version) => AppUpdateViewModel.Ready(version);
-    string UpToDate => $"Up to date ({updater.InstalledVersion}).";
+    // A newer pre-release the check passed over is not "up to date" (#8409).
+    string UpToDate => updater.SkippedPrerelease is { } skipped
+        ? AppUpdateViewModel.SkippedLine(updater.InstalledVersion, skipped)
+        : $"Up to date ({updater.InstalledVersion}).";
     // The app's Restart to update for the release downloaded (AutoUpdater.RestartToUpdateAsync),
     // given the confirmation to ask; unset, Settings stops the host and applies it itself. Null
     // from it: handed to Velopack; AutoUpdater.NotNow: the person chose not to; else why not.
