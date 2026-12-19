@@ -72,6 +72,6 @@ static class LayoutCycleCapture
             catch (Exception error) { AppLog.Write($"layout cycle trace level not reset: {error.GetType().Name} 0x{error.HResult:X8}"); }
         }
         if (ui.HasThreadAccess) { Reset(); }
-        else if (!ui.TryEnqueue(Reset)) { AppLog.Write("layout cycle trace level not reset: the UI thread has shut down"); }
+        else if (!ui.TryEnqueueGuarded(Reset)) { AppLog.Write("layout cycle trace level not reset: the UI thread has shut down"); }
     }
 }
