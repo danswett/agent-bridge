@@ -8,8 +8,8 @@ namespace AgentBridge.Local.Updates;
 public static partial class InstallStateFile
 {
     public const string PointerFileName = "active-slot.json";
-    // Folders looked at for a kept verification, and names read at all: the first bounds the files touched, the second
-    // only that a listing ends.
+    // Verified folders kept, and names read at all: the first bounds the answer, the second that a listing (and the
+    // stats made while walking it) ends.
     internal const int MostFolders = 256, MostListed = 65_536;
 
     // The record to start from when state.json is missing or damaged; never throws, and writes nothing. In order:
@@ -28,7 +28,13 @@ public static partial class InstallStateFile
     // answers on its pipe): when that folder is verified and newer than the pointer's current, it is current and the
     // pointer's is previous. Without that proof the pointer's current stays current, and the newest verified folder
     // above it is pending, never dropped: nothing proves it ran, and the switch to it is a trial like any other.
-    public static InstallState? Adopt(string root, string? runningFolder, bool runningServes, out string? why)
+    public static InstallState? Adopt(string root, string? runningFolder, bool runningServes, out string? why) =>
+        Adopt(root, runningFolder, runningServes, out why, MostListed);
+
+    // `listed`: how many names in slots\ are read (MostListed; a test asks for fewer).
+    internal static InstallState? Adopt(string root, string? runningFolder, out string? why, int listed) => Adopt(root, runningFolder, false, out why, listed);
+
+    internal static InstallState? Adopt(string root, string? runningFolder, bool runningServes, out string? why, int listed)
     {
         why = null;
         try
@@ -36,7 +42,7 @@ public static partial class InstallStateFile
             if (SlotsLinked(root)) { why = SlotsAreLinked; return null; }
             if (Pointer(root) is { } pointed)
             {
-                var verified = VerifiedFolders(root, runningFolder, out why);
+                var verified = VerifiedFolders(root, runningFolder, listed, out why);
                 var adopted = runningServes && runningFolder is not null
                     && verified.FirstOrDefault(f => SameFolder(root, f.Folder, runningFolder)) is { } proven
                     && VersionRef.Order(proven.Version, pointed.Current.Version) > 0
@@ -45,7 +51,7 @@ public static partial class InstallStateFile
                 var newer = verified.LastOrDefault(f => VersionRef.Order(f.Version, adopted.Current.Version) > 0);
                 return adopted with { Pending = newer };
             }
-            var folders = VerifiedFolders(root, runningFolder, out why);
+            var folders = VerifiedFolders(root, runningFolder, listed, out why);
             if (folders.Count == 0) { return null; }
             var current = folders.FirstOrDefault(f => runningFolder is not null && SameFolder(root, f.Folder, runningFolder)) ?? folders[^1];
             var newest = folders[^1];
@@ -99,22 +105,63 @@ public static partial class InstallStateFile
 
     // Oldest first. A folder counts when SlotPointer.Remember left its verification beside it: that is written only
     // after every file was checked against the package. Whether it still verifies is for whoever starts it.
-    // The cap is on what is looked at, and is applied last: by name alone (no file touched) the folder a host runs from
-    // comes first and then the newest by version, so neither is ever the one a full folder drops, in whatever order
-    // the file system lists them. What the cap leaves out is said.
-    static List<VersionRef> VerifiedFolders(string root, string? runningFolder, out string? why)
+    // By name alone (no file touched) the folder a host runs from comes first and then the newest by version; folders
+    // are then looked at in that order and the cap counts only the ones that count. So neither the running folder nor
+    // the newest verified one is ever dropped, however many unverified or linked folders (a half-finished Prepare, a
+    // stuck download) sort above it, in whatever order the file system lists them. Nor is the release to go back to:
+    // with the cap full of newer ones, the newest verified folder older than the running one takes the last place.
+    // At most `listed` names are read; the running folder is looked at by its own name whatever the listing holds, and
+    // a listing cut short is said, as is what the cap leaves out.
+    static List<VersionRef> VerifiedFolders(string root, string? runningFolder, int listed, out string? why)
     {
         why = null;
         var slots = Path.Combine(root, "slots");
         if (Linked(slots) || !Directory.Exists(slots)) { return []; }
         var newestFirst = Comparer<VersionRef>.Create((a, b) => VersionRef.Order(b.Version, a.Version) ?? 0);
-        VersionRef[] named = [.. Directory.EnumerateDirectories(slots).Take(MostListed)
-            .Select(d => VersionRef.FromFolderName(Path.GetFileName(d))).OfType<VersionRef>()
+        var names = new List<VersionRef>();
+        var cut = false;
+        var read = 0;
+        foreach (var d in Directory.EnumerateDirectories(slots))
+        {
+            if (read++ == listed) { cut = true; break; }
+            if (VersionRef.FromFolderName(Path.GetFileName(d)) is { } v) { names.Add(v); }
+        }
+        if (RunningSlot(root, runningFolder) is { } run && !names.Any(n => SameFolder(root, n.Folder, run.Folder))) { names.Add(run); }
+        VersionRef[] named = [.. names
             .OrderByDescending(f => runningFolder is not null && SameFolder(root, f.Folder, runningFolder)).ThenBy(f => f, newestFirst)];
-        if (named.Length > MostFolders) { why = $"more than {MostFolders} version folders; the {named.Length - MostFolders} oldest are ignored"; }
-        return [.. named.Take(MostFolders).Where(f => !Linked(Path.Combine(root, f.Folder))
-                && Path.Combine(root, f.Folder + ".verified.json") is var kept && !Linked(kept) && new FileInfo(kept) is { Exists: true, Length: > 0 and <= 1 << 20 })
-            .OrderBy(f => f, Comparer<VersionRef>.Create((a, b) => VersionRef.Order(a.Version, b.Version) ?? 0))];
+        var kept = new List<VersionRef>();
+        VersionRef? running = null;
+        var older = false;
+        string? capped = null;
+        foreach (var f in named)
+        {
+            if (Linked(Path.Combine(root, f.Folder))
+                || Path.Combine(root, f.Folder + ".verified.json") is var verified && (Linked(verified)
+                    || new FileInfo(verified) is not { Exists: true, Length: > 0 and <= 1 << 20 })) { continue; }
+            var isOlder = running is not null && VersionRef.Order(f.Version, running.Version) < 0;
+            if (kept.Count == MostFolders)
+            {
+                capped = $"more than {MostFolders} verified version folders; the oldest are ignored";
+                if (running is null || older) { break; }
+                if (!isOlder) { continue; }
+                kept[^1] = f;
+                break;
+            }
+            kept.Add(f);
+            if (kept.Count == 1 && runningFolder is not null && SameFolder(root, f.Folder, runningFolder)) { running = f; }
+            older |= isOlder;
+        }
+        why = string.Join("; ", new[] { cut ? $"more than {listed} names in slots; the rest were not looked at" : null, capped }.OfType<string>()) is { Length: > 0 } said ? said : null;
+        return [.. kept.OrderBy(f => f, Comparer<VersionRef>.Create((a, b) => VersionRef.Order(a.Version, b.Version) ?? 0))];
+    }
+
+    // The folder a host is seen running from, when it is a version folder directly under slots\.
+    static VersionRef? RunningSlot(string root, string? runningFolder)
+    {
+        if (runningFolder is null) { return null; }
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(root, runningFolder)));
+        return string.Equals(Path.GetDirectoryName(full), Path.GetFullPath(Path.Combine(root, "slots")), StringComparison.OrdinalIgnoreCase)
+            && Directory.Exists(full) ? VersionRef.FromFolderName(Path.GetFileName(full)) : null;
     }
 
     // The folders this installation's programs may run from, as full paths: exactly the record's current, previous and
