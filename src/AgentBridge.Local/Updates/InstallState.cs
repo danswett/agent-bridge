@@ -220,9 +220,11 @@ public static partial class InstallStateFile
     // Writes the next record over the one the caller read: `expected` is that record, or null when the caller found
     // none it could use. Written is null, with the reason, when the record on disk is no longer that one or the write
     // failed; nothing is thrown and the old record is whole, so the caller looks again. The generation rises by one.
-    // Members this release does not know are kept. beforeReplace runs with the new bytes durable and the old record
-    // still in place (tests stop there).
-    public static (InstallState? Written, string? Why) Write(string root, InstallState? expected, InstallState next, Action? beforeReplace = null)
+    // Members this release does not know are kept. `at` is told each point a power cut could fall at (tests take the
+    // disk there): "staging" before the new bytes, "staged" with them durable beside the old record, "marked" with the
+    // generation kept in the lock too, "replaced" after the one rename. Whichever it falls at, the record still loads,
+    // the generation never goes back, and the next write clears what a cut left.
+    public static (InstallState? Written, string? Why) Write(string root, InstallState? expected, InstallState next, Action<string>? at = null)
     {
         var path = Path.Combine(root, FileName);
         var staging = Path.Combine(root, $".state-{Guid.NewGuid():N}.tmp");
@@ -234,7 +236,7 @@ public static partial class InstallStateFile
             if (writer is null) { return (null, "another writer holds the record"); }
             var disk = Read(root);
             if (expected is null ? disk.Read == StateRead.Ok : disk.State != expected) { return (null, "the record changed since it was read"); }
-            var written = next with { Generation = Math.Max(disk.State?.Generation ?? 0, next.Generation - 1) + 1 };
+            var written = next with { Generation = Math.Max(Math.Max(disk.State?.Generation ?? 0, HighWater(writer)), next.Generation - 1) + 1 };
             var json = Kept(path);
             json["Current"] = Node(written.Current);
             json["Previous"] = Node(written.Previous);
@@ -244,11 +246,21 @@ public static partial class InstallStateFile
                 { ["Version"] = p.Version, ["Count"] = p.Count, ["LastAt"] = p.LastAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture) })]);
             var bytes = JsonSerializer.SerializeToUtf8Bytes(json);
             if (bytes.Length > Limit) { return (null, "the next record is larger than a record may be"); }
+            // With the lock held no other write is under way, so a staged record here is one a cut left.
+            foreach (var left in Directory.EnumerateFiles(root, ".state-*.tmp").Take(64))
+            {
+                try { File.Delete(left); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+            at?.Invoke("staging");
             using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             { file.Write(bytes); file.Flush(flushToDisk: true); }
-            beforeReplace?.Invoke();
+            at?.Invoke("staged");
+            HighWater(writer, written.Generation);
+            at?.Invoke("marked");
             // One rename: a reader sees the old record or the new one, and a power cut leaves one of them whole.
             File.Move(staging, path, overwrite: true);
+            at?.Invoke("replaced");
             return (written, null);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or System.Security.SecurityException)
@@ -271,6 +283,23 @@ public static partial class InstallStateFile
             catch (IOException) when (tries < 20) { Thread.Sleep(50); }
             catch (IOException) { return null; }
         }
+    }
+
+    // The highest generation written here (#8403 C6), kept in the lock, a fixed 19 digits, before the record it names:
+    // a record rebuilt from damage carries on above it, so no copy read before the damage matches one written after.
+    static long HighWater(FileStream held)
+    {
+        var digits = new byte[19];
+        held.Position = 0;
+        var read = held.ReadAtLeast(digits, digits.Length, throwOnEndOfStream: false);
+        return long.TryParse(digits.AsSpan(0, read), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var high) ? high : 0;
+    }
+
+    static void HighWater(FileStream held, long generation)
+    {
+        held.Position = 0;
+        held.Write(System.Text.Encoding.ASCII.GetBytes(generation.ToString("D19", System.Globalization.CultureInfo.InvariantCulture)));
+        held.Flush(flushToDisk: true);
     }
 
     // What is on disk now, to carry the members this release does not know into the next record.

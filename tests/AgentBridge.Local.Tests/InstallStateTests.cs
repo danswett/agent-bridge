@@ -16,9 +16,9 @@ public sealed class InstallStateTests : IDisposable
     string File(string name) => Path.Combine(root, name);
     void Record(string text) => System.IO.File.WriteAllText(File(InstallStateFile.FileName), text);
 
-    InstallState Written(InstallState? expected, InstallState next)
+    InstallState Written(InstallState? expected, InstallState next, Action<string>? at = null)
     {
-        var (written, why) = InstallStateFile.Write(root, expected, next);
+        var (written, why) = InstallStateFile.Write(root, expected, next, at);
         Assert.True(written is not null, why);
         return written!;
     }
@@ -109,7 +109,7 @@ public sealed class InstallStateTests : IDisposable
         var before = System.IO.File.ReadAllBytes(File("state.json"));
         // The new bytes are already durable in their temporary file when the writer dies.
         Assert.Throws<OperationCanceledException>(() => InstallStateFile.Write(root, old, old with { Pending = V2 },
-            () => { Assert.Single(Directory.GetFiles(root, "*.tmp")); throw new OperationCanceledException("power cut"); }));
+            at => { if (at == "staged") { Assert.Single(Directory.GetFiles(root, "*.tmp")); throw new OperationCanceledException("power cut"); } }));
         Assert.Equal(before, System.IO.File.ReadAllBytes(File("state.json")));
         Assert.Equal(old, InstallStateFile.Read(root).State);
         // And the writer that comes back is not held by anything the dead one left.
@@ -249,5 +249,49 @@ public sealed class InstallStateTests : IDisposable
         Assert.Contains(reference.Invalid!, why);
         // Build metadata orders, and names nothing: a folder is named by the release alone.
         Assert.False(new VersionRef("0.1.1+abc", $"slots/0.1.1+abc-{sha}", sha).Valid);
+    }
+
+    // #8403 C7: the disk as a power cut at each point of a write leaves it (the lock as it was before the generation
+    // was kept in it, a staged record whole or torn), and then the next look. It loads, the generation never goes back,
+    // and the next write clears what the cut left.
+    [Theory]
+    [InlineData("staging", 1, 2)]
+    [InlineData("staged", 1, 2)]
+    [InlineData("torn", 1, 2)]
+    [InlineData("marked", 1, 3)]
+    [InlineData("replaced", 2, 3)]
+    public void A_power_cut_anywhere_in_a_write_leaves_a_record_that_loads_and_the_next_write_clears_up(string cut, long loads, long next)
+    {
+        var first = Written(null, new(V1));
+        var lockBefore = System.IO.File.ReadAllBytes(File(".state.lock"));
+        Dictionary<string, byte[]>? disk = null;
+        Written(first, first with { Pending = V2 }, at => disk ??= at == (cut == "torn" ? "staged" : cut)
+            ? Directory.GetFiles(root).Where(f => Path.GetFileName(f) != ".state.lock").ToDictionary(f => f, System.IO.File.ReadAllBytes) : null);
+
+        foreach (var f in Directory.GetFiles(root).Where(f => Path.GetFileName(f) != ".state.lock")) { System.IO.File.Delete(f); }
+        foreach (var (f, bytes) in disk!) { System.IO.File.WriteAllBytes(f, f.EndsWith(".tmp") && cut == "torn" ? bytes[..(bytes.Length / 2)] : bytes); }
+        if (cut is "staging" or "staged" or "torn") { System.IO.File.WriteAllBytes(File(".state.lock"), lockBefore); }
+        Assert.Equal(cut is "staging" ? 0 : cut is "replaced" ? 0 : 1, Directory.GetFiles(root, "*.tmp").Length);
+
+        var read = InstallStateFile.Read(root);
+        Assert.Equal(StateRead.Ok, read.Read);
+        Assert.Equal(loads, read.State!.Generation);
+        Assert.Equal(next, Written(read.State, read.State with { Previous = V3 }).Generation);
+        Assert.Empty(Directory.GetFiles(root, "*.tmp"));
+    }
+
+    // #8403 C6: a record rebuilt after damage carries on above every generation written here, so a copy a slow writer
+    // read before the damage does not match the rebuilt record and cannot go over it.
+    [Fact]
+    public void A_copy_read_before_damage_does_not_match_the_record_rebuilt_after_it()
+    {
+        var stale = Written(null, new(V1));
+        Written(stale, stale with { Pending = V2 });
+        Record("not json");
+
+        Assert.Equal(3, Written(null, new(V1)).Generation);
+        var (written, why) = InstallStateFile.Write(root, stale, stale with { Pending = V3 });
+        Assert.Null(written);
+        Assert.Contains("changed", why);
     }
 }
