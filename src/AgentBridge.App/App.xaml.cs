@@ -187,6 +187,7 @@ public partial class App : Application
                 Shrinker = shrinker,
                 Blobs = blobs,
                 BlobsFor = blobs is null ? null : key,
+                MachineKey = key,
                 FetchDetail = async id =>
                 {
                     try { return await conn.ReadAsync<Session>(Ops.SessionGet, new { id }, TimeSpan.FromSeconds(15)); }
