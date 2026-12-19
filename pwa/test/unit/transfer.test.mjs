@@ -126,19 +126,20 @@ test('a machine this page has no link to is asked over a short channel, its key 
   assert.deepEqual(closed.sort(), ['den', 'older']);
 });
 
-test('a shown machine whose link is not open yet is named as not answering, never left out unsaid', async () => {
+test('a shown machine whose link is not open yet is named as not answering; one with no key or no serve is asked over a short channel', async () => {
   const key = new Uint8Array(65).fill(5);
   const links = {
     den: { phase: 'open', channel: { hs: { remoteStatic: key } }, capabilities: [TRANSFER.serve] },
     laptop: { phase: 'connecting', channel: null, capabilities: [] },
     plain: { phase: 'open', channel: { hs: { remoteStatic: key } }, capabilities: [] },
+    keyless: { phase: 'open', channel: { hs: {} }, capabilities: [TRANSFER.serve] },
   };
-  const presence = ['me', 'target', 'den', 'laptop', 'plain', 'hidden'].map((id) => ({ kind: 'host', id, name: `${id} name` }));
+  const presence = ['me', 'target', 'den', 'laptop', 'plain', 'keyless', 'hidden'].map((id) => ({ kind: 'host', id, name: `${id} name` }));
   const sources = transferSourcesOf({
     presence, skip: ['me', 'target'], linkOf: (id) => links[id], nameOf: (id) => (id === 'laptop' ? 'Laptop' : null),
-    read: async () => ({ resumable: [{ id: 'r', updatedAt: '2026-12-01T00:00:00Z' }] }), unlinked: (hostId) => ({ hostId, machineName: 'Hidden', read: async () => ({ resumable: [] }) }),
+    read: async () => ({ resumable: [{ id: 'r', updatedAt: '2026-12-01T00:00:00Z' }] }), unlinked: (hostId, machineName) => ({ hostId, machineName, short: true, read: async () => ({ resumable: [] }) }),
   });
-  assert.deepEqual(sources.map((s) => s.hostId), ['den', 'laptop', 'hidden']);
+  assert.deepEqual(sources.map((s) => [s.hostId, s.short === true]), [['den', false], ['laptop', false], ['plain', true], ['keyless', true], ['hidden', true]]);
   const out = await collectRemote({ sources });
   assert.deepEqual(out.map((m) => [m.hostId, m.machineName, m.failed === true]), [['den', 'den name', false], ['laptop', 'Laptop', true]]);
 });

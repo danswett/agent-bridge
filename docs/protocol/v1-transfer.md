@@ -44,7 +44,8 @@ newest first by `updatedAt`. Those are exactly the sessions the source would res
 itself: ended, never live, in a folder approved at it ([v1-launch.md](v1-launch.md#launchoptions)).
 The PWA reads a machine it shows over the link it already keeps to it, from what it holds for that
 link while it is fresh ([v1-launch.md](v1-launch.md), `launch.options.changed`, #7708); one it does
-not show, which it keeps no link to, over a short channel of its own, closed at the deadline. A
+not show, which it keeps no link to, or whose open link proved no key or lacks `serve`, over a short channel
+of its own, closed at the deadline. A
 machine whose link is not up yet, whose read fails, or that has not answered within 15 seconds is
 named as not listed, never left out unsaid. The key a command is signed for is the one that link's
 or channel's handshake proved for that machine.

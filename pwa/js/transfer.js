@@ -134,7 +134,7 @@ async function collectEach({ sources, deadlineMs = SOURCES_DEADLINE_MS }) {
 // Which source each of the account's other machines is read through (presence entries, skip: this device and the target): a link
 // that is open and hands sessions on, through read(hostId), its kept answer; one with no link (host-session.js links only those shown)
 // through unlinked(hostId, name), a short channel. One whose link is not open yet is named as not answering (it may hold sessions), never
-// left out unsaid; an open link that does not hand sessions on offers none.
+// left out unsaid; an open link with no key or no TRANSFER.serve is asked over a short channel too, under the same deadline (Eng R7b).
 export function transferSourcesOf({ presence, skip, linkOf, nameOf, read, unlinked }) {
   return presence.flatMap((d) => {
     if (d.kind !== 'host' || skip.includes(d.id)) { return []; }
@@ -143,7 +143,7 @@ export function transferSourcesOf({ presence, skip, linkOf, nameOf, read, unlink
     const machineName = nameOf(d.id) ?? d.name ?? 'another machine';
     if (link.phase !== 'open') { return [{ hostId: d.id, machineName, key: null, read: () => Promise.reject(new Error('not connected')) }]; }
     const key = link.channel?.hs?.remoteStatic;
-    if (!key || !link.capabilities.includes(TRANSFER.serve)) { return []; }
+    if (!key || !link.capabilities.includes(TRANSFER.serve)) { return [unlinked(d.id, machineName)]; }
     return [{ hostId: d.id, machineName, key: new Uint8Array(key), read: () => read(d.id) }];
   });
 }
