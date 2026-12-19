@@ -948,6 +948,7 @@ public sealed class LaunchTests : IAsyncLifetime
         launch.Launch();
 
         Assert.Equal("waiting", launch.State);
+        Assert.False(launch.StatusUrgent);
         Assert.StartsWith("Waiting for the connection", launch.StatusText);
         ui.Release();
     }
@@ -1522,6 +1523,9 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.State == "failed", "the failure shown");
         Assert.StartsWith("Build server returned an error: ", launch.StatusText);
         Assert.Contains("The launch may have started", launch.StatusText);
+        // A host error asks the person to check the machine: said assertively, though its tone stays a warning.
+        Assert.Equal(Tone.Warn, launch.StatusTone);
+        Assert.True(launch.StatusUrgent);
         await Wait.UntilAsync(() => launch.CanLaunch, "another launch to be possible");
         remoteUi.Release();
     }
