@@ -1193,9 +1193,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         : options.Headless.Admits();
 
     // #8539: a headless session's permission requests are not routed (AnswerService answers only its forms), so an Ask session would wait on
-    // its first prompt for good. Until they are, Ask runs typed by default, and an asked-for headless Ask launch is refused.
+    // its first prompt for good. Until they are, Ask runs typed by default, and an asked-for headless Ask launch, or converting an Ask
+    // session to headless, is refused.
     const string AskTyped = "permissions are ask (a headless session cannot answer permission prompts yet)";
-    const string AskRefused = "a headless session cannot answer permission prompts yet; launch it with permissions allowAll, or typed; nothing was started";
+    const string AskCannotAnswer = "a headless session cannot answer permission prompts yet";
+    const string AskRefused = AskCannotAnswer + "; launch it with permissions allowAll, or typed; nothing was started";
+    const string AskNotConverted = AskCannotAnswer + "; this session asks for permissions, so it was left as it is";
 
     async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
@@ -1436,8 +1439,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Convert to headless (inbox-contract §7.6): a typed Copilot session this host sees is ended at its console and resumed by a keeper that
-    // loads it, in the folder and with the model it ran with, Allow all only as allowAll says (what this host launched it with; a session
-    // started by hand asks), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
+    // loads it, in the folder and with the model it ran with, with Allow all (what this host launched it with; a session started by hand
+    // asks, and one that asks is refused: #8539), at the depth it keeps (DepthKept). exit types /exit between turns and adopts the session once its console is gone
     // (StopService.ExitToHeadlessAsync); nothing is typed unless the account check passes first. Null once the keeper loaded the session;
     // otherwise why not. Refused before /exit, the session is untouched; its console gone but not adopted, it is simply ended, resumable at
     // the machine; adopted, a resume that fails is given up as an update's is (the session's error raised).
@@ -1447,6 +1450,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // Checked before /exit, as a launch is: launching turned off, or no reply path, leaves the console as it is.
         if (!Config.Enabled) { return KillSwitchCode; }
         if (ReplyPathNotReady() is not null) { return "reply-path-not-ready"; }
+        if (!allowAll) { return AskNotConverted; }
         if (source.Get(sessionId) is not { Agent: AgentKind.Copilot } session) { return "session-ended"; }
         if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
         var key = Guid.NewGuid();
