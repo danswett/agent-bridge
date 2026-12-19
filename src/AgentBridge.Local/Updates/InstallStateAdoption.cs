@@ -1,0 +1,87 @@
+using System.Text.Json;
+
+namespace AgentBridge.Local.Updates;
+
+// #8400 (epic #8397): where the record comes from on a machine that has none, and which folders an installation's
+// programs may run from. While root launchers that know only active-slot.json are still on machines, that file is the
+// older truth: adoption reads it and never changes it. Nothing in the product calls this yet.
+public static partial class InstallStateFile
+{
+    public const string PointerFileName = "active-slot.json";
+    const int MostFolders = 256;
+
+    // The record to start from when state.json is missing or damaged; never throws, and writes nothing. In order:
+    // what active-slot.json names (the layout before this record); else the version folders that carry a kept
+    // verification, where `runningFolder` (a folder a host is seen running from) is current if it is one of them and the
+    // newest is otherwise, an older one is previous, and a newer one is pending. Null when there is nothing to adopt:
+    // an installation not yet converted, which runs from current\.
+    public static InstallState? Adopt(string root, string? runningFolder = null)
+    {
+        try
+        {
+            if (Pointer(root) is { } pointed) { return pointed; }
+            var folders = VerifiedFolders(root);
+            if (folders.Count == 0) { return null; }
+            var current = folders.FirstOrDefault(f => runningFolder is not null && SameFolder(root, f.Folder, runningFolder)) ?? folders[^1];
+            var newest = folders[^1];
+            return new(current, folders.LastOrDefault(f => VersionRef.Order(f.Version, current.Version) < 0),
+                VersionRef.Order(newest.Version, current.Version) > 0 ? newest : null);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException
+            or InvalidOperationException or NotSupportedException or System.Security.SecurityException)
+        { return null; }
+    }
+
+    static bool SameFolder(string root, string folder, string other) => string.Equals(
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(root, folder))),
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(root, other))), StringComparison.OrdinalIgnoreCase);
+
+    // active-slot.json read as SlotLayout.ActiveEntry reads it: only the members needed, whatever else it holds.
+    static InstallState? Pointer(string root)
+    {
+        if (Bytes(Path.Combine(root, PointerFileName), 16 * 1024, out _) is not { } bytes) { return null; }
+        try
+        {
+            using var document = JsonDocument.Parse(bytes, new() { MaxDepth = 8 });
+            var json = document.RootElement;
+            if (json.ValueKind != JsonValueKind.Object || Slot(json, "Current") is not { } current) { return null; }
+            return new(current, Slot(json, "Previous"), null, Number(json, "Generation") is > 0 and var generation ? generation : 0, []);
+        }
+        // A damaged pointer is no pointer: the version folders are looked at next.
+        catch (JsonException) { return null; }
+    }
+
+    static VersionRef? Slot(JsonElement json, string name)
+    {
+        if (!json.TryGetProperty(name, out var target) || target.ValueKind != JsonValueKind.Object
+            || !target.TryGetProperty("Slot", out var slot) || slot.ValueKind != JsonValueKind.Object
+            || Text(slot, "RelativePath")?.Replace('\\', '/').Split('/') is not ["slots", var folder]) { return null; }
+        // The folder's name carries the package's SHA-256 whichever digest the receipt holds (SlotPointer.Pin).
+        return VersionRef.FromFolderName(folder) is { } named && named.Version.Equals(Text(slot, "Version"), StringComparison.OrdinalIgnoreCase) ? named : null;
+    }
+
+    // Oldest first. A folder counts when SlotPointer.Remember left its verification beside it: that is written only
+    // after every file was checked against the package. Whether it still verifies is for whoever starts it.
+    static List<VersionRef> VerifiedFolders(string root)
+    {
+        var slots = Path.Combine(root, "slots");
+        if (Linked(slots) || !Directory.Exists(slots)) { return []; }
+        return [.. Directory.EnumerateDirectories(slots).Take(MostFolders).Where(d => !Linked(d))
+            .Select(d => VersionRef.FromFolderName(Path.GetFileName(d)))
+            .OfType<VersionRef>()
+            .Where(f => Path.Combine(slots, Path.GetFileName(f.Folder) + ".verified.json") is var kept && !Linked(kept) && new FileInfo(kept) is { Exists: true, Length: > 0 and <= 1 << 20 })
+            .OrderBy(f => f, Comparer<VersionRef>.Create((a, b) => VersionRef.Order(a.Version, b.Version)))];
+    }
+
+    // The folders this installation's programs may run from, as full paths: exactly the record's current, previous and
+    // pending. Without a usable record, what Adopt would start from. current\ is named only when there is nothing else
+    // to name, the installation not yet converted; once a record or a pointer exists, a program in current\ is the
+    // pre-slot copy an old shortcut starts (audit row 11) and is not one of ours. Never throws.
+    public static IReadOnlyList<string> NamedFolders(string root)
+    {
+        var state = Read(root).State ?? Adopt(root);
+        return state is null ? [Path.Combine(Path.GetFullPath(root), "current")]
+            : [.. new[] { state.Current, state.Previous, state.Pending }.OfType<VersionRef>()
+                .Select(v => Path.GetFullPath(Path.Combine(root, v.Folder))).Distinct(StringComparer.OrdinalIgnoreCase)];
+    }
+}
