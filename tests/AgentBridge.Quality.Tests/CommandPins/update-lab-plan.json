@@ -1,0 +1,5 @@
+{"Order":100,"Args":[],"Code":null,"Text":"update-lab-plan needs --case.","Usage":[
+  "  update-lab-plan --case NAME",
+  "      One case of the update lab as JSON for its harness: what is staged, each offer (the feed, what",
+  "      must then be true, what is judged), the failures expected of today's product and the target."
+]}
