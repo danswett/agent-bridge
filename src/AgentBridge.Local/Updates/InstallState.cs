@@ -267,7 +267,7 @@ public static partial class InstallStateFile
     // A handle, so a writer that dies lets go by itself. Tried for a second and then given up: a hung writer delays
     // this look, and the next look tries again. On Windows the lock is opened as itself (never through a link, so
     // nothing is made where a link points) and a handle that is a link is let go, whenever the link was put there.
-    internal static FileStream? Lock(string root)
+    internal static FileStream? Lock(string root, Func<Microsoft.Win32.SafeHandles.SafeFileHandle, FileAttributes>? attributes = null)
     {
         var path = Path.Combine(root, LockName);
         for (var tries = 0; ; tries++)
@@ -277,9 +277,9 @@ public static partial class InstallStateFile
                 if (!OperatingSystem.IsWindows())
                 {
                     var plain = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None);
-                    if (!Linked(path)) { return plain; }
-                    plain.Dispose();
-                    return null;
+                    var kept = false;
+                    try { return (kept = !Linked(path)) ? plain : null; }
+                    finally { if (!kept) { plain.Dispose(); } }
                 }
                 var handle = CreateFileW(path, 0xC0000000, FileShare.None, 0, FileMode.OpenOrCreate, OpenReparsePoint, 0);
                 if (handle.IsInvalid)
@@ -290,11 +290,12 @@ public static partial class InstallStateFile
                     if (error is 32 or 33) { throw new IOException("the lock is held"); }
                     return null;
                 }
-                if ((File.GetAttributes(handle) & FileAttributes.ReparsePoint) == 0) { return new FileStream(handle, FileAccess.ReadWrite, 1); }
-                handle.Dispose();
-                return null;
+                // Let go on every way out but the one that hands it on: a look that throws must not leave it to the GC.
+                FileStream? taken = null;
+                try { return taken = ((attributes ?? File.GetAttributes)(handle) & FileAttributes.ReparsePoint) == 0 ? new FileStream(handle, FileAccess.ReadWrite, 1) : null; }
+                finally { if (taken is null) { handle.Dispose(); } }
             }
-            catch (DirectoryNotFoundException) { return null; }
+            catch (Exception e) when (e is DirectoryNotFoundException or UnauthorizedAccessException) { return null; }
             catch (IOException) when (tries < 20) { Thread.Sleep(50); }
             catch (IOException) { return null; }
         }

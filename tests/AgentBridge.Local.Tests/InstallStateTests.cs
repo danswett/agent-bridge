@@ -155,6 +155,18 @@ public sealed class InstallStateTests : IDisposable
         using var second = InstallStateFile.Lock(root);
         Assert.NotNull(second);
     }
+
+    // A look at the opened handle that throws (a device such as NUL answers GetAttributes so) lets the handle go at
+    // once: left to the GC, it would hold the lock against every writer after it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_handle_whose_look_throws_is_let_go_at_once(bool io)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.Null(InstallStateFile.Lock(root, _ => throw (io ? new IOException("probe") : new UnauthorizedAccessException("probe"))));
+        using var after = new FileStream(File(".state.lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+    }
     // A file link to `target` (which is not made), or a junction to it where a link cannot be made without rights
     // (Windows without developer mode; the folder is then made, and true is returned).
     static bool LinkAt(string link, string target)
