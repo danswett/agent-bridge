@@ -69,6 +69,17 @@ public sealed class HostSupervisorTests
         Assert.Equal(3, logged.Count(l => l == "switch: not measured: InvalidOperationException"));
     }
 
+    // The launcher's own top-level code cannot be run here: the telling is on the pool, so no start waits for the record's file.
+    [Fact]
+    public void The_launcher_tells_the_measurement_on_the_pool_never_before_it_starts_the_host_again()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+
+        Assert.Contains("(code, crash) => _ = Task.Run(() => AgentBridge.Host.Core.Switches.SwitchRecord.HostExited(profileFolder, code, crash, TimeProvider.System)),",
+            File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.HostLauncher", "Program.cs")));
+    }
+
     [Fact]
     public async Task A_stop_from_the_app_before_the_launcher_could_be_found_starts_no_host()
     {

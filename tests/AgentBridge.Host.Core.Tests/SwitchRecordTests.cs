@@ -105,7 +105,9 @@ public sealed class SwitchRecordTests : IDisposable
         await back.Flushed;
         Assert.DoesNotContain(logged, l => l.StartsWith("switch: host away", StringComparison.Ordinal));
 
-        window.SetResult();   // the minute ends: the await continues here, before this returns
+        window.SetResult();   // the minute ends; where the await continues is the scheduler's choice, so it is waited for
+        using var patience = new CancellationTokenSource(Prompt);
+        while (!back.Done) { await Task.Delay(5, patience.Token); }
         await back.Flushed;
 
         Assert.Contains($"switch: host away 4.0 s (ask->stop ?; stop->exit 0.0, exit->start 4.0, start->pipe 0.0, pipe->stores 0.0; relay ?; keepers 1/? by +0.0; sessions 1/?) 0.1.1 -> 0.1.2 cause=unknown by=? layout=slot arch={Arch}", logged);
@@ -213,7 +215,9 @@ public sealed class SwitchRecordTests : IDisposable
         back.Mark(SwitchRecord.Pipe);
         back.Mark(SwitchRecord.Stores, 5);
 
+        await back.Flushed;
         Assert.Equal(TimeSpan.FromSeconds(7.8), SwitchRecord.Summarize(back.Last!).Away);
+        Assert.DoesNotContain(logged, l => l.Contains("not measured", StringComparison.Ordinal));
         Assert.Equal(("restart", "app", "0xE0434352", "0.1.1"), (back.Last!.Cause, back.Last.By, back.Last.Crash, back.Last.From));
         Assert.EndsWith($"cause=restart by=app layout=slot arch={Arch} crash=0xE0434352", back.View!.Summary.Line);
     }
@@ -293,9 +297,10 @@ public sealed class SwitchRecordTests : IDisposable
     public async Task A_log_that_never_returns_and_a_count_that_never_comes_hold_up_no_mark_and_no_read_of_the_view()
     {
         using var never = new ManualResetEventSlim();
-        var host = Host("new", log: _ => never.Wait());
+        HostSwitch host = null!;
         await Task.Run(() =>
         {
+            host = Host("new", log: _ => never.Wait());
             host.Mark(SwitchRecord.Pipe);
             host.Mark(SwitchRecord.Stores, 2);
             host.Keeper(Guid.NewGuid());
