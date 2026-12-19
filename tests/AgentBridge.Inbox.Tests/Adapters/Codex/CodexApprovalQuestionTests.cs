@@ -30,7 +30,7 @@ public sealed class CodexApprovalQuestionTests
     }
     static readonly TimeSpan Within = TimeSpan.FromSeconds(5);
     // Spaced and ordered as no serializer here would write it: what is carried is the server's own text, not a re-rendering.
-    const string Command = """{"threadId":"thr_1", "turnId":"turn_1","itemId":"call_1","startedAtMs":1765900000000,"command":"git  push --force","cwd":"C:\\work\\repo","reason":"needs the network","commandActions":[{"type":"unknown","command":"git  push --force"}],"proposedExecpolicyAmendment":["git","push"]}""";
+    const string Command = """{"threadId":"thr_1", "turnId":"turn_1","itemId":"call_1","startedAtMs":1765900000000,"command":"git  push --force","cwd":"C:\\work\\repo","reason":"needs the network","commandActions":[{"type":"unknown","command":"git  push --force"}],"proposedExecpolicyAmendment":null,"additionalPermissions":null,"proposedNetworkPolicyAmendments":null}""";
     const string Changes = """[{"path":"C:\\work\\repo\\a.txt", "kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-old\n+new\n"}]""";
     const string Patch = """{"threadId":"thr_1","turnId":"turn_1","itemId":"patch_1","startedAtMs":1765900000001,"reason":null,"grantRoot":null}""";
     const string Size = """{"id":"size","header":"Size","question":"Which size?","options":[{"label":"Small","description":"Compact"},{"label":"Large","description":"Roomy"}]}""";
@@ -135,6 +135,14 @@ public sealed class CodexApprovalQuestionTests
         { "a managed checkpoint", "item/commandExecution/requestApproval", Command.Replace("\"reason\"", "\"kind\":\"humanCommand\",\"reason\"") },
         { "a kind that is not text", "item/commandExecution/requestApproval", Command.Replace("\"reason\"", "\"kind\":null,\"reason\"") },
         { "a managed-network prompt", "item/commandExecution/requestApproval", Command.Replace("\"reason\"", "\"networkApprovalContext\":{\"host\":\"example.com\",\"protocol\":\"https\"},\"reason\"") },
+        // Asking for more than this one call: any value but null, an empty one too (review of #8233). Allow writes a plain accept,
+        // and what accept means for a rule or a wider sandbox is Codex's to decide, not what "Run a command" showed a person.
+        { "a command proposing a rule for later calls", "item/commandExecution/requestApproval", Command.Replace("\"proposedExecpolicyAmendment\":null", "\"proposedExecpolicyAmendment\":[\"git\",\"push\"]") },
+        { "a command proposing an empty rule", "item/commandExecution/requestApproval", Command.Replace("\"proposedExecpolicyAmendment\":null", "\"proposedExecpolicyAmendment\":[]") },
+        { "a command proposing network rules for later requests", "item/commandExecution/requestApproval", Command.Replace("\"proposedNetworkPolicyAmendments\":null", "\"proposedNetworkPolicyAmendments\":[{\"host\":\"example.com\",\"action\":\"allow\"}]") },
+        { "a command proposing no network rules", "item/commandExecution/requestApproval", Command.Replace("\"proposedNetworkPolicyAmendments\":null", "\"proposedNetworkPolicyAmendments\":[]") },
+        { "a command asking for a wider sandbox", "item/commandExecution/requestApproval", Command.Replace("\"additionalPermissions\":null", "\"additionalPermissions\":{\"fileSystem\":{\"write\":[\"C:\\\\\"]}}") },
+        { "a command asking for empty permissions", "item/commandExecution/requestApproval", Command.Replace("\"additionalPermissions\":null", "\"additionalPermissions\":{}") },
         { "a file change for an item whose changes were never read", "item/fileChange/requestApproval", Patch.Replace("patch_1", "patch_2") },
         { "a file change asking for a root for the session", "item/fileChange/requestApproval", Patch.Replace("\"grantRoot\":null", "\"grantRoot\":\"C:\\\\work\"") },
         { "a file change for another thread", "item/fileChange/requestApproval", Patch.Replace("thr_1", "thr_other") },
@@ -153,6 +161,35 @@ public sealed class CodexApprovalQuestionTests
         Request("7", method, parameters);
         Assert.True((await Open()).Count == 0, what);
         Assert.True(await server.Silent(), what);
+    }
+
+    // Nothing else will ever say a turn is waiting on a request no one is shown: the event is what a host's notice is raised from.
+    [Theory]
+    [InlineData("\"proposedExecpolicyAmendment\":null", "\"proposedExecpolicyAmendment\":[\"git\",\"push\"]", true)]
+    [InlineData("\"additionalPermissions\":null", "\"additionalPermissions\":{\"network\":{\"enabled\":true}}", true)]
+    [InlineData("\"reason\"", "\"networkApprovalContext\":{\"host\":\"example.com\",\"protocol\":\"https\"},\"reason\"", true)]
+    [InlineData("thr_1", "thr_other", false)]   // not this thread's: nothing of ours waits
+    [InlineData("call_1", "call_2", false)]     // shown: its question says so
+    public async Task An_approval_of_this_turn_that_is_not_shown_says_so_in_one_event_and_one_that_is_shown_or_not_ours_does_not(string was, string now, bool said)
+    {
+        await InTurn();
+        AskCommand(parameters: Command.Replace(was, now));
+        AskCommand(parameters: Command.Replace(was, now));   // said again: the same request, so no second event
+        AskInput();   // a question after it, so every event before this one has been raised
+        var events = await Events(now == "thr_other" ? 3 : 4);
+        Assert.Equal(said ? 1 : 0, events.Count(e => e.Kind == "approval-not-shown" && e.TurnId == "turn_1" && e.QuestionId is null && e.OperationId is null));
+        Assert.True(await server.Silent());
+    }
+
+    // A runtime that sends many cannot fill the log with them: 64 a turn, then nothing.
+    [Fact]
+    public async Task Not_shown_approvals_past_sixty_four_in_a_turn_raise_nothing_more()
+    {
+        await InTurn();
+        for (var i = 100; i < 170; i++) { AskCommand(i.ToString(System.Globalization.CultureInfo.InvariantCulture), Command.Replace("\"command\":\"git  push --force\",", "")); }
+        AskInput();   // a question after them, so every event before this one has been raised
+        var events = await Events(67);
+        Assert.Equal((64, "question"), (events.Count(e => e.Kind == "approval-not-shown"), events[^1].Kind));
     }
 
     [Theory]
@@ -251,22 +288,10 @@ public sealed class CodexApprovalQuestionTests
         var input = adapter.Question(open.Single(q => adapter.Question(q)!.ItemId == "item_9"))!;
         Assert.Null(input.Input);
         Assert.Equal(("size", "Size", "Which size?"), (input.Questions[0].Id, input.Questions[0].Header, input.Questions[0].Text));
-    }
-
-    // Until the next slice an approval has no answer at all. It must not be answered as user input is: that would write a response
-    // of the wrong shape to an approval request.
-    [Fact]
-    public async Task An_approval_is_not_answered_yet_so_an_answer_is_refused_with_nothing_written_and_the_question_still_open()
-    {
-        await InTurn();
-        AskCommand();
-        var id = Assert.Single(await Open());
-
-        var result = await adapter.AnswerAsync(id, Env("""{"Run a command: needs the network":"Allow"}""", Verb.Answer, id), default).WaitAsync(Within);
-
-        Assert.Equal((Outcome.Refused, "answer:not-the-questions-answers", true), (result.Outcome, result.Reason, result.ProvenNoEffect));
-        Assert.True(await server.Silent());
-        Assert.Equal(id, Assert.Single(await Open()));
+        // The approval the cap kept from opening is not shown, and says so once, however often it is repeated (the log here keeps two).
+        AskCommand("10", Command.Replace("call_1", "call_2"));
+        await Open();
+        Assert.Equal(["question", "approval-not-shown"], (await Events(2)).Select(e => e.Kind));
     }
 
     [Fact]
@@ -275,7 +300,6 @@ public sealed class CodexApprovalQuestionTests
         Assert.Equal("""{"cwd":"C:\\work"}""", (await Negotiated()).GetProperty("params").GetRawText());
         var declared = (await adapter.NegotiateAsync(default).WaitAsync(Within)).Capabilities.Declared;
         Assert.Equal(new Capability(Support.Qualified, "codex:request-user-input-and-command-or-file-change-approval"), declared[Cap.Questions]);
-        Assert.Equal(new Capability(Support.Qualified, "codex:request-user-input-one-string-a-question"), declared[Cap.Answer]);   // approvals: next slice
         var asking = new FakeServer();
         var other = new CodexAppServerAdapter(new CodexClient(asking), @"C:\work", approvalPolicy: "untrusted", sandbox: "read-only");
         var negotiate = other.NegotiateAsync(default);

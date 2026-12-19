@@ -13,10 +13,10 @@ namespace AgentBridge.Inbox.Adapters.Codex;
 // request_user_input reaches a client however the model called it (seen live Dec 16: a TUI session wrote the call to its rollout
 // only as code-mode JavaScript), is an open question bound to its turn, with its questions and options as data. It is
 // answered by AnswerAsync with the request's own response.
-// X6 approvals, first part (INERT: no launch starts a Codex keeper that asks, CodexPermissions): the server's requests to approve one
+// X6 approvals (INERT: no launch starts a Codex keeper that asks, CodexPermissions): the server's requests to approve one
 // command (item/commandExecution/requestApproval) or one file change (item/fileChange/requestApproval) are open questions too, each
 // with exactly two answers, Allow and Deny, and the call's input as data. Shapes read from the installed Codex's generated schema
-// (cli 0.178.0, Dec 16); no approval has been seen live yet. Nothing here answers one: not by default, not by rule, not after a wait.
+// (cli 0.178.0, Dec 16); no approval has been seen live yet. Only a person's answer answers one (AnswerAsync): never a default, a rule or a wait.
 // sandbox: thread/start's own (read-only | workspace-write | danger-full-access); null leaves the person's Codex configuration as it is.
 public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity, string? model = null, bool plan = false, string? approvalPolicy = null, string? sandbox = null) : IInboxAdapter
 {
@@ -32,7 +32,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         [Cap.SafePoints] = new(Support.Unsupported, "codex:not-yet-observed"), [Cap.ConcurrentOwnerInput] = new(Support.Unsupported, "codex:not-observed"),
         [Cap.BackgroundPhase] = new(Support.Unsupported, "codex:no-background-phase"),
         [Cap.DurableIngestionQuery] = new(Support.Unsupported, "adapter-lifetime-only"), [Cap.StateEvents] = new(Support.Qualified, "codex:turn-started-completed"),
-        [Cap.Answer] = new(Support.Qualified, "codex:request-user-input-one-string-a-question"), [Cap.Questions] = new(Support.Qualified, "codex:request-user-input-and-command-or-file-change-approval"), [Cap.AnswerResolution] = new(Support.Qualified, "codex:server-request-resolved"),
+        [Cap.Answer] = new(Support.Qualified, "codex:request-user-input-one-string-a-question;approval-allow-or-deny-one-call"), [Cap.Questions] = new(Support.Qualified, "codex:request-user-input-and-command-or-file-change-approval"), [Cap.AnswerResolution] = new(Support.Qualified, "codex:server-request-resolved"),
     }, MaxInputBytes);
     sealed class Op(Guid id, string fingerprint, ReadOnlyMemory<byte> payload)
     {
@@ -67,6 +67,12 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     readonly List<(JsonElement Id, string Turn, CodexQuestion Question)> secrets = []; // secret-only requests read before turn/start was answered
     // X6: a file-change item's changes as the server last wrote them, by item id. Its approval request names the item and carries none.
     readonly Dictionary<string, (string Turn, JsonElement Changes)> fileChanges = [];
+    // X6: answers claimed for a request that showed an input and not yet written, by the item they answer. A claimed question has
+    // left the open ones, so Changed marks it here instead: an Allow that waited behind another write was written for a patch the
+    // person was never shown (review of #8233). Stale: why it must not be written, once it must not: its changes moved, or its turn
+    // ended or the stream closed while it waited, and the request id it answers is the runtime's to settle or use again.
+    sealed class Claim(string item) { public readonly string Item = item; public string? Stale; }
+    readonly List<Claim> claimed = [];
     static readonly CodexOption[] AllowOrDeny = [new("Allow", "Let this one call run as asked."), new("Deny", "Refuse this call; the turn goes on.")];
     readonly Lock gate = new();
     readonly Dictionary<Guid, Op> ops = [];
@@ -112,6 +118,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         if (method != "item/tool/requestUserInput")
         {
             if (Approval(method, p, turn, item) is var (what, input)) { Open(id, p, turn, item, [new(what, "Permission", what, false, false, AllowOrDeny)], input); }
+            else if (method is "item/commandExecution/requestApproval" or "item/fileChange/requestApproval") { NotShown(id, p, turn); }
             return;
         }
         var asked = new List<CodexAsked>();
@@ -150,7 +157,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         if (method == "item/commandExecution/requestApproval")
         {
             var plain = Prop(p, "kind") is { ValueKind: JsonValueKind.Undefined } or { ValueKind: JsonValueKind.String } && (Text(p, "kind") ?? "command") == "command";
-            return plain && Text(p, "command") is { Length: > 0 } && None(p, "networkApprovalContext") ? ("Run a command" + why, p.GetRawText()) : null;
+            return plain && Text(p, "command") is { Length: > 0 } && !More.Any(m => !None(p, m)) ? ("Run a command" + why, p.GetRawText()) : null;
         }
         if (method != "item/fileChange/requestApproval" || !None(p, "grantRoot")) { return null; }
         lock (gate)
@@ -158,6 +165,26 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             return fileChanges.TryGetValue(item, out var seen) && seen.Turn == turn && seen.Changes.GetArrayLength() > 0
                 ? ("Change files" + why, "{\"request\":" + p.GetRawText() + ",\"changes\":" + seen.Changes.GetRawText() + "}") : null;
         }
+    }
+    // A command request that asks for more than this one call: a managed-network prompt, a wider sandbox for the call
+    // (additionalPermissions), or a rule for later calls or later requests (proposedExecpolicyAmendment,
+    // proposedNetworkPolicyAmendments). "accept" for such a request means what Codex decides it means, so it is never shown as
+    // "Run a command". Any value there but null, an empty one too, is asking. The request's other properties are not read here
+    // and go to a person as they were written, in Input: cwd, commandActions, approvalId, environmentId, startedAtMs.
+    static readonly string[] More = ["networkApprovalContext", "additionalPermissions", "proposedExecpolicyAmendment", "proposedNetworkPolicyAmendments"];
+    // An approval of this thread's open turn that opens nothing stays unanswered and its turn waits: the event is what a host's
+    // notice is raised from (as question-secret-skipped is), since no question will ever say so. Once for a request id in a turn,
+    // and for at most MostNotShown of them: a runtime that repeats one, or sends many, cannot push real events out of the log.
+    const int MostNotShown = 64;
+    readonly HashSet<string> notShown = [];
+    void NotShown(JsonElement id, JsonElement p, string turn)
+    {
+        lock (gate) { if (!lost && threadId is not null && Text(p, "threadId") == threadId) { Unshown(id, turn); } }
+    }
+    // Caller holds the gate.
+    void Unshown(JsonElement id, string turn)
+    {
+        if (current?.Id == turn && notShown.Count < MostNotShown && notShown.Add(id.GetRawText())) { Emit("approval-not-shown", null, null, turn: turn); }
     }
     static bool None(JsonElement e, string name) => Prop(e, name).ValueKind is JsonValueKind.Undefined or JsonValueKind.Null;
     // X6: the changes of a file-change item, as written. If they are no longer the ones an open approval question shows, that question
@@ -170,6 +197,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             questions.Remove(q.Question.Id); retired.Add(q.Question.Id);
             Emit("question-closed", null, null, q.Question.Id);
         }
+        foreach (var c in claimed.Where(c => c.Item == item)) { c.Stale ??= "stale:question-changed"; }
         if (fileChanges.Count >= capacity) { fileChanges.Clear(); }
         fileChanges[item] = (turn, changes);
     }
@@ -179,7 +207,9 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         {
             if (lost || threadId is null || Text(p, "threadId") != threadId) { return; }
             var qid = new Guid(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"{RuntimeEpoch:N}|{threadId}|{turn}|{id.GetRawText()}")).AsSpan(0, 16));
-            if (questions.ContainsKey(qid) || retired.Contains(qid) || questions.Count + retired.Count >= capacity) { return; }
+            if (questions.ContainsKey(qid) || retired.Contains(qid)) { return; }
+            // Past the cap nothing opens; an approval that would have been shown is one more that is not, and says so.
+            if (questions.Count + retired.Count >= capacity) { if (input is not null) { Unshown(id, turn); } return; }
             // Only in this adapter's own turn: the one open, or the one whose turn/start is not answered yet (its id is not known
             // here until then; a question that turns out to be another turn's is closed when the answer names it). A turn this
             // adapter did not start, or one already over, would leave a question nothing here could ever close.
@@ -333,10 +363,11 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     // secret one goes back with no answer, and a question-secret-skipped event says so, for the host's notice. Writing the
     // response is provider admission only; resolution is the server's later serverRequest/resolved for that request id. The operation and
     // its question are claimed together under the gate, so a retry shares the one attempt and no second answer reaches the same request.
+    // X6: an approval is answered by the same door under the same rules, with { "<the question's text>": "Allow" | "Deny" } (Response).
     public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct)
     {
         var op = envelope.Fields.OperationId;
-        Asked asked; string response; TaskCompletionSource<AdapterResult> attempt;
+        Asked asked; string response; TaskCompletionSource<AdapterResult> attempt; Claim? claim;
         lock (gate)
         {
             if (answers.TryGetValue(op, out var known)) { return known.Fingerprint == envelope.Fingerprint ? known.Result : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
@@ -353,6 +384,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             resolving[asked.NativeId.GetRawText()] = new(questionId, op);
             (response, attempt) = (built, new(TaskCreationOptions.RunContinuationsAsynchronously));
             answers[op] = (envelope.Fingerprint, attempt.Task);
+            claim = asked.Question.Input is null ? null : new(asked.Question.ItemId);
+            if (claim is not null) { claimed.Add(claim); }
         }
         return Written();
 
@@ -363,15 +396,18 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             // The server may settle the request (its turn interrupted, or answered elsewhere) while this answer waits behind another
             // write. Asked at the moment of writing: an answer to a request already settled is not written, and is not credited with a
             // resolution that was never its own (review of #8055).
-            bool Open() { lock (gate) { return !(resolving.TryGetValue(key, out var waiting) && waiting.Op == op && waiting.Seen); } }
+            // Nor is an answer to a file change written once its changes are no longer the ones it was given for (Changed): asked at
+            // the same moment, so a patch that moved while this waited is never approved, or declined, unseen.
+            bool Open() { lock (gate) { return claim?.Stale is null && !(resolving.TryGetValue(key, out var waiting) && waiting.Op == op && waiting.Seen); } }
             try
             {
                 result = await rpc.RespondAsync(asked.NativeId, response, CancellationToken.None, Open) ? new(Outcome.Answered, asked.Question.ItemId, State: ProviderAdmitted)
-                    : new(Outcome.Stale, asked.Question.ItemId, "stale:question-settled", ProvenNoEffect: true, State: RejectedStale);
+                    : new(Outcome.Stale, asked.Question.ItemId, Why() ?? "stale:question-settled", ProvenNoEffect: true, State: RejectedStale);
             }
             catch (Exception e) when (e is not OutOfMemoryException) { result = new(Outcome.Unknown, asked.Question.ItemId, "outcome-unknown:" + e.GetType().Name); }
             lock (gate)
             {
+                if (claim is not null) { claimed.Remove(claim); }
                 Emit(result.Outcome switch { Outcome.Answered => "question-answered", Outcome.Stale => "question-closed", _ => "question-unknown" }, null, result.State, questionId, op);
                 if (result.Outcome == Outcome.Answered && asked.Question.Questions.Any(q => q.Secret)) { Emit("question-secret-skipped", null, null, questionId, op); }
                 if (resolving.TryGetValue(key, out var r) && r.Op == op)
@@ -383,8 +419,12 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             }
             attempt.TrySetResult(result);
             return result;
+            string? Why() { lock (gate) { return claim?.Stale; } }
         }
     }
+    // X6: the turn is over, or the stream closed: an answer still waiting for the line is for a request the runtime has settled, and
+    // is not written to its id (which a later turn may use again). Caller holds the gate.
+    void Settle() { foreach (var c in claimed) { c.Stale ??= "stale:question-settled"; } }
     void Resolved(string key, Resolving r) { resolving.Remove(key); if (answers.ContainsKey(r.Op)) { answerResolved.Add(r.Op); } Emit("question-resolved", null, AnswerResolved, r.Question, r.Op); }
     // The response for a payload that answers exactly this request's questions, or null. Written by a JSON writer: nothing of the payload
     // reaches the line unescaped.
@@ -395,8 +435,16 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         catch (JsonException) { return null; }
         using (doc)
         {
-            // X6, first part: an approval is not answered yet (next slice), and never as user input is: nothing is written.
-            if (question.Input is not null) { return null; }
+            // X6, second part: an approval. The payload names its one question and says "Allow" or "Deny", and nothing else at all. What
+            // is written is one of two fixed responses, the schema's plain decision for this one call: accept, or decline (the turn
+            // goes on). Nothing of the payload reaches the line, so no payload can write acceptForSession, an execpolicy or network
+            // amendment, or cancel (which interrupts the turn: cancelling is CancelAsync's door, with its own rules).
+            if (question.Input is not null)
+            {
+                return doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.EnumerateObject().Count() == 1
+                    && doc.RootElement.TryGetProperty(question.Questions[0].Id, out var said) && said.ValueKind == JsonValueKind.String
+                    ? said.GetString() switch { "Allow" => """{"decision":"accept"}""", "Deny" => """{"decision":"decline"}""", _ => null } : null;
+            }
             if (doc.RootElement.ValueKind != JsonValueKind.Object || doc.RootElement.EnumerateObject().Count() != question.Questions.Count(q => !q.Secret)) { return null; }
             using var buffer = new MemoryStream();
             using (var w = new Utf8JsonWriter(buffer))
@@ -466,7 +514,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             ended[id] = status; endedOrder.Enqueue(id);
             if (endedOrder.Count > capacity && endedOrder.Dequeue() is var old) { ended.Remove(old); cancels.Remove(old); }
             Emit("turn-end:" + status, t.Op, status == "completed" ? Processed : null);
-            CloseQuestions(id); fileChanges.Clear();
+            CloseQuestions(id); fileChanges.Clear(); notShown.Clear(); Settle();
             // A steered message was consumed by this turn: processed only if the turn completed, as for the send that started it.
             foreach (var (steered, s) in steers.Where(s => s.Value.Turn == id && s.Value.Now is not null).ToArray())
             {
@@ -582,7 +630,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             (lost, dropped, open) = (true, [.. held], current);
             foreach (var op in new[] { writing, current?.Op }) { if (op is not null) { op.Now.Reconciling = true; } }
             Emit("unknown", current?.Op ?? writing, null);
-            CloseQuestions(null);
+            CloseQuestions(null); Settle();
         }
         // No turn end will come: a cancel waiting on it settles cancel-unknown. `current` stays set, so nothing dispatches after it.
         open?.End.TrySetResult(null);
