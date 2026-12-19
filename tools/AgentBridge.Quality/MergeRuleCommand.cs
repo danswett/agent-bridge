@@ -430,12 +430,25 @@ static partial class MergeRuleCommand
             bool dirty;
             // A scoped coalesced writer, head-locked or not, holds its head after HeadLockPasses judgements while main moves.
             var scoped = args.Contains("--head-lock") || args.Contains("--coalesce") && !args.Contains("--all");
+            // With stack tops judged a sweep reads more, and a read that keeps failing leaves it undrained with no problem to
+            // stop on: it would repeat until the job's timeout and never record its checkpoint (Dec 17: merge-rule silent for
+            // seven hours; Dec 18: three test runs spun for twenty minutes on exactly this). So such a sweep is bounded.
+            var bounded = args.Contains("--all") && !scoped && (variable ?? Environment.GetEnvironmentVariable)("MERGE_RULE_STACK_TOPS")?.Trim().ToLowerInvariant() == "on";
             var passes = 0;
             do
             {
                 var lastPass = scoped && passes >= HeadLockPasses - 1;
                 result |= RunPass(args, output, counted, checkout, utcNow, variable, startRead, drainFailures, ref widened, out dirty, lastPass);
                 passes++;
+                if (dirty && bounded && passes >= SweepPasses)
+                {
+                    // Incomplete, as a sweep with a problem ends: no checkpoint or marker was written, and the next event or cron sweeps again.
+                    var gaveUp = $"the sweep was still not drained after {SweepPasses} passes; ended incomplete, with no checkpoint";
+                    output.WriteLine($"::warning::merge-rule: {gaveUp}.");
+                    if (args.ToList().IndexOf("--summary") is >= 0 and var at && at + 1 < args.Count)
+                        File.AppendAllText(args[at + 1], $"{Environment.NewLine}merge-rule: {gaveUp}.{Environment.NewLine}");
+                    return result | 1;
+                }
             } while (dirty);
             return result;
         }
@@ -850,6 +863,8 @@ static partial class MergeRuleCommand
 
     /// <summary>How many times a head-locked writer judges its head while main keeps changing under it.</summary>
     internal const int HeadLockPasses = 3;
+    /// <summary>How many passes a sweep makes while stack tops are judged before it ends incomplete (Run).</summary>
+    internal const int SweepPasses = 3;
     internal const string HoldDescription = "Main changed while this head was judged; waiting for a sweep to judge it again";
     internal const string UnrecordedDescription = "Judged on a main generation not recorded yet; waiting for a sweep to record and judge it";
 
@@ -2133,7 +2148,7 @@ static partial class MergeRuleCommand
     /// that fails after a page was read, or a pull request on the head that can't be read, gives
     /// the error with what was read, as FetchOpen does: no head gets success from it.
     /// </summary>
-    static (List<PullRequestFacts> Prs, string? Error) FetchOnHead(Session session, string head, PullRequestFacts? known)
+    static (List<PullRequestFacts> Prs, string? Error) FetchOnHead(Session session, string head, PullRequestFacts? known, bool tops = true)
     {
         var (owner, name) = Split(session.Slug);
         var numbers = new List<int>();
@@ -2187,7 +2202,7 @@ static partial class MergeRuleCommand
         }
         if (known is not null && prs.All(p => p.Number != known.Number))
             prs.Add(known);
-        return session.StackTops ? StackJudged(session, prs, error) : (prs, error);
+        return session.StackTops ? StackJudged(session, prs, error, tops) : (prs, error);
     }
 
     /// <summary>
@@ -2195,11 +2210,11 @@ static partial class MergeRuleCommand
     /// native stack, its top, since a layer's review, checks or push change the top's verdict. A layer by itself, or a pull
     /// request into another branch that is in no stack, is not judged.
     /// </summary>
-    static (List<PullRequestFacts> Prs, string? Error) StackJudged(Session session, List<PullRequestFacts> prs, string? error)
+    static (List<PullRequestFacts> Prs, string? Error) StackJudged(Session session, List<PullRequestFacts> prs, string? error, bool tops)
     {
         var judged = prs.Where(p => p.BaseRef == session.Config.Base || p.StackTop).ToList();
         foreach (var pr in prs)
-            if (!session.HeadLock && StackOf(session, pr) is { Top: { } top } && judged.All(j => j.Number != top))
+            if (tops && !session.HeadLock && StackOf(session, pr) is { Top: { } top } && judged.All(j => j.Number != top))
                 try
                 {
                     FetchOne(session, top, checks: false, history: false, out var light);
