@@ -109,9 +109,20 @@ the processor observes a different time. A completed bundle is not written twice
 when its receipt has not yet been saved.
 Unclassified bundles use a separate issue keyed by a hash of the bundle name. Each issue's title and header say what the report is (`FeedbackIssueSummary`): its kind (`crash`, `hang`, `unclean-exit`, `clean-exit` or `feedback`), app version, report time, and for a previous-run report its start, exception type and HResult (with a name for common ones). The person's note follows in a fenced block, verbatim except that `PublicFeedbackCheck.Mask` (the #7456 check's own patterns, Eng ruling m242) replaces each identifying word with a typed placeholder: `<path>`, `<user>`, `<machine>`, `<email>`, `<secret>` (bearer values, key or token pairs, long opaque tokens), `<url>` (with a query or user info), `<ip>` and `<id>`. The reporters' user and machine names the worker is given (`FEEDBACK_MASK_USERS` and `FEEDBACK_MASK_MACHINES`, comma lists in its environment, from the workflow's secrets) are masked wherever they appear. If masking fails, nothing is posted for that report and it stays in storage. Every value is checked against a strict shape, so a value that fails it shows as `unknown` and no other sender text reaches the title. An issue filed before this, titled only with its group, is retitled once. The record stays in the comments. This design
 requires exactly one writer at a time; the deployment must enforce that invariant. Duplicate
-group issues stop processing for manual reconciliation. The adapter does not implement a
-credential provider and is tested only against fakes; the receipt store and the scheduled worker's
-writer lock are `FileFeedbackProcessedReceipts` and `FeedbackInboxWorker` above.
+group issues stop processing for manual reconciliation. The receipt store and the scheduled
+worker's writer lock are `FileFeedbackProcessedReceipts` and `FeedbackInboxWorker` above.
+
+The host binds the two credentials (#6310); both are tested only against fakes.
+`FeedbackKeyVaultSecrets.Reader` is `FeedbackSecretKeyProvider`'s binding to the worker's vault,
+through a `SecretClient` the host builds with the worker's managed identity. A configured name may
+pin the immutable version the custody packet records (`name/version`), and the secret's content type
+must be `x25519-raw-base64url`. A missing secret is an unavailable key, and a vault that cannot be
+reached or refuses just now is transient; an unknown key id stays an envelope failure.
+`FeedbackGitHubAppTokenProvider` is `FeedbackGitHubPrivateStore`'s credential: a GitHub App
+installation token for `slipgates-feedback` alone with issues write and metadata read, bought with an
+RS256 JWT of nine minutes signed by the app key the host supplies, and kept until five minutes before
+it expires. A failed exchange is transient and says only its status. No key, JWT, token or response
+body appears in an exception or a log.
 
 ## Run once
 
