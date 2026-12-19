@@ -100,7 +100,7 @@ public class LaunchBriefTests
     public void A_composed_prompt_is_bound_as_is_and_never_composed_again()
     {
         var sent = Composed("quality", "github");
-        var (received, problem) = LaunchBrief.Receive(sent.Prompt, sent.Digest);
+        var (received, problem) = LaunchBrief.Receive(sent.Prompt, "quality", "github", sent.Digest);
         Assert.Null(problem);
         Assert.Equal(sent.Prompt, received);
         Assert.Matches("^sha256:[0-9a-f]{64}$", sent.Digest);
@@ -115,8 +115,11 @@ public class LaunchBriefTests
     {
         var sent = Composed("builder", "github");
         var tampered = sent.Prompt.Replace(Migration, "Use whatever scripts you like.", StringComparison.Ordinal);
-        Assert.Null(LaunchBrief.Receive(tampered, sent.Digest).Prompt);
-        Assert.Null(LaunchBrief.Receive(Task, sent.Digest).Prompt);
+        Assert.Null(LaunchBrief.Receive(tampered, "builder", "github", sent.Digest).Prompt);
+        Assert.Null(LaunchBrief.Receive(Task, "builder", "github", sent.Digest).Prompt);
+        // Valid role and provider, but not the ones this standing text was composed for.
+        Assert.NotNull(LaunchBrief.Receive(sent.Prompt, "reviewer", "github", sent.Digest).Problem);
+        Assert.NotNull(LaunchBrief.Receive(sent.Prompt, "builder", "ado", sent.Digest).Problem);
         Assert.Equal(Composed("builder", "github", "another task").Digest, sent.Digest);
         Assert.NotEqual(Composed("builder", "ado").Digest, sent.Digest);
         Assert.True(Encoding.UTF8.GetByteCount(sent.Prompt) <= LaunchProtocol.MaxPrompt);
