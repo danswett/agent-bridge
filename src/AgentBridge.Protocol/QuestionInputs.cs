@@ -7,7 +7,7 @@ public static class QuestionInputs
 {
     public const string Capability = "sessions.approveInput";
 
-    // What a client sends as InputShown: the lower-case hex SHA-256 of the Input's UTF-8, as it was shown.
+    // What a client sends as InputShown: the lower-case hex SHA-256 of the Input's UTF-8 exactly as sent, never normalised (v1-sessions.md vectors).
     public static string Shown(string input) => EscapedApproval.Shown(input);
 
     public const string NotShown = "this approval carries the call it lets run, which this app does not show: deny it, update the app, or answer at the machine";

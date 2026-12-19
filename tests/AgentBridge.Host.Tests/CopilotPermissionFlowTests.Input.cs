@@ -61,7 +61,18 @@ public sealed partial class CopilotPermissionFlowTests
         Assert.Equal(QuestionInputs.NotShown, AnswerService.InputRefusal(approval, Answer("approve")));
         Assert.Null(AnswerService.InputRefusal(approval, Answer("deny")));
         Assert.Null(AnswerService.InputRefusal(approval with { Input = null }, Answer("approve")));
+        // An Input absent (a restart lost it) takes Approve whatever the client says it showed.
+        Assert.Null(AnswerService.InputRefusal(approval with { Input = null }, Answer("approve") with { InputShown = QuestionInputs.Shown("anything") }));
         Assert.Null(AnswerService.InputRefusal(approval with { Kind = QuestionKind.Form }, Answer("approve")));
+        Assert.Equal(QuestionInputs.Changed, AnswerService.InputRefusal(approval, Answer("approve") with { InputShown = QuestionInputs.Shown(Call).ToUpperInvariant() }));
+    }
+
+    [Fact]
+    public void An_old_clients_Approve_which_names_no_InputShown_is_refused_as_not_shown()
+    {
+        var approval = new Question { Id = "q", Kind = QuestionKind.Approval, Message = "Run git push?", AskedAt = DateTimeOffset.UnixEpoch, Fields = [], Input = Call };
+        var old = JsonSerializer.Deserialize<AnswerRequest>("""{"id":"s","question":"q","request":"r","fields":{"decision":"approve"}}""", ProtocolJson.Options)!;
+        Assert.Equal(QuestionInputs.NotShown, AnswerService.InputRefusal(approval, old));
     }
 
     // The session as the real source reads it, its question carrying Input. GetForDelivery is where the answer is taken; Get is the
