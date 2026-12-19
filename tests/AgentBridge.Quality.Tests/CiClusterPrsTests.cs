@@ -68,7 +68,8 @@ public sealed class CiClusterPrsTests
         foreach (var n in Enumerable.Range(1, CiClusterSession.MaxCalls + 5)) calls.Rest[$"repos/{Repo}/actions/runs/{n * 100}/artifacts?per_page=100"] = Artifacts();
         var (_, spent) = calls.Clusters();
         Assert.Equal(CiClusterSession.MaxCalls, calls.Calls.Count);
-        Assert.Equal(["the 150-call budget was spent"], spent.Incomplete.Where(i => !i.Contains(" has no ", StringComparison.Ordinal)));
+        Assert.Equal(["the 150-call budget was spent", .. Enumerable.Range(150, 6).Select(n => $"PR #{n} run {n * 100} test-hang-ubuntu-latest-1 not read (artifact list unreadable)")],
+            spent.Incomplete.Where(i => !i.Contains(" has no ", StringComparison.Ordinal)));
         Assert.Contains("PR #150 run 15000's artifacts unreadable (the 150-call budget is spent).", spent.Warnings);
     }
 
@@ -99,7 +100,7 @@ public sealed class CiClusterPrsTests
     }
 
     [Fact]
-    public void An_unreadable_artifact_list_warns_and_names_nothing_for_that_pr()
+    public void An_unreadable_artifact_list_warns_and_records_that_shard_unread()
     {
         var f = new CiClusterFixture();
         f.Prs(f.Failed(1, ["T.X"]), f.Failed(2, ["T.X"]));
@@ -107,6 +108,21 @@ public sealed class CiClusterPrsTests
         var (clusters, s) = f.Clusters();
         Assert.Empty(clusters);
         Assert.Equal(["PR #2 run 200's artifacts unreadable (no answer for repos/o/r/actions/runs/200/artifacts?per_page=100)."], s.Warnings);
+        Assert.Equal(["PR #2 run 200 test-hang-ubuntu-latest-1 not read (artifact list unreadable)"], s.Incomplete);
+    }
+
+    [Fact]
+    public void A_shard_artifact_absent_from_a_partial_artifact_page_is_recorded_unread()
+    {
+        var f = new CiClusterFixture();
+        f.Prs(f.Failed(1, ["T.X"]), f.Failed(2, ["T.X"]), f.Failed(3, ["T.X"]));
+        f.Rest[$"repos/{Repo}/actions/runs/200/artifacts?per_page=100"] =
+            """{"total_count":101,"artifacts":[{"name":"coverage-ubuntu-latest-1","id":202,"expired":false}]}""";
+        f.Rest[$"repos/{Repo}/actions/runs/300/artifacts?per_page=100"] =
+            """{"total_count":1,"artifacts":[{"name":"coverage-ubuntu-latest-1","id":302,"expired":false}]}""";
+        var (clusters, s) = f.Clusters();
+        Assert.Empty(clusters);
+        Assert.Equal(["PR #2 run 200 has no test-hang-ubuntu-latest-1 (past the run's first 100 artifacts)", "PR #3 run 300 has no test-hang-ubuntu-latest-1"], s.Incomplete);
     }
 
     [Fact]

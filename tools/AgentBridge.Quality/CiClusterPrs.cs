@@ -150,17 +150,25 @@ static partial class CiClusterPrs
 
     static List<(CiClusterFailure Failure, string Test)> FailedTests(List<CiClusterFailure> failures, CiClusterSession s)
     {
-        var lists = new Dictionary<long, Dictionary<string, CiClusterArtifact>>();
+        var lists = new Dictionary<long, (Dictionary<string, CiClusterArtifact> Named, bool Partial)>();
         var named = new List<(CiClusterFailure, string)>();
         foreach (var f in failures)
         {
             try
             {
-                if (!lists.TryGetValue(f.Run, out var list)) lists[f.Run] = list = Artifacts(s.Gh("api", $"repos/{s.Repository}/actions/runs/{f.Run}/artifacts?per_page=100"));
+                if (!lists.TryGetValue(f.Run, out var list))
+                {
+                    var json = s.Gh("api", $"repos/{s.Repository}/actions/runs/{f.Run}/artifacts?per_page=100");
+                    lists[f.Run] = list = (Artifacts(json), Partial(json));
+                }
                 var artifact = $"test-hang-{f.Os}-{f.Shard}";
                 var lines = new Dictionary<string, string>(StringComparer.Ordinal);
-                // A failed shard with no artifact, or one withholding a TRX (NotPublished), is unread coverage: it blocks closing an issue.
-                if (!list.TryGetValue(artifact, out var a)) { s.Incomplete.Add($"PR #{f.Pr} run {f.Run} has no {artifact}"); continue; }
+                // A failed shard with no artifact (or none on a partial first page), or one withholding a TRX (NotPublished), is unread coverage: it blocks closing an issue.
+                if (!list.Named.TryGetValue(artifact, out var a))
+                {
+                    s.Incomplete.Add($"PR #{f.Pr} run {f.Run} has no {artifact}" + (list.Partial ? " (past the run's first 100 artifacts)" : ""));
+                    continue;
+                }
                 if (s.Read(a, $"PR #{f.Pr} run {f.Run} {artifact}", main: false, refuse: CiClusterMain.Withheld, firstLines: lines) is not { } results) continue;
                 foreach (var test in results.Where(r => r.Value == "Failed").Select(r => r.Key))
                 {
@@ -169,7 +177,11 @@ static partial class CiClusterPrs
                     if (lines.TryGetValue(test, out var line)) s.FirstLines.TryAdd((f.Pr, test), line);
                 }
             }
-            catch (Exception e) when (IsReadFailure(e)) { s.Warnings.Add($"PR #{f.Pr} run {f.Run}'s artifacts unreadable ({e.Message})."); }
+            catch (Exception e) when (IsReadFailure(e))
+            {
+                s.Warnings.Add($"PR #{f.Pr} run {f.Run}'s artifacts unreadable ({e.Message}).");
+                s.Incomplete.Add($"PR #{f.Pr} run {f.Run} test-hang-{f.Os}-{f.Shard} not read (artifact list unreadable)");
+            }
         }
         return named;
     }
@@ -186,6 +198,14 @@ static partial class CiClusterPrs
         foreach (var a in JsonSerializer.Deserialize<JsonElement>(json).GetProperty("artifacts").EnumerateArray().Where(a => !a.GetProperty("expired").GetBoolean()))
             named.TryAdd(a.GetProperty("name").GetString() ?? "", new(a.GetProperty("id").GetInt64(), a.TryGetProperty("size_in_bytes", out var size) ? size.GetInt64() : 0));
         return named;
+    }
+
+    /// <summary>Whether a run's artifact page leaves some unlisted (<c>total_count</c> past the page).</summary>
+    internal static bool Partial(string json)
+    {
+        var root = JsonSerializer.Deserialize<JsonElement>(json);
+        return root.TryGetProperty("total_count", out var total) && total.ValueKind == JsonValueKind.Number
+            && total.GetInt64() > root.GetProperty("artifacts").GetArrayLength();
     }
 
     [GeneratedRegex(@"\Aproduct \((?<os>[A-Za-z0-9_.-]+), (?<k>[1-9][0-9]?)/(?<n>[1-9][0-9]?)\)\z")] internal static partial Regex ShardPattern();
