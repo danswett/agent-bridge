@@ -17,6 +17,30 @@ public sealed class FleetAutoLaunchTests
         new(1, "", DateTimeOffset.UtcNow, 20, null, 4, null, 1, null, queue, null),
         new(id, DateTimeOffset.UtcNow, true, true, false, true, true));
 
+    // Owner (Dec 14): an ungranted placement whose selected row cannot be written is still sent; a grant's still refuses.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_unwritable_selected_row_refuses_only_a_granted_placement(bool ungranted)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, ungranted ? AgentProtocol.ScopeReadReply : AgentProtocol.ScopeReadReplyLaunch, depth: ungranted ? 1 : 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var sends = 0;
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), ungranted ? Guid.Empty : Guid.NewGuid(), "worker", "repo", "claude", "auto",
+            LaunchProfile: "default", Permissions: "ask");
+        var adapter = new FleetAutoLaunch(new Link(), credentials, new Mode(), new(f.Root, maxBytes: 0), LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!,
+            (_, _) => Task.FromResult(Candidate(Self, 2)), (_, _) =>
+            {
+                sends++;
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed), null, false, null, null, null));
+            });
+        var receipt = await adapter.RunAsync(caller, input);
+        Assert.Equal(ungranted ? (1, (string?)null) : (0, "audit-unavailable"), (sends, receipt.Reason));
+    }
+
     [Theory]
     [InlineData(null, false)]
     [InlineData(null, true)]
