@@ -1452,9 +1452,9 @@ function runningCounts(sessions) {
 const RUNNING_SHOWN = 5;
 
 // One running session (the §5.1 row): its title and state, then "model · effort · context" as the
-// host sent them, the line left out when it sent none.
+// host sent them, and why its mail rings no doorbell (#8608), the line left out when there is none.
 function runningRow(session, hidden) {
-  const detail = [session.model, session.effort, session.context].filter(Boolean).join(' \u00b7 ');
+  const detail = [session.model, session.effort, session.context, session.doorbell].filter(Boolean).join(' \u00b7 ');
   const state = RUNNING_WORDS.find(([s]) => s === runningState(session))[2];
   return h('li', { class: 'tile-running-row', hidden, tabindex: hidden ? '-1' : null },
     h('span', { class: 'tile-running-head' },
@@ -1572,7 +1572,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // update of every machine shown, and a button replaced between a tap's touch and its release
   // takes no click: a tap at startup, with every machine sending its sessions, was lost.
   const key = JSON.stringify([current, together, allSaid, updates?.updatingAll === true, hosts.map((d) => [d.id, d.name, lines.get(d.id).key, rows.get(d.id).key, signInRows.get(d.id).key, diagnoses.get(d.id).key,
-    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context]), healths.get(d.id)?.word ?? null]),
+    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context, session.doorbell ?? null]), healths.get(d.id)?.word ?? null]),
     // lastSeen itself, not only how it reads: Forget sends it, to tell a machine that came back.
     offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null, rows.get(k.id).key]), !!forget, [...restarting], leftNow.map((id) => [id, rows.get(id).key])]);
   const ageKey = JSON.stringify(hosts.map((d) => [d.id, measurementAge(healths.get(d.id), now)]));

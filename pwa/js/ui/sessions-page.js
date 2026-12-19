@@ -38,6 +38,7 @@ import { QUESTION_ARRIVAL_GUARD_MS, watchMoves } from './session-card.js';
 import { stopReceipts } from './receipt.js';
 import { CUE_MS } from '../return-grace.js';
 import { PaneDividers } from './pane-dividers.js';
+import { doorbells } from '../fleet-doorbell.js';
 import { UPDATING } from './hold.js';
 import { HistoryStore } from '../history-store.js';
 import { RowMenu } from './row-menu.js';
@@ -1163,6 +1164,7 @@ export class SessionsPage {
   drawMachines() {
     const { hosts, connection, $ } = this;
     const presence = connection.presence;
+    const bell = doorbells(connection.registry?.snapshot());
     // A machine picked on the Machines page shows its sessions.
     const n = renderMachines($('machine-list'), {
       presence, me: this.me, current: hosts.selection,
@@ -1178,7 +1180,10 @@ export class SessionsPage {
       facts: this.facts,
       sessions: (id) => {
         const stale = hosts.staleOf(id);
-        return stale && !stale.grace ? [] : hosts.link(id)?.store.list() ?? [];
+        return stale && !stale.grace ? [] : (hosts.link(id)?.store.list() ?? []).map((s) => {
+          const doorbell = bell(id, s.id);
+          return doorbell ? { ...s, doorbell } : s;
+        });
       },
       known: connection.known ?? null,
       forget: this.forget,
