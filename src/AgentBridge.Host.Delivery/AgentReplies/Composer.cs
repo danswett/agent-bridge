@@ -70,6 +70,19 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
             line = agent == AgentKind.Claude ? line.TrimEnd(' ') : i == 0 ? line.TrimEnd() : line.Trim();
             if (i > 0 && agent == AgentKind.Claude)
             {
+                // #8504: Code wraps with wrap-ansi's trim:false; spaces fill a row, and only the overflow of a full row opens
+                // the next, drawn. Read the row above out to full width (its trailing spaces are not told from padding),
+                // then this row's leading spaces as typed.
+                if (line.StartsWith(' '))
+                {
+                    var pad = Rows[^1].Text.Length - 4 - Cells(previous);
+                    if (pad < 0 || Cells(previous) < 0 || Cells(words) < 0 || at + pad > words.Length || !words.AsSpan(at, pad).Trim(' ').IsEmpty) { return false; }
+                    at += pad;
+                    if (!words.AsSpan(at).StartsWith(line, StringComparison.Ordinal)) { return false; }
+                    at += line.Length;
+                    previous = line;
+                    continue;
+                }
                 var rest = words[at..];
                 var gap = rest.StartsWith(' ') ? 1 : 0;
                 // Past a space, the whole next word must not have fit; cut without one, its next character.
