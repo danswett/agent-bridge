@@ -59,7 +59,7 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         string? login;
         try { login = user!.RootElement.ValueKind == JsonValueKind.Object && user.RootElement.TryGetProperty("login", out var l) && l.ValueKind == JsonValueKind.String ? l.GetString() : null; }
         finally { user!.Dispose(); }
-        if (string.IsNullOrEmpty(login)) { return LaunchAccount.Refuse("could not check the account: GitHub did not say whose token this is; no Copilot session was started"); }
+        if (string.IsNullOrEmpty(login)) { return LaunchAccount.Refuse($"could not check the account for {label}: GitHub did not say whose token this is; no Copilot session was started"); }
         if (expectedLogin is { Length: > 0 } && !string.Equals(login, expectedLogin, StringComparison.OrdinalIgnoreCase))
         {
             return LaunchAccount.Refuse($"{label} belongs to {login}, not the account this host is set to launch with ({expectedLogin}); no Copilot session was started");
@@ -100,7 +100,7 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException && !cancellationToken.IsCancellationRequested)
         {
             // Never the exception's text: a client's message can name what was sent.
-            return (null, $"could not check the account: {(e is TaskCanceledException ? "the request to GitHub timed out" : "GitHub could not be reached")}; no Copilot session was started");
+            return (null, $"could not check the account for {label}: {(e is TaskCanceledException ? "the request to GitHub timed out" : "GitHub could not be reached")}; no Copilot session was started");
         }
         if (response.Status is 401 or 403)
         {
@@ -108,13 +108,13 @@ public sealed class CopilotLaunchAccount(IUsageHttp http, Func<string?>? readTok
         }
         if (response.Status == 404 && uri == Quota)
         {
-            return (null, "the account behind this token has no Copilot subscription (404); no Copilot session was started");
+            return (null, $"the account behind {label} has no Copilot subscription (404); no Copilot session was started");
         }
         if (response.Status is < 200 or >= 300)
         {
-            return (null, $"could not check the account: GitHub answered {response.Status}; no Copilot session was started");
+            return (null, $"could not check the account for {label}: GitHub answered {response.Status}; no Copilot session was started");
         }
         try { return (JsonDocument.Parse(response.Body), null); }
-        catch (JsonException) { return (null, "could not check the account: GitHub's answer could not be read; no Copilot session was started"); }
+        catch (JsonException) { return (null, $"could not check the account for {label}: GitHub's answer could not be read; no Copilot session was started"); }
     }
 }

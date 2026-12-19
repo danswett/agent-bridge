@@ -149,4 +149,25 @@ public sealed class CopilotLaunchAccountTests
             Assert.DoesNotContain("COPILOT_GITHUB_TOKEN", refusal);
         }
     }
+
+    // #8449 (#7183 CCR): every refusal of a named token's check names the token, including those where GitHub never said whose it is.
+    [Theory]
+    [InlineData("unreachable")]
+    [InlineData("502")]
+    [InlineData("unreadable")]
+    [InlineData("no login")]
+    public async Task A_named_tokens_check_that_cannot_complete_names_the_token(string failure)
+    {
+        var http = new Http(_ => failure switch
+        {
+            "unreachable" => throw new HttpRequestException("name resolution failed"),
+            "502" => new UsageHttpResponse(502, ""),
+            "unreadable" => new UsageHttpResponse(200, "not json"),
+            _ => new UsageHttpResponse(200, "{}"),
+        });
+
+        var result = await Account(http, token: null).CheckTokenAsync("work", "fake-named-pat-not-a-secret", null, CancellationToken.None);
+
+        Assert.StartsWith("could not check the account for token 'work'", result.Refusal);
+    }
 }
