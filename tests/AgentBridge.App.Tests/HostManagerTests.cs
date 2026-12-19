@@ -310,8 +310,9 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(await manager.IsRunningAsync());
     }
 
-    // #8401 S3c: once the supervisor owns the root, its own logon task starts the hosts, so a profile's task keeps no
-    // sign-in trigger (cut over once, and registered so after), yet stays for the supervisor to run.
+    // #8401 S3c: once the supervisor owns the root and its own sign-in task is verified registered, that task starts the
+    // hosts, so a profile's task keeps no sign-in trigger (cut over once, and registered so after), yet stays for the
+    // supervisor to run. Until it is verified (none, or a registration not as expected), the trigger stays (#8804 Q12).
     [Fact]
     public void Once_the_supervisor_owns_the_root_a_profiles_task_no_longer_starts_its_host_at_sign_in()
     {
@@ -328,6 +329,16 @@ public sealed partial class HostManagerTests : IAsyncLifetime
 
         File.WriteAllText(Path.Combine(root, AgentBridge.Local.Updates.UpdateOwner.FileName), """{"Owner":"supervisor"}""");
         var signIn = tasks.Xml(m.TaskName)!;
+        Assert.False(m.CutOver());
+        m.SetStartAtSignIn(true);
+        Assert.Contains("<LogonTrigger>", tasks.Xml(m.TaskName));
+        var supervise = SupervisorStart.TaskName(root, "S-1-5-21-1-2-3-1001");
+        tasks.Registered[supervise] = "<Task/>";
+        Assert.False(m.CutOver());
+        m.SetStartAtSignIn(true);
+        Assert.Contains("<LogonTrigger>", tasks.Xml(m.TaskName));
+        tasks.Registered.Remove(supervise);
+        Assert.Equal("supervisor: started", SupervisorStart.Ensure(root, tasks, @"PC\dana", "S-1-5-21-1-2-3-1001", running: _ => false));
         Assert.True(m.CutOver());
         Assert.False(m.CutOver());
         var cut = tasks.Xml(m.TaskName)!;

@@ -423,9 +423,12 @@ public sealed partial class HostManager
         else if (tasks.Exists(TaskName)) { tasks.Delete(TaskName); }
     }
 
-    // #8401 S3c: once the root's update owner is the supervisor, its logon task starts this host at sign-in, so this
-    // profile's own task keeps no sign-in trigger (no second start) and stays for the supervisor to run.
-    bool SupervisorOwned => SlotEntry.RootForPayload(layout.AppFolder) is { } root && UpdateOwner.Supervisor(root);
+    // #8401 S3c: once the root's update owner is the supervisor and its own sign-in task is registered as expected
+    // (SupervisorStart.Verified), that task starts this host at sign-in, so this profile's own task keeps no sign-in
+    // trigger (no second start) and stays for the supervisor to run. Never before it is verified: a registration that
+    // failed would otherwise leave nothing to start the host at sign-in (#8804).
+    bool SupervisorOwned => SlotEntry.RootForPayload(layout.AppFolder) is { } root && UpdateOwner.Supervisor(root)
+        && SupervisorStart.Verified(root, tasks, userSid);
 
     // The cutover, by the supervisor as it starts: this profile's task loses its sign-in trigger, once. Whether it changed.
     public bool CutOver()
