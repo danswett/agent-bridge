@@ -64,7 +64,7 @@ public sealed class SwitchStatusTests
             {
                 measured.Asked("update", "app");
                 var fence = await stops.PrepareStopAsync();
-                if (fence is not null) { measured.Held(); }
+                if (fence is not null) { measured.Held(); var taken = fence; fence = new Released(() => { measured.Released(); taken.Dispose(); }); }
                 return fence;
             }
 
@@ -79,22 +79,33 @@ public sealed class SwitchStatusTests
             await measured.Flushed;
             Assert.False(SwitchRecord.Read(Path.Combine(folder, SwitchRecord.HostFile))!.Has(SwitchRecord.Closed));
 
-            // A restart: asked, committed through the same fence, then the stop, as SettledRestartTests has it.
+            // A restart committed through the same fence, then the stop, as SettledRestartTests has it. Nobody asks again
+            // here, so only the fence having been given back keeps the abandoned stop's time out of this one.
             clock.Advance(TimeSpan.FromSeconds(5));
             using var ending = new CancellationTokenSource();
             var restart = new SettledRestart(null, () => { handovers++; measured.Closed(); }, ending.Cancel, ending.Token, ct => gate.PrepareStopAsync(TimeSpan.FromSeconds(30), ct), stops.TryCommitRestart);
-            measured.Asked("restart", "app");
             clock.Advance(TimeSpan.FromSeconds(2));
             await restart.RunAsync(stops.RestartToken());
             await measured.Flushed;
 
             Assert.Equal((1, true, 2, 1), (handovers, ending.IsCancellationRequested, pumpStops, pumpAborts));
             var left = SwitchRecord.Read(Path.Combine(folder, SwitchRecord.HostFile))!;
-            Assert.Equal(("restart", "app", "0.1.1", 3, 4), (left.Cause, left.By, left.From, left.KeepersBefore, left.SessionsBefore));
-            // From the restart's ask to its commit: the fence the abandoned update stop held 7 s ago is not this stop's.
-            Assert.Equal(TimeSpan.FromSeconds(2), SwitchRecord.Between(left, SwitchRecord.Asked, SwitchRecord.Closed));
+            Assert.Equal(("update", "app", "0.1.1", 3, 4), (left.Cause, left.By, left.From, left.KeepersBefore, left.SessionsBefore));
+            // Closed at the commit, 7 s after the last ask: not at the fence the abandoned update stop held then.
+            Assert.Equal(TimeSpan.FromSeconds(7), SwitchRecord.Between(left, SwitchRecord.Asked, SwitchRecord.Closed));
+
+            // And a new ask forgets a fence that nobody gave back.
+            var other = new HostSwitch(folder + "-2", "0.1.1", _ => { }, "in-place", clock.GetUtcNow(), clock, (_, _) => Task.Delay(Timeout.Infinite), "other");
+            other.Mark(SwitchRecord.Pipe);
+            other.Mark(SwitchRecord.Stores, 1);
+            other.Held();
+            clock.Advance(TimeSpan.FromSeconds(3));
+            other.Asked("stop", "app");
+            other.Closed();
+            await other.Flushed;
+            Assert.Equal(TimeSpan.Zero, SwitchRecord.Between(SwitchRecord.Read(Path.Combine(folder + "-2", SwitchRecord.HostFile))!, SwitchRecord.Asked, SwitchRecord.Closed));
         }
-        finally { try { Directory.Delete(folder, recursive: true); } catch (IOException) { } }
+        finally { foreach (var made in new[] { folder, folder + "-2" }) { try { Directory.Delete(made, recursive: true); } catch (IOException) { } } }
     }
 
     // Program's top-level code cannot be run in a test without starting a host, so its wiring is read here (as RestartMarkerTests does).
@@ -103,7 +114,10 @@ public sealed class SwitchStatusTests
     [InlineData("finally { hostSwitch?.Exited(); } }, RestartSelf, supervised, checkStop);")]
     [InlineData("        switches.Asked(\"stop\", \"console\");")]
     [InlineData("if (await PrepareStop() is not null) { switches.Closed(); stop.Cancel(); }")]
-    [InlineData("        if (fence is not null) { switches.Held(); }")]
+    [InlineData("        if (fence is not null) { switches.Held(); var taken = fence; fence = new Released(() => { switches.Released(); taken.Dispose(); }); }")]
+    [InlineData("    SwitchStatus? lastSwitch = null;")]
+    [InlineData("        LastSwitch = () => Volatile.Read(ref lastSwitch),")]
+    [InlineData("        Volatile.Write(ref lastSwitch, switches.View is not { Entry: var last, Summary: var sum, Done: var final } ? null : new SwitchStatus(")]
     [InlineData("    switches.Counts = () => (headless.Channels.Connected().Count, source.Snapshot().Count);")]
     [InlineData("handingOver?.Invoke(); handover.Request(); switches.Closed(); }, stop.Cancel, stop.Token,")]
     [InlineData("        switches.Asked(cause is null ? \"update\" : \"restart\", cause?.ToString().ToLowerInvariant() ?? \"app-unasked\");")]
@@ -114,8 +128,8 @@ public sealed class SwitchStatusTests
     [InlineData("    if (local is not null) { switches.Mark(SwitchRecord.Pipe); }")]
     [InlineData("    switches.Mark(SwitchRecord.Stores, source.Snapshot().Count);")]
     [InlineData("            switches.Mark(SwitchRecord.Relay);")]
-    [InlineData("last.Keepers, last.KeepersBefore, switches.Done) : null,")]
-    [InlineData("    switches.Changed = control.Refresh;")]
+    [InlineData("last.Keepers, last.KeepersBefore, final));")]
+    [InlineData("        control.Refresh();")]
     public void The_host_tells_the_measurement_at_each_point_of_its_start_and_its_leaving(string line)
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);

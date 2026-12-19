@@ -1481,19 +1481,33 @@ The rule is that during an update the host is never away for more than 5 s and t
 window never gone for more than 5 s, each on its own (#8397, D8). Until this there were
 three stopwatch cycles from one machine and nothing else. So every host stop/start and
 every return of the app window now times its own phases, on the code paths as they are:
-it changes nothing about how a switch is done, nothing waits for it or reads it to
-decide anything, and a record that is missing, from another format, damaged or
-unwritable is "no measurement", said once in the log and otherwise swallowed.
+it changes nothing about how a switch is done, and nothing reads it to decide anything.
+
+**It never gets in the way.** A call that marks a phase notes the time in memory and
+returns. The record is read and written, and every line logged, on the thread pool
+behind the caller, never under the measurement's own lock: the host does not start
+serving a millisecond later for it, a stop is not held up by it, and the app does no
+measurement I/O on its UI thread, the quit included. `host.status` reads one
+immutable value published when a mark changes, with no lock and nothing to compute.
+The one wait is the host's last write before its process ends, 250 ms at most. Each
+process writes its record through one queue, in the order asked, so a slow earlier
+write (the window shown) never replaces a later one (the window closing). So a
+write the process ends before, a store that never answers, or a record that is
+missing, from another format, damaged or unwritable is a measurement lost: said once
+in the log where it can be, and the next start reads `?`.
 
 **Where.** In the profile's data folder, beside `logs`, never the installation:
 `switch-host.json` is the switch under way or last completed (at most 16 KiB, replaced
-by a rename), `switch-host-history.json` the last 50 completed, oldest first;
+by a rename), `switch-host-history.json` the last 50 completed, oldest first (one
+writer each: a second app of the same profile at the same moment can cost one line of
+history, never the current record);
 `switch-window.json` and `switch-window-history.json` are the window's. Whoever goes
 away writes the record; whoever comes back completes it. (`HostSwitch`, `SwitchRecord`
 in `AgentBridge.Host.Core/Switches`; `WindowSwitch` in `AgentBridge.App.Core`.)
 
 **Phases of the host.** `asked` (who and why: `cause=` `update`, `restart`, `stop`,
-`crash` or `unknown`, and `by=`), `closed` (the old host stopped accepting work: the
+`crash` or `unknown`, and `by=`; a host the launcher saw crash on the way adds
+`crash=0x...` at the end of the line), `closed` (the old host stopped accepting work: the
 stop or restart committed, or for an update's stop the fence it took before
 suspending the keepers), `exited` (the old host's last act; a crash's exit is seen by the launcher),
 `started` (the new process's own start time), `pipe` (the local pipe listening),
@@ -1506,8 +1520,10 @@ Two marks of one process are compared monotonically; marks of two processes by w
 clock, and where that clock went back in between the phase reads `?`, never negative.
 
 **The numbers.** *Host away* is `closed` to the later of `pipe` and `stores`: the
-moment a session can receive again. Beside it, the time to `relay`: when a phone sees
-the machine back. A host that starts and never serves (stopped while starting, crashed)
+moment a session can receive again (a host whose local pipe could not be opened has no
+`pipe`, and reads `?`). Beside it, the time to `relay`: this host's connection
+to the relay is up again. That is the earliest a phone could see the machine back, not
+proof that one reached it. A host that starts and never serves (stopped while starting, crashed)
 does not restart the clock: the next one still counts from the first `closed`.
 
 **Reading it.** One line per completed switch in `logs\host.log`, always this shape
@@ -1517,15 +1533,19 @@ does not restart the clock: the next one still counts from the first `closed`.
 switch: host away 7.4 s (ask->stop 0.2; stop->exit 0.8, exit->start 1.9, start->pipe 2.1, pipe->stores 2.6; relay +3.0; keepers 12/12 by +4.1; sessions 5/5) 0.1.N -> 0.1.M cause=update by=app layout=slot arch=x64
 ```
 
-The four phases after `ask->stop` add up to the headline. `relay` and `keepers ... by`
+The four phases after `ask->stop` add up to the headline, to within the clocks: phases
+inside one process are monotonic, those across two are wall clock, and the headline
+itself is wall clock, so the parts need not sum to it exactly. `relay` and `keepers ... by`
 are seconds after the host was back. `layout` is `slot` or `in-place`; `from -> to` are
 the two hosts' versions. Not measured: a host ended by Task Manager or a log-off leaves
 no `closed`, so its next start reads `host away ?` with the start phases only; an
 update or heal the app carries out reads `cause=update` either way; and the Home
 Assistant update path, which is being removed, is not told apart (`cause=unknown`).
 
-**The window.** `closed` (the app with an open window ends, `cause=update` or `quit`;
-an app in the tray has no window to miss and records nothing), `started` (the new
+**The window.** `closed` (the app with an open window begins to end, `cause=update` or
+`quit`: its window is still up for the moment the quit takes, so *window gone* counts
+that moment too and is never too short; an app in the tray has no window to miss and
+records nothing), `started` (the new
 process), `shown` (the window activated and its thread run down what that queued: it
 takes input; not "the host is connected"). *Window gone* is `closed` to `shown`, one
 line in the app's log (`app\app.log` under the data root):

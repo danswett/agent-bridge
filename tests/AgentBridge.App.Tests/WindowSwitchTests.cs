@@ -17,7 +17,8 @@ public sealed class WindowSwitchTests : IDisposable
 
     string File_ => Path.Combine(folder, SwitchRecord.WindowFile);
     void After(double seconds) => clock.Advance(TimeSpan.FromSeconds(seconds));
-    WindowSwitch App(string run, string version, string? at = null) => new(at ?? folder, version, logged.Add, "slot", clock.GetUtcNow(), clock, run);
+    WindowSwitch App(string run, string version, string? at = null, ISwitchStore? store = null, Action<string>? log = null) =>
+        new(at ?? folder, version, log ?? logged.Add, "slot", clock.GetUtcNow(), clock, run, store);
 
     async Task<WindowSwitch> UpdatedAsync(bool open = true)
     {
@@ -26,6 +27,7 @@ public sealed class WindowSwitchTests : IDisposable
         old.Closing("update", open);
         old.Closing("quit", open: true);   // the quit that follows an update's close is the same going
         old.Shown();
+        await old.Flushed;   // written behind the quit: here it had the time, and where it has not the next start reads "?"
         After(1.1);
         var next = App("new", "0.1.2");
         After(2.1);
@@ -101,12 +103,81 @@ public sealed class WindowSwitchTests : IDisposable
         if (found is null) { File.WriteAllText(File_ + "-is-a-file", ""); }
         After(2);
         app.Shown();
-        await app.Flushed;
         app.Closing("quit", open: true);
+        await app.Flushed;
 
         Assert.StartsWith("switch: window gone ? s (close->start ?, start->shown 2.0) ? -> 0.1.2 cause=unknown", logged[0]);
         Assert.Equal(found is null ? 1 : 0, logged.Count(l => l.StartsWith("switch: not measured: ", StringComparison.Ordinal)));
         Assert.Equal(found is null ? 2 : 1, logged.Count);
+    }
+
+    // Every call is made on the UI thread: none may wait for the record or for the log, the quit's least of all.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_store_or_a_log_that_never_answers_holds_up_no_call_made_on_the_ui_thread(bool stuckStore)
+    {
+        using var never = new ManualResetEventSlim();
+        var store = new Stuck(never, stuckStore);
+        WindowSwitch? app = null;
+        string? said = "unset";
+        await Task.Run(() =>
+        {
+            app = App("new", "0.1.2", store: store, log: _ => never.Wait());
+            app.Shown();
+            said = app.Said(new("switch: host away ...", "update", At: clock.GetUtcNow(), AwayMs: 2000));
+            app.Closing("quit", open: true);
+        }).WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.Equal("The host was away 2.0 s.", said);
+        Assert.False(app!.Flushed.IsCompleted);
+        never.Set();
+        await app.Flushed.WaitAsync(TimeSpan.FromSeconds(20));
+        Assert.Equal((true, 2, 1), (app.Last is not null, store.Written, store.Appended));
+    }
+
+    // One writer, in the order asked: the window shown and closed again at once leaves the closing, whatever the disk does.
+    [Fact]
+    public async Task A_shown_write_still_under_way_never_replaces_the_closing_asked_for_after_it()
+    {
+        using var disk = new ManualResetEventSlim();
+        var store = new SlowShown(disk);
+        var app = App("new", "0.1.2", store: store);
+        After(2);
+        app.Shown();
+        await store.Writing.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        After(1);
+        app.Closing("quit", open: true);
+        await Task.Delay(50);   // a closing that did not wait its turn would be on the disk by now, and then overwritten
+        disk.Set();
+        await app.Flushed.WaitAsync(TimeSpan.FromSeconds(20));
+
+        Assert.Equal(["shown", "closed"], store.Written);
+        Assert.Equal(("quit", "0.1.2", false), (store.Latest!.Cause, store.Latest.From, store.Latest.Has(SwitchRecord.Shown)));
+    }
+
+    // The write of a completed switch is slow; any other is immediate.
+    sealed class SlowShown(ManualResetEventSlim disk) : ISwitchStore
+    {
+        public readonly TaskCompletionSource Writing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly List<string> Written = [];
+        public SwitchEntry? Latest;
+        public SwitchEntry? Read() => null;
+        public void Write(SwitchEntry entry)
+        {
+            if (entry.Has(SwitchRecord.Shown)) { Writing.TrySetResult(); disk.Wait(); }
+            lock (Written) { Written.Add(entry.Has(SwitchRecord.Shown) ? "shown" : "closed"); Latest = entry; }
+        }
+        public void Append(SwitchEntry entry) { }
+    }
+
+    sealed class Stuck(ManualResetEventSlim release, bool waits) : ISwitchStore
+    {
+        public int Written, Appended;
+        void Wait() { if (waits) { release.Wait(); } }
+        public SwitchEntry? Read() { Wait(); return null; }
+        public void Write(SwitchEntry entry) { Wait(); Written++; }
+        public void Append(SwitchEntry entry) { Wait(); Appended++; }
     }
 
     // The app's own start and quit cannot be run here (a window, a real updater), so their wiring is read.
@@ -117,6 +188,7 @@ public sealed class WindowSwitchTests : IDisposable
     [InlineData("App.xaml.cs", "        if (!options.Background && !options.ToastActivated) { window.Activate(); Usable(); }")]
     [InlineData("App.xaml.cs", "                if (a.WindowOpen) { window.Activate(); Usable(); }")]
     [InlineData("App.xaml.cs", "            appUpdate.Measured = () => windowSwitch?.Said(connection.Status?.LastSwitch);")]
+    [InlineData("App.xaml.cs", "            if (windowSwitch is not null) { windowSwitch.Changed = () => ui.Post(appUpdate.Changed); }")]
     [InlineData("App.xaml.cs", "                if (last.Final && last.At >= appStarted) { AppLog.Write(last.Line); }")]
     public void The_app_tells_the_measurement_when_its_window_goes_and_when_it_is_usable(string file, string line)
     {

@@ -439,6 +439,7 @@ public partial class App : Application
             (DateTimeOffset? At, bool Final) switchSeen = default;
             var appStarted = DateTimeOffset.UtcNow;
             appUpdate.Measured = () => windowSwitch?.Said(connection.Status?.LastSwitch);
+            if (windowSwitch is not null) { windowSwitch.Changed = () => ui.Post(appUpdate.Changed); }
             connection.Changed += () =>
             {
                 if (connection.Status?.LastSwitch is not { } last || (last.At, last.Final) == switchSeen) { return; }
