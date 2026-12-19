@@ -224,6 +224,19 @@ public sealed record LaunchRequest
     public string? SeatRole { get; init; }
     [JsonIgnore]
     public string? SeatClass { get; init; }
+    // shared-launch-brief.md T2b: the role, provider and digest a fleet launch's prompt was composed from, for its results ledger row.
+    // In process only, like SeatRole: set from the fleet input FleetGrantLaunch already checked, never read from a wire request.
+    [JsonIgnore]
+    public LaunchBriefDigest? Brief { get; init; }
+}
+
+// The structured standing brief a launch prompt was composed from (shared-launch-brief.md): role, provider and the digest of its text.
+public sealed record LaunchBriefDigest(string Role, string Provider, string Digest)
+{
+    // Shape only; FleetGrantLaunch checks the role and provider against the brief catalog and the digest against the prompt.
+    public static bool Valid(LaunchBriefDigest? brief) => brief is { Role: { Length: > 0 and <= 16 } role, Provider: { Length: > 0 and <= 16 } provider, Digest: { Length: 71 } digest }
+        && role.All(char.IsAsciiLetterLower) && provider.All(char.IsAsciiLetterLower)
+        && digest.StartsWith("sha256:", StringComparison.Ordinal) && digest[7..].All(char.IsAsciiHexDigitLower);
 }
 
 // Session: the session's id, once known (always with started). Launched: what it was started

@@ -66,6 +66,9 @@ policy input or oversized output refuse visibly before submission.
 `fleet launch` takes the role as `--brief-role` or from the role catalog class's
 `briefRole` (data, never the class name); both given must match. `--provider`
 is always stated with it, never defaulted from the repository URL.
+The host records the launch's {role, provider, digest} on its results ledger row
+(`launches status`), carried through later outcomes; that ledger keeps rows
+for 15 minutes only.
 
 Embed the tracked files at build time; do not duplicate them as C# string
 constants or read them from a mutable worktree, `FLEET_TOOLS`, OneDrive or CDN.

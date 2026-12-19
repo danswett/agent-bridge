@@ -301,6 +301,22 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Null(JsonSerializer.Deserialize<LaunchRequest>("{\"request\":\"" + request + "\",\"seatRole\":\"x\"}", ProtocolJson.Options)!.SeatRole);
     }
 
+    // shared-launch-brief.md T2b: the bound brief reaches the launcher from the parsed fleet input, never from the wire request.
+    [Fact]
+    public async Task A_launch_brief_reaches_the_launcher_through_the_fleet_pipe_and_never_through_the_wire_request()
+    {
+        using var key = P256KeyPair.Generate();
+        var (pipe, grant, _) = Granted(key, grantOnly: true);
+        LaunchRequest? seen = null;
+        launcher.BeforeTerminal = (r, _, _) => seen = r;
+        var (composed, _) = AgentBridge.Blueprint.Briefs.LaunchBrief.Compose("builder", "github", "Fix the thing.");
+        var brief = new LaunchBriefDigest("builder", "github", composed!.Digest);
+        var input = GrantBody(grant).Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Prompt = composed.Prompt, Brief = brief };
+        await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+        Assert.Equal(brief, seen?.Brief);
+        Assert.Null(JsonSerializer.Deserialize<LaunchRequest>("{\"request\":\"" + request + "\",\"brief\":{\"role\":\"x\",\"provider\":\"y\",\"digest\":\"z\"}}", ProtocolJson.Options)!.Brief);
+    }
+
     [Fact]
     public async Task An_ungranted_headless_copilot_launch_reaches_the_launcher_as_headless()
     {
