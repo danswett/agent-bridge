@@ -178,6 +178,40 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal((S.Queued, false), (store.Outcome(waiting)!.Value.Receipt.State, store.Outcome(waiting)!.Value.Receipt.Reconciling));
     }
 
+    // #8864: a person's update waiting out a turn suspends each keeper already between turns (holding its claims, so no new turn starts
+    // there) and names the rest busy; given back, a held keeper is registered again at its own nonce and its queued operation may be claimed.
+    [Fact]
+    public void An_update_holds_keepers_between_turns_while_others_finish_and_gives_them_back_unchanged()
+    {
+        using var store = Store();
+        (Guid Request, Guid Nonce, string Keeper, string Session) Named(string keeper)
+        {
+            var (request, nonce, session) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+            Assert.Null(store.BeginLaunch(request, nonce));
+            Assert.Null(store.Register(request, nonce, keeper));
+            Assert.Null(store.NameSession(request, keeper, session));
+            return (request, nonce, keeper, session);
+        }
+        var (a, b) = (Named("keeper-a"), Named("keeper-b"));
+        var waiting = Admit(store, E(a.Session));
+        var turn = Admit(store, E(b.Session));
+        Assert.Null(store.Transition(turn, store.Outcome(turn)!.Value.Revision, store.Outcome(turn)!.Value.Receipt.Uncertain(InboxHost.Dispatching)));
+
+        var (busy, held) = store.SuspendIdle([(a.Request, a.Keeper), (b.Request, b.Keeper)]);
+        Assert.Equal([b.Session], busy);
+        var hold = Assert.Single(held);
+        Assert.Equal((a.Request, a.Nonce), (hold.Request, hold.Nonce));
+        Assert.Equal((true, true), (store.Launch(a.Request)!.Suspended, store.Launch(b.Request)!.Registered));
+        var o = store.Outcome(waiting)!.Value;
+        Assert.Equal(LaunchRow.SuspendedCode, store.Transition(waiting, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
+
+        Assert.True(store.Unsuspend(hold));
+        Assert.False(store.Unsuspend(hold)); // once only
+        Assert.Equal((a.Nonce, a.Keeper, a.Session), (store.Launch(a.Request)!.Nonce, store.Launch(a.Request)!.Keeper, store.Launch(a.Request)!.Session));
+        o = store.Outcome(waiting)!.Value;
+        Assert.Null(store.Transition(waiting, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
+    }
+
     [Fact]
     public async Task One_drainer_per_session_until_it_ends()
     {

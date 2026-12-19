@@ -472,16 +472,48 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // The end is sent before the stop is accepted (the host's stop closes the pipes). A keeper it does not reach stays suspended (its link
     // broken, it reconnects, is refused stale-nonce and exits) and the stop is refused (Complete false): all of them are then resumed as after
     // an abandoned stop. Null if busy.
-    public async Task<KeeperSuspension?> SuspendForUpdateAsync()
+    public async Task<KeeperSuspension?> SuspendForUpdateAsync(TimeSpan? turnWait = null, CancellationToken ct = default)
     {
+        List<KeeperHold> holds = [];
         try
         {
             if (Existing() is not { } current) { return new([], true); }
-            var keepers = Channels.Connected().Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
+            Dictionary<Guid, string> Connected() => Channels.Connected().Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
                 .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);
-            if (keepers.Count == 0) { return new([], true); }
-            var (busy, suspended) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
-            if (busy is not null) { log($"not stopping for the update yet: headless session {busy[..Math.Min(8, busy.Length)]} is in a turn"); return null; }
+            var keepers = Connected();
+            IReadOnlyList<Guid> suspended;
+            if (turnWait is not { } wait)
+            {
+                if (keepers.Count == 0) { return new([], true); }
+                var (busy, all) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
+                if (busy is not null) { log($"not stopping for the update yet: headless session {busy[..Math.Min(8, busy.Length)]} is in a turn"); return null; }
+                suspended = all;
+            }
+            else
+            {
+                // #8864, a person's update: each keeper is held as soon as it is between turns, and the rest are waited for up to the bound;
+                // no turn is cut. Past it, every hold is given back and the stop is refused with the reason.
+                var until = clock() + wait;
+                while (true)
+                {
+                    var (busy, held) = current.SuspendIdle([.. keepers.Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
+                    holds.AddRange(held);
+                    foreach (var h in held) { keepers[h.Request] = h.Keeper; }
+                    TurnWaiting = busy.Count == 0 ? null : (busy.Count, until);
+                    if (busy.Count == 0) { break; }
+                    if (clock() >= until)
+                    {
+                        log($"not stopping for the update: {busy.Count} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted");
+                        GiveBack(current, holds);
+                        return null;
+                    }
+                    await Task.Delay(KeeperCheck, ct);
+                    foreach (var (r, k) in Connected()) { keepers.TryAdd(r, k); }
+                }
+                suspended = [.. holds.Select(h => h.Request)];
+                holds = [];
+                if (suspended.Count == 0) { return new([], true); }
+            }
             using var bound = new CancellationTokenSource(EndSend);
             var sent = await Task.WhenAll(suspended.Select(request => Channels.EndAsync(request, bound.Token)
                 .ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default)));
@@ -493,10 +525,25 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
+            if (holds.Count > 0 && Existing() is { } current) { GiveBack(current, holds); }
             log($"not stopping for the update yet: headless keepers could not be suspended ({e.GetType().Name})");
             return null;
         }
+        finally { TurnWaiting = null; }
     }
+
+    // Holds taken while waiting out turns, given back: a row something else changed meanwhile is left to the usual resume of suspended rows.
+    void GiveBack(InboxStore current, IEnumerable<KeeperHold> holds)
+    {
+        foreach (var h in holds)
+        {
+            try { if (!current.Unsuspend(h)) { log($"headless session {h.Session[..Math.Min(8, h.Session.Length)]} changed while held for the update; it is resumed as after an update"); } }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"a headless keeper held for the update could not be given back ({e.GetType().Name})"); }
+        }
+    }
+
+    // While a person's update waits out turns (#8864): how many headless sessions are still in one, and until when it waits.
+    public (int Busy, DateTimeOffset Until)? TurnWaiting { get; private set; }
 
     // An update's stop given back: the suspended sessions are resumed only once their old keepers have exited (a keeper holds its session's
     // drain until it exits, and one the end did not reach exits only once its link breaks), however long that takes.

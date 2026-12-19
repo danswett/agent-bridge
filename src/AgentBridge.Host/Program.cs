@@ -573,12 +573,15 @@ async Task<int> ServeAsync(HostHandover handover)
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
     // An update's stop also suspends the headless keepers (HeadlessLauncher.SuspendForUpdate), composed once they exist: null while one is in a
     // turn, so the stop is refused busy and the updater tries again; given back (the update not stopping the host after all), they are resumed.
-    Func<Task<IDisposable?>>? suspendKeepers = null;
-    async Task<IDisposable?> PrepareUpdateStop(CancellationToken cancellation)
+    Func<TimeSpan?, CancellationToken, Task<IDisposable?>>? suspendKeepers = null;
+    async Task<IDisposable?> PrepareUpdateStop(TimeSpan? turnWait, CancellationToken cancellation)
     {
         var fence = await plannedStops.PrepareStopAsync(HostStopRequest.ReplacementFence, cancellation);
         if (fence is null || suspendKeepers is not { } suspend) { return fence; }
-        if (await suspend() is not { } suspended) { fence.Dispose(); return null; }
+        IDisposable? suspended;
+        try { suspended = await suspend(turnWait, cancellation); }
+        catch { fence.Dispose(); throw; }
+        if (suspended is null) { fence.Dispose(); return null; }
         return new Released(() => { suspended.Dispose(); fence.Dispose(); });
     }
     async Task StopOnCancelAsync()
@@ -868,7 +871,7 @@ async Task<int> ServeAsync(HostHandover handover)
         () => new VelopackHostUpdates(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, profile, VelopackHostUpdates.StopForUpdate(() => usageMonitor?.AbandonProbesForUpdate(), stop.Cancel), Log,
             ready: ct => HostUpdateGate.ReadyAsync(HostUpdateGate.OtherHosts, usageMonitor is null ? null : usageMonitor.SettleProbesAsync, ct,
                 ownsProbes: HostUpdateGate.OwnsProbes(Identity.DefaultRoot, identity.Folder, Log)),
-            prepareStop: () => PrepareUpdateStop(default)));
+            prepareStop: () => PrepareUpdateStop(null, default)));
     // Home Assistant's refusals of this machine, counted with every other process of this user so a
     // rejected token is never repeated into a ban (#227); the app shows what it says.
     var haAuth = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(identity.Folder), log: Log);
@@ -1468,9 +1471,9 @@ async Task<int> ServeAsync(HostHandover handover)
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { launcher.ResumeSuspended(stop.Token); }
-    suspendKeepers = async () =>
+    suspendKeepers = async (turnWait, ct) =>
     {
-        if (await headless.SuspendForUpdateAsync() is not { } suspension) { return null; }
+        if (await headless.SuspendForUpdateAsync(turnWait, ct) is not { } suspension) { return null; }
         var resume = new Released(() => _ = Task.Run(async () =>
         {
             try { await headless.KeepersEndedAsync(suspension.Ended, stop.Token); }

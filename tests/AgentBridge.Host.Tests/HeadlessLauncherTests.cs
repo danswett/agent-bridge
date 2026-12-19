@@ -22,8 +22,8 @@ public sealed class HeadlessLauncherTests : IDisposable
     InboxStore? Store() => account is null ? null : store ??= InboxStore.Open(root, account, () => DateTimeOffset.UtcNow);
 
     HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null, Func<int, AgentBridge.Local.ProcessAncestry>? ancestry = null,
-        Func<KeeperProcess>? starts = null, bool composed = true) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, alive: alive, ancestry: ancestry)
+        Func<KeeperProcess>? starts = null, bool composed = true, Func<DateTimeOffset>? clock = null) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, clock: clock, alive: alive, ancestry: ancestry)
     { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) }, composed);
 
     static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
@@ -535,6 +535,63 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(new[] { connected, broken }.Order(), headless.Suspended().Select(s => s.Key).Order());
     }
 
+    // #8864: a person's update waits out a turn up to its bound, holding each keeper already between turns so no new turn starts there, and
+    // never cuts one. Past the bound every hold is given back, as it was, and the stop is refused; a turn that ends in time lets it go on.
+    [Fact]
+    public async Task A_persons_update_holds_idle_keepers_while_a_turn_finishes_and_gives_them_back_past_the_bound()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = new DateTimeOffset(2026, 12, 20, 9, 0, 0, TimeSpan.Zero);
+        var headless = Open(clock: () => now);
+        async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named()
+        {
+            var (key, _, launching) = await Begin(headless);
+            var session = Guid.NewGuid().ToString("D");
+            Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+            headless.Committed(key, session);
+            await launching;
+            var channel = new KeeperChannelsTests.Chan();
+            headless.Channels.Registered(key, channel);
+            return (key, session, channel);
+        }
+        var (idle, busy) = (await Named(), await Named());
+        var bytes = System.Text.Encoding.UTF8.GetBytes("a turn");
+        var turn = AgentBridge.Inbox.Contract.Envelope.Create(new(1, Guid.NewGuid(), "acct", new(busy.Session, AgentBridge.Inbox.Contract.AddressMode.SuccessorAllowed, null),
+            Guid.NewGuid(), 1, 1, AgentBridge.Inbox.Contract.Verb.Append, AgentBridge.Inbox.Contract.MessageClass.Normal, AgentBridge.Inbox.Contract.Schedule.NextTurn, null, null, null,
+            "text/plain", bytes.Length, Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            new(AgentBridge.Inbox.Contract.OriginKind.Agent, "local", "peer"));
+        Assert.NotNull(Store()!.Admit(turn).Receipt);
+        void Move(AgentBridge.Inbox.Contract.ReceiptState to)
+        {
+            var o = Store()!.Outcome(turn.Fields.OperationId)!.Value;
+            Assert.Null(Store()!.Transition(turn.Fields.OperationId, o.Revision, o.Receipt.Move(to)));
+        }
+        Move(AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted);
+        async Task Until(Func<bool> done) { for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(10); } Assert.True(done()); }
+        var idleKeeper = Store()!.Launch(idle.Key)!;
+
+        var waiting = headless.SuspendForUpdateAsync(TimeSpan.FromMinutes(10));
+        await Until(() => headless.TurnWaiting is not null);
+        Assert.Equal((1, now.AddMinutes(10)), headless.TurnWaiting!.Value);
+        Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
+        now = now.AddMinutes(10);
+        Assert.Null(await waiting);
+        Assert.Equal(idleKeeper, Store()!.Launch(idle.Key));
+        Assert.Null(headless.TurnWaiting);
+        Assert.Empty(idle.Channel.Sent);
+        Assert.Empty(busy.Channel.Sent);
+
+        waiting = headless.SuspendForUpdateAsync(TimeSpan.FromMinutes(10));
+        await Until(() => Store()!.Launch(idle.Key)!.Suspended);
+        Assert.False(waiting.IsCompleted);
+        Move(AgentBridge.Inbox.Contract.ReceiptState.Processed);
+        var suspension = (await waiting)!;
+        Assert.Equal([Keeper, Keeper], suspension.Ended);
+        Assert.True(suspension.Complete);
+        Assert.Equal(["keeper.end"], idle.Channel.Sent);
+        Assert.Equal(["keeper.end"], busy.Channel.Sent);
+        Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
+    }
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
     // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
     [Fact]
