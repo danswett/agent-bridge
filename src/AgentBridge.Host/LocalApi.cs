@@ -537,7 +537,9 @@ public static class LocalApi
             _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability))] },
         }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop or Pauses.Op)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
-            replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null);
+            replyIntent: op == Ops.SessionReply ? ReplyIntentNow : null,
+            // question.input: the person in the app or host command line only, never an agent, a credential or an untraced caller.
+            person: channel is LocalChannel && credentials?.Of(channel) is null && callers.Classify(channel).Kind is CallerKind.App or CallerKind.HostCli);
     };
 
     internal sealed class RefusalAudits(TimeProvider time)
