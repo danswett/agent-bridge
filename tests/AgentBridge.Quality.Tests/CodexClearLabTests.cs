@@ -3,12 +3,27 @@ namespace AgentBridge.Quality.Tests;
 public sealed class CodexClearLabTests
 {
     static string[] Screen(string box, bool empty, params string[] above) =>
-        [.. above, "› " + box, "", "  gpt default · ~\\lab", empty ? "  ? for shortcuts" : "  tab to queue message", ""];
+        [.. above, .. Wrap("› " + box, 98), "", "  gpt default · ~\\lab", empty ? "  ? for shortcuts" : "  tab to queue message", ""];
+
+    // Like the terminal: a row breaks at its last space, which is not shown, or mid-word when it has none.
+    static List<string> Wrap(string text, int width)
+    {
+        var rows = new List<string>();
+        while (text.Length > width)
+        {
+            var cut = text.LastIndexOf(' ', width);
+            rows.Add(cut > 2 ? text[..cut] : text[..width]);
+            text = cut > 2 ? text[(cut + 1)..] : text[width..];
+        }
+        rows.Add(text);
+        return rows;
+    }
 
     static IReadOnlyList<string> Rows(string[] rows) => [.. rows.Select(r => "row " + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(r))), "ok"];
 
     // A fake console: typing fills the box, each Clear takes the given number of characters off its end.
-    static (CodexClearLab.Verdict Verdict, List<string> Scripts, string Log) Drive(string words, Func<string, string> clear, int rounds = CodexClearLab.Rounds)
+    static (CodexClearLab.Verdict Verdict, List<string> Scripts, string Log) Drive(string words, Func<string, string> clear, int rounds = CodexClearLab.Rounds,
+        string? codexHome = null, Action<int>? pressed = null)
     {
         var box = "";
         var scripts = new List<string>();
@@ -17,9 +32,11 @@ public sealed class CodexClearLabTests
         {
             if (screen) return Rows(Screen(box.Length == 0 ? "Ask Codex to do anything" : box, box.Length == 0));
             scripts.Add(script);
-            box = script.Contains(" 4 0 200", StringComparison.Ordinal) ? clear(box) : words;
+            var press = script.Contains(" 4 0 200", StringComparison.Ordinal);
+            box = press ? clear(box) : words;
+            if (press) pressed?.Invoke(scripts.Count - 1);
             return ["ok"];
-        }, _ => { }, null, rounds);
+        }, _ => { }, codexHome, rounds);
         return (verdict, scripts, log.ToString());
     }
 
@@ -73,6 +90,76 @@ public sealed class CodexClearLabTests
     {
         Assert.Null(CodexClearLab.Read(["› 1. Yes, proceed (y)", "  Press enter to confirm or esc to cancel"]));
         Assert.Null(CodexClearLab.Read(["nothing here"]));
-        Assert.Equal(new CodexClearLab.Box("lab0001 lab0002", false), CodexClearLab.Read(["› lab0001", "lab0002", "", "  a · b", "  tab"]));
+        var box = CodexClearLab.Read(["› lab0001 ", "lab0002", "", "  a · b", "  tab"]);
+        Assert.Equal(["lab0001", "lab0002"], box!.Lines);
+        Assert.False(box.Empty);
+    }
+
+    [Fact]
+    public void A_user_turn_recorded_after_a_partial_clear_fails_even_while_the_box_still_holds_words()
+    {
+        var home = Directory.CreateTempSubdirectory("codex-clear-lab-test-").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(home, "history.jsonl"), "{\"text\":\"before\"}\n");
+            var words = CodexClearLab.Words("codex-clear-wrapped");
+            var (verdict, _, _) = Drive(words, b => b.Length > 100 ? b[..^100] : "", codexHome: home, pressed: n =>
+            {
+                if (n == 2) File.AppendAllText(Path.Combine(home, "history.jsonl"), "{\"text\":\"lab0001\"}\n");
+            });
+            Assert.Equal(new CodexClearLab.Verdict(false, "submitted", 2), verdict);
+            Directory.CreateDirectory(Path.Combine(home, "sessions", "2025"));
+            Assert.Equal(new CodexClearLab.Verdict(false, "submitted", 1), Drive(words, b => b[..^100], codexHome: home, pressed: n =>
+            {
+                if (n == 1) File.WriteAllText(Path.Combine(home, "sessions", "2025", "rollout.jsonl"), "{}\n");
+            }).Verdict);
+        }
+        finally
+        {
+            Directory.Delete(home, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void The_typed_words_must_take_three_rows_when_wrapped_and_one_when_short()
+    {
+        var words = CodexClearLab.Words("codex-clear-wrapped");
+        Assert.True(Drive(words, _ => "").Verdict.Passed);
+        Assert.Equal("not-laid-out", Drive(words[..151], _ => "").Verdict.Reason);
+        Assert.Equal("not-laid-out", Drive(words, _ => "", rounds: 1).Verdict.Reason);
+    }
+
+    [Fact]
+    public void Rows_must_hold_the_words_in_order_with_a_space_missing_only_at_a_wrap()
+    {
+        const string words = "lab0001 lab0002 lab0003";
+        Assert.Equal(words.Length, CodexClearLab.Held(["lab0001 lab0002", "lab0003"], words));
+        Assert.Equal(words.Length, CodexClearLab.Held(["lab0001 lab00", "02 lab0003"], words));
+        Assert.Equal(15, CodexClearLab.Held(["lab0001", "lab0002"], words));
+        Assert.Equal(-1, CodexClearLab.Held(["lab0001lab0002 lab0003"], words));
+        Assert.Equal(-1, CodexClearLab.Held(["lab0002 lab0001"], words));
+        Assert.Equal(-1, CodexClearLab.Held(["lab0001  lab0002"], words));
+    }
+
+    [Fact]
+    public void The_lab_refuses_anywhere_but_a_hosted_windows_runner_with_its_own_codex_home()
+    {
+        var temp = Path.GetTempPath();
+        var home = Directory.CreateTempSubdirectory("codex-clear-lab-test-").FullName;
+        try
+        {
+            var hosted = new Dictionary<string, string?> { ["GITHUB_ACTIONS"] = "true", ["RUNNER_ENVIRONMENT"] = "github-hosted", ["RUNNER_TEMP"] = temp, ["CODEX_HOME"] = home };
+            Assert.True(CodexClearLab.Allowed(k => hosted.GetValueOrDefault(k), windows: true));
+            Assert.False(CodexClearLab.Allowed(k => hosted.GetValueOrDefault(k), windows: false));
+            foreach (var (key, value) in new[] { ("RUNNER_ENVIRONMENT", "self-hosted"), ("GITHUB_ACTIONS", null), ("CODEX_HOME", Path.Combine(home, "missing")), ("CODEX_HOME", Path.GetPathRoot(temp)), ("RUNNER_TEMP", null) })
+            {
+                var env = new Dictionary<string, string?>(hosted) { [key] = value };
+                Assert.False(CodexClearLab.Allowed(k => env.GetValueOrDefault(k), windows: true), key + "=" + value);
+            }
+        }
+        finally
+        {
+            Directory.Delete(home);
+        }
     }
 }

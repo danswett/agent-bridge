@@ -7,7 +7,9 @@ name: Codex clear lab
 # V2 codex-clear-short (40 characters, cleared by one press). Neither case ever presses Enter.
 #
 # Dispatch only, with no secrets: Codex gets a dummy key and never reaches a model because nothing
-# is submitted. The lab driver comes from this workflow's own commit, the injector from the input.
+# is submitted. The lab driver comes from this workflow's own commit, the injector from the input;
+# the job runs only when dispatched from the default branch, so the driver is always main's. Each
+# case gets a fresh copy of the logged-in CODEX_HOME, so any user turn it records is that case's.
 
 on:
   workflow_dispatch:
@@ -21,6 +23,7 @@ permissions: {}
 
 jobs:
   lab:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: windows-latest
     timeout-minutes: 30
     permissions:
@@ -54,7 +57,7 @@ jobs:
           $codexHome = Join-Path $env:RUNNER_TEMP 'codex-home'
           $work = Join-Path $env:RUNNER_TEMP 'codex-work'
           New-Item -ItemType Directory -Force $codexHome, $work | Out-Null
-          $config = "check_for_update_on_startup = false`n[projects.'$($work.Replace('\', '\\'))']`ntrust_level = `"trusted`"`n"
+          $config = "check_for_update_on_startup = false`n[projects.`"$($work.Replace('\', '\\').Replace('"', '\"'))`"]`ntrust_level = `"trusted`"`n"
           Set-Content -Path (Join-Path $codexHome 'config.toml') -Value $config -NoNewline
           "CODEX_HOME=$codexHome" >> $env:GITHUB_ENV
           "LAB_CWD=$work" >> $env:GITHUB_ENV
@@ -67,7 +70,11 @@ jobs:
           $injector = Get-ChildItem candidate/src/AgentBridge.Injector/bin/Release -Recurse -Filter agent-bridge-injector.exe | Select-Object -First 1
           if (-not $injector) { throw 'candidate injector not built' }
           $failed = 0
+          $seed = $env:CODEX_HOME
           foreach ($case in 'codex-clear-wrapped', 'codex-clear-short') {
+            $env:CODEX_HOME = Join-Path $env:RUNNER_TEMP "codex-home-$case"
+            Copy-Item -Recurse $seed $env:CODEX_HOME
+            Remove-Item -Recurse -Force -ErrorAction Ignore (Join-Path $env:CODEX_HOME 'sessions'), (Join-Path $env:CODEX_HOME 'history.jsonl')
             dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll codex-clear-lab --injector $injector.FullName --case $case --cwd $env:LAB_CWD
             if ($LASTEXITCODE) { $failed++ }
           }
