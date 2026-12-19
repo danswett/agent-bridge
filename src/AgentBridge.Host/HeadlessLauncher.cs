@@ -618,6 +618,23 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         return changed;
     }
 
+    // #8644: one keeper-release tick. The refresh and the re-show each get their own try, so a refresh that throws does not hold back that
+    // tick's changed keepers from their rows, and one row that throws does not hold back the rest. Only the host's stop ends it.
+    public static async Task KeeperTickAsync(Func<Task> refresh, Func<IReadOnlyList<string>> changed, Action<string> show, Action<string> log, CancellationToken stop)
+    {
+        try { await refresh(); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { throw; }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"[keeper-release] a keeper refresh stopped: {e.GetType().Name}"); }
+        IReadOnlyList<string> ids;
+        try { ids = changed(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"[keeper-release] the keepers could not be read: {e.GetType().Name}"); return; }
+        foreach (var id in ids)
+        {
+            try { show(id); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"[keeper-release] a keeper row could not be shown again: {e.GetType().Name}"); }
+        }
+    }
+
     // An update's stop given back: the suspended sessions are resumed only once their old keepers have exited (a keeper holds its session's
     // drain until it exits, and one the end did not reach exits only once its link breaks), however long that takes.
     public async Task KeepersEndedAsync(IReadOnlyList<KeeperProcess> ended, CancellationToken ct)

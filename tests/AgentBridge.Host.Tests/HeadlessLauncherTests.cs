@@ -687,6 +687,29 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal([ended], resumed);
     }
 
+    // #8644: a refresh that throws still lets that tick's changed keepers be shown again; a show that throws keeps the rest.
+    [Fact]
+    public async Task A_keeper_tick_shows_changed_keepers_even_when_the_refresh_throws()
+    {
+        var shown = new List<string>();
+        var logged = new List<string>();
+        await HeadlessLauncher.KeeperTickAsync(
+            () => throw new IOException("refresh"),
+            () => ["a", "b", "c"],
+            id => { if (id == "b") { throw new InvalidOperationException("show"); } shown.Add(id); },
+            logged.Add,
+            CancellationToken.None);
+        Assert.Equal(["a", "c"], shown);
+        Assert.Equal(2, logged.Count);
+        Assert.Contains("IOException", logged[0]);
+        Assert.Contains("InvalidOperationException", logged[1]);
+
+        using var stopped = new CancellationTokenSource();
+        stopped.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => HeadlessLauncher.KeeperTickAsync(
+            () => throw new OperationCanceledException(stopped.Token), () => ["a"], shown.Add, logged.Add, stopped.Token));
+    }
+
     // #8439 part 4: each connected keeper's release as its session's row shows it; a refresh tick returns the sessions whose keeper changed.
     [Fact]
     public async Task A_keepers_release_and_wait_for_idle_are_shown_by_session_and_changes_are_returned()

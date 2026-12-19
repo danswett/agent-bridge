@@ -1494,11 +1494,12 @@ async Task<int> ServeAsync(HostHandover handover)
                 try
                 {
                     await Task.Delay(TimeSpan.FromMinutes(1), stop.Token);
-                    await headless.RefreshAsync(hostVersion, launcher.ResumeRefreshedAsync, stop.Token);
-                    foreach (var id in headless.KeepersChanged(hostVersion))
-                    {
-                        _ = source.DisplayTitleChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-                    }
+                    await HeadlessLauncher.KeeperTickAsync(
+                        () => headless.RefreshAsync(hostVersion, launcher.ResumeRefreshedAsync, stop.Token),
+                        () => headless.KeepersChanged(hostVersion),
+                        id => _ = source.KeeperChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted),
+                        Log,
+                        stop.Token);
                 }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
                 catch (Exception e) when (e is not OutOfMemoryException) { Log($"[keeper-release] a keeper refresh stopped: {e.GetType().Name}"); }

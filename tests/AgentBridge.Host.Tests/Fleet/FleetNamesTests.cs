@@ -92,17 +92,23 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         await source.RefreshAsync();
         Assert.Equal(new SessionKeeper("1.0.0", true), source.Get(Id)!.Keeper);
         // Host-only, so no client is sent it: a pass that finds only the keeper moved keeps it on both forms and tells the Home Assistant
-        // connector through UnbudgetedChanged. A re-show (DisplayTitleChangedAsync) is a revision like any other.
+        // connector through UnbudgetedChanged, with no revision. So does a re-show (DisplayTitleChangedAsync) of a keeper-only change (#8644).
         var told = new List<string>();
         source.UnbudgetedChanged += (_, id) => { lock (told) { told.Add(id); } };
         keeper = new("1.0.1", false);
+        var revision = source.Revision;
         await source.RefreshAsync();
         lock (told) { Assert.Contains(Id, told); }
+        Assert.Equal(revision, source.Revision);
         Assert.Equal(new SessionKeeper("1.0.1", false), source.Get(Id)!.Keeper);
         Assert.Equal(new SessionKeeper("1.0.1", false), source.Snapshot().Single(s => s.Id == Id).Keeper);
+        lock (told) { told.Clear(); }
         keeper = null;
-        await source.DisplayTitleChangedAsync(Id);
+        await source.KeeperChangedAsync(Id);
         Assert.Null(source.Get(Id)!.Keeper);
+        Assert.Null(source.Snapshot().Single(s => s.Id == Id).Keeper);
+        Assert.Equal(revision, source.Revision);
+        lock (told) { Assert.Equal([Id], told); }
     }
 
     [Fact]
