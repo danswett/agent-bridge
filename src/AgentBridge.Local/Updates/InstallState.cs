@@ -91,6 +91,13 @@ public sealed record InstallState(VersionRef Current, VersionRef? Previous, Vers
     public DateTimeOffset? HeldUntil(string version, DateTimeOffset now) =>
         Live(version, now) is { Count: >= FailedProofLimit } proof ? proof.LastAt + FailedProofExpiry : null;
 
+    // #8403 C1: until when a release that failed its proof is not tried again. Before the hold, a failure is tried
+    // again a minute after and a second five minutes after: not on every look, and not left for a day either.
+    public static readonly TimeSpan[] FailedProofBackoff = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5)];
+
+    public DateTimeOffset? RetryAt(string version, DateTimeOffset now) => Live(version, now) is not { } proof ? null
+        : HeldUntil(version, now) ?? (proof.LastAt + FailedProofBackoff[Math.Min(proof.Count, FailedProofBackoff.Length) - 1] is var at && at > now ? at : null);
+
     FailedProof? Live(string version, DateTimeOffset now) =>
         FailedProofs.FirstOrDefault(p => p.Version == version && p.LastAt <= now && now - p.LastAt < FailedProofExpiry);
 

@@ -173,4 +173,36 @@ public sealed class ReconcileTests
         Assert.Equal(State(N, null, X), Reconcile.Returned(State(X, N, Y)));
         Assert.Equal(State(X), Reconcile.Returned(State(X)));
     }
+
+    // #8403 C1: a release that failed its proof once is tried again a minute after, twice five minutes after; the third
+    // failure is the 24 h hold. Until then the machine stays on what works, and a host that is down is still started.
+    [Theory]
+    [InlineData(1, 30, false)]
+    [InlineData(1, 61, true)]
+    [InlineData(2, 61, false)]
+    [InlineData(2, 301, true)]
+    public void A_release_that_failed_its_proof_is_tried_again_only_after_a_backoff(int failed, int secondsAgo, bool tried)
+    {
+        var state = Failed(State(N, Old, X), X, failed, Now.AddSeconds(-secondsAgo));
+        var step = Reconcile.Next(See(state, offered: X, hosts: [HostOnN]));
+        if (tried) { Assert.Equal(new Step.Switch(P, X, HostOnN), step); return; }
+        var nothing = Assert.IsType<Step.Nothing>(step);
+        Assert.Equal(Now.AddSeconds(-secondsAgo) + (failed == 1 ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(5)), nothing.LookAgainAt);
+        Assert.Contains($"0.1.5 failed its proof {failed} of 3 times", nothing.Why);
+        Assert.Equal(new Step.Switch(P, N, null), Reconcile.Next(See(state, offered: X, hosts: [])));
+    }
+
+    // #8403 C4: a release on the halt list is not switched to, the reason and the time it comes off are said, and an
+    // older release that is not halted is still gone forward to.
+    [Fact]
+    public void A_halted_release_is_not_planned_and_the_halt_is_said()
+    {
+        var halted = See(State(N, Old), offered: X, hosts: [HostOnN]) with { Halted = [new("0.1.5", "pulled by the service", Now.AddHours(2))] };
+        var nothing = Assert.IsType<Step.Nothing>(Reconcile.Next(halted));
+        Assert.Contains("0.1.5 is halted (pulled by the service)", nothing.Why);
+        Assert.Equal(Now.AddHours(2), nothing.LookAgainAt);
+        Assert.Equal(new Step.Switch(P, X, HostOnN), Reconcile.Next(halted with { Now = Now.AddHours(3) }));
+        Assert.Equal(new Step.Switch(P, X, HostOnN), Reconcile.Next(halted with { State = State(N, Old, X), Offered = Y, Folders = [.. halted.Folders, new(Y, true)],
+            Halted = [new("0.1.6", "pulled", null)] }));
+    }
 }
