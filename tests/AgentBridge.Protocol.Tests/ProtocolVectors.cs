@@ -369,6 +369,7 @@ public static class ProtocolVectors
             .Valid("draft-blocked", draftDeferral)
             .Valid("busy", new("busy", T0, T0, 0, false))
             .Valid("other", new("other", T0, T0, 0, false));
+        f.Record<FormRefused>(Host).Valid("unreadable", new("unreadable", T0));
         f.Record<MachineInfo>(Host)
             .Valid("full", Machine)
             .Valid("role", Machine with { Role = "builder" })
@@ -501,6 +502,7 @@ public static class ProtocolVectors
             .Valid("minimal", MinimalSession)
             .Reads("invalid-display-title", Broken(MinimalSession, j => j["displayTitle"] = "bad\u200btitle"))
             .Valid("draft-blocked-queue", MinimalSession with { QueueDeferral = draftDeferral })
+            .Valid("form-refused", MinimalSession with { FormRefused = new("capacity", T0) })
             .Valid("host-roster-with-unknown-outcomes", MinimalSession with { Machine = MachineId, Owner = new(), Pr = new(), Finished = new(), StartedAt = null })
             .Valid("transcript-file-size", MinimalSession with { TranscriptBytes = 52_428_801, TranscriptObservation = transcriptObservation })
             .Valid("transcript-unavailable", MinimalSession with { TranscriptBytesUnavailable = "not-found", TranscriptObservation = transcriptObservation })

@@ -374,8 +374,15 @@ export function readSession(raw) {
       oldestPendingAt: str(s.queueDeferral.oldestPendingAt),
       oldestAgeSeconds: num(s.queueDeferral.oldestAgeSeconds),
     } : null,
+    // L2: the agent's latest form the host couldn't show, cancelled. Its reason only, never form content.
+    // Read as the host does (a wrong-type reason is ''); the card shows only a known reason.
+    formRefused: obj(s.formRefused) && str(s.formRefused.at)
+      ? { reason: str(s.formRefused.reason) ?? '', at: s.formRefused.at } : null,
   };
 }
+
+export const FORM_REFUSED_REASONS = new Set(['mode', 'forms-off', 'no-session', 'other-session', 'duplicate',
+  'cancelling', 'capacity', 'no-turn', 'no-tool-call', 'unreadable']);
 
 // What holds the host's discovery ({ reason, agents }), from sessions.synced or
 // discovery.changed; null when nothing does, or when what came is unreadable.

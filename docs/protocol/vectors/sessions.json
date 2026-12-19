@@ -1521,6 +1521,30 @@
       ],
       "refused": []
     },
+    "FormRefused": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "unreadable",
+          "json": {
+            "reason": "unreadable",
+            "at": "2026-10-28T04:22:43.182Z"
+          }
+        },
+        {
+          "name": "wrong-type-reason",
+          "json": {
+            "reason": 42,
+            "at": "2026-10-28T04:22:43.182Z"
+          },
+          "reads": {
+            "reason": "",
+            "at": "2026-10-28T04:22:43.182Z"
+          }
+        }
+      ],
+      "refused": []
+    },
     "MachineInfo": {
       "direction": "host",
       "valid": [
@@ -4267,6 +4291,21 @@
               "oldestPendingAt": "2026-10-28T04:22:13.182Z",
               "oldestAgeSeconds": 150,
               "draftBlocked": true
+            }
+          }
+        },
+        {
+          "name": "form-refused",
+          "json": {
+            "id": "b7e1c2d3-0000-4000-8000-000000000001",
+            "agent": "claude",
+            "status": "idle",
+            "statusSince": "2026-10-28T04:22:43.182Z",
+            "updatedAt": "2026-10-28T04:22:43.182Z",
+            "activity": {},
+            "formRefused": {
+              "reason": "capacity",
+              "at": "2026-10-28T04:22:43.182Z"
             }
           }
         },

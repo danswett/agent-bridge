@@ -112,6 +112,8 @@ public sealed class KeeperRegisterOpTests : IDisposable
         JsonElement Refused(string reason, object? more = null) => JsonSerializer.SerializeToElement(more ?? new
         { request = request.ToString("D"), session = Session, epoch = epoch.ToString("D"), state = "refused", reason });
         var questions = new KeeperQuestions();
+        var changed = new List<string>();
+        questions.RefusedChanged = changed.Add;
         var op = new KeeperQuestionOp(() => launch, questions, _ => Keeper);
 
         var unnamed = op.Handle(new Chan(), Refused("capacity"));
@@ -128,6 +130,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal("capacity", questions.Refused(Session)?.Reason);
         Assert.Equal("recorded", Of(op.Handle(new Chan(), Refused("unreadable")), "result"));
         Assert.Equal("unreadable", questions.Refused(Session)?.Reason);
+        Assert.Equal([Session, Session], changed);
     }
 
     [Fact]

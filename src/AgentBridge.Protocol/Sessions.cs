@@ -502,10 +502,16 @@ public sealed record Session
     // Opt-in session.get only: not part of list pages or subscriptions.
     public SessionQueue? Queue { get; init; }
     public QueueDeferral? QueueDeferral { get; init; }
+    // L2: absent unless a form was cancelled; older clients ignore it.
+    public FormRefused? FormRefused { get; init; }
 
     // The list and event form: everything but the tool history.
     public Session WithoutHistory() => Activity.History is null ? this : this with { Activity = Activity with { History = null } };
 }
+
+// L2: the latest form a headless session's agent asked for that the host could not show and its keeper
+// cancelled: the adapter's fixed reason and when, never the form's content. An FYI, never attention.
+public sealed record FormRefused(string Reason, DateTimeOffset At);
 
 public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTimeOffset OldestPendingAt,
     long OldestAgeSeconds, bool DraftBlocked)

@@ -78,6 +78,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     public Func<IReadOnlyList<PendingCodexLaunch>>? PendingCodexLaunches { get; set; }
     public Func<IReadOnlyList<PendingCopilotLaunch>>? PendingCopilotLaunches { get; set; }
     public Func<string, QueueDeferral?>? QueueDeferral { get; set; }
+    public Func<string, FormRefused?>? FormRefused { get; set; }
     public Func<string, (string? Text, DateTimeOffset At)?>? DisplayTitle { get; set; }
     // The host's fleet name for a session: its title while the agent itself names it nothing (a headless
     // session's ACP Copilot takes no --name), so it reads as its fleet name and not its first prompt.
@@ -135,6 +136,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // What the last commit was made from: Commit made again from the same is the same.
         public Session? CommittedFull;
         public QueueDeferral? CommittedDeferral;
+        public FormRefused? CommittedRefused;
         public (string? Text, DateTimeOffset At)? CommittedTitle;
         public string? CommittedFleetTitle;
         public (DateTimeOffset? Touched, DateTimeOffset? Ending, DriverKind? Driver, string? Principal, bool AgentsPrompt, string? AgentLabel, SessionRestored? Restored, DateTimeOffset? Boundary, bool Prompted, SessionStatus Turn, bool PhoneSignIn, bool Attempted) CommittedWith;
@@ -1316,6 +1318,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // it is something a client shows.
     void OnDriverChanged(string id) => _ = RecommitDriverAsync(id);
     public Task DisplayTitleChangedAsync(string id) => RecommitDriverAsync(id);
+    public Task FormRefusedChangedAsync(string id) => RecommitDriverAsync(id);
 
     public async Task SetSignInRecoveryAsync(string id, DateTimeOffset errorAt, string generation, RecoveryState state, bool begin = false, CancellationToken cancellationToken = default)
     {
@@ -1505,6 +1508,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             && _options.PhoneSignIn.Contains(failing.Agent ?? full.Agent) && PhoneSignInPinned();
         var attempted = _answerAttempted?.Invoke(full) == true;
         var deferral = QueueDeferral?.Invoke(full.Id);
+        var refused = FormRefused?.Invoke(full.Id);
         var title = DisplayTitle?.Invoke(full.Id);
         var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
         var inputs = (entry.Touched, endingSince, driver.Kind, driver.Principal, agentsPrompt, agentLabel, restored, boundary, prompted, turn, phoneSignIn, attempted);
@@ -1514,7 +1518,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // Pending), and the clearing of one gone stale, is decided below and nowhere else, often
         // with the same session and the same time (#634 review, H2). It is held only while a
         // sign-in is under way.
-        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle)
+        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && refused == entry.CommittedRefused && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle)
         {
             lock (_gate)
             {
@@ -1580,6 +1584,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         Commits++;
         entry.CommittedFull = full;
         entry.CommittedDeferral = deferral;
+        entry.CommittedRefused = refused;
         entry.CommittedWith = inputs;
         // Last, from the session as clients are shown it, the ending override included (#913).
         // classSince carries over from what was last sent while the tier is unchanged (an episode).
@@ -1594,6 +1599,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         {
             shown = shown with { Question = question with { AnswerAtMachine = true } };
         }
+        // After the class: a cancelled form is a fact on the card, never something that pages.
+        shown = shown with { FormRefused = refused };
         var getForm = SessionBudget.Fit(shown);
         var listForm = SessionBudget.Fit(shown.WithoutHistory());
         var json = JsonSerializer.Serialize(getForm, ProtocolJson.Options);

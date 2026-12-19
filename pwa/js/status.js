@@ -9,6 +9,7 @@
 import { aloud, delegateTitle } from './attribution.js';
 import { ERROR_WORDS, clockTime, confirming, needsSignIn } from './auth-state.js';
 import { durationSeconds } from './ui/time.js';
+import { FORM_REFUSED_REASONS } from './protocol.js';
 
 const AGENT_WORDS = { copilot: 'Copilot', claude: 'Claude', codex: 'Codex' };
 
@@ -43,6 +44,7 @@ export function queueSummary(s) {
 
 const laneParkingAdvice = (s) => `(${s.queueDeferral.laneError}); clear the input box at the machine`;
 const laneParkingFact = (s) => `${queueSummary(s) ?? 'Queue'}: lane-parked ${laneParkingAdvice(s)}`;
+export const formRefusedFact = (reason) => `Agent's form couldn't be shown (${reason}); it was cancelled`;
 
 export function statusWithoutQueue(s, words) {
   const queue = queueSummary(s);
@@ -62,6 +64,8 @@ export function sessionStatus(s) {
   if (s.queueDeferral?.reason === 'composerNotEmpty' && s.queueDeferral.draftBlocked === true) {
     kept.push('Queue blocked by a draft in the input box');
   }
+  // L2: a fact only; it never changes the rule, tone or class.
+  if (FORM_REFUSED_REASONS.has(s.formRefused?.reason)) { kept.push(formRefusedFact(s.formRefused.reason)); }
   const driven = s.driver === 'agent';
   // Rules 10-12 (#800) say what is wrong, which the driven badge doesn't: their words and tone stay.
   const attention = ATTENTION_RULES.has(picked.rule);

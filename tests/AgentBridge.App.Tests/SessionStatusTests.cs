@@ -50,6 +50,20 @@ public sealed class SessionStatusTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void A_cancelled_headless_form_is_a_card_fact_that_changes_neither_rule_nor_tone()
+    {
+        foreach (var status in new[] { SessionStatus.Idle, SessionStatus.Working })
+        {
+            var plain = Said(Session(status));
+            var told = Said(Session(status) with { FormRefused = new("unreadable", DateTimeOffset.UnixEpoch) });
+            Assert.Equal($"{plain.Text} · Agent's form couldn't be shown (unreadable); it was cancelled", told.Text);
+            Assert.Equal(plain.Rule, told.Rule);
+            Assert.Equal(plain.Tone, told.Tone);
+        }
+        Assert.Equal("Idle", Said(Session() with { FormRefused = new("made-up", DateTimeOffset.UnixEpoch) }).Text);
+    }
+
+    [Fact]
     public void Parked_delivery_is_visible_without_replacing_session_state_even_with_no_pending_messages()
     {
         foreach (var reason in new[] { "composer-unverified", "foreign-draft" })

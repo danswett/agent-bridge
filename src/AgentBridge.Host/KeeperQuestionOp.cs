@@ -92,6 +92,9 @@ public sealed class KeeperQuestions
     readonly Dictionary<string, Cancelled> cancelled = [];
     readonly Queue<string> cancelledOrder = new();
 
+    // Told, outside the gate, which session's cancelled form changed, so its card shows it at once.
+    public Action<string>? RefusedChanged { get; set; }
+
     public void Refuse(string session, string reason, DateTimeOffset at)
     {
         lock (gate)
@@ -100,6 +103,7 @@ public sealed class KeeperQuestions
             cancelled[session] = new(reason, at);
             while (cancelled.Count > Capacity && cancelledOrder.TryDequeue(out var oldest)) { cancelled.Remove(oldest); }
         }
+        RefusedChanged?.Invoke(session);
     }
 
     public Cancelled? Refused(string session) { lock (gate) { return cancelled.GetValueOrDefault(session); } }

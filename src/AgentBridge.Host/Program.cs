@@ -667,6 +667,9 @@ async Task<int> ServeAsync(HostHandover handover)
     using var inboxDelivery = new HostInboxDelivery(hostInbox, () => identity.Account?.AccountId, ServeReadOnly, headless.Channels.WakeAsync, () => DateTimeOffset.UtcNow, Log)
         { OpenQuestion = headless.Questions.Find };
     headless.HoldFirstPrompt = inboxDelivery.Hold;
+    // L2: a form the keeper cancelled shows on the session's card, its reason only.
+    source.FormRefused = id => headless.Questions.Refused(id) is { } cancelled ? new(cancelled.Reason, cancelled.At) : null;
+    headless.Questions.RefusedChanged = id => _ = source.FormRefusedChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
     headless.DeliverFirstPrompt = inboxDelivery.DeliverFirstPromptAsync;
     var (answers, replies, attachments, stops) = Typists(source, g5, processes, writes, Path.Combine(identity.Folder, "attachments"), attempts, replyClaims, relayBlobs, codexUnsettled, deliveryGate, Fenced, inputOwnership, headless, inboxDelivery);
     using var attachmentsLifetime = attachments;

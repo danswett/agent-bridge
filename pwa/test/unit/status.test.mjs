@@ -52,6 +52,26 @@ test('draft queue attention is additive and only for confirmed draft blocking', 
   }
 });
 
+test('a cancelled headless form is a card fact that changes neither rule nor tone', () => {
+  const at = '2026-12-18T20:00:00Z';
+  for (const status of ['idle', 'working']) {
+    const plain = said({ status });
+    const told = said({ status, formRefused: { reason: 'unreadable', at } });
+    assert.equal(told.text, `${plain.text} · Agent's form couldn't be shown (unreadable); it was cancelled`);
+    assert.equal(told.rule, plain.rule);
+    assert.equal(told.tone, plain.tone);
+  }
+  for (const formRefused of [null, 'unreadable', { reason: 'mode' }, { reason: 'mode', at: 5 }]) {
+    assert.equal(said({ formRefused }).text, 'Idle');
+    assert.equal(session({ formRefused }).formRefused, null);
+  }
+  for (const reason of ['made-up', 42]) {
+    assert.equal(said({ formRefused: { reason, at } }).text, 'Idle');
+  }
+  assert.deepEqual(session({ formRefused: { reason: 42, at } }).formRefused, { reason: '', at });
+  assert.deepEqual(session({ formRefused: { reason: 'capacity', at, values: 'x' } }).formRefused, { reason: 'capacity', at });
+});
+
 // The protocol's worked example (docs/protocol/v1-sessions.md, examples/session-subagents.json):
 // a delegate's permission prompt while another delegate works and a nested task has finished.
 const example = {

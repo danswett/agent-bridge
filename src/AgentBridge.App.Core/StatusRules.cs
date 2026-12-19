@@ -68,6 +68,12 @@ public static class StatusRules
 
     public static StatusLine Reconnecting() => Line(Away, StatusGlyph.Failed, "offline", StatusTone.Muted, "Reconnecting…");
 
+    static readonly HashSet<string> FormRefusedReasons = new(StringComparer.Ordinal)
+    {
+        "mode", "forms-off", "no-session", "other-session", "duplicate",
+        "cancelling", "capacity", "no-turn", "no-tool-call", "unreadable",
+    };
+
     public static StatusLine For(Session s)
     {
         var line = Pick(s);
@@ -75,6 +81,9 @@ public static class StatusRules
         { line = line with { Facts = [.. line.Facts, "Delivery lane parked; clear the input box at the machine"] }; }
         else if (s.QueueDeferral is { Reason: "composerNotEmpty", DraftBlocked: true })
         { line = line with { Facts = [.. line.Facts, "Queue blocked by a draft in the input box"] }; }
+        // L2: a fact only; it never changes the rule or tone. A reason outside the fixed set isn't shown (the PWA's too).
+        if (s.FormRefused is { } refused && FormRefusedReasons.Contains(refused.Reason))
+        { line = line with { Facts = [.. line.Facts, $"Agent's form couldn't be shown ({refused.Reason}); it was cancelled"] }; }
         // Driven: the agent's tone, except over rules 10-12 (#800), which keep theirs (the PWA's too).
         return s.Driver == DriverKind.Agent ? line with { Driven = true, Tone = line.Rule is SignIn or Error or NotResponding ? line.Tone : StatusTone.Agent } : line;
     }

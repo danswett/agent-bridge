@@ -31,6 +31,31 @@ public class SourceTests
         Assert.Null(((Session)Assert.Single(Drain(subscription)).Data).QueueDeferral);
     }
 
+    [Fact]
+    public async Task A_refused_form_is_shown_at_once_as_a_fact_that_pages_no_one()
+    {
+        using var f = new Fixture();
+        Fixture.Append(f.CopilotSession(Id, 100), Copilot.User("go", 1));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        using var subscription = source.Subscribe();
+        await source.RefreshAsync(); Drain(subscription);
+        var before = source.Get(Id)!;
+        FormRefused? refused = new("forms-off", f.Time.GetUtcNow());
+        source.FormRefused = _ => refused;
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+
+        await source.FormRefusedChangedAsync(Id);
+
+        Assert.Equal(refused, source.Get(Id)!.FormRefused);
+        Assert.Equal(refused, Assert.Single(source.List().Sessions).FormRefused);
+        var sent = (Session)Assert.Single(Drain(subscription)).Data;
+        Assert.Equal((refused, before.Class, before.Attention, before.Status), (sent.FormRefused, sent.Class, sent.Attention, sent.Status));
+        refused = null;
+        await source.FormRefusedChangedAsync(Id);
+        Assert.Null(source.Get(Id)!.FormRefused);
+    }
+
     [Theory]
     [InlineData("composer-unverified")]
     [InlineData("foreign-draft")]
