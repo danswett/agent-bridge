@@ -10,17 +10,20 @@ namespace AgentBridge.Host;
 // always the pipe client (Eng's L5 ruling); its connection is recorded when its registration is acked and forgotten when it closes, a reconnect
 // replacing it. A session reaches its keeper through the launch whose keeper named it (InboxStore.LaunchOf). End sends keeper.end and wake sends
 // keeper.wake; both answer false when no keeper is connected, so a stop then terminates as it would without one. INERT until composed (L3c-2).
-public sealed class KeeperChannels(Func<string, Guid?> launchOf)
+public sealed class KeeperChannels(Func<string, Guid?> launchOf, Func<Guid, string?>? sessionOf = null)
 {
     readonly ConcurrentDictionary<Guid, IProtocolChannel> channels = new();
     // Each connected keeper's last turn report (keeper.turn), with when it came; forgotten with its connection or when its turn ends.
     readonly ConcurrentDictionary<Guid, (KeeperTurn Turn, DateTimeOffset At)> turns = new();
+    // The session of each launch with a turn open, resolved once from the store when its keeper first reports it (Fable's read of #8463: the
+    // fleet row reads turns from memory alone, never the store); forgotten with the turn.
+    readonly ConcurrentDictionary<string, Guid> open = new(StringComparer.Ordinal);
     public Action<string> Log { get; init; } = _ => { };
 
     public void Registered(Guid request, IProtocolChannel channel)
     {
         channels[request] = channel;
-        _ = channel.Closed.ContinueWith(_ => { if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); } }, CancellationToken.None,
+        _ = channel.Closed.ContinueWith(_ => { if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); Forget(request); } }, CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
@@ -51,10 +54,12 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
         {
             if (turns.TryRemove(request, out var ended)) { Log($"[keeper-turn] launch {request:D} turn {ended.Turn.Turn} ended"); }
+            Forget(request);
             return new { result = "reported" };
         }
         var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch);
         turns[request] = (turn, now);
+        Remember(request);
         if (was.Turn?.Turn != id)
         {
             if (was.Turn is { } previous) { Log($"[keeper-turn] launch {request:D} turn {previous.Turn} ended"); }
@@ -69,6 +74,26 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     // No turn open on any keeper (the usual case) answers without the store-backed launch lookup.
     public (KeeperTurn Turn, DateTimeOffset At)? TurnOf(string session, DateTimeOffset now) =>
         !turns.IsEmpty && launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
+
+    // The fleet row's reading (KeeperTurnWatch.Stuck on the publish path): when the session's open turn began, from memory alone: null with
+    // no turn open, a session not yet resolved, or a report older than KeeperTurnReport.Stale.
+    public DateTimeOffset? OpenTurnSince(string session, DateTimeOffset now) =>
+        open.TryGetValue(session, out var request) && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report.Turn.Since : null;
+
+    // Once per open turn (a later report retries one the store could not name yet); a store fault never refuses the keeper's report.
+    void Remember(Guid request)
+    {
+        if (sessionOf is null || open.Values.Contains(request)) { return; }
+        string? session;
+        try { session = sessionOf(request); }
+        catch (Exception e) when (e is not OutOfMemoryException) { Log($"[keeper-turn] launch {request:D}: its session could not be read ({e.GetType().Name})"); return; }
+        if (session is not null) { open[session] = request; }
+    }
+
+    void Forget(Guid request)
+    {
+        foreach (var entry in open) { if (entry.Value == request) { open.TryRemove(entry); } }
+    }
 
     // StopOptions.InboxEnd: true once the keeper was asked to end its runtime.
     public Task<bool> EndAsync(string session, CancellationToken ct) => SendAsync(session, KeeperServe.End, ct);
