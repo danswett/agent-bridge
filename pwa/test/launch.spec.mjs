@@ -201,6 +201,30 @@ test.describe('on a phone', () => {
     expect((await log(page))[0]).toMatchObject({ workspace: 'notes' });
   });
 
+  // Checked every time the form is drawn (rule 4), not only when the machine is picked: choices that change while it is open say so.
+  test('a remembered choice the machine stops offering while the form is open is named at its control', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await settled(page);
+    await field(page, 'workspace').selectOption('notes');
+    await field(page, 'model').selectOption('gpt-6-sol');
+    await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      const agents = h.launchOptions.agents.map((a) => (a.id === 'copilot' ? { ...a, models: a.models.filter((m) => m !== 'gpt-6-sol') } : a));
+      h.launchOptions = { ...h.launchOptions, agents, workspaces: h.launchOptions.workspaces.filter((w) => w.label !== 'notes') };
+    });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(field(page, 'workspace')).toHaveValue('agent-bridge');
+    await expect(field(page, 'model')).toHaveValue('claude-opus-5.5');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveText([
+      'notes is no longer offered on Demo machine. Using the default.',
+      'gpt-6-sol is no longer offered on Demo machine. Using the default.',
+    ]);
+    // Said once: the next draw keeps the note, and names nothing again.
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveCount(2);
+  });
+
   test('Resume a session opens More options at Resume, and a session picked is named beside it once closed', async ({ page }) => {
     await openDemo(page, '', { more: false });
     await openPanel(page);
