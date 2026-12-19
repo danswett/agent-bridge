@@ -100,7 +100,8 @@ public sealed class CopilotAcpAdapterTests
             p.GetProperty("prompt")[0].GetProperty("type").GetString(), p.GetProperty("prompt")[0].GetProperty("text").GetString()));
         return prompt;
     }
-    Task<List<string>> Events(int count) => adapter.SubscribeAsync(0, default).Take(count).Select(e => e.Kind).ToListAsync().AsTask().WaitAsync(HangGuard);
+    // Background work (#8288 row 9) is read through its own helper below, so the event lists here leave it out.
+    Task<List<string>> Events(int count) => adapter.SubscribeAsync(0, default).Select(e => e.Kind).Where(k => k != "background").Take(count).ToListAsync().AsTask().WaitAsync(HangGuard);
 
     // A reply's attachments (InboxPrompt): its words, then each staged file, an image inline only when the agent declared it takes images,
     // anything else (or with images off) a resource_link to the staged copy. A body that is not a prompt is refused without effect.
@@ -682,7 +683,8 @@ public sealed class CopilotAcpAdapterTests
         var negotiate = adapter.NegotiateAsync(default);
         var init = await agent.Next();
         var meta = init.GetProperty("params").GetProperty("clientCapabilities").GetProperty("_meta").GetProperty("github.com/copilot");
-        Assert.Equal<string>(["assistant.turn_start", "assistant.idle"], meta.GetProperty("events").EnumerateArray().Select(e => e.GetString()!));
+        Assert.Equal<string>(["assistant.turn_start", "assistant.idle", "session.idle", "subagent.started", "subagent.completed", "subagent.failed"],
+            meta.GetProperty("events").EnumerateArray().Select(e => e.GetString()!));
         Assert.Equal(JsonValueKind.False, meta.GetProperty("interactive").ValueKind);
         agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
         agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
@@ -711,7 +713,7 @@ public sealed class CopilotAcpAdapterTests
         var prompt = await Prompted("after");
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
         agent.Reply(prompt, """{"stopReason":"end_turn"}""");
-        var events = await adapter.SubscribeAsync(0, default).Take(5).ToListAsync().AsTask().WaitAsync(HangGuard);
+        var events = await adapter.SubscribeAsync(0, default).Where(e => e.Kind != "background").Take(5).ToListAsync().AsTask().WaitAsync(HangGuard);
         Assert.Equal<string>(["negotiated", "turn-start", "turn-end:idle", "turn-start", "turn-end:end_turn"], events.Select(e => e.Kind));
         Assert.Equal(("acp-run-1", "acp-run-1", "acp-turn-1"), (events[1].TurnId, events[2].TurnId, events[3].TurnId));
         Assert.Null(events[1].OperationId);
@@ -749,6 +751,73 @@ public sealed class CopilotAcpAdapterTests
         var second = (await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "question").Skip(1).FirstAsync().AsTask().WaitAsync(HangGuard));
         Assert.Equal("acp-run-2", second.TurnId);
         Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(second.QuestionId!.Value, Answer(second.QuestionId!.Value, "allow_once"), default)).Outcome);
+    }
+
+    // #8288 row 9 (N9): background work is what the runtime still runs after its loop went idle (assistant.idle) until the session is idle
+    // (session.idle: no background agents or attached shells in flight, CLI 1.0.129 schema), and each subagent from its start to its end.
+    async Task<int> Background(int nth) => await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "background").Skip(nth - 1).FirstAsync()
+        .AsTask().WaitAsync(HangGuard) is not null ? adapter.BackgroundWork : -1;
+    void Subagent(string type, string call, string agentId = "agent-1") => Runtime(type, $$"""{"toolCallId":"{{call}}","agentName":"explore","agentDisplayName":"Explore","agentDescription":"d","executionMode":"background"}""", agentId: agentId);
+
+    [Fact]
+    public async Task Background_work_runs_from_the_loops_idle_until_the_session_is_idle_and_never_holds_a_prompt()
+    {
+        await Ready();
+        Assert.Equal(0, adapter.BackgroundWork);
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        Subagent("subagent.started", "call-1");
+        Assert.Equal(1, await Background(1));
+        Subagent("subagent.started", "call-2", "agent-2");
+        Subagent("subagent.started", "call-2", "agent-2"); // a replay of the same start is the same agent
+        Assert.Equal(2, await Background(2));
+        Runtime("assistant.idle");
+        Assert.Equal(2, adapter.BackgroundWork);
+        Subagent("subagent.completed", "call-1");
+        Assert.Equal(1, await Background(3));
+        Subagent("subagent.failed", "call-2", "agent-2");
+        Runtime("session.idle", "{}", session: "sess_2");
+        await RuntimeTurn(2); // events are read in order: both above were seen
+        Assert.Equal(1, adapter.BackgroundWork); // agents done, but the session is not idle yet: an attached shell may still run
+        Assert.Null(adapter.Running);
+        await adapter.SendAsync(Env("while-background"), default);
+        agent.Reply(await Prompted("while-background"), """{"stopReason":"end_turn"}""");
+        Runtime("session.idle");
+        Assert.Equal(0, await Background(4));
+        Assert.All(await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "background").Take(4).ToListAsync().AsTask().WaitAsync(HangGuard),
+            e => Assert.True(e.TurnId is null && e.OperationId is null));
+    }
+    async Task RuntimeTurn(int nth)
+    {
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "turn-start").Skip(nth - 1).FirstAsync().AsTask().WaitAsync(HangGuard);
+        Runtime("assistant.idle");
+        await adapter.SubscribeAsync(0, default).Where(e => e.Kind.StartsWith("turn-end:")).Skip(nth - 1).FirstAsync().AsTask().WaitAsync(HangGuard);
+    }
+
+    [Fact]
+    public async Task Our_own_prompts_idle_opens_background_work_a_subagents_idle_does_not_and_the_session_idle_clears_what_was_missed()
+    {
+        var prompt = await Working("mine");
+        Runtime("assistant.idle", "{}", agentId: "agent-1");
+        Assert.True(await agent.Silent());
+        Assert.Equal(0, adapter.BackgroundWork);
+        Runtime("assistant.idle");
+        Assert.Equal(1, await Background(1));
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Subagent("subagent.started", "call-9");
+        Runtime("session.idle"); // the session is idle with nothing in flight, so an end it never sent is not waited on
+        Assert.Equal(0, await Background(2));
+    }
+
+    [Fact]
+    public async Task A_closed_transport_leaves_no_background_work_behind()
+    {
+        await Ready();
+        Subagent("subagent.started", "call-1");
+        Assert.Equal(1, await Background(1));
+        agent.Close();
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "unknown").AsTask().WaitAsync(HangGuard);
+        Assert.Equal(0, adapter.BackgroundWork);
     }
 
     // The adapter's backoff and stall waits, each finishing only when a test releases it.
