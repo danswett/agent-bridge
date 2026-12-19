@@ -1,5 +1,6 @@
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Windows;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -12,19 +13,21 @@ public sealed class AgentDoorbellComposerTests
     sealed class Screen(AgentKind agent) : IConsoleInjector
     {
         public string Input = "", Below = "", Hint = "";
+        // Codex rows drawn under the input row, inside its box (a blank row, then more of a draft).
+        public string[] Under = [];
         public int Width = 120, BlankRows, LagReads;
-        // Cursor: the read carries Claude's caret, on the cell after the words the box shows (its first cell under a hint), or Parked.
+        // Cursor: the read carries the caret, on the cell after the words the box shows (Claude's first cell under a hint), or Parked.
         public bool Cursor;
         public int? Parked;
         public readonly List<string> Submitted = [];
         public Action? AfterPaste;
         string Shown() => LagReads > 0 && Input.Length > 0 && LagReads-- > 0 ? "" : Input;
         public IReadOnlyList<string> Rows() => Draw(Shown());
-        ScreenCell? At(string shown) => Cursor && agent == AgentKind.Claude ? new ScreenCell(Parked ?? 2 + shown.Length, 3) : null;
+        ScreenCell? At(string shown) => Cursor ? new ScreenCell(Parked ?? 2 + shown.Length, agent == AgentKind.Claude ? 3 : 2) : null;
         // An empty Claude box shows its hint (`Try "..."`) where the words would be, until it draws words.
         IReadOnlyList<string> Draw(string input) => agent == AgentKind.Claude
             ? ["\u25CF Done.", "", new string('\u2500', Width), "> " + (input.Length == 0 ? Hint : input), new string('\u2500', Width), "  \u23F5\u23F5 accept edits on", .. Below.Length > 0 ? [Below] : Array.Empty<string>(), .. Enumerable.Repeat("", BlankRows)]
-            : ["\u2022 " + new string('d', 118), "", "\u203A " + input, "", "  gpt-5 \u00B7 100% context left", input.Length == 0 ? "  ? for shortcuts" : "  \u23CE send", .. Below.Length > 0 ? [Below] : Array.Empty<string>()];
+            : ["\u2022 " + new string('d', 118), "", "\u203A " + input, .. Under, "", "  gpt-5 \u00B7 100% context left", input.Length == 0 ? "  ? for shortcuts" : "  \u23CE send", .. Below.Length > 0 ? [Below] : Array.Empty<string>()];
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
         {
             var shown = Shown();
@@ -39,7 +42,10 @@ public sealed class AgentDoorbellComposerTests
             var rows = Draw(Input);
             if (send.Expect?.Any(e => e.Row >= rows.Count || rows[e.Row].TrimEnd(' ') != e.Text.TrimEnd(' ')) == true || send.Checks?.Any(c => !c.Passes(rows, At(Input))) == true)
             { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "fenced") { SubmitWritten = false }); }
-            Input += send.Text;
+            // The keys as the injector writes them: Codex takes Ctrl+E then Ctrl+U only as real Ctrl key events, not as characters.
+            var down = ConsoleKeyInput.Text(send.Text).Where(r => r.KeyDown == 1).Select(r => (r.UnicodeChar, r.VirtualKeyCode, r.ControlKeyState)).ToArray();
+            var clear = send.Text == "\u0005\u0015" && (agent == AgentKind.Claude || down.SequenceEqual([('\u0005', (ushort)0x45, 8u), ('\u0015', (ushort)0x55, 8u)]));
+            Input = clear ? "" : send.Text.Contains('\u0005') ? Input : Input + send.Text;
             if (send.Text.Length > 0) { AfterPaste?.Invoke(); }
             var enter = send.Submit == SubmitKey.Enter;
             if (enter) { Submitted.Add(Input); Input = ""; }
@@ -215,6 +221,67 @@ public sealed class AgentDoorbellComposerTests
         set(SessionStatus.Idle);
         Assert.Equal(true, composer.SubmitOwnPrefix(S, Ring, () => true));
         Assert.Equal([Ring], screen.Submitted);
+    }
+
+    // #8346 (P0): a ring cut short in the paste owns no words, so its Enter recovery refuses; the clear is what unparks the lane. Only a
+    // start of its own line on one row of this incarnation's idle box is cleared, with Ctrl+E then Ctrl+U and never Enter.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void A_doorbell_cut_short_in_the_paste_is_cleared_and_nothing_else_is(AgentKind agent)
+    {
+        Func<SessionProcess>? move = null;
+        var (composer, screen, set) = Open(agent, moved: m => move = m);
+        screen.Cursor = true;
+        var start = Ring[..20]; var mine = (7, new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero).UtcTicks);
+        Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); // an empty box
+        screen.Input = "a person's words"; Assert.False(composer.ClearOwn(S, Ring, () => true, mine));
+        screen.Input = Ring + " and more"; Assert.False(composer.ClearOwn(S, Ring, () => true, mine));
+        screen.Input = start;
+        Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); // the Enter recovery owns nothing here
+        Assert.False(composer.ClearOwn(S, Ring, () => true, (7, mine.Item2 + 1))); // another incarnation's ring
+        Assert.False(composer.ClearOwn(S, Ring, () => false, mine)); // the fence
+        set(SessionStatus.Working); Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); set(SessionStatus.Idle);
+        screen.Below = agent == AgentKind.Claude ? "  Enter to confirm \u00B7 Esc to cancel" : "  Press enter to confirm or esc to cancel";
+        Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); screen.Below = "";
+        Assert.Equal(start, screen.Input);
+        Assert.Equal(true, composer.ClearOwn(S, Ring, () => true, mine));
+        Assert.Equal(("", 0), (screen.Input, screen.Submitted.Count));
+        screen.Input = start; move!();
+        Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); // the process restarted since the ring
+        Assert.Equal(start, screen.Input);
+    }
+
+    // #8354 review: a space typed after the ring's start is not the ring's (the trim hides it; the cursor past it shows it), a cursor
+    // that cannot be read proves no boundary, and a Codex draft under a blank row is part of the box: none of them is cleared.
+    [Theory, InlineData(AgentKind.Claude, "space"), InlineData(AgentKind.Codex, "space"), InlineData(AgentKind.Claude, "no-cursor"),
+     InlineData(AgentKind.Codex, "no-cursor"), InlineData(AgentKind.Codex, "below-blank")]
+    public void Words_past_the_rings_start_are_never_cleared(AgentKind agent, string why)
+    {
+        var (composer, screen, _) = Open(agent);
+        var start = Ring[..20];
+        (screen.Cursor, screen.Input) = (why != "no-cursor", why == "space" ? start + " " : start);
+        if (why == "below-blank") { screen.Under = ["", "  a person's words"]; }
+        Assert.False(composer.ClearOwn(S, Ring, () => true));
+        Assert.Equal((why == "space" ? start + " " : start, 0), (screen.Input, screen.Submitted.Count));
+    }
+
+    // #8354 review: a paste cut short just after one of the ring's own spaces is still the ring's, so it is cleared, not parked.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void A_ring_start_ending_in_its_own_space_is_cleared(AgentKind agent)
+    {
+        var (composer, screen, _) = Open(agent);
+        (screen.Cursor, screen.Input) = (true, Ring[..10]);
+        Assert.True(composer.ClearOwn(S, Ring, () => true));
+        Assert.Equal(("", 0), (screen.Input, screen.Submitted.Count));
+    }
+
+    // Without `agents` nothing is keyed into a Claude or Codex box, a clear included.
+    [Fact]
+    public void Without_agents_no_clear_is_keyed_into_a_Claude_box()
+    {
+        var (composer, screen, _) = Open(AgentKind.Claude, agents: false);
+        screen.Input = Ring[..20];
+        Assert.False(composer.ClearOwn(S, Ring, () => true));
+        Assert.Equal(Ring[..20], screen.Input);
     }
 
     // A turn or dialog drawn between the look and the keys fails the worker's fresh checks; a process change fails the bound process.
