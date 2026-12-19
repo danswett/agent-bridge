@@ -166,6 +166,28 @@ public class TranscriptFileSizeTests
         Assert.Equal((SessionStatus.Idle, new FileInfo(path).Length), (dated.Value.Session.Status, dated.Value.Consumed));
     }
 
+    // Q17's read of #8458 at f04588e9 (P1): a reset whose read then fails (the anchor, Unreadable) is still a reset; the next
+    // unchanged pass must not publish the old idle as a reading.
+    [Fact]
+    public void A_reset_whose_read_fails_after_parsing_stays_undated_on_the_unchanged_pass_after()
+    {
+        using var f = new Fixture();
+        const string id = "55555555-5555-4555-8555-555555555555";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        Assert.NotNull(tracker.TranscriptConsumed);
+        File.WriteAllText(path, "{\"type\":\"session.info\"}\n");
+        tracker.Tail!.AfterParse = () => throw new IOException("anchor read failed");
+        tracker.Update(discovered);
+        Assert.Null(tracker.TranscriptConsumed);
+        tracker.Tail.AfterParse = null;
+        tracker.Update(discovered);
+        Assert.Null(tracker.TranscriptConsumed);
+    }
+
     [Fact]
     public async Task Published_transcript_sizes_stay_bound_to_the_right_sessions_and_host()
     {
