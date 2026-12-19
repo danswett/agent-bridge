@@ -194,6 +194,38 @@ test('a group a role\'s row joins by Alt+Down or a drag is the role\'s, so its s
   }
 });
 
+test('a session id shown on two machines is two sessions, so neither adopts the role nor loses its own pin and group', () => {
+  const o = new SessionOrder({ storage: new MemoryStorage() });
+  const list = [entry(PRED, 2, 'h1'), entry(PRED, 1, 'h2')];
+  o.arrange(list);
+  const g = o.createGroup('Mine');
+  o.setGroup(orderKey('h1', PRED), g);
+  o.setPinned(orderKey('h2', PRED), true);
+  o.setHolders(holdersFrom([seat(PRED)], ACCT));
+  const r = o.arrange(list);
+  assert.deepEqual(r.pinned.map((e) => e.hostId), ['h2']);
+  assert.equal(o.groupFor(orderKey('h1', PRED)), g);
+  assert.equal(o.groupFor(orderKey('h2', PRED)), null);
+  assert.equal(o.isPinned(orderKey('h1', PRED)), false);
+  assert.deepEqual(o.pinnedKeys, [orderKey('h2', PRED)]);
+});
+
+test('a role\'s group outlasts a vacancy longer than 30 days, so its successor still joins it', () => {
+  let now = Date.UTC(2026, 11, 1);
+  const o = new SessionOrder({ storage: new MemoryStorage(), now: () => now });
+  const g = o.createGroup('Builders');
+  o.setHolders(holdersFrom([seat(PRED)], ACCT));
+  o.arrange([entry(PRED, 1)]);
+  o.setGroup(orderKey('h1', PRED), g);
+  o.setHolders(new Map());
+  o.arrange([]);
+  now += 31 * 86400000;
+  o.arrange([entry('a', 3)]);
+  o.setHolders(holdersFrom([seat(SUCC)], ACCT));
+  o.arrange([entry('a', 3), entry(SUCC, 9, 'h2')]);
+  assert.equal(o.groupFor(orderKey('h2', SUCC)), g);
+});
+
 test('a role\'s pin is told to no machine while nobody holding it is shown', () => {
   const o = new SessionOrder({ storage: new MemoryStorage() });
   o.setHolders(holdersFrom([seat(PRED)], ACCT));

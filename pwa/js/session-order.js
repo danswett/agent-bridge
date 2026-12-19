@@ -81,6 +81,9 @@ export class SessionOrder {
   // its place, pin and group. Every method here takes a row's own key (host, line feed, session).
   #holders = new Map();
   #holding = new Map();
+  // Session ids the last arrange() showed on two or more machines: two sessions (host-session.js),
+  // and a seat names a session, not its machine, so neither row is the role's.
+  #twice = new Set();
 
   constructor({ storage = globalThis.localStorage, now = () => Date.now() } = {}) {
     this.storage = storage;
@@ -105,10 +108,11 @@ export class SessionOrder {
     this.#save();
   }
 
-  // A row's key as kept: its role's, if its session holds one.
+  // A row's key as kept: its role's, if its session holds one and is shown on one machine at most.
   #k(key) {
     const at = key.indexOf('\n');
-    const role = at > 0 && key.slice(0, at) !== ROLE_HOST ? this.#holders.get(key.slice(at + 1).toLowerCase()) : undefined;
+    const id = key.slice(at + 1).toLowerCase();
+    const role = at > 0 && key.slice(0, at) !== ROLE_HOST && !this.#twice.has(id) ? this.#holders.get(id) : undefined;
     return role ? roleKey(role) : key;
   }
 
@@ -232,7 +236,8 @@ export class SessionOrder {
     let changed = false;
     for (const k of Object.keys(s.groupRecords.membership)) {
       if (groupOf(s.groupRecords, k) === null) { continue; }
-      if (Number.isFinite(s.groupListed[k]) && now - s.groupListed[k] > GROUP_RETENTION) {
+      // A role's group is a stable preference: it outlasts a vacancy (session-order-roaming.md §13).
+      if (!k.startsWith(`${ROLE_HOST}\n`) && Number.isFinite(s.groupListed[k]) && now - s.groupListed[k] > GROUP_RETENTION) {
         this.#writeGroup('membership', k, null);
         delete s.groupListed[k];
         changed = true;
@@ -252,6 +257,12 @@ export class SessionOrder {
   // Returns { pinned, sessions, ended }: the first two are entries, in order; ended is
   // [{ hostId, session, endedAt }], the most recently ended first.
   arrange(entries, { nameOf = () => '', shows = () => true, settled = () => true } = {}) {
+    const hostOf = new Map();
+    this.#twice = new Set();
+    for (const e of entries) {
+      const id = String(e.session?.id ?? '').toLowerCase();
+      if (!hostOf.has(id)) { hostOf.set(id, e.hostId); } else if (hostOf.get(id) !== e.hostId) { this.#twice.add(id); }
+    }
     this.#place(entries.filter((e) => settled(e.hostId)), entries);
     const s = this.#state;
     const placed = new Set([...s.pinned, ...s.order]);
