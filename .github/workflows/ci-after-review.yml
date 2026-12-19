@@ -74,7 +74,7 @@ jobs:
           read -r attempt run_sha < <(gh api "repos/$REPO/actions/runs/$run" --jq '"\(.run_attempt) \(.head_sha)"')
           if [ "$run_sha" != "$SHA" ]; then echo "Run $run is of $run_sha, not $SHA; nothing to do."; exit 0; fi
           if [ -n "$FINISHED_ATTEMPT" ] && [ "$FINISHED_ATTEMPT" != "$attempt" ]; then
-            echo "Run $run is on attempt $attempt, past the attempt $FINISHED_ATTEMPT that finished; that one's finish decides."; exit 0
+            echo "Run $run is on attempt $attempt, past the attempt $FINISHED_ATTEMPT that finished; the newer attempt's finish decides."; exit 0
           fi
           # This attempt's own jobs (a re-run of failed jobs lists the plan it carried over), so a later attempt's
           # fresh plan is never mistaken for this one's.
