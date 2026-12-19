@@ -1007,7 +1007,7 @@ the name, agent, expected login and note. Only `copilot` and `agency` take a tok
 treat it as the same credential. `use <agent> login|default|<name>` picks the source (`default` removes it; `config
 set launch.agents.<id>.account` does the same with JSON). `remove` refuses a token an agent of the profile still uses, and otherwise unlinks it from that profile only; the saved
 value, one credential for all your profiles, is deleted only once no other profile lists or uses the name, and it names
-the profiles that still do (one whose config.json cannot be read counts as using it). `list` shows
+the profiles that still do (one whose config.json cannot be read, or is not in the shape serve reads, counts as using it). `list` shows
 names, which are saved, and each agent's source; when `COPILOT_GITHUB_TOKEN` is set in your user environment and
 Copilot still reads it, `list` offers `import-env`, which saves that value as a named token (checked against
 `launch.copilotAccount`) and, with `--use`, makes Copilot launch with it. The variable itself is left as it is.

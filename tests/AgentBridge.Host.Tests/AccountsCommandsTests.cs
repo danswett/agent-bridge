@@ -217,6 +217,31 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.True(vault.Exists("AgentBridge/agent-token/spare"));
     }
 
+    // A sibling whose use cannot be known keeps the value: a folder where its config.json would be, a shape serve does not read,
+    // or a duplicate name inside launch (JsonNode throws for it only when that object is read).
+    [Theory]
+    [InlineData(null)]
+    [InlineData("""{"launch":[]}""")]
+    [InlineData("""{"launch":{"tokens":{"name":"work"}}}""")]
+    [InlineData("""{"launch":{"tokens":["work"]}}""")]
+    [InlineData("""{"launch":{"tokens":[{"name":1}]}}""")]
+    [InlineData("""{"launch":{"agents":["agency"]}}""")]
+    [InlineData("""{"launch":{"agents":{"agency":"work"}}}""")]
+    [InlineData("""{"launch":{"agents":{"agency":{"account":"work"}}}}""")]
+    [InlineData("""{"launch":{"tokens":[],"tokens":[]}}""")]
+    public async Task Remove_keeps_the_value_while_a_sibling_profile_use_cannot_be_known(string? json)
+    {
+        Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+        var other = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(folder)!, "fleet")).FullName;
+        if (json is null) { Directory.CreateDirectory(Path.Combine(other, HostSettings.FileName)); }
+        else { File.WriteAllText(Path.Combine(other, HostSettings.FileName), json); }
+
+        Assert.Equal(0, await Run("remove", "work"));
+
+        Assert.Contains("'fleet' (its config.json could not be read)", output.ToString());
+        Assert.True(vault.Exists("AgentBridge/agent-token/work"));
+    }
+
     [Fact]
     public async Task List_shows_names_saved_state_and_sources_and_offers_the_user_level_token_only_while_Copilot_still_reads_it()
     {

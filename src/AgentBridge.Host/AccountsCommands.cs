@@ -236,20 +236,40 @@ public static class AccountsCommands
         {
             var profile = Path.GetFileName(other);
             var config = Path.Combine(other, HostSettings.FileName);
-            if (!AgentBridge.Transport.ProfileFolders.IsValidProfile(profile) || string.Equals(Path.GetFullPath(other), folder, StringComparison.OrdinalIgnoreCase) || !File.Exists(config)) { continue; }
-            JsonObject launch;
-            try { launch = ConfigCommands.Read(config)["launch"] as JsonObject ?? []; }
-            // Any failure, not only a JsonException (a duplicate name is an ArgumentException), leaves its use unknown.
-            catch (Exception e) when (e is not OperationCanceledException)
-            {
-                found.Add($"'{profile}' (its config.json could not be read)");
-                continue;
-            }
-            var listed = (launch["tokens"] as JsonArray)?.Any(t => same(Text(t, "name"), name)) ?? false;
-            var used = (launch["agents"] as JsonObject)?.Any(a => same(Text((a.Value as JsonObject)?["account"], "name"), name)) ?? false;
-            if (listed || used) { found.Add($"'{profile}'"); }
+            if (!AgentBridge.Transport.ProfileFolders.IsValidProfile(profile) || string.Equals(Path.GetFullPath(other), folder, StringComparison.OrdinalIgnoreCase)) { continue; }
+            bool? uses;
+            // Only a config.json the folder plainly lacks is no use. Any failure, not only a JsonException (a duplicate name is an
+            // ArgumentException, thrown when its object is first read), or a shape serve does not read, leaves its use unknown.
+            try { uses = !Directory.EnumerateFileSystemEntries(other, HostSettings.FileName).Any() ? false : File.Exists(config) ? Uses(ConfigCommands.Read(config)["launch"], name, same) : null; }
+            catch (Exception e) when (e is not OperationCanceledException) { uses = null; }
+            if (uses is null) { found.Add($"'{profile}' (its config.json could not be read)"); }
+            else if (uses == true) { found.Add($"'{profile}'"); }
         }
         return found;
+    }
+
+    // Whether these launch settings list or launch with the token; null when their shape is not the one serve reads.
+    static bool? Uses(JsonNode? node, string name, Func<string?, string, bool> same)
+    {
+        static bool Name(JsonNode? node, out string? text)
+        {
+            text = node is JsonValue v && v.TryGetValue<string>(out var s) ? s.Trim() : null;
+            return text is not null;
+        }
+        if (node is null) { return false; }
+        if (node is not JsonObject launch || launch["tokens"] is not (null or JsonArray) || launch["agents"] is not (null or JsonObject)) { return null; }
+        var uses = false;
+        foreach (var token in launch["tokens"] as JsonArray ?? [])
+        {
+            if (token is not JsonObject t || !Name(t["name"], out var listed)) { return null; }
+            uses |= same(listed, name);
+        }
+        foreach (var (_, agent) in launch["agents"] as JsonObject ?? [])
+        {
+            if (agent is not (null or JsonObject) || agent?["account"] is not (null or JsonObject)) { return null; }
+            if (agent?["account"]?["name"] is { } account) { if (!Name(account, out var named)) { return null; } uses |= same(named, name); }
+        }
+        return uses;
     }
 
     static int Use(string path, ICredentialVault? vault, string agent, string choice, TextWriter output, TextWriter error)
