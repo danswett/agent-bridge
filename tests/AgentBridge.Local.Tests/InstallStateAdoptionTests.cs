@@ -49,10 +49,10 @@ public sealed class InstallStateAdoptionTests : IDisposable
     [Fact]
     public void With_no_record_what_the_old_pointer_names_is_adopted_with_its_generation()
     {
-        Folder(V3);   // a newer folder is not adopted over what the pointer says runs
+        Folder(V3);   // a newer folder is not adopted over what the pointer says runs, nor forgotten: it is pending
         Pointer(V2, V1, generation: 7);
         var adopted = InstallStateFile.Adopt(root);
-        Assert.Equal(new InstallState(V2, V1, null, 7, []), adopted);
+        Assert.Equal(new InstallState(V2, V1, V3, 7, []), adopted);
         Assert.Equal(7, Written(null, adopted!).Generation);
         Assert.True(System.IO.File.Exists(File("active-slot.json")));
     }
@@ -121,11 +121,14 @@ public sealed class InstallStateAdoptionTests : IDisposable
         Pointer(V2, V1, generation: 7);
         // A host proved to be serving from a newer verified folder: that is current, and the pointer's is previous.
         Assert.Equal(new InstallState(V3, V2, null, 7, []), InstallStateFile.Adopt(root, V3.Folder, runningServes: true, out _));
-        // Running is not serving, an older folder is not newer, and an unverified one is not adopted: the pointer wins.
+        // Running is not serving, and an older folder is not newer: the pointer's current stays current, and the newer
+        // verified release is pending, never dropped, so a record rebuilt from this does not go back a release.
         var pointed = new InstallState(V2, V1, null, 7, []);
-        Assert.Equal(pointed, InstallStateFile.Adopt(root, V3.Folder, runningServes: false, out _));
-        Assert.Equal(pointed, InstallStateFile.Adopt(root, V3.Folder));
-        Assert.Equal(pointed, InstallStateFile.Adopt(root, V1.Folder, runningServes: true, out _));
+        Assert.Equal(pointed with { Pending = V3 }, InstallStateFile.Adopt(root, V3.Folder, runningServes: false, out _));
+        Assert.Equal(pointed with { Pending = V3 }, InstallStateFile.Adopt(root, V3.Folder));
+        Assert.Equal(pointed with { Pending = V3 }, InstallStateFile.Adopt(root, V1.Folder, runningServes: true, out _));
+        Assert.Equal([Full(V2), Full(V1), Full(V3)], InstallStateFile.NamedFolders(root));
+        // An unverified one is neither adopted nor pending: the pointer wins.
         System.IO.File.Delete(Full(V3) + ".verified.json");
         Assert.Equal(pointed, InstallStateFile.Adopt(root, V3.Folder, runningServes: true, out _));
         Assert.Equal(pointed, InstallStateFile.PointerNames(root));
