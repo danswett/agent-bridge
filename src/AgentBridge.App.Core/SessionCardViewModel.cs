@@ -732,20 +732,23 @@ public sealed partial class SessionCardViewModel : Observable
     {
         Queue.RefreshAvailability();
         var now = ctx.Time.GetUtcNow();
+        // Only words that moved are redrawn (#2311): most sweeps change none.
+        var was = (SinceText, UpdatedText, AgeText, RowLabel, ResponseAgeText, PromptAgeText);
+        var status = Away ? (StatusText, HeaderStatusText, RowFacts) : default;
         // Idle needs no clock; delegating does, since it is waiting on something.
         SinceText = View == "idle" ? "" : $"for {Words.Duration(session.StatusSince, now)}";
         UpdatedText = $"updated {Words.Ago(session.UpdatedAt, now)}";
         AgeText = Words.Age(RowAt, now);
-        Raise(nameof(SinceText));
-        Raise(nameof(UpdatedText));
-        Raise(nameof(AgeText));
+        if (SinceText != was.SinceText) { Raise(nameof(SinceText)); }
+        if (UpdatedText != was.UpdatedText) { Raise(nameof(UpdatedText)); }
+        if (AgeText != was.AgeText) { Raise(nameof(AgeText)); }
+        // "last seen 2m ago" moves on with the clock too.
+        if (Away && (StatusText, HeaderStatusText, RowFacts) != status) { RaiseStatus(); }
         // The row's name says its age (ui.md §9.1 A1). The row sets it only when its words change,
         // once a minute at most, and it is no live region: Narrator reads it when the row is reached.
-        Raise(nameof(RowLabel));
-        Raise(nameof(ResponseAgeText));
-        Raise(nameof(PromptAgeText));
-        // "last seen 2m ago" moves on with the clock too.
-        if (Away) { RaiseStatus(); }
+        else if (RowLabel != was.RowLabel) { Raise(nameof(RowLabel)); }
+        if (ResponseAgeText != was.ResponseAgeText) { Raise(nameof(ResponseAgeText)); }
+        if (PromptAgeText != was.PromptAgeText) { Raise(nameof(PromptAgeText)); }
         SyncDetails();
         Delegates.RefreshTimes(now);
     }
