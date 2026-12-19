@@ -17,8 +17,12 @@ public sealed partial class FleetFindTests
         public Action? OnReadAll;
         public Task<SeatList> ReadAllAsync(CancellationToken ct = default) { ReadAll++; OnReadAll?.Invoke(); return Task.FromResult(all ?? new("unavailable", [])); }
         public readonly List<(string RoleClass, string Subject)> Custody = [];
+        public CustodyHolder? Later;
         public Task<CustodyHolder> ResolveCustodyAsync(string roleClass, JsonElement subject, CancellationToken ct = default)
-        { Custody.Add((roleClass, subject.GetRawText())); return Task.FromResult(custody ?? new CustodyHolder("unavailable", "unknown", null, null, 0, 0)); }
+        {
+            Custody.Add((roleClass, subject.GetRawText()));
+            return Task.FromResult(Custody.Count > 1 && Later is { } later ? later : custody ?? new CustodyHolder("unavailable", "unknown", null, null, 0, 0));
+        }
         public Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<SeatHolder> ReadAsync(string roleName, CancellationToken ct = default) { Read.Add(roleName); return Task.FromResult(holder); }
         public Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default) => throw new NotSupportedException();
@@ -212,6 +216,26 @@ public sealed partial class FleetFindTests
         Assert.Equal("found", result.GetProperty("result").GetString());
         Assert.Equal((ids[0], 5), (result.GetProperty("seat").GetProperty("roleId").GetString(), result.GetProperty("seat").GetProperty("epoch").GetInt32()));
         Assert.Equal(["builder"], seats.Classes);
+        Assert.Equal(2, seats.Custody.Count);
+    }
+
+    // Custody and the class's loads are two reads: a subject assigned (or a custody that changed or went unreadable) between
+    // them is never routed to the least-loaded seat.
+    [Theory]
+    [InlineData("assigned", 10, null)]
+    [InlineData("noMatch", 10, null)]
+    [InlineData("unknown", 9, "unavailable")]
+    public async Task A_subject_whose_custody_changes_while_the_class_is_read_is_never_routed_elsewhere(string outcome, long revision, string? error)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var seats = new Seats(new(null, "", null, 0), custody: new(null, "noMatch", null, null, 0, 9, "account-a", () => true), inClass: new(null, [
+            new(RoleSeatId.For("builder-1"), true, Uuid, 1, 0, null)]))
+        { Later = new(error, outcome, RoleSeatId.For("builder-2"), "11111111-1111-4111-8111-111111111111", 1, revision, "account-a", () => true) };
+        var row = new FleetSession(Node, "Builder", "idle", Started, SessionId: Uuid);
+
+        var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(WithSeats(seats, DiscoveryMachine("a", row) with { Verified = true }), new { roleClass = "builder", subject = Pr }));
+
+        Assert.Equal("refused: fleet.find roleClass builder: custody changed while the class's seats were read; held, never routed elsewhere", refused.Message);
     }
 
     // The choice is never guessed: an unreadable class, or a held seat whose load is unknown, refuses rather than picking another.

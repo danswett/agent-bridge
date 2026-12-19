@@ -204,8 +204,7 @@ public static class SendCommands
                     catch (HostErrorException e) when (NoHolder(e))
                     {
                         // Custody or seat load the host could not read is unavailable, not a seat without a holder.
-                        var code = roleClass is not null && (e.Message.Contains(": custody ", StringComparison.Ordinal) || e.Message.Contains(": seats ", StringComparison.Ordinal))
-                            ? "unavailable" : "noRoleHolder";
+                        var code = ClassUnreadable(e) ? "unavailable" : "noRoleHolder";
                         error.WriteLine($"send: refused; {code}: {e.Message["refused: ".Length..]}");
                         return new("refused", code, "");
                     }
@@ -268,6 +267,12 @@ public static class SendCommands
                         {
                             JsonElement? again;
                             try { again = await exchange(FleetList.FindOp, Selector(fresh: true)); }
+                            // Custody or seat load the fresh read could not read says nothing about the target either.
+                            catch (HostErrorException e) when (NoHolder(e) && ClassUnreadable(e))
+                            {
+                                error.WriteLine($"send: refused; unavailable on the fresh re-check: {e.Message["refused: ".Length..]}");
+                                return new("refused", "unavailable", "");
+                            }
                             catch (HostErrorException e) when (Unavailable(e) || NoHolder(e)) { again = null; }
                             // A fresh read that could not check the row says nothing about the target: refuse with its own reason, not as a change.
                             if (again is { ValueKind: JsonValueKind.Object } unsure && unsure.TryGetProperty("result", out var code)
@@ -351,6 +356,9 @@ public static class SendCommands
                         : e.Message.StartsWith("refused: fleet.find sessionId \"", StringComparison.Ordinal) && e.Message.EndsWith("\" is unknown, stale or offline", StringComparison.Ordinal);
 
                     bool NoHolder(HostErrorException e) => seated && e.Message.StartsWith("refused: fleet.find role", StringComparison.Ordinal);
+
+                    bool ClassUnreadable(HostErrorException e) => roleClass is not null
+                        && (e.Message.Contains(": custody ", StringComparison.Ordinal) || e.Message.Contains(": seats ", StringComparison.Ordinal));
 
                     async Task<JsonElement> FindAsync()
                     {
