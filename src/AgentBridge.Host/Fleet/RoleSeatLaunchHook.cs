@@ -82,6 +82,12 @@ public sealed class RoleSeatLaunchHook
     async Task ClaimAsync(string role, string kind, string session, string activation)
     {
         var who = session.Length > 8 ? session[..8] : session;
+        // The exact process that holds the seat, captured at registration while it runs and before the claim, which can retry
+        // for about a minute: a process that ends during the claim is still the one whose end is reported. A later process of
+        // the same session (a resume) is a new activation, and its own launch claims afresh.
+        SessionProcess? bound = null;
+        try { bound = processOf?.Invoke(session); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"role seat: role={role} session={who} process lookup failed ({e.GetType().Name})"); }
         try
         {
             var (error, epoch) = await claim(role, kind, session, activation, CancellationToken.None);
@@ -96,17 +102,15 @@ public sealed class RoleSeatLaunchHook
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         { log($"role seat: role={role} session={who} not claimed (unavailable: {e.GetType().Name}); the session runs unseated"); return; }
-        await EndWhenExitedAsync(role, session, who);
+        await EndWhenExitedAsync(role, session, who, bound);
     }
 
-    async Task EndWhenExitedAsync(string role, string session, string who)
+    async Task EndWhenExitedAsync(string role, string session, string who, SessionProcess? process)
     {
         if (end is null || processOf is null || processEnded is null) { return; }
         try
         {
-            // The exact process that holds the seat, captured once while it runs: a later process of the same session (a resume)
-            // is a new activation, and its own launch claims afresh.
-            if (processOf(session) is not { StartedAt: not null } bound)
+            if (process is not { StartedAt: not null } bound)
             { log($"role seat: role={role} session={who} has no exact process to watch; its end is not reported (a person vacates the seat)"); return; }
             while (!processEnded(bound)) { await delay(WatchEvery); }
             for (var attempt = 1; ; attempt++)

@@ -99,6 +99,7 @@ public sealed class RoleSeatLaunchHookTests
     [InlineData("already-gone", "stale", 1)]
     [InlineData("unseated", null, 0)]
     [InlineData("no-process", null, 0)]
+    [InlineData("exits-while-claiming", null, 1)]
     public async Task A_claimed_seat_is_ended_when_its_exact_process_ends_and_resent_until_confirmed(string mode, string? last, int ends)
     {
         var (launcher, seats, log, waits) = (new Launcher(), new Seats(), new List<string>(), new List<TimeSpan>());
@@ -111,7 +112,8 @@ public sealed class RoleSeatLaunchHookTests
         var hook = new RoleSeatLaunchHook(launcher, seats.ClaimAsync, l => { lock (log) { log.Add(l); } if (l.Contains("seat ended", StringComparison.Ordinal) || l.Contains("no exact process", StringComparison.Ordinal)) { done.TrySetResult(); } },
             wait => { lock (waits) { waits.Add(wait); } return Task.CompletedTask; },
             end: (role, session, _) => { ended.Add((role, session)); return Task.FromResult(answers.Dequeue()); },
-            processOf: id => mode == "no-process" || id != Session ? null : bound,
+            // exits-while-claiming: the session's process is gone from lookup once the claim is under way, yet its end is still reported.
+            processOf: id => mode == "no-process" || id != Session || (mode == "exits-while-claiming" && seats.Claims.Count > 0) ? null : bound,
             processEnded: p => { Assert.Equal(bound, p); return ++checks >= 3; });
         var key = Guid.NewGuid();
         await hook.Wrap((_, _, start) => start())(new LaunchRequest { Request = key.ToString("D"), FleetName = "w", SeatRole = "sre", SeatClass = "lead" }, "agent:x",
