@@ -338,3 +338,19 @@ three failed starts, or when no `Connected` arrives in 10 minutes while the prob
 (`CheckAfterFailedHost`) until a newer build is found ready. A host that connects, a relay that does not
 answer and a signed-out host end the watch quietly. There is no protocol change and no automatic
 downgrade (#568).
+
+## The supervisor's hand-over (#8403; not in use yet)
+
+`host.handover` ([local-pipe.md](protocol/local-pipe.md)) is the one stop that asks nothing: no quiet lease, fence or
+latch is consulted, and the host is ended 3 s after the ask whatever it was doing. A host ended like that writes nothing
+on its way out, so what must survive it is kept continuously instead.
+
+**The typed-send mark** (`TypedSendMarks`, decision D3). Every typed send, whatever sent it (a reply, an answer, the
+doorbell, `/exit`), is written to `<profile>\typed-sends-in-flight.json` before its injector worker starts and taken out
+when the worker ends, typed or not: `{ "sends": [{ "pid", "sessions": [id], "at" }] }`. At most 16 sends of 4 sessions
+each are listed (there is one typing slot, so seldom more than one), the file is removed when none is in flight, and a
+write that fails or takes longer than 250 ms is said once in the log and never holds or refuses the send. The next host
+reads the file once as it starts, off the path to serving, removes it, and says for each mark
+`a typed message to session <id> may not have arrived: the host before this one ended while typing it`. "May": the
+worker is a process of its own and can finish after its host has gone. Nothing is written unless `update-owner.json`
+names the supervisor, and nothing else in the host reads the file.
