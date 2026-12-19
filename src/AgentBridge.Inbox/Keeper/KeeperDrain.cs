@@ -42,6 +42,19 @@ public sealed class KeeperDrain : IDisposable
 
     public HostPhase Phase => host.Phase;
 
+    // #8600: the session's mail not yet admitted by the runtime: the one a pass is waiting on and every one behind it, not the runtime's own
+    // FIFO alone (ACP holds one there while the turn runs), with the oldest of them and when it was admitted. Mail held for good is skipped by
+    // the pass, so it is not behind anything.
+    public (int Count, Guid? Oldest, DateTimeOffset? Since) Backlog
+    {
+        get
+        {
+            var behind = Queued(controls: false).Where(op => store.Outcome(op)?.Receipt.Reason is not { } why
+                || !why.StartsWith(InboxHost.Held, StringComparison.Ordinal) && !why.StartsWith("unsupported:", StringComparison.Ordinal)).ToList();
+            return behind is [var first, ..] ? (behind.Count, first, store.Load(first)?.AcceptedAt) : (0, null, null);
+        }
+    }
+
     // Test-only: runs at the start of each pass; internal, visible only to AgentBridge.Inbox.Tests.
     internal Action? Fault { get; set; }
 
