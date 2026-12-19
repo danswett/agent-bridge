@@ -588,7 +588,7 @@ internal sealed partial class DeliveryLaneScheduler
             if (redeliver.Count > 0)
             {
                 var offered = Reoffer(session, redeliver, generation + 1);
-                unconfirmed.RemoveAll(header => offered.Contains(header.Id));
+                unconfirmed.RemoveAll(header => offered.ContainsKey(header.Id));
                 if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
             }
             if ((result.ResumeHandoff ?? (typedUnconfirmed ? Settled(session, time.GetTimestamp(), result.Recorded) : null)) is { } resume && !journal.Uncertain)
@@ -597,7 +597,8 @@ internal sealed partial class DeliveryLaneScheduler
                     var since = time.GetUtcNow();
                     // The fleet wire admits only LaneErrors' closed reasons; the local Reason keeps the precise cause.
                     parked[session] = new(resume, handedOff.Select(member => (member.Header, member.Item.Body)).ToArray(),
-                        new(result.ResumeHandoff is null ? TypedUnconfirmed : "composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
+                        new(result.ResumeHandoff is null ? TypedUnconfirmed : "composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" })
+                    { Why = result.Reason };
                 }
             foreach (var header in unconfirmed) { Unconfirmed(header); }
             return LaneResult.Unconfirmed;
