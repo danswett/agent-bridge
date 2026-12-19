@@ -21,6 +21,7 @@ public sealed partial class InboxStore
     // Returns how many operations it deleted.
     public int Collect()
     {
+        while (Reprice() == MigrationBatch) { }
         var total = 0;
         while (true)
         {
@@ -33,6 +34,22 @@ public sealed partial class InboxStore
     }
 
     long Cutoff() => (clock() - Retention).UtcTicks;
+
+    // #8568: rows settled before the real-size charge (Transition now applies it) still hold MetaPerOp; each sweep reprices them in
+    // MigrationBatch transactions, the batch the maintenance WAL reservation is pinned for.
+    int Reprice()
+    {
+        using (new HostGate(host))
+        lock (gate)
+        {
+            if (disposed || !MaintenanceFree()) { return 0; }
+            using var t = Begin();
+            var repriced = Exec($"{RealMeta} WHERE id IN (SELECT o.id FROM operations o JOIN receipts r ON r.op = o.id WHERE r.state NOT IN ({Live})" +
+                " AND o.meta_bytes >= $0 LIMIT $1)", MetaPerOp, MigrationBatch);
+            Commit();
+            return repriced;
+        }
+    }
 
     int CollectBatch()
     {
