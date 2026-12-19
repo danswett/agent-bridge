@@ -69,12 +69,50 @@ against the bound target (doorbell design, section 3), and the id "grants nothin
    still cannot form either, because of the existing `[` escape.
 5. **Below the compact width** (about 100 columns, with the cursor), slice 1's status is the answer.
 
-Size: the formatter and parser, the reader's resolution, and tests. Estimate 150 to 220 WHOLE. It
-depends on slice 1 only for the "still too narrow" case.
+### Threat note: reading by ancestry alone
+
+The session id is not a secret. It is typed on the session's own screen and logged, and an
+id-named read already has to pass the same ancestry match (`MailboxReader.Bind`). Dropping it
+from the pointer therefore removes no check. The threats are to the ancestry match itself, so
+slice 2 states how each one is handled and adds the checks marked "new". Every check fails closed:
+it refuses and reads nothing, and it never falls through to another session's inbox.
+
+- **Parent-PID spoofing** (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`). A caller can name a session's
+  copilot.exe as its parent only with `PROCESS_CREATE_PROCESS` on it. That needs the same user at
+  the same or a higher integrity level. The host serves only its own user at its own elevation
+  (`PeerPolicy.Refusal`), and its pipe denies network SIDs and has the default medium label, so
+  a Low-IL or AppContainer caller cannot connect. Whoever passes all of that could also open the
+  session's console and its files, so spoofing grants nothing beyond what that caller already
+  has. It is the same boundary as an id-named read today. **New:** the immediate peer's integrity
+  level must equal the host's (`TargetGuard.IntegrityLevel`). An unreadable level refuses with
+  `ancestry-unreadable`.
+- **PID reuse.** Each step of the walk must have started no later than its child (one second of
+  slack), and a session matches only on its process id and its start time within one second.
+  A reused id ends the walk or fails to match. A missing start time refuses with
+  `ancestry-unreadable`. Unchanged.
+- **A different user or integrity level in the chain.** **New:** every process from the peer up
+  to the matched session must run as the host's user at the host's integrity level. A step whose
+  owner or level cannot be read refuses with `ancestry-unreadable`, and any other user or level
+  refuses with `ancestry-foreign`. A `runas` or elevated shell between the session and the
+  caller therefore cannot borrow the session's inbox.
+- **Ambiguity, and the explicit-id fallback.** Nested sessions (a session launched inside
+  another) put two bound processes in one chain. `Bind` refuses that as `ancestry-ambiguous` today
+  even when an id is named, and slice 2 keeps the refusal. **New:** the host never rings the
+  compact form to a session whose own chain holds another bound session's process. That session
+  gets the full form, or slice 1's `unrung` record when the full form does not fit. A compact
+  pointer therefore only reaches a session where the id-less read resolves. A read without
+  `--session-id` that still meets ambiguity refuses, and its message names the full command with
+  `--session-id`, which resolves no wider.
+
+Size: the formatter and parser, the reader's resolution, the two new chain checks, the
+ring-time nesting guard, and tests. Estimate 190 to 260 WHOLE. It depends on slice 1 only for the
+"still too narrow" case.
 
 Tests (fakes): a 105-column console rings the compact form and the full form is never typed; a
 reader without an id resolves its own session; two bound targets in the ancestry refuse; a
-sighting of the compact text settles the ring; a 120-column console still types the full form.
+peer at another integrity level refuses; a chain step owned by another user refuses
+`ancestry-foreign`; a nested session is never rung the compact form; a sighting of the compact
+text settles the ring; a 120-column console still types the full form.
 
 ## Rejected
 
