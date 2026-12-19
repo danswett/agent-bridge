@@ -3946,9 +3946,9 @@ only, the same fields and rules; the native form is that track's decision.
    | `refused`, no approved folder | "Not launched: no approved folder on *machine*." | **Approve a folder** (rule 7); the choices are read again |
    | `refused`, a value not offered | "Not launched: *machine* doesn't offer *value*." | The choices are read again and the control named is focused, More options opened for it |
    | `refused`, the account | "Not launched: *reason*." | "Pick another account" opens More options at Account (once Account is built, #7720; until then none) |
-   | `refused`, launching off or an older host | "*machine* isn't taking launches: *reason*." (code `kill-switch`, or the host's "launching is turned off") | "Update *machine*" where an update is the cause (not yet: no host says so) |
+   | `refused`, launching off or an older host | "*machine* isn't taking launches: *reason*." (code `kill-switch`, or the host's "launching is turned off"). The scoped refusal for agent launch being off (`agents.launch.enabled`) has the same code but reads as "Not launched: *reason*." (the host's words), not as "off" | "Update *machine*" where an update is the cause (not yet: no host says so) |
    | `refused`, any other reason | "Not launched: *reason*." (the host's words); no reason: "Not launched: *machine* gave no reason. Nothing was started." | None invented |
-   | `failed` | "Couldn't start *agent*: *reason*." (`executableNotFound`: "Couldn't start *agent*: it isn't installed where *machine* looks.") | **Try again** (§7) |
+   | `failed` | "Couldn't start *agent*: *reason*." (`executableNotFound`, a launch executable such as the console host not found: "Couldn't start *agent*: *machine* couldn't find a program it needs to start it."; an agent that can't be created is `processStartFailed`, shown with the host's reason) | **Try again** (§7) |
 
    - **Unknown means unconfirmed:** something may have started, so nothing says it didn't.
    - **Read from the host's words:** a refusal is sorted by its code where the host gives one,

@@ -351,6 +351,22 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.True(launch.HasDraft);
     }
 
+    // #7969: a redraw that hides the box takes back what was said under it, edited or not.
+    [Fact]
+    public async Task A_redraw_that_hides_the_fleet_name_box_takes_back_its_error()
+    {
+        host.On("fleet.list", _ => new { machines = new object[] { new { machine = "host-id", state = "online", machineName = "Test PC", complete = true } },
+            sessions = new object[] { new { machine = "host-id", node = "agent_bridge_0000000000000001", state = "idle", name = "Taken" } } });
+        await main.ReadRosterAsync();
+        ui.Post(() => launch.FleetName = "Taken");
+        Assert.Equal("A live session is already named Taken.", TestUi.Read(() => launch.FleetNameError));
+        var told = 0;
+        launch.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(LaunchViewModel.FleetNameError)) { Interlocked.Increment(ref told); } };
+        ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
+        await Wait.UntilAsync(() => Volatile.Read(ref told) > 0, "the error taken back");
+        Assert.Equal("", TestUi.Read(() => launch.FleetNameError));
+    }
+
     // A machine with named launches off refuses any fleet name: none is suggested there, and one typed still goes for the host to answer.
     [Fact]
     public async Task No_fleet_name_is_suggested_where_named_launches_are_off_and_a_typed_one_is_kept()
@@ -359,6 +375,14 @@ public sealed class LaunchTests : IAsyncLifetime
         host.Status = FakeHost.StatusOf() with { Settings = new HostSettingsView(true, FleetLaunchRule: "off") };
         await host.SendAsync(HostOps.StatusEvent, host.Status);
         await Wait.UntilAsync(() => connection.Status?.Settings.FleetLaunchRule == "off", "the rule taken in");
+        // #7969: the status itself takes the suggestion back, with no relisting, and gives it again once the rule is back on.
+        await Wait.UntilAsync(() => launch.FleetName == "", "the suggestion taken back");
+        host.Status = FakeHost.StatusOf();
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge", "the suggestion back");
+        host.Status = FakeHost.StatusOf() with { Settings = new HostSettingsView(true, FleetLaunchRule: "off") };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => launch.FleetName == "", "the suggestion taken back again");
         await launch.RefreshAsync();
         Assert.Equal("", TestUi.Read(() => launch.FleetName));
         ui.Post(() => launch.FleetName = "Mine");
@@ -485,6 +509,18 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal("claude-opus-5.5 is no longer offered on Test PC. Using the default.", launch.ModelNote);
         var s = launch.Settings();
         Assert.Equal(("bridge", "gpt-6.1-sol"), (s.Workspace, s.Model));
+    }
+
+    // #7952: an agent that stops offering a whole tuning axis still names the picked value that won't be sent.
+    [Fact]
+    public async Task A_pick_on_a_tuning_axis_the_agent_stops_offering_falls_back_with_a_note()
+    {
+        ui.Post(() => launch.Effort = Pick(launch.Efforts, "high"));
+        options = Options() with { Agents = [Options().Agents[0] with { Efforts = [] }, .. Options().Agents.Skip(1)] };
+        await launch.RefreshAsync();
+        Assert.False(launch.ShowEffort);
+        Assert.Equal("high is no longer offered on Test PC. Using the default.", launch.EffortNote);
+        Assert.Null(launch.Settings().Effort);
     }
 
     [Fact]
@@ -1357,6 +1393,66 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => launch.ShowForm, "the other machine's choices");
         Assert.False(launch.ShowResumeIncomplete);
+    }
+
+    // #7952: switching away and back keeps a pick's checking and its note, so a later answer that drops it still says so.
+    [Fact]
+    public async Task A_pick_kept_across_a_machine_switch_still_falls_back_with_its_note()
+    {
+        var two = true;
+        localHost.On(LaunchProtocol.Options, _ => new LaunchOptions
+        {
+            Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }],
+            Workspaces = two ? [new LaunchWorkspace { Label = "here", Path = "/here" }, new LaunchWorkspace { Label = "here-2", Path = "/here-2" }] : [new LaunchWorkspace { Label = "here", Path = "/here" }],
+            Defaults = new LaunchDefaults { Agent = "claude", Workspace = "here", Permissions = LaunchProtocol.Ask },
+        });
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        async Task AwayAndBack()
+        {
+            ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+            await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
+            ui.Post(() => launch.SelectedMachine = launch.Machines[0]);
+            await Wait.UntilAsync(() => launch.Workspace?.Value is "here" or "here-2", "this machine's choices");
+        }
+        ui.Post(() => launch.Workspace = launch.Workspaces.Single(w => w.Value == "here-2"));
+        await AwayAndBack();
+        Assert.Equal("here-2", launch.Workspace!.Value);
+
+        two = false;
+        await launch.RefreshAsync();
+        Assert.StartsWith("here-2 is no longer offered on ", launch.WorkspaceNote);
+        await AwayAndBack();
+        Assert.StartsWith("here-2 is no longer offered on ", launch.WorkspaceNote);
+    }
+
+    // #7969: the last account's roster names nothing for the next: its names go with the switch, and a read still on its way is dropped.
+    [Fact]
+    public async Task Fleet_names_from_the_last_account_go_with_it_and_a_read_still_on_its_way_is_dropped()
+    {
+        var gate = new TaskCompletionSource();
+        var held = false;
+        localHost.OnAsync("fleet.list", async _ =>
+        {
+            if (held) { await FakeHost.Until(gate.Task); }
+            return (object)new { machines = new object[] { new { machine = "host-id", state = "online", machineName = "Test PC", complete = true } },
+                sessions = new object[] { new { machine = "host-id", node = "agent_bridge_0000000000000001", state = "idle", name = "Taken" } } };
+        });
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.ShowForm, "the form");
+        await main.ReadRosterAsync();
+        ui.Post(() => launch.FleetName = "Taken");
+        await Wait.UntilAsync(() => launch.FleetNameError == "A live session is already named Taken.", "the name said taken");
+
+        held = true;
+        var reading = main.ReadRosterAsync();
+        await Wait.UntilAsync(() => localHost.Sent("fleet.list").Count == 2, "a second read on its way");
+        link.Switch();
+        await Wait.UntilAsync(() => launch.FleetNameError == "", "the last account's names gone");
+        gate.SetResult();
+        await reading;
+        Assert.Empty(main.RosterNames);
+        Assert.Equal("", launch.FleetNameError);
     }
 
     [Fact]
