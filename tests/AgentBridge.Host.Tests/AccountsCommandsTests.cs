@@ -192,6 +192,9 @@ public sealed class AccountsCommandsTests : IDisposable
         var listed = output.ToString();
         Assert.Contains("work\tagency\tas octo-work\tnot saved", listed);
         Assert.Contains("copilot: COPILOT_GITHUB_TOKEN from your user environment (default)", listed);
+        // #8449 (#7203 CCR): an Agency launch with no account set is checked against the same user-level token as Copilot.
+        Assert.Contains("agency: COPILOT_GITHUB_TOKEN from your user environment (default)", listed);
+        Assert.Contains("claude: its own sign-in (default)", listed);
         Assert.Contains("accounts import-env", listed);
 
         output.GetStringBuilder().Clear();

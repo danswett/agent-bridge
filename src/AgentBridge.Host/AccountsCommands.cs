@@ -115,7 +115,8 @@ public static class AccountsCommands
             {
                 { Login: true } => "its own stored login",
                 { Token: { } name } => $"token '{name}'",
-                _ => agent == "copilot" ? $"{LegacyVariable} from your user environment (default)" : "its own sign-in (default)",
+                // An Agency launch with no account set is checked against Copilot's user-level token too (CheckAgentAccount).
+                _ => agent is "copilot" or "agency" ? $"{LegacyVariable} from your user environment (default)" : "its own sign-in (default)",
             };
             output.WriteLine($"{agent}: {source}");
         }
