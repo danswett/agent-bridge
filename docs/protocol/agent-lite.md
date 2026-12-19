@@ -388,8 +388,9 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    `lite-action` (case b). A later change to the probe is a different action or answer status, never a silent reinterpretation.
 3. **The answer.** `receipt` carries `delivered`, `pending`, `queued`, `unconfirmed` or `in-flight` in `code`; `receipt-refused` carries
    a proven refusal code; `unknown` has no code. `request` is the asked id; no session or text is exposed. Unproven refusals, including
-   legacy restart/reoffers without history, stay `unconfirmed`. Answers carry the original signed `dataSha256`, unchanged by reoffers
-   or completion, so a sender can require it to match the text it sent.
+   legacy restart/reoffers without history, stay `unconfirmed`. An answer from the replay memory carries the first-seen signed
+   `dataSha256`, unchanged by reoffers or completion; a durable-record answer carries it only as the durable answer below allows, and
+   otherwise none. A sender must require it to match the text it sent, and never takes an answer without it as proof.
 4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host must keep the request id, target
    machine, session and credential in memory until signed `issuedAt` + 120 s (at most 64 entries per credential, 256 total;
    all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serve `agent.receipt { request }`. Caller rules are
@@ -406,7 +407,23 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    acknowledgement: the Fleet messenger returns exit 6 for either, as described in the
    [queueable relay adapter](#queueable-relay-adapter-phase-1-wired-on-for-fresh-installs).
 
-**Limits that stay.** The journal is memory only (a restart forgets it, so a lookup after one is `unknown`); beyond the envelope's 120 s
+**Durable answer and the sender's own lookup (Eng ruling, Dec 14).** The receiver now answers a probe from its durable record
+first: the lane's journal or the mailbox row for that request, sender principal and target (`ILiteReceiptRecord`, `LiteDeliver`), so a
+pending answer can be told the lane's later outcome (delivered or queued), and the receiver's state outlives the 150 s replay memory and a
+restart (but see the digest rule below for what a sender may take as proof). A `delivered` in the replay memory still
+wins; a request the record does not hold for that sender, or one it refused or dropped, falls back to the replay memory, then
+`unknown`. The sender no longer waits for a fleet tool: when a direct lite send's acknowledgement times out or its channel is lost
+(and messaging is still on), `AgentLiteSender` sends up to three probes (1 s, then 2 s apart, each bounded to 3 s) before it reports.
+`receipt delivered` reports delivered; `receipt queued` (held durably) reports queued, never unconfirmed; anything else after the
+last probe, an `unknown`, or a refused probe leaves the send `unconfirmed` with its original code. Either success is believed only for
+this text (P1, #7458): the receipt's `dataSha256` must equal the digest of the text this send sealed, so a reused id with edited text
+whose refusal was lost never borrows the earlier message's outcome. The durable record binds its body only by HMAC, so its answer carries
+a digest only from an attempt of the same request whose body the lane itself took against that record (a lane offer that was not
+refused); after a restart, or behind an inbox, refused or rate-limited attempt, it carries none and the send stays `unconfirmed`. A receipt carries no reply marker, so a
+reply send (`replyTo`) is not looked up. The original is never sent again
+and never under a new id. Switched off or killed, nothing is asked. `agent.receipt` (`ILiteReceipts`) is a separate slice.
+
+**Limits that stay.** The replay journal is memory only (a restart forgets it, and the durable record above cannot prove a body without it, so a lookup after one stays `unconfirmed` or is `unknown`); beyond the envelope's 120 s
 a lookup cannot be made; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remains
 the known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed.
 An in-flight lookup must watch the same mode as a send: switching off cancels it, returning `unknown` with `lookup:off`.
@@ -420,7 +437,8 @@ also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merg
 
 **Decided (owner; recorded by the Chief on #3875).** (a) A **strict probe**: a lookup only reads the outcome and never types; an
 unseen id answers `unknown`. Exactly-once resend (a re-offer that delivers an unseen id late) is not part of this design. (b) The
-journal is **memory only, 150 s**: a restart forgets it, and a lookup after one is `unknown`.
+journal is **memory only, 150 s**: a restart forgets it. The durable answer above (Eng, Dec 14) can still report the lane's outcome
+after one, but without a digest, so the sender's lookup stays `unconfirmed` (#7458).
 
 ### Durable lane terminal prerequisite
 

@@ -33,6 +33,9 @@ public sealed record LiteDelivery(bool Typed, string? Code)
     public DateTimeOffset? At { get; init; }
     // Set only by the lane's queued, which follows its protected payload and journal flush; Claude's own queue is memory only.
     public bool Durable { get; init; }
+    // The lane's Offer took this attempt's body against its journal record (HMAC), so the durable record answers for this body (#7458).
+    // Never an inbox, legacy typed or refused path: their pending or queued says nothing about the body the lane holds.
+    public bool LaneBody { get; init; }
 }
 internal interface ILiteReplayQuery
 {
@@ -54,4 +57,7 @@ public interface ILiteSender { Task<LiteOutcome> SendAsync(AgentCredential calle
 // A receipt lookup's answer (docs/protocol/agent-lite.md "Receipt lookup", #3875): the receiver's recorded outcome of the first attempt, or `unknown`
 // (no record, or the lookup itself failed: Code then starts "lookup:"). Only an answered receipt can say `refused`.
 public sealed record LiteReceiptReply(string Outcome, string? Code, string Request);
+// The receiver's durable record of a request it holds (the lane's journal or the mailbox row: Eng, Dec 14): what it became, for the
+// principal that sent it to that target, for as long as that record is kept. Null: not held there (unknown).
+public interface ILiteReceiptRecord { LiteDelivery? Recorded(VerifiedEnvelope envelope); }
 public interface ILiteReceipts { Task<LiteReceiptReply?> ReceiptAsync(AgentCredential caller, string request, CancellationToken ct); }  // L3 implements; L7 calls
