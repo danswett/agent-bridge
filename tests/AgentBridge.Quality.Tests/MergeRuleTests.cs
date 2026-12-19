@@ -1890,9 +1890,11 @@ public partial class MergeRuleTests
     //   Upload release halt policy  push to main and dispatch; its one job runs only on refs/heads/main, so a dispatch
     //                               on a pull request's branch ends skipped, which the judge counts as passing.
     //   Infra deploy                the same: push to main and dispatch, every job only on refs/heads/main.
+    //   CodeQL after a read         status only; a status event's run sits on the default branch's tip. It re-runs a
+    //                               pull request's CodeQL run, whose own finish re-judges through CodeQL's entry.
     // None of them posts a commit status or a check by API (no statuses: write or checks: write). A workflow that is not
     // here and not listed in merge-rule.yml fails A_finished_run_of_every_other_workflow_has_the_merge_rule_judge_again.
-    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "Full", "Full red", "Infra deploy", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
+    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "CodeQL after a read", "Full", "Full red", "Infra deploy", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
 
     // The second set: workflows with no pull_request, pull_request_target or push trigger, only schedule, workflow_call, a
     // workflow_run of CI on main, or workflow_dispatch. Their scheduled and workflow_run runs sit on the default branch's tip,
@@ -1983,6 +1985,10 @@ public partial class MergeRuleTests
                 Assert.Equal(["branches"], push.Children.Keys.Select(k => k.ToString()));
                 Assert.Equal(["main"], ((YamlSequenceNode)push.Children[new YamlScalarNode("branches")]).Children.Select(n => n.ToString()));
                 Assert.Contains("is an open pull request's head", File.ReadAllText(file!), StringComparison.Ordinal);
+            }
+            else if (name == "CodeQL after a read")
+            {
+                Assert.Equal(["status"], triggers);
             }
             else
             {

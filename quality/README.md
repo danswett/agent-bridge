@@ -787,6 +787,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      This caches dependencies, not a scan: every selected language still analyses the
      current commit with unchanged source scope, queries and SARIF category. Cold/warm
      savings and the four-minute CodeQL target remain unmeasured.
+     A pull request head waits for its first read before CodeQL analyses it (#8490): if the
+     head has languages to analyse and no success `independent-review` or
+     `independent-review-2` status, `languages` cancels the run. `codeql-after-read.yml`
+     (a `status` event; it checks out nothing) re-runs that cancelled or failed run when the
+     first receipt lands, provided the head is still the pull request's. Merge-rule reads the
+     deferred run as cancelled, a failure, so deferral never passes a head. Most pushes are
+     superseded before they are read, so they never queue an analysis.
      CodeQL and dependency review skip drafts and run on ready for
      review; CodeQL, Dependencies, Workflow lint and Apple clients each cancel a superseded run
      of the same pull request, as ci.yml does. Only pull requests: these workflows group each
@@ -1157,6 +1164,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      A CodeQL run that ended `skipped` (a pull request opened seconds before `ready_for_review`,
      say) fails closed, and stays failed until CodeQL runs again on the head: start one with
      `gh workflow run codeql.yml --ref <branch>`, or close and reopen the pull request.
+     A run deferred for want of a read (§4 item 7) reads `CodeQL ended cancelled` until the first
+     receipt re-runs it.
    - Locally, `dotnet run --project tools/AgentBridge.Quality -c Release -- merge-rule --pr N`
      (or `--all`) prints the verdict and posts nothing; only `--post` posts. Run it from a
      freshly fetched `origin/main` checkout (`git fetch origin`, then `git switch --detach
