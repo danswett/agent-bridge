@@ -51,6 +51,8 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
 
     // The hand-over's close (SupervisorHandOver): closed to new deliveries and restarts for good at once, then the same
     // bounded wait for those already typing. Null from the wait only says so; nothing it closed is reopened.
+    public bool HandedOver { get { lock (state) { return handedOver; } } }
+
     public async Task<bool> CloseForHandOverAsync(TimeSpan wait)
     {
         CancellationTokenSource interrupt;
