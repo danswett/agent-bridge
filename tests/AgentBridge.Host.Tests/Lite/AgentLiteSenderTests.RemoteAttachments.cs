@@ -20,10 +20,12 @@ public partial class AgentLiteSenderTests
         public readonly List<string> Forgotten = [];
         public Exception? FetchFails;
         public int Puts;
+        public int StallAt = -1;
 
         public async Task<BlobRef> PutAsync(string to, string path, string sha256, CancellationToken ct)
         {
             Assert.Equal(Other, to);
+            if (Puts == StallAt) { await Task.Delay(Timeout.Infinite, ct); }
             var bytes = await File.ReadAllBytesAsync(path, ct);
             if (Attachments.Base64Url(SHA256.HashData(bytes)) != sha256) { throw new ArgumentException("changed"); }
             var id = Guid.NewGuid().ToString("N");
@@ -65,9 +67,9 @@ public partial class AgentLiteSenderTests
         public void Dispose() { Store.Dispose(); try { Directory.Delete(Folder, true); } catch (IOException) { } }
     }
 
-    static AgentLiteSender Remote(Rig r, BlobRelay relay, Target target) =>
+    static AgentLiteSender Remote(Rig r, BlobRelay relay, Target target, TimeSpan? stageFor = null) =>
         new(r.Mode, r.Link, _ => r.Live, () => { r.Signed++; return r.Signer; }, OwnStatic, null, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20))
-        { Blobs = relay, Requests = target, StagePoll = TimeSpan.FromMilliseconds(10) };
+        { Blobs = relay, Requests = target, StagePoll = TimeSpan.FromMilliseconds(10), StageFor = stageFor ?? TimeSpan.FromMinutes(20) };
 
     // The message reaches the target's receiver, judged on a channel from this host.
     static void ReceivingThere(Rig r, ILiteDeliver deliver)
@@ -166,6 +168,46 @@ public partial class AgentLiteSenderTests
         Assert.All(new[] { off, untrusted, older }, o => Assert.True(o.NothingSent));
         Assert.Equal(0, target.Store.Count);
         Assert.Equal(0, r.Link.Opened);
+    }
+
+    // #8433: before the target has taken the files, no blob is any use to it, however the send ends.
+    [Fact]
+    public async Task An_older_target_or_a_caller_giving_up_before_the_files_are_taken_forgets_the_sealed_blobs()
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var relay = new BlobRelay();
+        using var target = new Target(relay) { Answer = _ => throw new IOException("the peer did not answer the launch") };
+        var older = await Remote(r, relay, target).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hi") { Files = [files.Put("a.txt", [1])] }, default);
+        Assert.StartsWith(LiteAttachments.Unsupported, older.Code);
+        Assert.Equal(relay.Sealed.Keys.Order(), relay.Forgotten.Distinct().Order());
+
+        using var gaveUp = new CancellationTokenSource();
+        target.Answer = _ => { gaveUp.Cancel(); throw new OperationCanceledException(gaveUp.Token); };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            Remote(r, relay, target).SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hi") { Files = [files.Put("b.txt", [2])] }, gaveUp.Token));
+        Assert.Equal(relay.Sealed.Keys.Order(), relay.Forgotten.Distinct().Order());
+        Assert.Equal(0, r.Link.Opened);
+    }
+
+    // #8433: the host's own deadline covers sealing too, so a stalled upload ends the send (nothing sent) without the caller's timeout.
+    [Fact]
+    public async Task A_stalled_upload_ends_at_the_hosts_deadline_sends_nothing_and_forgets_what_was_sealed()
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var relay = new BlobRelay { StallAt = 1 };
+        using var target = new Target(relay);
+        var sender = Remote(r, relay, target, stageFor: TimeSpan.FromMilliseconds(300));
+
+        var result = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hi") { Files = [files.Put("a.txt", [1]), files.Put("b.txt", [2])] }, default)
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(LiteKind.Refused, result.Kind);
+        Assert.StartsWith(LiteAttachments.Failed, result.Code);
+        Assert.True(result.NothingSent);
+        Assert.Equal(relay.Sealed.Keys, relay.Forgotten.Distinct());
+        Assert.Equal((0, 0), (target.Asked, r.Link.Opened));
     }
 
     [Fact]
