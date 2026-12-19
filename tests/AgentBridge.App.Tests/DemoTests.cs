@@ -177,4 +177,33 @@ public sealed class HeavyDemoTests
         Assert.DoesNotContain(text.Skip(breaks[0] + 1).Take(breaks[^1] - breaks[0]), i => i is MdLink);
         Assert.True(ConversationKeyboard.Focusable(quote));
     }
+
+    // The self-test's offline-machine picture (#7717): the demo's other machine leaving presence stays
+    // on the Launch page, offline and read-only when chosen, and offers its form again once back.
+    [Fact]
+    public async Task The_demo_machine_leaving_presence_stays_on_the_Launch_page_waiting_and_comes_back()
+    {
+        var ui = new LockedDispatcher();
+        await using var demo = DemoHost.Start();
+        // The fleet disposes its link, and the link the other machine's demo host.
+        var link = new DemoFleetLink(DemoHost.Start(remote: true));
+        await using var local = new HostConnection(ct => LocalClient.ConnectAsync(demo.Endpoint, TimeSpan.FromSeconds(1), ct), ui) { RetryDelay = TimeSpan.FromMilliseconds(100) };
+        Machine Build(string key, HostConnection c) =>
+            new(key, c, new CardContext { Deliveries = new Deliveries(c, ui), Folds = new FoldStore(null), Capabilities = () => c.Capabilities, Host = c });
+        var main = new MainViewModel(Build(Machine.LocalKey, local), new UsageViewModel());
+        local.Start();
+        await using var fleet = new Fleet(link, main, ui, h => Build(h.Id, new HostConnection(ct => link.OpenAsync(h.Id, ct), ui) { RetryDelay = TimeSpan.FromMilliseconds(100) }));
+        fleet.Start();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+
+        link.SetPresent(false);
+        await Wait.UntilAsync(() => main.AllMachines.Any(m => !m.IsLocal && m.Offline), "the other machine to go offline");
+        ui.Post(() => launch.SelectedMachine = launch.Machines.FirstOrDefault(c => main.MachineOf(c.Value) is { IsLocal: false }));
+        await Wait.UntilAsync(() => launch.Title == "Waiting on Build server" && !launch.ShowForm, "the offline machine shown read-only");
+        Assert.Equal(2, launch.Machines.Count);
+
+        link.SetPresent(true);
+        await Wait.UntilAsync(() => !main.AllMachines.Any(m => m.Offline) && launch.Machines.Count == 2 && launch.ShowForm, "the other machine back");
+    }
 }

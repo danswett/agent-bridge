@@ -957,8 +957,17 @@ public sealed class DemoFleetLink(DemoHost remote) : IFleetLink
 {
     public FleetState State { get; private set; } = FleetState.Connecting;
     public string? Detail => null;
-    public IReadOnlyList<FleetHost> Hosts => State == FleetState.Connected ? [new FleetHost(remote.MachineId, remote.MachineName)] : [];
+    public IReadOnlyList<FleetHost> Hosts => State == FleetState.Connected && present ? [new FleetHost(remote.MachineId, remote.MachineName)] : [];
     public event Action? Changed;
+
+    // The other machine leaving the relay's presence while the link stays up: the app keeps it,
+    // offline, as it would a real one (#269).
+    volatile bool present = true;
+    public void SetPresent(bool value)
+    {
+        present = value;
+        Changed?.Invoke();
+    }
 
     // A machine the account has had that is offline, as the relay's roster lists one; Forget
     // takes it off, as the relay would.
