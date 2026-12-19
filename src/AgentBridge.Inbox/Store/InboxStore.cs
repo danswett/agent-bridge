@@ -359,6 +359,17 @@ public sealed partial class InboxStore : IDisposable
             && Transition(q.Id, q.Revision, new Receipt(q.State).Move(TargetEnded, reason)) is null);
     }
 
+    // #8586: the sessions with work EndTarget would settle and no dispatch claim (a reconciling row) on any of their work.
+    public IReadOnlyList<string> Waiting()
+    {
+        lock (gate)
+        {
+            return Rows("SELECT DISTINCT o.session FROM operations o JOIN receipts r ON r.op = o.id WHERE r.reconciling = 0 AND r.state IN ($0, $1)" +
+                " AND o.session NOT IN (SELECT c.session FROM operations c JOIN receipts k ON k.op = c.id WHERE k.reconciling = 1)",
+                r => r.GetString(0), (int)Queued, (int)CancelRequested);
+        }
+    }
+
     public (Receipt Receipt, long Revision, bool Acked)? Outcome(Guid operationId) => Rows<(Receipt, long, bool)?>("SELECT state, reconciling, reason," +
         " revision, acked FROM receipts WHERE op = $0", r => (new((ReceiptState)r.GetInt32(0), r.GetBoolean(1), r.IsDBNull(2) ? null : r.GetString(2)),
         r.GetInt64(3), r.GetBoolean(4)), operationId).SingleOrDefault();

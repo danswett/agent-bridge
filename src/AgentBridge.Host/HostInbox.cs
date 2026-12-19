@@ -32,6 +32,53 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
     // Test seam: store caps (StoreLimits.Default when null).
     internal StoreLimits? Limits { get; init; }
 
+    // #8586 (Eng R7b): whether a session is gone from this host (true), still here (false) or unknown (null, or a throw). A session's queued
+    // work ends TargetEnded only when it is gone, with no live keeper and no suspended launch, on two sweeps at least EndHold apart; a
+    // lapse or a fault starts the proof over. Waiting already leaves out a session with a dispatch claim.
+    internal Func<string, bool?>? Gone { get; set; }
+    internal Func<Guid, bool> KeeperAlive { get; set; } = _ => true;
+    internal TimeSpan EndHold { get; init; } = TimeSpan.FromMinutes(15);
+    readonly Dictionary<string, DateTimeOffset> ending = new(StringComparer.Ordinal);
+    string? endingFor;
+
+    // A runtime's end (its session left this host with no live keeper): only work addressed to that epoch ends; successor-allowed work
+    // stays for a resume.
+    internal void RuntimeEnded(string session, Guid epoch)
+    {
+        var n = OrCreate()?.EndTarget(session, epoch, $"target-ended: runtime {epoch:D} of session {session} ended") ?? 0;
+        if (n > 0) { log?.Invoke($"inbox: ended {n} queued operations of session {session} addressed to its ended runtime {epoch:D}"); }
+    }
+
+    bool? Ended(InboxStore store, string session)
+    {
+        try
+        {
+            if (store.LaunchOf(session) is { } launch && (store.Launch(launch) is { Suspended: true } || KeeperAlive(launch))) { return false; }
+            return Gone?.Invoke(session);
+        }
+        catch (Exception e) when (e is not ObjectDisposedException) { return null; }
+    }
+
+    int EndProven(InboxStore store, string? now)
+    {
+        if (endingFor != now) { ending.Clear(); endingFor = now; }
+        var at = clock();
+        var waiting = store.Waiting();
+        foreach (var stale in ending.Keys.Except(waiting).ToList()) { ending.Remove(stale); }
+        var ended = 0;
+        foreach (var session in waiting)
+        {
+            if (Ended(store, session) != true) { ending.Remove(session); continue; }
+            if (!ending.TryGetValue(session, out var first)) { ending[session] = at; continue; }
+            if (at - first < EndHold) { continue; }
+            ending.Remove(session);
+            var n = store.EndTarget(session, null, $"target-ended: session {session} left this host with no keeper");
+            if (n > 0) { log?.Invoke($"inbox: ended {n} queued operations of session {session}: it left this host with no keeper"); }
+            ended += n;
+        }
+        return ended;
+    }
+
     public event Action? Changed;
 
     public bool Owns(string session)
@@ -98,6 +145,11 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
         var now = account();
         var store = Open(now);
         var mine = string.IsNullOrEmpty(now) ? null : Path.GetFileName(Path.GetDirectoryName(InboxStore.FileOf(root, now)));
+        if (store is not null)
+        {
+            try { EndProven(store, now); }
+            catch (Exception e) when (e is not ObjectDisposedException) { ending.Clear(); log?.Invoke($"inbox: end check failed ({e.GetType().Name}: {e.Message})"); }
+        }
         var (acked, collected) = store is null ? (0, 0) : (store.AckAllSettled(), store.Collect());
         string[] others = [];
         try { others = [.. Directory.GetDirectories(root).Select(Path.GetFileName).OfType<string>().Where(InboxStore.IsStoreFolder)

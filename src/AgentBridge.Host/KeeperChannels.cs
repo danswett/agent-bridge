@@ -15,6 +15,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     readonly ConcurrentDictionary<Guid, IProtocolChannel> channels = new();
     // Each connected keeper's last turn report (keeper.turn), with when it came; forgotten with its connection or when its turn ends.
     readonly ConcurrentDictionary<Guid, (KeeperTurn Turn, DateTimeOffset At)> turns = new();
+    // #8586: each keeper's last reported runtime epoch, kept past its turn and its connection until taken when its session leaves the host.
+    readonly ConcurrentDictionary<Guid, Guid> epochs = new();
     public Action<string> Log { get; init; } = _ => { };
 
     public void Registered(Guid request, IProtocolChannel channel)
@@ -47,6 +49,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         }
         if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
         { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
+        if (epoch != Guid.Empty) { epochs[request] = epoch; }
         turns.TryGetValue(request, out var was);
         if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
         {
@@ -68,6 +71,9 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     // older than KeeperTurnReport.Stale (a keeper that stopped reporting is not believed).
     public (KeeperTurn Turn, DateTimeOffset At)? TurnOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
+
+    // #8586: the runtime epoch the session's keeper last reported, taken (forgotten) as it is read; a later report records it again.
+    public Guid? TakeEpoch(string session) => launchOf(session) is { } request && epochs.TryRemove(request, out var epoch) ? epoch : null;
 
     // StopOptions.InboxEnd: true once the keeper was asked to end its runtime.
     public Task<bool> EndAsync(string session, CancellationToken ct) => SendAsync(session, KeeperServe.End, ct);

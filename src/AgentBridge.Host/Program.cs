@@ -665,6 +665,20 @@ async Task<int> ServeAsync(HostHandover handover)
         terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; });
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
+    // #8586: the sweep ends a session's queued mail once it has left this host with no keeper on two passes 15 minutes apart (a source
+    // still discovering proves nothing), and a session's removal with no live keeper ends what was addressed to its keeper's last runtime.
+    hostInbox.KeeperAlive = headless.KeeperAlive;
+    hostInbox.Gone = id => source.Held is null ? source.Get(id) is null : null;
+    source.Changed += (_, change) =>
+    {
+        if (change.Kind != AgentBridge.Host.Core.SessionChangeKind.Removed) { return; }
+        try
+        {
+            if (hostInbox.OrCreate()?.LaunchOf(change.Id) is { } launch && !headless.KeeperAlive(launch) && headless.Channels.TakeEpoch(change.Id) is { } epoch)
+            { hostInbox.RuntimeEnded(change.Id, epoch); }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { Log($"inbox: the end of session {change.Id}'s runtime was not recorded ({e.GetType().Name})"); }
+    };
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.
     using var inboxDelivery = new HostInboxDelivery(hostInbox, () => identity.Account?.AccountId, ServeReadOnly, headless.Channels.WakeAsync, () => DateTimeOffset.UtcNow, Log)
         { OpenQuestion = headless.Questions.Find };

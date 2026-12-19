@@ -112,6 +112,8 @@ public sealed class KeeperChannelsTests
         channels.Report(keeper, Turn(request, "acp-turn-3"), now);
         keeper.Closing.SetResult();
         Assert.Null(channels.TurnOf(Session, now));
+        Assert.Equal(epoch, channels.TakeEpoch(Session)); // #8586: the last runtime outlives its turn and connection, until taken
+        Assert.Null(channels.TakeEpoch(Session));
         Assert.Equal([
             $"[keeper-turn] launch {request:D} turn acp-turn-1 opened 18:00:00Z, 0 held (0 urgent)",
             $"[keeper-turn] launch {request:D} turn acp-turn-1: 2 held (1 urgent)",
