@@ -71,4 +71,37 @@ public sealed class LayoutCycleTraceTests
         trace.Add(Pid, "[LayoutCycleTracing] " + new string('x', 5000));
         Assert.All(trace.Drain(), l => Assert.True(l.Length <= LayoutCycleTrace.MaxLine + 16));
     }
+
+    // Q17 on #8466: what a cycle costs the UI thread is bounded.
+    [Fact]
+    public void A_full_trace_flushes_in_a_few_app_log_entries()
+    {
+        var trace = new LayoutCycleTrace(Pid);
+        for (var i = 0; i < 5000; i++) { trace.Add(Pid, Element($"SetValue(Height={i})", 3, "Microsoft.UI.Xaml.Controls.Grid", $"G{i % 50}", $"0x{i % 50:X}")); }
+
+        var batch = trace.Take();
+        Assert.Equal(4000, batch.Lines.Length);
+        Assert.Equal(1000, batch.Dropped);
+        Assert.Equal(0, trace.Count);
+
+        var summary = LayoutCycleTrace.Summarize(batch);
+        Assert.Equal(LayoutCycleTrace.MaxSummaryLines, summary.Count);
+        var entries = LayoutCycleTrace.Entries(summary);
+        Assert.Equal(4, entries.Count);
+        Assert.All(entries, e => Assert.True(e.Split('\n').Length <= LayoutCycleTrace.LinesPerEntry));
+        Assert.Equal(summary, entries.SelectMany(e => e.Split('\n')));
+    }
+
+    [Fact]
+    public void Flushes_at_most_once_a_minute()
+    {
+        var pace = new LayoutCycleTrace.Pace(TimeSpan.FromMinutes(1));
+        var start = new DateTimeOffset(2026, 12, 18, 20, 0, 0, TimeSpan.Zero);
+        Assert.True(pace.Due(start));
+        Assert.False(pace.Due(start.AddSeconds(1)));
+        Assert.False(pace.Due(start.AddSeconds(59)));
+        Assert.True(pace.Due(start.AddMinutes(1)));
+        var flushes = Enumerable.Range(0, 15 * 60).Count(s => pace.Due(start.AddMinutes(1).AddSeconds(s + 1)));
+        Assert.Equal(15, flushes);
+    }
 }

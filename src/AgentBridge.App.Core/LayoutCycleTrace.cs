@@ -36,17 +36,38 @@ public sealed partial class LayoutCycleTrace(int processId, int capacity = 4000)
     }
 
     // The summary for app.log, one entry a line; empty when nothing was traced. Clears what it read.
-    public IReadOnlyList<string> Drain(int rawLines = 120, int elements = 10)
+    public IReadOnlyList<string> Drain(int rawLines = RawLines, int elements = Elements) => Summarize(Take(), rawLines, elements);
+
+    public const int RawLines = 120;
+    public const int Elements = 10;
+    // The most lines a summary has: its header, the elements, and the newest raw lines.
+    public const int MaxSummaryLines = 1 + Elements + RawLines;
+    // AppLog keeps only the last 40 lines of a single entry.
+    public const int LinesPerEntry = 40;
+
+    public readonly record struct Batch(string[] Lines, int Dropped);
+
+    // The cheap part, for the UI thread: copies at most capacity lines out under the lock and clears them. No parsing.
+    public Batch Take()
     {
-        string[] kept;
-        int older;
         lock (lines)
         {
-            kept = [.. lines];
-            older = dropped;
+            var batch = new Batch([.. lines], dropped);
             lines.Clear();
             dropped = 0;
+            return batch;
         }
+    }
+
+    // The summary's lines grouped into app.log entries, so a flush is a few writes, not one a line.
+    public static IReadOnlyList<string> Entries(IReadOnlyList<string> summary, int perEntry = LinesPerEntry) =>
+        [.. summary.Chunk(perEntry).Select(chunk => string.Join("\n", chunk))];
+
+    // The parse, for a pool thread.
+    public static IReadOnlyList<string> Summarize(Batch batch, int rawLines = RawLines, int elements = Elements)
+    {
+        var kept = batch.Lines;
+        var older = batch.Dropped;
         if (kept.Length == 0) { return []; }
 
         var markers = 0;
@@ -106,6 +127,19 @@ public sealed partial class LayoutCycleTrace(int processId, int capacity = 4000)
 
     [GeneratedRegex("\"([^\"]*)\"")]
     private static partial Regex Field();
+
+    // At most one flush per interval: cycles in between keep their lines (capacity bounds them) for the next flush.
+    public sealed class Pace(TimeSpan every)
+    {
+        DateTimeOffset? last;
+
+        public bool Due(DateTimeOffset now)
+        {
+            if (last is { } at && now - at < every) { return false; }
+            last = now;
+            return true;
+        }
+    }
 
     sealed class Element(string type, string name, string instance)
     {

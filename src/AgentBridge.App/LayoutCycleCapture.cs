@@ -13,8 +13,12 @@ namespace AgentBridge.App;
 static class LayoutCycleCapture
 {
     static readonly TimeSpan ArmedFor = TimeSpan.FromMinutes(15);
+    // Bounds on the UI thread (Q17 on #8466): a cycle there only copies out the kept lines (at most the trace's capacity),
+    // at most once a minute; the parse and the app.log writes (a few entries of up to 40 lines) run on a pool thread.
+    static readonly TimeSpan FlushEvery = TimeSpan.FromMinutes(1);
     static DebugOutputReader? reader;
     static LayoutCycleTrace? trace;
+    static LayoutCycleTrace.Pace? pace;
     static DispatcherQueueTimer? timer;
     static bool armed;
 
@@ -22,6 +26,7 @@ static class LayoutCycleCapture
     internal static bool Armed => trace is not null;
     internal static string? NotArmed { get; private set; }
     internal static IReadOnlyList<string> LastSummary { get; private set; } = [];
+    internal static Task LastFlush { get; private set; } = Task.CompletedTask;
 
     // The self-test's cleanup: stops the capture and lets a later cycle arm it again.
     internal static void Disarm()
@@ -35,7 +40,11 @@ static class LayoutCycleCapture
     {
         try
         {
-            if (trace is not null) { Flush("at this cycle"); return; }
+            if (trace is not null)
+            {
+                if (pace!.Due(DateTimeOffset.UtcNow)) { Flush("at this cycle"); }
+                return;
+            }
             if (armed) { return; }
             armed = true;
             var pid = Environment.ProcessId;
@@ -48,6 +57,7 @@ static class LayoutCycleCapture
                 return;
             }
             trace = kept;
+            pace = new(FlushEvery);
             Application.Current.DebugSettings.LayoutCycleTracingLevel = LayoutCycleTracingLevel.High;
             timer = DispatcherQueue.GetForCurrentThread().CreateTimer();
             timer.Interval = ArmedFor;
@@ -65,10 +75,19 @@ static class LayoutCycleCapture
 
     static void Flush(string when)
     {
-        var summary = LastSummary = trace?.Drain() ?? [];
-        if (summary.Count == 0) { AppLog.Write($"layout cycle trace: nothing traced {when} (#7529)"); return; }
-        // One write a line: AppLog keeps only the last 40 lines of a single entry.
-        foreach (var line in summary) { AppLog.Write(line); }
+        if (trace is null) { return; }
+        var batch = trace.Take();
+        // In order after the last flush, on a pool thread.
+        LastFlush = LastFlush.ContinueWith(_ =>
+        {
+            try
+            {
+                var summary = LastSummary = LayoutCycleTrace.Summarize(batch);
+                if (summary.Count == 0) { AppLog.Write($"layout cycle trace: nothing traced {when} (#7529)"); return; }
+                foreach (var entry in LayoutCycleTrace.Entries(summary)) { AppLog.Write(entry); }
+            }
+            catch (Exception error) { AppLog.Write($"layout cycle trace not written: {error.GetType().Name} 0x{error.HResult:X8}"); }
+        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
     }
 
     static void Stop()
@@ -77,15 +96,23 @@ static class LayoutCycleCapture
         {
             timer?.Stop();
             timer = null;
-            if (trace is null) { reader?.Dispose(); reader = null; return; }
+            var stopping = reader;
+            reader = null;
+            if (trace is null) { Release(stopping); return; }
             Application.Current.DebugSettings.LayoutCycleTracingLevel = LayoutCycleTracingLevel.None;
             if (trace.Count > 0) { Flush("when the capture ended"); }
             trace = null;
-            reader?.Dispose();
-            reader = null;
-            AppLog.Write("layout cycle trace: disarmed (#7529)");
+            pace = null;
+            Release(stopping);
+            LastFlush = LastFlush.ContinueWith(_ => AppLog.Write("layout cycle trace: disarmed (#7529)"), TaskScheduler.Default);
         }
         catch (Exception error) { AppLog.Write($"layout cycle trace not disarmed: {error.GetType().Name} 0x{error.HResult:X8}"); }
+    }
+
+    // The reader's stop waits up to a second for its thread: not on the UI thread.
+    static void Release(DebugOutputReader? stopping)
+    {
+        if (stopping is not null) { ThreadPool.QueueUserWorkItem(_ => stopping.Dispose()); }
     }
 }
 
