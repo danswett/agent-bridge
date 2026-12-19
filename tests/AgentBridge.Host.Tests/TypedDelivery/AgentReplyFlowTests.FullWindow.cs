@@ -40,4 +40,27 @@ public sealed partial class AgentReplyFlowTests
         Assert.Equal(moved ? 2 : 3, console.Plans.Count);
         Assert.Equal(moved ? "" : frame, typed);
     }
+
+    // #8624: the transcript moving while the injector attaches for the take-back press (after Proceed, before Final) stops it too.
+    [Fact]
+    public async Task A_stopped_lane_handoff_presses_nothing_once_the_transcript_moves_during_attach()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var typed = "";
+        console.OnInject = plan =>
+        {
+            if (Typed(plan) == "\u0005\u0015") { console.Rows = ClaudeIdle(); return; }
+            typed += Typed(plan);
+            console.Rows = ClaudeIdle(typed[..^10]);
+            console.Attached = () => { console.Attached = null; Fixture.Append(claude, ClaudePrompt(frame[..20])); };
+        };
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.True(result.ResumeHandoff is null || await result.ResumeHandoff() != ReplyResult.ResumeCleared);
+    }
 }
