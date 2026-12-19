@@ -23,16 +23,16 @@ public static class LocalApi
         AgentAuditLog? audit = null, TimeProvider? auditTime = null, AgentPipeLaunch? agentLaunch = null,         SamePcPinHandoff? samePcPin = null, AgentPipeLaunch? grantLaunch = null, FleetStopCommands? fleetStop = null, FleetResumeCommands? fleetResume = null,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch = null, ScriptAdmission? scriptAdmission = null, ClaudeApprovalWait? approvalWait = null,
         Func<string, JsonElement, Func<bool>, object>? priority = null, Func<JsonElement, object>? inbox = null, InboxReadOps? mailbox = null, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers = null, KeeperRegisterOp? keeperRegister = null, KeeperSessionOp? keeperSession = null, KeeperQuestionOp? keeperQuestion = null,
-        HostMeter? meter = null, MachineLoadReads? loadReads = null, KeeperChannels? keeperTurns = null, TurnCancelOp? turnCancel = null) =>
+        HostMeter? meter = null, MachineLoadReads? loadReads = null, KeeperChannels? keeperTurns = null, TurnCancelOp? turnCancel = null, Func<JsonElement, object>? clearEnded = null) =>
                 Handler(sessions, control, callers, log, authorization, credentials,
-                    lite is null || credentials is null ? lite : new AgentBridge.Host.Lite.LiteSendLimits(lite, credentials), fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority, inbox, mailbox, replyMarkers, keeperRegister, keeperSession, keeperQuestion, meter, loadReads, keeperTurns, turnCancel);
+                    lite is null || credentials is null ? lite : new AgentBridge.Host.Lite.LiteSendLimits(lite, credentials), fleet, audit, new RefusalAudits(auditTime ?? TimeProvider.System), agentLaunch, samePcPin, grantLaunch, fleetStop, fleetResume, remoteLaunch, scriptAdmission, approvalWait, priority, inbox, mailbox, replyMarkers, keeperRegister, keeperSession, keeperQuestion, meter, loadReads, keeperTurns, turnCancel, clearEnded);
 
     static Func<IProtocolChannel, string, JsonElement, Task<object?>> Handler(SessionService sessions, HostControl control, ICallerGuard callers, Action<string>? log,
         RemoteAuthorization? authorization, AgentCredentials? credentials, AgentBridge.Host.Lite.ILiteSender? lite, AgentBridge.Host.Fleet.FleetList? fleet,
         AgentAuditLog? audit, RefusalAudits refusals, AgentPipeLaunch? agentLaunch, SamePcPinHandoff? samePcPin, AgentPipeLaunch? grantLaunch, FleetStopCommands? fleetStop, FleetResumeCommands? fleetResume,
         AgentBridge.Host.Lite.FleetRemoteLaunchSender? remoteLaunch, ScriptAdmission? scriptAdmission, ClaudeApprovalWait? approvalWait,
         Func<string, JsonElement, Func<bool>, object>? priority, Func<JsonElement, object>? inbox, InboxReadOps? mailbox, AgentBridge.Host.Lite.ReplyMarkers? replyMarkers,
-        KeeperRegisterOp? keeperRegister, KeeperSessionOp? keeperSession, KeeperQuestionOp? keeperQuestion, HostMeter? meter, MachineLoadReads? loadReads, KeeperChannels? keeperTurns, TurnCancelOp? turnCancel) => async (channel, op, data) =>
+        KeeperRegisterOp? keeperRegister, KeeperSessionOp? keeperSession, KeeperQuestionOp? keeperQuestion, HostMeter? meter, MachineLoadReads? loadReads, KeeperChannels? keeperTurns, TurnCancelOp? turnCancel, Func<JsonElement, object>? clearEnded) => async (channel, op, data) =>
     {
         try
         {
@@ -179,6 +179,16 @@ public static class LocalApi
                     () => KnownAgents.Running(new AgentBridge.Host.Core.Processes.SystemProcessInspector())));
             if (sessions.FleetFlags is not { } flags || !person) { throw Refuse(op, caller, "person-only: only the person in the app or at the host command line may set the fleet flags", log); }
             return flags.Handle(data);
+        }
+        // #8568 item 4: clearing ended sessions' inbox rows is the person's, from their own terminal (agent-bridge-host inbox clear-ended),
+        // gated as fleet headless and session.stop: a local, uncredentialed host CLI that is not inside an agent. Not PersonInvocation, which
+        // needs a desktop-shell parent and so refuses the person's terminal; the CLI also refuses an agent and needs a typed confirmation.
+        if (op == HostInbox.ClearEndedOp)
+        {
+            var caller = callers.Classify(channel, fresh: true);
+            if (clearEnded is null || channel is not LocalChannel || credentials?.IsCredentialed(channel) == true || caller.Kind != CallerKind.HostCli)
+            { throw Refuse(op, caller, "person-only: clearing ended sessions' inbox rows is for the person at the host command line", log); }
+            return clearEnded(data);
         }
         // The person's inbox commands (#5868) take the same gate; `inbox` stays null until the mailbox is activated (#5865).
         if (op is "priority.issue" or "priority.revoke" or MailboxPersonCommands.Op)

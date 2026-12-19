@@ -122,6 +122,8 @@ if (command == "send") { return await SendCommands.RunAsync(arguments, Identity.
 // Headless launch (L3c): the keeper the host spawns for a headless session; never run by a person.
 if (command == "keeper") { return await KeeperCommand.RunAsync(arguments, Identity.DefaultRoot, Console.Error); }
 if (command == "inbox" && args.ElementAtOrDefault(1) == "read") { return await InboxReadCommand.RunAsync(args, Identity.DefaultRoot, InboxReadCommand.Stdout(), Console.Error); }
+if (command == "inbox" && arguments.ElementAtOrDefault(1) == "clear-ended")
+{ return await InboxCommands.ClearEndedAsync(arguments, Identity.DefaultRoot, () => Refused("clear ended sessions' inbox rows"), Console.IsInputRedirected ? null : Console.In, Console.Out, Console.Error); }
 if (command == "inbox" && arguments.ElementAtOrDefault(1) is "show" or "spill" or "purge" or "ring")
 { return await InboxCommands.RunAsync(arguments, Identity.DefaultRoot, () => Refused("manage an inbox"), Console.Out, Console.Error); }
 if (command == "grants") { return await GrantCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
@@ -483,6 +485,7 @@ switch (command)
         Console.Error.WriteLine("       " + StopCommands.Usage);
         Console.Error.WriteLine("       " + HeadlessCommands.Usage);
         Console.Error.WriteLine("       " + InboxCommands.Usage);
+        Console.Error.WriteLine("       " + InboxCommands.ClearEndedUsage);
         Console.Error.WriteLine("       " + AgentBridge.Host.Shadow.ShadowCommand.Usage);
         Console.Error.WriteLine("       agent-bridge-host hooks status | hooks install|remove <copilot|claude|codex> [...] [--dry-run]");
         Console.Error.WriteLine("       agent-bridge-host hooks cleanup [--profile <name>]");
@@ -1423,7 +1426,10 @@ async Task<int> ServeAsync(HostHandover handover)
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
-            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel))), Log); }
+            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel),
+            clearEnded: d => source.Held is not null ? throw new InvalidOperationException("refused: discovery is held, so which sessions ended is unknown; try again shortly")
+                : hostInbox.ClearEnded(d, s => source.Get(s) is not null
+                || headless.Channels.Connected().Any(k => headless.Named(k) == s)))), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);

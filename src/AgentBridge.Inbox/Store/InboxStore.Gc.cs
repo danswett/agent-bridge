@@ -51,14 +51,39 @@ public sealed partial class InboxStore
         }
     }
 
-    int CollectBatch()
+    int CollectBatch() => DeleteBatch(() => Rows(Due, r => r.GetGuid(0), Cutoff(), GcBatch));
+
+    // #8568 item 4: every session with rows here (operations or the ownership row) and how many operations it holds.
+    public IReadOnlyList<(string Session, int Ops)> HeldSessions() => Rows("SELECT session, sum(n) FROM (SELECT session, count(*) n FROM operations" +
+        " GROUP BY session UNION ALL SELECT session, 0 FROM sessions) GROUP BY session ORDER BY session", r => (r.GetString(0), r.GetInt32(1)));
+
+    // #8568 item 4 (the person's `inbox clear-ended`): deletes every operation of these sessions, live ones included, and their ownership rows,
+    // in the same bounded batches as GC. Only for sessions that have ended: nothing will deliver or acknowledge their mail again. Dedup stays
+    // (streams, windows, ahead), as after GC. Returns how many operations it deleted; fewer than held when maintenance is busy (run it again).
+    public int ClearSessions(IReadOnlyCollection<string> ended)
+    {
+        var total = 0;
+        foreach (var session in ended)
+        {
+            int deleted;
+            while ((deleted = DeleteBatch(() => Rows("SELECT id FROM operations WHERE session = $0 LIMIT $1", r => r.GetGuid(0), session, GcBatch))) > 0)
+            { total += deleted; Vacuum(); }
+            if (deleted < 0) { return total; }
+            using (new HostGate(host))
+            lock (gate) { if (disposed || !MaintenanceFree()) { return total; } Exec("DELETE FROM sessions WHERE session = $0", session); AfterCommit(); }
+        }
+        return total;
+    }
+
+    // One GC transaction over the operations select names; -1 when the store is disposed or maintenance is not free.
+    int DeleteBatch(Func<List<Guid>> select)
     {
         using (new HostGate(host))
         lock (gate)
         {
-            if (disposed || !MaintenanceFree()) { return 0; }
+            if (disposed || !MaintenanceFree()) { return -1; }
             using var t = Begin();
-            var ids = Rows(Due, r => r.GetGuid(0), Cutoff(), GcBatch);
+            var ids = select();
             if (ids.Count == 0) { return 0; }
             // One statement per table for the batch: outbox has no op index, so a per-operation delete would scan it once per operation.
             var set = string.Join(", ", ids.Select((_, i) => "$" + i));

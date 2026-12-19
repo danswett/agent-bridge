@@ -206,4 +206,26 @@ public sealed partial class InboxStoreTests
         Assert.Equal(0, s.Collect());
         Assert.Equal(after + InboxStore.MetaPerOp, s.Usage().Metadata); // repricing settles once
     }
+
+    // #8568 item 4: the person's clear-ended deletes an ended session's operations (live ones too, past one GC batch) and its ownership row, and
+    // leaves a live session and every stream's dedup alone.
+    [Fact]
+    public void Clearing_ended_sessions_deletes_their_rows_and_ownership_and_keeps_dedup_and_live_sessions()
+    {
+        using var s = Open();
+        var ended = Enumerable.Range(1, InboxStore.GcBatch + 2).Select(i => E(i, session: "s1")).ToList();
+        var live = E(ended.Count + 1, session: "s2");
+        Assert.All(ended.Append(live), e => Assert.Equal("ok", R(s, e)));
+        Assert.Null(s.Transition(ended[0].Fields.OperationId, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
+        Assert.Null(s.SetOwner("s1", InputOwner.Legacy, InputOwner.Inbox));
+        Assert.Null(s.SetOwner("s3", InputOwner.Legacy, InputOwner.Inbox));
+        Assert.Equal(new (string, int)[] { ("s1", ended.Count), ("s2", 1), ("s3", 0) }, s.HeldSessions());
+
+        Assert.Equal(ended.Count, s.ClearSessions(["s1", "s3"]));
+        Assert.Equal(new (string, int)[] { ("s2", 1) }, s.HeldSessions());
+        Assert.Equal(InputOwner.Legacy, s.OwnerOf("s1"));
+        Assert.Equal(InboxStore.MetaPerOp, s.Usage().Metadata);
+        Assert.Equal(S.Queued, s.Outcome(live.Fields.OperationId)!.Value.Receipt.State);
+        Assert.Equal("sequence-closed", R(s, ended[^1]));
+    }
 }

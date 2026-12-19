@@ -222,6 +222,30 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal(!accepted, flags.MessagingOn);
     }
 
+    // #8568 item 4: the person's own terminal (no desktop-shell parent, which PersonInvocation would need) may clear; nothing else may.
+    [Theory]
+    [InlineData("hostCli", true)]
+    [InlineData("agent", false)]
+    [InlineData("app", false)]
+    [InlineData("credential", false)]
+    [InlineData("remote", false)]
+    public async Task Clear_ended_is_only_for_the_uncredentialed_host_cli(string reason, bool accepted)
+    {
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!)], true);
+        var credentials = new AgentCredentials(profile, "machine");
+        var cleared = 0;
+        var kind = reason == "agent" ? CallerKind.Agent : reason == "app" ? CallerKind.App : CallerKind.HostCli;
+        var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(kind, "fixture")), credentials: credentials,
+            clearEnded: _ => { cleared++; return new object(); });
+        await using var local = PriorityChannel(ancestry);
+        if (reason == "credential") { credentials.Accept(local, credentials.Check(credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead), ancestry).Accepted!); }
+        IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+        var body = JsonSerializer.SerializeToElement(new { });
+        if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, HostInbox.ClearEndedOp, body))).Message); }
+        else { await handler(channel, HostInbox.ClearEndedOp, body); }
+        Assert.Equal(accepted ? 1 : 0, cleared);
+    }
+
     [DesktopPriorityFact]
     public async Task Priority_mutations_admit_the_uncredentialed_persons_desktop_cli()
     {

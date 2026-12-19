@@ -1,3 +1,4 @@
+using System.Text.Json;
 using AgentBridge.Inbox.Store;
 
 namespace AgentBridge.Host;
@@ -109,6 +110,34 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
             catch (Exception e) when (e is not ObjectDisposedException) { log?.Invoke($"inbox: sweep of another account's store failed ({e.GetType().Name}: {e.Message})"); }
         }
         if (acked > 0 || collected > 0) { log?.Invoke($"inbox: sweep acknowledged {acked} settled and collected {collected} retained operations"); }
+        Restuck(store);
+    }
+
+    // #8568 item 4, the person's `inbox clear-ended` (inbox.clear-ended): {} previews the signed-in store's sessions that have ended (live says
+    // which have not) with their operations; {apply: true, expect: N} clears them, only while the total is still the N the person previewed.
+    internal const string ClearEndedOp = "inbox.clear-ended";
+
+    internal object ClearEnded(JsonElement data, Func<string, bool> live)
+    {
+        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => p.Name is not ("apply" or "expect"))
+            || data.TryGetProperty("apply", out var a) && a.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || data.TryGetProperty("expect", out var e) && !e.TryGetInt32(out _))
+        { throw new ArgumentException("inbox.clear-ended takes {} to preview or {apply: true, expect: <ops previewed>}"); }
+        var store = Open(account()) ?? throw new InvalidOperationException("refused: no account is signed in, so there is no inbox store");
+        var ended = store.HeldSessions().Where(s => !live(s.Session)).ToList();
+        var ops = ended.Sum(s => s.Ops);
+        var list = ended.Select(s => new { session = s.Session, ops = s.Ops }).ToList();
+        if (!data.TryGetProperty("apply", out a) || !a.GetBoolean()) { return new { sessions = list, ops }; }
+        if (!data.TryGetProperty("expect", out e) || e.GetInt32() != ops)
+        { throw new InvalidOperationException("refused: the ended sessions' mail changed since the preview; preview again"); }
+        var cleared = store.ClearSessions([.. ended.Select(s => s.Session)]);
+        log?.Invoke($"inbox: the person cleared {cleared} of {ops} operations of {ended.Count} ended sessions");
+        Restuck(store);
+        return new { sessions = list, ops, cleared };
+    }
+
+    void Restuck(InboxStore? store)
+    {
         if (store is null) { Raise(ref stuck, null); return; }
         Raise(ref stuck, store.Headroom(0) is { } why
             ? $"Inbox store is stuck at its cap after GC ({why}): new mail and headless launches are refused until settled mail ages out"

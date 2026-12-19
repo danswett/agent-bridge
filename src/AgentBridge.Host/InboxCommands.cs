@@ -49,4 +49,42 @@ internal static class InboxCommands
             or InvalidOperationException)
         { error.WriteLine($"inbox unavailable: {e.GetType().Name}: {e.Message}"); return 6; }
     }
+
+    internal const string ClearEndedUsage = "agent-bridge-host inbox clear-ended [--profile <name>]";
+
+    // #8568 item 4: the person, at their own terminal, deletes the inbox rows of every session that has ended. Shows what it would clear,
+    // then clears only on a typed "yes" (input is null when stdin is redirected: refused, so a script or agent cannot pipe the yes in).
+    internal static async Task<int> ClearEndedAsync(IReadOnlyList<string> args, string root, Func<bool> refused, TextReader? input, TextWriter output,
+        TextWriter error, Func<LocalEndpoint, object, Task<JsonElement>>? call = null)
+    {
+        if (refused()) { return 4; }
+        if (args.Count is not (2 or 4) || args[0] != "inbox" || args[1] != "clear-ended" || args.Count == 4 && (args[2] != "--profile" || !Identity.IsValidProfile(args[3])))
+        { error.WriteLine("usage: " + ClearEndedUsage); return 2; }
+        if (input is null) { error.WriteLine("refused: clear-ended needs the person at an interactive terminal to type yes"); return 4; }
+        var endpoint = LocalEndpoint.For(Path.Combine(root, args.Count == 4 ? args[3] : "default"));
+        call ??= async (at, data) =>
+        {
+            await using var channel = await LocalClient.ConnectAsync(at);
+            await channel.HelloAsync();
+            return await channel.CallAsync(HostInbox.ClearEndedOp, data);
+        };
+        try
+        {
+            var preview = await call(endpoint, new { });
+            var ops = preview.GetProperty("ops").GetInt32();
+            var sessions = preview.GetProperty("sessions").EnumerateArray().ToList();
+            if (sessions.Count == 0) { output.WriteLine("No ended session has inbox rows; nothing to clear."); return 0; }
+            output.WriteLine($"{sessions.Count} ended session(s) hold {ops} inbox operation(s):");
+            foreach (var s in sessions) { output.WriteLine($"  {s.GetProperty("session").GetString()}  {s.GetProperty("ops").GetInt32()}"); }
+            output.Write("Their mail will never be delivered. Type yes to delete it: ");
+            if (input.ReadLine()?.Trim() != "yes") { output.WriteLine("Nothing cleared."); return 0; }
+            var done = await call(endpoint, new { apply = true, expect = ops });
+            var cleared = done.GetProperty("cleared").GetInt32();
+            output.WriteLine(cleared == ops ? $"Cleared {cleared} operation(s)." : $"Cleared {cleared} of {ops} operation(s); the store was busy, run it again.");
+            return 0;
+        }
+        catch (LocalRefusedException e) { error.WriteLine($"refused: {e.Message}"); return 4; }
+        catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or InvalidOperationException or KeyNotFoundException)
+        { error.WriteLine($"inbox unavailable: {e.GetType().Name}: {e.Message}"); return 6; }
+    }
 }
