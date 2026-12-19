@@ -281,4 +281,31 @@ public sealed class CrashFramesTests : IDisposable
         Assert.Equal(tags.Order(), CrashPage.Tags.Order());
         Assert.Contains("which page the app was showing", File.ReadAllText(Path.Combine(app, "SettingsView.xaml")), StringComparison.Ordinal);
     }
+
+    // #7529: each HOME reset followed one survived cycle and the recovery's queued move to the first start's size, which
+    // re-laid out a long conversation inside a queued callback, where a second cycle fail-fasts.
+    [Fact]
+    public void A_layout_cycle_never_moves_resizes_or_restores_the_window()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(dir!.FullName, "AgentBridge.slnx"))) { dir = dir.Parent; }
+        var methods = Directory.GetFiles(Path.Combine(dir.FullName, "src", "AgentBridge.App"), "MainWindow*.cs")
+            .SelectMany(f => Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(File.ReadAllText(f)).GetRoot().DescendantNodes()
+                .OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>())
+            .ToLookup(m => m.Identifier.ValueText);
+        var reached = new HashSet<string>();
+        var pending = new Stack<string>(["LayoutCycled"]);
+        while (pending.TryPop(out var name))
+        {
+            if (!reached.Add(name)) { continue; }
+            // Every name, not just invocations: a method group handed to the dispatcher and `presenter?.Restore()` count too.
+            foreach (var used in methods[name].SelectMany(m => m.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.SimpleNameSyntax>()))
+            {
+                var called = used.Identifier.ValueText;
+                if (methods.Contains(called) || called is "MoveAndResize" or "Move" or "Resize" or "Restore" or "Maximize") { pending.Push(called); }
+            }
+        }
+        Assert.Contains("RelayoutAfterCycle", reached);
+        Assert.DoesNotContain(reached, n => n is "Place" or "MoveAndResize" or "Move" or "Resize" or "Restore" or "Maximize");
+    }
 }

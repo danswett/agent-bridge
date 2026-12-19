@@ -195,8 +195,8 @@ If the previous run still ended in a layout cycle, startup sets `<profile>-windo
 `-panes.json` aside as `*.layout-reset` before loading them and logs the reset, so saved layout cannot crash every start (#3782).
 A cycle is either code (`0x802B0014`, or `0x88000FA8` from a queued callback's layout pass), and the run marker keeps
 that a cycle was seen even when a later error replaces its recorded crash, so a run that dies afterwards, in another
-exception or a CoreMessaging fail-fast, still resets the next start. The first cycle in a run also places the window
-at the first start's size on its display, once, from a low-priority callback (the owner's desktop P0, Dec 14).
+exception or a CoreMessaging fail-fast, still resets the next start. A cycle never moves, resizes or restores the window during the run: that fallback
+resized a maximised window from a queued callback, re-laying out a long conversation where a second cycle fail-fasts (#7529).
 The first three cycles of a run also ask, from one low-priority callback, for the whole window to be measured and arranged again: a
 cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529); never more, so a cycle that recurs cannot keep handing the guard new passes to fail in.
 An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
@@ -210,7 +210,7 @@ leaving while the reply box had focus raised a cycle in an unguarded callback, w
 process. The guard writes each exception to `crash.log` and survives at most three
 in ten seconds, counted apart from `App.UnhandledException`'s allowance; past that, or in the self-test, the exception
 leaves the callback as before. `app.log` says `UI callback exception survived` with the type and HRESULT only, and a
-survived layout cycle gets the window's one fallback to its first start's size, as one `App.UnhandledException` sees does.
+survived layout cycle gets the same queued relayout as one `App.UnhandledException` sees.
 
 Flowing labels and button rows measure children only during measure, never during
 arrange. Wrapped text can desire less width than it was offered; measuring it again

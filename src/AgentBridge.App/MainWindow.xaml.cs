@@ -590,29 +590,11 @@ public sealed partial class MainWindow : Window
         if (p.PreferredMinimumHeight != h) { p.PreferredMinimumHeight = h; }
     }
 
-    // A layout cycle in this run (HOME P0, Dec 14): a saved place and size drove one at every start, leaving the window
-    // blank. Once a run, the window goes to the first start's place and size on the display it opens on, which LayoutReset
-    // also gives the next start. Queued, never inside the failed layout pass.
-    bool placedAfterCycle;
-
-    internal void LayoutCycled()
-    {
-        RelayoutAfterCycle();
-        if (placedAfterCycle || placementFile is null) { return; }
-        placedAfterCycle = true;
-        DispatcherQueue.TryEnqueueGuarded(DispatcherQueuePriority.Low, () =>
-        {
-            // Never shown or restored for this: a hidden or minimised window waits for a later cycle.
-            if (!AppWindow.IsVisible || AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized })
-            {
-                placedAfterCycle = false;
-                return;
-            }
-            if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Maximized } p) { p.Restore(activateWindow: false); }
-            Place(null);
-            AppLog.Write("layout cycle: the window was placed at its first start's size");
-        });
-    }
+    // A layout cycle in this run. The window stays where the person put it (#7529): moving it to the first start's size
+    // here restored a maximised window and resized it from a queued callback, which re-laid out a long conversation inside
+    // that callback, where a second cycle fail-fasts past every guard (HOME, Dec 12-18: each reset followed one survived
+    // cycle and this move). A saved place that cycles at every start is LayoutReset's, at the next start.
+    internal void LayoutCycled() => RelayoutAfterCycle();
 
     void Place() => Place(WindowPlacement.Load(placementFile));
 
