@@ -703,7 +703,7 @@ async Task<int> ServeAsync(HostHandover handover)
             : $"{count} Copilot sessions could not be resumed after the app update. Resume them from Launch.", silent: false);
     };
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
-        () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
+        () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt, WatchRule.Finished } },
         (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token);
     // What a reboot or a crash took (#780, docs/host-launch.md): the sessions live now, written down
     // as they change, and those an earlier run saw that died with it, restored idle through the

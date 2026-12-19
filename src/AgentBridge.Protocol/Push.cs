@@ -186,8 +186,8 @@ public static class PushNotice
     // To a machine and no session (the restore notice, #780). The subscribed URL may already route
     // somewhere (installed from a session's page): its host, session and question are replaced, never
     // appended to, which left a second host and a session or question the notice never meant.
-    // Anything else in the query stays.
-    public static string NavigateMachine(string app, string machine)
+    // Other query parameters stay unless view routing must also be cleared for a session link.
+    public static string NavigateMachine(string app, string machine, bool clearViewRouting = false)
     {
         var hash = app.IndexOf('#');
         if (hash >= 0) { app = app[..hash]; }
@@ -199,7 +199,8 @@ public static class PushNotice
             {
                 var eq = part.IndexOf('=');
                 var key = Uri.UnescapeDataString(eq >= 0 ? part[..eq] : part);
-                if (key is not ("host" or "session" or "question")) { kept.Add(part); }
+                if (key is not ("host" or "session" or "question")
+                    && !(clearViewRouting && key is "needsyou" or "signin")) { kept.Add(part); }
             }
             app = app[..mark];
         }

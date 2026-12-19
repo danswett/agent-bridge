@@ -196,6 +196,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         // delegate's question while the main agent stayed idle ends no turn of its.
         public string? MainKey;
         public bool MainRunning;
+        // Clearing attention does not revive watch offers from the failed idle episode.
+        public DateTimeOffset? FailedWatchEpisode;
         public readonly HashSet<string> Notified = new(StringComparer.Ordinal);
         public readonly Queue<string> NotifiedOrder = new();
         // #913 rule 5: when this needsYou episode's reminder is due, and the devices (with the grant
@@ -374,7 +376,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                     Device = sub.Device,
                     Session = WatchKey,
                     Kind = NoticeKind.Question,
-                    Plain = WatchMessage(sub, title, body, now),
+                    Plain = WatchMessage(sub, title, body, now, notices),
                     Watch = notices?.ToArray(),
                     Ttl = (int)options.QuestionTtl.TotalSeconds,
                     Urgency = "high",
@@ -388,13 +390,15 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         Signal();
     }
 
-    byte[] WatchMessage(PushSubscriber sub, string title, string body, DateTimeOffset at) => PushNotice.Serialize(PushNotice.Fit(new PushMessage
+    byte[] WatchMessage(PushSubscriber sub, string title, string body, DateTimeOffset at, IReadOnlyList<WatchNotice>? notices) => PushNotice.Serialize(PushNotice.Fit(new PushMessage
     {
         Notification = new PushNotification
         {
             Title = title,
             Body = body,
-            Navigate = PushNotice.NavigateNeedsYou(sub.App, machine.Id),
+            Navigate = notices?.FirstOrDefault(n => n.Rule == WatchRule.Finished) is { } finished
+                ? PushNotice.NavigateMachine(sub.App, machine.Id, clearViewRouting: true) + $"&session={Uri.EscapeDataString(finished.Session)}"
+                : PushNotice.NavigateNeedsYou(sub.App, machine.Id),
             Tag = PushNotice.Tag(machine.Id, WatchKey),
             Data = new PushNoticeData { Kind = NoticeKind.Question, Machine = machine.Id, Session = "", Class = NotificationClass.NeedsYou, At = at },
         },
@@ -402,12 +406,18 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
 
     bool RefreshWatch(Outgoing outgoing, PushSubscriber sub)
     {
-        if (outgoing.Watch is not { } notices) { return true; } // The separate "watch stopped" notice has no prompt episode.
-        var current = source.Held is null ? notices.Where(n => source.Get(n.Session) is { Status: SessionStatus.Waiting } s
-            && s.StatusSince == n.Since && s.Question?.Id == n.Question).ToArray() : [];
+        if (outgoing.Watch is not { } notices) { return true; } // The separate "watch stopped" notice has no session episode.
+        var current = source.Held is null ? notices.Where(n => source.Get(n.Session) is { } s
+            && s.StatusSince == n.Since && (n.Rule switch
+            {
+                WatchRule.Prompt => s.Status == SessionStatus.Waiting && s.Question?.Id == n.Question,
+                WatchRule.Finished => s.Status == SessionStatus.Idle && s.Question is null && !Failed(s)
+                    && sessions.GetValueOrDefault(s.Id)?.FailedWatchEpisode != n.Since,
+                _ => false,
+            })).ToArray() : [];
         if (WatchDigest.Compose(current, WatchDigest.SessionLabel) is not { } digest) { return false; }
         outgoing.Watch = current;
-        outgoing.Plain = WatchMessage(sub, digest.Title, digest.Body, outgoing.Created);
+        outgoing.Plain = WatchMessage(sub, digest.Title, digest.Body, outgoing.Created, current);
         return true;
     }
 
@@ -628,6 +638,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         // pending can return early, and every one is checked again as it is made and sent.
         if (Failed(s))
         {
+            t.FailedWatchEpisode = s.StatusSince;
             if (t.Due is { Kind: NoticeKind.Finished }) { t.Due = null; }
             outbox.RemoveAll(o => o.Session == s.Id && o.Kind == NoticeKind.Finished);
             Unreplaced(t, now);
