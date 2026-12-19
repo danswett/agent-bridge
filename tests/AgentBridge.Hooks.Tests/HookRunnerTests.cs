@@ -437,6 +437,46 @@ public sealed class HookRunnerTests : IDisposable
             Directory.GetFiles(SpoolContract.FailureDirectory(Runtime)).Order(StringComparer.Ordinal));
     }
 
+    // #5847: a note past its age gives its slot to a new failure, and a failure that could leave none is still logged.
+    [Fact]
+    public void An_expired_note_frees_its_slot_and_a_dropped_note_is_logged()
+    {
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        var env = new HookEnvironment
+        {
+            ExecutableDirectory = Bin,
+            Now = () => _now,
+            Version = "9.9.9",
+            Ancestors = () => throw new InvalidOperationException("boom"),
+        };
+        Heartbeat(TimeSpan.Zero);
+        for (var i = 0; i < SpoolContract.MaxFailures + 1; i++) { Invoke("{}", env, "claude", "stop"); }
+        Assert.Equal(["failed|failure note dropped"],
+            Log().Where(l => l.GetProperty("path").GetString() == "failed").Select(l => $"{l.GetProperty("path").GetString()}|{(l.TryGetProperty("reason", out var r) ? r.GetString() : "")}"));
+
+        File.SetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 1), (_now - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 7));
+        Assert.Equal(SpoolContract.MaxFailures, Directory.GetFiles(folder).Length);
+        Assert.Equal(_now.UtcDateTime, File.GetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 1)));
+        Assert.False(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 8));
+    }
+
+    [Fact]
+    public void An_expired_note_that_cannot_be_deleted_does_not_stop_a_free_slot()
+    {
+        // Only Windows refuses to delete a file held open without delete sharing.
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 1));
+        File.SetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 0), (_now - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        using (new FileStream(SpoolContract.FailureSlot(folder, 0), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 2));
+        }
+        Assert.True(File.Exists(SpoolContract.FailureSlot(folder, 1)));
+        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+    }
+
     [Theory]
     [InlineData("""{"v":1,"version":"1.2.3","type":"System.Exception","message":"x"}""")]
     [InlineData("""{"v":2,"version":"1.2.3","type":"System.Exception"}""")]
