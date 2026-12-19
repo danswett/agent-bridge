@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
@@ -45,7 +46,7 @@ public sealed class RoleSeatLaunchHookTests
         if (mode == "unseated") { seats.Answer = () => ("held", 0); }
         var key = Guid.NewGuid();
         var request = new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", FleetName = "w", SeatRole = "lane-native", SeatClass = "builder" };
-        var hook = new RoleSeatLaunchHook(launcher, seats.ClaimAsync, l => { lock (log) { log.Add(l); } });
+        var hook = new RoleSeatLaunchHook(launcher, seats.ClaimAsync, l => { lock (log) { log.Add(l); } }, _ => Task.CompletedTask);
         var result = await hook.Wrap((_, _, start) => start())(request, "agent:x", () => Task.FromResult(mode switch
         {
             "late" or "follow-ended" => new LaunchResult(LaunchOutcome.Unconfirmed) { Session = Session },
@@ -58,7 +59,9 @@ public sealed class RoleSeatLaunchHookTests
         if (mode == "follow-ended") { launcher.EndFollowing(key); }
         launcher.Register(key, Session);   // a second (or late) registration claims nothing more
         if (mode is "failed" or "follow-ended") { Assert.Empty(seats.Claims); return; }
-        var only = Assert.Single(seats.Claims);
+        // An unavailable claim is retried (it may have committed), always with the one activation.
+        var only = mode == "unavailable" ? seats.Claims[^1] : Assert.Single(seats.Claims);
+        if (mode == "unavailable") { Assert.Equal(12, seats.Claims.Count); Assert.Single(seats.Claims.Distinct()); }
         Assert.Equal(("lane-native", "builder", Session), (only.Role, only.Class, only.Session));
         // A canonical v4 activation id of its own, never the (possibly derived) launch key.
         Assert.True(Guid.TryParseExact(only.Activation, "D", out var activation) && activation.Version == 4 && activation != key);
@@ -67,6 +70,88 @@ public sealed class RoleSeatLaunchHookTests
             Assert.Single(log, l => l.StartsWith("role seat: role=lane-native session=77777777", StringComparison.Ordinal)
                 && l.Contains(mode switch { "unseated" => "not claimed (held)", "unavailable" => "not claimed (unavailable", _ => "claimed epoch=1" }, StringComparison.Ordinal));
         }
+    }
+
+    // The relay refuses "not-allowed" until the host's registry publishes the session, so the hook retries; it gives up unseated.
+    [Theory]
+    [InlineData(3, "claimed epoch=1", 3)]
+    [InlineData(99, "not claimed (not-allowed)", 12)]
+    public async Task A_claim_refused_until_the_session_is_published_is_retried(int refusals, string logged, int claims)
+    {
+        var (launcher, seats, log, waits) = (new Launcher(), new Seats(), new List<string>(), new List<TimeSpan>());
+        var answered = 0;
+        seats.Answer = () => ++answered < refusals ? ("not-allowed", 0) : (null, 1);
+        var key = Guid.NewGuid();
+        var hook = new RoleSeatLaunchHook(launcher, seats.ClaimAsync, log.Add, wait => { waits.Add(wait); return Task.CompletedTask; });
+        var result = await hook.Wrap((_, _, start) => start())(
+            new LaunchRequest { Request = key.ToString("D"), FleetName = "w", SeatRole = "sre", SeatClass = "lead" }, "agent:x",
+            () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        Assert.Equal(claims, seats.Claims.Count);
+        Assert.All(waits, w => Assert.Equal(RoleSeatLaunchHook.RetryEvery, w));
+        Assert.Single(seats.Claims.Select(c => c.Activation).Distinct());
+        Assert.Contains(logged, Assert.Single(log), StringComparison.Ordinal);
+    }
+
+    // Succession (roster-seats-phase1.md): the seat a session took here is ended once that exact process ends, and resent until
+    // the relay confirms; a refused claim, or a session with no exact process, never sends an end.
+    [Theory]
+    [InlineData("confirmed", null, 1)]
+    [InlineData("resent", null, 3)]
+    [InlineData("already-gone", "stale", 1)]
+    [InlineData("unseated", null, 0)]
+    [InlineData("no-process", null, 0)]
+    [InlineData("exits-while-claiming", null, 1)]
+    public async Task A_claimed_seat_is_ended_when_its_exact_process_ends_and_resent_until_confirmed(string mode, string? last, int ends)
+    {
+        var (launcher, seats, log, waits) = (new Launcher(), new Seats(), new List<string>(), new List<TimeSpan>());
+        if (mode == "unseated") { seats.Answer = () => ("held", 0); }
+        var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
+        var checks = 0;
+        var ended = new List<(string Role, string Session)>();
+        var answers = mode == "resent" ? new Queue<string?>(["unavailable", "not-allowed", last]) : new Queue<string?>([last]);
+        var done = new TaskCompletionSource();
+        var hook = new RoleSeatLaunchHook(launcher, seats.ClaimAsync, l => { lock (log) { log.Add(l); } if (l.Contains("seat ended", StringComparison.Ordinal) || l.Contains("no exact process", StringComparison.Ordinal)) { done.TrySetResult(); } },
+            wait => { lock (waits) { waits.Add(wait); } return Task.CompletedTask; },
+            end: (role, session, _, _) => { ended.Add((role, session)); return Task.FromResult(answers.Dequeue()); },
+            // exits-while-claiming: the session's process is gone from lookup once the claim is under way, yet its end is still reported.
+            processOf: id => mode == "no-process" || id != Session || (mode == "exits-while-claiming" && seats.Claims.Count > 0) ? null : bound,
+            processEnded: p => { Assert.Equal(bound, p); return ++checks >= 3; });
+        var key = Guid.NewGuid();
+        await hook.Wrap((_, _, start) => start())(new LaunchRequest { Request = key.ToString("D"), FleetName = "w", SeatRole = "sre", SeatClass = "lead" }, "agent:x",
+            () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
+        if (mode != "unseated") { await done.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
+        Assert.Equal(ends, ended.Count);
+        Assert.All(ended, e => Assert.Equal(("sre", Session), e));
+        if (ends == 0) { return; }
+        lock (waits) { Assert.Equal(2, waits.Count(w => w == RoleSeatLaunchHook.WatchEvery)); Assert.Equal(ends - 1, waits.Count(w => w == RoleSeatLaunchHook.RetryEvery)); }
+        lock (log) { Assert.Single(log, l => l.Contains($"seat ended ({last ?? "confirmed"})", StringComparison.Ordinal)); }
+    }
+
+    // A claim whose reply is lost ("unavailable") may have committed: it is retried with the same activation (the client adopts a
+    // committed claim), and if it never settles the exact process is still watched, its end bound to that activation.
+    [Theory]
+    [InlineData(2, "claimed epoch=1", "unavailable")]
+    [InlineData(99, "not claimed (unavailable)", "unavailable")]
+    [InlineData(99, "not claimed (unknown)", "unknown")]
+    public async Task A_claim_with_a_lost_reply_is_retried_and_its_exit_still_ends_the_seat(int lost, string logged, string refusal)
+    {
+        var (launcher, seats, log) = (new Launcher(), new Seats(), new List<string>());
+        var answered = 0;
+        seats.Answer = () => ++answered <= lost ? (refusal, 0) : (null, 1);
+        var ended = new List<string>();
+        var done = new TaskCompletionSource();
+        var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
+        var hook = new RoleSeatLaunchHook(launcher, seats.ClaimAsync, l => { lock (log) { log.Add(l); } if (l.Contains("seat ended", StringComparison.Ordinal)) { done.TrySetResult(); } },
+            _ => Task.CompletedTask, end: (_, _, activation, _) => { ended.Add(activation); return Task.FromResult<string?>(null); },
+            processOf: _ => bound, processEnded: _ => true);
+        await hook.Wrap((_, _, start) => start())(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), FleetName = "w", SeatRole = "sre", SeatClass = "lead" }, "agent:x",
+            () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
+        await done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(Math.Min(lost + 1, 12), seats.Claims.Count);
+        var activation = Assert.Single(seats.Claims.Select(c => c.Activation).Distinct());
+        Assert.Equal([activation], ended);
+        lock (log) { Assert.Single(log, l => l.Contains(logged, StringComparison.Ordinal)); }
     }
 
     [Fact]
@@ -79,6 +164,39 @@ public sealed class RoleSeatLaunchHookTests
             () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
         launcher.Register(key, Session);
         Assert.Empty(seats.Claims);
+    }
+
+    // Known limit (Eng R7b, #8224 finding 4986689045; persistence is a follow-up): bindings and exit watches live only in memory.
+    // A restarted host fails safe: it never claims again or sends seat-end for a session it did not watch, even once that process
+    // has ended, so the lapsed seat stays pending (routes to no one) until a person vacates it. No stop proof is ever invented.
+    [Fact]
+    public async Task A_restarted_host_never_reports_an_end_for_a_seat_it_no_longer_watches()
+    {
+        var seats = new Seats();
+        var ends = 0;
+        var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
+        var exited = false;
+        var key = Guid.NewGuid();
+        var before = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, _ => { }, _ => new TaskCompletionSource().Task,
+            end: (_, _, _, _) => { Interlocked.Increment(ref ends); return Task.FromResult<string?>(null); },
+            processOf: _ => bound, processEnded: _ => exited);
+        await before.Wrap((_, _, start) => start())(
+            new LaunchRequest { Request = key.ToString("D"), FleetName = "w", SeatRole = "engineering", SeatClass = "engineering" }, "agent:x",
+            () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
+        Assert.Single(seats.Claims);
+
+        // The host restarts: a new hook, the old one's watch gone with its process. The session then exits and is seen again.
+        var launcher = new Launcher();
+        var after = new RoleSeatLaunchHook(launcher, seats.ClaimAsync, _ => { }, _ => Task.CompletedTask,
+            end: (_, _, _, _) => { Interlocked.Increment(ref ends); return Task.FromResult<string?>(null); },
+            processOf: _ => bound, processEnded: _ => exited);
+        exited = true;
+        launcher.Register(key, Session);
+        launcher.Register(Guid.NewGuid(), Session);
+        await Task.Yield();
+        Assert.Single(seats.Claims);
+        Assert.Equal(0, Volatile.Read(ref ends));
+        GC.KeepAlive((before, after));
     }
 
     // The wire: seatRole is a role name and needs its catalog kind (displayRole); absent, the input binds exactly as before.

@@ -170,7 +170,18 @@ is one of the options, whose effort and context then apply), effort, context and
 class's, an unknown class or an unavailable catalog refuses `bad-argument` (CLI exit 2, the
 problem on stderr; an MCP tool error) with no host call. A stated effort or context fills a field
 the class leaves unset. The class is not sent: it is not the worker `role` (`launch.workerMcp`),
-not `coordinatorRole`, records no launch role and grants nothing; admission above is unchanged.
+not `coordinatorRole` and grants nothing; admission above is unchanged. Owner S54 (Dec 15)
+supersedes "records no launch role" for the lead classes `quality`, `engineering`, `sre`,
+`product` and `chief`: such a launch on this host (MCP, or CLI without `--target`) sends `seatRole`
+(the class name) and the host claims that role seat once the session registers
+(`RoleSeatLaunchHook`), so a role send reaches it as the current holder. A refused or unavailable
+claim is logged and the session runs unseated; the launch never fails for it. Once claimed, the host watches that
+session's exact process (pid and start time) and, when it ends, sends `seat-end` (resent until the relay confirms), the stop
+proof a successor waits for ([roster-seats-phase1.md](roster-seats-phase1.md#succession)); leaving discovery proves nothing.
+Known limit: the claim's binding and this exit watch live only in the host's memory. A host restart while the session runs
+loses both, so the lease lapses within 60 seconds into a pending binding that routes to no one, and because the restarted
+host never reports an end it did not watch, a successor waits for a person's `seat-vacate`. Persisting the binding and
+restoring renewal and the exit watch at startup is tracked in #8601.
 `--role` cannot be combined with `--json`. Handover limits are not applied here. The class's
 `brief` (#6071, N9) is the launched session's prompt, followed by a blank line and the caller's own
 prompt when one is given; together they must fit the prompt limit, or the launch refuses the same
