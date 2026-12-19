@@ -118,7 +118,9 @@ ASCII line typed under the usual fences, followed by `inbox read`. The gate is t
    the fleet (#5943 rollout check, #5865 activation). **Claude done (Chief S54):** a Claude Code
    incarnation whose reader is proven (MCP `inbox-reader v1` or an `inbox read`) is mailboxed and
    rung under the composer's agents rules, its keys behind its reply fence (launch, guard, the
-   running Claude process). An unproven one gets no probe and stays typed. Codex is still typed.
+   running Claude process). An unproven one is probed like Copilot (#8536; its agent mail is held,
+   never typed, until a read proves it). A probe left in a Claude box can only be resubmitted, never
+   cleared, because the Claude composer has no own-text clear. Codex is still typed.
 4. **Launch prompt.** The fleet launch text that asks the agent to run `inbox read` once (#5942)
    gains the Claude and Codex launch paths.
 5. **Doorbell key.** On a working Claude the doorbell is typed and queued by Claude like any
