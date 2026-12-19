@@ -89,4 +89,42 @@ public sealed class SupervisorModeTests : IDisposable
         await stop.CancelAsync();
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
     }
+
+    [Fact]
+    public async Task It_starts_stops_and_restarts_a_profiles_host_one_at_a_time_and_nothing_it_does_not_know()
+    {
+        Own();
+        Directory.CreateDirectory(Path.Combine(Profiles, "work"));
+        var done = new List<(string Op, string Profile)>();
+        var busy = 0;
+        async Task Hosts(string op, string profile, CancellationToken ct)
+        {
+            Assert.Equal(1, Interlocked.Increment(ref busy));
+            await Task.Delay(50, ct);
+            lock (done) { done.Add((op, profile)); }
+            Interlocked.Decrement(ref busy);
+        }
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var serving = SupervisorMode.RunAsync(Root, Profiles, m => { lock (logged) { logged.Add(m); } }, stop.Token, Hosts, (_, _) => null);
+        await using (var client = await LocalClient.ConnectAsync(SupervisorContract.Endpoint(Root), TimeSpan.FromSeconds(10)))
+        {
+            await Task.WhenAll(
+                client.CallAsync(SupervisorContract.HostStart, new { profile = "work" }),
+                client.CallAsync(SupervisorContract.HostStop, new { profile = "work" }));
+            Assert.NotNull(SupervisorContract.ReadStatus(await client.CallAsync(SupervisorContract.HostRestart, new { profile = "work" })));
+            Assert.Equal(3, done.Count);
+            Assert.Equal((SupervisorContract.HostRestart, "work"), done[2]);
+            Assert.All(done, d => Assert.Equal("work", d.Profile));
+
+            foreach (var data in new object?[] { new { profile = "nobody" }, new { profile = "not a profile!" }, new { profile = 7 }, null })
+            {
+                await Assert.ThrowsAnyAsync<Exception>(() => client.CallAsync(SupervisorContract.HostStart, data));
+            }
+            var later = await Assert.ThrowsAnyAsync<Exception>(() => client.CallAsync(SupervisorContract.WhenSet, new { when = "now" }));
+            Assert.Contains("not handled", later.Message, StringComparison.Ordinal);
+            Assert.Equal(3, done.Count);
+        }
+        await stop.CancelAsync();
+        Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
 }

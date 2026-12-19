@@ -52,6 +52,12 @@ Each refusal is an error reply whose text is for a person.
 v1 supervisors answer the control ops with "not handled by this supervisor yet", once the caller
 check has passed, until the slice that handles each op lands (#8401 S3-S5).
 
+The host ops are handled from S3. The supervisor runs them one at a time through the same host
+manager the app uses, so each profile's serve launcher keeps its own restart loop. A profile must
+be a valid name with a folder on the machine. While `update-owner.json` names the supervisor, a
+host takes the root's `agent-bridge-hostw.exe` as its app. It still turns that process away when an
+agent is above it, and it turns it away whenever its ancestry can't be read in full.
+
 ## Snapshot
 
 ```json

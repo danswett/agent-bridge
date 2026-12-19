@@ -1071,7 +1071,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var inspector = new SystemProcessInspector();
     var callers = new CallerGuard(() => KnownAgents.Of(source, launcher, inspector), OperatingSystem.IsWindows() ? Path.Combine(AppContext.BaseDirectory, CallerGuard.AppExecutable) : null,
         hostImage: OperatingSystem.IsWindows() ? Environment.ProcessPath : null,
-        activeApp: OperatingSystem.IsWindows() ? () => SlotLayout.ActiveEntry(AppContext.BaseDirectory, CallerGuard.AppExecutable) : null);
+        activeApp: OperatingSystem.IsWindows() ? () => SlotLayout.ActiveEntry(AppContext.BaseDirectory, CallerGuard.AppExecutable) : null,
+        supervisor: OperatingSystem.IsWindows() ? () => AgentBridge.Local.Supervisor.SupervisorContract.Image(AppContext.BaseDirectory) : null);
     // On a machine migrated from agent-ha-bridge, the hooks hand their events to this host
     // (docs/host-hooks.md). Its notices are there for the Home Assistant connector to subscribe to.
     // Migrated agents run a copy of the hook beside this host; an app update brings a new one.

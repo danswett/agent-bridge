@@ -48,11 +48,7 @@ public static class SlotLayout
     {
         try
         {
-            payload = Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload));
-            var parent = Path.GetDirectoryName(payload);
-            var root = string.Equals(Path.GetFileName(payload), "current", StringComparison.OrdinalIgnoreCase) ? parent
-                : parent is not null && string.Equals(Path.GetFileName(parent), "slots", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(parent) : null;
-            if (root is null || !File.Exists(Path.Combine(root, "Update.exe"))) { return null; }
+            if (Root(payload) is not { } root) { return null; }
             var pointer = Path.Combine(root, "active-slot.json");
             NoLinks(pointer);
             using var file = new FileStream(pointer, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
@@ -71,6 +67,16 @@ public static class SlotLayout
             return File.Exists(executable) ? executable : null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException or InvalidOperationException) { return null; }
+    }
+
+    // The installation a payload folder (root\current or root\slots\<name>) belongs to; null for any other folder.
+    public static string? Root(string payload)
+    {
+        payload = Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload));
+        var parent = Path.GetDirectoryName(payload);
+        var root = string.Equals(Path.GetFileName(payload), "current", StringComparison.OrdinalIgnoreCase) ? parent
+            : parent is not null && string.Equals(Path.GetFileName(parent), "slots", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(parent) : null;
+        return root is not null && File.Exists(Path.Combine(root, "Update.exe")) ? root : null;
     }
 
     static void NoLinks(string path)

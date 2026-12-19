@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AgentBridge.Local;
 using AgentBridge.Local.Supervisor;
+using AgentBridge.Local.Updates;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -53,6 +54,29 @@ public class SupervisorContractTests
     [InlineData("""{"v":1,"hosts":7}""")]
     public void A_status_without_a_version_or_with_a_wrong_shape_is_none(string json) =>
         Assert.Null(SupervisorContract.ReadStatus(JsonDocument.Parse(json).RootElement));
+
+    [Fact]
+    public void A_hosts_supervisor_is_its_roots_stable_launcher_and_only_while_the_root_names_it()
+    {
+        var root = Directory.CreateTempSubdirectory("ab-sup-img-").FullName;
+        try
+        {
+            var current = Directory.CreateDirectory(Path.Combine(root, "current")).FullName;
+            var slot = Directory.CreateDirectory(Path.Combine(root, "slots", "0.1.2-ab")).FullName;
+            File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+            File.WriteAllText(Path.Combine(root, UpdateOwner.FileName), """{"Owner":"app"}""");
+            Assert.Null(SupervisorContract.Image(current));
+
+            File.WriteAllText(Path.Combine(root, UpdateOwner.FileName), """{"Owner":"supervisor"}""");
+            var expected = Path.Combine(root, SupervisorContract.Launcher);
+            Assert.Equal(expected, SupervisorContract.Image(current));
+            Assert.Equal(expected, SupervisorContract.Image(slot));
+            Assert.Null(SupervisorContract.Image(root));
+            File.Delete(Path.Combine(root, "Update.exe"));
+            Assert.Null(SupervisorContract.Image(current));
+        }
+        finally { Directory.Delete(root, true); }
+    }
 
     static PipePeer Peer(params string[] images) =>
         new(10, "S-1-5-21-1", false, "x") { Ancestry = new([.. images.Select((image, i) => new PeerProcess(10 + i, null, image))], Complete: true) };

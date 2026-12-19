@@ -191,6 +191,22 @@ public sealed class CallerGuardTests
     }
 
     [Fact]
+    public void While_the_root_names_the_supervisor_its_launcher_manages_the_host_as_the_app_does()
+    {
+        const string Supervisor = @"C:\Users\me\AppData\Local\AgentBridge\agent-bridge-hostw.exe";
+        string? named = Supervisor;
+        var guard = new CallerGuard(() => [], App, supervisor: () => named);
+        PeerProcess[] logon = [P(4, @"C:\Windows\System32\svchost.exe")];
+
+        Assert.Equal(new Caller(CallerKind.App, "the supervisor (pid 10)"), guard.Classify([P(10, Supervisor, 5), .. logon]));
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-hostw.exe", 5), .. logon]).Kind);
+        Assert.Equal(CallerKind.Agent, guard.Classify([P(10, Supervisor, 5), P(8, @"C:\Users\me\.local\bin\claude.exe")]).Kind);
+        Assert.Equal(CallerKind.Other, guard.Classify(new ProcessAncestry([P(10, Supervisor, 5)], Complete: false)).Kind);
+        named = null;
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, Supervisor, 5), .. logon]).Kind);
+    }
+
+    [Fact]
     public void The_active_entry_is_the_app_of_the_slot_the_pointer_names_from_either_payload()
     {
         var root = Directory.CreateTempSubdirectory("ab-slot-").FullName;

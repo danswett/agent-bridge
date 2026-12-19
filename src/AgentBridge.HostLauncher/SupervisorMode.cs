@@ -10,8 +10,9 @@ using AgentBridge.Transport;
 namespace AgentBridge.HostLauncher;
 
 // agent-bridge-hostw supervise (#8401 S2): the one process per user and root that will own updates and the hosts
-// (docs/protocol/v1-supervisor.md). Here it answers status and watch, and checks who asks for control. It starts,
-// stops and rewrites nothing, and until the root's update-owner.json names the supervisor it does not even listen:
+// (docs/protocol/v1-supervisor.md). It answers status and watch, checks who asks for control, and starts, stops and
+// restarts a profile's host as the app does (S3). It rewrites nothing, and until the root's update-owner.json names
+// the supervisor it does not even listen:
 // it says why and leaves, so a machine on today's path is exactly as it was.
 internal static class SupervisorMode
 {
@@ -28,7 +29,9 @@ internal static class SupervisorMode
         return await RunAsync(root, ProfileFolders.DefaultRoot, LauncherLog.For(Path.Combine(ProfileFolders.DefaultRoot, "default")), stop.Token);
     }
 
-    internal static async Task<int> RunAsync(string root, string profiles, Action<string> log, CancellationToken stop)
+    // hosts: what a host op does (Hosts, unless a test names its own); refusal: who may ask (SupervisorCallers, likewise).
+    internal static async Task<int> RunAsync(string root, string profiles, Action<string> log, CancellationToken stop,
+        Func<string, string, CancellationToken, Task>? hosts = null, Func<string, PipePeer, string?>? refusal = null)
     {
         if (!UpdateOwner.Supervisor(root))
         {
@@ -46,7 +49,8 @@ internal static class SupervisorMode
             log($"supervise: a supervisor is already running for {root}");
             return 0;
         }
-        var state = new Watchers(root, profiles);
+        var state = new Watchers(profiles, hosts ?? ((op, profile, ct) => Hosts(root, profiles, log, op, profile, ct)),
+            refusal ?? ((op, peer) => SupervisorCallers.Refusal(op, peer, root, InstallStateFile.NamedFolders(root), () => [])));
         LocalServer server;
         try { server = LocalServer.Start(SupervisorContract.Endpoint(root), state.HandleAsync, log); }
         catch (EndpointInUseException e)
@@ -108,8 +112,29 @@ internal static class SupervisorMode
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { return null; }
     }
 
-    sealed class Watchers(string root, string profiles)
+    // A profile's host, managed by the same HostManager the app uses, from the installation's own payload. The serve
+    // launcher it starts keeps its crash loop and its launcher.pid; only who presses Stop, Start and Restart moves.
+    static async Task Hosts(string root, string profiles, Action<string> log, string op, string profile, CancellationToken ct)
     {
+        if (!OperatingSystem.IsWindows()) { throw new InvalidOperationException("only an installed Windows app has hosts to supervise"); }
+        var folder = AppContext.BaseDirectory;
+        if (SlotEntry.RootForPayload(folder) is null) { folder = Path.Combine(root, "current"); }
+        var manager = new HostManager(new InstallLayout(folder, profiles, profile), new WindowsLogonTasks(), new SystemProcesses()) { Log = log };
+        log($"supervise: {op} {profile}");
+        await (op switch
+        {
+            SupervisorContract.HostStart => manager.StartAsync(ct),
+            SupervisorContract.HostStop => manager.StopAsync(ct),
+            _ => manager.RestartAsync(ct),
+        });
+    }
+
+    sealed class Watchers(string profiles, Func<string, string, CancellationToken, Task> hosts, Func<string, PipePeer, string?> refusal)
+    {
+        static readonly IReadOnlySet<string> HostOps = new HashSet<string>(StringComparer.Ordinal)
+            { SupervisorContract.HostStart, SupervisorContract.HostStop, SupervisorContract.HostRestart };
+        // One host op at a time: a Stop and a Start pressed together run in the order they came.
+        readonly SemaphoreSlim pressing = new(1, 1);
         readonly Lock gate = new();
         readonly List<IProtocolChannel> watching = [];
         string? last;
@@ -117,9 +142,17 @@ internal static class SupervisorMode
         internal async Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data)
         {
             var peer = (channel as LocalChannel)?.Peer ?? throw new InvalidOperationException("the supervisor answers only its pipe");
-            if (SupervisorCallers.Refusal(op, peer, root, InstallStateFile.NamedFolders(root), () => []) is { } refusal)
+            if (refusal(op, peer) is { } refused)
             {
-                throw new InvalidOperationException(refusal);
+                throw new InvalidOperationException(refused);
+            }
+            if (HostOps.Contains(op))
+            {
+                var profile = Profile(data) ?? throw new InvalidOperationException($"{op} needs the name of a profile on this machine");
+                await pressing.WaitAsync();
+                try { await hosts(op, profile, CancellationToken.None); }
+                finally { pressing.Release(); }
+                return Snapshot(profiles);
             }
             if (SupervisorContract.ControlOps.Contains(op)) { throw new InvalidOperationException($"{op} is not handled by this supervisor yet"); }
             var now = Snapshot(profiles);
@@ -152,6 +185,10 @@ internal static class SupervisorMode
                 catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException) { }
             }
         }
+
+        string? Profile(JsonElement data) =>
+            data.ValueKind == JsonValueKind.Object && data.TryGetProperty("profile", out var p) && p.ValueKind == JsonValueKind.String
+            && p.GetString() is { } name && ProfileFolders.IsValidProfile(name) && Directory.Exists(Path.Combine(profiles, name)) ? name : null;
 
         static string Key(SupervisorStatus status) => JsonSerializer.Serialize(status, ProtocolJson.Options);
     }
