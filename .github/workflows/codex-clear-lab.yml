@@ -1,0 +1,74 @@
+name: Codex clear lab
+
+# The live check behind the Codex Clear key (agent-bridge-keys 4, SubmitKey.Clear): a candidate
+# ref's injector presses Clear in a real Codex composer, which no bridge machine may host (Codex
+# would run beside a live bridge). A hosted runner is disposable, so the check runs here instead:
+# V1 codex-clear-wrapped (300 characters over three or more rows, cleared within 16 presses) and
+# V2 codex-clear-short (40 characters, cleared by one press). Neither case ever presses Enter.
+#
+# Dispatch only, with no secrets: Codex gets a dummy key and never reaches a model because nothing
+# is submitted. The lab driver comes from this workflow's own commit, the injector from the input.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch or SHA whose injector is under test
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  lab:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CODEX_VERSION: 0.168.0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build the lab driver and the candidate injector
+        shell: pwsh
+        run: |
+          dotnet build tools/AgentBridge.Quality -c Release --nologo -v q
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet build candidate/src/AgentBridge.Injector -c Release --nologo -v q
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install Codex with a dummy key
+        shell: pwsh
+        run: |
+          npm install -g "@openai/codex@$env:CODEX_VERSION"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $codexHome = Join-Path $env:RUNNER_TEMP 'codex-home'
+          $work = Join-Path $env:RUNNER_TEMP 'codex-work'
+          New-Item -ItemType Directory -Force $codexHome, $work | Out-Null
+          $config = "check_for_update_on_startup = false`n[projects.'$($work.Replace('\', '\\'))']`ntrust_level = `"trusted`"`n"
+          Set-Content -Path (Join-Path $codexHome 'config.toml') -Value $config -NoNewline
+          "CODEX_HOME=$codexHome" >> $env:GITHUB_ENV
+          "LAB_CWD=$work" >> $env:GITHUB_ENV
+          $env:CODEX_HOME = $codexHome
+          'sk-dummy-lab-not-a-secret' | codex login --with-api-key
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: V1 and V2
+        shell: pwsh
+        run: |
+          $injector = Get-ChildItem candidate/src/AgentBridge.Injector/bin/Release -Recurse -Filter agent-bridge-injector.exe | Select-Object -First 1
+          if (-not $injector) { throw 'candidate injector not built' }
+          $failed = 0
+          foreach ($case in 'codex-clear-wrapped', 'codex-clear-short') {
+            dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll codex-clear-lab --injector $injector.FullName --case $case --cwd $env:LAB_CWD
+            if ($LASTEXITCODE) { $failed++ }
+          }
+          exit $failed
