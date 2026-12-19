@@ -97,6 +97,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || string.IsNullOrWhiteSpace(input.Name) || input.Resume is null && string.IsNullOrWhiteSpace(input.Workspace)
             || input.Resume is not null && (input.Grant != Guid.Empty || input.Workspace.Length != 0 || input.Isolated || input.Headless is not null
                 || input.DisplayRole is not null || input.SeatRole is not null || input.EndWhenIdle is not null || input.Claim is not null
+                || input.Brief is not null // shared-launch-brief.md: a resume is not a new assignment
                 || input.Resume.Length is 0 or > 128 || input.Resume.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '-' or '_')))
             || !LaunchProtocol.Agents.Contains(input.Agent, StringComparer.Ordinal) || input.Permissions is not (null or "ask" or "allowAll")
             || new[] { input.Model, input.Effort, input.Context }.Any(v => v is not null && !LaunchProtocol.IsTuning(v))
@@ -109,10 +110,11 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
             || LaunchProtocol.Check(new LaunchRequest { Request = input.Request.ToString("D"),
                 Claim = input.Claim, DisplayRole = input.DisplayRole }) is not null)
         { throw new FleetLaunchDenied("bad-argument"); }
-        // A composed prompt is received as bound: a known role and provider, and standing text that still matches its digest.
+        // A composed prompt is received as bound: a known role and provider, and standing text that still matches the digest
+        // binding it to that role and provider.
         if (input.Brief is { } brief && (!LaunchBrief.Roles.Contains(brief.Role, StringComparer.Ordinal)
             || !LaunchBrief.Providers.Contains(brief.Provider, StringComparer.Ordinal)
-            || input.Prompt is null || LaunchBrief.Receive(input.Prompt, brief.Digest).Problem is not null))
+            || input.Prompt is null || LaunchBrief.Receive(input.Prompt, brief.Role, brief.Provider, brief.Digest).Problem is not null))
         { throw new FleetLaunchDenied("bad-argument"); }
         if (LaunchProtocol.CheckEndWhenIdle(new LaunchRequest { Request = input.Request.ToString("D"),
             EndWhenIdle = input.EndWhenIdle, DisplayRole = input.DisplayRole }) is not null) { throw new FleetLaunchDenied("bad-argument"); }

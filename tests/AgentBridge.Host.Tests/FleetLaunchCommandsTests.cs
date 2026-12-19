@@ -219,6 +219,18 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal((resumed, "", "resume " + resumed), (sent!.Resume, sent.Workspace, sent.Name));
     }
 
+    // shared-launch-brief.md: a resume is not a new assignment, so --resume refuses a launch brief before any host call.
+    [Theory]
+    [InlineData("--brief-role", "builder", "--provider", "github")]
+    [InlineData("--provider", "github", "--prompt", "Fix #42.")]
+    public async Task Resume_refuses_a_launch_brief(params string[] extra)
+    {
+        string[] flags = ["fleet", "launch", "--request", Request.ToString(), "--agent", "copilot", "--resume", Guid.NewGuid().ToString("D"), .. extra];
+        var result = await Run(flags, (_, _) => throw new Exception("must not connect"));
+        Assert.Equal((2, "bad-argument"), (result.Exit, result.Json.GetProperty("reason").GetString()));
+        Assert.Contains("not a new assignment", result.Error, StringComparison.Ordinal);
+    }
+
     [Theory]
     [InlineData(true, 7)]
     [InlineData(false, 7)]
@@ -912,10 +924,21 @@ public sealed class FleetLaunchCommandsTests
             (composed.Prompt, new { role = "tester", provider = "github", digest = composed.Digest }),
             (composed.Prompt, new { role = "builder", provider = "gitlab", digest = composed.Digest }),
             (composed.Prompt, new { role = "builder", provider = "github", digest = "sha256:00" }),
+            // Valid role and provider, but not the ones the standing text was composed for.
+            (composed.Prompt, new { role = "reviewer", provider = "github", digest = composed.Digest }),
+            (composed.Prompt, new { role = "builder", provider = "ado", digest = composed.Digest }),
         })
         {
             Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(Request(prompt, brief)));
         }
+        // A resume is not a new assignment: a request resuming a session carries no brief.
+        JsonElement Resume(object? brief) => JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["version"] = 1, ["request"] = Guid.NewGuid(), ["grant"] = Guid.Empty, ["name"] = "n", ["workspace"] = "", ["agent"] = "copilot",
+            ["resume"] = "abc", ["prompt"] = composed.Prompt, ["brief"] = brief,
+        }.Where(p => p.Value is not null).ToDictionary(), ProtocolJson.Options);
+        Assert.Equal("abc", FleetGrantLaunch.Parse(Resume(null)).Resume);
+        Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(Resume(good)));
     }
 
     [Theory]
