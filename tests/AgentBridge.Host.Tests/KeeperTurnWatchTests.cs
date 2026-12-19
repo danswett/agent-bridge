@@ -51,6 +51,18 @@ public sealed class KeeperTurnWatchTests
     }
 
     [Fact]
+    public async Task A_recovery_still_waiting_on_its_keeper_does_not_hold_up_another_sessions()
+    {
+        const string Other = "99999999-2222-3333-4444-555555555555";
+        var never = new TaskCompletionSource<string?>();
+        var recovered = new List<string>();
+        var watch = new KeeperTurnWatch(() => [Idle(T0), Idle(T0) with { Id = Other }], (_, _) => ("acp-turn-1", T0),
+            (s, _, _) => { recovered.Add(s); return s == Id ? never.Task : Task.FromResult<string?>(null); }, () => T0 + Ten);
+        await watch.SweepAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal([Id, Other], recovered);
+    }
+
+    [Fact]
     public async Task A_failed_recovery_is_logged_and_not_retried_for_that_turn()
     {
         var lines = new List<string>();
