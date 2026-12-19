@@ -1120,6 +1120,60 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
     }
 
+    // #8527 review (CCR r4987168378): the bound the box is read back against counts only what the stopped send provably wrote.
+    // A send that typed nothing adds none of its text, an interrupted one only its written count, an unknown count none: a
+    // person's matching characters past that bound are not the host's, so the box is never pressed on and stays marked.
+    [Theory]
+    [InlineData("nothing", null, 1)]
+    [InlineData("interrupted", 5, 6)]
+    [InlineData("unknown", null, 5)]
+    public async Task A_stopped_lane_handoff_never_claims_text_its_last_send_did_not_write(string stop, int? written, int shown)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var injects = 0;
+        console.OnInject = plan => console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 100 + shown)]);
+        console.Result = _ => injects < 2 ? null : stop == "nothing"
+            ? new InjectionResult(InjectionStatus.NothingTyped, WorkerInjector.ScreenChanged)
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = written, SubmitWritten = false, EnterWritten = false };
+        var service = Replier();
+        var result = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
+        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.Equal("foreign-draft", await result.ResumeHandoff!());
+        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        console.Result = null;
+        var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+    }
+
+    // #8527 review: an interrupted send's written count is the host's own, so a box holding exactly that much is taken back out.
+    [Fact]
+    public async Task A_stopped_lane_handoff_takes_out_what_its_interrupted_send_wrote()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var injects = 0;
+        console.OnInject = plan =>
+        {
+            if (Typed(plan) == "\u0005\u0015") { console.Rows = ClaudeIdle(); return; }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 105)]);
+        };
+        console.Result = plan => injects < 2 || Typed(plan) == "\u0005\u0015" ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
+        Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+    }
+
     // #8527 review: an empty box after the host's press does not prove its press emptied it (a queued Enter, say, may have
     // sent the words): once the transcript has moved past the handoff's boundary nothing is pressed or offered again.
     [Theory]
