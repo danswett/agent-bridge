@@ -251,4 +251,107 @@ public sealed class LaunchScanTests : LaunchFlowFixture
         Assert.StartsWith("model not offered", result.Reason);
         Assert.Empty(starter.Specs);
     }
+
+    // #6230: resumable retention moves old sessions to session-state-archive; resuming one brings it back.
+    string Archive(string id)
+    {
+        var archived = Path.Combine(f.CopilotHome, "session-state-archive", id);
+        Directory.CreateDirectory(Path.GetDirectoryName(archived)!);
+        Directory.Move(Path.Combine(f.CopilotHome, "session-state", id), archived);
+        return archived;
+    }
+
+    // An Agency-only host resumes Copilot's sessions too, so it restores them as well.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Resuming_an_archived_session_restores_it_and_resumes_it(bool agencyOnly)
+    {
+        Stored(First, "Old work", DateTime.UtcNow.AddDays(-30));
+        var archived = Archive(First);
+        if (agencyOnly) { locator.Installed.Remove("copilot"); }
+        var service = Service(new Scans(), agencyInstalled: agencyOnly);
+
+        var result = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
+
+        Assert.Equal((LaunchOutcome.Started, First), (result.Outcome, result.Session));
+        Assert.True(Directory.Exists(Path.Combine(f.CopilotHome, "session-state", First)));
+        Assert.False(Directory.Exists(archived));
+    }
+
+    // #8176 read: a pass still running archived it after the list was read and before the resume's hold, so its entry is still listed.
+    [Fact]
+    public async Task A_warm_listed_resume_archived_by_an_unfinished_pass_is_restored_before_it_starts()
+    {
+        Stored(First, "Old work", DateTime.UtcNow.AddDays(-30));
+        var service = Service(new Scans(), agencyInstalled: false);
+        Assert.Contains((await service.OptionsAsync()).Resumable, e => e.Id == First);
+        var archived = Archive(First);
+
+        var result = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
+
+        Assert.Equal((LaunchOutcome.Started, First), (result.Outcome, result.Session));
+        Assert.True(Directory.Exists(Path.Combine(f.CopilotHome, "session-state", First)));
+        Assert.False(Directory.Exists(archived));
+    }
+
+    // #8176 read: a warm listed entry whose folder cannot be moved back (a file in its place) must not start without it.
+    [Fact]
+    public async Task A_warm_listed_resume_that_cannot_be_restored_is_refused()
+    {
+        Stored(First, "Old work", DateTime.UtcNow.AddDays(-30));
+        var service = Service(new Scans(), agencyInstalled: false);
+        Assert.Contains((await service.OptionsAsync()).Resumable, e => e.Id == First);
+        var archived = Archive(First);
+        File.WriteAllText(Path.Combine(f.CopilotHome, "session-state", First), "blocks the move");
+
+        var result = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("could not be moved back", result.Reason);
+        Assert.Empty(starter.Specs);
+        Assert.True(Directory.Exists(archived));
+    }
+
+    [Fact]
+    public async Task A_resume_is_held_from_retention_while_it_is_looked_up_before_it_starts()
+    {
+        Stored(First, "Old work", DateTime.UtcNow.AddDays(-30));
+        var held = false;
+        LaunchService? service = null;
+        service = Service(new Scans(), onFolderCheck: () => held |= service!.LaunchHolds(First), agencyInstalled: false);
+
+        var result = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
+
+        Assert.Equal(LaunchOutcome.Started, result.Outcome);
+        Assert.True(held);
+    }
+
+    [Fact]
+    public async Task Resuming_a_session_in_neither_store_moves_nothing_and_is_refused_as_before()
+    {
+        var service = Service(new Scans(), agencyInstalled: false);
+
+        var result = await service.LaunchAsync(Resume(Second), "phone").WaitAsync(Patience);
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.False(Directory.Exists(Path.Combine(f.CopilotHome, "session-state", Second)));
+        Assert.False(Directory.Exists(Path.Combine(f.CopilotHome, "session-state-archive")));
+    }
+
+    [Theory]
+    [InlineData("not-a-session", true)]
+    [InlineData(First, false)]
+    public async Task Only_a_Copilot_session_named_by_its_id_is_restored(string id, bool copilot)
+    {
+        var archived = Path.Combine(f.CopilotHome, "session-state-archive", id);
+        Directory.CreateDirectory(archived);
+        if (!copilot) { locator.Installed.Remove("copilot"); locator.Installed["claude"] = @"C:\fake\claude.exe"; }
+        var service = Service(new Scans(), agencyInstalled: false);
+
+        await service.LaunchAsync(Resume(id), "phone").WaitAsync(Patience);
+
+        Assert.True(Directory.Exists(archived));
+        Assert.False(Directory.Exists(Path.Combine(f.CopilotHome, "session-state", id)));
+    }
 }

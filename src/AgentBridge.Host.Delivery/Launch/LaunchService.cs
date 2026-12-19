@@ -868,6 +868,25 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return source.Held is { } held && held.Agents.Contains(found.Agent) ? null : found;
     }
 
+    // A Copilot session ResumableRetention archived is moved back before it is looked up, so it resumes as before. True: moved back;
+    // null: nothing to move; false: still archived, so it cannot be resumed (#8176 read: a warm listed entry would start without its folder).
+    bool? RestoreArchived(string id)
+    {
+        var live = Path.Combine(options.CopilotHome, "session-state", id);
+        if (!Guid.TryParseExact(id, "D", out _) || Directory.Exists(live)
+            || !Directory.Exists(Path.Combine(options.CopilotHome, "session-state-archive", id))) { return null; }
+        if (new CopilotResumableFolders(options.CopilotHome).Restore(id))
+        {
+            log($"resumable retention: restored {id}");
+            resumable.Forget();
+            return true;
+        }
+        // Another caller may have moved it back meanwhile; then it resumes as restored.
+        if (Directory.Exists(live)) { resumable.Forget(); return true; }
+        log($"resumable retention: could not restore {id}");
+        return false;
+    }
+
     // "<summary> - <folder>", the agent named when the list holds more than one kind, cut to 120
     // characters, as agent-ha-bridge labels its resume list.
     public static string Title(ResumeEntry e, bool prefixed)
@@ -1163,10 +1182,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (!fleet && !peer.StartsWith("agent:", StringComparison.Ordinal) && BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
 
             // Held from before the resume list is read until the start returns (#8170 read): retention must not move the folder while the
-            // list is read or a folder approval waits, or the launch would resume an entry whose folder has gone.
+            // list is read or a folder approval waits, nor archive again a folder the lookup restored.
             using var resumeHold = ResumingHold(request.Resume);
             // Settle reads the resume list for a resume only; a transfer brings its own session.
             var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null);
+            // Restored under the hold before either lookup is trusted: a pass still running may have archived it just before the hold, its
+            // entry still listed until that pass ends. A restore forgets the list, so it is read again.
+            if (request.Resume is { } archivedId && CopilotLauncher(resolved.Executables) is not null
+                && await Task.Run(() => RestoreArchived(archivedId), ct) is { } restored)
+            {
+                if (!restored) { return Refused($"session {archivedId} is archived and could not be moved back to session-state; see the log"); }
+                resolved = await ResolveAsync(ct, listResumable: true);
+            }
             // A resume not on the list while discovery is held may be of a session that is
             // running unseen; that cannot be told until a complete pass, so it waits.
             if (request.Resume is { } resumeId && source.Held is { } held

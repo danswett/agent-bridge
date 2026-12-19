@@ -32,7 +32,7 @@ public static class ConfigCommands
         "agents.fleetRoleLaunch", "agents.headless.copilot",
         "launch.enabled", "launch.hiddenConsole", "launch.defaultWorkspace", "launch.defaultAgent", "launch.permissions",
         "launch.worktrees.root", "launch.worktrees.limit", "launch.worktrees.idleHours",
-        "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",
+        "launch.profiles", "launch.defaultProfile", "launch.resumeCount", "launch.resumableKeep", "launch.resumableMinAgeDays", "launch.resumableArchive", "launch.remoteFolderTrust", "launch.remoteFolderTrustDevices",
         "launch.queue.maxQueued", "launch.queue.waitSeconds",
         "usage.publish", "usage.intervalSeconds", "usage.idleIntervalSeconds", "usage.copilotAccounts",
         "devBox.keepAwake", "devBox.intervalMinutes", "mcp.shim",
@@ -235,7 +235,7 @@ public static class ConfigCommands
         var text = root.ToJsonString(Pretty) + Environment.NewLine;
         var folder = Path.GetDirectoryName(path)!;
         var (settings, problem) = HostSettings.Parse(text, path);
-        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).ToList();
+        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings).ToList();
         if (problems.Count > 0)
         {
             error.WriteLine("Not written: " + string.Join("; ", problems));
