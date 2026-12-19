@@ -61,6 +61,7 @@ import { HISTORY, closedQuestionIds } from '../history.js';
 import { MoveStrip } from './move-view.js';
 import { moveView, moves } from '../move.js';
 import { ScrollFollow } from './scroll-follow.js';
+import { Coalesced, idleFill } from './draw-pace.js';
 
 const AGENT_NAME = { copilot: 'Copilot', claude: 'Claude', codex: 'Codex', unknown: 'Agent' };
 // The original agent-ha-bridge card's list; selection survives redraws and reopening a session.
@@ -1430,7 +1431,7 @@ export class SessionCard {
     this.view.hidden = !selected;
     if (selected && this.#s) {
       const s = this.#follow.shown ?? this.#s;
-      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s));
+      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s), true);
     }
     if (selected) {
       if (this.#fromRow) {
@@ -1632,16 +1633,19 @@ export class SessionCard {
   }
 
   // Fill an otherwise empty first view with at most one older page, when the browser is idle.
+  // Whether the view is unfilled is layout, read only when idle (#2736), not on every draw.
   #wantEarlier() {
-    if (this.#earlierAsked || !this.#canFillEarlier()) { return; }
-    this.#earlierAsked = true;
-    const go = () => {
-      this.#earlierAsked = false;
-      if (!this.#canFillEarlier()) { return; }
-      this.#earlierFilled = true;
-      this.historyStore.loadEarlier(this.hostId, this.#s.id, { keepLatest: true }).catch(() => {});
-    };
-    if (globalThis.requestIdleCallback) { globalThis.requestIdleCallback(go, { timeout: 500 }); } else { setTimeout(go, 50); }
+    if (this.#earlierAsked) { return; }
+    const sc = this.els.scroll;
+    this.#earlierAsked = idleFill({
+      // Cleared on each check, so the idle check frees the next ask whatever it finds.
+      wanted: () => { this.#earlierAsked = false; return this.#canFillEarlier(); },
+      fits: () => sc.getClientRects().length > 0 && sc.clientHeight > 0 && sc.scrollHeight <= sc.clientHeight + 1,
+      fill: () => {
+        this.#earlierFilled = true;
+        this.historyStore.loadEarlier(this.hostId, this.#s.id, { keepLatest: true }).catch(() => {});
+      },
+    });
   }
   #earlierAsked = false;
   #earlierFilled = false;
@@ -1649,9 +1653,7 @@ export class SessionCard {
   #canFillEarlier() {
     if (!this.#unwatch || this.#earlierFilled || this.turns.pending) { return false; }
     const snapshot = this.historyStore.get(this.hostId, this.#s.id);
-    if (snapshot.phase !== 'ready' || !snapshot.more || snapshot.loading || snapshot.error?.on === 'earlier' || this.#atCap(snapshot)) { return false; }
-    const sc = this.els.scroll;
-    return sc.getClientRects().length > 0 && sc.clientHeight > 0 && sc.scrollHeight <= sc.clientHeight + 1;
+    return snapshot.phase === 'ready' && snapshot.more && !snapshot.loading && snapshot.error?.on !== 'earlier' && !this.#atCap(snapshot);
   }
 
   // Another page would be let go at the newest end to stay within the limit, taking the newest turns
@@ -1760,11 +1762,15 @@ export class SessionCard {
   }
 
   // Its words drawn only while its view shows (#7703 P12): a hidden card's reply streams in
-  // without being parsed, and is drawn as it stands when the view is chosen.
-  #drawResponse(response) {
+  // without being parsed, and is drawn as it stands when the view is chosen. While it streams the
+  // whole reply is parsed again, so it is drawn at most once per 150 ms (#2736).
+  #drawResponse(response, now = false) {
     if (!this.#selected) { return; }
-    if (this.#changed('response', response)) { this.els.response.replaceChildren(renderMarkdown(response)); }
+    if (now) { this.#response.flush(response); } else { this.#response.set(response); }
   }
+  #response = new Coalesced((response) => {
+    if (this.#selected && this.#changed('response', response)) { this.els.response.replaceChildren(renderMarkdown(response)); }
+  });
 
   // A stored latest turn with questions supplies their order, including after reload. Only words
   // not in that record still need the live exchange below it.

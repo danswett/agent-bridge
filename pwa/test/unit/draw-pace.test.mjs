@@ -57,20 +57,28 @@ test('a steady stream is drawn no more often than the gap and always ends on its
   assert.ok(drawn.length >= 4 && drawn.length <= 6, `${drawn.length} draws`);
 });
 
-test('flush draws now and the waiting draw is dropped', () => {
+test('the value already drawn is not drawn again and does not hold back the next change', () => {
   const c = clock();
   const { pace, drawn } = paced(c);
   pace.set('a');
-  c.advance(10);
+  c.advance(200);
+  pace.set('a');
   pace.set('b');
-  pace.flush('c');
+  assert.deepEqual(drawn, [[0, 'a'], [200, 'b']]);
+});
+
+test('flush draws now, the waiting draw is dropped, and the next change is not held back by it', () => {
+  const c = clock();
+  const { pace, drawn } = paced(c);
+  pace.flush('a');
+  pace.set('b');
+  assert.deepEqual(drawn, [[0, 'a'], [0, 'b']]);
+  c.advance(10);
+  pace.set('c');
+  pace.flush('d');
   c.advance(200);
   c.paint();
-  assert.deepEqual(drawn, [[0, 'a'], [10, 'c']]);
-  pace.set('d');
-  c.advance(150);
-  c.paint();
-  assert.deepEqual(drawn, [[0, 'a'], [10, 'c'], [160, 'd']], 'paced from the flush');
+  assert.deepEqual(drawn, [[0, 'a'], [0, 'b'], [10, 'd']], 'the draw dropped by the flush stays dropped');
 });
 
 test('filling earlier reads no layout on the drawing path, only when idle', () => {
