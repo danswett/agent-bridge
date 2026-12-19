@@ -32,13 +32,18 @@ public sealed class RoleSeatLaunchHook
     readonly End? end;
     readonly Func<string, SessionProcess?>? processOf;
     readonly Func<SessionProcess, bool>? processEnded;
+    readonly RoleSeatRecords? records;
+    readonly string? device;
+
 
     // end, processOf and processEnded together: the seat a session took here is ended (the stop proof a successor waits for,
     // roster-seats-phase1.md Succession) once that exact process has ended, and resent until the relay confirms it. Never
     // inferred from the session leaving discovery or from silence.
     public RoleSeatLaunchHook(ISessionLauncher launcher, Claim claim, Action<string> log, Func<TimeSpan, Task>? delay = null,
-        End? end = null, Func<string, SessionProcess?>? processOf = null, Func<SessionProcess, bool>? processEnded = null)
+        End? end = null, Func<string, SessionProcess?>? processOf = null, Func<SessionProcess, bool>? processEnded = null,
+        RoleSeatRecords? records = null, string? device = null)
     {
+        (this.records, this.device) = (records, device);
         this.claim = claim;
         this.log = log;
         this.delay = delay ?? (wait => Task.Delay(wait));
@@ -76,18 +81,39 @@ public sealed class RoleSeatLaunchHook
     {
         (string Role, string Class, string Activation) seat;
         lock (gate) { if (!pending.Remove(key, out seat)) { return; } }
-        _ = ClaimAsync(seat.Role, seat.Class, session, seat.Activation);
-    }
-
-    async Task ClaimAsync(string role, string kind, string session, string activation)
-    {
-        var who = session.Length > 8 ? session[..8] : session;
         // The exact process that holds the seat, captured at registration while it runs and before the claim, which can retry
         // for about a minute: a process that ends during the claim is still the one whose end is reported. A later process of
         // the same session (a resume) is a new activation, and its own launch claims afresh.
         SessionProcess? bound = null;
         try { bound = processOf?.Invoke(session); }
-        catch (Exception e) when (e is not OutOfMemoryException) { log($"role seat: role={role} session={who} process lookup failed ({e.GetType().Name})"); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"role seat: role={seat.Role} session={Who(session)} process lookup failed ({e.GetType().Name})"); }
+        _ = ClaimAsync(seat.Role, seat.Class, session, seat.Activation, bound);
+    }
+
+    static string Who(string session) => session.Length > 8 ? session[..8] : session;
+
+    // #8601: at startup, each seat this host's launches recorded. Its exact process still running: claimed again under its own
+    // activation (the client renews the binding, or retakes it if the lease merely lapsed; Succession) and its exit watched. Ended
+    // while the host was down: ended, never claimed. The recorded pid and start time decide, never the session's absence from
+    // discovery. A record of another host device is never acted on.
+    public Task RestoreAsync() => records is null || device is null || processEnded is null ? Task.CompletedTask
+        : Task.WhenAll(records.All().Select(async r =>
+        {
+            try
+            {
+                if (r.Device != device) { log($"role seat: role={r.Role} session={Who(r.Session)} recorded by another host device; not restored"); return; }
+                var process = new SessionProcess(r.Pid, r.StartedAt);
+                var exited = processEnded(process);
+                log($"role seat: role={r.Role} session={Who(r.Session)} restored after restart ({(exited ? "process ended" : "running")})");
+                await (exited ? EndWhenExitedAsync(r.Role, r.Session, r.Activation, Who(r.Session), process)
+                    : ClaimAsync(r.Role, r.Class, r.Session, r.Activation, process));
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"role seat: role={r.Role} session={Who(r.Session)} not restored ({e.GetType().Name})"); }
+        }));
+
+    async Task ClaimAsync(string role, string kind, string session, string activation, SessionProcess? bound)
+    {
+        var who = Who(session);
         // An unavailable or unknown claim (a lost reply, or a commit the store could not confirm) may have committed: it is retried
         // with the same activation, which the client adopts if it did, and if it stays uncertain the exit is still watched, its end
         // fenced to this activation.
@@ -106,7 +132,10 @@ public sealed class RoleSeatLaunchHook
         }
         log(error is null ? $"role seat: role={role} session={who} claimed epoch={epoch}"
             : $"role seat: role={role} session={who} not claimed ({error}); the session runs unseated");
-        if (error is not null && !uncertain) { return; }
+        // Refused for good: this binding is not held (or no longer), so nothing is restored or ended for it.
+        if (error is not null && !uncertain) { records?.Remove(role, session, activation); return; }
+        if (records is not null && device is not null && bound is { StartedAt: { } at })
+        { records.Put(new(role, kind, session, activation, device, epoch, bound.Id, at)); }
         await EndWhenExitedAsync(role, session, activation, who, bound);
     }
 
@@ -125,7 +154,11 @@ public sealed class RoleSeatLaunchHook
                 catch (Exception e) when (e is not OutOfMemoryException) { error = $"unavailable: {e.GetType().Name}"; }
                 // Confirmed: ended now, or the relay holds no binding of this session's to end (already ended, replaced or killed).
                 if (error is null or "stale" or "closed" or "killed")
-                { log($"role seat: role={role} session={who} process ended; seat ended ({error ?? "confirmed"})"); return; }
+                {
+                    records?.Remove(role, session, activation);
+                    log($"role seat: role={role} session={who} process ended; seat ended ({error ?? "confirmed"})");
+                    return;
+                }
                 if (attempt == 1) { log($"role seat: role={role} session={who} process ended; seat end not confirmed ({error}), resending"); }
                 await delay(RetryEvery);
             }

@@ -166,39 +166,64 @@ public sealed class RoleSeatLaunchHookTests
         Assert.Empty(seats.Claims);
     }
 
-    // Known limit (Eng R7b, #8224 finding 4986689045; persistence is a follow-up): bindings and exit watches live only in memory.
-    // A restarted host fails safe: it never claims again or sends seat-end for a session it did not watch, even once that process
-    // has ended, so the lapsed seat stays pending (routes to no one) until a person vacates it. No stop proof is ever invented.
-    [Fact]
-    public async Task A_restarted_host_never_reports_an_end_for_a_seat_it_no_longer_watches()
+    // #8601: the seat a launch took here is recorded in the host's profile folder, so a restarted host restores it. A session still
+    // running is claimed again under its own activation (the client renews it, or retakes a merely lapsed binding) and its exit is
+    // watched; one whose exact process ended while the host was down is ended, never claimed. Never a record of another host or a
+    // damaged file, and never an end inferred from absence (the restarted host has not discovered the session yet). A claim the
+    // relay refuses for good (another activation holds the seat) drops the record and ends nothing.
+    [Theory]
+    [InlineData("running")]
+    [InlineData("exited")]
+    [InlineData("other-host")]
+    [InlineData("other-activation")]
+    [InlineData("damaged")]
+    public async Task A_restarted_host_restores_the_seats_its_launches_claimed(string mode)
     {
-        var seats = new Seats();
-        var ends = 0;
-        var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
-        var exited = false;
-        var key = Guid.NewGuid();
-        var before = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, _ => { }, _ => new TaskCompletionSource().Task,
-            end: (_, _, _, _) => { Interlocked.Increment(ref ends); return Task.FromResult<string?>(null); },
-            processOf: _ => bound, processEnded: _ => exited);
-        await before.Wrap((_, _, start) => start())(
-            new LaunchRequest { Request = key.ToString("D"), FleetName = "w", SeatRole = "engineering", SeatClass = "engineering" }, "agent:x",
-            () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
-        Assert.Single(seats.Claims);
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var seats = new Seats();
+            var ended = new List<string>();
+            var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
+            var exited = false;
+            RoleSeatLaunchHook.End end = (_, _, activation, _) => { lock (ended) { ended.Add(activation); } return Task.FromResult<string?>(null); };
+            var before = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, _ => { }, _ => new TaskCompletionSource().Task,
+                end: end, processOf: _ => bound, processEnded: _ => exited, records: new RoleSeatRecords(folder, _ => { }), device: "dev-a");
+            await before.Wrap((_, _, start) => start())(
+                new LaunchRequest { Request = Guid.NewGuid().ToString("D"), FleetName = "w", SeatRole = "engineering", SeatClass = "engineering" }, "agent:x",
+                () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
+            var activation = Assert.Single(seats.Claims).Activation;
+            Assert.Equal(new RoleSeatRecord("engineering", "engineering", Session, activation, "dev-a", 1, 4242, bound.StartedAt!.Value),
+                Assert.Single(new RoleSeatRecords(folder, _ => { }).All()));
+            var file = Path.Combine(folder, RoleSeatRecords.FileName);
+            if (mode == "damaged") { File.WriteAllText(file, "[{\"role\":"); }
+            var kept = File.ReadAllText(file);
 
-        // The host restarts: a new hook, the old one's watch gone with its process. The session then exits and is seen again.
-        var launcher = new Launcher();
-        var after = new RoleSeatLaunchHook(launcher, seats.ClaimAsync, _ => { }, _ => Task.CompletedTask,
-            end: (_, _, _, _) => { Interlocked.Increment(ref ends); return Task.FromResult<string?>(null); },
-            processOf: _ => bound, processEnded: _ => exited);
-        exited = true;
-        launcher.Register(key, Session);
-        launcher.Register(Guid.NewGuid(), Session);
-        await Task.Yield();
-        Assert.Single(seats.Claims);
-        Assert.Equal(0, Volatile.Read(ref ends));
-        GC.KeepAlive((before, after));
+            // The host restarts: a new hook over the same folder; the old one's watch is gone with its process.
+            exited = mode == "exited";
+            seats.Answer = mode == "other-activation" ? () => ("held", 0) : () => (null, 2);
+            var log = new List<string>();
+            var after = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, l => { lock (log) { log.Add(l); } }, _ => { exited = true; return Task.CompletedTask; },
+                end: end, processOf: _ => null, processEnded: p => { Assert.Equal(bound, p); return exited; },
+                records: new RoleSeatRecords(folder, l => { lock (log) { log.Add(l); } }), device: mode == "other-host" ? "dev-b" : "dev-a");
+            await after.RestoreAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(mode is "running" or "other-activation" ? 2 : 1, seats.Claims.Count);
+            Assert.All(seats.Claims, c => Assert.Equal(activation, c.Activation));
+            Assert.Equal(mode is "running" or "exited" ? [activation] : [], ended);
+            if (mode is "other-host" or "damaged") { Assert.Equal(kept, File.ReadAllText(file)); }
+            else { Assert.Empty(new RoleSeatRecords(folder, _ => { }).All()); }
+            lock (log)
+            {
+                Assert.Contains(log, l => l.Contains(mode switch
+                {
+                    "running" => "seat ended (confirmed)", "exited" => "seat ended (confirmed)", "other-host" => "another host",
+                    "other-activation" => "not claimed (held)", _ => "kept as found",
+                }, StringComparison.Ordinal));
+            }
+        }
+        finally { Directory.Delete(folder, recursive: true); }
     }
-
     // The wire: seatRole is a role name and needs its catalog kind (displayRole); absent, the input binds exactly as before.
     [Theory]
     [InlineData(null, null, true)]
