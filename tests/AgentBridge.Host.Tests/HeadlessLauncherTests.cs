@@ -651,11 +651,19 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Null(Store()!.Transition(op, o.Revision, o.Receipt.Move(AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested)));
         var channel = new KeeperChannelsTests.Chan();
         headless.Channels.Registered(key, channel);
-        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
+        var began = DateTimeOffset.UtcNow.AddHours(-1);
+        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", began.ToString("O")), DateTimeOffset.UtcNow);
 
-        Assert.NotNull(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, () => idle));
+        // Fable's read: the host's reading is taken again, given when the turn began, before anything changes; no longer stuck, nothing does.
+        var given = new List<DateTimeOffset>();
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, since => { given.Add(since); return false; }));
+        Assert.Equal([began], given);
+        Assert.Equal(new(AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested, false, null), Store()!.Outcome(op)!.Value.Receipt);
+        Assert.False(Store()!.Launch(key)!.Suspended);
+
+        Assert.NotNull(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, idle ? _ => true : null));
         Assert.Equal(new(AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested, false, InboxStore.TurnClosedByHost), Store()!.Outcome(op)!.Value.Receipt);
-        Assert.Contains(lines, l => l.Contains("marked closed by the host") && l.Contains(idle ? "runtime seen idle" : "runtime not seen idle"));
+        Assert.Contains(lines, l => l.Contains("marked closed by the host") && l.Contains(idle ? "runtime seen idle" : "runtime not read"));
 
         Volatile.Write(ref running, true);
         var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);

@@ -515,17 +515,18 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // Keeper-turn-never-ends, host side (KeeperTurnWatch): the keeper still reporting this turn open is suspended (its launch alone), asked to
     // end and waited out, so a new keeper resumes the session as after an update. Ending gracefully, the keeper withdraws what it held behind
     // the turn as proven no-effect and the new keeper's reconcile dispatches it again. Null, and nothing changed, unless that keeper still
-    // reports that turn; a suspended row whose spawn settings were not kept is given up. idle: the host's own reading of the session's runtime,
-    // re-checked as the keeper is asked to end (idle, nothing running or asked), and logged. Once the keeper is gone, what that runtime ingested
+    // reports that turn; a suspended row whose spawn settings were not kept is given up. idle: the host's own fresh reading of the session's
+    // runtime, re-checked before anything changes, given when the turn began: unless it is still stuck (KeeperTurnWatch.Stuck), null. Once the keeper is gone, what that runtime ingested
     // is marked closed by the host (Eng R5, Fable): it keeps its state, outcome unknown, is never sent again and no longer holds an update.
-    public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct, Func<bool>? idle = null)
+    public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct, Func<DateTimeOffset, bool>? idle = null)
     {
         if (Existing() is not { } current || current.LaunchOf(session) is not { } request
-            || Channels.TurnOf(session, clock())?.Turn.Turn != turn
+            || Channels.TurnOf(session, clock())?.Turn is not { } open || open.Turn != turn
+            || idle?.Invoke(open.Since) == false
             || current.Launch(request) is not { Registered: true, Keeper: { } keeper, Session: { } named } || named != session
             || !current.Suspend(request, keeper)) { return null; }
-        var tag = request.ToString("D")[..8];
-        var idleAtEnd = idle?.Invoke() == true;
+        var (tag, since) = (request.ToString("D")[..8], open.Since);
+        var idleAtEnd = idle is not null;
         bool asked;
         using (var bound = CancellationTokenSource.CreateLinkedTokenSource(ct))
         {
@@ -547,9 +548,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
         // Its keeper gone, gracefully or not, the turn is over: nothing may stay in flight for it and hold an update (Fable, Eng R5 18:29). Only
         // what reached RuntimeIngested is closed; one left keeper:submitting is the journal reconcile's.
-        if (current.CloseTurnByHost(session) is > 0 and var closed)
+        if (current.CloseTurnByHost(session, since) is > 0 and var closed)
         {
-            log($"launch {tag}: {closed} message(s) its runtime ingested in stuck turn {turn} marked closed by the host (outcome unknown; runtime {(idleAtEnd ? "seen idle" : "not seen idle")} as its keeper was asked to end)");
+            log($"launch {tag}: {closed} message(s) its runtime ingested in stuck turn {turn} marked closed by the host (outcome unknown; runtime {(idleAtEnd ? "seen idle" : "not read")} before its keeper was asked to end)");
         }
         if (ReadSpawn(request, session) is { } kept) { return kept; }
         GiveUpResume(request, session, "its spawn settings were not kept");
@@ -586,7 +587,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             marked = false;
         }
         if (!marked) { return; }
-        log($"{KeeperServe.ResumeFailedCode} launch {key.ToString("D")[..8]}: session {session[..Math.Min(8, session.Length)]} was not resumed after the app update: {reason}");
+        log($"{KeeperServe.ResumeFailedCode} launch {key.ToString("D")[..8]}: session {session[..Math.Min(8, session.Length)]} was not resumed: {reason}");
         _ = Channels.EndAsync(session, CancellationToken.None).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
         try { File.Delete(SpawnFile(key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         try { ResumeFailed?.Invoke(session, reason); }
