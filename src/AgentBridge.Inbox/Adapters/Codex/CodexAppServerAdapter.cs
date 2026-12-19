@@ -13,7 +13,12 @@ namespace AgentBridge.Inbox.Adapters.Codex;
 // request_user_input reaches a client however the model called it (seen live Dec 16: a TUI session wrote the call to its rollout
 // only as code-mode JavaScript), is an open question bound to its turn, with its questions and options as data. It is
 // answered by AnswerAsync with the request's own response.
-public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity, string? model = null, bool plan = false, string? approvalPolicy = null) : IInboxAdapter
+// X6 approvals, first part (INERT: no launch starts a Codex keeper that asks, CodexPermissions): the server's requests to approve one
+// command (item/commandExecution/requestApproval) or one file change (item/fileChange/requestApproval) are open questions too, each
+// with exactly two answers, Allow and Deny, and the call's input as data. Shapes read from the installed Codex's generated schema
+// (cli 0.178.0, Dec 16); no approval has been seen live yet. Nothing here answers one: not by default, not by rule, not after a wait.
+// sandbox: thread/start's own (read-only | workspace-write | danger-full-access); null leaves the person's Codex configuration as it is.
+public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity, string? model = null, bool plan = false, string? approvalPolicy = null, string? sandbox = null) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
@@ -27,7 +32,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         [Cap.SafePoints] = new(Support.Unsupported, "codex:not-yet-observed"), [Cap.ConcurrentOwnerInput] = new(Support.Unsupported, "codex:not-observed"),
         [Cap.BackgroundPhase] = new(Support.Unsupported, "codex:no-background-phase"),
         [Cap.DurableIngestionQuery] = new(Support.Unsupported, "adapter-lifetime-only"), [Cap.StateEvents] = new(Support.Qualified, "codex:turn-started-completed"),
-        [Cap.Answer] = new(Support.Qualified, "codex:request-user-input-one-string-a-question"), [Cap.Questions] = new(Support.Qualified, "codex:request-user-input-only"), [Cap.AnswerResolution] = new(Support.Qualified, "codex:server-request-resolved"),
+        [Cap.Answer] = new(Support.Qualified, "codex:request-user-input-one-string-a-question"), [Cap.Questions] = new(Support.Qualified, "codex:request-user-input-and-command-or-file-change-approval"), [Cap.AnswerResolution] = new(Support.Qualified, "codex:server-request-resolved"),
     }, MaxInputBytes);
     sealed class Op(Guid id, string fingerprint, ReadOnlyMemory<byte> payload)
     {
@@ -60,6 +65,9 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     sealed class Resolving(Guid question, Guid op) { public readonly Guid Question = question, Op = op; public bool Written, Seen; }
     readonly Dictionary<string, Resolving> resolving = [];
     readonly List<(JsonElement Id, string Turn, CodexQuestion Question)> secrets = []; // secret-only requests read before turn/start was answered
+    // X6: a file-change item's changes as the server last wrote them, by item id. Its approval request names the item and carries none.
+    readonly Dictionary<string, (string Turn, JsonElement Changes)> fileChanges = [];
+    static readonly CodexOption[] AllowOrDeny = [new("Allow", "Let this one call run as asked."), new("Deny", "Refuse this call; the turn goes on.")];
     readonly Lock gate = new();
     readonly Dictionary<Guid, Op> ops = [];
     readonly List<Op> held = [];
@@ -100,7 +108,12 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     // distinct, an option a label. Anything else, a request outside this thread, or one past the cap, opens nothing.
     void OnRequested(JsonElement id, string method, JsonElement p)
     {
-        if (method != "item/tool/requestUserInput" || Text(p, "turnId") is not { Length: > 0 } turn || Text(p, "itemId") is not { } item) { return; }
+        if (Text(p, "turnId") is not { Length: > 0 } turn || Text(p, "itemId") is not { } item) { return; }
+        if (method != "item/tool/requestUserInput")
+        {
+            if (Approval(method, p, turn, item) is var (what, input)) { Open(id, p, turn, item, [new(what, "Permission", what, false, false, AllowOrDeny)], input); }
+            return;
+        }
         var asked = new List<CodexAsked>();
         if (Prop(p, "questions") is not { ValueKind: JsonValueKind.Array } list) { return; }
         foreach (var q in list.EnumerateArray())
@@ -121,6 +134,47 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             asked.Add(new(name, Text(q, "header") ?? "", text, Prop(q, "isOther").ValueKind == JsonValueKind.True, Prop(q, "isSecret").ValueKind == JsonValueKind.True, options));
         }
         if (asked.Count == 0) { return; }
+        Open(id, p, turn, item, asked, null);
+    }
+    // X6: what an approval request asks, and the call's input exactly as the server wrote it, or null for a request this adapter does
+    // not show, which stays unanswered. The text says only what kind of call it is, and the server's own reason when it gives one:
+    // nothing of the input is rendered into it. Shown only when "accept" would mean this one call and nothing more, and the whole of
+    // what would run is here to show:
+    // a command: kind "command" (or none, the schema's default), its command there, and no managed-network prompt. writeStdin
+    // carries no input to show, and humanCommand is sent only to a client that declared requiredHumanApproval (this one does not).
+    // a file change: the item's changes read earlier in this turn (item/started, item/fileChange/patchUpdated), and no grantRoot,
+    // which asks for writes under a root "for the remainder of the session": a grant for the session is never given from here.
+    (string Text, string Input)? Approval(string method, JsonElement p, string turn, string item)
+    {
+        var why = Text(p, "reason") is { Length: > 0 } reason ? ": " + reason : "";
+        if (method == "item/commandExecution/requestApproval")
+        {
+            var plain = Prop(p, "kind") is { ValueKind: JsonValueKind.Undefined } or { ValueKind: JsonValueKind.String } && (Text(p, "kind") ?? "command") == "command";
+            return plain && Text(p, "command") is { Length: > 0 } && None(p, "networkApprovalContext") ? ("Run a command" + why, p.GetRawText()) : null;
+        }
+        if (method != "item/fileChange/requestApproval" || !None(p, "grantRoot")) { return null; }
+        lock (gate)
+        {
+            return fileChanges.TryGetValue(item, out var seen) && seen.Turn == turn && seen.Changes.GetArrayLength() > 0
+                ? ("Change files" + why, "{\"request\":" + p.GetRawText() + ",\"changes\":" + seen.Changes.GetRawText() + "}") : null;
+        }
+    }
+    static bool None(JsonElement e, string name) => Prop(e, name).ValueKind is JsonValueKind.Undefined or JsonValueKind.Null;
+    // X6: the changes of a file-change item, as written. If they are no longer the ones an open approval question shows, that question
+    // is closed and its request left unanswered: an Allow would approve changes the person was never shown. Caller holds the gate.
+    void Changed(string item, string turn, JsonElement changes)
+    {
+        if (fileChanges.TryGetValue(item, out var was) && was.Turn == turn && was.Changes.GetRawText() == changes.GetRawText()) { return; }
+        foreach (var q in questions.Values.Where(q => q.Question.Input is not null && q.Question.ItemId == item).ToArray())
+        {
+            questions.Remove(q.Question.Id); retired.Add(q.Question.Id);
+            Emit("question-closed", null, null, q.Question.Id);
+        }
+        if (fileChanges.Count >= capacity) { fileChanges.Clear(); }
+        fileChanges[item] = (turn, changes);
+    }
+    void Open(JsonElement id, JsonElement p, string turn, string item, List<CodexAsked> asked, string? input)
+    {
         lock (gate)
         {
             if (lost || threadId is null || Text(p, "threadId") != threadId) { return; }
@@ -141,7 +195,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
                 SkipSecrets(id, new(qid, item, asked));
                 return;
             }
-            questions[qid] = new(id, turn, new(qid, item, asked));
+            questions[qid] = new(id, turn, new(qid, item, asked, input));
             Emit("question", current?.Op ?? writing, null, qid);
         }
     }
@@ -171,7 +225,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         using var bound = new CancellationTokenSource(NegotiateWithin);
         await rpc.RequestAsync("initialize", new CodexInitialize(new("agent_bridge", "Agent Bridge", version), plan ? new(true) : null), CodexJson.Default.CodexInitialize, bound.Token);
         await rpc.NotifyAsync("initialized", bound.Token);
-        var thread = await rpc.RequestAsync("thread/start", new CodexThreadStart(cwd, model, approvalPolicy), CodexJson.Default.CodexThreadStart, bound.Token);
+        var thread = await rpc.RequestAsync("thread/start", new CodexThreadStart(cwd, model, approvalPolicy, sandbox), CodexJson.Default.CodexThreadStart, bound.Token);
         var id = thread.GetProperty("thread").GetProperty("id").GetString();
         // Without a model to name, Plan mode cannot be asked for, and a session launched to plan must not quietly run without it.
         if (plan && (model ?? Text(thread, "model")) is not { Length: > 0 }) { throw new InvalidDataException("codex:plan-mode-needs-a-model"); }
@@ -341,6 +395,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         catch (JsonException) { return null; }
         using (doc)
         {
+            // X6, first part: an approval is not answered yet (next slice), and never as user input is: nothing is written.
+            if (question.Input is not null) { return null; }
             if (doc.RootElement.ValueKind != JsonValueKind.Object || doc.RootElement.EnumerateObject().Count() != question.Questions.Count(q => !q.Secret)) { return null; }
             using var buffer = new MemoryStream();
             using (var w = new Utf8JsonWriter(buffer))
@@ -410,7 +466,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             ended[id] = status; endedOrder.Enqueue(id);
             if (endedOrder.Count > capacity && endedOrder.Dequeue() is var old) { ended.Remove(old); cancels.Remove(old); }
             Emit("turn-end:" + status, t.Op, status == "completed" ? Processed : null);
-            CloseQuestions(id);
+            CloseQuestions(id); fileChanges.Clear();
             // A steered message was consumed by this turn: processed only if the turn completed, as for the send that started it.
             foreach (var (steered, s) in steers.Where(s => s.Value.Turn == id && s.Value.Now is not null).ToArray())
             {
@@ -496,6 +552,10 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             else if (method.StartsWith("item/", StringComparison.Ordinal))
             {
                 turnId = Text(p, "turnId");
+                // X6: read before anything else is decided of the line, so the changes are here when their approval is asked for.
+                var (file, changes) = method == "item/fileChange/patchUpdated" ? (Text(p, "itemId"), Prop(p, "changes"))
+                    : method == "item/started" && Text(Prop(p, "item"), "type") == "fileChange" ? (Text(Prop(p, "item"), "id"), Prop(Prop(p, "item"), "changes")) : default;
+                if (file is not null && turnId is not null && changes.ValueKind == JsonValueKind.Array) { Changed(file, turnId, changes); }
                 // The item Codex makes of a steered message carries the client id it was sent with: correlated evidence, by name, that the
                 // runtime took it into this turn. Nothing less moves a steer to runtime-ingested.
                 if (Prop(p, "item") is { ValueKind: JsonValueKind.Object } item && Text(item, "type") == "userMessage" && Guid.TryParseExact(Text(item, "clientId"), "D", out var named)
@@ -546,6 +606,10 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
 // What Codex's request_user_input asks, as the app-server sends it (ToolRequestUserInputParams; read from the installed Codex's
 // generated schema, Dec 16): one or more questions, each with its own id, to be answered together. Other: free text is allowed.
 // Secret: the answer is one, and must not be shown or carried as ordinary text.
-public sealed record CodexQuestion(Guid Id, string ItemId, IReadOnlyList<CodexAsked> Questions);
+// Input: for an approval (X6), the call's input exactly as the server wrote it (JSON), which is what an Allow lets run: a command's
+// request params (its command and cwd among them), or { "request": <a file change's request params>, "changes": <that item's changes> }.
+// The question's text never renders it, so whatever shows a permission to a person must show this before offering Allow: approving a
+// call unseen is not an approval. Null for a request_user_input question.
+public sealed record CodexQuestion(Guid Id, string ItemId, IReadOnlyList<CodexAsked> Questions, string? Input = null);
 public sealed record CodexAsked(string Id, string Header, string Text, bool Other, bool Secret, IReadOnlyList<CodexOption>? Options);
 public sealed record CodexOption(string Label, string Description);
