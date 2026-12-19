@@ -1038,7 +1038,8 @@ Only the keys above can be set. Each change is read back as `serve` would read i
 one that would leave a problem is not written; the file is replaced in one step. The one
 exception is a `launch.resumableKeep` or `launch.resumableMinAgeDays` value that was already
 wrong in the file and that the change leaves as it was: `serve` only ignores it, so a change to
-another key is written and the wrong value is said as a `Warning:`. The
+another key is written and the wrong value is said as a `Warning:`. Setting that key itself, even
+to the wrong value it already has, is refused. The
 commands rewrite the file without its comments.
 
 Then restart `serve`. It logs `launching sessions is on: 1 workspace(s) approved (Bridge

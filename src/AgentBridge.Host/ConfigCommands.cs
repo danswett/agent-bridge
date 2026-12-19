@@ -204,7 +204,7 @@ public static class ConfigCommands
             catch (JsonException) { node = JsonValue.Create(value); }
             parent[parts[^1]] = node;
         }
-        if (!Save(path, root, error)) { return 1; }
+        if (!Save(path, root, error, key)) { return 1; }
         output.WriteLine($"{(value is null ? "Unset" : "Set")} {key}." + (key.StartsWith("agentMessaging.", StringComparison.Ordinal) ? " It applies from the next message; no restart is needed."
             : key == "agents.headless.copilot" ? " It applies from the next launch; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
         return 0;
@@ -229,13 +229,14 @@ public static class ConfigCommands
 
     // Checked as serve would read it, in memory, so a change that is refused is never written
     // anywhere; then written in one step.
-    internal static bool Save(string path, JsonObject root, TextWriter error)
+    // target: the key a config set names, whose wrong value is refused even if the file already held it (#8731).
+    internal static bool Save(string path, JsonObject root, TextWriter error, string? target = null)
     {
         root["version"] ??= HostSettings.Version;
         var text = root.ToJsonString(Pretty) + Environment.NewLine;
         var folder = Path.GetDirectoryName(path)!;
         var (settings, problem) = HostSettings.Parse(text, path);
-        var untouched = settings.Launch.RetentionWarnings.Where(Untouched(path, root)).ToList();
+        var untouched = settings.Launch.RetentionWarnings.Where(Untouched(path, root, target)).ToList();
         var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems)
             .Concat(settings.Launch.RetentionWarnings.Except(untouched, StringComparer.Ordinal)).ToList();
         if (problems.Count > 0)
@@ -251,8 +252,8 @@ public static class ConfigCommands
     }
 
     // A retention value already wrong in the file, that this change leaves exactly as it was, is said but does not
-    // block an unrelated change (#8629): serve only ignores it. Setting that key, even to another wrong value, is refused.
-    static Func<string, bool> Untouched(string path, JsonObject root)
+    // block an unrelated change (#8629): serve only ignores it. Setting that key, even to the wrong value it has, is refused.
+    static Func<string, bool> Untouched(string path, JsonObject root, string? target)
     {
         JsonObject? old = null;
         try
@@ -261,7 +262,7 @@ public static class ConfigCommands
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
         if (old?["launch"] is not JsonObject was || root["launch"] is not JsonObject now) { return _ => false; }
-        return w => w.Split(' ')[0] is "launch.resumableKeep" or "launch.resumableMinAgeDays" && w.Split(' ')[0][7..] is var key
+        return w => w.Split(' ')[0] is "launch.resumableKeep" or "launch.resumableMinAgeDays" && w.Split(' ')[0] != target && w.Split(' ')[0][7..] is var key
             && was[key] is not null && JsonNode.DeepEquals(was[key], now[key]);
     }
 }
