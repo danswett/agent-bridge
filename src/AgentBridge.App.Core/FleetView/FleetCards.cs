@@ -34,7 +34,16 @@ namespace AgentBridge.App.Core.FleetView
         public bool RunningOpen
         {
             get => runningOpen;
-            set { if (Set(ref runningOpen, value)) { Raise(nameof(RunningRows)); Raise(nameof(ShowAllText)); Raise(nameof(RunningName)); } }
+            set { if (Set(ref runningOpen, value)) { Raise(nameof(RunningRows)); Raise(nameof(ShowAllText)); Raise(nameof(RunningName)); Resized(); } }
+        }
+
+        // Changes only when the person opens, closes or shows all: the preview keeps its footprint across a refresh (rule 14).
+        public int PreviewEpoch { get; private set; }
+
+        void Resized()
+        {
+            PreviewEpoch++;
+            Raise(nameof(PreviewEpoch));
         }
 
         public IReadOnlyList<FleetSessionRow> RunningRows => runningOpen && card.Running is { } r ? (showAll ? r.Rows : r.First) : [];
@@ -47,6 +56,7 @@ namespace AgentBridge.App.Core.FleetView
             showAll = true;
             Raise(nameof(RunningRows));
             Raise(nameof(ShowAllText));
+            Resized();
         }
 
         public MachineRowViewModel? Actions { get => actions; internal set => Set(ref actions, value); }
@@ -117,6 +127,13 @@ namespace AgentBridge.App.Core
             rosterCurrent = read is not null;
             SyncFleetCards();
             if (shown != FleetCardsShown) { Raise(nameof(FleetCardsShown)); }
+        }
+
+        // A Needs you row opened from its card: the session as the lane opens it (rule 5, §6.1), keyboard focus with it.
+        public void OpenFleetSession(FleetCardViewModel card, FleetSessionRow row)
+        {
+            if (!row.CanOpen) { return; }
+            Open(card.Id == LocalMachineId ? Machine.LocalKey : card.Id, row.SessionId, focus: true);
         }
 
         // The cards in the page's order; a card keeps its disclosure state, and takes its machine's actions from its row.

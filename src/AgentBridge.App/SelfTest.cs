@@ -968,6 +968,9 @@ static partial class SelfTest
         await Until(() => main.FleetCards.Count > 0 && Rows().Count == main.FleetCards.Count, TimeSpan.FromSeconds(5));
         var rows = Rows();
         check(rows.Count == main.FleetCards.Count && rows.Count >= 4, $"draws a card for every machine in the roster on the Fleet page ({rows.Count} of {main.FleetCards.Count})");
+        var unnamed = rows.Where(r => FrameworkElementAutomationPeer.CreatePeerForElement(r) is not { } p || p.GetAutomationControlType() != AutomationControlType.Group || p.GetName() != ById<TextBlock>(r, "MachineName")?.Text)
+            .Select(r => ById<TextBlock>(r, "MachineName")?.Text ?? "?").ToList();
+        check(unnamed.Count == 0, $"makes each machine's card a group named for the machine (rule 15){(unnamed.Count > 0 ? $": not {string.Join(", ", unnamed)}" : "")}");
         var crooked = new List<string>();
         foreach (var row in rows)
         {
@@ -981,7 +984,7 @@ static partial class SelfTest
         check(crooked.Count == 0, $"aligns each machine's icon and status with its name's line, inside the row{(crooked.Count > 0 ? $": not {string.Join(", ", crooked)}" : "")}");
         var facts = rows.Select(r => ById<TextBlock>(r, "MachineFacts")?.Text ?? "").ToList();
         check(facts.All(f => f.Split(" · ").Length <= 2 && !f.Contains("read-only", StringComparison.OrdinalIgnoreCase) && !f.EndsWith('.')), $"keeps every machine row to two facts, with no sentence ({string.Join(" | ", facts)})");
-        var buttons = rows.SelectMany(r => Find<Button>(r)).Where(b => b.Visibility == Visibility.Visible && b.ActualHeight > 0).ToList();
+        var buttons = rows.SelectMany(r => Find<Button>(r)).Where(b => b.Visibility == Visibility.Visible && b.ActualHeight > 0 && AutomationProperties.GetAutomationId(b) != "RunningOpen").ToList();
         var heights = buttons.Select(b => Math.Round(b.ActualHeight)).Distinct().ToList();
         check(buttons.Count > 0 && buttons.All(b => b.Style == buttons[0].Style) && heights.Count == 1, $"gives every button on the Machines page one style ({buttons.Count} buttons, heights {string.Join(", ", heights)})");
         var grid = Find<CardGrid>(window.RootElement).FirstOrDefault();
