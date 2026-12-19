@@ -147,18 +147,31 @@ static partial class CiClusterPrs
 
     static List<(CiClusterFailure Failure, string Test)> FailedTests(List<CiClusterFailure> failures, CiClusterSession s)
     {
-        var lists = new Dictionary<long, Dictionary<string, CiClusterArtifact>>();
+        var lists = new Dictionary<long, (Dictionary<string, CiClusterArtifact> Named, bool Partial)>();
         var named = new List<(CiClusterFailure, string)>();
         foreach (var f in failures)
         {
             try
             {
-                if (!lists.TryGetValue(f.Run, out var list)) lists[f.Run] = list = Artifacts(s.Gh("api", $"repos/{s.Repository}/actions/runs/{f.Run}/artifacts?per_page=100"));
+                if (!lists.TryGetValue(f.Run, out var list))
+                {
+                    var json = s.Gh("api", $"repos/{s.Repository}/actions/runs/{f.Run}/artifacts?per_page=100");
+                    lists[f.Run] = list = (Artifacts(json), Partial(json));
+                }
                 var artifact = $"test-hang-{f.Os}-{f.Shard}";
-                if (list.TryGetValue(artifact, out var a) && s.Read(a, $"PR #{f.Pr} run {f.Run} {artifact}", main: false) is { } results)
+                if (!list.Named.TryGetValue(artifact, out var a))
+                {
+                    // Past the first page the shard's artifact may still exist: not "no failed tests", but unread.
+                    if (list.Partial) s.Incomplete.Add($"PR #{f.Pr} run {f.Run} {artifact} not read (past the run's first 100 artifacts)");
+                }
+                else if (s.Read(a, $"PR #{f.Pr} run {f.Run} {artifact}", main: false) is { } results)
                     named.AddRange(results.Where(r => r.Value == "Failed").Select(r => (f, r.Key)));
             }
-            catch (Exception e) when (IsReadFailure(e)) { s.Warnings.Add($"PR #{f.Pr} run {f.Run}'s artifacts unreadable ({e.Message})."); }
+            catch (Exception e) when (IsReadFailure(e))
+            {
+                s.Warnings.Add($"PR #{f.Pr} run {f.Run}'s artifacts unreadable ({e.Message}).");
+                s.Incomplete.Add($"PR #{f.Pr} run {f.Run} test-hang-{f.Os}-{f.Shard} not read (artifact list unreadable)");
+            }
         }
         return named;
     }
@@ -175,6 +188,14 @@ static partial class CiClusterPrs
         foreach (var a in JsonSerializer.Deserialize<JsonElement>(json).GetProperty("artifacts").EnumerateArray().Where(a => !a.GetProperty("expired").GetBoolean()))
             named.TryAdd(a.GetProperty("name").GetString() ?? "", new(a.GetProperty("id").GetInt64(), a.TryGetProperty("size_in_bytes", out var size) ? size.GetInt64() : 0));
         return named;
+    }
+
+    /// <summary>Whether a run's artifact page leaves some unlisted (<c>total_count</c> past the page).</summary>
+    internal static bool Partial(string json)
+    {
+        var root = JsonSerializer.Deserialize<JsonElement>(json);
+        return root.TryGetProperty("total_count", out var total) && total.ValueKind == JsonValueKind.Number
+            && total.GetInt64() > root.GetProperty("artifacts").GetArrayLength();
     }
 
     [GeneratedRegex(@"\Aproduct \((?<os>[A-Za-z0-9_.-]+), (?<k>[1-9][0-9]?)/(?<n>[1-9][0-9]?)\)\z")] internal static partial Regex ShardPattern();
