@@ -83,7 +83,10 @@ public static class SlotLayout
     // kept verification is there and does not match. root\current only when there is no pointer, or when the pointer is
     // damaged, unreadable or names no usable folder, or a read cannot tell: then the list is what SlotEntry's
     // LegacyFallback would start, current\<entry> if it is there and not a link (Fable's Ruling B), and note hears one
-    // line saying so and why. Null when the folder is not a payload of an installation (no Update.exe), where the app
+    // line saying so and why. Not when Current is refused for a kept verification that does not match and no Previous
+    // is usable: the launcher verifies that slot again in full and starts current\ only if that and a repair fail, which
+    // cannot be told beforehand, so nothing is trusted then (Fable's design call). Null when the folder is not a payload
+    // of an installation (no Update.exe), where the app
     // beside the host is the app. The entries are spelled from the installation root's final path (junctions, subst and
     // short names resolved), the spelling a caller's image is reported in. note hears, in plain words, why a folder was
     // not trusted.
@@ -116,6 +119,7 @@ public static class SlotLayout
             if (!PointerShape(state)) { return Fallback(root, entry, "the slot pointer is not one the launcher would load", note); }
             var named = new List<string>(2);
             var refused = new List<string>(2);
+            string? mismatched = null;
             foreach (var key in (string[])["Current", "Previous"])
             {
                 if (!state.TryGetProperty(key, out var target) || target.ValueKind == JsonValueKind.Null) { continue; }
@@ -131,6 +135,7 @@ public static class SlotLayout
                             note?.Invoke($"Slot {name} (Current) was accepted without a kept verification.");
                             break;
                         default:
+                            if (key == "Current") { mismatched = name; }
                             refused.Add($"Slot {name} ({key}) has no verification that matches it; its app is not trusted until the slot is verified again.");
                             continue;
                     }
@@ -138,6 +143,17 @@ public static class SlotLayout
                 }
                 catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException or JsonException or ArgumentException)
                 { refused.Add($"Slot {name} ({key}) is not trusted: {e.Message}"); }
+            }
+            if (named.Count == 0 && mismatched is not null)
+            {
+                // Fable's design call on #8485: for a Current whose kept verification does not match, SlotEntry.Current ->
+                // SlotPointer.Read -> Restore -> Launch finds Recall null and verifies the slot again with a full Pin, which
+                // rewrites the kept file and starts the slot; LegacyFallback (current\) runs only if that Pin and a Repair
+                // both fail, which the host cannot tell beforehand. So current\ is not trusted; once the launcher has
+                // verified the slot again, the next check (namedApps runs per call) accepts it.
+                note?.Invoke($"In {root}, slot {mismatched} (Current) has a kept verification that does not match it, and no usable Previous; the launcher verifies it again in full before starting it and starts current\\ only if that and a repair fail, which cannot be told beforehand, so its app and current\\ are both not trusted until the slot is verified again."
+                    + (refused.Count > 1 ? " " + string.Join(" ", refused.Where(r => !r.Contains("(Current)"))) : ""));
+                return [];
             }
             if (named.Count == 0) { return Fallback(root, entry, "the slot pointer names no usable folder: " + string.Join(" ", refused), note); }
             foreach (var reason in refused) { note?.Invoke(reason); }

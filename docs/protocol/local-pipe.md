@@ -250,7 +250,10 @@ folder the slot pointer names (`SlotLayout.NamedEntries`): its Current slot unle
 verification there does not match it, and its Previous slot once verified, so the app of the
 slot just switched away from may still report. When the pointer is damaged or unreadable,
 names no usable folder, or cannot be read with certainty, it is the app the launcher falls
-back to, `current\AgentBridge.exe` (not a link), and the host logs one line saying why.
+back to, `current\AgentBridge.exe` (not a link), and the host logs one line saying why. The
+exception: when Current is refused because its kept verification does not match and no
+Previous is usable, no app is trusted, since the launcher verifies that slot again in full and
+starts `current\` only if that and a repair fail; once the slot is verified again it is trusted.
 
 `session.launch` checks caller classification afresh. An untraceable caller is refused
 with `untraceableCaller` and audited as `unknown:local`, without trusting identity fields
