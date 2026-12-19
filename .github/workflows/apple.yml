@@ -19,10 +19,15 @@ concurrency:
 
 jobs:
   native-clients:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 20
+    # The OS 26 Apple stack needs Swift tools 6.2 (#7891); the image's default Xcode can change under us, so pick it by path.
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Show the selected Xcode
+        run: xcodebuild -version && swift --version
       - name: Install project tools
         run: brew install xcodegen
       # SwiftFormat is pinned by version and SHA-256 so a runner image or Homebrew upgrade cannot change the lint
