@@ -88,6 +88,11 @@ public static class IdleRelaunch
 
     // What a restart keeps (each card's reply words, by session) and what it cannot, each in plain words. `open` names
     // the app's other unsaved surfaces (the Launch form, Settings, a dialog) in the caller's words.
+    // The same session id can live on two hosts, so a draft is keyed by both.
+    public static string Key(string host, string id) => host + "/" + id;
+
+    static string Key(SessionCardViewModel card) => Key(card.HostKey, card.Id);
+
     public static Carried Carry(IEnumerable<SessionCardViewModel> cards, IEnumerable<Deliveries> deliveries, IEnumerable<string>? open = null)
     {
         var kept = new Dictionary<string, Draft>(StringComparer.Ordinal);
@@ -123,7 +128,7 @@ public static class IdleRelaunch
                 if (words.Length == 0 && parked.Text.Length > 0 && parked.Attachments.Count == 0) { words = parked.Text; }
                 else { lost.Add($"a reply set aside in {title}"); }
             }
-            if (words.Length > 0) { kept[card.Id] = new(card.Title, words); }
+            if (words.Length > 0) { kept[Key(card)] = new(card.Title, words); }
             if (card.Question?.InFlight == true) { named++; lost.Add($"an answer on its way in {title}; check that it arrived"); }
             if (card.Question?.HasDraft == true) { lost.Add($"an answer you were writing in {title}"); }
             if (card.OrphanText is not null) { lost.Add($"words kept from a question that had gone in {title}"); }
@@ -304,9 +309,9 @@ public static class IdleRelaunch
             var restored = 0;
             foreach (var card in cards)
             {
-                if (card.Reply is not { Text.Length: 0 } reply || !pending.TryGetValue(card.Id, out var draft)) { continue; }
+                if (card.Reply is not { Text.Length: 0 } reply || !pending.TryGetValue(Key(card), out var draft)) { continue; }
                 reply.Text = draft.Text;
-                pending.Remove(card.Id);
+                pending.Remove(Key(card));
                 restored++;
             }
             if (restored > 0) { Tidy(); }
