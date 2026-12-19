@@ -2104,6 +2104,16 @@ Quality-ordered hosted execution can establish actual RED. The one self-test che
 failed on win-arm64 (main 62c35b0a, the text box's clear button) now settles unrelated
 layout before the button appears and keeps its short look after it (`HoldProbe`), so a hold
 the button itself arms still fails; that is a fix for that check, not for the x64 failure.
+It still held on win-arm64 with the guard armed just after focus, so focus is now its own
+settled act with a measured line of its own, the button is brought by setting the text, and a
+held look says what armed the guard and what moved (`HoldProbe.Cause`). The bottom-bounce
+checks no longer fail on one blank sample (#4301): they report the worst run of blank frames
+while scrolling and the total blank time, and fail past 100 ms in one run, past 250 ms in
+all, or on a blank view once nothing moves (`BlankRun`). Both bounds apply on every
+architecture: x64 used to fail on one blank sample, and that strictness is deliberately
+given up for a measured bound. A blank that begins and ends inside one gap between samples
+is not seen by this check. The self-test's result, measured lines included, is printed to
+the job log on every run, passing or not (`build/app-self-test.ps1`).
 The reported x64 failure is intermittent: one green run is neither a reproduced
 failure nor proof that it is fixed. Cause capture must come from a failing run.
 
