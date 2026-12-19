@@ -183,6 +183,36 @@ public class AutoArmWorkflowTests
         Assert.DoesNotContain("dotnet build", Raw, StringComparison.Ordinal);
     }
 
+    // Review, Dec 18. `echo "sha=$(git rev-parse HEAD)"` hid a failed git behind a successful echo, keying the evaluator to an
+    // empty SHA that every later main with the same rules would hit. The step must stop instead, and only keys a full commit.
+    [Theory]
+    [InlineData(Main, 0, true)]
+    [InlineData("", 128, false)]
+    [InlineData("", 0, false)]
+    [InlineData("abcdef", 0, false)]
+    public void It_keys_the_evaluator_only_to_a_full_commit_of_main(string gitSays, int gitExit, bool keyed)
+    {
+        var step = Steps(Jobs).Single(s => s.Step.Children.ContainsKey("id") && Scalar(s.Step, "id") == "main").Step;
+        var output = Path.GetTempFileName();
+        try
+        {
+            var start = new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsWindows()
+                ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true, WorkingDirectory = Root };
+            start.ArgumentList.Add("-c");
+            start.ArgumentList.Add(("git() { [ -z \"$GIT_SAYS\" ] || echo \"$GIT_SAYS\"; return $GIT_EXIT; }\n" + Scalar(step, "run")).ReplaceLineEndings("\n"));
+            start.Environment["GIT_SAYS"] = gitSays;
+            start.Environment["GIT_EXIT"] = gitExit.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            start.Environment["GITHUB_OUTPUT"] = output;
+            using var process = System.Diagnostics.Process.Start(start)!;
+            process.StandardOutput.ReadToEnd();
+            process.WaitForExit();
+
+            Assert.Equal(keyed, process.ExitCode == 0);
+            Assert.Equal(keyed ? $"sha={Main}" : "", File.ReadAllText(output).Trim());
+        }
+        finally { File.Delete(output); }
+    }
+
     // The snapshot query must ask for every field arm-check's clear fixture carries, or a clean pull
     // request could never arm; and for the node id and auto-merge state the workflow acts on.
     [Fact]
