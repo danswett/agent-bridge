@@ -323,6 +323,12 @@ a name of at most 255 UTF-8 bytes with no control characters.
 - **How.** The host, running as the same user as the agent, reads each file, hashes it, and puts it in its attachment store in 11 KiB
   chunks under the sender's principal `agent:<machine>/<session>`, the peer the inbox claims it as. A file that changes while it is read
   fails the store's sha256 check and is refused. The relay message names each file `{id, name, size, sha256}`.
+- **Another machine, the target side (S2).** A host takes host operation `agent.lite.attach`
+  `{session, files: [{id, name, size, sha256, blob: {id, key}}]}` only from a host of the same account it trusts as for
+  `agent.lite.send`, and only with its lite mode on and a blob store. It starts fetching each blob from the relay's blob store into its
+  attachment store under `agent:<sending device id>/<session>` (the device id from the channel, never the body) and answers
+  `{files: [{id, received, complete} | {id, error}]}` or `{refused: <code>}`; asking again reports how far each has got. Only that
+  agent's signed message can claim them; unclaimed, they expire with the store's hold. Sending side: next slice.
 - **What is signed.** With no files the envelope binds the text's UTF-8 bytes, as before. With files it binds byte `0xFF` (never the
   start of UTF-8 text), then `agent-bridge files v1\n<count>\n`, then per file `<sha256> <size> <name UTF-8 byte length> <name>\n`, then
   the text. Ids are not bound. A changed file list is data the envelope did not sign, and is refused.
