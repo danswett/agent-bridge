@@ -348,16 +348,22 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
+    // The workspace is isolated and a repository (#8449, #7183 CCR), so a refusal made after the worktree would leave one under wt.
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("nope")]
     [InlineData("claude-key")]
     public async Task A_Copilot_token_name_that_is_unknown_or_listed_for_another_agent_refuses_before_any_worktree_or_store_read(string name)
     {
+        Git(f.Root, "init", "-q", "-b", "main", app);
+        File.WriteAllText(Path.Combine(app, "README.md"), "hi\n");
+        Git(app, "add", ".");
+        Git(app, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "one");
         var account = new FakeAccount(LaunchAccount.Allowed("unused"));
         var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/" + name] = "fake-pat" });
-        var worktrees = Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0;
+        var config = WithAccount("copilot", new(false, name), new AgentToken("claude-key", "claude", null)) with { Workspaces = [new("App", app, true)] };
 
-        var result = await Launcher(WithAccount("copilot", new(false, name), new AgentToken("claude-key", "claude", null)), account: account, tokenStore: store).LaunchAsync(LaunchOf(), "phone");
+        var result = await Launcher(config, account: account, tokenStore: store).LaunchAsync(LaunchOf(), "phone");
 
         Assert.Equal(LaunchOutcome.Refused, result.Outcome);
         Assert.Contains($"token '{name}'", result.Reason);
@@ -365,7 +371,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(store.Reads);
         Assert.Empty(account.Named);
         Assert.Empty(starter.Specs);
-        Assert.Equal(worktrees, Directory.Exists(f.Root) ? Directory.GetDirectories(f.Root, "*", SearchOption.AllDirectories).Length : 0);
+        Assert.False(Directory.Exists(Path.Combine(f.Root, "wt")) && Directory.EnumerateFileSystemEntries(Path.Combine(f.Root, "wt")).Any());
     }
 
     [Fact]
