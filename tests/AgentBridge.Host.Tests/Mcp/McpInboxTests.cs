@@ -116,20 +116,31 @@ public sealed class McpInboxTests
     }
 
     // A client may show structuredContent instead of content (MCP 2025-06-18). A committed page must carry its text in both, or
-    // that client sees only the cursor while its messages are marked read.
+    // that client sees only the cursor while its messages are marked read. With an ingest log the text is the deduped one: the page
+    // is served once with its commit lost, so the second read shows no body, and structuredContent must show the same.
     [Theory, InlineData(false), InlineData(true)]
     public async Task A_committed_read_carries_its_shown_text_in_structuredContent_too(bool ingest)
     {
         const string framed = "[ab:section=owner]\nMessages from your user...\n\n[ab:from=user|id=m1|seq=1|at=t|pri=normal|n=1] BODY\n\nend page=p1 through=m1 more=false\n";
         var folder = Directory.CreateTempSubdirectory().FullName;
         var conn = new Conn("agent:m/s1", "inbox.read");
-        conn.Answer = op => op == "inbox.commit" ? new JsonObject { ["page"] = "p1" } : new JsonObject { ["text"] = framed, ["page"] = "p1" };
-        try
+        async Task<JsonNode> Read()
         {
             var output = new MemoryStream();
             await new McpServer(() => Task.FromResult<IMcpConnection?>(conn), ingest ? folder : null).RunAsync(Lines(Call(2)), output);
-            var reply = JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!;
-            Assert.Contains("BODY", (string?)reply["result"]!["structuredContent"]!["text"]);
+            return JsonNode.Parse(Encoding.UTF8.GetString(output.ToArray()))!;
+        }
+        try
+        {
+            if (ingest)
+            {
+                conn.Answer = op => op == "inbox.commit" ? throw new McpToolException("closed", McpFailure.Unavailable) : new JsonObject { ["text"] = framed, ["page"] = "p1" };
+                await Read();
+                conn.Calls.Clear();
+            }
+            conn.Answer = op => op == "inbox.commit" ? new JsonObject { ["page"] = "p1" } : new JsonObject { ["text"] = framed, ["page"] = "p1" };
+            var reply = await Read();
+            Assert.Equal(ingest ? "No unread messages.\n\nend page=p1 through=m1 more=false\n" : framed, (string?)reply["result"]!["structuredContent"]!["text"]);
             Assert.Equal(Text(reply), (string?)reply["result"]!["structuredContent"]!["text"]);
             Assert.Equal(["inbox.read", "inbox.commit"], conn.Calls.Select(c => c.Op));
         }
