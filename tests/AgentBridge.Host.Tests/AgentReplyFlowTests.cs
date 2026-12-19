@@ -1044,6 +1044,129 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Single(console.Plans);
     }
 
+    // #8527 P1 (GPT review): a box that holds the handoff's words with its spacing changed (joined, doubled, or after a leading
+    // space) is not the host's own typed text, whatever its letters: it is never pressed on, and the send is not offered again.
+    [Theory]
+    [InlineData("joined")]
+    [InlineData("double")]
+    [InlineData("leading")]
+    public async Task A_stopped_lane_handoff_leaves_its_words_alone_once_their_spacing_differs(string change)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var frame = "journal envelope q12 harmless words " + new string('x', 110);
+        string Changed(string typed) => change switch
+        {
+            "joined" => typed.Replace("journal envelope", "journalenvelope", StringComparison.Ordinal),
+            "double" => typed.Replace("journal envelope", "journal  envelope", StringComparison.Ordinal),
+            _ => " " + typed,
+        };
+        var typed = "";
+        console.OnInject = plan => { typed += Typed(plan); console.Rows = ClaudeIdle(Changed(typed)); };
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
+        Assert.Equal("foreign-draft", await result.ResumeHandoff!());
+        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+    }
+
+    // #8527 review: once a box held words that were not the handoff's, it is never pressed on again, even when a later look
+    // shows only the handoff's own start: until it reads empty the resume stays keyless, then the lane goes on.
+    [Fact]
+    public async Task A_lane_handoff_that_once_met_a_foreign_draft_never_presses_on_a_later_resume()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var typed = "";
+        console.OnInject = plan => { typed += Typed(plan); console.Rows = ClaudeIdle(typed + " why aren't you working?"); };
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Contains(logged, l => l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
+        console.Rows = ClaudeIdle(typed[..^10]);
+        Assert.Equal("foreign-draft", await result.ResumeHandoff!());
+        Assert.Single(console.Plans);
+        console.Rows = ClaudeIdle();
+        Assert.Null(await result.ResumeHandoff!());
+        Assert.Single(console.Plans);
+    }
+
+    // #8527 review: the Enter-only last send that typed nothing (its fence stopped it) wrote no Enter, whatever its submit
+    // fields leave unset: the words still in the box are the host's own, taken back out and offered again.
+    [Fact]
+    public async Task A_lane_handoff_whose_Enter_typed_nothing_is_taken_back_out_and_offered_again()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var typed = "";
+        console.OnInject = plan =>
+        {
+            if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = ClaudeIdle(); return; }
+            typed += Typed(plan);
+            console.Rows = ClaudeIdle(typed);
+        };
+        console.Result = plan => plan.Sends.Any(s => s.Submit != SubmitKey.None) ? new InjectionResult(InjectionStatus.NothingTyped, "stopped before typing") : null;
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
+        Assert.Equal("", typed);
+        Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+    }
+
+    // #8527 review: an empty box after the host's press does not prove its press emptied it (a queued Enter, say, may have
+    // sent the words): once the transcript has moved past the handoff's boundary nothing is pressed or offered again.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stopped_lane_handoff_is_not_offered_again_once_the_transcript_moved(bool afterPress)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var typed = "";
+        console.OnInject = plan =>
+        {
+            if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = ClaudeIdle(); if (afterPress) { Fixture.Append(claude, ClaudePrompt(frame[..20])); } return; }
+            typed += Typed(plan);
+            console.Rows = ClaudeIdle(typed[..^10]);
+            if (!afterPress) { Fixture.Append(claude, ClaudePrompt("something else")); }
+        };
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        if (!afterPress) { Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015"); }
+        Assert.DoesNotContain(logged, l => l.Contains("withdraw cleared", StringComparison.Ordinal));
+        Assert.True(result.ResumeHandoff is null || await result.ResumeHandoff() != ReplyResult.ResumeCleared);
+    }
+
+    // #8527 P2: an injector that throws part way through a handoff may have left its words in the box, so they are marked.
+    [Fact]
+    public async Task A_lane_handoff_whose_injector_threw_part_way_marks_its_words()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var typed = "";
+        console.OnInject = plan => { typed += Typed(plan); console.Rows = ClaudeIdle(typed); };
+        console.Result = plan => plan.Sends.Any(s => s.Submit != SubmitKey.None) ? throw new IOException("the worker went away") : null;
+        var service = Replier();
+        var result = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        console.Result = null;
+        var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+    }
+
     // #8504 P1 (MESSAGING R13): the Enter-only last send ending Interrupted after its Enter may have gone leaves an empty box
     // because Claude took the prompt; that is never "taken back out", so the send is not offered again as a duplicate.
     [Theory]

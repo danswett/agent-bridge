@@ -1014,9 +1014,10 @@ public sealed partial class ReplyService : ISessionReplier
         // #8504: a handoff stopped part way: says which check failed, takes the typed words back out under the fence and
         // screen checks they were typed under, and when it did, hands the lane a resume that offers the send again
         // (bounded per session); words it could not take out are marked.
-        async Task<Attempt> StoppedAsync(string words, string check, int? typed, IReadOnlyList<ScreenRow> was)
+        async Task<Attempt> StoppedAsync(string words, string check, int? typed, int bound, IReadOnlyList<ScreenRow> was)
         {
-            var left = await WithdrawAsync(agent, pid, words, Fence, requireIdle, was);
+            bool Moved() => Unchanged(hook: false);
+            var left = await WithdrawAsync(agent, pid, words, bound, Fence, Moved, revoked: false, requireIdle, was);
             log($"stopped typing a lane handoff into {name} {Short(session.Id)}: check={check}; {(typed is { } count ? $"{count} characters typed" : "typed part way")}; withdraw {left ?? "cleared"}");
             // P1: the box emptied without a press from the host, so its words may have been sent: never offered again.
             if (left == EmptiedUnpressed)
@@ -1025,11 +1026,16 @@ public sealed partial class ReplyService : ISessionReplier
                 return new Attempt(Unconfirmed("the input box no longer proves the reserved text, and it emptied without the host taking anything out, so what was typed may have been sent; it is not offered again"), null, KeysWent: true);
             }
             if (left is null) { fragments.TryRemove(session.Id, out _); } else { fragments[session.Id] = (pid, words); }
+            // #8527: the transcript moved past the handoff's boundary, so what was typed may have been sent: never offered again.
+            if (left == TranscriptAdvanced)
+            {
+                return new Attempt(Unconfirmed("the input box no longer proves the reserved text, and the session recorded something meanwhile, so what was typed may have been sent; it is not offered again"), null, KeysWent: true);
+            }
             var stopped = Unconfirmed(left is null
                 ? "the input box no longer proves the reserved text; what was typed was taken back out"
                 : "the input box no longer proves the reserved text; no further keys will be sent, and what was typed may still be in the box");
             var again = withdrawals.AddOrUpdate(session.Id, 1, (_, c) => c + 1) <= MaxWithdrawals;
-            if (requestId is not null && again) { stopped = stopped with { ResumeHandoff = AgentWithdraw(session, requestId, pid, words, left is null, Fence, requireIdle, was) }; }
+            if (requestId is not null && again) { stopped = stopped with { ResumeHandoff = AgentWithdraw(session, requestId, pid, words, bound, left is null, left == ForeignDraft, Fence, Moved, requireIdle, was) }; }
             return new Attempt(stopped, null, KeysWent: true);
         }
 
@@ -1153,7 +1159,7 @@ public sealed partial class ReplyService : ISessionReplier
                     }
                     if (shown is null)
                     {
-                        if (handoff is not null) { return await StoppedAsync(plan.Composed, check, after.Length, box.Rows); }
+                        if (handoff is not null) { return await StoppedAsync(plan.Composed, check, after.Length, after.Length, box.Rows); }
                         log($"stopped typing a reply into {name} {Short(session.Id)}: its input box did not take an image path as an image");
                         return new Attempt(Unconfirmed($"{name} did not take an attachment as an image, so its path may be left as words in its input box"), null, KeysWent: true);
                     }
@@ -1171,6 +1177,8 @@ public sealed partial class ReplyService : ISessionReplier
                 try { result = await injector.InjectAsync(pid, keys); if (!sent && result.Status == InjectionStatus.NothingTyped) { nothingTyped?.Invoke(); } }
                 catch (Exception e)
                 {
+                    // #8527 P2: the injector may have typed part of this send before it threw, so a handoff's words may be in the box.
+                    if (handoff is not null) { fragments[session.Id] = (pid, plan.Composed); }
                     return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"the injector failed while typing a reply into {name} {Short(session.Id)}", e), null, KeysWent: true);
                 }
                 finally { timeline.InjectEnd(); }
@@ -1178,8 +1186,10 @@ public sealed partial class ReplyService : ISessionReplier
                 {
                     // #8504: a handoff stopped part way takes its own words back out while the typing slot is still held.
                     // P1: once its Enter may have been written, an empty box means the agent took the prompt, so nothing is taken out or offered again.
-                    var entered = send.Enter && (result.SubmitWritten ?? result.EnterWritten) != false;
-                    if (handoff is not null && !entered && (sent || result.Status == InjectionStatus.Interrupted)) { return await StoppedAsync(plan.Composed, $"injector {result.Status}: {result.Detail}", null, box.Rows); }
+                    // #8527: a send that typed nothing wrote no Enter either, whatever its submit fields leave unset.
+                    var entered = send.Enter && result.Status != InjectionStatus.NothingTyped && (result.SubmitWritten ?? result.EnterWritten) != false;
+                    if (handoff is not null && !entered && (sent || result.Status == InjectionStatus.Interrupted))
+                    { return await StoppedAsync(plan.Composed, $"injector {result.Status}: {result.Detail}", null, (send.After?.Length ?? 0) + send.Text.Length, box.Rows); }
                     if (handoff is not null && entered) { fragments[session.Id] = (pid, plan.Composed); }
                     break;
                 }
