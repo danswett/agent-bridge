@@ -2297,6 +2297,52 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Empty(host.Sent(HostOps.Restart));
     }
 
+    // #8877: the Copilot account picker saves launch.copilotAuth through the host and offers the restart it needs; an
+    // older host, which does not report it, never receives a write.
+    [Fact]
+    public async Task The_copilot_account_picker_saves_through_the_host_and_offers_the_restart()
+    {
+        host.Status = host.Status with { Settings = new HostSettingsView(true, CopilotAuth: "auto") };
+        host.On(HostOps.Settings, data =>
+        {
+            host.Status = host.Status with { Settings = host.Status.Settings with { CopilotAuth = data.GetProperty("copilotAuth").GetString() }, RestartRequired = true };
+            return new SettingsResult(host.Status.Settings, RestartRequired: true);
+        });
+        await ConnectedWith(host.Status);
+        Assert.True(settings.CanChangeCopilotAuth);
+        Assert.Equal(0, settings.CopilotAuthIndex);
+
+        settings.CopilotAuthIndex = 2;
+        await settings.CopilotAuthSave;
+
+        Assert.Null(settings.Error);
+        Assert.Equal("cli", Assert.Single(host.Sent(HostOps.Settings)).GetProperty("copilotAuth").GetString());
+        Assert.Equal(2, settings.CopilotAuthIndex);
+        await Wait.UntilAsync(() => settings.RestartRequired, "the restart offer");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("unknown")]
+    public async Task An_older_host_never_receives_a_copilot_account_write(string? auth)
+    {
+        await using var older = new FakeHost { Status = FakeHost.StatusOf() with { Settings = new HostSettingsView(true, CopilotAuth: auth) } };
+        older.Start();
+        await using var olderConnection = older.Connect(ui);
+        var page = new SettingsViewModel(olderConnection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        try
+        {
+            await Wait.UntilAsync(() => page.HostRunning, "the older host");
+
+            Assert.False(page.CanChangeCopilotAuth);
+            page.CopilotAuthIndex = 1;
+            await olderConnection.CallAsync(FakeHost.Barrier);
+
+            Assert.Empty(older.Sent(HostOps.Settings));
+        }
+        finally { page.Detach(); }
+    }
+
     [Theory]
     [InlineData(null, true)]
     [InlineData("unknown", true)]

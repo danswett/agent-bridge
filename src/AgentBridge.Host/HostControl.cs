@@ -277,7 +277,7 @@ public sealed class HostControl
         var offBy = on || folder is null ? null : WhyNotOn(folder);
         return new(settings.RemoteApproval, name, settings.Launch.RemoteFolderTrust, settings.Launch.RemoteFolderTrustDevices is { Count: > 0 } d ? d : null, settings.DevBox.KeepAwake,
             settings.EscapedApproval, settings.EscapedApprovalDevices, settings.PhoneSignIn, settings.FleetShare, settings.FleetLaunchRule,
-            on ? m.Scope : "off", offBy);
+            on ? m.Scope : "off", offBy, settings.Launch.CopilotAuth.ToString().ToLowerInvariant());
     }
 
     // What the app's turn-on (scope "same-person" and remote "own-account", nothing else) would meet, by the same read-back SettingsLocked
@@ -488,12 +488,14 @@ public sealed class HostControl
         // read back as asked: a file the host rejects for another setting reads as all defaults,
         // keep-awake off, so the reply would say off while the service ran, and the next start
         // would turn it off with nothing said. Refused instead, the file as it was.
-        Action<string, string>? check = request.DevBoxKeepAwake is not null || request.FleetLaunchRule is not null || request.AgentMessagingScope is not null ? (path, text) =>
+        Action<string, string>? check = request.DevBoxKeepAwake is not null || request.FleetLaunchRule is not null || request.AgentMessagingScope is not null || request.CopilotAuth is not null ? (path, text) =>
         {
             var (saved, problem) = HostSettings.Parse(text, path);
-            var setting = request.DevBoxKeepAwake is not null ? "Dev Box keep-awake" : request.AgentMessagingScope is not null ? "Agent messaging scope" : "Fleet launch name rule";
+            var setting = request.DevBoxKeepAwake is not null ? "Dev Box keep-awake" : request.AgentMessagingScope is not null ? "Agent messaging scope"
+                : request.FleetLaunchRule is not null ? "Fleet launch name rule" : "Copilot launch account";
             if (problem is not null) { throw new InvalidOperationException($"{setting} was not changed: {problem}; fix config.json first"); }
             if (request.DevBoxKeepAwake is { } want && saved.DevBox.KeepAwake != want) { throw new InvalidOperationException($"Dev Box keep-awake was not changed: {path} would not read back as {(want ? "on" : "off")}; fix its devBox section first"); }
+            if (request.CopilotAuth is { } auth && !string.Equals(saved.Launch.CopilotAuth.ToString(), auth, StringComparison.OrdinalIgnoreCase)) { throw new InvalidOperationException($"Copilot launch account was not changed: {path} would not read back as {auth}"); }
             if (request.FleetLaunchRule is { } rule && saved.FleetLaunchRule != rule) { throw new InvalidOperationException($"Fleet launch name rule was not changed: {path} would not read back as {rule}"); }
             if (request.AgentMessagingScope == "same-person" && saved.AgentMessaging.RemoteEnabled && !LiteKill.IsOn(options.Folder, saved.AgentMessaging)) { throw new InvalidOperationException($"Agent messaging scope was not changed: this machine's kill record ({LiteKill.FileName}) is held or unreadable, so messaging would stay off; a person at the machine fixes it first"); }
             if (request.AgentMessagingScope is { } scope && saved.AgentMessaging.Scope != scope) { throw new InvalidOperationException($"Agent messaging scope was not changed: {path} would not read back as {scope}; a turned-off agentMessaging.remote (a kill), or an unknown agentMessaging key or misspelt section, keeps it off until a person at the machine fixes that"); }
@@ -501,7 +503,7 @@ public sealed class HostControl
         // Turning messaging on also sets remote own-account (owner ruling Dec 12): logged as soon as that write commits, before MCP setup,
         // with what remote was under the config lease and whether a kill was recorded.
         void RemoteSet(string? was) => log($"agent messaging remote set to own-account by the person in the app (was {was ?? "absent"}){(File.Exists(Path.Combine(options.Folder, LiteKill.FileName)) ? "; the recorded kill no longer holds messaging off" : "")}");
-        try { HostConfigFile.Patch(options.Folder, request.RemoteApproval, request.Name, request.RemoteFolderTrust, devices, request.DevBoxKeepAwake, check, request.PhoneSignIn, request.FleetLaunchRule, request.AgentMessagingScope, remoteSetOwnAccount: RemoteSet); }
+        try { HostConfigFile.Patch(options.Folder, request.RemoteApproval, request.Name, request.RemoteFolderTrust, devices, request.DevBoxKeepAwake, check, request.PhoneSignIn, request.FleetLaunchRule, request.AgentMessagingScope, remoteSetOwnAccount: RemoteSet, copilotAuth: request.CopilotAuth); }
         catch (Exception e) when (request.AgentMessagingScope is not null && e is InvalidOperationException or IOException or UnauthorizedAccessException)
         {
             log($"agent messaging scope not changed by the app: {e.Message}");
@@ -540,6 +542,7 @@ public sealed class HostControl
         }
         log($"settings changed by the app{(request.RemoteApproval is { } r ? $": remote approval {(r ? "on" : "off")}" : "")}{(request.RemoteFolderTrust is { } t ? $"; folder trust from devices {(t ? "on" : "off")}" : "")}{(devices is not null ? $"; devices approved for folder trust: {(devices.Count == 0 ? "none" : string.Join(", ", devices.Select(d => d[..8])))}" : "")}{(request.DevBoxKeepAwake is { } k ? $"; Dev Box keep-awake {(k ? "on" : "off")}" : "")}{(request.PhoneSignIn is { } p ? $"; sign-in from devices {(p ? "on" : "off")} at the next start" : "")}{(request.Name is not null ? "; machine name changed" : "")}");
         if (request.FleetLaunchRule is { } launchRule) { log($"fleet name launch rule changed by the app: {launchRule}"); }
+        if (request.CopilotAuth is { } copilotAuth) { log($"Copilot launch account changed by the app: {copilotAuth}, at the next start"); }
         if (request.AgentMessagingScope is { } messagingScope) { log($"agent messaging scope changed by the app: {messagingScope}"); }
         var now = Configured();
         Changed();

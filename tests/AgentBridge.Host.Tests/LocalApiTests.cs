@@ -783,6 +783,42 @@ public sealed class LocalApiTests : IAsyncLifetime
         Assert.Equal(config, File.ReadAllText(path));
     }
 
+    // #8877: the app's picker for how a Copilot launch picks its account writes launch.copilotAuth, keeps the rest of
+    // launch, and is used from the next start: the running host's launch config is read once.
+    [Fact]
+    public async Task The_apps_copilot_account_picker_round_trips_keeps_the_launch_section_and_applies_at_the_next_start()
+    {
+        var path = Path.Combine(profile, "config.json");
+        File.WriteAllText(path, """{"launch":{"remoteFolderTrust":true}}""");
+        var ch = await ConnectAsync();
+        Assert.True((await ch.CallAsync(HostOps.Status)).GetProperty("settings").TryGetProperty("copilotAuth", out var before));
+        Assert.Equal("auto", before.GetString());
+
+        var cli = await ch.CallAsync(HostOps.Settings, new { copilotAuth = "cli" });
+
+        Assert.Equal("cli", cli.GetProperty("settings").GetProperty("copilotAuth").GetString());
+        Assert.True(cli.GetProperty("restartRequired").GetBoolean());
+        var saved = JsonNode.Parse(File.ReadAllText(path))!;
+        Assert.Equal("cli", saved["launch"]!["copilotAuth"]!.GetValue<string>());
+        Assert.True(saved["launch"]!["remoteFolderTrust"]!.GetValue<bool>());
+    }
+
+    [Theory]
+    [InlineData("CLI", "{}")]
+    [InlineData("token", "{}")]
+    [InlineData("pat", """{"permissions":{"remoteApproval":"yes"}}""")]
+    [InlineData("pat", """{"launch":false}""")]
+    public async Task An_invalid_copilot_account_choice_or_config_is_refused_without_writing(string auth, string config)
+    {
+        var path = Path.Combine(profile, "config.json");
+        File.WriteAllText(path, config);
+        var ch = await ConnectAsync();
+
+        await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Settings, new { copilotAuth = auth, name = "not saved" }));
+
+        Assert.Equal(config, File.ReadAllText(path));
+    }
+
     [Theory]
     [InlineData(CallerKind.Agent)]
     [InlineData(CallerKind.Other)]

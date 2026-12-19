@@ -1060,6 +1060,14 @@ needed or requested. Same local-App-only path: agents, the host CLI and relay ca
 hosts omit the view field; the app disables the control rather than sending an unsupported write. No value
 wider than `same-person` can be written.
 
+`host.settings` also accepts `copilotAuth: "auto" | "pat" | "cli"` (#8877), writing `launch.copilotAuth`
+([host-config.md](../host-config.md)) and keeping the rest of `launch`. `HostSettingsView.copilotAuth` reports the
+configured value. Other values, a `launch` that is not an object and a config.json with a problem elsewhere are refused
+before any part of the request is saved, and the host checks that the proposed file reads back as requested. A value
+already in the file that is not valid is replaced. The running host reads its launch config once, so the change
+applies at the next start and `restartRequired` says so. Same local-App-only path. Older hosts omit the view field;
+the app disables the picker rather than sending an unsupported write.
+
 Unknown fields are ignored, and unknown enum values read as the first value listed, as in
 the rest of the protocol.
 

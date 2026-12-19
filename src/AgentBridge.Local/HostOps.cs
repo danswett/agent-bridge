@@ -197,9 +197,10 @@ public enum SignInFailure { Other, Unreachable, Refused, Denied, Expired, Cancel
 // read fresh for each message, with the kill epoch and agentMessaging.remote counted in; null from older hosts.
 // AgentMessagingOffBy: why messaging is off although the config does not ask for it: "kill" when a recorded kill with no
 // agentMessaging.remote own-account keeps it off (only a person at the machine sets that key); null otherwise.
+// CopilotAuth: launch.copilotAuth (#6893), auto, pat or cli, used from the next start; null from older hosts.
 public sealed record HostSettingsView(bool RemoteApproval, string? Name = null, bool RemoteFolderTrust = false, IReadOnlyList<string>? RemoteFolderTrustDevices = null,
     bool DevBoxKeepAwake = false, string? EscapedApproval = null, IReadOnlyList<string>? EscapedApprovalDevices = null, bool PhoneSignIn = false, bool FleetShare = true, string? FleetLaunchRule = null,
-    string? AgentMessagingScope = null, string? AgentMessagingOffBy = null)
+    string? AgentMessagingScope = null, string? AgentMessagingOffBy = null, string? CopilotAuth = null)
 {
     // By the devices in it, not the list object, so a restart is not asked for because two reads
     // of the same file made two lists.
@@ -210,7 +211,7 @@ public sealed record HostSettingsView(bool RemoteApproval, string? Name = null, 
         && (EscapedApprovalDevices is null) == (other.EscapedApprovalDevices is null)
         && (EscapedApprovalDevices ?? []).SequenceEqual(other.EscapedApprovalDevices ?? [], StringComparer.Ordinal)
         && PhoneSignIn == other.PhoneSignIn && FleetShare == other.FleetShare && (FleetLaunchRule ?? "on") == (other.FleetLaunchRule ?? "on") && (AgentMessagingScope ?? "same-person") == (other.AgentMessagingScope ?? "same-person")
-        && AgentMessagingOffBy == other.AgentMessagingOffBy;
+        && AgentMessagingOffBy == other.AgentMessagingOffBy && (CopilotAuth ?? "auto") == (other.CopilotAuth ?? "auto");
 
     public override int GetHashCode() => HashCode.Combine(RemoteApproval, Name, RemoteFolderTrust, RemoteFolderTrustDevices?.Count ?? 0, DevBoxKeepAwake);
 }
@@ -290,9 +291,10 @@ public sealed record SignInRequest(string? Relay = null);
 // FleetLaunchRule: fleetNames.launchRule, on or off, applied at the next launch without restart.
 // AgentMessagingScope: agentMessaging.scope, same-person or off, applied from the next message without restart; only a
 // person's app may send it, and a kill (agentMessaging.remote off) keeps it off, which refuses the change.
+// CopilotAuth: launch.copilotAuth, auto, pat or cli, at the next start.
 public sealed record SettingsRequest(bool? RemoteApproval = null, string? Name = null, bool? RemoteFolderTrust = null, IReadOnlyList<string>? RemoteFolderTrustDevices = null,
     IReadOnlyList<string>? RemoteFolderTrustDevicesWas = null, bool? DevBoxKeepAwake = null, bool? PhoneSignIn = null, string? FleetLaunchRule = null,
-    string? AgentMessagingScope = null, bool RegisterMcp = false);
+    string? AgentMessagingScope = null, bool RegisterMcp = false, string? CopilotAuth = null);
 
 public sealed record SettingsResult(HostSettingsView Settings, bool RestartRequired, bool Conflict = false, AgentMcpRegistrationNotice? McpRegistration = null);
 

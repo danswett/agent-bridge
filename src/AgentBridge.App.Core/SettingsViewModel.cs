@@ -354,6 +354,27 @@ public sealed partial class SettingsViewModel : Observable
         }
     }
 
+    // launch.copilotAuth (#6893, #8877): how a Copilot launch picks its account, by index in CopilotAuthChoices. Saved
+    // through the host and used from its next start. Disabled while the host does not report it (an older host).
+    public static IReadOnlyList<string> CopilotAuthChoices { get; } = ["auto", "pat", "cli"];
+    public bool CanChangeCopilotAuth => HostRunning && host.Can(HostOps.Capability) && !Busy && Status?.Settings.CopilotAuth is "auto" or "pat" or "cli";
+    internal Task CopilotAuthSave { get; private set; } = Task.CompletedTask;
+    public int CopilotAuthIndex
+    {
+        get => Math.Max(0, CopilotAuthChoices.ToList().IndexOf(Status?.Settings.CopilotAuth ?? "auto"));
+        set
+        {
+            if (!CanChangeCopilotAuth || value < 0 || value >= CopilotAuthChoices.Count || CopilotAuthIndex == value) { return; }
+            var auth = CopilotAuthChoices[value];
+            CopilotAuthSave = RunAsync(async () =>
+            {
+                var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(CopilotAuth: auth));
+                if (saved.Settings.CopilotAuth != auth) { throw new InvalidOperationException("The host did not save the Copilot launch account."); }
+                await host.RefreshStatusAsync();
+            });
+        }
+    }
+
     // agentMessaging.scope (docs/design/beta-messaging.md section 3): on is same-person, off is off. Only this person-pressed
     // control writes it; the host refuses any other caller, and a kill (agentMessaging.remote off) keeps it off, which the
     // host reports as a refused change. Disabled while the host does not report a scope (an older host).
@@ -741,7 +762,7 @@ public sealed partial class SettingsViewModel : Observable
     public bool Busy
     {
         get => busy;
-        private set { if (Set(ref busy, value)) { Raise(nameof(CanApproveWorkspace)); Raise(nameof(WorkspaceApprovalAvailability)); Raise(nameof(CanChangeFleetLaunchRule)); Raise(nameof(CanChangeAgentMessaging)); Raise(nameof(CanCheckAgents)); Raise(nameof(CanManageAgents)); Raise(nameof(CanInstallAgents)); Raise(nameof(CanSignInAgents)); Raise(nameof(Agents)); RaiseOffers(); Raise(nameof(UpdateStatus)); RaiseVerification(); } }
+        private set { if (Set(ref busy, value)) { Raise(nameof(CanApproveWorkspace)); Raise(nameof(WorkspaceApprovalAvailability)); Raise(nameof(CanChangeFleetLaunchRule)); Raise(nameof(CanChangeCopilotAuth)); Raise(nameof(CanChangeAgentMessaging)); Raise(nameof(CanCheckAgents)); Raise(nameof(CanManageAgents)); Raise(nameof(CanInstallAgents)); Raise(nameof(CanSignInAgents)); Raise(nameof(Agents)); RaiseOffers(); Raise(nameof(UpdateStatus)); RaiseVerification(); } }
     }
     // The card's Set up follows what the row's would (CanManageAgents), so it is drawn again wherever the rows are.
     void RaiseOffers() { Raise(nameof(AgentOffers)); Raise(nameof(HasAgentOffers)); Raise(nameof(AgentsNavName)); }
