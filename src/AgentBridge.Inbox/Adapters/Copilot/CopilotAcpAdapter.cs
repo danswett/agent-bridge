@@ -84,8 +84,20 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     Turn? current, writing; // writing: its prompt write has started; current: written, awaiting its stopReason
     // #8288 row 1: a turn the runtime started itself (a scheduled prompt, background work), from its assistant.turn_start to its assistant.idle.
     // It holds prompts as our own turn does, and its questions bind to it. Never one while ours is writing or running.
-    sealed record RuntimeTurn(string Id, DateTimeOffset Since);
+    // Seen: its last session/update (or start); Cancelled: StuckRuntimeTurn passed with none, and session/cancel was sent for it.
+    sealed class RuntimeTurn(string id, DateTimeOffset since)
+    {
+        public string Id => id;
+        public DateTimeOffset Since { get; } = since;
+        public DateTimeOffset Seen = since;
+        public bool Cancelled;
+    }
     RuntimeTurn? runtime;
+    // §11.2 item 5: a runtime turn whose end is never seen would hold mail for ever. One with no session/update for StuckRuntimeTurn (the
+    // keeper's long-turn bound, KeeperWatch.After) is sent session/cancel and ends interrupted ("aborted") on its next assistant.idle, or once
+    // a second bound passes without one. A turn with an open question waits on a person, not stuck. Checked every StuckCheckEvery.
+    public TimeSpan StuckRuntimeTurn { get; init; } = KeeperWatch.After;
+    public TimeSpan StuckCheckEvery { get; init; } = KeeperWatch.Every;
     long runs;
     string? Live => (current ?? writing)?.Id ?? runtime?.Id; // under gate: the turn a question or tool call now belongs to
     bool early, quiesced, lost, retrying; // early: turn content arrived for `writing` before its write completed
@@ -519,6 +531,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         if (method == "github.com/copilot/sessionEvent") { OnSessionEvent(p); return; }
         lock (gate)
         {
+            // Only before its cancel: a runtime that streams on after one still ends within the second bound.
+            if (method == "session/update" && runtime is { Cancelled: false } run && Text(p, "sessionId") == sessionId) { run.Seen = Clock(); }
             var update = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var up) ? up : default;
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") is "tool_call" or "tool_call_update"
                 && Text(update, "toolCallId") is { } tool && Live is { } toolTurn)
@@ -553,17 +567,68 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 case "assistant.turn_start" when runtime is null:
                     runtime = new($"acp-run-{++runs}", Clock());
                     Emit("turn-start", null, null, turnId: runtime.Id);
+                    _ = WatchRuntimeAsync(runtime);
                     return;
                 case "assistant.idle" when runtime is { } r:
-                    orphaned = EndUnderGate(r.Id);
                     var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
-                    Emit("turn-end:" + (aborted ? "aborted" : "idle"), null, null, turnId: r.Id);
-                    runtime = null;
+                    orphaned = EndRuntimeUnderGate(r, aborted || r.Cancelled);
                     break;
                 default: return;
             }
         }
-        _ = Task.Run(async () => { await CloseOrphansAsync(orphaned); await PumpAsync(); });
+        Settle(orphaned);
+    }
+    Asked[] EndRuntimeUnderGate(RuntimeTurn r, bool aborted)
+    {
+        var orphaned = EndUnderGate(r.Id);
+        Emit("turn-end:" + (aborted ? "aborted" : "idle"), null, null, turnId: r.Id);
+        runtime = null;
+        return orphaned;
+    }
+    void Settle(Asked[] orphaned) => _ = Task.Run(async () => { await CloseOrphansAsync(orphaned); await PumpAsync(); });
+    async Task WatchRuntimeAsync(RuntimeTurn r)
+    {
+        while (true)
+        {
+            await Task.Delay(StuckCheckEvery);
+            lock (gate)
+            {
+                if (runtime != r) { return; }
+                if (!Stuck(r)) { continue; }
+                if (r.Cancelled) { Settle(EndRuntimeUnderGate(r, true)); return; } // no idle followed the cancel: closed, so mail moves on
+            }
+            // After any answer still being written, as CancelAsync does, and decided again under it: the turn may have ended meanwhile and
+            // mail moved on, and session/cancel is session-scoped, so a stale one would abort the successor's turn.
+            await responding.WaitAsync();
+            string session;
+            lock (gate)
+            {
+                if (runtime != r) { responding.Release(); return; }
+                if (r.Cancelled || !Stuck(r)) { responding.Release(); continue; }
+                // holdPrompts keeps any next prompt back until the cancel is written, even if the turn's own idle ends it first.
+                (r.Cancelled, r.Seen, session, holdPrompts) = (true, Clock(), sessionId!, holdPrompts + 1);
+            }
+            _ = CancelRuntimeAsync(session); // not awaited: a stalled write must not hold off the second bound
+        }
+    }
+    // Under gate: no session/update for the stuck bound, and no open question (a turn waiting on a person is not stuck).
+    bool Stuck(RuntimeTurn r)
+    {
+        var now = Clock();
+        if (!r.Cancelled && questions.Values.Any(q => q.Turn == r.Id)) { r.Seen = now; }
+        return now - r.Seen >= StuckRuntimeTurn;
+    }
+    // Holds `responding` and one holdPrompts, taken by the watch. A failed write leaves the transport closing, which ends the turn.
+    async Task CancelRuntimeAsync(string session)
+    {
+        try { await acp.NotifyAsync("session/cancel", new AcpCancel(session), AcpJson.Default.AcpCancel, CancellationToken.None); }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+        finally
+        {
+            lock (gate) { holdPrompts--; }
+            responding.Release();
+            _ = PumpAsync();
+        }
     }
     // session/request_permission for our session becomes one open question, bound to the turn it was asked in. Its id is derived from this
     // incarnation and the agent's request id, so a duplicate keeps its mapping, a replay after it was answered or closed never reopens it,

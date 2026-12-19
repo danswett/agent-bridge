@@ -20,10 +20,13 @@ public sealed class CopilotAcpAdapterTests
         public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
         public string? DuringPrompt; // turn content delivered and handled while the prompt write is still in progress
         public Action? OnPrompt; // runs once while the next prompt is being written
+        public string? HoldOn;
+        public readonly TaskCompletionSource Holding = new(TaskCreationOptions.RunContinuationsAsynchronously), Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
             if (OnPrompt is { } on && line.Contains("\"session/prompt\"")) { OnPrompt = null; on(); }
             if (DuringPrompt is { } kind && line.Contains("\"session/prompt\"")) { Update(kind); Say("""{"jsonrpc":"2.0","method":"_ping"}"""); DuringPrompt = null; }
+            if (HoldOn is { } stall && line.Contains(stall)) { HoldOn = null; Holding.SetResult(); await Hold.Task; } // the first such write stalls until released
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); } // a line is read only after earlier ones were handled
             await fromClient.Writer.WriteAsync(line, ct);
         }
@@ -982,6 +985,108 @@ public sealed class CopilotAcpAdapterTests
         if (sent) { Fail(prompt); } else { agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}}}"""); }
         Assert.Equal(sent ? "turn-end:error" : "unknown", (await Events(4))[^1]);
         if (sent) { await Prompted("second"); } else { Assert.True(await agent.Silent() && !held.IsCompleted); }
+    }
+
+    // #8288 §11.2 item 5 (N1e): a runtime turn with no session/update for the stuck bound is cancelled, so it cannot hold mail for ever.
+    readonly DateTimeOffset start = DateTimeOffset.UtcNow;
+    long minutes; // read from the adapter's threads, so whole-word
+    void Advance(long by) => Interlocked.Add(ref minutes, by);
+    async Task<Task<AdapterResult>> StuckRuntimeTurn()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { Clock = () => start.AddMinutes(Interlocked.Read(ref minutes)), StuckRuntimeTurn = TimeSpan.FromMinutes(30), StuckCheckEvery = TimeSpan.FromMilliseconds(5) };
+        await Ready();
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start").AsTask().WaitAsync(HangGuard);
+        var held = adapter.SendAsync(Env("after"), default);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        return held;
+    }
+    async Task Cancelled()
+    {
+        var cancel = await agent.Next();
+        Assert.Equal(("session/cancel", "sess_1"), (cancel.GetProperty("method").GetString(), cancel.GetProperty("params").GetProperty("sessionId").GetString()));
+        Assert.True(await agent.Silent()); // once
+    }
+
+    [Fact]
+    public async Task A_stuck_runtime_turn_is_cancelled_and_ends_interrupted_on_its_idle()
+    {
+        var held = await StuckRuntimeTurn();
+        Advance(31);
+        await Cancelled();
+        Assert.Equal("acp-run-1", adapter.Running?.Turn);
+        Runtime("assistant.idle");
+        await Prompted("after");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:aborted", "turn-start"], await Events(4));
+    }
+
+    [Fact]
+    public async Task A_runtime_turn_that_keeps_streaming_is_never_cancelled()
+    {
+        var held = await StuckRuntimeTurn();
+        for (var i = 0; i < 5; i++)
+        {
+            Advance(20);
+            agent.Update("agent_message_chunk");
+            Assert.True(await agent.Silent());
+        }
+        Assert.False(held.IsCompleted);
+        Runtime("assistant.idle");
+        await Prompted("after");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:idle"], await Events(3));
+    }
+
+    [Fact]
+    public async Task Our_own_turn_is_not_cancelled_by_the_runtime_stuck_bound()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { Clock = () => start.AddMinutes(Interlocked.Read(ref minutes)), StuckRuntimeTurn = TimeSpan.FromMinutes(30), StuckCheckEvery = TimeSpan.FromMilliseconds(5) };
+        var prompt = await Working("mine");
+        Advance(120);
+        Assert.True(await agent.Silent());
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+    }
+
+    [Fact]
+    public async Task A_cancelled_runtime_turn_with_no_idle_closes_after_another_bound_and_releases_mail()
+    {
+        var held = await StuckRuntimeTurn();
+        Advance(31);
+        await Cancelled();
+        agent.Update("agent_message_chunk"); // streaming on after the cancel does not keep it open
+        Advance(31);
+        await Prompted("after");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:aborted", "turn-start"], await Events(4));
+        Assert.Equal("acp-turn-1", adapter.Running?.Turn);
+        Runtime("assistant.idle"); // a late idle ends nothing more
+        Assert.True(await agent.Silent());
+    }
+
+    // Q8 P1 on #8353: the watch picks the stuck turn while an answer's response is still being written; the turn's own idle then ends it and
+    // mail moves on. The session-scoped cancel must not follow, or it would abort the successor's turn.
+    [Fact]
+    public async Task A_stuck_runtime_turn_that_ends_while_its_cancel_waits_is_not_cancelled_after_mail_moves_on()
+    {
+        var held = await StuckRuntimeTurn();
+        AskPermission("7");
+        var q = await Asked();
+        agent.HoldOn = "\"result\"";
+        var answer = adapter.AnswerAsync(q, Answer(q, "allow_once"), default);
+        await agent.Holding.Task.WaitAsync(HangGuard);
+        Advance(31);
+        Assert.True(await agent.Silent()); // the watch now waits behind the answer's write
+        Runtime("assistant.idle");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind.StartsWith("turn-end", StringComparison.Ordinal)).AsTask().WaitAsync(HangGuard);
+        agent.Hold.SetResult();
+        Assert.Equal(7, (await agent.Next()).GetProperty("id").GetInt32());
+        Assert.Equal(Outcome.Answered, (await answer.WaitAsync(HangGuard)).Outcome);
+        var prompt = await Prompted("after");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.True(await agent.Silent()); // no session/cancel
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "question", "turn-end:idle", "question-answered", "turn-start", "turn-end:end_turn"], await Events(7));
     }
 
     // A caller's long-lived token (a host-lifetime one, say) must not keep an adapter alive: its withdrawal is released once the send leaves the FIFO.
