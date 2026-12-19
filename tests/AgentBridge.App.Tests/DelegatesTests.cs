@@ -783,7 +783,7 @@ public sealed class DelegatesTests : IAsyncLifetime
         Assert.Equal(("Delegate “main AGENT” asks", "Delegate “main AGENT” asks"), TestUi.Read(() => (card.StatusText, card.AsksText)));
         Assert.Equal("Delegate “main AGENT”", NeedsYouEntry.DelegateOf(card.Session));
         Assert.Equal(["Delegate “main AGENT”", "finished"], TestUi.Read(() => card.Delegates.Strip.Select(i => i.IsFold ? i.Id : i.Name).ToList()));
-        Assert.Contains(TestUi.Read(() => card.Delegates.Events.Select(e => e.Text).ToList()), t => t.StartsWith("Delegate “Main agent” reported back", StringComparison.Ordinal));
+        Assert.Contains(TestUi.Read(() => card.Delegates.Events.Select(e => e.Text).ToList()), t => t.StartsWith("Delegate “Main agent” · ran 1m, reported back", StringComparison.Ordinal));
 
         ui.Post(() => layout.OpenDelegate("nested"));
         Assert.Equal(("tnega niaM", "Delegate tnega niaM"), TestUi.Read(() => (card.Delegates.Detail.Name, card.Delegates.Detail.Heading)));
