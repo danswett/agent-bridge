@@ -350,6 +350,8 @@ public sealed partial class MainWindow : Window
     {
         if (feedbackDialogOpen) { return false; }
         if (architectureNotices.Defer(() => _ = ShowFeedbackAsync(create))) { return false; }
+        // #8603: one ContentDialog per XamlRoot; a relaunch notice on screen goes first.
+        if (relaunchNotices.Defer(() => _ = ShowFeedbackAsync(create))) { return false; }
         if (Root.XamlRoot is not { } root) { feedbackWhenLoaded |= create is null; return false; }
         feedbackDialogOpen = true;
         var opened = false;
