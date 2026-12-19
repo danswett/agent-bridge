@@ -878,7 +878,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             Effort = s.HealthData?.Effort, ContextTier = s.HealthData?.ContextTier,
             SessionId = FleetSessionId.ForNode(s.SessionId, s.Node), ContextUse = s.ContextUse is { Valid: true } use ? use : null, Wait = s.Wait, LaneHold = s.LaneHold, LastTool = s.LastTool, Turn = s.Turn, Replaces = s.Replaces,
             // The doorbell says how the session is reached now, so only a live row carries it.
-            AgentKind = s.AgentKind, Doorbell = m.Online ? s.Doorbell : null,
+            AgentKind = s.AgentKind, Doorbell = m.Online && !FleetSessionMatch.IsStale(s) ? s.Doorbell : null,
         })).ToList(),
         ProjectMachines(machines, now));
 

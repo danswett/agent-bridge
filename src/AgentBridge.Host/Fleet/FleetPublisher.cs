@@ -126,9 +126,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                             : relaySupportsLaneErrors && s.QueueDeferral?.LaneError is { } reason
                             ? new { kind = "not-responding", code = "lane-parked", reason } : null,
                         doorbell = bell,
-                        // #8544: a doorbell row names its agent, so a reader can say a Codex session has none at all. Only shard
-                        // readers check agentKind, and shards are dark, so it rides here ahead of rosterExecutionIdentityV1.
-                        agentKind = relaySupportsExecutionIdentity || bell is not null ? RosterExecutionIdentity.KindOf(s.Agent) : null,
+                        agentKind = relaySupportsExecutionIdentity ? RosterExecutionIdentity.KindOf(s.Agent) : null,
                         hostVersion = relaySupportsExecutionIdentity ? hostVersion : null,
                         cliVersion = relaySupportsExecutionIdentity && s.Agent == AgentKind.Copilot ? RosterExecutionIdentity.Clean(cliVersion?.Invoke(s.Id, fields.Process)) : null,
                         startedAt = fields.Process is { Id: > 0, StartedAt: { } started }

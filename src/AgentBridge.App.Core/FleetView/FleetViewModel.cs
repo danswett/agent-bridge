@@ -88,9 +88,10 @@ public static class FleetViewModel
         _ => NotConfirmed,
     };
 
-    // Why mail to the session rings no doorbell (#8544): a Codex session has none at all; any other has not proven it reads its inbox.
-    static string? Doorbell(RosterSession s) => s.Doorbell is null ? null
-        : s.AgentKind == "codex" ? "doorbell: none (Codex)" : "doorbell off: never read inbox";
+    // Why mail to the session rings no doorbell (#8544): a Codex session has none at all (its mailbox never covers it, so its
+    // row carries no code); any other has not proven it reads its inbox.
+    static string? Doorbell(RosterSession s) => s.AgentKind == "codex" ? "doorbell: none (Codex)"
+        : s.Doorbell is null ? null : "doorbell off: never read inbox";
 
     static string? Join(params string?[] parts) => parts.Where(p => p is { Length: > 0 }).ToList() is { Count: > 0 } kept ? string.Join(" · ", kept) : null;
 }
