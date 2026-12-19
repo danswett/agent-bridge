@@ -258,6 +258,13 @@ test.describe('on a phone', () => {
     await launchButton(page).tap();
     await expect(status(page)).toContainText('a live session is already named Codex agent-bridge');
 
+    // That session ends: once the choices are drawn again, the name is free, and the edit is kept.
+    await page.evaluate(() => window.agentBridgeDemo.remove('listed-1'));
+    await page.evaluate(() => window.agentBridgeDemo.launchPanel.refresh());
+    await expect(error).toBeHidden();
+    await expect(name).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(name).toHaveValue('Codex agent-bridge');
+
     await name.fill('');
     await expect(error).toBeHidden();
     await field(page, 'agent').selectOption('copilot');
@@ -573,6 +580,21 @@ test.describe('on a phone', () => {
     await launchButton(page).tap();
     await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer gpt-x.");
     await expect(field(page, 'model')).toBeFocused();
+  });
+
+  test('a refusal naming an effort the refreshed choices no longer list leaves focus on Launch, not on a hidden picker (#7712)', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      h.launchOptions = { ...h.launchOptions, agents: h.launchOptions.agents.map((a) => ({ ...a, efforts: [] })) };
+      window.agentBridgeDemo.scriptLaunches({ outcome: 'refused', reason: "Unknown effort 'high' for Copilot; it offers nothing" });
+    });
+    await expect(field(page, 'effort')).toBeVisible();
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer high.");
+    await expect(field(page, 'effort')).toBeHidden();
+    await expect(launchButton(page)).toBeFocused();
   });
 
   test('a ticked launch the machine refuses leaves Headless unticked, so the next press is a console session', async ({ page }) => {
@@ -1103,6 +1125,45 @@ test.describe('a folder-trust question', () => {
     await field(page, 'machine').selectOption('demo');
     await expect(field(page, 'agent')).toBeVisible();
     await expect(card(page)).toHaveCount(0);
+  });
+
+  // ui.md 6.15 rule 4 (#7713): ticked again after a start, even one that finished while another machine was picked.
+  test('May start agents is ticked again after a launch that started while another machine was picked', async ({ page }) => {
+    await openDemo(page, '&machines=2');
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, agentLaunch: true }; });
+    await openTitled(page, 'Start a session on Demo machine');
+    const may = field(page, 'mayStart');
+    await may.uncheck();
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.launches.get('demo')?.state ?? null)).not.toBeNull();
+    await field(page, 'machine').selectOption('demo-laptop');
+    await expect(panel(page).locator('.launch-title')).toHaveText('Start a session on Laptop');
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.launches.get('demo')?.outcome)).toBe('started');
+
+    await field(page, 'machine').selectOption('demo');
+    await expect(may).toBeVisible();
+    await expect(may).toBeChecked();
+  });
+
+  // A started launch clears only its own prompt and Role: what is typed for the next one while it was on its way stays.
+  test('a launch that starts leaves a prompt and Role typed since for the next one', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await field(page, 'prompt').fill('Lead the slice.');
+    await field(page, 'role').fill('lead');
+    await page.evaluate(() => window.agentBridgeDemo.host.holdResponses());
+    await launchButton(page).tap();
+    await expect.poll(() => page.evaluate(() => window.agentBridgeDemo.launches.get('demo')?.state ?? null)).not.toBeNull();
+    await field(page, 'prompt').fill('Review the slice.');
+    await field(page, 'role').fill('quality');
+    await page.evaluate(() => window.agentBridgeDemo.host.releaseResponses());
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page)).at(-1)).toMatchObject({ prompt: 'Lead the slice.', coordinatorRole: 'lead' });
+    await go(page, 'launch');
+    await expect(field(page, 'prompt')).toHaveValue('Review the slice.');
+    await expect(field(page, 'role')).toHaveValue('quality');
   });
 
   test('a machine shown only for its questions, with none, is asked again when it reconnects', async ({ page }) => {
