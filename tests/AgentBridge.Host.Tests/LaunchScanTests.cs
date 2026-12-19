@@ -314,20 +314,6 @@ public sealed class LaunchScanTests : LaunchFlowFixture
     }
 
     [Fact]
-    public async Task A_resume_is_held_from_retention_while_it_is_looked_up_before_it_starts()
-    {
-        Stored(First, "Old work", DateTime.UtcNow.AddDays(-30));
-        var held = false;
-        LaunchService? service = null;
-        service = Service(new Scans(), onFolderCheck: () => held |= service!.LaunchHolds(First), agencyInstalled: false);
-
-        var result = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
-
-        Assert.Equal(LaunchOutcome.Started, result.Outcome);
-        Assert.True(held);
-    }
-
-    [Fact]
     public async Task Resuming_a_session_in_neither_store_moves_nothing_and_is_refused_as_before()
     {
         var service = Service(new Scans(), agencyInstalled: false);

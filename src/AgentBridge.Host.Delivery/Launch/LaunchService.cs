@@ -358,11 +358,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
 
-    // ResumableRetention, when launch.resumableKeep turns it on; a dry run, counting only, until launch.resumableArchive. Null,
-    // deciding nothing, while discovery is held (a session missing from it may still be live) or suspended sessions cannot be read.
-    // Protected: every live session, every one a launch here started or is starting (resumes still waiting their turn included),
-    // and every headless one suspended for a keeper to resume, on any account. Launches and discovery are checked again as each
-    // folder is decided and, under pendingGate, as it moves: a pass is minutes long, and either may change meanwhile.
+    // ResumableRetention, when launch.resumableKeep turns it on: a dry run, counting only; moving comes with a cross-process hold
+    // that every profile sharing the Copilot home honours (#8170 read). Null, deciding nothing, while discovery is held (a session
+    // missing from it may still be live) or suspended sessions cannot be read. Protected: every live session, every one a launch
+    // here started or is starting, and every headless one suspended or inbox-owned, in any profile. Launches and discovery are
+    // checked again as each folder is decided: a pass is minutes long, and either may change meanwhile.
     public RetentionResult? RetainResumable()
     {
         if (Config.ResumableKeep == 0 || source.Held is not null) { return null; }
@@ -377,15 +377,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             }
             suspended = read;
         }
-        var dryRun = !Config.ResumableArchive;
         try
         {
-            var folders = new GuardedFolders(new CopilotResumableFolders(options.CopilotHome), this);
-            var result = new ResumableRetention(folders, options.Time, log)
-                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays), dryRun),
+            return new ResumableRetention(new CopilotResumableFolders(options.CopilotHome), options.Time, log)
+                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays), DryRun: true),
                     id => live.Contains(id) || suspended.Contains(id) || RetentionProtects(id));
-            if (!dryRun && result.Archived > 0) { resumable.Forget(); }
-            return result;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -394,24 +390,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
     }
 
-    // Resumes between their request and their launch's end, counted per session: ResumableRetention leaves them alone.
-    readonly Dictionary<string, int> resuming = new(StringComparer.OrdinalIgnoreCase);
-
-    internal IDisposable? ResumingHold(string? id)
-    {
-        if (id is null) { return null; }
-        lock (pendingGate) { resuming[id] = resuming.GetValueOrDefault(id) + 1; }
-        return new Release(() => { lock (pendingGate) { if (--resuming[id] == 0) { resuming.Remove(id); } } });
-    }
-
-    sealed class Release(Action release) : IDisposable { public void Dispose() => release(); }
-
-    // Resumes handed to a keeper, until discovery has had time to see them: a resume may take no inuse lock, and Register clears the
-    // suspended marker before the runtime loads the session.
-    readonly Dictionary<string, DateTimeOffset> handedOff = new(StringComparer.OrdinalIgnoreCase);
-    static readonly TimeSpan HandOffGrace = TimeSpan.FromMinutes(10);
-
-    void HandedOff(string id) { lock (pendingGate) { handedOff[id] = options.Time.GetUtcNow(); } }
 
     // Discovery is read outside pendingGate: SessionSource takes its own lock for it. Get finds a session resumed since the pass's snapshot.
     bool RetentionProtects(string id) => source.Held is not null || source.Get(id) is not null || LaunchHolds(id);
@@ -420,25 +398,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         lock (pendingGate)
         {
-            var now = options.Time.GetUtcNow();
-            foreach (var gone in handedOff.Where(x => now - x.Value > HandOffGrace).Select(x => x.Key).ToList()) { handedOff.Remove(gone); }
-            return launchedOn.ContainsKey(id) || resuming.ContainsKey(id) || handedOff.ContainsKey(id)
+            return launchedOn.ContainsKey(id)
                 || string.Equals(creatingConsole?.SessionId, id, StringComparison.OrdinalIgnoreCase)
                 || pending.Any(p => string.Equals(p.SessionId, id, StringComparison.OrdinalIgnoreCase));
         }
     }
 
-    // Moves a folder only while no launch here holds it, under the lock a launch takes to claim one.
-    sealed class GuardedFolders(IResumableFolders inner, LaunchService service) : IResumableFolders
-    {
-        public IReadOnlyList<ResumableFolder> List() => inner.List();
-        public bool Restore(string id) => inner.Restore(id);
-        public bool Archive(ResumableFolder seen)
-        {
-            if (service.source.Held is not null || service.source.Get(seen.Id) is not null) { return false; }
-            lock (service.pendingGate) { return !service.LaunchHolds(seen.Id) && inner.Archive(seen); }
-        }
-    }
 
     public async Task RetainResumableAsync(TimeSpan first, TimeSpan every, CancellationToken ct)
     {
@@ -1042,6 +1007,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public string? LaunchAgentScope(string session) => provenance.ScopeOf(session);
     public string? SessionRoleOf(string session, SessionProcess? process) => provenance.SessionRoleOf(session, process);
     public string? DisplayRoleOf(string session, SessionProcess? process) => provenance.DisplayRoleOf(session, process);
+    public string? ReplacesOf(string session, SessionProcess? process) => provenance.ReplacesOf(session, process);
     public LaunchConfig FleetConfig => Config;
 
     public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
@@ -1149,7 +1115,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Everything a launch was settled on before it starts.
     sealed record Plan(Launcher Launcher, string Executable, string Directory, string? Workspace, WorkspaceConfig? Isolated, ResumeEntry? Resume,
-        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null);
+        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null, string? Replaces = null);
 
     // ct: a restore's, cancelled as the host stops or its caller withdraws it. Honoured until the
     // agent is started, never after: a started session is followed whatever happens.
@@ -1181,13 +1147,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // An agent's launch waits for its start turn instead (TakeTurnAsync).
             if (!fleet && !peer.StartsWith("agent:", StringComparison.Ordinal) && BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
 
-            // Held from before the resume list is read until the start returns (#8170 read): retention must not move the folder while the
-            // list is read or a folder approval waits, nor archive again a folder the lookup restored.
-            using var resumeHold = ResumingHold(request.Resume);
             // Settle reads the resume list for a resume only; a transfer brings its own session.
             var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null);
-            // Restored under the hold before either lookup is trusted: a pass still running may have archived it just before the hold, its
-            // entry still listed until that pass ends. A restore forgets the list, so it is read again.
+            // An archived session is moved back before either lookup is trusted. A restore forgets the list, so it is read again.
             if (request.Resume is { } archivedId && CopilotLauncher(resolved.Executables) is not null
                 && await Task.Run(() => RestoreArchived(archivedId), ct) is { } restored)
             {
@@ -1385,7 +1347,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
         // Marked headless, so a restart before the keeper's launch row exists is still recovered (RecoverHeadless).
         provenance.Preparing(key, "", worker ? "fleet" : null, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), depth: agentPrincipal is not null ? 1 : 0,
-            sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true);
+            sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true, replaces: plan.Replaces);
         // H2 (Eng ruling, Dec 14): the session's agent credential, issued before Copilot chooses the session's id, one per launch under the
         // launch's provisional session with a short life to commit. It is bound to the keeper at spawn and answers nothing until the keeper
         // names its session (NameLaunched, on the first keeper.session ack). It reaches the keeper by its environment only (Eng's (5)), which
@@ -1524,7 +1486,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     const string HeldPrefix = "held: ";
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
     {
-        using var hold = ResumingHold(s.Session);
+
         var account = await CheckAccount(s.Key, ct);
         if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
@@ -1554,7 +1516,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         log($"launch {Short(s.Key)}: resuming its headless session {why}");
         string? failed = "its resume stopped";
         try { failed = await headless.ResumeAsync(start, s.Session, ct); }
-        finally { if (failed is not null) { DropCredential(s.Key, failed, provisional); } else { HandedOff(s.Session); } }
+        finally { if (failed is not null) { DropCredential(s.Key, failed, provisional); } }
         return failed;
     }
 
@@ -1854,7 +1816,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var allowAll = (r.Permissions ?? Config.Permissions) == LaunchProtocol.AllowAll;
 
         return (new Plan(launcher, resolved.Executables[launcher.Id], directory, workspace?.Label, workspace?.Isolate == true ? workspace : null, resume, where,
-            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName), null);
+            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName, r.Replaces), null);
     }
 
     // No account checker is a refusal, not a pass: production always wires one, and a launch must
@@ -2019,7 +1981,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Pending? preparing = null;
         LaunchedWith launched;
         var queueLeft = new StrongBox<Func<TimeSpan>?>();
-        using var resumingHold = ResumingHold(plan.Resume?.Id);
+
         var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, dispatch, ct, queueLeft);
         // queue-full, queue-timeout or refused while waiting: a proven no-start, which settles a role launch's reservation (FleetRoleLaunchAdapter).
         if (early is not null) { RequestNotStarted?.Invoke(key); return early; }
@@ -2281,6 +2243,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // A resume here keeps what the session's own records say, whoever asks; only a new session's launch says anything new.
             var sessionRole = plan.Resume is not null ? provenance.SessionRoleKept(sessionId) : plan.SessionRole;
             var displayRole = plan.Resume is not null ? provenance.DisplayRoleKept(sessionId) : plan.DisplayRole;
+            var replaces = plan.Resume is null ? plan.Replaces : null;
             // Depth 0 only for a person's new session, or a resume of one the record shows is a person's: an agent's or the fleet's
             // launch is 1 (agent-launch-scope.md §4). Read before this launch writes its own row.
             var depth = agentPrincipal is not null ? 1 : plan.Resume is null ? 0 : provenance.DepthKept(sessionId);
@@ -2290,13 +2253,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 // Atomic and durable: counted and reserved in the launch record's own lock (#2770).
                 if (options.FleetAdmission?.Invoke() is not { } fleetLimits) { return Refused("the fleet launch limits could not be read"); }
-                if (provenance.ReserveFleet(key, sessionId, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), fleetLimits, options.Time.GetUtcNow(), id => source.ProcessOf(id), sessionRole, displayRole) is { } full)
+                if (provenance.ReserveFleet(key, sessionId, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), fleetLimits, options.Time.GetUtcNow(), id => source.ProcessOf(id), sessionRole, displayRole, replaces) is { } full)
                 { return Refused(full); }
             }
             else
             {
                 provenance.Preparing(key, sessionId, fleet || worker ? "fleet" : null,
-                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, supersedesFleet: workerResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope, agentOrigin: agentOrigin);
+                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, supersedesFleet: workerResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope, agentOrigin: agentOrigin, replaces: replaces);
             }
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
             var credentialIssued = false;

@@ -24,33 +24,27 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
     readonly TimeProvider time = time ?? TimeProvider.System;
     readonly Lock gate = new();
     (DateTimeOffset At, string Key, IReadOnlyList<ResumeEntry> Entries)? cache;
-    long forgotten;
-    internal Action? BeforePublish { get; set; }
 
     // Every agent's candidates, each list newest first. Kept for a minute: reading them opens
     // hundreds of files, and a phone opening the launch form twice should not do it twice.
     public IReadOnlyList<ResumeEntry> Read(IReadOnlyCollection<string> agents)
     {
         var key = string.Join(",", agents.Order(StringComparer.Ordinal));
-        long read;
         lock (gate)
         {
             if (cache is { } c && c.Key == key && time.GetUtcNow() - c.At < TimeSpan.FromMinutes(1)) { return c.Entries; }
-            read = forgotten;
         }
         var entries = new List<ResumeEntry>();
         if (agents.Contains("claude")) { entries.AddRange(Claude()); }
         if (agents.Contains("codex")) { entries.AddRange(Codex()); }
         if (agents.Contains("copilot")) { entries.AddRange(Copilot()); }
-        BeforePublish?.Invoke();
-        // Not kept if forgotten while read (#8170 read): retention may have archived a session this read listed.
-        lock (gate) { if (read == forgotten) { cache = (time.GetUtcNow(), key, entries); } }
+        lock (gate) { cache = (time.GetUtcNow(), key, entries); }
         return entries;
     }
 
     public void Forget()
     {
-        lock (gate) { cache = null; forgotten++; }
+        lock (gate) { cache = null; }
     }
 
     // One session by its id, whatever its age, uncached: a restore after a reboot (#780) names the

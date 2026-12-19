@@ -21,6 +21,9 @@ public interface IResumableFolders
     // False, moving nothing, when the folder is in use or was active after `seen` was listed.
     bool Archive(ResumableFolder seen);
 
+    // Archive's checks without the move: what a dry run counts.
+    bool CanArchive(ResumableFolder seen);
+
     bool Restore(string id);
 }
 
@@ -38,16 +41,15 @@ public sealed class ResumableRetention(IResumableFolders folders, TimeProvider t
         {
             var f = listed[i];
             if (f.InUse || isProtected(f.Id) || now - f.LastActivity < age) { continue; }
-            if (limits.DryRun) { archived++; }
-            else if (folders.Archive(f))
+            if (limits.DryRun ? folders.CanArchive(f) : folders.Archive(f))
             {
                 archived++;
-                log($"resumable retention: archived {f.Id} (last active {f.LastActivity:O})");
+                if (!limits.DryRun) { log($"resumable retention: archived {f.Id} (last active {f.LastActivity:O})"); }
             }
             else
             {
                 failed++;
-                log($"resumable retention: could not archive {f.Id}");
+                log($"resumable retention: {(limits.DryRun ? "would not" : "could not")} archive {f.Id}");
             }
         }
         var result = new RetentionResult(listed.Count, archived, listed.Count - archived, failed);
@@ -79,18 +81,22 @@ public sealed class CopilotResumableFolders(string copilotHome, Func<int, bool>?
         return list;
     }
 
-    public bool Archive(ResumableFolder seen)
+    public bool CanArchive(ResumableFolder seen)
     {
         if (!Guid.TryParseExact(seen.Id, "D", out _)) { return false; }
         var from = Path.Combine(root, seen.Id);
-        var to = Path.Combine(archive, seen.Id);
+        if (!Directory.Exists(from) || Directory.Exists(Path.Combine(archive, seen.Id))) { return false; }
+        var now = Read(from, seen.Id);
+        return !now.InUse && now.LastActivity <= seen.LastActivity;
+    }
+
+    public bool Archive(ResumableFolder seen)
+    {
         try
         {
-            if (!Directory.Exists(from) || Directory.Exists(to)) { return false; }
-            var now = Read(from, seen.Id);
-            if (now.InUse || now.LastActivity > seen.LastActivity) { return false; }
+            if (!CanArchive(seen)) { return false; }
             Directory.CreateDirectory(archive);
-            Directory.Move(from, to);
+            Directory.Move(Path.Combine(root, seen.Id), Path.Combine(archive, seen.Id));
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
