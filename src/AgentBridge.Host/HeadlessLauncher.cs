@@ -500,23 +500,27 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         finally { suspending.Release(); }
     }
 
-    // #8439 part 2: taken by an update's suspension and by a refresh, so one keeper at most is refreshed at a time and never beside an update.
+    // #8439 part 2: taken by an update's suspension and by a refresh, held only while either sends its end or resumes, never while a keeper exits.
     readonly SemaphoreSlim suspending = new(1, 1);
     // Older keepers seen in a turn, from when; one past NeverIdleAfter is reported once (reported), never ended (#8600 open).
     readonly ConcurrentDictionary<Guid, DateTimeOffset> notIdle = new();
     readonly ConcurrentDictionary<Guid, byte> reported = new();
     public static readonly TimeSpan NeverIdleAfter = TimeSpan.FromMinutes(30);
-    // How long a refreshed keeper has to exit after its end before the refresh stops waiting (the session then resumes at the next host start).
+    // The refresh whose keeper was asked to end and has not yet exited: later ticks resume it once it has, and start no other meanwhile.
+    // Suspension replaced its nonce, so it cannot be undone; the session resumes once the keeper is gone, here or at the next host start.
+    (Guid Request, KeeperProcess? Process, string Release, DateTimeOffset Since, bool Told)? ending;
+    // How long a refreshed keeper may take to exit before that is logged (once); the refresh keeps waiting for it.
     public TimeSpan RefreshExit { get; init; } = TimeSpan.FromMinutes(1);
 
     // #8439 part 2: one connected keeper on a release older than current, between turns, is suspended (none while its session has a turn in
-    // flight), asked to end and, once it has exited, resumed alone by resume. The launch refreshed, or null. A keeper in a turn is left
-    // as it is; one never between turns past NeverIdleAfter is reported once.
+    // flight) and asked to end; once it has exited (on this tick or a later one) it is resumed alone by resume. The launch resumed, or null.
+    // A keeper in a turn is left as it is; one never between turns past NeverIdleAfter is reported once.
     public async Task<Guid?> RefreshAsync(string current, Func<Guid, CancellationToken, Task> resume, CancellationToken ct)
     {
         if (!suspending.Wait(0)) { return null; }
         try
         {
+            if (ending is { } pending) { return await ResumeEndedAsync(pending); }
             if (Existing() is not { } store) { return null; }
             var older = Channels.Releases(current).Older;
             foreach (var gone in notIdle.Keys.Except(older)) { notIdle.TryRemove(gone, out _); reported.TryRemove(gone, out _); }
@@ -530,8 +534,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     if (busy is null && suspended.Count == 1)
                     {
                         notIdle.TryRemove(request, out _);
-                        await EndRefreshedAsync(request, keeper, ct);
-                        return request;
+                        var release = Channels.ReleaseOf(request) ?? "unknown";
+                        ending = (request, Process(keeper), release, now, false);
+                        await AskToEndAsync(request, release);
+                        return await ResumeEndedAsync(ending.Value);
                     }
                 }
                 var since = notIdle.GetOrAdd(request, now);
@@ -543,25 +549,36 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             }
             return null;
 
-            async Task EndRefreshedAsync(Guid request, string keeper, CancellationToken ct)
+            // A send that throws is one not sent: the keeper is then resumed only once it has exited (its link breaks at the latest at the next stop).
+            async Task AskToEndAsync(Guid request, string release)
             {
-                var release = Channels.ReleaseOf(request) ?? "unknown";
-                using (var bound = new CancellationTokenSource(EndSend)) { await Channels.EndAsync(request, bound.Token); }
-                if (Process(keeper) is { } process && alive is not null)
+                try
                 {
-                    var until = clock() + RefreshExit;
-                    while (alive(process))
-                    {
-                        if (clock() >= until)
-                        {
-                            log($"[keeper-release] launch {request:D}: its keeper on release {release} has not exited; its session resumes at the next host start");
-                            return;
-                        }
-                        await Task.Delay(KeeperCheck, ct);
-                    }
+                    using var bound = new CancellationTokenSource(EndSend);
+                    if (await Channels.EndAsync(request, bound.Token)) { return; }
+                    log($"[keeper-release] launch {request:D}: its keeper on release {release} could not be asked to end; it is resumed once that keeper has exited");
                 }
-                log($"[keeper-release] launch {request:D}: its keeper on release {release} ended between turns; resuming it on {current}");
-                await resume(request, ct);
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    log($"[keeper-release] launch {request:D}: its keeper on release {release} could not be asked to end ({e.GetType().Name}); it is resumed once that keeper has exited");
+                }
+            }
+
+            async Task<Guid?> ResumeEndedAsync((Guid Request, KeeperProcess? Process, string Release, DateTimeOffset Since, bool Told) e)
+            {
+                if (e.Process is { } process && alive is not null && alive(process))
+                {
+                    if (!e.Told && clock() - e.Since >= RefreshExit)
+                    {
+                        ending = e with { Told = true };
+                        log($"[keeper-release] launch {e.Request:D}: its keeper on release {e.Release} has not exited; its session resumes once it has, or at the next host start");
+                    }
+                    return null;
+                }
+                log($"[keeper-release] launch {e.Request:D}: its keeper on release {e.Release} ended between turns; resuming it on {current}");
+                await resume(e.Request, ct);
+                ending = null;
+                return e.Request;
             }
         }
         finally { suspending.Release(); }

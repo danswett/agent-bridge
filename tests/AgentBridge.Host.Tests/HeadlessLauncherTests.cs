@@ -618,6 +618,48 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.NotNull(await headless.SuspendForUpdateAsync());
     }
 
+    // Q6 on #8622: an end that throws leaves the session suspended no longer; it is resumed once its keeper has exited, as one that was sent.
+    [Fact]
+    public async Task A_refresh_whose_end_throws_still_resumes_its_session()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var key = await Named(headless);
+        headless.Channels.Registered(key, new KeeperChannelsTests.Chan { Fails = new InvalidOperationException("send") }, "1.0.0");
+        var resumed = new List<Guid>();
+
+        Assert.Equal(key, await headless.RefreshAsync("1.0.1", (k, _) => { resumed.Add(k); return Task.CompletedTask; }, CancellationToken.None));
+        Assert.Equal([key], resumed);
+    }
+
+    // Q6 on #8622: the refresh does not hold the update's gate while its keeper exits; a later tick resumes it, and none other starts meanwhile.
+    [Fact]
+    public async Task A_refresh_waits_for_its_keeper_across_ticks_without_holding_the_gate()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var headless = Open(alive: _ => Volatile.Read(ref running));
+        var (first, second) = (await Named(headless), await Named(headless));
+        var (firstChannel, secondChannel) = (new KeeperChannelsTests.Chan(), new KeeperChannelsTests.Chan());
+        headless.Channels.Registered(first, firstChannel, "1.0.0");
+        headless.Channels.Registered(second, secondChannel, "1.0.0");
+        var resumed = new List<Guid>();
+        Task<Guid?> Tick() => headless.RefreshAsync("1.0.1", (k, _) => { resumed.Add(k); return Task.CompletedTask; }, CancellationToken.None);
+
+        var refresh = Tick();
+        Assert.True(refresh.IsCompleted);
+        var refreshed = await refresh;
+        Assert.Null(await Tick());
+        Assert.Empty(resumed);
+        Assert.Equal(1, firstChannel.Sent.Count + secondChannel.Sent.Count);
+        var ended = firstChannel.Sent.Count == 1 ? first : second;
+        Assert.Null(refreshed);
+        Assert.NotNull(await headless.SuspendForUpdateAsync());
+        Volatile.Write(ref running, false);
+        Assert.Equal(ended, await Tick());
+        Assert.Equal([ended], resumed);
+    }
+
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
     // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
     [Fact]
