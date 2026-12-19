@@ -10,6 +10,11 @@ public static class HostUpdateOps
     // the same answer. A host whose installation is not the supervisor's (UpdateOwner), like a host from before this op,
     // answers "unknown op".
     public const string HandOver = "host.handover";
+
+    // "What do you say of your start?" Data: none. Answer: HostProof, as it stands now. A read, like host.status: any
+    // caller the pipe admits may ask, on any installation. A host from before this op answers "unknown op", which a
+    // reader takes as no proof yet.
+    public const string Proof = "host.proof";
 }
 
 // Leaving: always true. WithinMs: how long from this answer until the host has exited by its own clock, whoever is
