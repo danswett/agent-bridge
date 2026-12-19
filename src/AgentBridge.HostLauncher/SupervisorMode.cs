@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using AgentBridge.App.Core;
+using AgentBridge.Host.Core.Processes;
 using AgentBridge.Local;
 using AgentBridge.Local.Supervisor;
 using AgentBridge.Local.Updates;
@@ -52,7 +53,7 @@ internal static class SupervisorMode
             return 0;
         }
         var state = new Watchers(profiles, hosts ?? ((op, profile, ct) => Hosts(root, profiles, log, op, profile, ct)),
-            refusal ?? ((op, peer) => SupervisorCallers.Refusal(op, peer, root, InstallStateFile.NamedFolders(root), () => [])));
+            refusal ?? Callers(root));
         LocalServer server;
         try { server = LocalServer.Start(SupervisorContract.Endpoint(root), state.HandleAsync, log); }
         catch (EndpointInUseException e)
@@ -74,6 +75,12 @@ internal static class SupervisorMode
         log("supervise: stopped");
         return 0;
     }
+
+    // Who may ask (#8775 review): the supervisor has no sessions of its own, so it knows agents the way the app's
+    // LifecycleGuard does, from every agent CLI running now, besides AgentAncestry's names.
+    internal static Func<string, PipePeer, string?> Callers(string root, Func<IReadOnlyList<KnownProcess>>? agents = null) =>
+        (op, peer) => SupervisorCallers.Refusal(op, peer, root, InstallStateFile.NamedFolders(root),
+            agents ?? (() => LifecycleGuard.Running(new SystemProcessInspector())));
 
     // Reads each profile's host as the app does: its Stop marker, then its launcher's record of itself
     // (HostLauncherContract), told apart from a reused pid by its start time.

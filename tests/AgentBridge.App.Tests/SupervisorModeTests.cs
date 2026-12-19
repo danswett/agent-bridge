@@ -26,6 +26,21 @@ public sealed class SupervisorModeTests : IDisposable
 
     void Own() => File.WriteAllText(Path.Combine(Root, UpdateOwner.FileName), """{"Owner":"supervisor"}""");
 
+    // #8775 review: a host op from the installed app is still refused when an agent the supervisor knows, not by its
+    // name but as a running agent process, is above it.
+    [Fact]
+    public void Control_from_under_a_known_agent_process_is_refused_whatever_its_name()
+    {
+        var app = Path.Combine(Root, "AgentBridge.exe");
+        var peer = new PipePeer(10, "S-1-5-21-1", false, "x")
+        {
+            Ancestry = new([new PeerProcess(10, null, app), new PeerProcess(11, null, @"C:\bin\node.exe")], Complete: true),
+        };
+
+        Assert.Null(SupervisorMode.Callers(Root, () => [])(SupervisorContract.HostStop, peer));
+        Assert.Contains("pid 11", SupervisorMode.Callers(Root, () => [new KnownProcess(11, null, "a claude process")])(SupervisorContract.HostStop, peer));
+    }
+
     [Fact]
     public void Only_the_supervise_verb_is_this_mode()
     {
