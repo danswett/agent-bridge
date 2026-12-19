@@ -501,6 +501,32 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
     }
 
+    // A stuck turn's resume (Retry) whose keeper ends is not given up: the launch stays suspended with its spawn settings, for the watch's next
+    // try, its nonce turned over so that keeper never registers; no error is raised. A try that is not retryable then gives it up.
+    [Fact]
+    public async Task A_retryable_resume_whose_keeper_ends_stays_suspended_for_another_try()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var lines = new List<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add, alive: _ => false)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+
+        var why = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
+        Assert.Equal(HeadlessStart.RetryPrefix + "its keeper ended without loading the session", why);
+        Assert.Empty(failed);
+        Assert.Equal((true, false), (Store()!.Launch(key)!.Suspended, Store()!.Launch(key)!.ResumeFailed));
+        Assert.DoesNotContain(lines, l => l.StartsWith(AgentBridge.Inbox.Keeper.KeeperServe.ResumeFailedCode, StringComparison.Ordinal));
+        Assert.Equal(key, Assert.Single(headless.Suspended()).Key);
+
+        Assert.Equal("its keeper ended without loading the session", await headless.ResumeAsync(Start(key), session, CancellationToken.None));
+        Assert.Equal(session, Assert.Single(failed));
+        Assert.True(Store()!.Launch(key)!.ResumeFailed);
+    }
+
     // An app update suspends the keepers connected now and asks each to end; a launch whose keeper is not connected stays as it is (it is not
     // resumed after the update, and the app waits for it). A keeper the end does not reach stays suspended and the stop is refused.
     [Fact]

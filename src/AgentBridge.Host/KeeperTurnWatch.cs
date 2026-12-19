@@ -1,4 +1,5 @@
 using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host;
@@ -86,4 +87,24 @@ public sealed class KeeperTurnWatch
     }
 
     static string Short(string id) => id.Length > 8 ? id[..8] : id;
+
+    // A stuck turn's resume that fails is tried again after each wait (Fable: never a remembered give-up), the launch kept suspended between
+    // tries; the last try is not retryable and gives it up visibly (the session's error raised). A refusal that is not a retry (the account,
+    // a holder) ends it at once.
+    public static readonly TimeSpan[] Backoff = [TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(4), TimeSpan.FromMinutes(8), TimeSpan.FromMinutes(15)];
+
+    public static async Task<string?> ResumeWithBackoffAsync(string session, Func<bool, CancellationToken, Task<string?>> resume,
+        IReadOnlyList<TimeSpan> backoff, Action<string> log, CancellationToken ct)
+    {
+        for (var i = 0; ; i++)
+        {
+            var retry = i < backoff.Count;
+            string? failed;
+            try { failed = await resume(retry, ct); }
+            catch (Exception e) when (retry && e is not (OutOfMemoryException or OperationCanceledException)) { failed = HeadlessStart.RetryPrefix + e.GetType().Name; }
+            if (failed is null || !retry || !failed.StartsWith(HeadlessStart.RetryPrefix, StringComparison.Ordinal)) { return failed; }
+            log($"[keeper-turn] {Short(session)} resume failed ({failed[HeadlessStart.RetryPrefix.Length..]}); trying again in {backoff[i].TotalMinutes:0.#} min ({i + 1} of {backoff.Count})");
+            await Task.Delay(backoff[i], ct);
+        }
+    }
 }
