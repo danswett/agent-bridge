@@ -200,6 +200,11 @@
                                 AutomationProperties.AutomationId="LaunchHeadless"
                                 Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadless), Mode=OneWay}"
                                 IsChecked="{x:Bind ViewModel.Headless, Mode=TwoWay}" />
+                            <TextBlock
+                                Text="Agent forms are off on this machine: a headless session's forms are cancelled."
+                                TextWrapping="Wrap" Style="{StaticResource AbSecondaryText}"
+                                AutomationProperties.AutomationId="LaunchHeadlessFormsOff"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowFormsOff), Mode=OneWay}" />
                             <CheckBox
                                 Content="May start agents (the session can start more sessions)"
                                 AutomationProperties.AutomationId="LaunchMayStartAgents"

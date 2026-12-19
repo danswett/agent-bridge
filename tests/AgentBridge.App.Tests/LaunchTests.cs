@@ -153,6 +153,32 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Null(launch.Settings().Headless);
     }
 
+    // L1b: while the person's agents.headless.forms is off, the host says headlessForms false; the form says so beside a ticked Headless tick,
+    // since such a session's forms are cancelled. Unticked, or a console launch, the hint hides; forms on (absent) shows none.
+    [Fact]
+    public async Task A_ticked_headless_tick_says_forms_are_off_while_the_host_says_so()
+    {
+        options = options with { Headless = true, Workspaces = [new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
+        Assert.True(launch.ShowHeadless);
+        Assert.False(launch.ShowFormsOff);
+
+        options = options with { HeadlessForms = false };
+        await launch.RefreshAsync();
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
+        Assert.True(launch.ShowFormsOff);
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        ui.Post(() => launch.Headless = false);
+        Assert.False(launch.ShowFormsOff);
+        Assert.Contains(nameof(launch.ShowFormsOff), changed);
+        ui.Post(() => launch.Headless = true);
+        Assert.True(launch.ShowFormsOff);
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "codex"));
+        Assert.False(launch.ShowFormsOff);
+    }
+
     // #7218 gpt F2: a headless session takes no agent launch scope (the host refuses one). With both host switches on, Headless (ticked by
     // default, Dec 15) hides the default-ticked May start agents and sends no agentScope; unticking Headless shows it again, still ticked.
     [Fact]
