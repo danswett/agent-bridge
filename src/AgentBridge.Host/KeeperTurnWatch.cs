@@ -50,9 +50,14 @@ public sealed class KeeperTurnWatch
     public static bool Stuck(Session s, DateTimeOffset since, DateTimeOffset now, TimeSpan after) =>
         DeafPolicy.Unsafe(s) is null && s.StatusSince > since && now - s.StatusSince >= after;
 
-    // The fleet row's reading (FleetPublisher keeperStuck): the keeper's last reported open turn, if any, is stuck by the same test.
-    public static bool Stuck(Session s, DateTimeOffset? openSince, DateTimeOffset now) =>
-        openSince is { } since && Stuck(s, since, now, After);
+    // The fleet row's reading (FleetPublisher keeperStuck), on the publish path: the keeper's last reported open turn, if any, is stuck by the
+    // same test. The turn is looked up only for a session already idle for After, and a lookup that fails reads as not stuck.
+    public static bool Stuck(Session s, Func<DateTimeOffset?> openSince, DateTimeOffset now)
+    {
+        if (DeafPolicy.Unsafe(s) is not null || now - s.StatusSince < After) { return false; }
+        try { return openSince() is { } since && Stuck(s, since, now, After); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+    }
 
     // Each recovery runs on its own: one waiting out a keeper slow to exit never holds up another session's.
     public Task SweepAsync(CancellationToken ct)

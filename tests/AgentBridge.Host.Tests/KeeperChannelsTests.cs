@@ -121,6 +121,16 @@ public sealed class KeeperChannelsTests
             $"[keeper-turn] launch {request:D} turn acp-turn-3 opened 18:00:00Z, 0 held (0 urgent)"], log);
     }
 
+    // #8458 (c): the fleet row asks for a session's turn on every publish; with no turn open on any keeper, the launch is not looked up.
+    [Fact]
+    public void With_no_turn_open_the_launch_is_not_looked_up()
+    {
+        var looked = 0;
+        var channels = new KeeperChannels(s => { looked++; return s == Session ? request : null; });
+        Assert.Null(channels.TurnOf(Session, DateTimeOffset.UtcNow));
+        Assert.Equal(0, looked);
+    }
+
     // A connection that broke between the open check and the send is the same as none: the stop then terminates the keeper.
     [Fact]
     public async Task A_send_on_a_broken_connection_is_answered_false()
