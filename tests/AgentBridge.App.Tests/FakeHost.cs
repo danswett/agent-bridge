@@ -334,12 +334,16 @@ sealed class FakeTasks : ILogonTasks
     // Instances ended by Stop (IRegisteredTask.Stop), after which that task reads not Running until run again.
     public List<string> Ended { get; } = [];
     readonly HashSet<string> ended = [];
+    // What ending the instance ends with it (the launcher, and the host in its job), as a test says.
+    public Action? OnStop;
     public void Stop(string name)
     {
         Ended.Add(name);
         ended.Add(name);
+        OnStop?.Invoke();
     }
     public bool Exists(string name) => Registered.ContainsKey(name);
+    public string? Xml(string name) => Registered.GetValueOrDefault(name);
     // Tasks a person disabled in Task Scheduler.
     public HashSet<string> Disabled { get; } = [];
     public bool IsEnabled(string name) => Exists(name) && !Disabled.Contains(name);
