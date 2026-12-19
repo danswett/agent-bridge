@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBridge.Host.Core;
 
 namespace AgentBridge.Host.Delivery.Copilot;
 
@@ -8,6 +9,23 @@ namespace AgentBridge.Host.Delivery.Copilot;
 public sealed record CopilotInputState(bool Readable, bool Asking, long ScannedTo, bool Resumed = false, DateTimeOffset? ActivityAt = null)
 {
     public bool StartedSince(DateTimeOffset at) => Readable && !Asking && !Resumed && ActivityAt is { } activity && activity >= at;
+    public ProtectedInput ProtectedInput { get; init; } = new(ProtectedInputKind.Unknown);
+}
+
+public enum ProtectedInputKind { Unknown, None, Form, Permission, Competing, Resumed }
+
+// Diagnostic only: neither absence nor a form identity authorizes typing or ending.
+public sealed record ProtectedInput(ProtectedInputKind Kind)
+{
+    internal string? CallId { get; init; }
+    internal string? AgentId { get; init; }
+    internal DateTimeOffset? OpenedAt { get; init; }
+}
+
+public interface IProtectedInputObserver
+{
+    // Call with the current source revision and process at each use, never as effect authority.
+    ProtectedInput ObserveProtectedInput(string sessionId, long sourceRevision, SessionProcess process);
 }
 
 // A prompt the person gave: a main-agent user.message with no other source, the offset its
@@ -28,8 +46,9 @@ public sealed class CopilotInput(string path, DateTimeOffset? activityFrom = nul
     readonly Lock gate = new();
     // Open ask_user calls (by tool call id, with the agent that asked) and permission
     // requests (by request id), as of scannedTo.
-    readonly Dictionary<string, string?> asks = new(StringComparer.Ordinal);
-    readonly HashSet<string> permissions = new(StringComparer.Ordinal);
+    sealed record PendingAsk(string? AgentId, DateTimeOffset? AskedAt);
+    readonly Dictionary<string, PendingAsk> asks = new(StringComparer.Ordinal);
+    readonly Dictionary<string, DateTimeOffset?> permissions = new(StringComparer.Ordinal);
     // Open when a new CLI resumed the session (session.resume) with no end written for them: the
     // killed CLI's. Whether the new one shows them again is not known, and a reply's Enter on a
     // menu still shown would accept it, so they keep a reply out until something settles them: their
@@ -42,6 +61,7 @@ public sealed class CopilotInput(string path, DateTimeOffset? activityFrom = nul
     readonly Dictionary<string, string?> stale = new(StringComparer.Ordinal);
     long scannedTo;
     DateTimeOffset? activityAt;
+    readonly JsonlMark mark = new();
 
     public string Path => path;
 
@@ -50,23 +70,47 @@ public sealed class CopilotInput(string path, DateTimeOffset? activityFrom = nul
         lock (gate)
         {
             // The CLI only appends. A shorter file is a different one: start again.
-            if (Jsonl.Length(path) < scannedTo)
+            var truncated = Jsonl.Length(path) < scannedTo;
+            if (truncated) { Reset(); }
+            if (Jsonl.Lines(path, scannedTo, skipFirst: false, Line, mark) is not { } to)
             {
-                asks.Clear();
-                permissions.Clear();
-                stale.Clear();
-                scannedTo = 0;
-                activityAt = null;
-            }
-            if (Jsonl.Lines(path, scannedTo, skipFirst: false, Line) is not { } to)
-            {
+                if (mark.Replaced) { Reset(); }
                 return new CopilotInputState(false, true, scannedTo);
             }
             BytesRead += to - scannedTo;
             scannedTo = to;
             var fresh = asks.Count > 0 || permissions.Count > 0;
-            return new CopilotInputState(true, fresh || stale.Count > 0, scannedTo, Resumed: !fresh && stale.Count > 0, ActivityAt: activityAt);
+            return new CopilotInputState(true, fresh || stale.Count > 0, scannedTo, Resumed: !fresh && stale.Count > 0, ActivityAt: activityAt)
+            {
+                ProtectedInput = truncated || to != Jsonl.Length(path) ? new(ProtectedInputKind.Unknown) : Describe(),
+            };
         }
+    }
+
+    void Reset()
+    {
+        asks.Clear();
+        permissions.Clear();
+        stale.Clear();
+        scannedTo = 0;
+        activityAt = null;
+        mark.Reset();
+    }
+
+    ProtectedInput Describe()
+    {
+        var fresh = asks.Count + permissions.Count;
+        if (fresh == 0) { return new(stale.Count > 0 ? ProtectedInputKind.Resumed : ProtectedInputKind.None); }
+        if (stale.Count > 0 || fresh > 1 || permissions.Count > 0)
+        {
+            var times = asks.Values.Select(a => a.AskedAt).Concat(permissions.Values);
+            return new(stale.Count > 0 || fresh > 1 ? ProtectedInputKind.Competing : ProtectedInputKind.Permission)
+            {
+                OpenedAt = times.Any(at => at is null) ? null : times.Min(),
+            };
+        }
+        var (id, ask) = asks.Single();
+        return new(ProtectedInputKind.Form) { CallId = id, AgentId = ask.AgentId, OpenedAt = ask.AskedAt };
     }
 
     // Every byte read so far, for tests: a reply to a session read ahead reads only what came after.
@@ -103,7 +147,7 @@ public sealed class CopilotInput(string path, DateTimeOffset? activityFrom = nul
                     // The session's own question, shown in place of what a killed CLI left; a
                     // subagent's is not (it stops only that subagent), so those stay.
                     if (e.AgentId is null) { stale.Clear(); }
-                    asks[id] = e.AgentId;
+                    asks[id] = new(e.AgentId, Jsonl.Timestamp(e.Doc.RootElement));
                     break;
                 case "tool.execution_complete" or "human_response.recorded" when CopilotPrompts.Str(data, "toolCallId") is { } id:
                     asks.Remove(id);
@@ -111,7 +155,7 @@ public sealed class CopilotInput(string path, DateTimeOffset? activityFrom = nul
                     break;
                 case "permission.requested" when CopilotPrompts.Str(data, "requestId") is { } id:
                     if (e.AgentId is null) { stale.Clear(); }
-                    permissions.Add(id);
+                    permissions[id] = Jsonl.Timestamp(e.Doc.RootElement);
                     break;
                 case "permission.completed" when CopilotPrompts.Str(data, "requestId") is { } id:
                     permissions.Remove(id);
@@ -122,8 +166,8 @@ public sealed class CopilotInput(string path, DateTimeOffset? activityFrom = nul
                     break;
                 case "session.resume" when e.AgentId is null:
                     // A new CLI: what the killed one asked may still be on its screen (stale).
-                    foreach (var (id, agent) in asks) { stale[id] = agent; }
-                    foreach (var id in permissions) { stale[id] = null; }
+                    foreach (var (id, pending) in asks) { stale[id] = pending.AgentId; }
+                    foreach (var id in permissions.Keys) { stale[id] = null; }
                     asks.Clear();
                     permissions.Clear();
                     break;
@@ -135,7 +179,7 @@ public sealed class CopilotInput(string path, DateTimeOffset? activityFrom = nul
                     break;
                 case "abort" or "session.shutdown":
                     // A subagent's ends only its own questions, the killed CLI's left stale too.
-                    foreach (var id in asks.Where(a => a.Value == e.AgentId).Select(a => a.Key).ToList()) { asks.Remove(id); }
+                    foreach (var id in asks.Where(a => a.Value.AgentId == e.AgentId).Select(a => a.Key).ToList()) { asks.Remove(id); }
                     foreach (var id in stale.Where(a => a.Value == e.AgentId).Select(a => a.Key).ToList()) { stale.Remove(id); }
                     break;
             }

@@ -1,11 +1,22 @@
 # Form-wait state and remote recovery
 
-**Status: proposed design; no runtime, permission or reaper activation.**
+**Status: F1 observer implemented; F2/F3 remain proposed. No new action authority.**
 Part of [the form-wait issue][issue] and [session launch reliability][epic].
 The incident reported a Copilot question form scrolling out of view, a refused
 phone answer, messages saying busy, and a Waiting session skipped by the reaper.
 This note distinguishes that report from source behavior at the inspected main
 commit; it is not a live reproduction or proof of the installed host's behavior.
+
+F1 implementation: `CopilotInputState.ProtectedInput` now distinguishes a single
+attributable form, permission, competing prompts, resumed leftovers, no protected
+input, and unknown evidence. `ReplyService` implements `IProtectedInputObserver`;
+callers supply the current source revision and full process incarnation on every
+read. Cold reads populate the existing incremental reply cache. File replacement,
+truncation, incomplete reads, changed source/process and undated or pre-process
+protected prompts invalidate the diagnostic. Call identity/owner/time stay internal; no form
+contents are retained in the summary. `None` is not proof of safe idle.
+F2/F3 below remain unimplemented: no sender/wire/client reason, person recovery
+hint, reaper annotation or new action is activated by F1.
 
 ## Current behavior
 
@@ -186,7 +197,8 @@ and hard **460 WHOLE** lines. Estimates below include additions plus deletions,
 tests and documentation against each slice's actual merge base; they are
 planning budgets, not measured diffs. Each slice targets the soft cap, never the
 hard cap. Recalculate before publication, including carried work; split rather
-than exceed 400. No implementation, fixture or policy activation is in this PR.
+than exceed 400. F1 is implemented as described above; F2/F3 and policy
+activation remain proposed.
 
 ### F1: shared protected-input classification (estimate 270 WHOLE)
 
@@ -194,7 +206,7 @@ Files:
 [`CopilotPrompts.cs`](../../src/AgentBridge.Host.Delivery/Copilot/CopilotPrompts.cs),
 [`ReplyService.cs`](../../src/AgentBridge.Host.Delivery/ReplyService.cs)
 and
-[`CopilotReplyTests.cs`](../../tests/AgentBridge.Host.Delivery.Tests/CopilotReplyTests.cs).
+[`ProtectedInputObserverTests.cs`](../../tests/AgentBridge.Host.Delivery.Tests/ProtectedInputObserverTests.cs).
 
 Add the summary and read-only observer interface/accessor to the current
 incremental input cache, retaining ownership/kind/currentness without changing
