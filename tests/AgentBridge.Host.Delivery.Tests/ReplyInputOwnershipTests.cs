@@ -157,6 +157,10 @@ public sealed class ReplyInputOwnershipTests : IDisposable
     [Theory]
     [InlineData(null, "approve", AnswerService.AnswerRequiresPerson)]
     [InlineData(null, "deny", AnswerService.AnswerRequiresPerson)]
+    [InlineData("untraced:local-3", "approve", AnswerService.AnswerRequiresPerson)]
+    [InlineData("untraced:local-3", "deny", AnswerService.AnswerRequiresPerson)]
+    [InlineData(AnswerService.HomeAssistantSender, "approve", AnswerService.HomeAssistantRefused)]
+    [InlineData(AnswerService.HomeAssistantSender, "deny", AnswerService.HomeAssistantRefused)]
     [InlineData("phone", "approve", "inbox:answer-unsupported")]
     [InlineData("phone", "deny", "inbox:answer-unsupported")]
     public async Task An_inbox_owned_sessions_approval_is_refused_before_the_route_and_one_from_an_unnamed_caller_as_no_person(string? sender, string decision, string reason)

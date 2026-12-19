@@ -727,7 +727,8 @@ public sealed class AnswerService : ISessionAnswerer
     // Deny skips that, so a decision the host cannot read is refused rather than taken past the checks (C3).
     internal static string? InboxApprovalRefusal(Question question, AnswerRequest request, string? sender, IEscapedConfirmation? confirmed)
     {
-        if (string.IsNullOrEmpty(sender)) { return AnswerRequiresPerson; }
+        if (string.IsNullOrEmpty(sender) || sender.StartsWith(UntracedPrefix, StringComparison.Ordinal)) { return AnswerRequiresPerson; }
+        if (sender == HomeAssistantSender) { return HomeAssistantRefused; }
         if (question.AnswerAtMachine == true) { return "this permission prompt can only be answered at the machine"; }
         if (Decision(request.Fields) is not { } approve) { return "an approval is answered with decision approve or deny"; }
         if (!approve) { return null; }
@@ -737,6 +738,13 @@ public sealed class AnswerService : ISessionAnswerer
 
     const string TruncatedApproval = "part of this approval didn't fit in the message from the machine, so it can only be approved at the machine";
     internal const string AnswerRequiresPerson = "answer-requires-person: a permission prompt is answered only from a person's device";
+    internal const string HomeAssistantRefused = "answer-requires-person: Home Assistant does not answer a headless session's permission prompt";
+
+    // The sender of an answer from a local caller the host could not trace to a person (CallerKind.Other), and the connector's: neither is a
+    // person, so neither answers a headless session's permission prompt (Eng R5 rulings 1 and 2). Each stays its own sender for all else.
+    const string UntracedPrefix = "untraced:";
+    public static string Untraced(string peer) => UntracedPrefix + peer;
+    public const string HomeAssistantSender = "home-assistant";
 
     static string AtMachine(AgentKind agent, Question question) => question.Kind == QuestionKind.Approval
         ? $"{Name(agent)} permission prompts can only be answered at the machine"

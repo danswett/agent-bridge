@@ -193,7 +193,9 @@ agent mail, stop (`StopOptions.InboxEnd`), adapter answers and runtime state. Pe
 
 A pilot with Allow all needs no permission answers (D4). An approval answered through the inbox meets
 `AnswerService.InboxApprovalRefusal` before anything is admitted, whatever agent asks (conditions C2, C3): a caller the host cannot
-name is refused `answer-requires-person`; one that must be answered at the machine is refused; Allow is refused for a truncated
+name is refused `answer-requires-person`, and so is a local caller `CallerGuard` classes as `Other` (its answer arrives under an
+`untraced:` sender, since an unreadable process chain proves no person); Home Assistant is refused `answer-requires-person` too,
+since its service credential proves no person either; one that must be answered at the machine is refused; Allow is refused for a truncated
 approval and needs the escaped-command confirmation as a typed approval does; only Deny skips those. Until a route opens approvals
 for an agent, every approval is then refused `inbox:answer-unsupported`.
 
