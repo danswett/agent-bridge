@@ -389,6 +389,8 @@ try {
         if ($run.notes.relayOnline -and $went) {
             Phase after 'relay-return' { if (-not (Wait-Lab 60 { (Read-BetaHealth $state.Relay).online -eq 1 })) { throw 'lab:host-not-back-on-relay' } } 'invalid'
         }
+        # The probe watched to the end only if it is still reading now, past the settle time after the last arrival.
+        Phase after 'probe-alive' { if (-not $state.Probe -or $state.Probe.HasExited) { throw 'lab:probe-exited' } } 'invalid'
         # The product's own measurement (#8398), when a version that writes it is installed: numbers only.
         $said = @(Get-ChildItem (Join-Path $dataRoot 'app'), (Join-Path $dataRoot 'default/logs') -Filter '*.log' -ErrorAction SilentlyContinue |
             Select-String -Pattern '(host|window) was (?:away|gone) ([0-9]+(?:\.[0-9]+)?) s' -AllMatches | ForEach-Object { $_.Matches } |

@@ -15,6 +15,13 @@ internal sealed record UpdateLabUpdate(string Name, string Target, DateTimeOffse
 // last wait ended (still serving, uninstall, leftovers).
 internal sealed record UpdateLabRun(IReadOnlyList<UpdateLabPhase> Setup, IReadOnlyList<UpdateLabUpdate> Updates, IReadOnlyList<UpdateLabPhase> After);
 
+// #8399: what the lab must have watched to judge a run whole: readings for SettleMs past the last arrival,
+// and the probe seen alive at the end (the after-phase ProbeAlive). The command always holds a run to it.
+internal sealed record UpdateLabCoverage(long SettleMs = UpdateLabCoverage.SettleMsDefault)
+{
+    public const long SettleMsDefault = 30000;
+}
+
 internal sealed record UpdateLabUpdateResult(string Name, string Target, bool Reached, long? TookMs, string AppAfter, string HostAfter,
     long LongestHostAwayMs, long LongestWindowGoneMs, IReadOnlyList<UpdateLabGap> Gaps, string Expect = UpdateLabOffer.Reach);
 
@@ -43,12 +50,14 @@ internal static class UpdateLabVerdict
     public const long LimitMs = 5000;
     // The probe reads every 100 ms. One that went this long without a reading saw too little.
     public const long StallMs = 2000;
+    // The after-phase in which the harness says the probe was still reading at the end.
+    public const string ProbeAlive = "probe-alive";
 
     // What an update is held to when no case says otherwise: it arrives, app and host, within the limits.
     static readonly UpdateLabOffer Plain = new("", "", "");
 
     public static UpdateLabResult Judge(UpdateLabRun run, IReadOnlyList<UpdateLabSample> samples, long limitMs = LimitMs, long stallMs = StallMs,
-        UpdateLabCase? @case = null)
+        UpdateLabCase? @case = null, UpdateLabCoverage? coverage = null)
     {
         var spacing = UpdateLabIntervals.LongestSpacingMs(samples);
         UpdateLabOffer? Offer(UpdateLabUpdate update) => @case is null ? Plain : @case.Offers.FirstOrDefault(o => o.Name == update.Name);
@@ -64,7 +73,19 @@ internal static class UpdateLabVerdict
         // #8454 P2a: a lab fault (the probe stalled, or the lab's own machinery failed after the first
         // offer) makes what the probe did not see unjudgeable, but never erases what was proven.
         var stalled = spacing > stallMs;
-        var labFault = stalled || run.After.Any(p => p.Outcome == "invalid");
+        // #8399: the probe must have watched the whole update, from before the first offer (P2b, and no
+        // stall between) through the settle time after the last arrival, and be seen alive at the end.
+        List<string> unwatched = [];
+        if (coverage is not null)
+        {
+            var last = run.Updates.Where(u => Offer(u)!.Expect != UpdateLabOffer.Stay && u.ReachedUtc is not null)
+                .OrderBy(u => u.ReachedUtc!.Value).LastOrDefault();
+            var settled = last is null ? 0 : (long)(samples[^1].Utc - last.ReachedUtc!.Value).TotalMilliseconds;
+            if (last is not null && settled < coverage.SettleMs)
+                unwatched.Add($"the lab did not watch the whole update: the readings stopped {Math.Max(settled, 0)} ms after {last.Name} arrived (at least {coverage.SettleMs} ms)");
+            if (!run.After.Any(p => p.Name == ProbeAlive)) unwatched.Add("the lab did not watch the whole update: the probe was not seen alive at the end");
+        }
+        var labFault = stalled || unwatched.Count > 0 || run.After.Any(p => p.Outcome == "invalid");
         // A stretch was watched when the probe never went longer than the stall limit across it.
         bool Watched(DateTimeOffset from, DateTimeOffset to)
         {
@@ -113,6 +134,7 @@ internal static class UpdateLabVerdict
         }
         // A probe that stalled measured too little to judge the rest by: what it did see is still reported, as numbers.
         if (stalled) invalid.Add($"the outside probe went {spacing} ms without a reading (at most {stallMs} ms)");
+        invalid.AddRange(unwatched);
         foreach (var p in run.After.Where(p => p.Outcome is not ("pass" or "invalid"))) { kinds.Add($"after:{p.Name}"); failed.Add($"after: {p.Name} {Said(p)}"); }
         // A lab fault is not the candidate's, so it names no kind: Kinds stays the failed reasons', in their order.
         invalid.AddRange(run.After.Where(p => p.Outcome == "invalid").Select(p => $"after: {p.Name} {NotChecked(p)}"));

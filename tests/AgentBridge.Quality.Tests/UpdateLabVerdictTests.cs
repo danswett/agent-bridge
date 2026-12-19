@@ -192,6 +192,37 @@ public sealed class UpdateLabVerdictTests
         Assert.Equal(UpdateLabVerdict.Pass, UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 100, 500)), Readings("......")).Verdict);
     }
 
+    // #8399: the probe must watch the whole window, through a settle time after the last arrival, and be alive at the end.
+    [Fact]
+    public void A_run_the_probe_did_not_watch_through_to_the_end_is_invalid_and_never_erases_a_proven_failure()
+    {
+        var coverage = new UpdateLabCoverage(SettleMs: 300);
+        var alive = Run(Update("n", "0.1.2", 100, 500)) with { After = [new(UpdateLabVerdict.ProbeAlive, "pass"), new("uninstall", "pass")] };
+        Assert.Equal(UpdateLabVerdict.Pass, UpdateLabVerdict.Judge(alive, Readings("........."), coverage: coverage).Verdict);
+
+        var early = UpdateLabVerdict.Judge(alive, Readings("......."), coverage: coverage);
+        Assert.Equal(UpdateLabVerdict.Invalid, early.Verdict);
+        Assert.Equal(["the lab did not watch the whole update: the readings stopped 100 ms after n arrived (at least 300 ms)"], early.Reasons);
+
+        var unseen = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 100, 500)), Readings("........."), coverage: coverage);
+        Assert.Equal(UpdateLabVerdict.Invalid, unseen.Verdict);
+        Assert.Equal(["the lab did not watch the whole update: the probe was not seen alive at the end"], unseen.Reasons);
+
+        var dead = alive with { After = [new(UpdateLabVerdict.ProbeAlive, "invalid", "probe-exited"), new("uninstall", "pass")] };
+        Assert.Equal(["after: probe-alive not checked: lab fault (probe-exited)"], UpdateLabVerdict.Judge(dead, Readings("........."), coverage: coverage).Reasons);
+
+        // A long unwatched middle: readings before the offer and after settling, but nothing in between.
+        UpdateLabSample[] middle = [.. Readings("..."), .. Readings("......").Select(s => s with { T = s.T + 3000, Utc = s.Utc.AddMilliseconds(3000) })];
+        var gap = UpdateLabVerdict.Judge(alive with { Updates = [Update("n", "0.1.2", 100, 3100)] }, middle, coverage: coverage);
+        Assert.Equal(UpdateLabVerdict.Invalid, gap.Verdict);
+        Assert.Equal(["the outside probe went 2800 ms without a reading (at most 2000 ms)"], gap.Reasons);
+
+        var failed = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 100, null)), Readings("..."), coverage: coverage);
+        Assert.Equal(UpdateLabVerdict.Fail, failed.Verdict);
+        Assert.Equal(["n: never reached 0.1.2 within 1200 s (last read: app 0.1.2, host 0.1.2)",
+            "the lab did not watch the whole update: the probe was not seen alive at the end"], failed.Reasons);
+    }
+
     [Fact]
     public void What_is_wrong_after_the_updates_fails_the_candidate_and_the_defaults_are_the_owners_five_seconds()
     {
