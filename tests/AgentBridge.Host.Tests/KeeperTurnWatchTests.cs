@@ -74,4 +74,31 @@ public sealed class KeeperTurnWatchTests
         Assert.Equal(1, calls);
         Assert.Contains(lines, l => l.Contains("not resumed: IOException"));
     }
+
+    // Fable: a failed resume after a stuck turn is not a remembered give-up. Each try but the last keeps the launch suspended (retry), and is
+    // tried again after its backoff, logged; only the last, not retryable, gives it up (and raises the session's error).
+    [Fact]
+    public async Task A_failed_resume_is_retried_with_backoff_and_only_the_last_try_gives_up()
+    {
+        var lines = new List<string>();
+        var asked = new List<bool>();
+        TimeSpan[] backoff = [TimeSpan.Zero, TimeSpan.Zero];
+        Task<string?> Failing(bool retry, CancellationToken _) { asked.Add(retry); return Task.FromResult<string?>(retry ? HeadlessStartRetry("keeper ended") : "keeper ended"); }
+        Assert.Equal("keeper ended", await KeeperTurnWatch.ResumeWithBackoffAsync(Id, Failing, backoff, lines.Add, CancellationToken.None));
+        Assert.Equal([true, true, false], asked);
+        Assert.Equal(2, lines.Count(l => l.Contains("resume failed (keeper ended); trying again in")));
+
+        asked.Clear();
+        var n = 0;
+        Task<string?> Second(bool retry, CancellationToken _) { asked.Add(retry); return Task.FromResult(n++ == 0 ? HeadlessStartRetry("io") : null); }
+        Assert.Null(await KeeperTurnWatch.ResumeWithBackoffAsync(Id, Second, backoff, lines.Add, CancellationToken.None));
+        Assert.Equal([true, true], asked);
+
+        asked.Clear();
+        Task<string?> Refused(bool retry, CancellationToken _) { asked.Add(retry); return Task.FromResult<string?>("account refused"); }
+        Assert.Equal("account refused", await KeeperTurnWatch.ResumeWithBackoffAsync(Id, Refused, backoff, lines.Add, CancellationToken.None));
+        Assert.Equal([true], asked);
+    }
+
+    static string HeadlessStartRetry(string why) => AgentBridge.Host.Delivery.Launch.HeadlessStart.RetryPrefix + why;
 }
