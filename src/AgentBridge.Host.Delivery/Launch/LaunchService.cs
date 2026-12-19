@@ -1093,14 +1093,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             if (request.Headless is null && worker && !fleet && peer.StartsWith("agent:", StringComparison.Ordinal))
             {
                 if (TypedByDefault(plan, request) is { } why) { log($"launch {Short(key)}: typed, not headless by default: {why}"); }
-                else
-                {
-                    // Owner ruling (Dec 15, full default): an effort or context only the host's own defaults give is not applied (the runtime
-                    // applies only the model); one asked for keeps the launch typed (TypedByDefault).
-                    if (plan.Effort.Length > 0 || plan.Context.Length > 0)
-                    { log($"launch {Short(key)}: headless by default; the host's default effort '{plan.Effort}' and context '{plan.Context}' are not applied"); }
-                    request = request with { Headless = true };
-                }
+                // Owner P1 (#8288 headless parity): the keeper's runtime applies the settled effort and context, asked for or the host's
+                // defaults, as a console launch does; neither keeps the launch typed any more.
+                else { request = request with { Headless = true }; }
             }
             // An agent's resume (owner, Dec 15) is still held to an approved workspace the person has not excluded, now and at dispatch.
             string? Excluded() => fleet || worker || peer.StartsWith("agent:", StringComparison.Ordinal) ? AgentResumeUnsettled(plan) : null;
@@ -1185,8 +1180,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         : request.Attachments is { Count: > 0 } ? "it has attachments"
         : plan.Role is not null ? "a worker role runs typed (launch.workerMcp)"
         : plan.AgentScope is not null ? "the agent launch scope runs typed"
-        // Asked for by the launcher; the host's own defaults alone do not keep it typed (they are not applied, logged in RunAsync).
-        : request.Effort is not null || request.Context is not null ? "an effort or context was asked for (the headless runtime applies only the model)"
         : request.Profile is not null || request.McpProfiles is { Count: > 0 } ? "a launch profile or MCP profiles"
         // Last: it may open the headless store, so a launch that is typed anyway never touches it.
         : options.Headless.Admits();
@@ -1211,6 +1204,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Workspace = plan.Workspace,
             Cwd = plan.Directory,
             Model = plan.Model.Length > 0 ? plan.Model : null,
+            Effort = plan.Effort.Length > 0 ? plan.Effort : null,
+            Context = plan.Context.Length > 0 ? plan.Context : null,
             Permissions = plan.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask,
         };
         async Task<LaunchResult> Registered(Task<LaunchResult> registering, string? session)
@@ -1413,7 +1408,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var start = new HeadlessStart(new() { Request = s.Key.ToString("D") }, s.Key, "", s.Directory, "", s.Model, s.AllowAll, environment)
         {
             Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
-            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth,
+            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Effort = s.Effort, Context = s.Context,
         };
         if (held?.Invoke() is { } holder)
         {
@@ -1445,7 +1440,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (session.Cwd is not { } cwd || !Path.IsPathFullyQualified(cwd) || !Directory.Exists(cwd)) { return "folder-unknown"; }
         var key = Guid.NewGuid();
         if ((await CheckAccount(key, ct)).Refusal is { } refused) { return refused; }
-        var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId));
+        // The effort and context it ran with too (headless parity, #8288): the keeper sets them again after loading it.
+        var settings = new HeadlessSuspended(key, sessionId, cwd, session.Model is { Length: > 0 } model ? model : null, allowAll, provenance.DepthKept(sessionId),
+            string.IsNullOrWhiteSpace(session.Effort) ? null : session.Effort, string.IsNullOrWhiteSpace(session.Context) ? null : session.Context);
         var exited = await exit(key, () => headless.Adopt(settings));
         if (!exited.Exited) { return exited.Refusal ?? "console-did-not-exit"; }
         if (exited.Refusal is { } notAdopted) { return $"its console exited but it was not adopted ({notAdopted}); resume it at the machine"; }

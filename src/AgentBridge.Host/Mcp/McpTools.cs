@@ -181,12 +181,10 @@ public static class McpTools
         if (tooLong is not null) { throw new McpToolException(tooLong, McpFailure.Refused); }
         var machine = (string?)options["machine"];
         // Owner (Dec 14): headless as fleet launch --headless; unset, the host decides (headless by default where it can take it, Dec 15) and
-        // false is typed (--typed). Its ACP runtime applies only the model, so an asked-for headless with an effort or context (given or from a
-        // role) is refused here with the CLI's words; the host checks the rest (copilot, a plain workspace, agents.headless.copilot).
+        // false is typed (--typed). An effort or context (given or from a role) goes with either: the keeper's runtime applies them as a
+        // console launch does (#8288). The host checks the rest (copilot, a plain workspace, agents.headless.copilot).
         bool? headless = options["headless"] is JsonValue hv && hv.TryGetValue<bool>(out var on) ? on : null;
         var (effort, context) = role is null ? ((string?)options["effort"], (string?)options["context"]) : (role.Effort, role.Context);
-        if (headless == true && (effort is not null || context is not null))
-        { throw new McpToolException("refused: headless takes no effort or context yet (its ACP runtime applies only the model); drop them, or pick a role entry without them", McpFailure.Refused); }
         // A machine pin is another device of this account: the host's grantless remote route, as fleet launch --target (G9c2).
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
             (string?)options["workspace"] ?? "", (string)options["agent"]!, Target: machine, Model: role is null ? (string?)options["model"] : role.Model,
