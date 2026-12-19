@@ -1132,7 +1132,8 @@ public sealed partial class ReplyService : ISessionReplier
                 if (handoff is not null) { key = key with { EnterDelayMs = 0, Checks = box.Checks }; }
                 var group = new List<KeySend> { key };
                 for (next++; handoff is null && next < sends.Count && sends[next].After is null; next++) { group.Add(AgentReply.Key(sends[next], null, submit)); }
-                var keys = new KeyPlan(group) { Proceed = stillCurrent is not null ? Fence : null };
+                // #6814: asked again by the attached worker before each send's keys, as Copilot's are; Proceed alone ran before the attach.
+                var keys = new KeyPlan(group) { Proceed = stillCurrent is not null ? Fence : null, Final = stillCurrent is not null ? Fence : null };
                 described.Add(keys.Describe());
                 timeline.InjectStart();
                 // Once, with the typing slot held and every fence passed, just before the first key (the Copilot path's call).
@@ -1283,7 +1284,7 @@ public sealed partial class ReplyService : ISessionReplier
                 }
                 var box = Find(agent, screen.Rows!)!;
                 InjectionResult enter;
-                try { enter = await injector.InjectAsync(pid, new KeyPlan([new KeySend("", true, 0, 0, box.Rows)]) { Proceed = fence }); }
+                try { enter = await injector.InjectAsync(pid, new KeyPlan([new KeySend("", true, 0, 0, box.Rows)]) { Proceed = fence, Final = fence }); }
                 finally { timeline.InjectEnd(); }
                 pressed++;
                 log($"pressed Enter again in {Short(sessionId)} (pid {pid}): the reply was still in its input box -> {enter.Status} {enter.Detail}");

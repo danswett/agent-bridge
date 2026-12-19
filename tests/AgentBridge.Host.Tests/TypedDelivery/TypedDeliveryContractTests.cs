@@ -601,8 +601,21 @@ public sealed class TypedDeliveryContractTests
             ? Delivered : NothingTyped || Parked;
     }
 
+    // #6814: the lane's authority lost as the worker attaches for the submit, after the words went and with the composer rows
+    // unchanged. Main asked the fence only before the attach, so the Enter went and the agent recorded the send.
+    [Theory]
+    [InlineData(AgentKind.Claude)]
+    [InlineData(AgentKind.Codex)]
+    public async Task Authority_lost_at_the_workers_attach_stops_the_next_chunk_and_leaves_the_send_unconfirmed(AgentKind agent)
+    {
+        var current = true;
+        var end = await DeliverAsync(agent, ComposerFault.None, current: () => current,
+            setup: c => c.Attaching = send => { if (send.Submit != SubmitKey.None && c.HostTyped.Length > 0) { current = false; } });
+        end.AssertFloor();
+        Assert.True(end is { Typed: true, Recorded: false, State: DeliveryOfferState.Unconfirmed }, end.ToString());
+    }
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null,
-        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true, TimeSpan? between = null)
+        string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true, TimeSpan? between = null, Func<bool>? current = null)
     {
         using var fixture = new Fixture();
         var (id, transcript) = Session(fixture, agent);
@@ -644,7 +657,7 @@ public sealed class TypedDeliveryContractTests
             results.Add((await scheduler.DeliverNextAsync(id)).ToString());
         }
         await screens.RefreshAsync(id);
-        var offered = scheduler.Offer(request, id, sender, body, () => true);
+        var offered = scheduler.Offer(request, id, sender, body, current ?? (() => true));
         // Only a damaged history may refuse at the offer; every other case must be admitted as pending.
         if (history is null || offered.State != DeliveryOfferState.Refused)
         {
