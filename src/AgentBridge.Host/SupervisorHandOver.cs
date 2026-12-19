@@ -46,8 +46,7 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
             // and does not start it again: asking twice must not buy more time.
             deadline ??= time.CreateTimer(_ => exit(), null, LeaveWithin, Timeout.InfiniteTimeSpan);
             left = LeaveWithin - time.GetElapsedTime(accepted.Value);
-            // Copilot on #8507: closed with the ask, before the answer is sent (it may stall on the pipe). The close is the
-            // synchronous start of closeToNewWork, which never calls back here; LeaveAsync waits for the rest.
+            // Copilot on #8507: closed with the ask, before the answer may stall on the pipe; LeaveAsync waits for the rest.
             if (first)
             {
                 try { closing = closeToNewWork(Grace); }
@@ -77,8 +76,7 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
         catch (Exception e) when (e is not OutOfMemoryException) { Say($"handing over: the stop failed ({e.GetType().Name}); the host exits at its deadline"); }
     }
 
-    // A log that cannot be written must not turn the answer into an error. The deadline writes nothing (Copilot on #8507:
-    // a log that blocks must not keep a host past the time it gave).
+    // A log that cannot be written must not turn the answer into an error, or keep the host.
     void Say(string message)
     {
         try { log(message); }

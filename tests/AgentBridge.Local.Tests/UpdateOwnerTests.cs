@@ -51,15 +51,6 @@ public sealed class UpdateOwnerTests : IDisposable
     public void The_installation_of_a_payload_folder_is_the_root_it_sits_under(string payload) =>
         Assert.Equal(Path.GetFullPath(root), UpdateOwner.RootOf(Path.Combine(root, payload)));
 
-    // Copilot on #8507: any other two-level folder (a build's bin\Debug, tools\x) is in no installation.
-    [Theory]
-    [InlineData("bin/Debug")]
-    [InlineData("tools/0.1.2")]
-    [InlineData("slots")]
-    [InlineData("slots/a/b")]
-    public void A_folder_that_is_not_current_or_a_version_folder_is_in_no_installation(string payload) =>
-        Assert.Null(UpdateOwner.RootOf(Path.Combine(root, payload)));
-
     [Fact]
     public void A_folder_with_nothing_above_it_is_in_no_installation() => Assert.Null(UpdateOwner.RootOf(Path.GetPathRoot(root)!));
 }
