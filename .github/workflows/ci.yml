@@ -2095,7 +2095,30 @@ jobs:
     permissions:
       actions: read
       contents: read
+    outputs:
+      arm64: ${{ steps.arm64.outputs.arm64 }}
+      arm64-reason: ${{ steps.arm64.outputs.reason }}
     steps:
+      # app-gate waives a red Arm64 leg for merging, never for publishing (#8412): an Arm64 package whose own installed
+      # self-test failed stays out of the release, which goes out x64-only and says why; Arm64 copies stay on the last
+      # release that carries Arm64 (publish-prerelease.ps1 -Omit). A plan-skipped installer skips x64's too, as before.
+      - name: Did Arm64's installed self-test pass (app-installer (win-arm64))?
+        id: arm64
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          verdict=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.name == "app-installer (win-arm64)") | .conclusion // "unfinished"' | head -n 1)
+          case "$verdict" in
+            success|skipped) echo "arm64=ok" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            '') verdict='not found' ;;
+          esac
+          reason="its installed self-test (app-installer (win-arm64)) did not pass ($verdict) in $RUN_URL"
+          echo "::warning title=publish-gate::this release goes out without Arm64: $reason"
+          echo "### This release goes out x64-only: Arm64's $reason" >> "$GITHUB_STEP_SUMMARY"
+          { echo "arm64=failed"; echo "reason=$reason"; } >> "$GITHUB_OUTPUT"
       - name: Both architectures' packages and the Arm64 SBOM are in this run (an Arm64 leg may be red, but never unpackaged, and attest needs the SBOM)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -2348,6 +2371,7 @@ jobs:
           name: ${{ env.APP_SIGNING == 'true' && 'agent-bridge-windows-signed' || 'agent-bridge-windows' }}-${{ env.APP_VERSION }}
           path: out/app/releases
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.publish-gate.outputs.arm64 == 'ok'
         with:
           name: ${{ env.APP_SIGNING == 'true' && 'agent-bridge-windows-arm64-signed' || 'agent-bridge-windows-arm64' }}-${{ env.APP_VERSION }}
           path: out/app-arm64/releases
@@ -2365,15 +2389,20 @@ jobs:
           # Every train, with or without a commit (Fable plan 6.1); RELEASE_SHA is the commit published.
           RELEASE_TRAIN: ${{ inputs.release == 'train' }}
           RELEASE_SHA: ${{ inputs.release == 'train' && inputs.commit || github.sha }}
+          ARM64: ${{ needs.publish-gate.outputs.arm64 }}
+          ARM64_REASON: ${{ needs.publish-gate.outputs.arm64-reason }}
         run: |
           $sign = @{}
           if ($env:APP_SIGNING -eq 'true') { $sign = @{ RequireSignature = $true; SignerEku = $env:SIGNING_EKU } }
+          # Arm64's installed self-test failed (publish-gate): x64 only, and the notes say why.
+          $dirs = @('out/app/releases')
+          if ($env:ARM64 -eq 'ok') { $dirs += 'out/app-arm64/releases' } else { $sign.Omit = 'win-arm64'; $sign.OmitReason = $env:ARM64_REASON }
           # The critical-fix override (docs/app-windows.md, "Spacing"): a dispatch on main, with its reason.
           if ($env:CRITICAL_RELEASE -eq 'true') { $sign.SkipSpacing = $true; $sign.SkipSpacingReason = $env:CRITICAL_REASON }
           # A train's commit may be behind main's head (Fable plan 6.1), and a halt may land while any train builds: the halts
           # are main's head's, never the checkout's.
           if ($env:RELEASE_TRAIN -eq 'true') { Copy-Item main-head/ops/halts.json ops/halts.json -Force }
-          ./build/publish-prerelease.ps1 -Version $env:APP_VERSION -ReleasesDir out/app/releases, out/app-arm64/releases -Repository "${{ github.repository }}" -Commit $env:RELEASE_SHA -MainHead (git -C main-head rev-parse HEAD) -MainRepo main-head @sign
+          ./build/publish-prerelease.ps1 -Version $env:APP_VERSION -ReleasesDir $dirs -Repository "${{ github.repository }}" -Commit $env:RELEASE_SHA -MainHead (git -C main-head rev-parse HEAD) -MainRepo main-head @sign
       - name: Publish the static Beta download manifest
         if: steps.publish.outputs.manifest-tag != ''
         shell: pwsh
@@ -2397,7 +2426,7 @@ jobs:
     # signing token is not in the job that runs vpk and holds contents: write. Also when publish
     # failed after uploading (pruning old releases, say): a retry would find the version out and
     # attest nothing, so this is the release's one chance.
-    needs: [publish]
+    needs: [publish-gate, publish]
     if: ${{ !cancelled() && needs.publish.outputs.published == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -2413,14 +2442,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          # A release that went out without Arm64 (publish-gate) has only x64's packages.
+          ARM64: ${{ needs.publish-gate.outputs.arm64 }}
         run: |
           tag="v$APP_VERSION"
           # Velopack's names (build/app-channels.ps1): x64's `win` channel has no suffix.
           gh release download "$tag" -R "$REPO" -D "$RUNNER_TEMP/release/win-x64" \
             -p "*-$APP_VERSION-full.nupkg" -p "*-$APP_VERSION-delta.nupkg" -p '*-win-Setup.exe' -p '*-win-Portable.zip'
-          gh release download "$tag" -R "$REPO" -D "$RUNNER_TEMP/release/win-arm64" \
-            -p "*-$APP_VERSION-win-arm64-full.nupkg" -p "*-$APP_VERSION-win-arm64-delta.nupkg" -p '*-win-arm64-Setup.exe' -p '*-win-arm64-Portable.zip'
-          for dir in win-x64 win-arm64; do
+          dirs=win-x64
+          if [ "$ARM64" = ok ]; then
+            dirs="win-x64 win-arm64"
+            gh release download "$tag" -R "$REPO" -D "$RUNNER_TEMP/release/win-arm64" \
+              -p "*-$APP_VERSION-win-arm64-full.nupkg" -p "*-$APP_VERSION-win-arm64-delta.nupkg" -p '*-win-arm64-Setup.exe' -p '*-win-arm64-Portable.zip'
+          fi
+          for dir in $dirs; do
             for kind in '-full.nupkg' '-Setup.exe' '-Portable.zip'; do
               compgen -G "$RUNNER_TEMP/release/$dir/*$kind" > /dev/null || { echo "::error::$tag has no $dir *$kind"; exit 1; }
             done
@@ -2480,6 +2515,7 @@ jobs:
           subject-path: ${{ runner.temp }}/release/win-x64/*
           sbom-path: ${{ runner.temp }}/sbom/agent-bridge-windows-win-x64-${{ env.APP_VERSION }}.cdx.json
       - name: Attest the Arm64 packages' SBOM
+        if: needs.publish-gate.outputs.arm64 == 'ok'
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/release/win-arm64/*

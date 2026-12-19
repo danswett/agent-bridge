@@ -1756,6 +1756,8 @@ so a green run publishes its own commit without waiting for the train.
   a no-op.
 
   **Policy (owner decision relayed by Chief, recorded at [#2454](https://github.com/danswett/agent-bridge/issues/2454#issuecomment-7092103546); it replaces Chief's strict-selector ruling of the same evening):** Arm64 jobs no longer gate merge-rule, quality-gate, publish-gate or the train. A train release still needs both architectures' package artifacts, so an Arm64 job that produced no package is skipped for the next newest commit, not published without Arm64.
+
+  **Publishing never ships a failed Arm64 package ([#8412](https://github.com/danswett/agent-bridge/issues/8412)):** the waiver above is for merging and for releasing x64. When the run's `app-installer (win-arm64)` (Arm64's own installed self-test, retried once) did not pass, `publish-gate` says so in its summary and the release goes out x64-only (`publish-prerelease.ps1 -Omit win-arm64`): its notes say why, the Beta download manifest stays on the last release that has both installers, and Arm64 copies stay on the last release that carries Arm64, which pruning keeps and Arm64's next delta is built from. x64 is never left out.
 * **How (design).** The train is to download that commit's FULL run's packages (the bytes CI built and checked, never a
   rebuild) and runs `build/publish-prerelease.ps1` for them with `-MainHead` set to the chosen
   commit. It is to share `ci.yml`'s `publish-prerelease` concurrency group, and the script still
