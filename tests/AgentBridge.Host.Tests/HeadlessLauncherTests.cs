@@ -23,8 +23,10 @@ public sealed class HeadlessLauncherTests : IDisposable
 
     HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null, Func<int, AgentBridge.Local.ProcessAncestry>? ancestry = null,
         Func<KeeperProcess>? starts = null, bool composed = true) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, alive: alive, ancestry: ancestry)
+        (start, arguments) => { spawned.Add((start, arguments)); return starts?.Invoke() ?? Keeper; }, alive: alive, ancestry: ancestry, log: logged.Enqueue)
     { CommitWait = wait ?? TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) }, composed);
+
+    readonly System.Collections.Concurrent.ConcurrentQueue<string> logged = new();
 
     static HeadlessStart Start(Guid key, Action<string>? committed = null, Action? ended = null) => new(new LaunchRequest { Request = key.ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "hello" },
         key, "phone", @"C:\work", @"C:\fake\copilot.exe", "gpt-6.1-sol", true, new Dictionary<string, string?> { ["COPILOT_GITHUB_TOKEN"] = "pat", ["AGENT_BRIDGE_TOKEN"] = "agent-token" }) { Committed = committed, Ended = ended };
@@ -565,24 +567,32 @@ public sealed class HeadlessLauncherTests : IDisposable
     }
 
     // #8288 headless parity: an adopted session's effort and context are kept with its spawn settings and read back for its resume; a file
-    // from before them reads as none, and one with a blank effort (the keeper refuses it) cannot be resumed as it was.
+    // from before them reads as none. A blank or non-string one also reads as none, logged, and the session still resumes (Fable: an
+    // optional field must not cost the session, since a given-up resume is never cleared).
     [Theory]
-    [InlineData(null, null, true)]
-    [InlineData("high", "long_context", true)]
-    [InlineData(" ", null, false)]
-    public void A_suspended_launch_keeps_its_effort_and_context(string? effort, string? context, bool kept)
+    [InlineData(null, null, null, null)]
+    [InlineData("\"high\"", "\"long_context\"", "high", "long_context")]
+    [InlineData("\" \"", null, null, null)]
+    [InlineData("5", "\"\"", null, null)]
+    public void A_suspended_launch_keeps_its_effort_and_context(string? effortJson, string? contextJson, string? effort, string? context)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var headless = Open();
-        var settings = new HeadlessSuspended(Guid.NewGuid(), Guid.NewGuid().ToString("D"), @"C:\typed", "claude-haiku-4.5", false, 1, effort, context);
+        var settings = new HeadlessSuspended(Guid.NewGuid(), Guid.NewGuid().ToString("D"), @"C:\typed", "claude-haiku-4.5", false, 1);
         Assert.Null(headless.Adopt(settings));
         var file = Path.Combine(root, "launches", settings.Key.ToString("N") + ".json");
-        if (effort is null) { Assert.DoesNotContain("effort", File.ReadAllText(file)); }
+        Assert.DoesNotContain("effort", File.ReadAllText(file));
+        var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+        if (effortJson is not null) { json["effort"] = System.Text.Json.Nodes.JsonNode.Parse(effortJson); }
+        if (contextJson is not null) { json["context"] = System.Text.Json.Nodes.JsonNode.Parse(contextJson); }
+        File.WriteAllText(file, json.ToJsonString());
         var failed = new List<string>();
         var reopened = Open();
         reopened.ResumeFailed = (s, _) => failed.Add(s);
-        if (kept) { Assert.Equal(settings, Assert.Single(reopened.Suspended())); }
-        else { Assert.Empty(reopened.Suspended()); Assert.Equal(settings.Session, Assert.Single(failed)); }
+        Assert.Equal(settings with { Effort = effort, Context = context }, Assert.Single(reopened.Suspended()));
+        Assert.Empty(failed);
+        var unread = (effortJson is not null && effort is null ? 1 : 0) + (contextJson is not null && context is null ? 1 : 0);
+        Assert.Equal(unread, logged.Count(l => l.StartsWith($"launch {settings.Key.ToString("D")[..8]}: its kept") && l.EndsWith("resumes with the default")));
     }
 
     [Fact]

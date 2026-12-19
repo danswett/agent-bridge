@@ -410,14 +410,22 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         try
         {
             var json = JsonNode.Parse(File.ReadAllText(SpawnFile(key)));
-            // A blank effort or context (one the keeper would refuse) makes the settings unreadable (the launch is given up), never a dropped one.
-            string? effort = json?["effort"]?.GetValue<string>(), context = json?["context"]?.GetValue<string>();
-            if (effort is not null && string.IsNullOrWhiteSpace(effort) || context is not null && string.IsNullOrWhiteSpace(context)) { return null; }
+            // Effort and context are optional: one that is blank or not a string reads as none (logged) and the session resumes with the
+            // defaults. Giving it up would mark the resume given up for good, so only the required members make the file unreadable.
+            string? effort = Optional(json, "effort", key), context = Optional(json, "context", key);
             return json?["cwd"]?.GetValue<string>() is { } cwd && Path.IsPathFullyQualified(cwd) && json["allowAll"]?.GetValue<bool>() is { } allowAll
                 && json["depth"]?.GetValue<int>() is { } depth and (0 or 1)
                 ? new(key, session, cwd, json["model"]?.GetValue<string>() is { Length: > 0 } model ? model : null, allowAll, depth, effort, context) : null;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or FormatException) { return null; }
+    }
+
+    string? Optional(JsonNode? json, string name, Guid key)
+    {
+        if (json?[name] is not { } node) { return null; }
+        if (node is JsonValue value && value.TryGetValue<string>(out var text) && !string.IsNullOrWhiteSpace(text)) { return text; }
+        log($"launch {key.ToString("D")[..8]}: its kept {name} could not be read; it resumes with the default");
+        return null;
     }
 
     // The launches an app update suspended, each with its spawn settings; one whose settings were not kept is given up here.
