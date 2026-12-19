@@ -52,6 +52,6 @@ public class LaunchAccessibilityTests
     public void A_launch_that_failed_is_said_assertively_and_progress_politely()
     {
         var code = File.ReadAllText(Path.Combine(Root, "src", "AgentBridge.App", "LaunchView.xaml.cs"));
-        Assert.Matches(@"SetLiveSetting\(StatusLine, viewModel\.StatusTone == Tone\.Bad\s+\? Microsoft\.UI\.Xaml\.Automation\.Peers\.AutomationLiveSetting\.Assertive : Microsoft\.UI\.Xaml\.Automation\.Peers\.AutomationLiveSetting\.Polite\);\s+Announce\(StatusLine\);", code);
+        Assert.Matches(@"SetLiveSetting\(StatusLine, viewModel\.StatusUrgent\s+\? Microsoft\.UI\.Xaml\.Automation\.Peers\.AutomationLiveSetting\.Assertive : Microsoft\.UI\.Xaml\.Automation\.Peers\.AutomationLiveSetting\.Polite\);\s+Announce\(StatusLine\);", code);
     }
 }

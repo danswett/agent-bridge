@@ -34,6 +34,7 @@ public sealed partial class SessionView
         catch (Exception error) when (LayoutReset.IsLayoutCycle(error))
         {
             AppLog.Write("layout cycle in a conversation correction; correction dropped");
+            LayoutCycleTrace.CorrectionCycled?.Invoke();
             return false;
         }
     }

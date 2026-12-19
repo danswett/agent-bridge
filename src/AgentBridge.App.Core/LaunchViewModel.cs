@@ -80,7 +80,9 @@ public sealed partial class LaunchViewModel : Observable
     readonly Dictionary<string, Picks> picked = new(StringComparer.Ordinal);
     // Whether the page is on screen: its choices are fetched only then.
     bool shown;
-    sealed record Picks(Choice? Resume, Choice? Agent, Choice? Workspace, Choice? Profile, Choice? Model, Choice? Effort, Choice? Context, Choice? Permissions, bool PermissionsSet, string Scope);
+    // With what is still being checked and the notes shown (LaunchViewModel.Memory), so coming back changes neither.
+    sealed record Picks(Choice? Resume, Choice? Agent, Choice? Workspace, Choice? Profile, Choice? Model, Choice? Effort, Choice? Context, Choice? Permissions, bool PermissionsSet, string Scope,
+        Dictionary<string, Choice> Seeded, Dictionary<string, string> Gone);
     string prompt = "";
     string coordinatorRole = "";
     bool mayStartAgents = true;
@@ -113,6 +115,7 @@ public sealed partial class LaunchViewModel : Observable
         this.ui = ui;
         main.MachinesUpdated += MachinesUpdated;
         main.OfflineMachines.CollectionChanged += (_, _) => MachinesUpdated();
+        main.RosterRead += () => ui.Post(FleetNamesRead);
         MachinesUpdated();
         WatchSummary();
     }
@@ -336,6 +339,9 @@ public sealed partial class LaunchViewModel : Observable
         Raise(nameof(Problem));
     }
     public Tone StatusTone { get; private set; }
+    // Said assertively (ui.md 9.1 A6): a launch that failed or could not be sent stops the person and needs them to act, whatever
+    // its tone (a host error is a warning); progress and success are said politely.
+    public bool StatusUrgent => StatusTone == Tone.Bad || State == "failed";
     public bool CanLaunch => options is not null && !InspectOnly && !Pending;
     // Try again: a launch that could not be sent goes again with the same request; one the machine
     // reports failed (the agent did not start) goes as a new one, since the machine keeps the
@@ -421,6 +427,7 @@ public sealed partial class LaunchViewModel : Observable
         }
         Raise(nameof(SelectedMachine));
         Raise(nameof(Title));
+        Raise(nameof(HeadlessNote));
         Show();
         Rediscover();
     }
@@ -430,7 +437,8 @@ public sealed partial class LaunchViewModel : Observable
         // Saved even after a failed reload, when the picks are still in place though not shown.
         if (machine is { } was && new[] { resume, agent, workspace, profile, model, effort, context, permissions }.Any(c => c is not null))
         {
-            picked[was.Key] = new Picks(resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope);
+            picked[was.Key] = new Picks(resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope,
+                new(seeded, StringComparer.Ordinal), new(gone, StringComparer.Ordinal));
         }
         machine = next;
         // B2 (#7697): what this machine answered last is drawn at once, never a blank form; RefreshAsync says whether to ask again.
@@ -452,6 +460,8 @@ public sealed partial class LaunchViewModel : Observable
         {
             seeded.Clear();
             gone.Clear();
+            foreach (var (k, v) in p.Seeded) { seeded[k] = v; }
+            foreach (var (k, v) in p.Gone) { gone[k] = v; }
             fresh = false;
             (resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope) =
                 (p.Resume, p.Agent, p.Workspace, p.Profile, p.Model, p.Effort, p.Context, p.Permissions, p.PermissionsSet, p.Scope);
@@ -478,7 +488,21 @@ public sealed partial class LaunchViewModel : Observable
         if (watchedOptions is { } was) { was.Changed -= OnOptionsChanged; }
         watchedOptions = next?.Host.LaunchOptionsCache;
         if (watchedOptions is { } now) { now.Changed += OnOptionsChanged; }
+        if (watchedHost is { } h) { h.Changed -= OnHostChanged; }
+        watchedHost = next?.Host;
+        namesOffSeen = NamesOff;
+        if (watchedHost is { } n) { n.Changed += OnHostChanged; }
     }
+
+    // #7969: the shown machine's status may turn named launches on or off with no relisting: the suggestion follows it.
+    HostConnection? watchedHost;
+    bool namesOffSeen;
+    void OnHostChanged() => ui.Post(() =>
+    {
+        if (NamesOff == namesOffSeen) { return; }
+        namesOffSeen = NamesOff;
+        FleetNamesRead();
+    });
 
     void OnOptionsChanged() => ui.Post(() => { if (shown && machine is not null) { _ = RefreshAsync(); } });
 
@@ -701,9 +725,10 @@ public sealed partial class LaunchViewModel : Observable
                 (Models, model, ShowModel) = Axis(a?.Models, a?.Defaults?.Model, m0);
                 (Efforts, effort, effortOffered) = Axis(a?.Efforts, a?.Defaults?.Effort, e0);
                 (Contexts, context, contextOffered) = Axis(a?.Contexts, a?.Defaults?.Context, c0);
-                Checked(nameof(Model), model, ShowModel);
-                Checked(nameof(Effort), effort, effortOffered);
-                Checked(nameof(Context), context, contextOffered);
+                // Checked even when the agent stops offering the whole axis: its note says why the value isn't sent.
+                Checked(nameof(Model), model);
+                Checked(nameof(Effort), effort);
+                Checked(nameof(Context), context);
                 // Allow all unless Ask was picked (rule 4): the host's default no longer decides.
                 if (!permissionsSet || permissions is null)
                 {
@@ -730,7 +755,7 @@ public sealed partial class LaunchViewModel : Observable
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
             nameof(AgentNote), nameof(WorkspaceNote), nameof(ModelNote), nameof(EffortNote), nameof(ContextNote),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(HeadlessNote), nameof(MayStartAgentsNote), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(FleetNameError), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(HeadlessNote), nameof(MayStartAgentsNote), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(ShowApproveFolder), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);
