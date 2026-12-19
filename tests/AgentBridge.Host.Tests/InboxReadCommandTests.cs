@@ -88,8 +88,15 @@ public sealed class InboxReadCommandTests : IDisposable
         using var output = new StringWriter();
         Assert.Equal(InboxReadCommand.Exit.Ok, await InboxReadCommand.ExecuteAsync(["inbox", "read", "--through", "m2"], output, TextWriter.Null, Host(resolved), folder));
         Assert.Equal(Page + Environment.NewLine, output.ToString());
-        Assert.Equal([Json(new { through = "m2" }).GetRawText(), Json(new { session = Session, through = "m2" }).GetRawText(),
+        Assert.Equal([Json(new { }).GetRawText(), Json(new { session = Session, through = "m2" }).GetRawText(),
             Json(new { session = Session, page = Token }).GetRawText()], sent.Select(s => s.GetRawText()));
+        // #8847: the resolve asks for no page, and while another reader holds the session's ingest lock no page is requested.
+        sent.Clear();
+        using (new InboxIngestLog(folder, Session))
+        {
+            Assert.Equal(InboxReadCommand.Exit.Unavailable, await InboxReadCommand.ExecuteAsync(["inbox", "read", "--through", "m2"], TextWriter.Null, TextWriter.Null, Host(resolved), folder));
+        }
+        Assert.Equal([Json(new { }).GetRawText()], sent.Select(s => s.GetRawText()));
         (string Reply, int Code)[] refused = [("ancestry-ambiguous", InboxReadCommand.Exit.AncestryAmbiguous), ("ancestry-foreign", InboxReadCommand.Exit.AncestryForeign)];
         foreach (var (reason, code) in refused)
         {

@@ -114,10 +114,29 @@ public sealed class MailboxReaderTests : IDisposable
         // A host that cannot read its own user or level cannot compare, so it refuses.
         Assert.Equal("ancestry-unreadable", reader.Read(null, Chain(Own(900, "pwsh.exe"), Own(42, "node.exe"))).Refused);
         // A step above the session (its launcher, another user's service) is not the caller's to vouch for.
-        var page = self.Read(null, Chain(Own(900, "pwsh.exe"), Own(42, "node.exe"), Own(4, "services.exe", user: "S-1-5-18", level: 16384)));
-        Assert.Contains("secret words", page.Text);
-        Assert.Equal("s1", page.Session);
+        var resolved = self.Read(null, Chain(Own(900, "pwsh.exe"), Own(42, "node.exe"), Own(4, "services.exe", user: "S-1-5-18", level: 16384)));
+        Assert.Equal(new InboxReply(Session: "s1"), resolved);
         Assert.Null(reader.Read("s1", InS1).Session);
+    }
+
+    // #8847 (Q16): an id-less read only resolves. It serves and pins nothing, so the page is served only by the read by id the
+    // CLI makes under that session's ingest lock; a probe that then loses the lock has taken no page.
+    [Fact]
+    public void An_id_less_read_resolves_the_session_without_serving_or_pinning_a_page()
+    {
+        Offer("agent", "secret words");
+        var self = new MailboxReader(store, journal, id => blobs.GetValueOrDefault(id), _ => true, () => live, logs.Add, time)
+        { Self = () => new PeerProcess(7, started, "host") { User = "S-1-5-21-1", Level = 8192 } };
+        var chain = new ProcessAncestry([new PeerProcess(900, started, "pwsh.exe") { User = "S-1-5-21-1", Level = 8192 },
+            new PeerProcess(42, started, "node.exe") { User = "S-1-5-21-1", Level = 8192 }], true);
+        InboxSession? served = null;
+        var probe = self.Read(null, chain, "m1", b => served = b);
+        Assert.Equal(new InboxReply(Session: "s1"), probe);
+        Assert.Null(served);
+        Assert.Equal(["mailboxed"], States());
+        var page = self.Read("s1", chain);
+        Assert.Contains("secret words", page.Text);
+        Assert.Null(page.Session);
     }
 
     [Fact]
