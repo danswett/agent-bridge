@@ -838,8 +838,10 @@ No credential is asked for: the keeper's identity is the pipe client's process i
 anything in the request or its executable's path (a keeper usually runs from the runtime copy outside the installation, [host-launch.md](../host-launch.md)). The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
 from the process the launch row already holds. `version` is the keeper protocol version; any other than the host's is refused
 `version` (Engineering's L5 condition 3: refused, never half-served). The reply is
-`{ "result": "registered", "account", "store", "copilot" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
+`{ "result": "registered", "account", "store", "copilot", "forms" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
 secret, the launch's account is put in the keeper's environment at spawn) or `{ "result": "refused", "reason", "message" }`.
+`forms` (boolean) is the person's `agents.headless.forms`, read at each registration: when `false` the keeper offers the runtime no forms. It
+is additive, with no `version` change: a keeper reads an ack without it as `true`, and any other type as a bad ack.
 The switch `agents.headless.copilot` admits new launches only: an admitted keeper registers, and replays its ack, while it is off.
 Reasons: `version` (also for a keeper that sends no `version`), `headless-off` (the headless launch path is not composed on this host and `agents.headless.copilot` is off; the message
 names it), `unavailable` (the path is not composed and the switch is on), `bad-argument` (anything but exactly a `request` and a `nonce`, each

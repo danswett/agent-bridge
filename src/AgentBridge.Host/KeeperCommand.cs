@@ -75,8 +75,9 @@ public static class KeeperCommand
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime);
-                    // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
-                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
+                    // Headless ask_user Q3: forms are offered unless the person turned agents.headless.forms off (L1; the ack's forms, on when absent),
+                    // and each one opened is reported to the host (keeper.question) to be answered through the inbox.
+                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: host!.Forms) { NegotiateWithin = NegotiateWithin };
                     var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine);
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
@@ -127,10 +128,13 @@ public static class KeeperCommand
     internal static (KeeperHostDetails? Host, string? Refused) ReadAck(JsonElement reply)
     {
         if (Refusal(reply, "registered") is { } refused) { return (null, refused); }
-        return Text(reply, "account") is { Length: > 0 } account
+        // L1: forms is additive (no Version bump); a host from before it sends none, which means on. Any other type is a bad ack.
+        var forms = !reply.TryGetProperty("forms", out var f) ? (bool?)true
+            : f.ValueKind == JsonValueKind.True ? true : f.ValueKind == JsonValueKind.False ? false : null;
+        return forms is { } on && Text(reply, "account") is { Length: > 0 } account
             && Text(reply, "store") is { Length: > 0 } store && Path.IsPathFullyQualified(store)
             && Text(reply, "copilot") is { Length: > 0 } copilot && Path.IsPathFullyQualified(copilot)
-            ? (new KeeperHostDetails(account, store, copilot), null) : (null, "bad-ack");
+            ? (new KeeperHostDetails(account, store, copilot, on), null) : (null, "bad-ack");
     }
 
     // Null only when the host answered the op's own success; a refusal's reason; "bad-ack" for anything else, never read as success.
