@@ -361,6 +361,18 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public bool Owns(Guid key, SessionProcess process) => OwnsIt && process.Id == 7100;
     }
 
+    // #8449 (#7206 read): a headless launch's launched evidence names its account, as a console launch's does (docs/protocol/v1-launch.md).
+    [Theory]
+    [InlineData("work")]
+    [InlineData("login")]
+    public async Task A_headless_launch_says_which_account_it_started_under(string account)
+    {
+        var result = await Launcher(CopilotAccount("named"), headless: new Playing(f), account: new AgentAccounts(), tokenStore: new Tokens())
+            .LaunchAsync(Request() with { Account = account }, "phone");
+
+        Assert.Equal((LaunchOutcome.Started, account), (result.Outcome, result.Launched?.Account));
+    }
+
     // A Started answer with no commit (the keeper path found the session named after this launch's own Named check) is followed all the same.
     [Fact]
     public async Task A_started_answer_without_a_commit_is_still_bound_and_registered()
