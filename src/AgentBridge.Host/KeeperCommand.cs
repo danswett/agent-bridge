@@ -46,6 +46,8 @@ public static class KeeperCommand
         var endpoint = LocalEndpoint.For(Path.Combine(root, profile));
         object Registration() => new { request = launch.RequestId.ToString("D"), nonce = launch.Nonce.ToString("D"), version = KeeperRegisterOp.Version };
         object Naming(string session) => new { request = launch.RequestId.ToString("D"), session };
+        object Turn(KeeperTurn? t) => new { request = launch.RequestId.ToString("D"), turn = t?.Turn,
+            since = t?.Since.ToString("O", CultureInfo.InvariantCulture), held = t?.Held ?? 0, urgent = t?.Urgent ?? 0, epoch = t?.Epoch?.ToString("D") };
         // One link to the host, reconnected after a host restart (KeeperLink): registered again, its session named again.
         var link = new KeeperLink(async c =>
             {
@@ -73,20 +75,40 @@ public static class KeeperCommand
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime);
-                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume) { NegotiateWithin = NegotiateWithin };
+                    // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
+                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
+                    var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine);
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
+                    _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token);
+                    _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token);
                     // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
                     _ = KeeperWatch.RunAsync(() => adapter.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
+                    // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1).
+                    _ = KeeperTurnReport.RunAsync(() => adapter.TurnReport, () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
+                        async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, Turn(t), ct: c), "reported"),
+                        () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
-                        (session, c) => link.NameAsync(async (over, c2) => Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed"), c),
+                        // Each connection the session is named on (reconnects too) is told the forms still open.
+                        (session, c) => link.NameAsync(async (over, c2) =>
+                        {
+                            if (Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed") is { } refused) { return refused; }
+                            await forms.ReportAllAsync(over, c2);
+                            return null;
+                        }, c),
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
-                        e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
+                        e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
+                        // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
+                        exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"));
                     if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
-                    error.WriteLine($"{KeeperServe.ResumeFailedCode} keeper: session {launch.Resume} was not loaded: {why}");
-                    return KeeperServe.ResumeFailed;
+                    return NotLoaded(why);
+                    int NotLoaded(string reason)
+                    {
+                        error.WriteLine($"{KeeperServe.ResumeFailedCode} keeper: session {launch.Resume} was not loaded: {Plain(reason)}");
+                        return KeeperServe.ResumeFailed;
+                    }
                 });
         }
         catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException or InvalidOperationException
@@ -105,6 +127,13 @@ public static class KeeperCommand
             try { if (linking is not null) { await linking; } else { await link.Current.DisposeAsync(); } }
             catch (Exception e) { error.WriteLine($"keeper: closing the host link failed: {e.GetType().Name}"); }
         }
+    }
+
+    // The agent's words on the one line the host keys on: no line breaks or control characters, at most 200 characters.
+    internal static string Plain(string reason)
+    {
+        var plain = new string([.. reason.Select(c => char.IsControl(c) ? ' ' : c)]);
+        return plain.Length <= 200 ? plain : plain[..200];
     }
 
     // The registration's answer: the host's details on registered, otherwise the refusal reason (null details).

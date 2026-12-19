@@ -144,6 +144,14 @@ public sealed partial class InboxStore : IDisposable
             Commit();
         }
         else if (version != 6) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
+        // #8397: the journal's `hold` column (InboxStore.Keeper.cs), added in place with NO new user_version. Keepers of several releases
+        // share this store and every release refuses any version but 6, so a bump would shut the older ones out. They name their columns, so
+        // they neither read this one nor write it: a row of theirs has it NULL, which reads as before (unknown). Open holds the host gate,
+        // so two processes never both add it; it is a small progress write (one schema row), so it waits for WAL headroom, never refuses.
+        if (Scalar<long>("SELECT count(*) FROM pragma_table_info('keeper_submissions') WHERE name = 'hold'") == 0)
+        {
+            Progress(() => { using var t = Begin(); Exec("ALTER TABLE keeper_submissions ADD COLUMN hold INTEGER"); Commit(); return 0; });
+        }
         Exec("INSERT OR IGNORE INTO meta VALUES('body-key', $0)", protect(RandomNumberGenerator.GetBytes(32), false));
         key = protect(Scalar<byte[]>("SELECT value FROM meta WHERE name = 'body-key'")!, true);
     }
@@ -299,6 +307,20 @@ public sealed partial class InboxStore : IDisposable
         Commit();
         return true;
     });
+
+    // §4 for a sender whose custody is this store (the host's own answer route): its final results are already durable here, so each of a
+    // session's settled operations of that verb is acknowledged at its own fingerprint and final revision, releasing its record slot. Evidence
+    // stays until retention permits GC.
+    public int AckSettled(string session, Verb verb)
+    {
+        List<(Guid Id, string Fingerprint, long Revision)> settled;
+        lock (gate)
+        {
+            settled = Rows("SELECT o.id, o.fingerprint, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE o.session = $0 AND o.verb = $1" +
+                $" AND r.acked = 0 AND r.state NOT IN ({Live})", r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)), session, (int)verb);
+        }
+        return settled.Count(s => AckOutcome(s.Id, s.Fingerprint, s.Revision));
+    }
 
     public (Receipt Receipt, long Revision, bool Acked)? Outcome(Guid operationId) => Rows<(Receipt, long, bool)?>("SELECT state, reconciling, reason," +
         " revision, acked FROM receipts WHERE op = $0", r => (new((ReceiptState)r.GetInt32(0), r.GetBoolean(1), r.IsDBNull(2) ? null : r.GetString(2)),

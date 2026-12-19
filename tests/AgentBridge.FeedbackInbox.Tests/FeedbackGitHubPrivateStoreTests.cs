@@ -270,6 +270,90 @@ public sealed class FeedbackGitHubPrivateStoreTests
         Assert.Equal(3, api.Comments.Count);
     }
 
+    // #7765: what tells two crashes of one type and code apart is in the title and the header, not only in the record.
+    [Fact]
+    public void A_crash_reports_frames_are_listed_and_its_first_own_method_is_in_the_title()
+    {
+        var crash = """{"createdAt":"2026-12-16T05:09:12Z","recovery":{"Version":"0.1.14443","Stage":"crash","StartedAt":"2026-12-16T00:39:03Z","ExceptionType":"System.InvalidOperationException","HResult":-2146233079,"Frames":["[external]","AgentBridge.App.TranscriptView.<DrawEarlier>b__12_0","AgentBridge.App.TranscriptView.KeepPlace","[app]","[external]"]}}""";
+
+        var (title, header) = FeedbackIssueSummary.Of(Record(crash));
+
+        // The first named frame is a lambda, so the title takes nothing from it rather than a compiler's name.
+        Assert.Equal("[crash] 0.1.14443 · 2026-12-16 05:09Z · InvalidOperationException 0x80131509", title);
+        Assert.Contains("- **Frames:** 2 of the app's own methods, listed below", header);
+        Assert.Contains("\n\n```text\n[external]\nAgentBridge.App.TranscriptView.<DrawEarlier>b__12_0\nAgentBridge.App.TranscriptView.KeepPlace\n[app]\n[external]\n```\n\n", header);
+
+        var plain = FeedbackIssueSummary.Of(Record(crash.Replace("\"AgentBridge.App.TranscriptView.<DrawEarlier>b__12_0\",", "")));
+        Assert.Equal("[crash] 0.1.14443 · 2026-12-16 05:09Z · InvalidOperationException 0x80131509 · at TranscriptView.KeepPlace", plain.Title);
+        // No frames sent (an older app, or a crash with none of ours in it): nothing is said of them.
+        Assert.DoesNotContain("Frames", FeedbackIssueSummary.Of(Record(crash[..crash.IndexOf(",\"Frames\"", StringComparison.Ordinal)] + "}}")).Header);
+    }
+
+    // GitHub refuses a title over 256 characters; the longest fields the summary accepts would make one, so the method goes first.
+    [Theory, InlineData(false), InlineData(true)]
+    public void A_title_is_never_longer_than_GitHub_accepts(bool keepsMethod)
+    {
+        var version = "123456789.123456789.123456789.123456789-" + new string('a', 32);
+        var type = "Ex" + new string('e', 62);
+        var method = new string('T', 64) + "." + new string('M', 64);
+        // The shorter case trims the method so the whole title is exactly 256 characters, the longest GitHub takes.
+        if (keepsMethod) { method = method[..(method.Length - (313 - 256))]; }
+        var crash = """{"createdAt":"2026-12-16T05:09:12Z","recovery":{"Version":"VER","Stage":"crash","ExceptionType":"System.TYPE","HResult":-2146233079,"Frames":["AgentBridge.App.METHOD"]}}"""
+            .Replace("VER", version).Replace("TYPE", type).Replace("METHOD", method);
+
+        var (title, _) = FeedbackIssueSummary.Of(Record(crash));
+
+        var bare = $"[crash] {version} · 2026-12-16 05:09Z · {type} 0x80131509";
+        Assert.Equal(keepsMethod ? bare + " · at " + method : bare, title);
+        Assert.True(title.Length <= FeedbackIssueSummary.MaxTitle, $"{title.Length}");
+        if (keepsMethod) { Assert.Equal(FeedbackIssueSummary.MaxTitle, title.Length); }
+    }
+
+    // Q2's case: masking a short machine name lengthens even the title without the method past 256, so the chosen title is cut last.
+    [Fact]
+    public void A_title_masking_lengthened_past_the_limit_is_cut_to_it()
+    {
+        var version = "123456789.123456789.123456789.123456789-" + new string('a', 32);
+        var type = "Ex" + new string('e', 62);
+        var crash = """{"createdAt":"2026-12-16T05:09:12Z","recovery":{"Version":"VER","Stage":"crash","ExceptionType":"System.TYPE","HResult":-2146233079,"Frames":["AgentBridge.App.Run"]}}"""
+            .Replace("VER", version).Replace("TYPE", type);
+
+        var (title, _) = FeedbackIssueSummary.Of(Record(crash), [], ["eee"]);
+
+        Assert.Equal(FeedbackIssueSummary.MaxTitle, title.Length);
+        Assert.StartsWith($"[crash] {version} · 2026-12-16 05:09Z · Ex", title);
+        Assert.EndsWith("…", title);
+        Assert.DoesNotContain("eee", title);
+        Assert.DoesNotContain(" · at ", title);
+    }
+    public static TheoryData<string, string> FramesOutOfShape => new()
+    {
+        { "a path", """["AgentBridge.App.Run","C:\\Users\\someone\\secret.txt"]""" },
+        { "markdown", """["AgentBridge.App.Run","[link](http://x)"]""" },
+        { "a mention", """["AgentBridge.App.Run","@someone"]""" },
+        { "a name that is not ours", """["System.IO.File.ReadAllText"]""" },
+        { "a name with a space", """["AgentBridge.App.Run now"]""" },
+        { "a backtick", """["AgentBridge.App.`Run"]""" },
+        { "a number", """["AgentBridge.App.Run",7]""" },
+        { "not a list", "\"AgentBridge.App.Run\"" },
+        { "an empty list", "[]" },
+        { "more than the app sends", "[" + string.Join(",", Enumerable.Repeat("\"AgentBridge.App.Run\"", 21)) + "]" },
+        { "an undecodable string", """["AgentBridge.App.Run","\uD800"]""" },
+    };
+
+    [Theory, MemberData(nameof(FramesOutOfShape))]
+    public void Frames_not_in_the_shape_the_app_sends_show_none_of_their_text(string what, string frames)
+    {
+        var crash = """{"createdAt":"2026-12-16T05:09:12Z","recovery":{"Version":"0.1.14443","Stage":"crash","ExceptionType":"System.InvalidOperationException","Frames":FRAMES}}""".Replace("FRAMES", frames);
+
+        var (title, header) = FeedbackIssueSummary.Of(Record(crash));
+
+        Assert.True(title == "[crash] 0.1.14443 · 2026-12-16 05:09Z · InvalidOperationException", what);
+        Assert.Contains("- **Frames:** present but not in the shape the app sends; see the record", header);
+        Assert.DoesNotContain("AgentBridge.App.Run", header);
+        Assert.DoesNotContain("```", header);
+    }
+
     [Fact]
     public async Task A_note_is_fenced_and_no_sender_text_reaches_the_title()
     {
@@ -405,8 +489,12 @@ public sealed class FeedbackGitHubPrivateStoreTests
         Assert.DoesNotContain("alice", title + header, StringComparison.OrdinalIgnoreCase);
         var (crashTitle, _) = FeedbackIssueSummary.Of(Record("""{"recovery":{"Stage":"crash","Version":"1.0","ExceptionType":"Contoso.aliceException"}}"""));
         Assert.Equal("[crash] 1.0", crashTitle);
+        // #8029: the first call builds the patterns once per process; the bound is on the scan, which backtracking made ~100 ms
+        // (and a 1 s regex timeout under CI load) and is now a few ms, so 2 s still catches a return to backtracking.
+        var slow = string.Concat(Enumerable.Repeat("secret", 1300));
+        AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask("warm", [], []);
         var clock = System.Diagnostics.Stopwatch.StartNew();
-        AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask(string.Concat(Enumerable.Repeat("secret", 1300)), [], []);
+        AgentBridge.Host.Core.Diagnostics.PublicFeedbackCheck.Mask(slow, [], []);
         Assert.True(clock.Elapsed < TimeSpan.FromSeconds(2), clock.Elapsed.ToString());
     }
 
@@ -419,7 +507,7 @@ public sealed class FeedbackGitHubPrivateStoreTests
         try
         {
             await Assert.ThrowsAsync<FeedbackRedactionException>(() =>
-                store.StoreUnclassifiedAsync(Record("""{"createdAt":"2026-12-15T05:09:12Z","note":"C:\\Users\\dswett"}"""), CancellationToken.None));
+                store.StoreUnclassifiedAsync(Record("""{"createdAt":"2026-12-15T05:09:12Z","note":"C:\\Users\\someone"}"""), CancellationToken.None));
         }
         finally { FeedbackIssueSummary.FailMasking.Value = false; }
         Assert.Empty(api.Issues);
@@ -462,6 +550,12 @@ public sealed class FeedbackGitHubPrivateStoreTests
         new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }.CopyTo(big, 0);
         Assert.Null(FeedbackScreenshotDrop.Png(JsonSerializer.Serialize(new { screenshotPng = Convert.ToBase64String(big) })));
         Assert.NotNull(FeedbackScreenshotDrop.Png("""{"screenshotPng":"iVBORw0KGgoB"}"""));
+    }
+
+    [Fact]
+    public void A_screenshot_folder_that_is_not_a_valid_path_skips_the_screenshot()
+    {
+        Assert.Null(new FeedbackScreenshotDrop("bad\0folder", "https://example.invalid/run").Write("ab12", """{"screenshotPng":"iVBORw0KGgoB"}"""));
     }
 
     static FeedbackPrivateRecord Record(string text) => new(

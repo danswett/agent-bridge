@@ -292,7 +292,8 @@ agent in it, may call `host.restart`, `session.rename`, `session.title`, `agent.
 but no other app-only op. It is the same rail as the
 app's: the same ancestry check refuses it inside an agent session, and the commands themselves
 refuse first, with exit 4, before reading anything. A copy of the program elsewhere, or one whose
-ancestry is read only in part, is anything else of the user's. An agent that starts the program
+ancestry is read only in part, is anything else of the user's; so is the runtime copy session consoles
+and headless keepers run from ([host-launch.md](../host-launch.md)), which gains no app-only op. An agent that starts the program
 detached from itself gets past this as it could past the app's check; restarting is the only
 host-management op it gains.
 
@@ -683,7 +684,9 @@ The CLI `send` and MCP `send_to_agent_session` share a typed send operation.
 The CLI alone projects its result to the [four CLI outcomes and exits](../host-replies.md#native-send-outcomes).
 CLI `--priority normal|urgent` (legacy `--urgent` remains),
 `--reason`, `--expects-reply`, `--session-id` and `--role` correspond to MCP `priority`,
-`reason`, `expects_reply`, `session_id` and `role` (exactly one of `session_id` and `role`). MCP's optional `machine` is an exact
+`reason`, `expects_reply`, `session_id` and `role` (exactly one of `session_id` and `role`); CLI `--attach <path>` (repeatable,
+resolved to a full path) corresponds to MCP `attachments` and the pipe's `attachments` array of full paths, at most 10
+([attachments](agent-lite.md#attachments-additive-no-version-change)). MCP's optional `machine` is an exact
 device-id pin. UUID/short-id and reply-requested sends resolve and freshly
 recheck the target through `fleet.find`; legacy machine-plus-node sends stay direct.
 Both preserve `correlation`, `nothingSent`, `attention` and the request id.
@@ -832,7 +835,7 @@ How a headless keeper ([inbox-contract.md](inbox-contract.md) §6 and §7.6, lau
 ```
 
 No credential is asked for: the keeper's identity is the pipe client's process id and start time, read by the host from the pipe, never
-anything in the request. The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
+anything in the request or its executable's path (a keeper usually runs from the runtime copy outside the installation, [host-launch.md](../host-launch.md)). The host admits only the process it spawned for that request and nonce, or, after a host restart, an ack replay
 from the process the launch row already holds. `version` is the keeper protocol version; any other than the host's is refused
 `version` (Engineering's L5 condition 3: refused, never half-served). The reply is
 `{ "result": "registered", "account", "store", "copilot" }` (the account id, the store root and the Copilot executable the keeper runs; nothing
@@ -871,6 +874,27 @@ session's input as inbox-owned before it acks; the first prompt is then an ordin
 after a lost ack or a host restart (reattach), is acked again while the session is inbox-owned. `agents.headless.copilot` admits new launches
 only: an admitted keeper names its session while it is off; `headless-off` means the path is not composed and the switch is off. On a refusal
 the keeper ends its runtime. Windows only.
+
+### `keeper.question` (headless ask_user, Q3)
+
+When its runtime opens a question (an `ask_user` form, or a permission request), the keeper reports it to the host so a person's answer can
+be addressed to it:
+
+```json
+{ "id": 3, "op": "keeper.question", "data": { "request": "<launch request id>", "session": "<session id>", "question": "<bridge question UUID>", "epoch": "<runtime epoch UUID>", "turn": "<turn id>" } }
+```
+
+The host takes it only from the keeper registered for that request, identified by the pipe exactly as for `keeper.register`, whose launch
+named that session and whose session is still inbox-owned. The reply is `{ "result": "recorded" }` or `{ "result": "refused", "reason",
+"message" }`. Reasons: `unavailable` (the headless path is not composed), `bad-argument` (exactly those five fields: UUIDs for request,
+question and epoch, a turn of 1 to 128 characters), `keeper-not-spawned` and `wrong-keeper`. The host keeps the latest report per session and
+question in memory only (at most 1024, the oldest evicted first; a report again replaces it) and never hears a question close. A failed
+report is tried again each second while the question is open, and a keeper that names its session again on a new connection (a host restart)
+reports every question still open there. `session.answer` to an inbox-owned session reads the report: it appends one Answer fenced on the
+reported epoch and turn and wakes the keeper ([inbox-contract.md](inbox-contract.md), Copilot ACP adapter), and a form not reported is busy
+(`inbox:question-not-open`). An answer to a question the session no longer shows is stale before anything is appended; one that crosses the
+form closing on the runtime is still appended, since the entry outlives the form, and the keeper's fence settles it `stale:question`. Windows
+only.
 
 ### `inbox.register` (#6156)
 
@@ -1022,13 +1046,16 @@ cannot change it. Older hosts omit the view field; the app disables the toggle r
 sending an unsupported write.
 
 `host.settings` also accepts `agentMessagingScope: "same-person" | "off"`, writing the
-`agentMessaging.scope` key (docs/design/beta-messaging.md section 3). `HostSettingsView.agentMessagingScope`
+`agentMessaging.scope` key (docs/design/beta-messaging.md section 3). `"same-person"` also writes
+`agentMessaging.remote: "own-account"` (owner ruling Dec 12, 2026), which clears a recorded kill: the person's own turn-on,
+logged as `agent messaging remote set to own-account by the person in the app (was <value>)`. `HostSettingsView.agentMessagingScope`
 reports the effective scope in settings replies, `host.status` and subscription events: `off` also while a
-recorded kill (`lite-kill-epoch.json`) is in force without `agentMessaging.remote` set to `own-account`, with
-`agentMessagingOffBy: "kill"` saying so; `same-person` is refused then too. Unknown write values and an `agentMessaging` section that is not an object are
+recorded kill (`lite-kill-epoch.json`) is in force without `agentMessaging.remote` set to `own-account`. While messaging
+is off, `agentMessagingOffBy` says why the app's turn-on would be refused, by the same read-back the host makes before
+writing: `"kill"` when a held or unreadable kill record keeps it off, `"config"` when config.json has a problem that
+refuses the write. So the app's switch is disabled with the reason instead of flipping back. Unknown write values and an `agentMessaging` section that is not an object are
 refused before any part of the request is saved. The host checks that the proposed file reads back as
-requested, so `same-person` is refused while `agentMessaging.remote` is `"off"` (a kill keeps it off until
-a person turns that back on with `config set`). The scope is read afresh for each message, so no restart is
+requested. The scope is read afresh for each message, so no restart is
 needed or requested. Same local-App-only path: agents, the host CLI and relay callers cannot change it. Older
 hosts omit the view field; the app disables the control rather than sending an unsupported write. No value
 wider than `same-person` can be written.
@@ -1218,4 +1245,9 @@ and keeps running when it is not, or when the relay refuses it, so an app can si
 over the pipe. A sign-in made with `agent-bridge-host sign-in` while it runs is picked up
 within a few seconds. The relay of a sign-in made during the run is the one the host then
 uses, over `--relay` and `AGENT_BRIDGE_RELAY`, so a token only ever goes to the relay that
-issued it. `serve --local-only` never uses the relay.
+issued it; at start, the account is bound the same way to the relay saved with it (the one it
+last signed in to), over them, and a pipe sign-in that names no relay goes there too. They
+apply to a profile with no account, or one signed in before its relay was saved, and to
+`agent-bridge-host sign-in`. A refused token or proof (4001,
+4002) leaves the host refused, waiting for a sign-in, and trying the relay again after 2, 4,
+8 and 16 minutes, then every 30. `serve --local-only` never uses the relay.
