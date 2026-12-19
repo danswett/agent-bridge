@@ -218,6 +218,8 @@ export class LaunchPanel {
   // The launch request whose "Try again in a moment" has been timed, and the one whose line is over.
   #busyFor = null;
   #busyEnded = null;
+  // The refused request whose "doesn't offer" a pick of another value put away.
+  #dismissed = null;
   #busyTimer = null;
   // Folder-trust questions the machine stopped listing, by machine and id: when the neutral line
   // saying so began, which is kept LINGER_READ_MS (#trustQuestions).
@@ -313,7 +315,7 @@ export class LaunchPanel {
         e.open = h('button', { type: 'button', class: 'button secondary launch-open', hidden: true, onclick: () => this.#openSession(true) }, 'Open session')));
     e.reload = h('button', { type: 'button', class: 'button secondary launch-reload', hidden: true, onclick: () => this.refresh() }, 'Reload choices');
     // The form's own complaint is about what was picked: a change of a setting ends it.
-    for (const type of ['change', 'input']) { e.form.addEventListener(type, () => { this.#settingChanged(); this.#drawMore(); }); }
+    for (const type of ['change', 'input']) { e.form.addEventListener(type, (ev) => { this.#settingChanged(ev); this.#drawMore(); }); }
     // Only a person's pick fires change: what a draw puts in place is never remembered.
     e.form.addEventListener('change', (ev) => this.#remember(ev.target));
     e.status = h('p', { class: 'answer-status launch-status', role: 'status', 'aria-live': 'polite' });
@@ -1123,10 +1125,17 @@ export class LaunchPanel {
     this.#show(this.#target ? this.service.get(this.#target.hostId) : null);
   }
 
-  #settingChanged() {
-    if (!this.#localLine) { return; }
+  // A person's pick of another value for the setting a refusal named ends "doesn't offer" (ui.md
+  // §6.15 rule 8): the launch itself stays as it came, and only that request's words are put away,
+  // so a later redraw of the same outcome does not say them again.
+  #settingChanged(ev) {
+    const entry = this.#target ? this.service.get(this.#target.hostId) : null;
+    const refusal = entry?.state === 'done' && entry.outcome === 'refused' && entry.request !== this.#dismissed ? classifyRefusal(entry.reason, entry.detail?.code) : null;
+    const named = refusal?.kind === 'notOffered' && ev?.target != null && ev.target === this.els[refusal.control];
+    if (named) { this.#dismissed = entry.request; }
+    if (!this.#localLine && !named) { return; }
     this.#localLine = null;
-    this.#show(this.#target ? this.service.get(this.#target.hostId) : null);
+    this.#show(entry);
   }
 
   // A launch outcome for that machine, remembered from when it came: only a list asked for after
@@ -1289,6 +1298,7 @@ export class LaunchPanel {
       }, LAUNCH_BUSY_PAUSE_MS);
     }
     // What the form says of its own settings stands over the last launch's words until one changes.
+    if (entry?.state === 'done' && entry.request === this.#dismissed) { shown = { text: '', tone: '' }; }
     if (this.#localLine) { shown = this.#localLine; }
     this.root.dataset.launch = this.#localLine ? 'invalid' : !entry ? 'none' : entry.state !== 'done' ? entry.state : entry.outcome;
     // Said once: drawn again unchanged (each listing redraws it), a polite live region would say

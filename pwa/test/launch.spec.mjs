@@ -544,6 +544,23 @@ test.describe('on a phone', () => {
     await expect(field(page, 'model')).toBeFocused();
   });
 
+  test('picking another value for the setting a refusal named ends "doesn\'t offer" there; another setting does not (ui.md §6.15 rule 8)', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await page.evaluate(() => window.agentBridgeDemo.scriptLaunches({ outcome: 'refused', reason: "model not offered by Demo machine: 'gpt-x' for Copilot; it offers a" }));
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer gpt-x.");
+    await field(page, 'prompt').fill('hello');
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer gpt-x.");
+    const model = field(page, 'model');
+    const other = await model.evaluate((s) => [...s.options].find((o) => !o.selected)?.value);
+    await model.selectOption(other);
+    await expect(status(page)).toHaveText('');
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    // A redraw from the machine's list does not bring it back.
+    await page.evaluate(() => { const at = new Date().toISOString(); window.agentBridgeDemo.upsert({ id: 'redraw-7968', agent: 'copilot', title: 'Redraw.', cwd: 'C:\\Users\\demo\\repos\\notes', status: 'idle', statusSince: at, startedAt: at, updatedAt: at, processId: 4300, activity: { turnCount: 0 } }); });
+    await expect(status(page)).toHaveText('');
+  });
   test('a refusal naming an effort the refreshed choices no longer list leaves focus on Launch, not on a hidden picker (#7712)', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);
