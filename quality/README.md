@@ -1676,7 +1676,8 @@ start within about a minute; a queue that grows is the signal to add runners or 
   github.ref == 'refs/heads/main' && inputs.use_ab_ci` may also reach the pool, to try it before `AB_CI_SELF_HOSTED` flips,
   and in `ci.yml`, so a release dispatch of main (`critical-release`, `release=dev|train`) runs its plan, every Windows product
   shard, product-complete and the light jobs on the release pool, `ab-ci-release`, instead of queueing for hosted ones (Dec 15:
-  a critical release's plan and shards waited over 20 minutes for hosted runners); Ubuntu product shards, signing, packing
+  a critical release's plan and shards waited over 20 minutes for hosted runners), and, with `AB_CI_RELEASE_RUNNER` `true`,
+  `quality-gate` and `app-gate` on its Linux runners; Ubuntu product shards, `publish-gate`, signing, packing
   and publishing stay hosted (docs/design/ci-runners.md, "Release pool"). There `use_ab_ci` defaults to `true`, and the 4-hour
   train's dispatch sets it; unticking it runs the release all hosted, and each release arm also checks `AB_CI_SELF_HOSTED`
   directly, so the master switch still holds. Elsewhere it defaults to `false`.
