@@ -85,6 +85,23 @@ public sealed class UpdateLabWorkflowTests
     }
 
     [Fact]
+    public void The_harness_runs_exactly_the_judges_cases_from_the_judges_own_plan()
+    {
+        var cases = string.Join(", ", UpdateLabCases.All.Select(c => $"'{c.Name}'"));
+        Assert.Contains($"    [ValidateSet({cases})][string]$Case = 'main',\n", Harness, StringComparison.Ordinal);
+        Assert.Contains("$state.Plan = dotnet $quality update-lab-plan --case $Case | ConvertFrom-Json -AsHashtable\n", Harness, StringComparison.Ordinal);
+        Assert.Contains("foreach ($offer in $state.Plan.offers) {\n", Harness, StringComparison.Ordinal);
+        Assert.Contains(" --attempt $Attempt --case $Case --out (Join-Path $Out 'result.json') @summary\n", Harness, StringComparison.Ordinal);
+        // Every staging step a case names is one the harness has, and it has no other.
+        var staged = Regex.Matches(Harness, @"(?m)^        (?:'([a-z-]+)'|\{ \$_ -in '([a-z-]+)', '([a-z-]+)' \}) \{").SelectMany(m => m.Groups.Values.Skip(1)).Where(g => g.Success).Select(g => g.Value);
+        Assert.Equal(UpdateLabCases.All.SelectMany(c => c.Offers).SelectMany(o => o.Before ?? []).Distinct().Order(StringComparer.Ordinal), staged.Order(StringComparer.Ordinal));
+        // What the plan says of an offer is what the harness does: no reading of a closed app, no waiting for what must not arrive.
+        Assert.Contains("$update.appAfter = if ($offer.app) { Read-LabVersion 'AgentBridge' $offered $before } else { '' }\n", Harness, StringComparison.Ordinal);
+        Assert.Contains("if ($offer.expect -eq 'stay') {\n", Harness, StringComparison.Ordinal);
+        Assert.Contains("from = $before;", Harness, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void It_is_dispatched_by_hand_only_and_no_input_reaches_a_script()
     {
         var on = (YamlMappingNode)Workflow()["on"];
@@ -131,7 +148,8 @@ public sealed class UpdateLabWorkflowTests
         Assert.All(Regex.Matches(Harness, @"(?m)^[^#\n]*\bgh (release|api)\b").Select(m => m.Index), at => Assert.True(at < cleared));
         Assert.InRange(Harness.IndexOf("if ($Stage -eq 'download') {", StringComparison.Ordinal), 0, cleared);
         // Everything that builds the candidate or starts the product is after it.
-        foreach (var later in new[] { "build/pack-app.ps1') -Version", "build/app-channels.ps1')", "& vpk pack", "'published-Setup.exe') -ArgumentList", "'current/AgentBridge.exe')", "'sign-in'", "'update-lab-probe'" })
+        foreach (var later in new[] { "build/pack-app.ps1') -Version", "build/app-channels.ps1')", "& vpk pack", "'published-Setup.exe') -ArgumentList", "'current/AgentBridge.exe')", "'sign-in'", "'update-lab-probe'",
+            "dotnet $quality update-lab-plan", "function Invoke-LabStaging", "Copy-Item", "Stop-Process", "CloseMainWindow" })
             Assert.All(Regex.Matches(Harness, Regex.Escape(later)).Select(m => m.Index).DefaultIfEmpty(-1), at => Assert.True(at > cleared, later));
     }
 
