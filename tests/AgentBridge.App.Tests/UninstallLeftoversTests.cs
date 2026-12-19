@@ -146,6 +146,31 @@ public sealed class UninstallLeftoversTests : IDisposable
     }
 
     [Fact]
+    public void A_runtime_swapped_for_a_link_after_the_check_cannot_redirect_the_delete()
+    {
+        // Only Windows holds the checked folders open; elsewhere the check is by path.
+        if (!OperatingSystem.IsWindows()) { return; }
+        var outside = Path.Combine(temp, "outside");
+        var shim = Path.Combine(outside, "mcp", new string('a', 64), "agent-bridge-mcp-shim.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(shim)!);
+        File.WriteAllText(shim, "other");
+        File.WriteAllText(Path.Combine(outside, "mcp", "host.json"), JsonSerializer.Serialize(
+            new Dictionary<string, object> { ["host"] = Path.Combine(Root, "current", "agent-bridge-host.exe") }));
+        Pointer(Path.Combine(Root, "current", "agent-bridge-host.exe"));
+        var runtime = Path.Combine(Profile, "runtime");
+        var swapped = false;
+        UninstallLeftovers.Remove(Profile, Root, log.Add, folder =>
+        {
+            if (folder != Mcp) { return; }
+            try { Directory.Move(runtime, runtime + "-moved"); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; }
+            swapped = Link(runtime, outside);
+        });
+        Assert.True(File.Exists(shim), "the delete followed a link put in after the check");
+        Assert.False(swapped, "the checked runtime folder could be swapped for a link");
+    }
+
+    [Fact]
     public void A_linked_profile_is_not_followed_to_the_copies_outside()
     {
         var outside = Path.Combine(temp, "outside-profile");

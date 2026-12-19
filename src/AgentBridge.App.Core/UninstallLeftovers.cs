@@ -1,4 +1,6 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.App.Core;
 
@@ -7,42 +9,72 @@ namespace AgentBridge.App.Core;
 // copy (a dev build, another root) may still serve it. Linked folders are never followed.
 public static class UninstallLeftovers
 {
-    public static void Remove(string profileFolder, string installRoot, Action<string> log)
+    public static void Remove(string profileFolder, string installRoot, Action<string> log) => Remove(profileFolder, installRoot, log, null);
+
+    // afterCheck runs once a folder's path is checked, before it is read or deleted (a test seam for a swap there).
+    internal static void Remove(string profileFolder, string installRoot, Action<string> log, Action<string>? afterCheck)
     {
         var mcp = Path.Combine(profileFolder, "runtime", "mcp");
         if (Directory.Exists(mcp))
         {
-            if (Linked(profileFolder, mcp, "MCP shim", log)) { }
-            else if (ServesInstall(mcp, installRoot)) { Delete(profileFolder, mcp, "MCP shim", log); }
-            else { log($"Uninstall kept the MCP shim at {mcp}: it does not serve this install."); }
+            using var chain = Pin(profileFolder, mcp, "MCP shim", log);
+            if (chain is not null)
+            {
+                afterCheck?.Invoke(mcp);
+                if (ServesInstall(mcp, installRoot)) { Delete(chain, mcp, "MCP shim", log); }
+                else { log($"Uninstall kept the MCP shim at {mcp}: it does not serve this install."); }
+            }
         }
-        Delete(profileFolder, Path.Combine(profileFolder, "app-update-coordinator"), "update coordinator", log);
-        Delete(profileFolder, Path.Combine(profileFolder, "app-update-helper"), "update helper", log);
+        foreach (var (name, what) in new[] { ("app-update-coordinator", "update coordinator"), ("app-update-helper", "update helper") })
+        {
+            var folder = Path.Combine(profileFolder, name);
+            if (!Directory.Exists(folder)) { continue; }
+            using var chain = Pin(profileFolder, folder, what, log);
+            if (chain is null) { continue; }
+            afterCheck?.Invoke(folder);
+            Delete(chain, folder, what, log);
+        }
     }
 
-    // A link anywhere from the profile folder down to the target (the target included) would
-    // send the marker read and the delete outside the profile, so the target is left alone.
-    static bool Linked(string profileFolder, string folder, string what, Action<string> log)
+    // Every folder from the profile down to the target is opened as itself (never through a link) and
+    // held without delete sharing, so none can be renamed or swapped for a link until the delete is done.
+    // A link on that chain, a folder outside the profile, or a chain that cannot be opened keeps the target.
+    static Chain? Pin(string profileFolder, string folder, string what, Action<string> log)
     {
+        var chain = new Chain();
         try
         {
             var top = Path.TrimEndingDirectorySeparator(Path.GetFullPath(profileFolder));
-            for (var at = new DirectoryInfo(Path.GetFullPath(folder)); at is not null; at = at.Parent)
+            var steps = new List<string>();
+            for (var at = new DirectoryInfo(Path.GetFullPath(folder)); ; at = at.Parent)
             {
-                if (at.Exists && at.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                if (at is null)
                 {
-                    log($"Uninstall kept the {what} at {folder}: {at.FullName} is a link.");
-                    return true;
+                    log($"Uninstall kept the {what} at {folder}: it is not inside the profile.");
+                    chain.Dispose();
+                    return null;
                 }
-                if (string.Equals(Path.TrimEndingDirectorySeparator(at.FullName), top, StringComparison.OrdinalIgnoreCase)) { return false; }
+                steps.Insert(0, at.FullName);
+                if (string.Equals(Path.TrimEndingDirectorySeparator(at.FullName), top, StringComparison.OrdinalIgnoreCase)) { break; }
             }
-            log($"Uninstall kept the {what} at {folder}: it is not inside the profile.");
-            return true;
+            foreach (var step in steps)
+            {
+                var (handle, linked) = Open(step);
+                chain.Add(handle);
+                if (linked)
+                {
+                    log($"Uninstall kept the {what} at {folder}: {step} is a link.");
+                    chain.Dispose();
+                    return null;
+                }
+            }
+            return chain;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             log($"Uninstall kept the {what} at {folder}: its path could not be checked: {e.Message}");
-            return true;
+            chain.Dispose();
+            return null;
         }
     }
 
@@ -64,13 +96,14 @@ public static class UninstallLeftovers
         }
     }
 
-    static void Delete(string profileFolder, string folder, string what, Action<string> log)
+    static void Delete(Chain chain, string folder, string what, Action<string> log)
     {
         try
         {
-            var info = new DirectoryInfo(folder);
-            if (!info.Exists || Linked(profileFolder, folder, what, log)) { return; }
-            DeleteTree(info);
+            DeleteContents(folder);
+            // The target's own hold goes so it can be removed; a link put there now is removed, not entered.
+            chain.ReleaseLast();
+            Directory.Delete(folder);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
@@ -78,14 +111,76 @@ public static class UninstallLeftovers
         }
     }
 
-    // Recursive delete that removes a nested link itself and never enters it.
-    static void DeleteTree(DirectoryInfo folder)
+    // Each subfolder is held as itself before it is entered; a link is removed itself and never entered.
+    static void DeleteContents(string folder)
     {
-        foreach (var entry in folder.EnumerateFileSystemInfos())
+        foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos())
         {
-            if (entry is DirectoryInfo child && !entry.Attributes.HasFlag(FileAttributes.ReparsePoint)) { DeleteTree(child); }
-            else { entry.Delete(); }
+            if (entry is DirectoryInfo child)
+            {
+                var (handle, linked) = Open(child.FullName);
+                using (handle)
+                {
+                    if (!linked) { DeleteContents(child.FullName); }
+                }
+            }
+            entry.Delete();
         }
-        folder.Delete();
     }
+
+    static (SafeFileHandle? Handle, bool Linked) Open(string folder)
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return (null, new DirectoryInfo(folder).Attributes.HasFlag(FileAttributes.ReparsePoint));
+        }
+        // FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, sharing read and write but not delete, OPEN_EXISTING,
+        // FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT: the folder itself, never a link's target.
+        var handle = CreateFileW(folder, 0x0081, 0x3, 0, 3, 0x02000000 | 0x00200000, 0);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            handle.Dispose();
+            throw new IOException($"{folder} could not be opened (error {error}).");
+        }
+        if (!GetFileInformationByHandle(handle, out var info))
+        {
+            var error = Marshal.GetLastPInvokeError();
+            handle.Dispose();
+            throw new IOException($"{folder} could not be read (error {error}).");
+        }
+        return (handle, (info.Attributes & (uint)FileAttributes.ReparsePoint) != 0);
+    }
+
+    sealed class Chain : IDisposable
+    {
+        readonly List<SafeFileHandle?> held = [];
+        public void Add(SafeFileHandle? handle) => held.Add(handle);
+        public void ReleaseLast()
+        {
+            if (held.Count == 0) { return; }
+            held[^1]?.Dispose();
+            held.RemoveAt(held.Count - 1);
+        }
+        public void Dispose()
+        {
+            foreach (var handle in held) { handle?.Dispose(); }
+            held.Clear();
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileInformation
+    {
+        public uint Attributes;
+        public uint CreatedLow, CreatedHigh, AccessedLow, AccessedHigh, WrittenLow, WrittenHigh;
+        public uint VolumeSerial, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string path, uint access, uint share, nint security, uint creation, uint flags, nint template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetFileInformationByHandle(SafeFileHandle handle, out FileInformation info);
 }
