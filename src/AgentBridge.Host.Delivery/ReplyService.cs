@@ -1297,7 +1297,12 @@ public sealed partial class ReplyService : ISessionReplier
             var check = rows is null ? "unreadable" : box is null ? "find" : !box.Holds(shows) ? "holds"
                 : handoff && !Stays(box) ? "stays" : handoff && !box.HoldsExactly(agent, shows) ? "exact" : null;
             if (check is null) { return (handoff ? box!.ForHandoff(agent, rows!, requireIdle) : box, ""); }
-            if (options.Time.GetElapsedTime(started) >= options.ImageWait) { return (null, check); }
+            if (options.Time.GetElapsedTime(started) >= options.ImageWait)
+            {
+                // #8504 (a): the rows judged, by length only; their words are the owner's and never logged.
+                var lengths = box is not null ? box.Rows.Select(r => r.Text.Length) : rows?.Select(r => r.Length);
+                return (null, lengths is null ? check : $"{check} rows=[{string.Join(',', lengths)}]");
+            }
             await Task.Delay(options.PollInterval, options.Time);
         }
     }
