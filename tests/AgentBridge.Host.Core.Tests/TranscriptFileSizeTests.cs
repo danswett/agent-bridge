@@ -151,14 +151,12 @@ public class TranscriptFileSizeTests
         await using var source = new SessionSource(f.Options(), f.Processes, f.Time, hostId: "host-one");
         await source.RefreshAsync();
         Assert.NotNull(source.TurnReading(id));
-
         File.WriteAllText(path, "");
         f.Time.Advance(TimeSpan.FromSeconds(1));
         await source.RefreshAsync();
         Assert.Null(source.TurnReading(id));
         await source.RefreshAsync();
         Assert.Null(source.TurnReading(id));
-
         Fixture.Append(path, Copilot.TurnStart(5));
         Fixture.Append(path, Copilot.TurnEnd(6));
         f.Time.Advance(TimeSpan.FromSeconds(1));
