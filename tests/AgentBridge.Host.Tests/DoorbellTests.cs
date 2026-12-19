@@ -139,6 +139,37 @@ public sealed class DoorbellTests : IDisposable
         Assert.False(reopened.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
     }
 
+    // Q12 P1 (#8822 at 657e22db): an older host replaying an unrung journal record took it as mailbox damage, and its dispatch then dropped
+    // another session's restored typed enqueue with its payload. Width refusals write no journal byte, so what any older reader parses is
+    // the journal it already knew; read without the sidecar (an older host ignores it), nothing is damaged and the typed enqueue still delivers.
+    [Fact]
+    public async Task A_downgraded_reader_without_the_sidecar_sees_no_damage_and_another_sessions_typed_enqueue_still_delivers()
+    {
+        var b = Item() with { Target = "s2", Address = "s2" };
+        byte[][] before;
+        using (var journal = Journal())
+        {
+            journal.Write(b.Target, new DeliveryHeader(b.Sender.From, b.Request.ToString("D"), null, b.At, "normal", 0), b.Body, DeliveryState.Enqueued);
+            var (store, ringer) = Open(journal);
+            var a = Item(); store.Accept(a, "agent", "normal");
+            before = lines.Select(l => l.ToArray()).ToArray();
+            composer.WidthFits = false;
+            Assert.Equal("doorbell-width", ringer.Ring(target, 1)); Assert.Equal("doorbell-width", ringer.Ring(target, 2));
+            Assert.True(journal.MailboxOutcome(a.Request, S, a.Sender)!.Unrung);
+        }
+        Assert.Equal(before, lines);
+        File.Delete(Path.Combine(folder, "mailbox", "unrung.txt"));
+        using var downgraded = Journal(lines);
+        Assert.False(downgraded.MailboxDamaged);
+        Assert.Equal("mailboxed", Assert.Single(downgraded.Mailbox(S)).State);
+        var typed = new List<string>();
+        var lane = new DeliveryLaneScheduler(downgraded, new DeliveryGate(time), _ => (true, true), (_, h, _) => { typed.Add(h.Id); return Task.CompletedTask; }, _ => { }, time);
+        lane.Restore([b], _ => (() => true, () => false));
+        Assert.True(lane.HasPending("s2"));
+        Assert.Equal(LaneResult.HandedOff, await lane.DeliverNextAsync("s2"));
+        Assert.Equal([b.Request.ToString("D")], typed);
+    }
+
     [Fact]
     public void The_formatter_types_ids_only_within_150_characters_and_refuses_anything_it_cannot_parse_back()
     {
