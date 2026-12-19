@@ -19,6 +19,9 @@ static class MergeStepCommand
               request GitHub won't merge is named in FILE (--summary). --output gets merged=<JSON list of
               pr, head, main, generation, commit> and those five of its one merge. It merges one pull request a run:
               the new main has no checkpoint until it is recorded. Exit 1 if a pull request couldn't be read or disarmed.
+              One arm-check refuses only as stale (FRESHNESS_RULE=on) is closed and reopened so CI retests it on
+              today's main, with one comment saying why, when FRESHNESS_REFRESH=on (else the log says it would):
+              never a draft, a stack base or one whose CI is running; at most FRESHNESS_REFRESH_MAX (default 2) a run.
         """;
     internal const string Merge = "mutation($id: ID!, $head: GitObjectID!) { mergePullRequest(input: {pullRequestId: $id, mergeMethod: SQUASH, expectedHeadOid: $head}) { pullRequest { mergeCommit { oid } } } }";
     const string Disable = "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }";
@@ -28,9 +31,9 @@ static class MergeStepCommand
         query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) {
           pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) { pageInfo { hasNextPage endCursor } nodes {
             number isDraft isCrossRepository autoMergeRequest { enabledAt }
-            commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state } } } } } } } } }
+            commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state description } } } } } } } } }
         """;
-    const string OpenJq = """.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not) | select(.autoMergeRequest != null or ((.isDraft | not) and .commits.nodes[0].commit.status.context.state == "SUCCESS")) | .number""";
+    const string OpenJq = """.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not) | select(.autoMergeRequest != null or ((.isDraft | not) and ((.commits.nodes[0].commit.status.context // {}) as $v | $v.state == "SUCCESS" or ($v.state == "FAILURE" and ($v.description // "" | test("^Stale: tested base [0-9]+\\.[0-9] h old \\(max [0-9]+(\\.[0-9]+)? h\\)$")))))) | .number""";
     // A run reads about 1 GraphQL point a page of 50 open pull requests and about 2 a candidate (its snapshot). Below this
     // many points left this hour it reads nothing, as merge-rule-sweep's floor does, so a busy hour can't spend the budget.
     internal const int MinRate = 500;
@@ -38,8 +41,21 @@ static class MergeStepCommand
     [QualityCommand("merge-step", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output, a => GhCli.RunProcess(a, null));
 
-    internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh)
+    // D6 (Fable; Engineering R3, Dec 18): a pull request refused only for a stale tested base, its newest CI run done and older
+    // than the bound, is closed and reopened, so its CI runs again on today's main. Never a draft, a stack base or another
+    // repository's; at most FRESHNESS_REFRESH_MAX (default 2) a run, oldest first; anything unreadable is no refresh.
+    // FRESHNESS_REFRESH=on acts; otherwise it only says what it would refresh.
+    internal const string StackBase = "query($owner: String!, $name: String!, $head: String!) { repository(owner: $owner, name: $name) { pullRequests(states: OPEN, baseRefName: $head, first: 1) { totalCount } } }";
+
+    internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh,
+        Func<string, string?>? variable = null)
     {
+        variable ??= Environment.GetEnvironmentVariable;
+        var maxAge = MergeRuleCommand.FreshnessMaxAge(variable("FRESHNESS_MAX_AGE_HOURS"));
+        var refreshOn = variable("FRESHNESS_REFRESH")?.Trim().ToLowerInvariant() == "on";
+        var limitText = variable("FRESHNESS_REFRESH_MAX");
+        var limit = string.IsNullOrWhiteSpace(limitText) ? 2 : int.TryParse(limitText.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var k) ? k : 0;
+        var refreshed = 0;
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var i = 0; i + 1 < args.Count && args[i] is "--repository" or "--repo" or "--summary" or "--output"; i += 2)
             options.TryAdd(args[i], args[i + 1]);
@@ -52,11 +68,12 @@ static class MergeStepCommand
         string[] repo = ["-F", "owner=" + repository.Split('/')[0], "-F", "name=" + repository.Split('/')[1]];
         (int Exit, string Out, string Err) Gh(params string[] a) => gh(a);
         static string Text(JsonNode? node) => node is JsonValue value && value.TryGetValue<string>(out var text) ? text : "";
-        void Unmerged(string pr, string head, string reason)
+        void Summary(string line)
         {
             if (options.TryGetValue("--summary", out var summary) && summary.Length > 0)
-                File.AppendAllText(summary, $"- #{pr} is green by the merge rule but was not merged at {head}: {reason}\n");
+                File.AppendAllText(summary, line);
         }
+        void Unmerged(string pr, string head, string reason) => Summary($"- #{pr} is green by the merge rule but was not merged at {head}: {reason}\n");
 
         var rate = Gh("api", "rate_limit", "--jq", ".resources.graphql.remaining");
         if (rate.Exit != 0 || !int.TryParse(rate.Out.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var left))
@@ -90,38 +107,129 @@ static class MergeStepCommand
         // One pull request: its snapshot (a rename's previous path from REST), main's arm-check on it, then the act.
         bool One(string pr)
         {
+            if (Judge(pr) is not var (repositoryNode, pull, id, rc, said)) return false;
+            output.WriteLine($"#{pr} {said}");
+            var target = repositoryNode?["main"]?["target"];
+            return Act(pr, id, pull["autoMergeRequest"] is not null, Text(pull["mergeStateStatus"]), rc, said, Text(pull["headRefOid"]),
+                Text(target?["oid"]), Text(target?["status"]?["context"]?["description"])) && Refresh(pr, pull, said);
+        }
+
+        // The snapshot as read now and main's arm-check verdict on it, or null when either cannot be read.
+        (JsonNode? Repository, JsonNode Pull, string Id, int Rc, string Said)? Judge(string pr)
+        {
             var read = Gh(["api", "graphql", .. repo, "-F", "number=" + pr, "-F", "query=@" + Path.Combine(dir, "quality", "auto-arm-snapshot.graphql")]);
-            if (read.Exit != 0) return false;
+            if (read.Exit != 0) return null;
             JsonNode? snapshot;
             try { snapshot = JsonNode.Parse(read.Out); }
-            catch (JsonException) { return false; }
+            catch (JsonException) { return null; }
             var repositoryNode = snapshot?["data"]?["repository"];
             var pull = repositoryNode?["pullRequest"];
             if (pull?["files"]?["nodes"] is JsonArray files && files.Any(f => Text(f?["changeType"]) is "RENAMED" or "COPIED"))
             {
                 var previous = Gh("api", "--paginate", $"repos/{repository}/pulls/{pr}/files?per_page=100", "--jq", ".[] | select(.previous_filename) | {(.filename): .previous_filename}");
-                if (previous.Exit != 0) return false;
+                if (previous.Exit != 0) return null;
                 foreach (var line in previous.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries))
                     foreach (var (path, old) in JsonNode.Parse(line)!.AsObject())
                         foreach (var file in files.Where(f => Text(f?["path"]) == path))
                             file!["previousPath"] = Text(old);
             }
             var id = Text(pull?["id"]);
-            if (id.Length == 0) return false;
+            if (id.Length == 0) return null;
             var snap = Path.GetTempFileName();
             using var verdict = new StringWriter();
             int rc;
             try
             {
                 File.WriteAllText(snap, snapshot!.ToJsonString());
-                rc = ArmCheckCommand.Run(["--pr-json", snap, "--repo", dir], verdict);
+                rc = ArmCheckCommand.Run(["--pr-json", snap, "--repo", dir], verdict, variable);
             }
             finally { File.Delete(snap); }
-            var said = verdict.ToString().ReplaceLineEndings("\n").TrimEnd('\n');
-            output.WriteLine($"#{pr} {said}");
-            var target = repositoryNode?["main"]?["target"];
-            return Act(pr, id, pull!["autoMergeRequest"] is not null, Text(pull["mergeStateStatus"]), rc, said, Text(pull["headRefOid"]),
-                Text(target?["oid"]), Text(target?["status"]?["context"]?["description"]));
+            return (repositoryNode, pull!, id, rc, verdict.ToString().ReplaceLineEndings("\n").TrimEnd('\n'));
+        }
+
+        // Only on arm-check's stale-only line. Failing to close is a failed run; closed and not reopened is an error naming it.
+        static Match StaleOnly(string said) => Regex.Match(said, @"^arm: no reason=stale head=([0-9a-f]{40}) base=\S+ age-hours=([0-9]+\.[0-9]) run=[0-9]+$", RegexOptions.Multiline);
+
+        bool Refresh(string pr, JsonNode pull, string said)
+        {
+            var stale = StaleOnly(said);
+            if (!stale.Success) return true;
+            var head = stale.Groups[1].Value;
+            var why = Unsafe(pull, head) ?? (refreshed >= limit ? $"this run has refreshed its limit of {limit}" : null) ?? Stacked(pull);
+            if (why is not null)
+            {
+                output.WriteLine($"#{pr} not refreshed at {head}: {why}");
+                return true;
+            }
+            refreshed++;
+            var reason = string.Create(CultureInfo.InvariantCulture, $"tested base {stale.Groups[2].Value} h old (over {maxAge:0.#} h)");
+            if (!refreshOn)
+            {
+                output.WriteLine($"#{pr} would refresh at {head}: {reason} (FRESHNESS_REFRESH is off)");
+                return true;
+            }
+            // Review, Dec 18 (Q2 P2, Q2 R4b P2): the guards above judged the snapshot read before arm-check. A push, a CI run,
+            // a hold or a failed receipt since then must not be closed, so the pull request is read and judged again just
+            // before the close: arm-check must still refuse it only as stale at the judged head, and the guards and the
+            // stack-base read must still pass. Residual: GitHub's close takes no expected head, so a change between this read
+            // and the close is still closed.
+            var again = Judge(pr);
+            var now = again?.Pull;
+            var moved = now is null ? "it could not be read again" : Text(now["state"]) != "OPEN" ? "it is no longer open"
+                : Unsafe(now, head) ?? (StaleOnly(again!.Value.Said) is { Success: true } still && still.Groups[1].Value == head ? null
+                    : $"arm-check no longer refuses it only as stale ({again.Value.Said.Split('\n').LastOrDefault(l => l.StartsWith("arm: ", StringComparison.Ordinal)) ?? again.Value.Said.Split('\n')[^1]})") ?? Stacked(now);
+            if (moved is not null)
+            {
+                output.WriteLine($"#{pr} not refreshed at {head}: {moved} (read again just before closing)");
+                return true;
+            }
+            var endpoint = $"repos/{repository}/pulls/{pr}";
+            if (Gh("api", "-X", "PATCH", endpoint, "-f", "state=closed").Exit != 0)
+            {
+                output.WriteLine($"::warning::#{pr} not refreshed at {head}: GitHub refused to close it");
+                return false;
+            }
+            if (Gh("api", "-X", "PATCH", endpoint, "-f", "state=open").Exit != 0)
+            {
+                output.WriteLine($"::error::#{pr} was closed to refresh its CI and could not be reopened: reopen it by hand");
+                Summary($"- #{pr} was closed to refresh its CI at {head} and could NOT be reopened: reopen it by hand\n");
+                return false;
+            }
+            output.WriteLine($"#{pr} refreshed at {head}: {reason}");
+            Summary($"- #{pr} refreshed at {head}: {reason}\n");
+            if (Gh("api", $"repos/{repository}/issues/{pr}/comments", "-f", $"body=Closed and reopened by the merge step so CI runs again on today's main: {reason}. Nothing is needed from you.").Exit != 0)
+                output.WriteLine($"::warning::#{pr} refreshed, but its comment could not be posted");
+            return true;
+        }
+
+        // Why the pull request as read may be a stack base, or null when no open pull request is based on its branch.
+        string? Stacked(JsonNode pull)
+        {
+            var branch = Text(pull["headRefName"]);
+            var stack = branch.Length == 0 ? (Exit: 1, Out: "", Err: "") : Gh(["api", "graphql", .. repo, "-f", "head=" + branch, "-f", "query=" + StackBase, "--jq", ".data.repository.pullRequests.totalCount"]);
+            return stack.Exit != 0 || !int.TryParse(stack.Out.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var above) ? "whether it is a stack base is unreadable"
+                : above > 0 ? "it is the base of another open pull request" : null;
+        }
+
+        // Why the pull request as read is no refresh at the judged head, or null: the guards, judged on a snapshot.
+        string? Unsafe(JsonNode pull, string head)
+        {
+            static bool Is(JsonNode? node, bool want) => node is JsonValue v && v.TryGetValue<bool>(out var b) && b == want;
+            var suites = pull["commits"]?["nodes"]?[0]?["commit"]?["checkSuites"];
+            var nodes = suites?["nodes"] as JsonArray ?? [];
+            var ci = nodes.Where(s => Text(s?["workflowRun"]?["event"]) == "pull_request" && Text(s?["workflowRun"]?["workflow"]?["name"]) == "CI").ToList();
+            var created = ci.Select(s => DateTimeOffset.TryParse(Text(s?["workflowRun"]?["createdAt"]), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) ? at : (DateTimeOffset?)null).ToList();
+            var hours = created.Count > 0 && created.All(a => a is not null) ? (DateTimeOffset.UtcNow - created.Max()!.Value).TotalHours : (double?)null;
+            return !Is(pull["isDraft"], false) ? "it is a draft"
+                : !Is(pull["isCrossRepository"], false) ? "it is from another repository"
+                : Text(pull["baseRefName"]) != "main" ? "its base is not main"
+                : Text(pull["headRefOid"]) != head ? "its head is not the one judged"
+                : Text(pull["mergeStateStatus"]) == "DIRTY" ? "it conflicts with main (DIRTY)"
+                : suites?["totalCount"] is not JsonValue total || !total.TryGetValue<int>(out var count) || count != nodes.Count ? "its CI runs could not all be read"
+                : ci.Any(s => Text(s?["status"]) != "COMPLETED") ? "its CI is queued or running"
+                : hours is not { } h ? "the age of its newest CI run is unreadable"
+                : !(h > maxAge) ? string.Create(CultureInfo.InvariantCulture, $"its newest CI run is {h:0.0} h old (max {maxAge:0.#} h)")
+                : null;
         }
 
         // Barrier slice 4 (Engineering, Dec 14): this step merges and GitHub's auto-merge never does, since it would merge on a

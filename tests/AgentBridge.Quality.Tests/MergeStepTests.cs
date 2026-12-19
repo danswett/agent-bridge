@@ -28,7 +28,8 @@ public sealed class MergeStepTests : IDisposable
 
     // Calls names what gh was asked after the budget, the list and the snapshot; a kind in failing is refused with error.
     (int Exit, string Calls, string Log, string Summary) Run(Action<JsonNode>? change = null, string mainNow = Judged, string failing = "",
-        string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000, string list = "7\n", string? poster = Poster, string? mainRaw = null)
+        string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000, string list = "7\n", string? poster = Poster, string? mainRaw = null,
+        IReadOnlyDictionary<string, string>? vars = null, string stack = "0\n", Func<JsonNode, string>? reread = null)
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
         pr["id"] = "PR_x"; pr["mergeStateStatus"] = "CLEAN"; pr["autoMergeRequest"] = null;
@@ -40,18 +41,21 @@ public sealed class MergeStepTests : IDisposable
         (int, string, string) Gh(IReadOnlyList<string> args)
         {
             var all = string.Join(' ', args);
-            var kind = all.Contains("rate_limit") ? "budget" : all.Contains("pullRequests(states: OPEN") ? "list" : all.Contains("query=@") ? "snapshot" : all.Contains("/files?") ? "files"
+            var kind = all.Contains("rate_limit") ? "budget" : all.Contains("baseRefName: $head") ? "stack" : all.Contains("state=closed") ? "close"
+                : all.Contains("state=open") ? "reopen" : all.Contains("/comments") ? "comment" : all.Contains("pullRequests(states: OPEN") ? "list" : all.Contains("query=@") ? "snapshot" : all.Contains("/files?") ? "files"
                 : all.Contains("mergePullRequest(") ? "merge" : all.Contains("disablePullRequestAutoMerge") ? "disable" : all.Contains("refs/heads/main") ? "main" : "other";
             made.Add(kind + " " + all);
+            if (kind == "snapshot" && reread is not null && made.Count(m => m.StartsWith("snapshot ", StringComparison.Ordinal)) > 1) return (0, reread(JsonNode.Parse(snapshot)!), "");
             if (failing.Split(' ').Contains(kind)) return (1, "", error);
             return (0, kind switch { "budget" => $"{points}\n", "list" => list, "snapshot" => snapshot, "main" => (mainRaw ?? MainNow(mainNow, poster)) + "\n", "merge" => Commit + "\n",
+                "stack" => stack.Split('|')[Math.Min(made.Count(m => m.StartsWith("stack ", StringComparison.Ordinal)), stack.Split('|').Length) - 1],
                 "files" => """{"src/AgentBridge.Fleet/Launch.cs":"src/AgentBridge.Fleet/Old.cs"}""" + "\n", _ => "" }, "");
         }
         made.Clear();
         File.WriteAllText(summary, "");
         File.WriteAllText(outputs, "");
         using var log = new StringWriter();
-        var exit = MergeStepCommand.Run(["--repository", "o/r", "--repo", Root, "--summary", summary, "--output", outputs], log, Gh);
+        var exit = MergeStepCommand.Run(["--repository", "o/r", "--repo", Root, "--summary", summary, "--output", outputs], log, Gh, n => vars?.GetValueOrDefault(n));
         Assert.DoesNotContain(made, m => m.StartsWith("other", StringComparison.Ordinal) || m.Contains("enablePullRequestAutoMerge", StringComparison.Ordinal));
         return (exit, string.Join(' ', made.Select(m => m.Split(' ')[0]).Where(k => k is not ("budget" or "list" or "snapshot"))), log.ToString().ReplaceLineEndings("\n"), File.ReadAllText(summary));
     }
@@ -202,5 +206,148 @@ public sealed class MergeStepTests : IDisposable
         var run = Run(pr => { if (change == "base") pr["baseRefName"] = "lane/layer-1"; else pr["files"]!["nodes"]![0]!["changeType"] = "RENAMED"; }, failing: failing);
 
         Assert.Equal((exit, calls), (run.Exit, run.Calls));
+    }
+
+    // D6 refresh: a pull request refused only for a stale tested base (enforcement on), its CI done and older than the bound.
+    static void Stale(JsonNode pr)
+    {
+        pr["headRefName"] = "feature";
+        pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!["nodes"]![0]!["workflowRun"]!["createdAt"] = DateTimeOffset.UtcNow.AddHours(-29.5).ToString("o");
+        var rule = pr["commits"]!["nodes"]![0]!["commit"]!["status"]!["contexts"]!.AsArray().First(s => (string?)s!["context"] == "merge-rule")!;
+        rule["state"] = "FAILURE"; rule["description"] = "Stale: tested base 30.0 h old (max 24 h)";
+    }
+
+    static Dictionary<string, string> Fresh(string? refresh = "on", string? max = null)
+    {
+        var vars = new Dictionary<string, string> { ["FRESHNESS_RULE"] = "on" };
+        if (refresh is not null) vars["FRESHNESS_REFRESH"] = refresh;
+        if (max is not null) vars["FRESHNESS_REFRESH_MAX"] = max;
+        return vars;
+    }
+
+    const string Reason = "tested base 29.5 h old (over 24 h)";
+
+    // Closed and reopened so CI runs again on today's main, with one comment and one summary line; off, it only says so.
+    [Fact]
+    public void A_stale_only_pull_request_is_closed_reopened_and_told_once()
+    {
+        var run = Run(Stale, vars: Fresh());
+
+        Assert.Equal((0, "stack stack close reopen comment"), (run.Exit, run.Calls));
+        Assert.Contains($"#7 refreshed at {Head}: {Reason}\n", run.Log, StringComparison.Ordinal);
+        Assert.Equal($"- #7 refreshed at {Head}: {Reason}\n", run.Summary);
+        Assert.Contains(made, m => m.StartsWith("close ", StringComparison.Ordinal) && m.Contains("-X PATCH repos/o/r/pulls/7 ", StringComparison.Ordinal));
+        Assert.Contains(made, m => m.StartsWith("stack ", StringComparison.Ordinal) && m.Contains("head=feature", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("shadow")]
+    public void With_refresh_off_it_only_says_what_it_would_refresh(string? refresh)
+    {
+        var run = Run(Stale, vars: Fresh(refresh));
+
+        Assert.Equal((0, "stack", ""), (run.Exit, run.Calls, run.Summary));
+        Assert.Contains($"#7 would refresh at {Head}: {Reason} (FRESHNESS_REFRESH is off)\n", run.Log, StringComparison.Ordinal);
+    }
+
+    // Anything that is not the stale-only line, or a guard that fails or can't be read, is no refresh.
+    // arm-check refuses running, unlisted and other-head itself; Refresh's own guards for them are defense in depth.
+    [Theory]
+    [InlineData("fresh", "0\n", "", "")]
+    [InlineData("rule-off", "0\n", "", "")]
+    [InlineData("stack-base", "1\n", "stack", "it is the base of another open pull request")]
+    [InlineData("stack-unreadable", "x", "stack", "whether it is a stack base is unreadable")]
+    [InlineData("no-branch", "0\n", "", "whether it is a stack base is unreadable")]
+    [InlineData("running", "0\n", "", "")]
+    [InlineData("unlisted", "0\n", "", "")]
+    [InlineData("other-head", "0\n", "", "")]
+    [InlineData("dirty", "0\n", "", "it conflicts with main (DIRTY)")]
+    public void It_refreshes_nothing_it_cannot_show_is_safe(string shape, string stack, string calls, string why)
+    {
+        var vars = Fresh();
+        if (shape == "rule-off") vars.Remove("FRESHNESS_RULE");
+        var run = Run(pr =>
+        {
+            if (shape != "fresh") Stale(pr);
+            var suites = pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!;
+            if (shape == "no-branch") pr["headRefName"] = null;
+            if (shape == "running") suites["nodes"]!.AsArray().Add(JsonNode.Parse("""{"workflowRun":{"databaseId":10,"event":"pull_request","workflow":{"name":"CI"}},"status":"QUEUED","checkRuns":{"totalCount":0,"nodes":[]}}"""));
+            if (shape is "running" or "unlisted") suites["totalCount"] = 2;
+            if (shape == "other-head") pr["headRefOid"] = Main;
+            if (shape == "dirty") pr["mergeStateStatus"] = "DIRTY";
+        }, vars: vars, stack: stack);
+
+        Assert.Equal((0, calls, ""), (run.Exit, run.Calls, run.Summary));
+        Assert.DoesNotContain("#7 refreshed at", run.Log, StringComparison.Ordinal);
+        Assert.DoesNotContain("would refresh", run.Log, StringComparison.Ordinal);
+        if (why.Length > 0) Assert.Contains($"#7 not refreshed at {Head}: {why}\n", run.Log, StringComparison.Ordinal);
+    }
+
+    // At most FRESHNESS_REFRESH_MAX a run (default 2); a value that is not a count refreshes none.
+    [Theory]
+    [InlineData(null, 2)]
+    [InlineData("1", 1)]
+    [InlineData("0", 0)]
+    [InlineData("two", 0)]
+    public void It_refreshes_at_most_its_limit_a_run(string? max, int count)
+    {
+        var run = Run(Stale, vars: Fresh(max: max), list: "7\n8\n9\n");
+
+        Assert.Equal(count, made.Count(m => m.StartsWith("reopen ", StringComparison.Ordinal)));
+        Assert.Equal(3 - count, Regex.Matches(run.Log, "not refreshed at [0-9a-f]+: this run has refreshed its limit of ").Count);
+        Assert.Equal(0, run.Exit);
+    }
+
+    // Not closed is a failed run; closed and not reopened is an error and a summary line naming it; an unposted comment is a warning.
+    [Theory]
+    [InlineData("close", 1, "stack stack close", "::warning::#7 not refreshed at " + Head + ": GitHub refused to close it\n", "")]
+    [InlineData("reopen", 1, "stack stack close reopen", "::error::#7 was closed to refresh its CI and could not be reopened: reopen it by hand\n",
+        "- #7 was closed to refresh its CI at " + Head + " and could NOT be reopened: reopen it by hand\n")]
+    [InlineData("comment", 0, "stack stack close reopen comment", "::warning::#7 refreshed, but its comment could not be posted\n", "- #7 refreshed at " + Head + ": " + Reason + "\n")]
+    public void A_refresh_GitHub_refuses_is_named(string failing, int exit, string calls, string logged, string summarised)
+    {
+        var run = Run(Stale, failing: failing, vars: Fresh());
+
+        Assert.Equal((exit, calls, summarised), (run.Exit, run.Calls, run.Summary));
+        Assert.Contains(logged, run.Log, StringComparison.Ordinal);
+    }
+
+    // Review, Dec 18 (Q2 P2, Q2 R4b P2): the pull request is read and judged again just before the close; a push, a CI run,
+    // a close, a hold, a failed receipt or a new stack on it since the snapshot, or a read that fails, is no refresh.
+    // GitHub's close takes no expected head, so that read is the last guard.
+    [Theory]
+    [InlineData("pushed", "its head is not the one judged")]
+    [InlineData("ci-again", "its CI is queued or running")]
+    [InlineData("closed", "it is no longer open")]
+    [InlineData("drafted", "it is a draft")]
+    [InlineData("unreadable", "it could not be read again")]
+    [InlineData("held", "arm-check no longer refuses it only as stale (arm: no reason=")]
+    [InlineData("review-failed", "arm-check no longer refuses it only as stale (arm: no reason=")]
+    [InlineData("stacked", "it is the base of another open pull request")]
+    [InlineData("conflicted", "it conflicts with main (DIRTY)")]
+    public void A_pull_request_that_changed_since_the_snapshot_is_not_closed(string shape, string why)
+    {
+        var run = Run(Stale, vars: Fresh(), stack: shape == "stacked" ? "0\n|1\n" : "0\n", reread: root =>
+        {
+            if (shape == "unreadable") return "x";
+            var pr = root["data"]!["repository"]!["pullRequest"]!;
+            var suites = pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!;
+            if (shape == "pushed") pr["headRefOid"] = Main;
+            if (shape == "ci-again") suites["nodes"]![0]!["status"] = "IN_PROGRESS";
+            if (shape == "closed") pr["state"] = "CLOSED";
+            if (shape == "drafted") pr["isDraft"] = true;
+            if (shape == "conflicted") pr["mergeStateStatus"] = "DIRTY";
+            if (shape == "held") pr["labels"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"name":"hold"}]}""");
+            if (shape == "review-failed")
+                pr["commits"]!["nodes"]![0]!["commit"]!["status"]!["contexts"]!.AsArray().First(s => (string?)s!["context"] != "merge-rule")!["state"] = "FAILURE";
+            return root.ToJsonString();
+        });
+
+        Assert.Equal((0, shape == "stacked" ? "stack stack" : "stack", ""), (run.Exit, run.Calls, run.Summary));
+        Assert.Equal(2, made.Count(m => m.StartsWith("snapshot ", StringComparison.Ordinal)));
+        Assert.Contains($"#7 not refreshed at {Head}: {why}", run.Log, StringComparison.Ordinal);
+        Assert.Contains(" (read again just before closing)\n", run.Log, StringComparison.Ordinal);
+        Assert.DoesNotContain(made, m => m.StartsWith("close ", StringComparison.Ordinal));
     }
 }
