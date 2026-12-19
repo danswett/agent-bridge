@@ -17,6 +17,11 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
     [InlineData("mode must be record or gate, not 'off'.", "--run", "r", "--samples", "s", "--mode", "off", "--out", "o")]
     [InlineData("--limit-ms must be a whole number above zero.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--limit-ms", "0")]
     [InlineData("--limit-ms must be a whole number above zero.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--limit-ms", "-5")]
+    [InlineData("--attempt must be 1 or 2.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--attempt", "0")]
+    [InlineData("--attempt must be 1 or 2.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--attempt", "3")]
+    [InlineData("--attempt must be 1 or 2.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--attempt", "12")]
+    [InlineData("case must be one of main, app-closed, host-killed, damaged-package, feed-away, in-tray, leftover-package, leftover-record, bad-release, not 'all'.",
+        "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--case", "all")]
     public void Arguments_are_refused_before_anything_is_read_or_written(string expected, params string[] args)
     {
         // Were a bad value ever let through, whatever it wrote would land in the scratch folder.
@@ -35,10 +40,13 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         using var output = new StringWriter();
         var summaryFile = Path.Combine(scratch, "summary.md");
         File.WriteAllText(summaryFile, "before\n");
-        var exit = Program.Run(["update-lab-verdict", "--run", runFile, "--samples", samplesFile, "--mode", mode, "--out", resultFile, "--summary", summaryFile, .. more], output);
-        Assert.Equal("before\n" + output, File.ReadAllText(summaryFile));
+        var exit = Program.Run(["update-lab-verdict", "--run", runFile, "--samples", samplesFile, "--mode", mode, "--out", resultFile, "--summary", summaryFile, .. more, .. more.Contains("--settle-ms") ? [] : (string[])["--settle-ms", "1"]], output);
+        // The job log gets what the summary gets, and after it only a warning for the run's page.
+        var (said, summary) = (output.ToString(), File.ReadAllText(summaryFile)["before\n".Length..]);
+        Assert.StartsWith(summary, said, StringComparison.Ordinal);
+        Assert.True(said.Length == summary.Length || said[summary.Length..].StartsWith("::warning title=Update lab not run twice::", StringComparison.Ordinal), said);
         using var document = JsonDocument.Parse(File.ReadAllText(resultFile));
-        return (exit, output.ToString(), document.RootElement.Clone());
+        return (exit, said, document.RootElement.Clone());
     }
 
     // Host away for 300 ms after the offer at 200 ms, as the harness and the probe would write it.
@@ -46,7 +54,7 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         {"schemaVersion":1,"arch":"x64","versions":{"published":"0.1.1","candidate":"abc123"},"notes":{"sessions":"not-run: needs credentials"},
          "setup":[{"name":"install","outcome":"pass","detail":"0.1.1"}],
          "updates":[{"name":"n","target":"0.1.2","offeredUtc":"2026-12-18T09:00:00.2000000Z","reachedUtc":"2026-12-18T09:00:00.7000000Z","waitSeconds":1200,"appAfter":"0.1.2","hostAfter":"0.1.2"}],
-         "after":[{"name":"uninstall","outcome":"pass","detail":""}]}
+         "after":[{"name":"probe-alive","outcome":"pass","detail":""},{"name":"uninstall","outcome":"pass","detail":""}]}
         """;
     static string Readings(string states) => string.Join('\n', states.Select((c, i) =>
         UpdateLabProbe.Line(new(i * 100, Start.AddMilliseconds(i * 100), c != 'h', c != 'h', true))));
@@ -70,6 +78,19 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
             + "Sessions: not-run: needs credentials.\n", summary);
     }
 
+    // #8399: by default the probe must keep reading 30 s past the last arrival, and say it was alive at the end.
+    [Fact]
+    public void A_run_the_probe_did_not_watch_to_the_end_is_invalid_and_blocks_nothing()
+    {
+        var (exit, _, result) = Verdict("gate", Run, Readings("...hh....."), "--settle-ms", "30000");
+        Assert.Equal((0, "invalid"), (exit, result.GetProperty("verdict").GetString()));
+        Assert.Equal("the lab did not watch the whole update: the readings stopped 200 ms after n arrived (at least 30000 ms)",
+            Assert.Single(result.GetProperty("reasons").EnumerateArray()).GetString());
+        var (_, _, unseen) = Verdict("gate", Run.Replace("""{"name":"probe-alive","outcome":"pass","detail":""},""", ""), Readings("...hh....."));
+        Assert.Equal("the lab did not watch the whole update: the probe was not seen alive at the end",
+            Assert.Single(unseen.GetProperty("reasons").EnumerateArray()).GetString());
+    }
+
     [Fact]
     public void A_fail_fails_the_job_only_under_gate_and_says_what_it_saw()
     {
@@ -88,6 +109,21 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
     [InlineData("{", "", "the harness left no run record that can be read")]
     [InlineData("""{"setup":[],"updates":[]}""", "", "the harness left no run record that can be read")]
     [InlineData("null", "", "the harness left no run record that can be read")]
+    // JSON that says null where the record has a list or a text is no record either, and never an exception.
+    [InlineData("""{"setup":null,"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":null,"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[],"after":null}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[null],"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[null],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[],"after":[null]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[{"name":null,"outcome":"fail"}],"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[{"name":"install","outcome":null}],"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[],"after":[{"name":"uninstall","outcome":"fail","detail":null}]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":null,"target":"0.1.2","offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":"","hostAfter":""}],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":"n","target":null,"offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":"","hostAfter":""}],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":"n","target":"0.1.2","offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":null,"hostAfter":""}],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":"n","target":"0.1.2","offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":"","hostAfter":null}],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":"n","target":"0.1.2","offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":"","hostAfter":"","from":null}],"after":[]}""", "", "the harness left no run record that can be read")]
     [InlineData("", null, "the outside probe recorded nothing")]
     [InlineData("", "{\n{\n", "line 1 of the probe's readings is not a reading")]
     [InlineData("", """{"t":5,"utc":"2026-12-18T09:00:00Z","hostProcess":true,"hostPipe":true,"window":true}""" + "\n"
@@ -100,5 +136,98 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         Assert.Equal(reason, Assert.Single(result.GetProperty("reasons").EnumerateArray()).GetString());
         Assert.Contains(": lab not run (invalid: the candidate was not judged)\n", summary, StringComparison.Ordinal);
         Assert.DoesNotContain(scratch, File.ReadAllText(Path.Combine(scratch, "result.json")), StringComparison.OrdinalIgnoreCase);
+        // A first attempt that judged nothing is not the last word, and is not yet a warning.
+        Assert.Equal((1, false), (result.GetProperty("attempt").GetInt32(), result.GetProperty("final").GetBoolean()));
+        Assert.EndsWith("\nNot final: the lab is run once more on a fresh runner, and that run's verdict is the final one.\n", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("::warning", summary, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Judged_as_a_case_a_failure_expected_of_todays_product_is_a_known_gap_that_never_fails_the_job()
+    {
+        var (exit, summary, result) = Verdict("gate", Run, Readings("...hh....."), "--limit-ms", "299", "--case", "main");
+        var main = UpdateLabCases.Find("main");
+        Assert.Equal((0, "fail", "known-gap", "known gap (fails today as expected, until #8397 lands: not blocked)", "main", main.Today, main.Target),
+            (exit, result.GetProperty("verdict").GetString(), result.GetProperty("standing").GetString(), result.GetProperty("headline").GetString(),
+            result.GetProperty("case").GetString(), result.GetProperty("today").GetString(), result.GetProperty("target").GetString()));
+        Assert.Equal(["n:host-away"], result.GetProperty("kinds").EnumerateArray().Select(k => k.GetString()));
+        Assert.Equal(main.KnownGaps, result.GetProperty("knownGaps").EnumerateArray().Select(k => k.GetString()));
+        Assert.StartsWith("### Update lab, x64, case main: known gap (fails today as expected, until #8397 lands: not blocked)\n\n"
+            + $"Staged: {main.Stages}\nExpected today: {main.Today}\nTarget (#8397): {main.Target}\n\n", summary, StringComparison.Ordinal);
+        Assert.Contains("\n- n: the host was away 300 ms (limit 299 ms) (known gap)\n\nKnown gaps this run did not show (closed, or not reached): n:window-gone, n+1:host-away, n+1:window-gone.\n", summary, StringComparison.Ordinal);
+        // Without a case the same run is the plain fail it always was.
+        var (plain, _, plainResult) = Verdict("gate", Run, Readings("...hh....."), "--limit-ms", "299");
+        Assert.Equal((1, "fail", JsonValueKind.Undefined), (plain, plainResult.GetProperty("standing").GetString(), plainResult.TryGetProperty("case", out var none) ? none.ValueKind : JsonValueKind.Undefined));
+    }
+
+    [Fact]
+    public void Judged_as_a_case_any_other_failure_is_a_fail_and_a_closed_gap_is_said_without_failing()
+    {
+        var never = Run.Replace("\"reachedUtc\":\"2026-12-18T09:00:00.7000000Z\"", "\"reachedUtc\":null", StringComparison.Ordinal).Replace("\"appAfter\":\"0.1.2\"", "\"appAfter\":\"0.1.1\"", StringComparison.Ordinal);
+        var (exit, summary, result) = Verdict("gate", never, Readings("...hh....."), "--limit-ms", "299", "--case", "main");
+        Assert.Equal((1, "fail", "fail", "fail: this candidate is blocked"), (exit, result.GetProperty("verdict").GetString(), result.GetProperty("standing").GetString(), result.GetProperty("headline").GetString()));
+        Assert.Contains("\n- n: never reached 0.1.2 within 1200 s (last read: app 0.1.1, host 0.1.2) (NOT expected)\n- n: the host was away 300 ms (limit 299 ms) (known gap)\n", summary, StringComparison.Ordinal);
+        Assert.Equal(0, Verdict("record", never, Readings("...hh....."), "--case", "main").Exit);
+        // The same record judged as the case that expects an update never to arrive: a known gap, read without the closed app's version.
+        var (closed, said, closedResult) = Verdict("gate", never, Readings("...hh....."), "--case", "app-closed");
+        Assert.Equal((0, "fail", "known-gap"), (closed, closedResult.GetProperty("verdict").GetString(), closedResult.GetProperty("standing").GetString()));
+        Assert.Contains("(last read: host 0.1.2, the app being closed) (known gap)\n", said, StringComparison.Ordinal);
+
+        var (pass, passed, passResult) = Verdict("gate", Run, Readings("...hh....."), "--case", "main");
+        Assert.Equal((0, "pass", "gap-closed"), (pass, passResult.GetProperty("verdict").GetString(), passResult.GetProperty("standing").GetString()));
+        Assert.StartsWith("### Update lab, x64, case main: pass, and a known gap has closed: this case's expectation of today is out of date\n", passed, StringComparison.Ordinal);
+        // An offer the case does not make is the harness's mistake: not run, and run again.
+        var (other, _, otherResult) = Verdict("gate", Run, Readings("...hh....."), "--case", "bad-release");
+        Assert.Equal((0, "invalid", "invalid", false), (other, otherResult.GetProperty("verdict").GetString(), otherResult.GetProperty("standing").GetString(), otherResult.GetProperty("final").GetBoolean()));
+    }
+
+    [Fact]
+    public void The_plan_command_gives_the_harness_a_case_as_the_judge_holds_it()
+    {
+        using var output = new StringWriter();
+        Assert.Equal(0, Program.Run(["update-lab-plan", "--case", "in-tray"], output));
+        using var plan = JsonDocument.Parse(output.ToString());
+        var @case = UpdateLabCases.Find("in-tray");
+        Assert.Equal(("in-tray", @case.Stages, @case.Today, @case.Target), (plan.RootElement.GetProperty("name").GetString(), plan.RootElement.GetProperty("stages").GetString(),
+            plan.RootElement.GetProperty("today").GetString(), plan.RootElement.GetProperty("target").GetString()));
+        Assert.Equal(["n n n reach True False True to-tray 0", "n+1 next next reach True False True  0"], plan.RootElement.GetProperty("offers").EnumerateArray().Select(o =>
+            $"{o.GetProperty("name").GetString()} {o.GetProperty("feed").GetString()} {o.GetProperty("version").GetString()} {o.GetProperty("expect").GetString()} {o.GetProperty("app").GetBoolean()} "
+            + $"{o.GetProperty("window").GetBoolean()} {o.GetProperty("timed").GetBoolean()} {(o.TryGetProperty("before", out var before) ? string.Join(',', before.EnumerateArray().Select(b => b.GetString())) : "")} {o.GetProperty("waitSeconds").GetInt32()}"));
+        Assert.Equal("update-lab-plan needs --case.", Assert.Throws<ArgumentException>(() => Program.Run(["update-lab-plan"], output)).Message);
+        Assert.StartsWith("case must be one of main, ", Assert.Throws<ArgumentException>(() => Program.Run(["update-lab-plan", "--case", "../x"], output)).Message, StringComparison.Ordinal);
+        // Every case can be read back, and none carries a line break the harness's reader would split on.
+        Assert.All(UpdateLabCases.All, c =>
+        {
+            using var one = new StringWriter();
+            Assert.Equal(0, Program.Run(["update-lab-plan", "--case", c.Name], one));
+            Assert.Equal(c.Offers.Count, JsonDocument.Parse(Assert.Single(one.ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))).RootElement.GetProperty("offers").GetArrayLength());
+        });
+    }
+
+    [Theory]
+    [InlineData("gate", "lab not run twice (invalid again on a fresh runner): not judged, so not blocked, and not a pass")]
+    [InlineData("record", "lab not run twice (invalid again on a fresh runner: the candidate was not judged)")]
+    public void Invalid_again_on_the_retry_is_final_never_fails_the_job_and_warns_on_the_run(string mode, string headline)
+    {
+        var (exit, said, result) = Verdict(mode, Run, null, "--attempt", "2");
+        Assert.Equal((0, "invalid", headline, 2, true), (exit, result.GetProperty("verdict").GetString(), result.GetProperty("headline").GetString(),
+            result.GetProperty("attempt").GetInt32(), result.GetProperty("final").GetBoolean()));
+        Assert.StartsWith($"### Update lab, x64: {headline}\n", said, StringComparison.Ordinal);
+        Assert.EndsWith("\nThis is the retry on a fresh runner: its verdict is the final one.\n"
+            + "::warning title=Update lab not run twice::The update lab was invalid on two fresh runners, so this candidate was not judged. It is not blocked and it has not passed."
+            + Environment.NewLine, said, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_retrys_verdict_is_the_final_one_and_a_fail_on_it_still_blocks_under_gate()
+    {
+        var (pass, said, passed) = Verdict("gate", Run, Readings("...hh....."), "--attempt", "2");
+        Assert.Equal((0, "pass", 2, true), (pass, passed.GetProperty("verdict").GetString(), passed.GetProperty("attempt").GetInt32(), passed.GetProperty("final").GetBoolean()));
+        Assert.EndsWith("\nThis is the retry on a fresh runner: its verdict is the final one.\n", said, StringComparison.Ordinal);
+        var (fail, _, failed) = Verdict("gate", Run, Readings("...hh....."), "--attempt", "2", "--limit-ms", "299");
+        Assert.Equal((1, "fail", "fail: this candidate is blocked"), (fail, failed.GetProperty("verdict").GetString(), failed.GetProperty("headline").GetString()));
+        var (first, firstSaid, firstResult) = Verdict("gate", Run, Readings("...hh....."));
+        Assert.Equal((0, 1, true), (first, firstResult.GetProperty("attempt").GetInt32(), firstResult.GetProperty("final").GetBoolean()));
+        Assert.DoesNotContain("retry", firstSaid, StringComparison.Ordinal);
     }
 }

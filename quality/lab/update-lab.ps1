@@ -9,20 +9,30 @@
 #   download  the only stage with a token: finds and verifies the published Setup (as beta-acceptance.ps1 step 1).
 #   pack      builds the candidate as N with its own build/pack-app.ps1 and repacks it as N+1.
 #   run       installs, starts, offers, waits, uninstalls and judges.
+#   decide    whether this attempt runs at all: the first always does; the second (the workflow's
+#             retry job, on a fresh runner) only when the first left no pass and no fail.
 # A stage never throws: it records its phases in run.json, and the run stage always ends in a
 # verdict. Every wait is bounded; a product that never updates is a fail with what was last read.
 # Sessions are not started yet: a launch needs a host that is not elevated and, for a headless
-# session, a real Copilot token (the run record says so). They are the next slice.
+# session, a real Copilot token (the run record says so).
+#
+# -Case runs one case of the lab (agent-bridge-quality update-lab-plan): the main path, or a fault
+# staged from outside the product before an offer. The plan says what is offered and whether the
+# copy must reach it or stay where it was; this script only stages, offers, waits and records.
 #Requires -Version 7
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('download', 'pack', 'run')][string]$Stage,
+    [Parameter(Mandatory)][ValidateSet('decide', 'download', 'pack', 'run')][string]$Stage,
     [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Arch,
     [Parameter(Mandatory)][string]$Out,
     [string]$Repo = 'danswett/agent-bridge',
     # The candidate's checkout, whose own scripts build it (pack).
     [string]$Candidate,
     [ValidateSet('record', 'gate')][string]$Mode = 'record',
+    # 2 is the one retry of an invalid run; -First is the folder the first attempt's result.json was downloaded to.
+    [ValidateSet(1, 2)][int]$Attempt = 1,
+    [ValidateSet('main', 'app-closed', 'host-killed', 'damaged-package', 'feed-away', 'in-tray', 'leftover-package', 'leftover-record', 'bad-release')][string]$Case = 'main',
+    [string]$First,
     # How long each offered update is watched before it counts as never having happened.
     [ValidateRange(1, 60)][int]$WaitMinutes = 20)
 $ErrorActionPreference = 'Stop'
@@ -55,6 +65,17 @@ function Phase([string]$List, [string]$Name, [scriptblock]$Body, [string]$Broken
     }
     $run[$List] = @($run[$List]) + $entry
     Save-Run
+}
+
+if ($Stage -eq 'decide') {
+    # Only a verdict the first attempt itself wrote spares the retry: a job that died, timed out or
+    # uploaded nothing judged nothing, exactly as an invalid one did.
+    $verdict = ''
+    try { $read = (Get-Content (Join-Path $First 'result.json') -Raw | ConvertFrom-Json).verdict; if ($read -is [string]) { $verdict = $read } } catch { $verdict = '' }
+    $go = $Attempt -eq 1 -or $verdict -cnotin 'pass', 'fail'
+    Write-Host "attempt $Attempt$(if ($Attempt -gt 1) { ": the first attempt's verdict was '$($verdict -creplace '[^a-z]', '?')'" }): $(if ($go) { 'the lab runs' } else { 'nothing to run again' })"
+    if ($env:GITHUB_OUTPUT) { "go=$("$go".ToLowerInvariant())" | Add-Content $env:GITHUB_OUTPUT }
+    return
 }
 
 if ($Stage -eq 'download') {
@@ -114,7 +135,23 @@ if ($Stage -eq 'pack') {
         & vpk pack -u $AppPackId -v $run.versions.next -c $channel -p $publish -e AgentBridge.exe -o (Join-Path $Out 'next/releases') `
             --packTitle $AppProductName --icon (Join-Path $publish $AppIconFile) @more | Out-Host
         if ($LASTEXITCODE) { throw 'lab:repack-failed' }
-        foreach ($feed in 'n', 'next') {
+        $feeds = @('n', 'next')
+        if ($Case -eq 'bad-release') {
+            # A release whose host exits at once, made of the candidate's own files: the host's
+            # assembly is overwritten with zeros, so the host's process starts and ends at once
+            # while the app, the launcher and the package around it are whole.
+            $bad = Join-Path $Out 'bad/publish'
+            $null = New-Item -ItemType Directory (Join-Path $Out 'bad')
+            Copy-Item $publish $bad -Recurse
+            $payload = Join-Path $bad 'agent-bridge-host.dll'
+            if (-not (Test-Path $payload)) { throw 'lab:no-host-payload' }
+            [IO.File]::WriteAllBytes($payload, [byte[]]::new((Get-Item $payload).Length))
+            & vpk pack -u $AppPackId -v $run.versions.n -c $channel -p $bad -e AgentBridge.exe -o (Join-Path $Out 'bad/releases') `
+                --packTitle $AppProductName --icon (Join-Path $bad $AppIconFile) @more | Out-Host
+            if ($LASTEXITCODE) { throw 'lab:bad-repack-failed' }
+            $feeds += 'bad'
+        }
+        foreach ($feed in $feeds) {
             if (-not (Test-Path (Join-Path $Out "$feed/releases/releases.$channel.json"))) { throw 'lab:no-feed' }
         }
         "$($run.versions.n), $($run.versions.next)"
@@ -129,7 +166,8 @@ $quality = Join-Path $repoRoot 'tools/AgentBridge.Quality/bin/Release/net10.0/ag
 $samples = Join-Path $Out 'samples.jsonl'
 $stopProbe = Join-Path $Out 'probe.stop'
 $processes = [Collections.Generic.List[object]]::new()
-$state = @{ Installed = $false; Relay = $null; Probe = $null }
+$state = @{ Installed = $false; Relay = $null; Probe = $null; Plan = $null }
+$run['case'] = $Case
 
 # The product's processes from this installation, whatever folder under it they run from.
 function Get-LabProcess([string]$Name) {
@@ -173,10 +211,78 @@ function Read-LabSample {
     if ($line) { try { $line | ConvertFrom-Json } catch { $null } }
 }
 
+# What a case stages for an offer, from outside the product, by the fixed name its plan uses
+# (UpdateLabCases). Staging that cannot be done is the harness's failure: the run is invalid.
+function Invoke-LabStaging([string]$Action, [string]$Target) {
+    $feed = Join-Path $Out 'n/releases'
+    switch ($Action) {
+        'end-app' {
+            # Ended, not quit: nothing outside the product can press Quit in the tray. The host is left alone.
+            Get-LabProcess 'AgentBridge' | Stop-Process -Force
+            if (-not (Wait-Lab 30 { @(Get-LabProcess 'AgentBridge').Count -eq 0 })) { throw 'lab:app-not-ended' }
+        }
+        'to-tray' {
+            # As a person closes the window: the product hides it to the tray and keeps running.
+            foreach ($p in Get-LabProcess 'AgentBridge' | Where-Object { $_.MainWindowHandle -ne 0 }) { $null = $p.CloseMainWindow() }
+            if (-not (Wait-Lab 60 { $s = Read-LabSample; $s -and -not $s.window })) { throw 'lab:window-not-closed' }
+            if (@(Get-LabProcess 'AgentBridge').Count -eq 0) { throw 'lab:app-exited-instead' }
+        }
+        'end-host-when-downloaded' {
+            # After the offer, not before it: once the product has the package, or after two minutes anyway.
+            $seen = Wait-Lab 120 { @(Get-ChildItem (Join-Path $installDir 'packages') -Filter "*$Target*.nupkg" -ErrorAction SilentlyContinue).Count -gt 0 }
+            if (-not (Wait-Lab 15 { @(Get-LabProcess 'agent-bridge-host').Count -gt 0 })) { throw 'lab:no-host-to-end' }
+            Get-LabProcess 'agent-bridge-host' | Stop-Process -Force
+            if ($seen) { 'package-seen' } else { 'package-not-seen' }
+        }
+        { $_ -in 'damage-feed', 'fill-feed' } {
+            $to = Join-Path $Out $(if ($Action -eq 'fill-feed') { 'later' } else { 'damaged' })
+            $null = New-Item -ItemType Directory $to
+            Copy-Item $feed (Join-Path $to 'releases') -Recurse
+            if ($Action -eq 'fill-feed') { return }
+            $packages = @(Get-ChildItem (Join-Path $to 'releases') -Filter '*.nupkg')
+            if (-not $packages) { throw 'lab:no-package-to-damage' }
+            foreach ($package in $packages) {
+                # The same name and size with other bytes: the feed beside it still gives the checksum of what was packed.
+                $bytes = [IO.File]::ReadAllBytes($package.FullName)
+                $at = [int][Math]::Floor($bytes.Length / 2)
+                for ($i = $at; $i -lt [Math]::Min($at + 64, $bytes.Length); $i++) { $bytes[$i] = $bytes[$i] -bxor 0xFF }
+                [IO.File]::WriteAllBytes($package.FullName, $bytes)
+            }
+        }
+        'plant-partial-package' {
+            # What a download cut off half way leaves: the package's real name over the first half of its bytes.
+            $full = @(Get-ChildItem $feed -Filter '*-full.nupkg')
+            if (-not $full) { throw 'lab:no-package-to-plant' }
+            $null = New-Item -ItemType Directory -Force (Join-Path $installDir 'packages')
+            foreach ($package in $full) {
+                $half = [byte[]]::new([int][Math]::Floor($package.Length / 2))
+                $in = [IO.File]::OpenRead($package.FullName)
+                try { $in.ReadExactly($half, 0, $half.Length) } finally { $in.Dispose() }
+                [IO.File]::WriteAllBytes((Join-Path $installDir 'packages' $package.Name), $half)
+            }
+        }
+        'plant-install-record' {
+            # What an install interrupted while it held the host leaves (the app's HostManager.InstallOwnership,
+            # as StopAndApplyAsync first writes it): this user's and this installation's, with no host named yet.
+            $record = Join-Path $dataRoot 'default' 'host.update.json'
+            if (Test-Path $record) { throw 'lab:install-record-present' }
+            [ordered]@{ Id = [guid]::NewGuid().ToString('N'); User = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+                Installation = (Join-Path $installDir 'current'); ProfileFolder = (Join-Path $dataRoot 'default'); Host = $null; Stopped = $false
+            } | ConvertTo-Json -Compress | Set-Content $record
+        }
+        default { throw 'lab:unknown-staging' }
+    }
+}
+
 # The launcher first: it would start the host again.
 function Stop-LabProduct { 'agent-bridge-hostw', 'agent-bridge-host', 'AgentBridge' | ForEach-Object { Get-LabProcess $_ } | Stop-Process -Force -ErrorAction SilentlyContinue }
 
 try {
+    Phase setup 'plan' {
+        $state.Plan = dotnet $quality update-lab-plan --case $Case | ConvertFrom-Json -AsHashtable
+        if ($LASTEXITCODE -or -not $state.Plan -or -not $state.Plan.offers) { throw 'lab:no-plan' }
+        $Case
+    }
     Phase setup 'clean-runner' {
         if (-not $IsWindows) { throw 'lab:not-windows' }
         if ((Test-Path $installDir) -or (Test-Path $dataRoot)) { throw 'lab:runner-not-clean' }
@@ -234,37 +340,57 @@ try {
 
     if (-not @($run.setup | Where-Object { $_.outcome -ne 'pass' })) {
         $before = $run.versions.published
-        foreach ($offer in @(@{ name = 'n'; target = $run.versions.n; feed = 'n' }, @{ name = 'n+1'; target = $run.versions.next; feed = 'next' })) {
-            # The one thing the lab touches: where the installed copy looks for releases. A new
-            # folder each time, so the product sees the source change and checks it afresh.
+        $went = $true
+        foreach ($offer in $state.Plan.offers) {
+            $target = if ($offer.version) { "$($run.versions[$offer.version])" } else { '' }
+            # The host's end is staged once the offer is made; everything else before it.
+            $staging = @($offer['before'] | Where-Object { $_ })
+            foreach ($action in $staging | Where-Object { $_ -ne 'end-host-when-downloaded' }) { Phase setup "stage-$action" { Invoke-LabStaging $action $target } }
+            if (@($run.setup | Where-Object { $_.outcome -ne 'pass' })) { $went = $false; break }
+            # What the lab touches besides its staging: where the installed copy looks for releases.
+            # A folder of the offer's own, so the product sees the source change and checks it afresh.
             $offered = (Get-Date).ToUniversalTime()
             Set-Content (Join-Path $dataRoot 'app' 'feed.txt') (Join-Path $Out $offer.feed 'releases')
-            $update = [ordered]@{ name = $offer.name; target = $offer.target; offeredUtc = $offered.ToString('o'); reachedUtc = $null
-                waitSeconds = $WaitMinutes * 60; appAfter = ''; hostAfter = '' }
-            $reached = Wait-Lab $update.waitSeconds {
-                $update.appAfter = Read-LabVersion 'AgentBridge' $offered $before
+            $update = [ordered]@{ name = $offer.name; target = $target; from = $before; offeredUtc = $offered.ToString('o'); reachedUtc = $null
+                waitSeconds = $(if ($offer.waitSeconds) { $offer.waitSeconds } else { $WaitMinutes * 60 }); appAfter = ''; hostAfter = '' }
+            if ($staging -contains 'end-host-when-downloaded') { Phase setup 'stage-end-host-when-downloaded' { Invoke-LabStaging 'end-host-when-downloaded' $target } }
+            if (@($run.setup | Where-Object { $_.outcome -ne 'pass' })) { $went = $false; break }
+            # A closed app has no process to read a version from, and the plan does not judge it.
+            $on = {
+                param($version)
+                $update.appAfter = if ($offer.app) { Read-LabVersion 'AgentBridge' $offered $before } else { '' }
                 $update.hostAfter = Read-LabVersion 'agent-bridge-host' $offered $before
-                $update.appAfter -eq $offer.target -and $update.hostAfter -eq $offer.target
+                (-not $offer.app -or $update.appAfter -eq $version) -and $update.hostAfter -eq $version
             }
-            if ($reached) { $update.reachedUtc = (Get-Date).ToUniversalTime().ToString('o') }
+            if ($offer.expect -eq 'stay') {
+                # Nothing to wait for: the copy is watched for the whole time, then read once.
+                Start-Sleep -Seconds $update.waitSeconds
+                $reached = & $on $before
+            }
+            else {
+                $reached = Wait-Lab $update.waitSeconds { & $on $target }
+                if ($reached) { $update.reachedUtc = (Get-Date).ToUniversalTime().ToString('o') }
+            }
             # What the product's updater last said it was doing, in its own words, with the user's folder taken out.
             $said = Get-ChildItem (Join-Path $dataRoot 'app') -Filter '*.log' -ErrorAction SilentlyContinue |
                 Select-String -Pattern 'installing \d+\.\d+\.\d+' | Select-Object -Last 1
             $update.updaterSaid = if ($said) { $line = $said.Line.Replace($env:USERPROFILE, '~'); $line.Substring(0, [Math]::Min(300, $line.Length)) } else { '' }
             $run.updates = @($run.updates) + $update
             Save-Run
-            Write-Host "update $($offer.name) to $($offer.target): reached=$reached app=$($update.appAfter) host=$($update.hostAfter) updater: $($update.updaterSaid)"
+            Write-Host "offer $($offer.name) ($($offer.expect) $target): as expected=$reached app=$($update.appAfter) host=$($update.hostAfter) updater: $($update.updaterSaid)"
             # A probe that died did not watch the rest: what follows could not be judged.
             if ($state.Probe.HasExited) { throw 'lab:probe-exited' }
-            # Nothing newer is offered to a copy that did not take this one: what it does next is not this candidate's.
-            if (-not $reached) { break }
-            $before = $offer.target
+            # Nothing more is offered to a copy that did not do what this offer asked: what it does next is not this candidate's.
+            if (-not $reached) { $went = $false; break }
+            if ($offer.expect -ne 'stay') { $before = $target }
             # Long enough for the new window and host to be read as back before the next offer.
             Start-Sleep -Seconds 30
         }
-        if ($run.notes.relayOnline -and -not @($run.updates | Where-Object { -not $_.reachedUtc })) {
+        if ($run.notes.relayOnline -and $went) {
             Phase after 'relay-return' { if (-not (Wait-Lab 60 { (Read-BetaHealth $state.Relay).online -eq 1 })) { throw 'lab:host-not-back-on-relay' } } 'invalid'
         }
+        # The probe watched to the end only if it is still reading now, past the settle time after the last arrival.
+        Phase after 'probe-alive' { if (-not $state.Probe -or $state.Probe.HasExited) { throw 'lab:probe-exited' } } 'invalid'
         # The product's own measurement (#8398), when a version that writes it is installed: numbers only.
         $said = @(Get-ChildItem (Join-Path $dataRoot 'app'), (Join-Path $dataRoot 'default/logs') -Filter '*.log' -ErrorAction SilentlyContinue |
             Select-String -Pattern '(host|window) was (?:away|gone) ([0-9]+(?:\.[0-9]+)?) s' -AllMatches | ForEach-Object { $_.Matches } |
@@ -315,5 +441,17 @@ finally {
     Save-Run
 }
 $summary = if ($env:GITHUB_STEP_SUMMARY) { @('--summary', $env:GITHUB_STEP_SUMMARY) } else { @() }
-dotnet $quality update-lab-verdict --run $runFile --samples $samples --mode $Mode.ToLowerInvariant() --out (Join-Path $Out 'result.json') @summary
-exit $LASTEXITCODE
+dotnet $quality update-lab-verdict --run $runFile --samples $samples --mode $Mode.ToLowerInvariant() --attempt $Attempt --case $Case --out (Join-Path $Out 'result.json') @summary
+$code = $LASTEXITCODE
+# The three files uploaded are chosen by name. The candidate ran as this same account and could
+# have written to them, so each is held to a size a real run cannot reach, and one that is not a
+# plain file is not uploaded at all.
+foreach ($cap in @{ 'result.json' = 2MB; 'run.json' = 2MB; 'samples.jsonl' = 64MB }.GetEnumerator()) {
+    $file = Get-Item -LiteralPath (Join-Path $Out $cap.Key) -Force -ErrorAction SilentlyContinue
+    if ($file -and ($file.LinkType -or $file.PSIsContainer -or $file.Length -gt $cap.Value)) {
+        Remove-Item -LiteralPath $file.FullName -Recurse -Force
+        Set-Content -LiteralPath $file.FullName '{"removed":"not a plain file within the lab''s upload cap"}'
+        Write-Host "::warning title=Update lab ${Arch}::$($cap.Key) was not a plain file within its upload cap and was replaced"
+    }
+}
+exit $code
