@@ -121,12 +121,16 @@ public sealed class LaunchTests : IAsyncLifetime
     {
         Assert.False(launch.ShowHeadless);
         Assert.True(launch.Headless);
+        // ui.md 6.15 rule 4 (#7713): where it cannot apply, one line says why.
+        Assert.Equal("Headless isn't available on Test PC.", launch.HeadlessNote);
         options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
         await launch.RefreshAsync();
         ui.Post(() => launch.Agent = Pick(launch.Agents, "codex"));
         Assert.False(launch.ShowHeadless);
+        Assert.Equal("Headless isn't available for Codex.", launch.HeadlessNote);
         ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
         Assert.False(launch.ShowHeadless); // the first workspace is a new worktree
+        Assert.Equal("Headless isn't available for an isolated workspace.", launch.HeadlessNote);
         Assert.Null(launch.Settings().Headless);
 
         Assert.True(launch.ShowEffort); // a console launch into the new worktree keeps its effort
@@ -135,6 +139,8 @@ public sealed class LaunchTests : IAsyncLifetime
         launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
         ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Effort = Pick(launch.Efforts, "high"); });
         Assert.Contains(nameof(launch.ShowHeadless), changed);
+        Assert.Contains(nameof(launch.HeadlessNote), changed);
+        Assert.Equal("", launch.HeadlessNote);
         // Ticked, the effort is hidden and not sent (the headless runtime applies only the model); unticked, it is back as picked.
         Assert.False(launch.ShowEffort);
         Assert.Null(launch.Settings().Effort);
@@ -151,6 +157,7 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
         Assert.False(launch.ShowHeadless);
         Assert.Null(launch.Settings().Headless);
+        Assert.Equal("Headless isn't available for a resumed session.", launch.HeadlessNote);
     }
 
     // #7218 gpt F2: a headless session takes no agent launch scope (the host refuses one). With both host switches on, Headless (ticked by
@@ -166,9 +173,12 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.True(launch.Headless);
         Assert.False(launch.ShowMayStartAgents);
         Assert.True(launch.MayStartAgents);
+        Assert.Equal("May start agents: not with Headless.", launch.MayStartAgentsNote);
 
         ui.Post(() => launch.Headless = false);
         Assert.Contains(nameof(launch.ShowMayStartAgents), changed);
+        Assert.Contains(nameof(launch.MayStartAgentsNote), changed);
+        Assert.Equal("", launch.MayStartAgentsNote);
         Assert.True(launch.ShowMayStartAgents);
         Assert.True(launch.MayStartAgents);
 
