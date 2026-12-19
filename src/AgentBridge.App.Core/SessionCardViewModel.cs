@@ -283,7 +283,7 @@ public sealed partial class SessionCardViewModel : Observable
     // so the live turn draws them apart (#4581).
     public IReadOnlyList<(string Text, DateTimeOffset? At)> Replies =>
         !string.IsNullOrEmpty(session.Activity.ResponseId) && stored?.ReplyPartsFor(session.Activity.ResponseTurn ?? session.Activity.Turn) is { Count: > 1 } parts
-            ? [.. parts.Select(p => (p.Text!, (DateTimeOffset?)p.At))]
+            ? [.. parts.Select(p => (p.Text!, p.At == default ? null : (DateTimeOffset?)p.At))]
             : [(Response, null)];
     public bool HasResponse => Response.Length > 0;
     public bool ResponseTruncated => Voice.Response is null ? HeldReply?.Truncated == true : Voice.ResponseTruncated;

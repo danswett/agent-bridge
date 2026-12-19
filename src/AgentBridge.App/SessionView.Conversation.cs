@@ -81,7 +81,8 @@ public sealed partial class SessionView
     {
         var card = Card;
         var replies = card is { HasVoice: true } ? card.Replies : null;
-        var from = replies is null ? null : $"{replies.Count}\n{card!.Response}";
+        // The replies' times are part of what is drawn: a time the stored history brings later redraws the end it marks.
+        var from = replies is null ? null : $"{replies.Count}\n{string.Join(",", replies.Select(r => r.At?.UtcTicks))}\n{card!.Response}";
         if (!reset && card == blocksOf && from == blocksFrom) { return; }
         var sameCard = card == blocksOf;
         blocksOf = card;
