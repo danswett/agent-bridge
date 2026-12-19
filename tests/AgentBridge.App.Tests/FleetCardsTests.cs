@@ -18,11 +18,12 @@ public sealed class FleetCardsTests : IAsyncLifetime
     HostConnection local = null!;
     MainViewModel main = null!;
     Func<JsonElement, object?> roster = _ => throw new HostErrorException("refused: not yet");
-    readonly List<JsonElement> asked = [];
+    Func<JsonElement, object?> canRun = _ => throw new HostErrorException("refused: unknown field canRun");
+    readonly List<JsonElement> asked = [], askedCanRun = [];
 
     public async Task InitializeAsync()
     {
-        localHost.On("fleet.list", d => { asked.Add(d.Clone()); return roster(d); });
+        localHost.On("fleet.list", d => d.TryGetProperty("canRun", out _) ? Record(askedCanRun, d, canRun) : Record(asked, d, roster));
         localHost.Start();
         local = localHost.Connect();
         var cards = new CardContext { Deliveries = new Deliveries(local, InlineDispatcher.Instance, clock), Folds = new FoldStore(null), Capabilities = () => local.Capabilities, Host = local, Time = clock };
@@ -35,6 +36,12 @@ public sealed class FleetCardsTests : IAsyncLifetime
         await local.DisposeAsync();
         await localHost.DisposeAsync();
         File.Delete(cacheFile);
+    }
+
+    static object? Record(List<JsonElement> log, JsonElement d, Func<JsonElement, object?> reply)
+    {
+        log.Add(d.Clone());
+        return reply(d);
     }
 
     static object Page(int index, int count, int rows, string? next, object[] sessions) => new
@@ -91,6 +98,59 @@ public sealed class FleetCardsTests : IAsyncLifetime
         await main.ReadRosterAsync();
         Assert.Same(lab, main.FleetCards.Single(c => c.Name == "Lab"));
         Assert.Equal((true, 7), (lab.RunningOpen, lab.RunningRows.Count));
+    }
+
+    // #7655 (rule 4): Can run from every page of fleet.list canRun, each agent as its host lists it; hidden where not reported; a failed
+    // read keeps the last answer; closed by default when narrow.
+    [Fact]
+    public async Task Can_run_comes_from_every_canRun_page_and_a_failed_read_keeps_it()
+    {
+        roster = _ => Page(0, 1, 0, null, []);
+        canRun = d => d.TryGetProperty("cursor", out _)
+            ? new { machines = new object[] { new { machine = Away, agents = new object[] { new { id = "codex", models = new[] { "gpt-5" } } } } } }
+            : (object)new
+            {
+                machines = new object[]
+                {
+                    new { machine = There, agents = new object[]
+                    {
+                        new { id = "copilot", models = new[] { "gpt-5", "claude-sonnet-4.5" }, efforts = new[] { "low", "high" }, contexts = Array.Empty<string>() },
+                        new { id = "some-new-agent", models = Array.Empty<string>() },
+                        new { id = 7 },
+                    } },
+                    new { machine = Here, agents = Array.Empty<object>() },
+                    new { machine = 5, agents = Array.Empty<object>() },
+                },
+                next = There,
+            };
+        await main.ReadRosterAsync();
+        Assert.Equal(["""{"canRun":true}""", $$"""{"canRun":true,"cursor":"{{There}}"}"""], askedCanRun.Select(a => a.GetRawText()));
+        var lab = main.FleetCards.Single(c => c.Name == "Lab");
+        Assert.Equal((true, "2 agents · 2 models", true), (lab.HasCanRun, lab.CanRunLine, lab.CanRunOpen));
+        Assert.Equal([new FleetCanRunAgent("Copilot", "Models: gpt-5, claude-sonnet-4.5", "Efforts: low, high", null), new FleetCanRunAgent("some-new-agent", null, null, null)], lab.CanRunAgents);
+        Assert.False(main.FleetCards.Single(c => c.Name == "Studio").HasCanRun);
+        Assert.False(main.FleetCards.Single(c => c.Name == "Laptop").HasCanRun);
+
+        canRun = _ => throw new HostErrorException("refused: unknown field canRun");
+        main.FleetNarrow = true;
+        await main.ReadRosterAsync();
+        Assert.Same(lab, main.FleetCards.Single(c => c.Name == "Lab"));
+        Assert.Equal("2 agents · 2 models", lab.CanRunLine);
+        lab.CanRunOpen = false;
+        Assert.Equal((0, "Can run, 2 agents · 2 models, collapsed"), (lab.CanRunAgents.Count, lab.CanRunName));
+    }
+
+    [Fact]
+    public async Task Can_run_is_closed_on_a_narrow_page()
+    {
+        roster = _ => Page(0, 1, 0, null, []);
+        canRun = _ => new { machines = new object[] { new { machine = There, agents = new object[] { new { id = "claude" } } } } };
+        main.FleetNarrow = true;
+        await main.ReadRosterAsync();
+        var lab = main.FleetCards.Single(c => c.Name == "Lab");
+        Assert.Equal((false, "1 agent", 0), (lab.CanRunOpen, lab.CanRunLine, lab.CanRunAgents.Count));
+        lab.CanRunOpen = true;
+        Assert.Equal("Claude", Assert.Single(lab.CanRunAgents).Name);
     }
 
     // #7737 review: this app's connection makes an ordinary hello, so the host refuses fleet.list (FleetList.Authorize). The page keeps

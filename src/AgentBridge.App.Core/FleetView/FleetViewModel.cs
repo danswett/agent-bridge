@@ -1,3 +1,6 @@
+using System.Text.Json;
+using AgentBridge.Protocol;
+
 namespace AgentBridge.App.Core.FleetView;
 
 // The Windows Fleet page (ui.md §6.6 and §6.6.1), worked out only from the roster: the summary line, then one card per machine,
@@ -6,7 +9,12 @@ public sealed record FleetPage(string Summary, IReadOnlyList<FleetCard> Cards);
 
 // Header (name, state word, line 2) and Running; an offline card has its Offline line and no figures.
 public sealed record FleetCard(string Id, string Name, string State, string? Line2, string? HostVersion, bool Online,
-    FleetRunning? Running, string? OfflineLine);
+    FleetRunning? Running, string? OfflineLine, FleetCanRun? CanRun = null);
+
+// Can run (§6.6.1 rule 4): "2 agents · 6 models", then each agent with what its host lists, in the host's order.
+public sealed record FleetCanRun(string Line, IReadOnlyList<FleetCanRunAgent> Agents);
+
+public sealed record FleetCanRunAgent(string Name, string? Models, string? Efforts, string? Contexts);
 
 // Running: the collapsed line, every row in order, and the first five with "Show all N" when there are more.
 public sealed record FleetRunning(string Line, IReadOnlyList<FleetSessionRow> Rows)
@@ -25,13 +33,15 @@ public static class FleetViewModel
     public const string NoSessions = "No sessions running";
 
     // viewing: the machine this window shows ("Viewing" in place of "Online"), when known.
-    public static FleetPage Build(FleetRoster roster, DateTimeOffset now, string? viewing = null)
+    // canRun: fleet.list canRun's answer by machine; a machine it leaves out, or any offline one, has Can run hidden (not reported).
+    public static FleetPage Build(FleetRoster roster, DateTimeOffset now, string? viewing = null, IReadOnlyDictionary<string, FleetCanRun>? canRun = null)
     {
         var cards = roster.Machines
             .GroupBy(m => m.Id, StringComparer.Ordinal).Select(g => g.First())
             .OrderByDescending(m => m.Online)
             .ThenBy(m => m.Name ?? m.Id, StringComparer.CurrentCultureIgnoreCase).ThenBy(m => m.Id, StringComparer.Ordinal)
             .Select(m => Card(m, roster.Sessions.Where(s => s.Machine == m.Id).ToList(), now, viewing))
+            .Select(c => c.Online ? c with { CanRun = canRun?.GetValueOrDefault(c.Id) } : c)
             .ToList();
         return new(Summary(cards), cards);
     }
@@ -87,6 +97,37 @@ public static class FleetViewModel
         "errored" => "Error",
         _ => NotConfirmed,
     };
+
+    // fleet.list {"canRun":true}'s pages (fleet-launch-offers.md): each machine's agents exactly as its host lists them. An entry
+    // that is not that shape is left out, as is a machine listing no agent: its Can run is not reported.
+    public static IReadOnlyDictionary<string, FleetCanRun> CanRun(IEnumerable<JsonElement> pages)
+    {
+        static List<string> Strings(JsonElement e, string name) => e.TryGetProperty(name, out var a) && a.ValueKind == JsonValueKind.Array
+            ? [.. a.EnumerateArray().Where(s => s.ValueKind == JsonValueKind.String).Select(s => s.GetString()!).Where(s => s.Length > 0)] : [];
+        static string? Listed(string label, List<string> values) => values.Count > 0 ? $"{label}: {string.Join(", ", values)}" : null;
+        var found = new Dictionary<string, FleetCanRun>(StringComparer.Ordinal);
+        foreach (var page in pages)
+        {
+            if (!page.TryGetProperty("machines", out var machines) || machines.ValueKind != JsonValueKind.Array) { continue; }
+            foreach (var m in machines.EnumerateArray())
+            {
+                if (m.ValueKind != JsonValueKind.Object || !m.TryGetProperty("machine", out var id) || id.ValueKind != JsonValueKind.String
+                    || !m.TryGetProperty("agents", out var agents) || agents.ValueKind != JsonValueKind.Array) { continue; }
+                var listed = agents.EnumerateArray()
+                    .Where(a => a.ValueKind == JsonValueKind.Object && a.TryGetProperty("id", out var i) && i.ValueKind == JsonValueKind.String && i.GetString() is { Length: > 0 })
+                    .Select(a => (Id: a.GetProperty("id").GetString()!, Models: Strings(a, "models"), Efforts: Strings(a, "efforts"), Contexts: Strings(a, "contexts")))
+                    .ToList();
+                if (listed.Count == 0) { continue; }
+                var models = listed.Sum(a => a.Models.Count);
+                var line = models > 0 ? $"{Words.Plural(listed.Count, "agent", "agents")} · {Words.Plural(models, "model", "models")}" : Words.Plural(listed.Count, "agent", "agents");
+                found[id.GetString()!] = new(line, [.. listed.Select(a => new FleetCanRunAgent(AgentName(a.Id), Listed("Models", a.Models), Listed("Efforts", a.Efforts), Listed("Contexts", a.Contexts)))]);
+            }
+        }
+        return found;
+    }
+
+    static string AgentName(string id) => Enum.TryParse<AgentKind>(id, ignoreCase: true, out var kind) && kind != AgentKind.Unknown && !int.TryParse(id, out _)
+        ? AuthState.AgentName(kind) : id;
 
     static string? Join(params string?[] parts) => parts.Where(p => p is { Length: > 0 }).ToList() is { Count: > 0 } kept ? string.Join(" · ", kept) : null;
 }
