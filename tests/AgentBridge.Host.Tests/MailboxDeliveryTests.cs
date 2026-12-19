@@ -464,12 +464,12 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Single(composer.Typed); Assert.Empty(typed);
     }
 
-    [Theory, InlineData("off"), InlineData("fleet-only"), InlineData("claude"), InlineData("proven"), InlineData("no-mailbox")]
-    public async Task Only_a_covered_unproven_Copilot_incarnation_with_a_mailbox_is_probed(string why)
+    [Theory, InlineData("off"), InlineData("fleet-only"), InlineData("codex"), InlineData("proven"), InlineData("no-mailbox")]
+    public async Task Only_a_covered_unproven_Copilot_or_Claude_incarnation_with_a_mailbox_is_probed(string why)
     {
         bound = _ => target;
         if (why != "proven") { doors.Close(target); }
-        (mode, agent) = (why == "off" ? MessageDeliverySettings.Off : why == "fleet-only" ? MessageDeliverySettings.Fleet : mode, why == "claude" ? AgentKind.Claude : agent);
+        (mode, agent) = (why == "off" ? MessageDeliverySettings.Off : why == "fleet-only" ? MessageDeliverySettings.Fleet : mode, why == "codex" ? AgentKind.Codex : agent);
         var rig = Open(withMailbox: why != "no-mailbox");
         Offer(rig);
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));

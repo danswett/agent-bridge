@@ -130,7 +130,7 @@ internal sealed partial class DeliveryLaneScheduler
         lock (sync) { return Head(session) is not null && probed.Keys.Any(k => k.Session == session); }
     }
 
-    // The probe's safe point, under a typed handoff's fences: admitted, no pending ring and an idle prompt of the same live Copilot
+    // The probe's safe point, under a typed handoff's fences: admitted, no pending ring and an idle prompt of the same live Copilot or Claude Code
     // target (the composer pastes only into an empty box). A fresh probe needs the head to be deliverable as typed now (current,
     // unrevoked authority, no lapsed grant: an untrusted relay sender gets no probe either); recovery of a probe left
     // in the box without its Enter needs none, as it runs whatever the head (an owner item must not strand it). Claims the dispatch slot.
@@ -142,7 +142,7 @@ internal sealed partial class DeliveryLaneScheduler
             try
             {
                 if (!admitted || uncertain || gate.HasUncertainWorker || dispatching.Contains(session) || parked.ContainsKey(session) ||
-                    journal.Rings(session).Any(r => r.Pending) || TargetFailure?.Invoke(session) is not null || Adapter(session) != AgentKind.Copilot) { return null; }
+                    journal.Rings(session).Any(r => r.Pending) || TargetFailure?.Invoke(session) is not null || !MailboxRouting.Rings(Adapter(session))) { return null; }
                 // A leftover is a recovery, owed or not: it pastes nothing new, and only its own words get a key. A recovery goes before an
                 // owed fresh probe (#7243 review P1): the fresh one pastes only into an empty box, so it would shadow the recovery forever.
                 var held = Probing(session);
