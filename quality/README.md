@@ -2187,7 +2187,10 @@ each first comment, `files` with additions, deletions, changeType and a rename's
 statuses); DIR supplies
 `quality/merge-rule.yml` and `quality/ruleset-main.json`. It prints `arm: yes head=<oid>` (exit 0),
 the head the arming step must pass as `expectedHeadOid`, or one `arm: no reason=<code>` line per
-refusal (exit 1); 2 is usage or unreadable input. A missing field or non-string title, a
+refusal (exit 1); 2 is usage or unreadable input. With the merge queue on, `--stacks-json FILE`
+passes GitHub's stacks answer for the pull request: a layer under an open top prints
+`arm: layer top=<n>` (exit 3) and is left to its top, and a stack that is not whole is a refusal
+(see docs/design/merge-queue.md section 3). A missing field or non-string title, a
 collection whose `totalCount` isn't what it returned, or a receipt context whose newest status
 isn't an allowed poster's (it may hide a failed receipt) refuses (`incomplete`).
 It refuses unless the pull request is open, ready, same-repository and into main with every
