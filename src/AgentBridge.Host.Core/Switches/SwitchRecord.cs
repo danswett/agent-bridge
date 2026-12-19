@@ -28,6 +28,10 @@ public sealed record SwitchEntry
     public int? Keepers { get; init; }
     public int? SessionsBefore { get; init; }
     public int? Sessions { get; init; }
+    // The host completing this record (its start time is the started mark): while it runs, nobody else replaces the record.
+    public int? Pid { get; init; }
+    // The exit code of a host the launcher saw crash on the way: beside who asked and why, never instead of it.
+    public string? Crash { get; init; }
     public IReadOnlyDictionary<string, SwitchMark> Marks { get; init; } = new Dictionary<string, SwitchMark>();
 
     public bool Has(string phase) => Marks.ContainsKey(phase);
@@ -36,7 +40,7 @@ public sealed record SwitchEntry
     // far as serving (stopped while starting, crashed, killed), which must not restart the clock. Null otherwise.
     public SwitchEntry? Unfinished() => !Has(SwitchRecord.Closed) || Has(Kind == SwitchRecord.Window ? SwitchRecord.Shown : SwitchRecord.Stores) ? null : this with
     {
-        To = null, Layout = null, Arch = null,
+        To = null, Layout = null, Arch = null, Pid = null,
         Marks = Marks.Where(m => m.Key is SwitchRecord.Asked or SwitchRecord.Closed or SwitchRecord.Exited).ToDictionary(m => m.Key, m => m.Value),
     };
 }
@@ -44,6 +48,21 @@ public sealed record SwitchEntry
 // Away: the old host stopped accepting work, to the new one's pipe listening and stores open. Relay: the same start, to
 // the relay connected. Gone: the old window closed, to the new one usable. Null where a phase is missing or unknown.
 public sealed record SwitchSummary(TimeSpan? Away, TimeSpan? Relay, TimeSpan? Gone, string Line);
+
+// Where a record is kept. Every call may block or throw: HostSwitch and WindowSwitch only ever call it behind their callers.
+public interface ISwitchStore
+{
+    SwitchEntry? Read();
+    void Write(SwitchEntry entry);
+    void Append(SwitchEntry entry);
+}
+
+public sealed class SwitchFile(string path) : ISwitchStore
+{
+    public SwitchEntry? Read() => SwitchRecord.Read(path);
+    public void Write(SwitchEntry entry) => SwitchRecord.Write(path, entry);
+    public void Append(SwitchEntry entry) => SwitchRecord.Append(path, entry);
+}
 
 public static class SwitchRecord
 {
@@ -79,7 +98,9 @@ public static class SwitchRecord
     // Atomic: a same-folder temporary file, then a rename over the record, so a reader sees the old one or the new one.
     public static void Write(string path, SwitchEntry entry) => WriteBytes(path, JsonSerializer.SerializeToUtf8Bytes(entry, Json));
 
-    // The last HistoryMax completed switches, oldest first: a machine's own record, read later.
+    // The last HistoryMax completed switches, oldest first: a machine's own record, read later. Read, then replaced: each
+    // history has one writer (the host its own, the app the window's), and a second writer at the same moment (two apps
+    // of one profile) can cost one line of history, never the current record.
     public static void Append(string file, SwitchEntry entry) =>
         WriteBytes(HistoryFile(file), JsonSerializer.SerializeToUtf8Bytes(History(file).Append(entry).TakeLast(HistoryMax), Json));
 
@@ -107,7 +128,7 @@ public static class SwitchRecord
 
     public static SwitchSummary Summarize(SwitchEntry e)
     {
-        var tail = $"{e.From ?? "?"} -> {e.To ?? "?"} cause={e.Cause} by={e.By ?? "?"} layout={e.Layout ?? "?"} arch={e.Arch ?? "?"}";
+        var tail = $"{e.From ?? "?"} -> {e.To ?? "?"} cause={e.Cause} by={e.By ?? "?"} layout={e.Layout ?? "?"} arch={e.Arch ?? "?"}{(e.Crash is { } crashed ? $" crash={crashed}" : "")}";
         if (e.Kind == Window)
         {
             var gone = Between(e, Closed, Shown);
@@ -127,20 +148,34 @@ public static class SwitchRecord
     static string N(int? n) => n?.ToString(CultureInfo.InvariantCulture) ?? "?";
 
     // The launcher saw the host's process end (HostSupervisor). A planned departure gets its exit time; a crash, which
-    // nobody announced, becomes a departure of its own, so the restart after it is measured too. Never throws.
-    public static void HostExited(string folder, int code, bool crash, TimeProvider time)
+    // nobody announced, becomes a departure of its own, so the restart after it is measured too. A record that a running
+    // host is completing (another host has the profile, and the one that ended was not it) is never touched. Never throws.
+    public static void HostExited(string folder, int code, bool crash, TimeProvider time, Func<int, DateTimeOffset, bool>? alive = null)
     {
         try
         {
             var path = Path.Combine(folder, HostFile);
             var now = Now(time);
-            var pending = Read(path)?.Unfinished();
+            var found = Read(path);
+            if (found is { Pid: { } pid } && found.Marks.TryGetValue(Started, out var began) && (alive ?? Alive)(pid, began.At)) { return; }
+            var pending = found?.Unfinished();
             if (pending is null && !crash) { return; }
             var entry = pending ?? new SwitchEntry { Cause = "crash" }.With(Closed, now);
-            if (crash && entry.By?.Contains("exit-", StringComparison.Ordinal) != true) { entry = entry with { By = $"{(pending is null ? "" : entry.By + "+")}exit-0x{unchecked((uint)code):X8}" }; }
+            if (crash) { entry = entry with { Crash = $"0x{unchecked((uint)code):X8}" }; }
             if (!entry.Has(Exited)) { entry = entry.With(Exited, now); }
             if (!ReferenceEquals(entry, pending)) { Write(path, entry); }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or ArgumentException) { }
+    }
+
+    // The process with that id is the one that started then, and has not ended.
+    static bool Alive(int pid, DateTimeOffset started)
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
+            return !process.HasExited && (process.StartTime.ToUniversalTime() - started.UtcDateTime).Duration() < TimeSpan.FromSeconds(2);
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }
     }
 }
