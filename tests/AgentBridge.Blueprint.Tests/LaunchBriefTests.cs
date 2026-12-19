@@ -125,6 +125,17 @@ public class LaunchBriefTests
         Assert.True(Encoding.UTF8.GetByteCount(sent.Prompt) <= LaunchProtocol.MaxPrompt);
     }
 
+    // #8359 read: "github\n<first line>" as the provider hashes the same as "github" with that line still in the standing text.
+    [Fact]
+    public void A_received_prompt_is_refused_when_a_label_is_not_one_a_brief_is_composed_for()
+    {
+        var sent = Composed("builder", "github");
+        var line = sent.Prompt.IndexOf('\n', StringComparison.Ordinal);
+        var shifted = (Prompt: sent.Prompt[(line + 1)..], Provider: "github\n" + sent.Prompt[..line]);
+        Assert.Equal(("the role or provider is not one a brief is composed for", (string?)null),
+            (LaunchBrief.Receive(shifted.Prompt, "builder", shifted.Provider, sent.Digest).Problem, LaunchBrief.Receive(sent.Prompt, "builder\n", "github", sent.Digest).Prompt));
+    }
+
     [Fact]
     public void A_received_prompt_whose_assignment_was_removed_is_refused()
     {

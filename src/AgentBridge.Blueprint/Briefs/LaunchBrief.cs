@@ -49,6 +49,8 @@ public static class LaunchBrief
     // the digest it was sent with, so a prompt composed for one role or provider is never received as another.
     public static (string? Prompt, string? Problem) Receive(string prompt, string role, string provider, string digest)
     {
+        // Checked before hashing: a label holding a newline could move standing text into the digest input unchanged.
+        if (!Roles.Contains(role, StringComparer.Ordinal) || !Providers.Contains(provider, StringComparer.Ordinal)) { return (null, "the role or provider is not one a brief is composed for"); }
         var at = prompt.IndexOf(Separator, StringComparison.Ordinal);
         if (at <= 0) { return (null, "the prompt holds no composed launch brief"); }
         if (string.IsNullOrWhiteSpace(prompt[(at + Separator.Length)..])) { return (null, "the assignment is empty"); }
