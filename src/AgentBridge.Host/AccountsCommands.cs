@@ -28,8 +28,7 @@ public static class AccountsCommands
     // vault: null off Windows. readSecret: the masked prompt or a piped line. userToken: the user-level COPILOT_GITHUB_TOKEN.
     // check: GitHub's answer for a token (name, value, expectedLogin), the launch's own identity check, before it is saved.
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string folder, ICredentialVault? vault, Func<string?> readSecret,
-        Func<string?> userToken, Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error,
-        bool scoped = false)
+        Func<string?> userToken, Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error)
     {
         var path = Path.Combine(folder, HostSettings.FileName);
         try
@@ -58,7 +57,7 @@ public static class AccountsCommands
                         return code;
                     }
                 case "remove" when args.Count == 3:
-                    return Remove(path, vault, args[2], scoped, output, error);
+                    return Remove(path, vault, args[2], output, error);
                 case "use" when args.Count == 4:
                     return Use(path, vault, args[2], args[3], output, error);
                 default:
@@ -181,9 +180,9 @@ public static class AccountsCommands
         return 0;
     }
 
-    // scoped (--profile given): the token is unlinked from that profile only. AgentBridge/agent-token/<name> is one credential
-    // for every profile of the user, so it is deleted only once no other profile lists or launches with the name.
-    static int Remove(string path, ICredentialVault? vault, string name, bool scoped, TextWriter output, TextWriter error)
+    // The token is unlinked from this profile only. AgentBridge/agent-token/<name> is one credential for every profile of the
+    // user, so it is deleted only once no other profile lists or launches with the name.
+    static int Remove(string path, ICredentialVault? vault, string name, TextWriter output, TextWriter error)
     {
         if (!AgentToken.IsName(name)) { error.WriteLine($"'{name}' is not a token name."); return 2; }
         // Credential Manager ignores case, so `Work` is the same credential as `work`: names are matched as it would.
@@ -198,7 +197,7 @@ public static class AccountsCommands
                 error.WriteLine($"Token '{name}' is in use by {string.Join(", ", users)}; first run agent-bridge-host accounts use <agent> login|default. Nothing changed.");
                 return 1;
             }
-            var others = scoped ? OtherProfiles(path, name, Same) : [];
+            var others = OtherProfiles(path, name, Same);
             var listed = 0;
             if (launch?["tokens"] is JsonArray tokens)
             {
@@ -240,7 +239,8 @@ public static class AccountsCommands
             if (!AgentBridge.Transport.ProfileFolders.IsValidProfile(profile) || string.Equals(Path.GetFullPath(other), folder, StringComparison.OrdinalIgnoreCase) || !File.Exists(config)) { continue; }
             JsonObject launch;
             try { launch = ConfigCommands.Read(config)["launch"] as JsonObject ?? []; }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            // Any failure, not only a JsonException (a duplicate name is an ArgumentException), leaves its use unknown.
+            catch (Exception e) when (e is not OperationCanceledException)
             {
                 found.Add($"'{profile}' (its config.json could not be read)");
                 continue;
