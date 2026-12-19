@@ -81,6 +81,7 @@ namespace AgentBridge.App.Core
         public async Task ReadRosterAsync(CancellationToken ct = default)
         {
             if (Interlocked.Exchange(ref rosterReading, 1) == 1) { return; }
+            var account = Volatile.Read(ref rosterAccount);
             FleetRoster? read = null;
             try
             {
@@ -97,6 +98,8 @@ namespace AgentBridge.App.Core
             }
             catch (Exception e) when (e is HostErrorException or IOException or TimeoutException or InvalidOperationException or JsonException or OperationCanceledException) { }
             finally { Volatile.Write(ref rosterReading, 0); }
+            // #7969: a read begun before an account switch says nothing of the next account's fleet.
+            if (account != Volatile.Read(ref rosterAccount)) { return; }
             if (read is not null) { fleetRoster = read; }
             rosterCurrent = read is not null;
             RosterNames = rosterCurrent && fleetRoster is { } r
@@ -110,6 +113,18 @@ namespace AgentBridge.App.Core
         // duplicate check, with no read of its own; none after a failed read, leaving the host to say.
         public IReadOnlySet<string> RosterNames { get; private set; } = new HashSet<string>(StringComparer.Ordinal);
         public event Action? RosterRead;
+
+        // #7969: another account (or none): the last one's roster names nothing now, and a read still on its way is dropped.
+        int rosterAccount;
+        void ForgetRoster()
+        {
+            Interlocked.Increment(ref rosterAccount);
+            fleetRoster = null;
+            rosterCurrent = false;
+            RosterNames = new HashSet<string>(StringComparer.Ordinal);
+            RosterRead?.Invoke();
+            SyncFleetCards();
+        }
 
         // The cards in the page's order; a card keeps its disclosure state, and takes its machine's actions from its row.
         void SyncFleetCards()
