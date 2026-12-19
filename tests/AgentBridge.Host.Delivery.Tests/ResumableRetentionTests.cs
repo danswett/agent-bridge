@@ -171,10 +171,15 @@ public sealed class ResumableRetentionTests : IDisposable
         public IReadOnlyList<Session> Snapshot()
         {
             if (HeldOnSnapshot is { } held) { Held = held; }
+            snapshotted = true;
             return Live;
         }
+        // A session discovery finds only after the pass read the live sessions (resumed meanwhile, with no inuse lock).
+        public Session? SeenAfterSnapshot;
+        bool snapshotted;
         public SessionList List(string? cursor = null) => new(Live, 0);
-        public Session? Get(string id) => Live.FirstOrDefault(s => s.Id == id);
+        public Session? Get(string id) => Live.FirstOrDefault(s => s.Id == id)
+            ?? (snapshotted && SeenAfterSnapshot?.Id == id ? SeenAfterSnapshot : null);
         public SessionSubscription Subscribe() => throw new NotSupportedException();
         public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
@@ -189,8 +194,35 @@ public sealed class ResumableRetentionTests : IDisposable
         public IReadOnlySet<string>? SuspendedSessions() => session is null ? null : new HashSet<string> { session };
     }
 
+    // Resumes the session (its suspended marker already cleared, as Register clears it), then fails a second one: that call means the
+    // first resume has been fully handled.
+    sealed class Resuming(string session) : IHeadlessLauncher
+    {
+        public Func<RetentionResult?>? During;
+        public RetentionResult? SeenDuring;
+        public readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Composed => true;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new NotSupportedException();
+        public IReadOnlyList<HeadlessSuspended> Suspended() =>
+            [new(Guid.NewGuid(), session, "", null, false, 0), new(Guid.NewGuid(), Guid.NewGuid().ToString("D"), "", null, false, 0)];
+        public IReadOnlySet<string>? SuspendedSessions() => new HashSet<string>();
+        public Task<string?> ResumeAsync(HeadlessStart start, string resumed, CancellationToken ct)
+        {
+            if (resumed != session) { Done.TrySetResult(); return Task.FromResult<string?>("not this one"); }
+            SeenDuring = During?.Invoke();
+            return Task.FromResult<string?>(null);
+        }
+    }
+
+    sealed class Locator : IAgentLocator { public string? Find(Launcher launcher, AgentConfig config) => null; }
+
+    sealed class Accepting : ILaunchAccount
+    {
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken ct) => Task.FromResult(LaunchAccount.Allowed("t"));
+    }
+
     (LaunchService Service, string Newest, string Old, string Waiting) Wired(Source source, int keep, bool archive = true, bool suspendOld = false,
-        bool unreadable = false)
+        bool unreadable = false, Func<string, IHeadlessLauncher>? headless = null)
     {
         var old = T0.UtcDateTime.AddDays(-30);
         string newest = Guid.NewGuid().ToString("D"), plain = Guid.NewGuid().ToString("D"), waiting = Guid.NewGuid().ToString("D");
@@ -198,12 +230,12 @@ public sealed class ResumableRetentionTests : IDisposable
         Session(plain, old);
         Session(waiting, old.AddDays(-1));
         source.Live = [new Session { Id = waiting, Agent = AgentKind.Copilot, Status = SessionStatus.Waiting, StatusSince = T0, UpdatedAt = T0, Activity = new Activity() }];
-        var service = new LaunchService(new DeliveryGate(), source, null!, null!, null!, null!, null!, new LaunchServiceOptions
+        var service = new LaunchService(new DeliveryGate(), source, null!, null!, null!, new Locator(), null!, new LaunchServiceOptions
         {
             CopilotHome = home, ClaudeHome = home, CodexHome = home, Time = time,
             Config = keep == 0 ? LaunchConfig.Default : LaunchConfig.Default with { ResumableKeep = keep, ResumableArchive = archive },
-            Headless = unreadable ? new Suspending(null) : suspendOld ? new Suspending(plain) : null,
-        }, log.Add);
+            Headless = headless?.Invoke(plain) ?? (unreadable ? new Suspending(null) : suspendOld ? new Suspending(plain) : null),
+        }, log.Add, account: new Accepting());
         return (service, newest, plain, waiting);
     }
 
@@ -287,5 +319,34 @@ public sealed class ResumableRetentionTests : IDisposable
 
         Assert.Equal(new RetentionResult(3, 0, 3, 0), service.RetainResumable());
         Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
+    }
+
+    [Fact]
+    public void A_session_discovery_finds_after_the_pass_began_is_kept()
+    {
+        var source = new Source();
+        var (service, _, old, _) = Wired(source, keep: 1);
+        source.SeenAfterSnapshot = new Session { Id = old, Agent = AgentKind.Copilot, Status = SessionStatus.Working, StatusSince = T0, UpdatedAt = T0, Activity = new Activity() };
+
+        Assert.Equal(new RetentionResult(3, 0, 3, 0), service.RetainResumable());
+        Assert.False(Archived(old));
+    }
+
+    [Fact]
+    public async Task A_resumed_suspended_session_is_kept_while_resuming_and_until_discovery_can_see_it()
+    {
+        Resuming? resuming = null;
+        var (service, _, old, _) = Wired(new Source(), keep: 1, headless: plain => resuming = new Resuming(plain));
+        resuming!.During = service.RetainResumable;
+
+        service.ResumeSuspended(CancellationToken.None);
+        await resuming.Done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(new RetentionResult(3, 0, 3, 0), resuming.SeenDuring);
+        Assert.Equal(new RetentionResult(3, 0, 3, 0), service.RetainResumable());
+        Assert.False(Archived(old));
+        time.Advance(TimeSpan.FromMinutes(11));
+        Assert.Equal(new RetentionResult(3, 1, 2, 0), service.RetainResumable());
+        Assert.True(Archived(old));
     }
 }

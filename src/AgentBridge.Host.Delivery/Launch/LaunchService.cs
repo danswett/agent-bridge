@@ -406,14 +406,23 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     sealed class Release(Action release) : IDisposable { public void Dispose() => release(); }
 
-    // Discovery's Held is read outside pendingGate: SessionSource takes its own lock for it.
-    bool RetentionProtects(string id) => source.Held is not null || LaunchHolds(id);
+    // Resumes handed to a keeper, until discovery has had time to see them: a resume may take no inuse lock, and Register clears the
+    // suspended marker before the runtime loads the session.
+    readonly Dictionary<string, DateTimeOffset> handedOff = new(StringComparer.OrdinalIgnoreCase);
+    static readonly TimeSpan HandOffGrace = TimeSpan.FromMinutes(10);
+
+    void HandedOff(string id) { lock (pendingGate) { handedOff[id] = options.Time.GetUtcNow(); } }
+
+    // Discovery is read outside pendingGate: SessionSource takes its own lock for it. Get finds a session resumed since the pass's snapshot.
+    bool RetentionProtects(string id) => source.Held is not null || source.Get(id) is not null || LaunchHolds(id);
 
     bool LaunchHolds(string id)
     {
         lock (pendingGate)
         {
-            return launchedOn.ContainsKey(id) || resuming.ContainsKey(id)
+            var now = options.Time.GetUtcNow();
+            foreach (var gone in handedOff.Where(x => now - x.Value > HandOffGrace).Select(x => x.Key).ToList()) { handedOff.Remove(gone); }
+            return launchedOn.ContainsKey(id) || resuming.ContainsKey(id) || handedOff.ContainsKey(id)
                 || string.Equals(creatingConsole?.SessionId, id, StringComparison.OrdinalIgnoreCase)
                 || pending.Any(p => string.Equals(p.SessionId, id, StringComparison.OrdinalIgnoreCase));
         }
@@ -426,7 +435,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         public bool Restore(string id) => inner.Restore(id);
         public bool Archive(ResumableFolder seen)
         {
-            if (service.source.Held is not null) { return false; }
+            if (service.source.Held is not null || service.source.Get(seen.Id) is not null) { return false; }
             lock (service.pendingGate) { return !service.LaunchHolds(seen.Id) && inner.Archive(seen); }
         }
     }
@@ -1499,6 +1508,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     const string HeldPrefix = "held: ";
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
     {
+        using var hold = ResumingHold(s.Session);
         var account = await CheckAccount(s.Key, ct);
         if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
@@ -1528,7 +1538,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         log($"launch {Short(s.Key)}: resuming its headless session {why}");
         string? failed = "its resume stopped";
         try { failed = await headless.ResumeAsync(start, s.Session, ct); }
-        finally { if (failed is not null) { DropCredential(s.Key, failed, provisional); } }
+        finally { if (failed is not null) { DropCredential(s.Key, failed, provisional); } else { HandedOff(s.Session); } }
         return failed;
     }
 
