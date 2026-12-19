@@ -151,7 +151,7 @@ public static class SlotLayout
                 // rewrites the kept file and starts the slot; LegacyFallback (current\) runs only if that Pin and a Repair
                 // both fail, which the host cannot tell beforehand. So current\ is not trusted; once the launcher has
                 // verified the slot again, the next check (namedApps runs per call) accepts it.
-                note?.Invoke($"In {root}, slot {mismatched} (Current) has a kept verification that does not match it, and no usable Previous; the launcher verifies it again in full before starting it and starts current\\ only if that and a repair fail, which cannot be told beforehand, so its app and current\\ are both not trusted until the slot is verified again."
+                note?.Invoke($"In {root}, slot {mismatched} (Current) has a kept verification that does not match it, and no usable Previous; the launcher verifies it again in full before starting it and starts current\\ only if that and a repair fail, which cannot be told beforehand, so no app is trusted until the slot is verified again."
                     + (refused.Count > 1 ? " " + string.Join(" ", refused.Where(r => !r.Contains("(Current)"))) : ""));
                 return [];
             }

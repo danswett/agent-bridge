@@ -287,7 +287,7 @@ public sealed class CallerGuardTests
                 Assert.Single(notes);
                 Assert.Contains("(Current)", notes[0]);
                 Assert.Contains("verifies it again in full", notes[0]);
-                Assert.Contains("not trusted", notes[0]);
+                Assert.Contains("no app is trusted", notes[0]); // the phrase the update lab (#8528) counts as a refusal
                 Assert.DoesNotContain("falls back to", notes[0]);
             }
             foreach (var damaged in new[] { "", "{}", "{not json", $$"""{"Target":{{Target("0.1.2", 'a')}},"PackageLength":10,"Files":[],"Required":[],"Extra":1}""" })
