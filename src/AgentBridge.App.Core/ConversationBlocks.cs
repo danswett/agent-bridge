@@ -29,8 +29,12 @@ public sealed class ConversationBlock(MdBlock block)
     public override string ToString() => Name;
 }
 
+public sealed record MdReplyEnd(MessageStamp Stamp) : MdBlock;
+
 public static class ConversationBlocks
 {
+    public static IReadOnlyList<MdBlock> Replies(IReadOnlyList<IReadOnlyList<MdBlock>> replies, IReadOnlyList<DateTimeOffset?> at, MessageClock clock) => [.. replies.SelectMany(r => r)];
+
     public const int NameLongest = 500;
 
     // What TextOf trims from a block's edges: plain spaces and line breaks, which HiddenText.Reveal

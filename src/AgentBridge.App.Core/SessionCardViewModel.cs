@@ -279,6 +279,7 @@ public sealed partial class SessionCardViewModel : Observable
     public string Response => !string.IsNullOrEmpty(session.Activity.ResponseId) && stored is not null
         ? (stored.RepliesFor(session.Activity.ResponseTurn ?? session.Activity.Turn) is { Length: > 0 } replies ? replies : Voice.Response ?? "")
         : Voice.Response ?? HeldReply?.Text ?? "";
+    public IReadOnlyList<(string Text, DateTimeOffset? At)> Replies => [(Response, null)];
     public bool HasResponse => Response.Length > 0;
     public bool ResponseTruncated => Voice.Response is null ? HeldReply?.Truncated == true : Voice.ResponseTruncated;
     // The main agent had a response, but the session budget left it out to make room for its
