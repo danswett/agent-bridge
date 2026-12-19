@@ -450,6 +450,19 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal((expected, Tone.Warn, current), (launch.StatusText, launch.StatusTone, launch.ShowOpen));
     }
 
+    // #8484 review: the refusal means the Resume list was stale, so the choices reload and the session drops off it.
+    [Fact]
+    public async Task A_still_headless_refusal_reloads_the_choices()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        var asked = Volatile.Read(ref optionsAsked);
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" };
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > asked, "choices reloaded");
+    }
+
     [Fact]
     public async Task A_launch_whose_response_is_lost_is_sent_again_with_the_same_request_and_starts_once()
     {

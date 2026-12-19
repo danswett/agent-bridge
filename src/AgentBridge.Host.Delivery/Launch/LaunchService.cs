@@ -3295,10 +3295,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public const string CantCheckRunning = "Can't check running sessions: ";
     // resumableIncomplete.reason when sessions were left out because ownership could not be read; the cause follows.
     public const string UnreadablePrefix = "unreadable: ";
+    // Copilot review (#8484): a suspended or unrestarted keeper leaves its ownership row, so Open is offered only for a live session.
+    public const string HeadlessUnavailableReason = "This session runs headless, but it isn't running now, so there is nothing to open.";
     LaunchResult? Owned(string id) => options.InputOwnership?.Read(id) switch
     {
         { Unreadable: { } cause } => Refused($"{CantCheckRunning}{cause}"),
-        { Owned: true } => StillHeadless(id),
+        { Owned: true } when source.Get(id) is not null => StillHeadless(id),
+        { Owned: true } => Refused(HeadlessUnavailableReason),
         _ => null,
     };
     static LaunchResult QueueTimedOut => new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" };

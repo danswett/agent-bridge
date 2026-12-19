@@ -153,13 +153,14 @@ export function readLaunchOptions(raw) {
   };
 }
 
-// session.launch's result: { outcome, reason, session, launched, trust }.
+// session.launch's result: { outcome, reason, code, session, launched, trust }.
 export function readLaunchResult(raw) {
   const r = obj(raw) ?? {};
   const l = obj(r.launched);
   return {
     outcome: readLaunchOutcome(r.outcome),
     reason: str(r.reason),
+    code: str(r.code),
     session: str(r.session),
     launched: l ? {
       agent: str(l.agent), workspace: str(l.workspace), resume: str(l.resume), cwd: str(l.cwd), worktree: l.worktree === true, permissions: str(l.permissions),

@@ -242,7 +242,10 @@ test('what a launch says matches its outcome, and a started session says where i
   assert.match(describeLaunch(done('busy', { reason: 'a session is waiting at its trust prompt' })).text, /^Not launched: a session is waiting at its trust prompt\. Try again/);
   assert.equal(describeLaunch(done('refused', { reason: 'no workspace is approved' })).text, 'Not launched: no workspace is approved.');
   // Chief S54 (Dec 18): a session still running headless, in plain words; a host from before sends the code alone, without the session.
-  assert.deepEqual(describeLaunch(done('refused', { reason: 'This session is still running headless. Open it instead.', detail: { code: 'unsupported:console-retired', session: 's1' } })),
+  // #8484 review: through the decoder, as the wire reply reaches the view, so the code survives it.
+  const headless = { outcome: 'refused', reason: 'This session is still running headless. Open it instead.', code: 'unsupported:console-retired', session: 's1' };
+  assert.equal(readLaunchResult(headless).code, 'unsupported:console-retired');
+  assert.deepEqual(describeLaunch(done('refused', { reason: headless.reason, detail: readLaunchResult(headless) })),
     { text: 'This session is still running headless. Open it instead.', tone: 'warn' });
   assert.equal(describeLaunch(done('refused', { reason: 'unsupported:console-retired' })).text, 'This session is still running headless. Open it from the list instead.');
   assert.equal(describeLaunch(done('failed', { reason: 'it exited' })).tone, 'bad');

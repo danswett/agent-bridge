@@ -871,7 +871,8 @@ public sealed partial class LaunchViewModel : Observable
         // What it offers has changed: a resumed session is no longer resumable, a worktree counts.
         // An outcome naming a folder-trust question (a busy one, say) is listed again too: whether
         // this app may answer it is the machine's listing's word, for this machine through the relay.
-        if (m == machine && shown && (outcome is "started" or "unconfirmed" || Result(d)?.Trust is not null)) { _ = RefreshAsync(); }
+        // A still-headless refusal means the Resume list offered a session it should not have.
+        if (m == machine && shown && (outcome is "started" or "unconfirmed" || Result(d)?.Trust is not null || outcome == "refused" && StillHeadless(d) is not null)) { _ = RefreshAsync(); }
     }
 
     // An outcome this app does not know may still mean a session started, so it reads as

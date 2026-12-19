@@ -1615,7 +1615,7 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         // inbox-contract §9: its keeper may still hold it; a console agent on the same transcript would be a second writer.
         // Chief S54 (Dec 18, owner P1): said in plain words, naming the session so the form can open it, and not offered under Resume.
         const string Id = "56565656-5656-4565-8565-565656565656";
-        Resumable(Id, app, "Ship the release");
+        Live(Id, 5656);
         Resumable("11111111-1111-4111-8111-111111111111", app, "Fix the flaky test");
         host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
             launcher: Launcher(Config(), inputOwnership: new OwnedByInbox(Id))).HandleAsync;
@@ -1625,6 +1625,21 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Equal(["11111111-1111-4111-8111-111111111111"], options.GetProperty("resumable").EnumerateArray().Select(r => r.GetProperty("id").GetString()));
         var refused = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
         Assert.Equal(("refused", LaunchService.StillHeadlessReason, IInputOwnership.ConsoleRetired, Id), (refused.Outcome_, refused.Reason, refused.Code, refused.Session));
+        Assert.Empty(starter.Specs);
+    }
+
+    // Copilot review (#8484): a keeper suspended or not restarted leaves its ownership row; still no console, but no Open to a session that is not there.
+    [Fact]
+    public async Task An_inbox_owned_session_with_no_live_keeper_is_refused_without_an_open_target()
+    {
+        const string Id = "58585858-5858-4585-8585-585858585858";
+        Resumable(Id, app, "Ship the release");
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
+            launcher: Launcher(Config(), inputOwnership: new OwnedByInbox(Id))).HandleAsync;
+        var ch = await OpenAsync();
+
+        var refused = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+        Assert.Equal(("refused", LaunchService.HeadlessUnavailableReason, (string?)null, (string?)null), (refused.Outcome_, refused.Reason, refused.Code, refused.Session));
         Assert.Empty(starter.Specs);
     }
 

@@ -24,8 +24,10 @@ internal sealed class InboxInputOwnership(Func<string, bool> owns, Action<string
         }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
-            if (Interlocked.Exchange(ref failing, 1) == 0) { log($"input ownership unreadable; legacy typing refused until it reads: {error.GetType().Name}"); }
-            return new(false, error.GetType().Name);
+            // HostInbox.Owns wraps a store failure; the cause is the one to name.
+            var cause = (error.InnerException ?? error).GetType().Name;
+            if (Interlocked.Exchange(ref failing, 1) == 0) { log($"input ownership unreadable; legacy typing refused until it reads: {cause}"); }
+            return new(false, cause);
         }
     }
 }

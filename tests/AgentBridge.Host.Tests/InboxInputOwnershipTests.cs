@@ -51,4 +51,13 @@ public sealed class InboxInputOwnershipTests : IDisposable
         broken = false;
         Assert.Equal((new OwnershipRead(true, null), new OwnershipRead(false, null)), (ownership.Read("s1"), ownership.Read("s2")));
     }
+
+    // #8484 review: HostInbox.Owns wraps a store failure, so the cause named is the inner one, not the wrapper.
+    [Fact]
+    public void Read_names_the_cause_a_wrapping_store_failure_carries()
+    {
+        var ownership = new InboxInputOwnership(_ => throw new InvalidOperationException("an inbox store cannot be read", new IOException("locked")), logged.Add);
+        Assert.Equal(new OwnershipRead(false, "IOException"), ownership.Read("s1"));
+        Assert.EndsWith(": IOException", Assert.Single(logged));
+    }
 }
