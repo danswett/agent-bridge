@@ -63,6 +63,9 @@ public sealed class SlotPointer(string root)
         {
             Snapshot snapshot;
             try { snapshot = Restore(held.State.Current, log); }
+            // A busy active package is not an unusable slot: the launch waits for it (SlotEntry), never starts Previous (#8570).
+            catch (Exception e) when (Damaged(e) && Busy(held.State.Current))
+            { throw new PackageMismatchException($"Slot package busy: {e.Message}"); }
             catch (Exception e) when (Damaged(e) && held.State.Previous is { } previous)
             {
                 log?.Invoke($"stable-entry fallback: active slot {held.State.Current.Slot.Version} is unusable "
@@ -184,12 +187,14 @@ public sealed class SlotPointer(string root)
     }
 
     // A package the pointer names that is there but can't be opened to read just now.
-    internal bool Busy() => Targets().Any(target =>
+    internal bool Busy() => Targets().Any(Busy);
+
+    internal bool Busy(Target target)
     {
         var package = Path.Combine(root, target.Package.Replace('/', Path.DirectorySeparatorChar));
         try { using var file = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.Read); return false; }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return e is not (FileNotFoundException or DirectoryNotFoundException); }
-    });
+    }
 
     internal static string Folder(Target target) => target.Slot.RelativePath.Replace('\\', '/').Split('/')[1];
 
@@ -452,6 +457,18 @@ public sealed class SlotPointer(string root)
             return verified;
         }
         catch (Exception e) when (Damaged(e) || e is JsonException) { return null; }
+    }
+
+    // SlotMigration.Relocate renamed a slot's package (*.nupkg to its kept name, the same digest-checked bytes), and the
+    // kept verification is bound to the whole target: it is rewritten for the new name, so the host and a lost package
+    // still find it (#8485). Only a record in the slot's own write custody is carried over; best effort.
+    internal void Rebind(Target to)
+    {
+        if (!to.Package.EndsWith(SlotMigration.Kept, StringComparison.OrdinalIgnoreCase) || Recall(to) is not null
+            || Recall(to with { Package = Path.ChangeExtension(to.Package, ".nupkg") }) is not { } verified) { return; }
+        try { SlotPreparation.NoLinks(VerifiedFileFor(to), custody: true); }
+        catch (Exception e) when (Damaged(e)) { return; }
+        Remember(to, verified.PackageLength, [.. verified.Files], verified.Required);
     }
 
     // The launch pin: the remembered result of a full Pin when there is one, otherwise a full Pin.

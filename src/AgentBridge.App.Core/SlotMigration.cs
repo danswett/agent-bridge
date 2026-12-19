@@ -130,25 +130,44 @@ public sealed class SlotMigration
         try
         {
             SlotPreparation.NoLinks(ledger);
-            SlotPointer.Target[] named;
-            try { named = [.. pointers.Targets(), .. File.Exists(ledger) ? new[] { Ledger(ledger) } : []]; }
-            catch (Exception e) when (SlotPointer.Damaged(e) || e is JsonException)
-            { log?.Invoke($"slot packages: not looked at, the pointer or ledger can't be read ({e.Message})"); return null; }
-            if (!named.Any(t => t.Package.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase)
-                && (File.Exists(At(t, ".nupkg")) || File.Exists(At(t, Kept))))) { return null; }
+            SlotPointer.Target[]? Named()
+            {
+                try { return [.. pointers.Targets(), .. File.Exists(ledger) ? new[] { Ledger(ledger) } : []]; }
+                catch (Exception e) when (SlotPointer.Damaged(e) || e is JsonException)
+                { log?.Invoke($"slot packages: not looked at, the pointer or ledger can't be read ({e.Message})"); return null; }
+            }
+            bool Exposed(SlotPointer.Target[] named) => named.Any(t => t.Package.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase)
+                && (File.Exists(At(t, ".nupkg")) || File.Exists(At(t, Kept))));
+            // A cheap first look, so a check with nothing to move takes no lock; what is moved is decided under them.
+            var named = Named();
+            if (named is null || !Exposed(named)) { return Rebind(named); }
+            checkpoint?.Invoke("looked");
             using var install = Gate(Path.Combine(root, "packages", ".velopack_lock"));
             using var writer = Gate(Path.Combine(root, ".migration.lock"));
             try { if (new UpdateTransaction(root).Read() is not null) { return Refused(Unfinished); } }
             catch (Exception e) when (e is InvalidDataException or JsonException) { return Refused(Unfinished); }
-            var moved = named.Distinct().ToDictionary(t => t, Moved);
-            pointers.Relocate(t => moved.GetValueOrDefault(t, t));
+            var locked = Named();
+            if (locked is null || !Exposed(locked)) { return Rebind(locked); }
+            var moved = locked.Distinct().ToDictionary(t => t, Moved);
+            // The pointer's writer lock is not held until the replace: a target published meanwhile is not moved, so
+            // this refuses rather than leave the sweep a package the pointer names.
+            pointers.Relocate(t => moved.TryGetValue(t, out var to) ? to
+                : t.Package.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase)
+                    ? throw new IOException("the pointer changed while its packages were moved") : t);
             checkpoint?.Invoke("pointer");
             if (File.Exists(ledger) && moved.TryGetValue(Ledger(ledger), out var origin) && origin != Ledger(ledger)) { WriteLedger(root, origin); }
             if (moved.Any(m => m.Key != m.Value)) { log?.Invoke("slot packages: moved out of the downloader's reach"); }
-            return null;
+            return Rebind(moved.Values.ToArray());
         }
         catch (Exception e) when (SlotPointer.Damaged(e) || e is JsonException)
         { return Refused($"the installed slot's package could not be put out of the downloader's reach just now ({e.Message}); the next check tries again"); }
+
+        // #8485: a slot's kept verification is bound to the package name, so it follows the move (also one a stopped run made).
+        string? Rebind(SlotPointer.Target[]? named)
+        {
+            foreach (var target in (named ?? []).Distinct()) { pointers.Rebind(target); }
+            return null;
+        }
     }
 
     static void WriteLedger(string root, SlotPointer.Target target)
