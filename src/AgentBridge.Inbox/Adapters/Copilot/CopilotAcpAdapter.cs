@@ -15,7 +15,7 @@ namespace AgentBridge.Inbox.Adapters.Copilot;
 // forms: offer elicitation forms (clientCapabilities.elicitation.form), which is what makes Copilot give its model ask_user; each
 // elicitation/create is then an open question, answered with its fields. Off, the agent has no ask_user and never sends one.
 public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = CopilotAcpAdapter.Capacity, string? resume = null, bool forms = false,
-    Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter
+    Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter, IWriteSignal
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     // Prompt errors in a row that fault the session, and how long a written prompt may show no turn content before it is stalled.
@@ -119,6 +119,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // F25 #7807: initialize and session/new (or session/load) must be answered within this, or negotiation fails with a TimeoutException
     // (its owner then ends the runtime, which fails the requests still waiting). Null: no bound, as long as the runtime runs.
     public TimeSpan? NegotiateWithin { get; init; }
+    // #7792: asked before a parked prompt's first write (never on a retry of one already admitted); false refuses it unwritten.
+    public Func<Guid, bool>? WriteStarting { get; set; }
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
         lock (gate) { negotiation ??= Bounded(NegotiateOnceAsync()); }
@@ -317,6 +319,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             ended.Remove(old); cancels.Remove(old);
         }
         Task<JsonElement> response;
+        if (WriteStarting is { } signal && !turn.Op.Admission.Task.IsCompleted && !Allowed(signal, turn.Op.Key.Id))
+        {
+            lock (gate) { writing = null; ops.Remove(turn.Op.Key.Id); }
+            turn.Op.Admission.TrySetResult(new(Outcome.Refused, Reason: IWriteSignal.NotHeld, ProvenNoEffect: true));
+            _ = PumpAsync();
+            return;
+        }
         // Built outside the gate (it may read images); `writing` holds dispatch meanwhile.
         try { response = await acp.SendRequestAsync("session/prompt", new AcpPrompt(session, Content(body, TakesImages)), AcpJson.Default.AcpPrompt, default); }
         // A partial write may have reached the agent: the op reconciles, `writing` stays set so dispatch stays blocked, and early content is discarded.
@@ -703,6 +712,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     // Under gate: the agent took the answer (its tool call moved on after the response was written).
     void Resolved(string call, Resolving r) { resolving.Remove(call); if (answers.ContainsKey(r.Op)) { answerResolved.Add(r.Op); } Emit("question-resolved", null, AnswerResolved, r.Question, r.Op); }
+    static bool Allowed(Func<Guid, bool> signal, Guid id) { try { return signal(id); } catch (Exception e) when (e is not OutOfMemoryException) { return false; } }
     static Task<AdapterResult> Done(Outcome outcome, string reason, ReceiptState? state = null) => Task.FromResult(new AdapterResult(outcome, Reason: reason, ProvenNoEffect: true, State: state));
 }
 
