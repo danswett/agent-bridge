@@ -121,12 +121,16 @@ public sealed class LaunchTests : IAsyncLifetime
     {
         Assert.False(launch.ShowHeadless);
         Assert.True(launch.Headless);
+        // ui.md 6.15 rule 4 (#7713): where it cannot apply, one line says why.
+        Assert.Equal("Headless isn't available on Test PC.", launch.HeadlessNote);
         options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
         await launch.RefreshAsync();
         ui.Post(() => launch.Agent = Pick(launch.Agents, "codex"));
         Assert.False(launch.ShowHeadless);
+        Assert.Equal("Headless isn't available for Codex.", launch.HeadlessNote);
         ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
         Assert.False(launch.ShowHeadless); // the first workspace is a new worktree
+        Assert.Equal("Headless isn't available for an isolated workspace.", launch.HeadlessNote);
         Assert.Null(launch.Settings().Headless);
 
         Assert.True(launch.ShowEffort); // a console launch into the new worktree keeps its effort
@@ -135,6 +139,8 @@ public sealed class LaunchTests : IAsyncLifetime
         launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
         ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Effort = Pick(launch.Efforts, "high"); });
         Assert.Contains(nameof(launch.ShowHeadless), changed);
+        Assert.Contains(nameof(launch.HeadlessNote), changed);
+        Assert.Equal("", launch.HeadlessNote);
         // Ticked, the effort is hidden and not sent (the headless runtime applies only the model); unticked, it is back as picked.
         Assert.False(launch.ShowEffort);
         Assert.Null(launch.Settings().Effort);
@@ -151,6 +157,7 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
         Assert.False(launch.ShowHeadless);
         Assert.Null(launch.Settings().Headless);
+        Assert.Equal("Headless isn't available for a resumed session.", launch.HeadlessNote);
     }
 
     // #7218 gpt F2: a headless session takes no agent launch scope (the host refuses one). With both host switches on, Headless (ticked by
@@ -166,9 +173,12 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.True(launch.Headless);
         Assert.False(launch.ShowMayStartAgents);
         Assert.True(launch.MayStartAgents);
+        Assert.Equal("May start agents: not with Headless.", launch.MayStartAgentsNote);
 
         ui.Post(() => launch.Headless = false);
         Assert.Contains(nameof(launch.ShowMayStartAgents), changed);
+        Assert.Contains(nameof(launch.MayStartAgentsNote), changed);
+        Assert.Equal("", launch.MayStartAgentsNote);
         Assert.True(launch.ShowMayStartAgents);
         Assert.True(launch.MayStartAgents);
 
@@ -1336,6 +1346,28 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("there", Assert.Single(remoteHost.Sent(LaunchProtocol.Launch)).GetProperty("workspace").GetString());
         Assert.Empty(localHost.Sent(LaunchProtocol.Launch));
+    }
+
+    // #7972: a machine renamed while shown names itself afresh in the Headless line, as in the title.
+    [Fact]
+    public async Task A_machine_renamed_while_shown_is_named_afresh_in_the_headless_line()
+    {
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
+        Assert.Equal("Headless isn't available on Build server.", launch.HeadlessNote);
+        var told = 0;
+        launch.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(LaunchViewModel.HeadlessNote)) { Interlocked.Increment(ref told); } };
+
+        // Renamed there: the new name comes with its next hello, once its link is back.
+        remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo("remote-id", "Lab", "linux", "0.1.0"),
+            [Capabilities.SessionsRead, Capabilities.SessionsAnswer, UsageProtocol.Capability, LaunchProtocol.Capability, TransferProtocol.Capability]));
+        link.Set(FleetState.Connected);
+        link.Set(FleetState.Connected, ("remote-id", "Lab"));
+        await Wait.UntilAsync(() => launch.Title == "Start a session on Lab", "the new name in the title");
+        Assert.True(Volatile.Read(ref told) > 0);
+        Assert.Equal("Headless isn't available on Lab.", launch.HeadlessNote);
     }
 
     [Fact]
