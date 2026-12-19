@@ -227,13 +227,13 @@ public sealed partial class LaunchViewModel : Observable
     {
         get => workspace;
         // The Headless tick hides for a new worktree, and May start agents follows it.
-        set { Pick(ref workspace, value); Raise(nameof(ShowHeadless)); RaiseHeadless(); }
+        set { Pick(ref workspace, value); RaiseShowHeadless(); }
     }
     public Choice? Profile { get => profile; set => Pick(ref profile, value); }
     public Choice? Model { get => model; set => Pick(ref model, value); }
     public Choice? Effort { get => effort; set => Pick(ref effort, value); }
     public Choice? Context { get => context; set => Pick(ref context, value); }
-    public Choice? Permissions { get => permissions; set => Pick(ref permissions, value); }
+    public Choice? Permissions { get => permissions; set { Pick(ref permissions, value); RaiseShowHeadless(); } }
 
     // Whether a quit would lose a launch being written (#7004), on this page or left for another.
     public bool HasDraft => prompt.Length > 0 || coordinatorRole.Length > 0 || fleetName.Length > 0;
@@ -271,8 +271,12 @@ public sealed partial class LaunchViewModel : Observable
     // the next launch goes as a console session unless the person ticks it again.
     public bool Headless { get => headless; set { if (Set(ref headless, value)) { RaiseHeadless(); } } }
     void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowEffort)); Raise(nameof(ShowContext)); }
-    public bool ShowHeadless => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot"
+    void RaiseShowHeadless() { Raise(nameof(ShowHeadless)); Raise(nameof(ShowHeadlessNeedsAllowAll)); RaiseHeadless(); }
+    // #8558: a headless session cannot answer permission prompts, so the host refuses a headless Ask launch; the tick shows only with Allow all.
+    bool HeadlessOffered => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot"
         && options.Workspaces.FirstOrDefault(w => w.Label == workspace?.Value)?.Isolate != true;
+    public bool ShowHeadless => HeadlessOffered && permissions?.Value == LaunchProtocol.AllowAll;
+    public bool ShowHeadlessNeedsAllowAll => HeadlessOffered && !ShowHeadless;
     public string CountText
     {
         get
@@ -676,7 +680,7 @@ public sealed partial class LaunchViewModel : Observable
         finally { filling = false; }
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowHeadlessNeedsAllowAll), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);
