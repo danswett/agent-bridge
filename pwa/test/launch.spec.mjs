@@ -463,6 +463,10 @@ test.describe('on a phone', () => {
     await expect(tick).toBeVisible();
     await expect(tick).not.toBeChecked();
     await expect(plan).toBeHidden();
+    // More options names only what differs from Codex's defaults: unticked is its default.
+    const more = page.locator('.launch-more > summary');
+    const summary = panel(page).locator('.launch-more-summary');
+    await expect(panel(page).locator('#launch-more-description')).toHaveText('');
     await tick.check();
     await expect(plan).toBeVisible();
     await expect(plan).not.toBeChecked();
@@ -480,6 +484,9 @@ test.describe('on a phone', () => {
     await field(page, 'agent').selectOption('codex');
     await expect(tick).toBeChecked();
     await plan.check();
+    await more.tap();
+    await expect(summary).toHaveText('Headless · Plan mode');
+    await more.tap();
     await field(page, 'prompt').fill('Plan it.');
     await field(page, 'permissions').selectOption({ label: 'Ask permission' });
     await launchButton(page).tap();
@@ -522,6 +529,51 @@ test.describe('on a phone', () => {
     await expect(panel(page)).toHaveAttribute('data-launch', 'started');
     const [sent] = await log(page);
     expect(sent).toMatchObject({ workspace: 'notes', headless: true });
+  });
+
+  // ui.md 6.15 rule 4 (#7713): May start agents while the machine's agent launch switch is on, ticked by default, never for Codex or
+  // with Headless ticked, ticked again after a start unless changed since; Role for a new session, cleared with the prompt it went with.
+  test('May start agents and Role go with a new session, as the machine allows', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, agentLaunch: true, headless: true }; });
+    await openPanel(page);
+    const may = field(page, 'mayStart');
+    const summary = panel(page).locator('.launch-more-summary');
+    await expect(may).toBeChecked();
+    await field(page, 'workspace').selectOption('notes');
+    await expect(may).toBeHidden();
+    await field(page, 'headless').uncheck();
+    await expect(may).toBeVisible();
+    await may.uncheck();
+    await field(page, 'role').fill('bad role');
+    await launchButton(page).tap();
+    await expect(status(page)).toContainText("'bad role' is not a coordinator role name");
+    await field(page, 'role').fill('lead');
+    await field(page, 'prompt').fill('Lead the slice.');
+    await page.locator('.launch-more > summary').tap();
+    await expect(summary).toHaveText('Headless off · May not start agents · Role lead');
+    await page.locator('.launch-more > summary').tap();
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Session started.');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ coordinatorRole: 'lead', prompt: 'Lead the slice.' });
+    expect(sent.agentScope).toBeUndefined();
+    await go(page, 'launch');
+    await expect(field(page, 'role')).toHaveValue('');
+    await field(page, 'headless').uncheck();
+    await expect(may).toBeChecked();
+    await field(page, 'agent').selectOption('codex');
+    await expect(may).toBeHidden();
+    await field(page, 'agent').selectOption('copilot');
+    await field(page, 'headless').uncheck();
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page)).at(-1)).toMatchObject({ agentScope: 'read+reply+launch' });
+    expect((await log(page)).at(-1).coordinatorRole).toBeUndefined();
+    await go(page, 'launch');
+    await field(page, 'resume').selectOption(RESUMABLE);
+    await expect(field(page, 'role')).toBeHidden();
+    await expect(may).toBeHidden();
   });
 
   test('a refusal naming a model no longer offered says so and focuses Model, in More options opened for it (#7712)', async ({ page }) => {
