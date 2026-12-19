@@ -1378,6 +1378,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: resuming suspended sessions stopped: {e.GetType().Name}"); }
     }
 
+    // #8439, a keeper refreshed to this host's release: its one suspended launch is resumed now, exactly as after an app update. Null once
+    // its keeper loaded the session; otherwise why not. The launcher keeps a refresh's failed resume suspended, for the refresh to try again.
+    public async Task<string?> ResumeRefreshedAsync(Guid key, CancellationToken ct) =>
+        options.Headless is not { } headless ? "headless launch is not composed on this host"
+        : headless.SuspendedLaunch(key) is not { } suspended ? "its launch is not suspended, or its settings were not kept"
+        : await ResumeOneAsync(headless, suspended, "under a keeper of this host's release", ct);
+
     // The HA reply address a launched agent is given, when that path is on.
     Uri? ReplyUrl() => options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null;
 

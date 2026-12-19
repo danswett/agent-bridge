@@ -29,6 +29,8 @@ public interface IHeadlessLauncher
 
     // After an app update (inbox-contract §7.6): the launches whose keepers it suspended, with what each was spawned with.
     IReadOnlyList<HeadlessSuspended> Suspended() => [];
+    // One suspended launch with what it was spawned with, or null; it gives up nothing (#8439: a refresh resumes its own launch only).
+    HeadlessSuspended? SuspendedLaunch(Guid key) => null;
     // Spawns a keeper that loads the suspended session (start: its settled spawn, the account and credential made again, never persisted).
     // Null once the keeper named the session again; otherwise why not, and the launch was given up (GiveUpResume).
     Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) => Task.FromResult<string?>("unsupported");

@@ -186,6 +186,23 @@ public sealed partial class InboxStore
         return ((string?)null, (IReadOnlyList<Guid>)[.. named.Select(k => k.Request)]);
     });
 
+    // #8439, a keeper refreshed at an idle moment: suspended only if, in this one transaction, its session has no turn in flight (InFlight)
+    // and no mail still to hand to it (queued or a cancel requested, unclaimed, and not set aside for good as held or unsupported). So
+    // nothing is in a keeper's hands when it is ended for a refresh, and from here no claim is made for the session (Transition): what
+    // arrives waits, queued, for the keeper that resumes it. False: not suspended, nothing changed.
+    public bool SuspendQuiet(Guid requestId, string keeper) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Launch(requestId) is not { Registered: true, Session: { } session } row || row.Keeper != keeper || InFlight(session)
+            || Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND r.state IN ($1, $2) AND r.reconciling = 0" +
+                " AND (r.reason IS NULL OR (r.reason NOT LIKE $3 AND r.reason NOT LIKE 'unsupported:%'))", session, (int)Contract.ReceiptState.Queued,
+                (int)Contract.ReceiptState.CancelRequested, Host.InboxHost.Held + "%") > 0) { return false; }
+        Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", requestId, $"{LaunchRow.SuspendedMark} {session}", Guid.NewGuid(),
+            $"{keeper} {session}");
+        Commit();
+        return true;
+    });
+
     bool InFlight(string session) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
         " (r.state IN ($1, $2, $3) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))", session, (int)Contract.ReceiptState.ProviderAdmitted,
         (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching) > 0;

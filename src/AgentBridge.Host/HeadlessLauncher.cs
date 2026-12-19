@@ -431,6 +431,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (Launch() is not { } headless) { return Failed("no inbox store is open"); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = session };
         if (!pending.TryAdd(start.Key, waiting)) { return Failed("its launch is already starting"); }
+        // #8439: a refresh's resume is tried again after one that was given up; that give-up must not refuse this keeper's session later.
+        abandoned.TryRemove(start.Key, out _);
         var nonce = Guid.NewGuid();
         bool started;
         try { started = await headless.ResumeAsync(start.Key, nonce, ct); }
@@ -481,6 +483,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         try
         {
+            UpdateStopping = true;
             // Whatever an earlier stop kept is this stop's to replace: with no keeper now, none is left for the next host to say.
             UpdateTurns.Write(root, [], log);
             if (Existing() is not { } current) { return new([], true); }
@@ -569,11 +572,57 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     }
     // How long the new host gives the keepers that were in a turn to register again before it says which did.
     public TimeSpan CameBackWithin { get; init; } = TimeSpan.FromMinutes(2);
+    // #8439, a keeper refreshed to this host's release (KeeperRefresh decides when): its one keeper is suspended and asked to end, as an
+    // update's stop does for a keeper that runs from the installation, and its session is resumed under a new keeper by the same path.
+    // quiet: only if nothing is in its hands by the store's own reading, in the transaction that suspends it (InboxStore.SuspendQuiet);
+    // otherwise over its turn, the turn's receipt left as it is. Null: not suspended (it was not quiet, or its row is another's now).
+    public async Task<KeeperProcess?> SuspendForRefreshAsync(Guid request, string keeper, bool quiet)
+    {
+        if (Existing() is not { } current || Process(keeper) is not { } process) { return null; }
+        // Marked first: from the suspension on, a resume of this launch that fails is the refresh's to try again (GiveUpResume).
+        refreshing[request] = 0;
+        if (!(quiet ? current.SuspendQuiet(request, keeper) : current.SuspendAll([(request, keeper)], overTurns: true).Suspended.Count == 1))
+        {
+            refreshing.TryRemove(request, out _);
+            return null;
+        }
+        // Not reached, it is asked again (KeeperRefresh); its session is resumed only after it has exited.
+        await AskToEndAsync(request);
+        return process;
+    }
+
+    readonly ConcurrentDictionary<Guid, byte> refreshing = new();
+    public void Refreshed(Guid request) => refreshing.TryRemove(request, out _);
+    // Whether the launch still waits for a keeper to resume it; false once it was resumed, ended or given up some other way.
+    public bool AwaitsResume(Guid request) => Existing()?.Launch(request) is { Suspended: true };
+    public bool Resumable(Guid request, string session) => ReadSpawn(request, session) is not null;
+    // Not known to have exited is still running: nothing is resumed beside a keeper that may hold its session's drain and runtime.
+    public bool Running(KeeperProcess keeper) => alive?.Invoke(keeper) != false;
+    // keeper.end again, for a keeper that has not exited: it is never ended by its pid for a refresh (KeeperRefresh says why).
+    public async Task<bool> AskToEndAsync(Guid request)
+    {
+        using var bound = new CancellationTokenSource(EndSend);
+        try { return await Channels.EndAsync(request, bound.Token); }
+        catch (OperationCanceledException) { return false; }
+    }
+    // One suspended launch with its spawn settings, or null; unlike Suspended, it gives up nothing.
+    public HeadlessSuspended? SuspendedLaunch(Guid request) => Existing()?.Launch(request) is { Suspended: true, Session: { } session } ? ReadSpawn(request, session) : null;
+    // An update's stop is under way (cleared if it is given back): nothing is refreshed then, since a suspended row is the next host's.
+    public bool UpdateStopping { get; private set; }
+
+    // A refresh's resume that failed is never marked failed: the row goes back to suspended, at a new nonce, so a keeper that registered
+    // for it and did not load the session can name nothing, and its settings stay for the next try.
+    void Resuspend(Guid key)
+    {
+        try { if (Existing() is { } current && current.Launch(key) is { Registered: true, Keeper: { } late }) { current.Suspend(key, late); } }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {key.ToString("D")[..8]}: its row could not be put back to suspended ({e.GetType().Name})"); }
+    }
+
     // After an update's restart: the sessions that had a turn running across it, or whose keeper is gone, and what became of each keeper.
     public Action<IReadOnlyList<(UpdateTurn Turn, KeeperFate Fate, string What)>>? TurnsAcrossUpdate { get; set; }
 
     // An update's stop given back: the host keeps running, so there is nothing for a next host to say.
-    public void UpdateAbandoned() => UpdateTurns.Take(root, log);
+    public void UpdateAbandoned() { UpdateStopping = false; UpdateTurns.Take(root, log); }
 
     // The new host, once its pipe serves: what the last one kept of the turns it restarted over is read once and said. A keeper still
     // alive reconnects within its backoff (30 s at most); one that has not by CameBackWithin is said so, its turn's outcome unknown: its
@@ -627,6 +676,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // registered meanwhile is ended. Another state having won (resumed, given up) changes nothing.
     void GiveUpResume(Guid key, string session, string reason, Guid? nonce)
     {
+        // #8439: "tried, give up" is never remembered for a refresh; KeeperRefresh says the failure and tries again.
+        if (refreshing.ContainsKey(key)) { Resuspend(key); return; }
         bool marked;
         try
         {

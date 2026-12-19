@@ -74,6 +74,12 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     public (KeeperTurn Turn, DateTimeOffset At)? TurnOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
 
+    // #8439: whether a launch's keeper has a turn open by its own report over its present connection. Null until it has reported there:
+    // nothing is known, and silence is never taken for idle. Unlike TurnOf, a report grown stale still stands: a keeper that stopped
+    // reporting a turn has not said the turn ended.
+    public bool? InTurn(Guid request) => Heard(request) ? turns.ContainsKey(request) : null;
+    public KeeperTurn? Reported(Guid request) => turns.TryGetValue(request, out var report) ? report.Turn : null;
+
     // StopOptions.InboxEnd: true once the keeper was asked to end its runtime.
     public Task<bool> EndAsync(string session, CancellationToken ct) => SendAsync(session, KeeperServe.End, ct);
 
