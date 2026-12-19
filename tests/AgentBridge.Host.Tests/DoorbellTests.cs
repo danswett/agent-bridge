@@ -103,6 +103,32 @@ public sealed class DoorbellTests : IDisposable
         Assert.Single(journal.Rings(S)); Assert.Single(composer.Typed);
     }
 
+    // #6669 slice 1: a console too narrow for the pointer journals "accepted, not rung" once per range, across a restart too;
+    // a later ring covering the mail closes it.
+    [Fact]
+    public void A_width_refusal_journals_unrung_once_per_range_and_a_covering_ring_closes_it()
+    {
+        int Unrung() => lines.Count(l => JsonSerializer.Deserialize<DeliveryJournalRecord>(l, ProtocolJson.Options)!.State == "unrung");
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var first = Item(); store.Accept(first, "agent", "normal");
+        composer.WidthFits = false;
+        Assert.Equal("doorbell-width", ringer.Ring(target, 1)); Assert.Equal("doorbell-width", ringer.Ring(target, 2));
+        Assert.Equal(1, Unrung()); Assert.True(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        store.Accept(Item(), "agent", "normal");
+        Assert.Equal("doorbell-width", ringer.Ring(target, 3)); Assert.Equal(2, Unrung());
+        using (var replayed = Journal(lines))
+        {
+            var (_, again) = Open(replayed);
+            Assert.True(replayed.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+            Assert.Equal("doorbell-width", again.Ring(target, 4)); Assert.Equal(2, Unrung()); Assert.False(replayed.MailboxDamaged);
+        }
+        composer.WidthFits = true;
+        Assert.Equal("rung", ringer.Ring(target, 5));
+        Assert.False(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        using var reopened = Journal(lines);
+        Assert.False(reopened.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+    }
+
     [Fact]
     public void The_formatter_types_ids_only_within_150_characters_and_refuses_anything_it_cannot_parse_back()
     {

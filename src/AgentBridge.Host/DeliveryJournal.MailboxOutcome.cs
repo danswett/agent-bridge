@@ -4,7 +4,7 @@ namespace AgentBridge.Host;
 
 // Older is what a client that predates the mailbox sees (design section 3): read maps to delivered,
 // expired, purged and accountChanged to deliveryDropped, targetEnded to its existing targetEnded.
-internal sealed record MailboxSenderOutcome(string Request, string Outcome, string Older, DateTimeOffset At);
+internal sealed record MailboxSenderOutcome(string Request, string Outcome, string Older, DateTimeOffset At, bool Unrung = false);
 
 public sealed partial class DeliveryJournal
 {
