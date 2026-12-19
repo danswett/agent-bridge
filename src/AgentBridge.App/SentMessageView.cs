@@ -303,9 +303,8 @@ public sealed partial class SentMessageView : StackPanel
             button.Click += async (_, _) =>
             {
                 var before = pictures.Count;
-                button.IsEnabled = false;
-                // A click while an earlier open waits is ignored; that open enlarges (#8693).
-                if (!await tile.OpenAsync(() => pictures.Count)) { return; }
+                // A click while an earlier open waits is refused before this box is disabled; that open enlarges (#8693, #8718).
+                if (!await tile.ClickAsync(() => pictures.Count, enabled => button.IsEnabled = enabled)) { return; }
                 if (version != generation) { return; }
                 if (pictures.Count == 0)
                 {

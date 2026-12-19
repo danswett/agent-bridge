@@ -49,6 +49,38 @@ public sealed class SentMoreTileTests
         Assert.True(await tile.OpenAsync(() => 1));
     }
 
+    // #8718: a click on another box while +N waits is refused before that box is touched, so it stays enabled;
+    // the waiting +N stays disabled until its own open settles.
+    [Fact]
+    public async Task A_click_on_another_box_while_the_tile_waits_is_refused_without_disabling_it()
+    {
+        var fourth = new TaskCompletionSource();
+        var tile = new SentMoreTile([() => fourth.Task]);
+        var more = true;
+        var box = true;
+
+        var opening = tile.ClickAsync(() => 0, enabled => more = enabled);
+        Assert.False(more);
+        var refused = tile.ClickAsync(() => 1, enabled => box = enabled);
+        Assert.True(refused.IsCompleted);
+        Assert.False(await refused);
+        Assert.True(box);
+        Assert.False(more);
+        fourth.SetResult();
+        Assert.True(await opening);
+    }
+
+    // #8718: an admitted click disables its own box while it waits, and the open goes ahead.
+    [Fact]
+    public async Task An_admitted_click_disables_its_box_and_opens()
+    {
+        var changes = new List<bool>();
+        var tile = new SentMoreTile([]);
+
+        Assert.True(await tile.ClickAsync(() => 1, changes.Add));
+        Assert.Equal([false], changes);
+    }
+
     [Fact]
     public void With_an_image_shown_the_tile_starts_the_rest_without_waiting()
     {
