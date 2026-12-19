@@ -20,9 +20,12 @@ public sealed class TypedSendMarksTests : IDisposable
 
     public void Dispose() => Directory.Delete(folder, recursive: true);
 
-    TypedSendMarks Marks(Action? writing = null, string? at = null) => new(at ?? folder, () => owns,
+    Func<bool>? ownsBy;
+    Action? logging;
+
+    TypedSendMarks Marks(Action? writing = null, string? at = null) => new(at ?? folder, ownsBy ?? (() => owns),
         pid => pid == 7 ? ["1a2b3c4d-0000-seven"] : pid == 9 ? Enumerable.Range(0, 9).Select(i => $"s{i}") : throw new InvalidOperationException("unknown"),
-        time, m => { lock (logged) { logged.Add(m); } }) { Writing = writing };
+        time, m => { logging?.Invoke(); lock (logged) { logged.Add(m); } }) { Writing = writing };
 
     static KeyPlan Keys() => new([]);
 
@@ -147,10 +150,63 @@ public sealed class TypedSendMarksTests : IDisposable
         Assert.Equal(fault == "sessions-unreadable" ? 0 : 1, logged.Count(m => m.Contains("typed all the same")));
     }
 
-    [Fact]
-    public async Task Marks_that_cannot_be_read_are_said_to_be_unknown_and_removed()
+    // Copilot on #8508: the switch file's read is bounded too, and so is the log that says the mark was late.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_switch_file_or_a_log_that_hangs_never_holds_the_send(bool logHangs)
     {
-        File.WriteAllText(Mark, "{\"sends\":[{\"pid\":");
+        using var release = new ManualResetEventSlim();
+        var held = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        ownsBy = () => { held.TrySetResult(); release.Wait(); return true; };
+        if (logHangs) { logging = release.Wait; }
+        var marks = Marks();
+        var sending = Task.Run(() => marks.Over(new Typist(() => Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed")))).InjectAsync(7, Keys()));
+        await held.Task.WaitAsync(Patience);
+        time.Advance(TypedSendMarks.WriteWithin);
+        Assert.Equal(InjectionStatus.Typed, (await sending.WaitAsync(Patience)).Status);
+        release.Set();
+        await Gone(marks); // the mark that landed late is taken out as well
+    }
+
+    // Copilot on #8508: a write that hangs holds back the latest snapshot only, not one write per change.
+    [Fact]
+    public async Task Writes_queued_behind_a_hung_one_are_coalesced()
+    {
+        using var release = new ManualResetEventSlim();
+        var writes = 0;
+        var marks = Marks(writing: () => { if (Interlocked.Increment(ref writes) == 1) { release.Wait(); } });
+        var typist = marks.Over(new Typist(() => Task.FromResult(new InjectionResult(InjectionStatus.Typed, "typed"))));
+
+        for (var i = 0; i < 10; i++)
+        {
+            var sending = typist.InjectAsync(7, Keys());
+            for (var spin = 0; !sending.IsCompleted && spin < 100; spin++) { time.Advance(TypedSendMarks.WriteWithin); await Task.Delay(10); }
+        }
+        release.Set();
+        await Gone(marks);
+        Assert.InRange(writes, 2, 4);
+    }
+
+    // Copilot on #8508: a worker whose exit is not yet known may still be typing, so its mark stays until it has gone.
+    [Fact]
+    public async Task A_failed_send_keeps_its_mark_until_its_worker_has_exited()
+    {
+        var exited = new TaskCompletionSource();
+        var marks = Marks();
+        await Assert.ThrowsAsync<InjectorWorkerException>(() => marks.Over(new Typist(() => throw new InjectorWorkerException(new IOException("w"), exited.Task))).InjectAsync(7, Keys()));
+        await Settled(marks);
+        Assert.True(File.Exists(Mark));
+        exited.SetResult();
+        await Gone(marks);
+    }
+
+    [Theory]
+    [InlineData("{\"sends\":[{\"pid\":")]
+    [InlineData("{\"sends\":[{\"pid\":7,\"sessions\":[],\"at\":\"not a time\"}]}")]
+    public async Task Marks_that_cannot_be_read_are_said_to_be_unknown_and_removed(string text)
+    {
+        File.WriteAllText(Mark, text);
 
         Assert.Empty(await Marks().Previous());
 
@@ -178,6 +234,13 @@ public sealed class TypedSendMarksTests : IDisposable
     {
         await marks.Previous();
         await marks.Written.WaitAsync(Patience);
+    }
+
+    async Task Gone(TypedSendMarks marks) // a late mark, or one kept for its worker, goes after the send answered
+    {
+        await Settled(marks);
+        for (var i = 0; i < 300 && File.Exists(Mark); i++) { await Task.Delay(10); await Settled(marks); }
+        Assert.False(File.Exists(Mark));
     }
 
     sealed class Typist(Func<Task<InjectionResult>> type) : IConsoleInjector
