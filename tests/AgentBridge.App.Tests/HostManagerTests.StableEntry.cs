@@ -74,28 +74,23 @@ public sealed partial class HostManagerTests
         Assert.Equal(Path.Combine(root, "agent-bridge-hostw.exe"), Assert.Single(processes.Started).Path);
     }
 
-    // Only a person turns slots off, and never during an update: refused, nothing changes and no host is touched.
+    // Only a person turns slots off, and never during an install: refused, nothing changes and no host is touched.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
     [Trait("Category", "Network")]
-    public async Task Turning_slots_off_is_refused_for_an_agent_and_during_an_update(bool updating)
+    public async Task Turning_slots_off_is_refused_for_an_agent_and_during_an_install(bool installing)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var root = Path.Combine(app, "install");
         var m = ActivatedInstall(root);
-        if (updating) { File.WriteAllText(Path.Combine(root, "update-txn.json"), "{}"); }
         host.Start();
+        Directory.CreateDirectory(Path.Combine(root, "packages"));
+        // An install holding the lock: a slot being published, or a native install.
+        using var install = installing
+            ? new FileStream(Path.Combine(root, "packages", ".velopack_lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) : null;
 
-        await Assert.ThrowsAsync<HostRefusedException>(() => m.DeactivateSlotsAsync(() => updating ? null : "agent session"));
-        // An install holding the lock (a slot being published, or a native install) refuses it as well.
-        if (updating)
-        {
-            File.Delete(Path.Combine(root, "update-txn.json"));
-            Directory.CreateDirectory(Path.Combine(root, "packages"));
-            using var install = new FileStream(Path.Combine(root, "packages", ".velopack_lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
-            await Assert.ThrowsAsync<HostRefusedException>(() => m.DeactivateSlotsAsync(() => null));
-        }
+        await Assert.ThrowsAsync<HostRefusedException>(() => m.DeactivateSlotsAsync(() => installing ? null : "agent session"));
 
         Assert.True(SlotActivation.IsOn(root));
         Assert.True(File.Exists(Path.Combine(root, "active-slot.json")));
@@ -125,18 +120,16 @@ public sealed partial class HostManagerTests
         Assert.Contains(logs, l => l.StartsWith("slots turned on", StringComparison.Ordinal));
     }
 
-    // Only a person turns slots on, and never during an install or a recorded update: refused, and nothing is written.
+    // Only a person turns slots on, and never during an install: refused, and nothing is written.
     [Theory]
     [InlineData("agent")]
-    [InlineData("update")]
     [InlineData("install")]
     [Trait("Category", "Network")]
-    public async Task Turning_slots_on_is_refused_for_an_agent_and_during_an_update_or_install(string why)
+    public async Task Turning_slots_on_is_refused_for_an_agent_and_during_an_install(string why)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var root = Path.Combine(app, "install");
         var m = RootInstall(root, rootLauncher: false, activated: false, []);
-        if (why == "update") { File.WriteAllText(Path.Combine(root, "update-txn.json"), "{}"); }
         Directory.CreateDirectory(Path.Combine(root, "packages"));
         using var install = why == "install"
             ? new FileStream(Path.Combine(root, "packages", ".velopack_lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None) : null;
@@ -146,6 +139,33 @@ public sealed partial class HostManagerTests
         Assert.False(SlotActivation.IsOn(root));
         Assert.False(File.Exists(Path.Combine(root, SlotActivation.FileName)));
     }
+
+    // #8406: nothing writes update-txn.json, so one left on disk must not hold the switch. Before, a readable one refused
+    // both directions as "an update is under way" and an unreadable one as "the update record cannot be read", for good.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "Network")]
+    public async Task A_leftover_update_record_does_not_refuse_turning_slots_on_or_off(bool readable)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(app, "install");
+        var m = ActivatedInstall(root);
+        LeftoverUpdateRecord.Write(root, readable);
+        host.Start();
+        processes.OnStart = () => host.Start();
+
+        var (restarted, notRestarted) = await m.DeactivateSlotsAsync(() => null);
+
+        Assert.Equal((1, 0), (restarted, notRestarted.Count));
+        Assert.False(SlotActivation.IsOn(root));
+        Assert.False(File.Exists(Path.Combine(root, "active-slot.json")));
+
+        await m.ActivateSlotsAsync(() => null);
+
+        Assert.True(SlotActivation.IsOn(root));
+    }
+
     HostManager ActivatedInstall(string root)
     {
         var m = RootInstall(root, rootLauncher: true, activated: false, []);

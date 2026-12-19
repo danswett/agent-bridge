@@ -336,7 +336,8 @@ public sealed partial class HostManager
     }
 
     // Resolves the install root (beside current or slots\<version>) and, holding its install lock (as SlotMigration.Activate
-    // and the native installs hold it, so no slot is published meanwhile) with no update recorded, sets the activation.
+    // and the native installs hold it, so no slot is published meanwhile), sets the activation. update-txn.json is not
+    // read (#8406): nothing writes it, so a leftover one refused the switch with nothing able to clear it.
     void SwitchSlots(bool on, Func<string?>? guard, Action<string> after)
     {
         var verb = on ? "on" : "off";
@@ -351,10 +352,6 @@ public sealed partial class HostManager
         catch (IOException e) { throw new HostRefusedException($"an install is under way; turn slots {verb} once it is done ({e.Message})"); }
         using (held)
         {
-            // A record that cannot be read is an update in an unknown state: refused as one under way.
-            try { if (new UpdateTransaction(root).Read() is not null) { throw new HostRefusedException($"an update is under way; turn slots {verb} once it is done"); } }
-            catch (Exception e) when (e is InvalidDataException or System.Text.Json.JsonException)
-            { throw new HostRefusedException($"the update record cannot be read, so an update may be under way ({e.Message})"); }
             if (SlotActivation.Set(root, on, guard) is { } refused) { throw new HostRefusedException($"slots are turned {verb} only by a person ({refused})"); }
             after(root);
         }

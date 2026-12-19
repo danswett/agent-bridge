@@ -95,7 +95,7 @@ CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
   holds the setting's one reader) in both of `HostUpdates`' apply paths.
 - **C6** the activation setting itself.
 - **Turning it off** (#7820) is `HostManager.DeactivateSlotsAsync`, behind the same person-only
-  guard as turning it on, and refused while an update transaction is recorded or unreadable. It
+  guard as turning it on, and refused while an install holds the lock. It
   turns the setting off first, so no slot install begins; removes the pointer as the recovery's
   legacy rollback does (`SlotPointer.RestoreLegacy`, its generation kept as the high-water mark);
   and restarts each profile's running host through the root alias, which now resolves `current\`.
@@ -106,8 +106,8 @@ CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
 - **Turning it on** is `HostManager.ActivateSlotsAsync`, behind the same person-only guard, and
   Settings' "Install updates beside running sessions" switch calls it (off, the switch calls
   `DeactivateSlotsAsync` and reports a host it could not restart; it does not restart the app
-  itself). It holds the install lock and is refused while an install is under way or an update
-  transaction is recorded or unreadable. It restarts nothing: the next update installs into a
+  itself). It holds the install lock and is refused while an install is under way. It restarts
+  nothing: the next update installs into a
   slot beside the running hosts, keepers and headless sessions, which keep running and move at
   their next start. Set again while on, it stays on. A legacy install refused because another
   process runs from the installation says to turn it on.
@@ -315,7 +315,7 @@ current updater" with one button, **Update startup files**, over a ready release
 did not install (an interrupted press keeps updates refusing, so nothing may hide it); nothing
 re-bootstraps on a restart. The press (`SlotMigration.Rebootstrap`)
 proves, in order, or refuses naming the one action: a person, not an agent; no update installing
-(`.velopack_lock`) or migrating (`.migration.lock`); no update transaction recorded or unreadable; no
+(`.velopack_lock`) or migrating (`.migration.lock`); no
 slot launcher holding `.startup.lock` (each holds it shared from before its host starts until it ends, and
 the press holds it alone through the swap, so no host starts unseen; a launcher waits up to a minute); no
 state-holding host or launcher of this installation (`PackageProcesses.StateHolder`, the verbs of #7994;
@@ -368,7 +368,7 @@ from legacy, whose fallback is `current`), and the bootstrap ledger's slot, whic
 pins, and every slot an agent's MCP config still names: Claude's and Codex's entries are written only
 at setup, so each serve start writes the slots its profile's Copilot, Claude and Codex configs name to
 `slots\.pins\<profile hash>.txt` (`SlotPins.Pin`). It is skipped when slots are off, `packages\.velopack_lock` or `.migration.lock` is
-busy, an update is recorded or its record is unreadable, the pointer or ledger is missing or
+busy, the pointer or ledger is missing or
 unreadable, or no host has written pins yet. Under both locks, only direct children of `slots` named `<version>-<sha256>`
 that are not links are candidates; each is first moved aside to `.pruning-<guid>`, so nothing can start
 from it, then retired (renamed to `.retired-<guid>`) only once every `.exe` and `.dll` in it opens for
