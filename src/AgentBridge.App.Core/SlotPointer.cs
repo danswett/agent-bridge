@@ -140,6 +140,9 @@ public sealed class SlotPointer(string root)
         { throw new InvalidDataException("Slot receipt differs from the verified package."); }
     }
 
+    // AgentBridge.Local's SlotLayout.PointerShape is an aligned copy of what this accepts (installed hosts read the pointer
+    // with it, #8485): a change to either must be made to both. The shape is frozen for hosts in the field; new state goes
+    // in a new file.
     StateLease? LoadState()
     {
         NoLinks(Pointer);

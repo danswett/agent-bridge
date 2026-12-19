@@ -1069,9 +1069,12 @@ async Task<int> ServeAsync(HostHandover handover)
     // Who is on the other end of the pipe: the app beside this host, or something inside an
     // agent session, which may not manage it (§6.3 invariant 13).
     var inspector = new SystemProcessInspector();
+    // Why a slot's app is not trusted (#8485), logged once per distinct reason rather than on every connection.
+    var slotNotes = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>();
     var callers = new CallerGuard(() => KnownAgents.Of(source, launcher, inspector), OperatingSystem.IsWindows() ? Path.Combine(AppContext.BaseDirectory, CallerGuard.AppExecutable) : null,
         hostImage: OperatingSystem.IsWindows() ? Environment.ProcessPath : null,
-        activeApp: OperatingSystem.IsWindows() ? () => SlotLayout.ActiveEntry(AppContext.BaseDirectory, CallerGuard.AppExecutable) : null);
+        namedApps: OperatingSystem.IsWindows() ? () => SlotLayout.NamedEntries(AppContext.BaseDirectory, CallerGuard.AppExecutable,
+            note => { if (slotNotes.Count < 64 && slotNotes.TryAdd(note, 0)) { Log(note); } }) : null);
     // On a machine migrated from agent-ha-bridge, the hooks hand their events to this host
     // (docs/host-hooks.md). Its notices are there for the Home Assistant connector to subscribe to.
     // Migrated agents run a copy of the hook beside this host; an app update brings a new one.

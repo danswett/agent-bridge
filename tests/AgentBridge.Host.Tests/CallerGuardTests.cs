@@ -176,18 +176,281 @@ public sealed class CallerGuardTests
     }
 
     [Fact]
-    public void After_a_slot_switch_the_app_of_the_active_slot_is_the_app_and_others_are_not()
+    public void In_an_installation_only_the_named_apps_are_the_app_and_outside_one_the_app_beside_the_host_is()
     {
         const string Slot = @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.2-ab\AgentBridge.exe";
-        string? active = Slot;
-        var guard = new CallerGuard(() => [], App, activeApp: () => active);
+        const string Previous = @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.1-cd\AgentBridge.exe";
+        IReadOnlyList<string>? named = [Slot, Previous];
+        var guard = new CallerGuard(() => [], App, namedApps: () => named);
         PeerProcess[] desktop = [P(4, @"C:\Windows\explorer.exe")];
 
         Assert.Equal(CallerKind.App, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
-        Assert.Equal(CallerKind.App, guard.Classify([P(10, App, 5), .. desktop]).Kind);
-        Assert.Equal(CallerKind.Other, guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.1-cd\AgentBridge.exe", 5), .. desktop]).Kind);
-        active = null;
+        Assert.Equal(CallerKind.App, guard.Classify([P(10, Previous, 5), .. desktop]).Kind);
+        // The folder beside the host is no app's once it is not named.
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, App, 5), .. desktop]).Kind);
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.0-ef\AgentBridge.exe", 5), .. desktop]).Kind);
+        // An agent above any app is still an agent's, from every folder.
+        foreach (var image in new[] { Slot, Previous, App, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.0-ef\AgentBridge.exe" })
+        { Assert.Equal(CallerKind.Agent, guard.Classify([P(10, image, 5), P(9, @"C:\tools\copilot.exe", 3), .. desktop]).Kind); }
+        // A lookalike of a named folder is not it, and is refused with the text released apps match on.
+        var lookalike = guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.2-ab-evil\AgentBridge.exe", 5), .. desktop]);
+        Assert.Equal(CallerKind.Other, lookalike.Kind);
+        Assert.EndsWith($"which is not the {Product.App} beside this host", lookalike.Description);
+        named = [];
         Assert.Equal(CallerKind.Other, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
+        named = null;
+        Assert.Equal(CallerKind.App, guard.Classify([P(10, App, 5), .. desktop]).Kind);
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
+    }
+
+    // A slot as SlotPreparation names it and SlotPointer points at and verifies it.
+    static string Hex(char c) => new(c, 64);
+    static string Target(string version, char hex) =>
+        $$"""{"Slot":{"RelativePath":"slots\\{{version}}-{{Hex(hex)}}","Version":"{{version}}","Digest":{"Algorithm":"SHA256","Hex":"{{Hex(hex).ToUpperInvariant()}}"},"ManifestIdentity":"m"},"Package":"packages/p.nupkg"}""";
+    static string Install(string root, string version, char hex)
+    {
+        var app = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "slots", $"{version}-{Hex(hex)}")).FullName, CallerGuard.AppExecutable);
+        File.WriteAllText(app, "app");
+        return app;
+    }
+    static void Verify(string root, string version, char hex, string? target = null, string entry = CallerGuard.AppExecutable, long length = 3) =>
+        File.WriteAllText(Path.Combine(root, "slots", $"{version}-{Hex(hex)}.verified.json"),
+            $$"""{"Target":{{target ?? Target(version, hex)}},"PackageLength":10,"Files":[{"Name":"{{entry}}","Length":{{length}},"Sha256":"{{Hex('C')}}"}],"Required":[]}""");
+    static void Point(string root, string current, string? previous, string generation = "1") =>
+        File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{current}},"Previous":{{previous ?? "null"}},"Generation":{{generation}}}""");
+
+    // The path a running image is reported under (QueryFullProcessImageNameW): links, subst and short names resolved.
+    static string Final(string file)
+    {
+        if (!OperatingSystem.IsWindows()) { return file; }
+        using var handle = File.OpenHandle(file);
+        var buffer = new char[32768];
+        var length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, 0);
+        Assert.InRange(length, 1u, 32767u);
+        var path = new string(buffer, 0, (int)length);
+        return path.StartsWith(@"\\?\UNC\", StringComparison.Ordinal) ? @"\\" + path[8..] : path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path[4..] : path;
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern uint GetFinalPathNameByHandleW(Microsoft.Win32.SafeHandles.SafeFileHandle file, [System.Runtime.InteropServices.Out] char[] path, uint length, uint flags);
+
+    static string[] Named(string payload, List<string>? notes = null) =>
+        [.. (SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable, notes is null ? null : notes.Add) ?? throw new Xunit.Sdk.XunitException("not an installation")).Select(Final)];
+
+    [Fact]
+    public void The_named_entries_are_the_pointer_s_current_and_verified_previous_or_what_the_launcher_falls_back_to()
+    {
+        var root = Directory.CreateTempSubdirectory("ab-slot-").FullName;
+        try
+        {
+            var current = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "current")).FullName, CallerGuard.AppExecutable);
+            File.WriteAllText(current, "app");
+            var a = Install(root, "0.1.2", 'a');
+            var b = Install(root, "0.1.1", 'b');
+            var payload = Path.GetDirectoryName(current)!;
+
+            // Not an installation without Update.exe: the caller keeps the app beside the host.
+            Assert.Null(SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable));
+            File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+            Assert.Null(SlotLayout.NamedEntries(root, CallerGuard.AppExecutable));
+            // No pointer: current\ alone.
+            Assert.Equal([Final(current)], Named(payload));
+            // A pointer: Current even without a kept verification (Ruling A), Previous only once verified, never current\.
+            Point(root, Target("0.1.2", 'a'), Target("0.1.1", 'b'));
+            var notes = new List<string>();
+            Assert.Equal([Final(a)], Named(payload, notes));
+            Assert.Contains(notes, n => n.Contains("0.1.2-") && n.Contains("(Current)") && n.Contains("accepted without a kept verification"));
+            Assert.Contains(notes, n => n.Contains("0.1.1-") && n.Contains("(Previous)") && n.Contains("no verification"));
+            Verify(root, "0.1.2", 'a');
+            Assert.Equal([Final(a)], Named(payload));
+            Verify(root, "0.1.1", 'b');
+            Assert.Equal([Final(a), Final(b)], Named(Path.GetDirectoryName(b)!));
+            Point(root, Target("0.1.2", 'a'), null);
+            Assert.Equal([Final(a)], Named(payload));
+
+            // A kept verification binds this target and this app, or Current is refused. With nothing else named, current\
+            // is NOT trusted either (Fable's design call on #8485): for a mismatched kept file SlotEntry.Current ->
+            // SlotPointer.Read -> Restore -> Launch finds Recall null and takes a full Pin, which rewrites the kept file and
+            // starts the slot; it reaches LegacyFallback (current\) only if that Pin and a Repair both fail, which a host
+            // cannot tell beforehand. So it stays refused, said in one line, until the launcher has verified the slot again.
+            foreach (var (target, entry, length) in new (string?, string, long)[]
+            {
+                (Target("0.1.1", 'b'), CallerGuard.AppExecutable, 3),       // another slot's
+                (Target("0.1.2", 'a').Replace("\"m\"", "\"n\""), CallerGuard.AppExecutable, 3), // another build of it
+                (null, "Other.exe", 3),                                     // without the app
+                (null, CallerGuard.AppExecutable, 4),                       // the app at another length
+            })
+            {
+                Verify(root, "0.1.2", 'a', target, entry, length);
+                notes.Clear();
+                Assert.Empty(Named(payload, notes));
+                Assert.Single(notes);
+                Assert.Contains("(Current)", notes[0]);
+                Assert.Contains("verifies it again in full", notes[0]);
+                Assert.Contains("no app is trusted", notes[0]); // the phrase the update lab (#8528) counts as a refusal
+                Assert.DoesNotContain("falls back to", notes[0]);
+            }
+            foreach (var damaged in new[] { "", "{}", "{not json", $$"""{"Target":{{Target("0.1.2", 'a')}},"PackageLength":10,"Files":[],"Required":[],"Extra":1}""" })
+            {
+                File.WriteAllText(Path.Combine(root, "slots", $"0.1.2-{Hex('a')}.verified.json"), damaged);
+                Assert.Empty(Named(payload));
+            }
+            // A verified Previous is still trusted beside a mismatched Current: the launcher starts it if the Pin fails.
+            Point(root, Target("0.1.2", 'a'), Target("0.1.1", 'b'));
+            Assert.Equal([Final(b)], Named(payload));
+            Point(root, Target("0.1.2", 'a'), null);
+            Verify(root, "0.1.2", 'a');
+            Assert.Equal([Final(a)], Named(payload));
+
+            // A directory where the kept verification goes is not an absent one: Current is refused, not accepted unverified.
+            var kept = Path.Combine(root, "slots", $"0.1.2-{Hex('a')}.verified.json");
+            File.Delete(kept);
+            Directory.CreateDirectory(kept);
+            notes.Clear();
+            Assert.Empty(Named(payload, notes));
+            Assert.Single(notes, n => n.Contains("verifies it again in full") && n.Contains("no app is trusted"));
+            Directory.Delete(kept);
+            Verify(root, "0.1.2", 'a');
+
+            // A kept verification that is there but cannot be opened is not a reason to trust current\ (#8485 Q12 P2): the
+            // launcher's Recall reads null, so it verifies the slot again in full and starts it.
+            using (new FileStream(kept, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                notes.Clear();
+                Assert.Empty(Named(payload, notes));
+                Assert.Single(notes, n => n.Contains("verifies it again in full") && n.Contains("no app is trusted"));
+            }
+            Assert.Equal([Final(a)], Named(payload));
+
+            // Anything the launcher would not load is a damaged pointer: current\, as the launcher falls back to.
+            var good = Target("0.1.2", 'a');
+            foreach (var bad in new[]
+            {
+                good.Replace(@"slots\\0.1.2-", @"slots\\..\\0.1.2-"), good.Replace(@"slots\\0.1.2-", @"current\\0.1.2-"),
+                good.Replace(",\"ManifestIdentity\":\"m\"", ""),
+                good.Replace("packages/p.nupkg", "elsewhere/p.nupkg"), good.Replace("\"Package\"", "\"Extra\":1,\"Package\""),
+            })
+            {
+                Point(root, good, bad);
+                notes.Clear();
+                Assert.Equal([Final(current)], Named(payload, notes));
+                Assert.Single(notes, n => n.Contains("not one the launcher would load") && n.Contains("falls back"));
+            }
+            // A folder not named for its version and digest, which the launcher loads (CheckReference does not tie them),
+            // is refused alone (#8485 GPT P2): as Previous, Current is still trusted and current\ is not.
+            var unbound = new[]
+            {
+                good.Replace($"0.1.2-{Hex('a')}", "0.1.2-ab"), good.Replace($"0.1.2-{Hex('a')}", $"0.1.3-{Hex('a')}"),
+                good.Replace($"\"Hex\":\"{Hex('A')}\"", $"\"Hex\":\"{Hex('B')}\""),
+            };
+            foreach (var bad in unbound)
+            {
+                Assert.Contains("\"Hex\"", bad);
+                Assert.NotEqual(good, bad);
+                Point(root, good, bad);
+                notes.Clear();
+                Assert.Equal([Final(a)], Named(payload, notes));
+                Assert.Single(notes);
+                Assert.Contains("(Previous) is not named for its version and digest", notes[0]);
+            }
+            // As Current: nothing is trusted (the launcher would start it, not current\), unless a verified Previous is usable.
+            foreach (var bad in unbound)
+            {
+                Point(root, bad, null);
+                notes.Clear();
+                Assert.Empty(Named(payload, notes));
+                Assert.Single(notes);
+                Assert.Contains("(Current) is not named for its version and digest", notes[0]);
+                Assert.Contains("no app is trusted", notes[0]);
+                Assert.DoesNotContain("falls back", notes[0]);
+                Point(root, bad, Target("0.1.1", 'b'));
+                Assert.Equal([Final(b)], Named(payload));
+            }
+            Point(root, good, null, generation: "0");
+            Assert.Equal([Final(current)], Named(payload));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{good}},"Previous":null,"Generation":1,"Next":null}""");
+            Assert.Equal([Final(current)], Named(payload));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{good}},"Previous":null,"Generation":1}""" + new string(' ', 8192));
+            Assert.Equal([Final(current)], Named(payload));
+            // A hand-truncated pointer (the update lab's case): current\, in one line saying the pointer could not be read.
+            var whole = $$"""{"Current":{{good}},"Previous":null,"Generation":1}""";
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), whole[..(whole.Length / 2)]);
+            notes.Clear();
+            Assert.Equal([Final(current)], Named(payload, notes));
+            Assert.Single(notes);
+            Assert.Contains("could not be read", notes[0]);
+            Assert.Contains("falls back", notes[0]);
+            // A pointer naming a folder that is not there names no usable folder.
+            Point(root, Target("0.1.3", 'c'), null);
+            Assert.Equal([Final(current)], Named(payload));
+
+            // Without current\ either, nothing is trusted, and the line says so.
+            File.Delete(current);
+            notes.Clear();
+            Assert.Empty(Named(payload, notes));
+            Assert.Single(notes, n => n.Contains("names no usable folder") && n.Contains("no app is trusted"));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), "{not json");
+            Assert.Empty(Named(payload));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+    // #8415 Q2: a link above the installation's root (a redirected profile folder) names on as before, in the spelling the
+    // caller's image is reported in; a link on one named folder refuses that folder alone.
+    [Fact]
+    public void The_named_entries_ignore_a_link_above_the_root_and_refuse_one_below_it()
+    {
+        var top = Directory.CreateTempSubdirectory("ab-slot-link-").FullName;
+        var link = Path.Combine(top, "profile");
+        var outside = Path.Combine(top, "outside");
+        string? previousLink = null;
+        try
+        {
+            var real = Directory.CreateDirectory(Path.Combine(top, "real")).FullName;
+            Junction(link, real);
+            var root = Path.Combine(link, "AgentBridge");
+            var current = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "current")).FullName, CallerGuard.AppExecutable);
+            File.WriteAllText(current, "app");
+            File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+            var slot = Install(root, "0.1.2", 'a');
+            Verify(root, "0.1.2", 'a');
+            var payload = Path.GetDirectoryName(current)!;
+            // The host as installed (its folder spelled through the link) and the app as Windows reports its image.
+            var guard = new CallerGuard(() => [], current, namedApps: () => SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable));
+            PeerProcess[] desktop = [P(4, @"C:\Windows\explorer.exe")];
+
+            Assert.Equal(CallerKind.App, guard.Classify([P(10, Final(current), 5), .. desktop]).Kind);
+            Point(root, Target("0.1.2", 'a'), Target("0.1.1", 'b'));
+            Assert.Equal([Final(slot)], Named(payload));
+            if (OperatingSystem.IsWindows()) { Assert.DoesNotContain(@"\profile\", Final(slot), StringComparison.OrdinalIgnoreCase); }
+            Assert.Equal(CallerKind.App, guard.Classify([P(10, Final(slot), 5), .. desktop]).Kind);
+            Assert.Equal(CallerKind.Other, guard.Classify([P(10, Final(current), 5), .. desktop]).Kind);
+
+            // A named folder that is itself a link is refused, and only it: Current still names its app.
+            var elsewhere = Directory.CreateDirectory(Path.Combine(outside, $"0.1.1-{Hex('b')}")).FullName;
+            File.WriteAllText(Path.Combine(elsewhere, CallerGuard.AppExecutable), "app");
+            Verify(root, "0.1.1", 'b');
+            previousLink = Path.Combine(root, "slots", $"0.1.1-{Hex('b')}");
+            Junction(previousLink, elsewhere);
+            var notes = new List<string>();
+            Assert.Equal([Final(slot)], Named(payload, notes));
+            Assert.Contains(notes, n => n.Contains("(Previous)") && n.Contains("reparse points"));
+            Assert.Equal(CallerKind.Other, guard.Classify([P(10, Final(Path.Combine(elsewhere, CallerGuard.AppExecutable)), 5), .. desktop]).Kind);
+        }
+        finally
+        {
+            foreach (var j in new[] { previousLink, link })
+            { if (j is not null && Directory.Exists(j) && new DirectoryInfo(j).LinkTarget is not null) { Directory.Delete(j); } }
+            Directory.Delete(top, recursive: true);
+        }
+    }
+
+    static void Junction(string link, string target)
+    {
+        if (!OperatingSystem.IsWindows()) { Directory.CreateSymbolicLink(link, target); return; }
+        using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, target])
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!;
+        mklink.WaitForExit();
+        Assert.True(mklink.ExitCode == 0, $"mklink /J {link} {target}: {mklink.StandardError.ReadToEnd()}");
     }
 
     [Fact]
