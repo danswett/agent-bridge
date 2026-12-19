@@ -76,8 +76,9 @@ public sealed class HostSupervisorTests
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
 
-        Assert.Contains("(code, crash) => _ = Task.Run(() => AgentBridge.Host.Core.Switches.SwitchRecord.HostExited(profileFolder, code, crash, TimeProvider.System)),",
-            File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.HostLauncher", "Program.cs")));
+        var program = File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.HostLauncher", "Program.cs"));
+        Assert.Contains("var ended = AgentBridge.Host.Core.Switches.SwitchRecord.Now(TimeProvider.System);\n        _ = Task.Run(() => AgentBridge.Host.Core.Switches.SwitchRecord.HostExited(profileFolder, code, crash, TimeProvider.System, exited: ended));",
+            program.ReplaceLineEndings("\n"));
     }
 
     [Fact]
