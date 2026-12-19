@@ -158,7 +158,12 @@ public sealed class IdleRelaunchTests : IDisposable
     {
         var real = Directory.CreateDirectory(Path.Combine(folder, "real")).FullName;
         var link = Path.Combine(folder, "link");
-        using (var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, real]) { UseShellExecute = false, RedirectStandardOutput = true })!) { mklink.WaitForExit(); }
+        if (OperatingSystem.IsWindows())
+        {
+            using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, real]) { UseShellExecute = false, RedirectStandardOutput = true })!;
+            mklink.WaitForExit();
+        }
+        else { Directory.CreateSymbolicLink(link, real); }
         Assert.True(Directory.Exists(link));
         File.WriteAllText(Path.Combine(real, IdleRelaunch.FileName), "{ not json");
         var store = new IdleRelaunch.Store(link, "t1");
