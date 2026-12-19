@@ -1481,7 +1481,7 @@ async Task<int> ServeAsync(HostHandover handover)
         resume.Dispose();
         return null;
     };
-    lanePump?.Start();
+    lanePump?.Start(background: true);
     // The try covers the loop below; its body is left at its old indent so this stays a small diff.
     try
     {
