@@ -144,13 +144,12 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
     {
         if (sessionOf is null) { return null; }
         var tasks = scheduler?.Invoke();
-        PeerProcess? launcher = null;
         string? why = null;
         foreach (var process in chain.Skip(1))
         {
             var file = AgentAncestry.FileName(process.Image);
             if (file is null) { continue; }
-            if (PersonSide.Contains(file)) { launcher = process; break; }
+            if (PersonSide.Contains(file)) { break; }
             if (Unattended.Contains(file)) { why = $"started by {file}, pid {process.Id}"; break; }
             // Any svchost ends the walk: only the Task Scheduler's is nobody; above every svchost sit services and wininit.
             if (file.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase))
@@ -161,9 +160,22 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
         }
         // Session 0 has no desktop. A caller whose session cannot be read has most likely gone, ssh or not.
         if (sessionOf(chain[0].Id) is not { } session) { return "its session could not be read"; }
-        var ssh = launcher is not null && string.Equals(AgentAncestry.FileName(launcher.Image), "sshd.exe", StringComparison.OrdinalIgnoreCase);
-        if (session == 0 && !ssh) { return "session 0"; }
+        if (session == 0 && !UnderSsh(chain)) { return "session 0"; }
         return why;
+    }
+
+    // #8813: a console opened inside an ssh login sits between the caller and sshd, so look past the
+    // nearest launcher for sshd. Anything unattended or any svchost first means it is not a login's.
+    static bool UnderSsh(IReadOnlyList<PeerProcess> chain)
+    {
+        foreach (var process in chain.Skip(1))
+        {
+            var file = AgentAncestry.FileName(process.Image);
+            if (file is null) { continue; }
+            if (file.Equals("sshd.exe", StringComparison.OrdinalIgnoreCase)) { return true; }
+            if (Unattended.Contains(file) || file.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase)) { return false; }
+        }
+        return false;
     }
 
     // The Terminal Services session a process runs in, or null when it cannot be read.
