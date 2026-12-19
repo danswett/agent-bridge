@@ -802,6 +802,49 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Equal("Send", q.SendLabel);
     }
 
+    // P9a: an approval's Input is drawn, and Approve names it (InputShown, the v1-sessions.md vector)
+    // to a host that asks; Deny, and a host before sessions.approveInput, get none.
+    [Theory]
+    [InlineData("approve", true, "d20c97f7d0825f2f93cb4052cd7e62799a2f731d5cecc35b5e6e21910362d940")]
+    [InlineData("deny", true, null)]
+    [InlineData("approve", false, null)]
+    public async Task An_approval_with_input_draws_it_and_approve_names_it_to_a_host_that_asks(string decision, bool asks, string? shown)
+    {
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        IReadOnlyList<string> caps = asks
+            ? [.. connection.Capabilities, Capabilities.SessionsApprove, QuestionInputs.Capability]
+            : [.. connection.Capabilities, Capabilities.SessionsApprove];
+        var q = Question(Make.Approval() with { Input = "git push --force origin main" }, caps);
+
+        Assert.Equal("git push --force origin main", q.Input);
+        Assert.Equal(NeedsYouMode.Open, NeedsYouEntry.ModeOf(q.Question, AgentKind.Copilot, q));
+        q.Choose(q.Fields[0].Options.First(o => o.Value == decision));
+
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "sent");
+        var sent = host.Sent(Ops.SessionAnswer)[0];
+        Assert.Equal(shown, sent.TryGetProperty("inputShown", out var s) && s.ValueKind == JsonValueKind.String ? s.GetString() : null);
+    }
+
+    [Fact]
+    public async Task An_input_that_changes_under_the_same_question_is_drawn_again_and_approve_names_the_new_one()
+    {
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        IReadOnlyList<string> caps = [.. connection.Capabilities, Capabilities.SessionsApprove, QuestionInputs.Capability];
+        var card = new SessionCardViewModel(Make.Session(question: Make.Approval("r1#d") with { Input = "rm -rf ./cafe" }), Context(caps: () => caps));
+        try
+        {
+            var was = card.Question!;
+            card.Update(Make.Session(question: Make.Approval("r1#d") with { Input = "rm -rf ./caf\u00e9" }));
+
+            Assert.NotSame(was, card.Question);
+            Assert.Equal("rm -rf ./caf\u00e9", card.Question!.Input);
+            card.Question.Choose(card.Question.Fields[0].Options.First(o => o.Value == "approve"));
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "sent");
+            Assert.Equal("d965088457130f3543b16c2c4b5558399499ba6a1577ae4ca5d30afd0919d567", host.Sent(Ops.SessionAnswer)[0].GetProperty("inputShown").GetString());
+        }
+        finally { card.Detach(); }
+    }
+
     // Copilot asks a permission for each of a batch of parallel tool calls and shows them one at a
     // time (#690): the card says how many wait, keeps that count current, and the next comes as
     // its own question.
