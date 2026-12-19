@@ -108,18 +108,20 @@ public static class Program
         ToastActivator.Stop();
         // #8272: a restart for an update starts the stable entry once this app's lock is let go, so the new start
         // is not turned away as a second one (the lock is why the old app cannot stay up until the new one shows).
-        // The new start says it is up by its ready signal; with no sign of it this version is started again, so the
-        // person is never left with no app.
+        // The new start says it is up by its ready signal. With no sign of it in time, or once it has ended, this
+        // version is started again, shown and told: one that took the lock and hung is stood down first, so it never
+        // shows, and the recovery start runs beside its lock (RelaunchHandoff). One recovery start, never a loop.
         if (RelaunchWith is { } stable)
         {
             single.Dispose();
             List<string> again = ["--profile", options.Profile];
-            if (!RelaunchShown) { again.Add("--background"); }
             if (RelaunchToken is { } token) { again.AddRange(["--relaunched", token]); }
-            if (!Relaunch(stable, again, options.Profile) && Environment.ProcessPath is { } self)
+            var outcome = Relaunch(stable, RelaunchShown ? again : [.. again, "--background"], options.Profile);
+            AppLog.Write($"restart for an update: the new start {outcome?.ToString() ?? "NotStarted"}");
+            if (outcome is not RelaunchHandoff.Outcome.Ready && Environment.ProcessPath is { } self)
             {
-                AppLog.Write("restart for an update: the new start gave no sign of being up; this version starts again");
-                Relaunch(self, again, options.Profile);
+                var recovered = Relaunch(self, [.. again, "--recovery"], options.Profile);
+                AppLog.Write($"restart for an update: this version started again: {recovered?.ToString() ?? "NotStarted"}");
             }
         }
         // Said in the self-test's log: on CI, a run whose result showed no failure once ended with
@@ -128,18 +130,29 @@ public static class Program
         return App.ExitCode;
     }
 
-    // True once the started app has signalled it is up (SingleInstance.Ready), within RelaunchProof.
-    static bool Relaunch(string exe, IReadOnlyList<string> args, string profile)
+    // How the started app's handover went (RelaunchHandoff.Waiter.Await), within RelaunchProof; null when not started.
+    static RelaunchHandoff.Outcome? Relaunch(string exe, IReadOnlyList<string> args, string profile)
     {
-        using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, SingleInstance.ReadyName(profile));
-        ready.Reset();
-        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, args) { UseShellExecute = false })?.Dispose(); }
+        using var handoff = new RelaunchHandoff.Waiter(profile);
+        System.Diagnostics.Process? started;
+        try { started = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, [.. args, "--handoff", handoff.Id]) { UseShellExecute = false }); }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
         {
             AppLog.Write($"restart for an update not started: {e.GetType().Name}");
-            return false;
+            return null;
         }
-        return ready.WaitOne(RelaunchProof);
+        if (started is null) { return null; }
+        using (started)
+        using (var exited = new ProcessExit(started))
+        {
+            return handoff.Await(exited, RelaunchProof);
+        }
+    }
+
+    // A started process as a handle to wait on: signalled when it ends. The process keeps its own handle.
+    sealed class ProcessExit : WaitHandle
+    {
+        public ProcessExit(System.Diagnostics.Process process) => SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(process.Handle, ownsHandle: false);
     }
 
     // Update.exe's apply, or in place when a held file refuses it; then the app again either way (InPlaceHandoff.Run).
@@ -176,43 +189,24 @@ static class SelfTestTrace
     }
 }
 
-// The app's single-instance lock, and the signal a second start sends to show the window.
+// The app's single-instance lock, and the signal a second start sends to show the window (ProfileLock).
 sealed class SingleInstance : IDisposable
 {
-    readonly Mutex mutex;
-    public EventWaitHandle Show { get; }
+    readonly ProfileLock held;
+    public EventWaitHandle Show => held.Show;
 
-    SingleInstance(Mutex mutex, EventWaitHandle show)
-    {
-        this.mutex = mutex;
-        Show = show;
-    }
-
-    // Set by a started app once its window and tray are up: what a restart for an update waits for (#8272).
-    public static string ReadyName(string profile) => $@"Local\AgentBridgeApp.{profile}.ready";
+    SingleInstance(ProfileLock held) => this.held = held;
 
     public static SingleInstance? TryClaim(AppOptions options)
     {
         // The self-test runs beside anything, and claims nothing.
         var name = options.SelfTest is not null ? $"AgentBridgeApp.selftest.{Environment.ProcessId}" : options.Demo ? "AgentBridgeApp.demo" : $"AgentBridgeApp.{options.Profile}";
-        var mutex = new Mutex(true, $@"Local\{name}", out var mine);
-        var show = new EventWaitHandle(false, EventResetMode.AutoReset, $@"Local\{name}.show");
-        if (mine) { return new SingleInstance(mutex, show); }
-        if (!options.Background && !options.ToastActivated) { show.Set(); }
-        show.Dispose();
-        mutex.Dispose();
-        return null;
+        var held = ProfileLock.TryClaim(name, quiet: options.Background || options.ToastActivated, recovery: options.Recovery);
+        if (held is { Owned: false }) { AppLog.Write("restart for an update: running beside the stood-down start's lock until it lets it go"); }
+        return held is null ? null : new SingleInstance(held);
     }
 
-    public void Dispose()
-    {
-        if (disposed) { return; }
-        disposed = true;
-        try { mutex.ReleaseMutex(); } catch (ApplicationException) { }
-        mutex.Dispose();
-        Show.Dispose();
-    }
-    bool disposed;
+    public void Dispose() => held.Dispose();
 }
 
 // What installing, updating and uninstalling do beyond Velopack's own copying.

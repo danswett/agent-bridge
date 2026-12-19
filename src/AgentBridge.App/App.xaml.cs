@@ -415,14 +415,21 @@ public partial class App : Application
             updateQuitWait = ThreadPool.RegisterWaitForSingleObject(updateQuit, (_, _) => queue.TryEnqueue(AnswerUpdateQuit), null, Timeout.Infinite, executeOnlyOnce: false);
         }
 
-        if (!options.Background && !options.ToastActivated) { window.Activate(); }
-        // #8272: the window and tray are up; a restart for an update that started this one waits for this.
+        // #8272: the window and tray are up; a restart for an update that started this one waits for this, and once it
+        // has given up waiting and started its own version again, this one quits before it shows (RelaunchHandoff).
         try
         {
-            using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, SingleInstance.ReadyName(options.Profile));
-            ready.Set();
+            if (!RelaunchHandoff.MayShow(options.Profile, options.Handoff))
+            {
+                AppLog.Write("restart for an update: the app that started this one stopped waiting; quitting without showing");
+                Quit();
+                return;
+            }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or WaitHandleCannotBeOpenedException) { AppLog.Write($"ready signal not set: {e.GetType().Name}"); }
+        if (!options.Background && !options.ToastActivated) { window.Activate(); }
+        // A restart for an update whose new version did not come up: this version again, shown, and said once.
+        if (options.Recovery) { tray?.ShowInfo("The update's new version did not start, so this version is running again.", "Restart for an update"); }
         // Asked for now, though it runs after the setup: a Stop pressed meanwhile cancels it (StartAsync(stopsSeen)).
         var stopsSeen = manager.Stops;
         _ = StartupChores.RunAsync(setUp, options.Demo ? null : () => StartHostAsync(stopsSeen), AppLog.Write);
