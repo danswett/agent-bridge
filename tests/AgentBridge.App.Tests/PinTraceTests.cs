@@ -19,10 +19,23 @@ public sealed class PinTraceTests
         time.Advance(PinTrace.Window - TimeSpan.FromSeconds(1));
         Assert.Empty(trace.Lines("still inside the window"));
         time.Advance(TimeSpan.FromSeconds(1));
-        Assert.Equal(["transcript pin: 31 more lines were held back in the last 5 minutes", "transcript pin: after it"], trace.Lines("after it"));
+        Assert.Equal(["transcript pin: 31 more lines were held back", "transcript pin: after it"], trace.Lines("after it"));
         // Nothing was held back in a quiet window, so the one after it says nothing of it.
         time.Advance(PinTrace.Window);
         Assert.Equal(["transcript pin: later"], trace.Lines("later"));
+    }
+
+    [Fact]
+    public void A_burst_either_side_of_a_window_edge_and_the_held_back_count_share_one_rolling_budget()
+    {
+        var time = new FakeTimeProvider();
+        var trace = new PinTrace(time);
+        Assert.Single(trace.Lines("first"));
+        time.Advance(PinTrace.Window - TimeSpan.FromSeconds(1));
+        Assert.Equal(PinTrace.Budget - 1, Enumerable.Range(0, 20).SelectMany(n => trace.Lines($"late {n}")).Count());
+        // The first line has aged out: its one place goes to the count of what was held, and the burst waits.
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(["transcript pin: 9 more lines were held back"], Enumerable.Range(0, 20).SelectMany(n => trace.Lines($"edge {n}")));
     }
 
     static SessionView AtEnd()
@@ -67,7 +80,7 @@ public sealed class PinTraceTests
         view.BlockTopForProbe = 20;
         view.LaidOutForProbe();
         Assert.Equal([47970.0], view.Scroller.Targets);
-        Assert.Equal("transcript pin: KeepAnchoredBlock moved the view up 20 near the end", Assert.Single(view.PinLines).Split(';')[0]);
+        Assert.Equal("transcript pin: KeepAnchoredBlock asked to move the view up 20 near the end", Assert.Single(view.PinLines).Split(';')[0]);
 
         var back = AtEnd();
         back.Scroller.Wheel(120); back.Moved(30000);
@@ -77,5 +90,18 @@ public sealed class PinTraceTests
         back.LaidOutForProbe();
         Assert.Equal([29980.0], back.Scroller.Targets);
         Assert.Empty(back.PinLines);
+    }
+
+    [Fact]
+    public void A_correction_near_the_end_the_list_refuses_is_written_as_refused_not_as_a_move()
+    {
+        var view = AtEnd();
+        view.Scroller.Wheel(120); view.Moved(47990);
+        view.PinLines.Clear();
+        view.Scroller.AcceptChange = false;
+        view.TakeAnchorForProbe(40);
+        view.BlockTopForProbe = 20;
+        view.LaidOutForProbe();
+        Assert.Equal("transcript pin: KeepAnchoredBlock asked to move the view up 20 near the end, refused", Assert.Single(view.PinLines).Split(';')[0]);
     }
 }

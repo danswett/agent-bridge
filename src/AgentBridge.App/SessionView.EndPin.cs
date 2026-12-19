@@ -389,11 +389,14 @@ public sealed partial class SessionView
     void Anchoring(ScrollViewer scroll, double to, [System.Runtime.CompilerServices.CallerMemberName] string by = "")
     {
         // A correction of ours that takes the view up within a viewport of the end is what a bounce at the bottom looks like.
-        if (to < scroll.VerticalOffset - 0.5 && scroll.ScrollableHeight - scroll.VerticalOffset <= scroll.ViewportHeight) { TracePin($"{by} moved the view up {scroll.VerticalOffset - to:0.#} near the end"); }
+        // Written as asked, with whether the list took the request: a refused one moved nothing.
+        var up = to < scroll.VerticalOffset - 0.5 && scroll.ScrollableHeight - scroll.VerticalOffset <= scroll.ViewportHeight ? scroll.VerticalOffset - to : (double?)null;
         layoutStorm.Run();
         anchoring = to;
         anchorAt = to;
-        if (!ChangeConversationView(scroll, to)) { anchoring = null; }
+        var taken = ChangeConversationView(scroll, to);
+        if (!taken) { anchoring = null; }
+        if (up is { } rise) { TracePin($"{by} asked to move the view up {rise:0.#} near the end{(taken ? "" : ", refused")}"); }
     }
 }
 
