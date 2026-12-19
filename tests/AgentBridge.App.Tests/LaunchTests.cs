@@ -477,6 +477,18 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal(("bridge", "gpt-6.1-sol"), (s.Workspace, s.Model));
     }
 
+    // #7952: an agent that stops offering a whole tuning axis still names the picked value that won't be sent.
+    [Fact]
+    public async Task A_pick_on_a_tuning_axis_the_agent_stops_offering_falls_back_with_a_note()
+    {
+        ui.Post(() => launch.Effort = Pick(launch.Efforts, "high"));
+        options = Options() with { Agents = [Options().Agents[0] with { Efforts = [] }, .. Options().Agents.Skip(1)] };
+        await launch.RefreshAsync();
+        Assert.False(launch.ShowEffort);
+        Assert.Equal("high is no longer offered on Test PC. Using the default.", launch.EffortNote);
+        Assert.Null(launch.Settings().Effort);
+    }
+
     [Fact]
     public async Task The_role_box_is_hidden_and_not_sent_when_resuming()
     {
@@ -1347,6 +1359,37 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => launch.ShowForm, "the other machine's choices");
         Assert.False(launch.ShowResumeIncomplete);
+    }
+
+    // #7952: switching away and back keeps a pick's checking and its note, so a later answer that drops it still says so.
+    [Fact]
+    public async Task A_pick_kept_across_a_machine_switch_still_falls_back_with_its_note()
+    {
+        var two = true;
+        localHost.On(LaunchProtocol.Options, _ => new LaunchOptions
+        {
+            Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }],
+            Workspaces = two ? [new LaunchWorkspace { Label = "here", Path = "/here" }, new LaunchWorkspace { Label = "here-2", Path = "/here-2" }] : [new LaunchWorkspace { Label = "here", Path = "/here" }],
+            Defaults = new LaunchDefaults { Agent = "claude", Workspace = "here", Permissions = LaunchProtocol.Ask },
+        });
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        async Task AwayAndBack()
+        {
+            ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+            await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
+            ui.Post(() => launch.SelectedMachine = launch.Machines[0]);
+            await Wait.UntilAsync(() => launch.Workspace?.Value is "here" or "here-2", "this machine's choices");
+        }
+        ui.Post(() => launch.Workspace = launch.Workspaces.Single(w => w.Value == "here-2"));
+        await AwayAndBack();
+        Assert.Equal("here-2", launch.Workspace!.Value);
+
+        two = false;
+        await launch.RefreshAsync();
+        Assert.StartsWith("here-2 is no longer offered on ", launch.WorkspaceNote);
+        await AwayAndBack();
+        Assert.StartsWith("here-2 is no longer offered on ", launch.WorkspaceNote);
     }
 
     [Fact]
