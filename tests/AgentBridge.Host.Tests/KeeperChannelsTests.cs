@@ -130,4 +130,32 @@ public sealed class KeeperChannelsTests
         Assert.False(await channels.EndAsync(Session, default));
         Assert.False(await channels.WakeAsync(Session, default));
     }
+
+    // #8439: each connected keeper's release, read by the host at registration. Keepers on an older release than this host's are named, one
+    // whose release could not be read is counted as unknown (never as current), and a keeper is forgotten with its connection.
+    [Fact]
+    public void Keepers_on_an_older_release_are_named_and_an_unread_release_is_never_current()
+    {
+        var log = new List<string>();
+        var channels = new KeeperChannels(_ => null) { Log = log.Add };
+        var (old, same, unread, newer) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var oldChan = new Chan();
+        channels.Registered(old, oldChan, "1.4.9");
+        channels.Registered(same, new Chan(), "1.5.0");
+        channels.Registered(unread, new Chan(), null);
+        channels.Registered(newer, new Chan(), "1.6.0-beta.2");
+
+        var (older, unknown) = channels.Releases("1.5.0");
+        Assert.Equal([old], older);
+        Assert.Equal(1, unknown);
+        Assert.Equal("1.4.9", channels.ReleaseOf(old));
+        Assert.Contains($"[keeper-release] launch {old:D} registered on release 1.4.9", log);
+        Assert.Contains($"[keeper-release] launch {unread:D} registered on release unknown", log);
+
+        oldChan.Closing.SetResult();
+        (older, unknown) = channels.Releases("1.5.0");
+        Assert.Empty(older);
+        Assert.Equal(1, unknown);
+        Assert.Null(channels.ReleaseOf(old));
+    }
 }
