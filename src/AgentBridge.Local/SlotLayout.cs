@@ -279,10 +279,17 @@ public static class SlotLayout
         NoLinksBelow(root, path);
         try { if ((File.GetAttributes(path) & FileAttributes.Directory) != 0) { return Verification.Mismatch; } }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return Verification.Absent; }
-        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-        if (file.Length is <= 0 or > 1 << 20) { return Verification.Mismatch; }
-        var bytes = new byte[file.Length];
-        file.ReadExactly(bytes);
+        byte[] bytes;
+        try
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            if (file.Length is <= 0 or > 1 << 20) { return Verification.Mismatch; }
+            bytes = new byte[file.Length];
+            file.ReadExactly(bytes);
+        }
+        // There but unreadable (held open, denied, gone mid-read): the launcher's Recall reads null for it too and verifies
+        // the slot again in full, so it is a Mismatch, never a reason to trust current\.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return Verification.Mismatch; }
         try
         {
             using var document = JsonDocument.Parse(bytes, new() { AllowDuplicateProperties = false, MaxDepth = 8 });

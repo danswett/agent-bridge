@@ -312,6 +312,16 @@ public sealed class CallerGuardTests
             Directory.Delete(kept);
             Verify(root, "0.1.2", 'a');
 
+            // A kept verification that is there but cannot be opened is not a reason to trust current\ (#8485 Q12 P2): the
+            // launcher's Recall reads null, so it verifies the slot again in full and starts it.
+            using (new FileStream(kept, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                notes.Clear();
+                Assert.Empty(Named(payload, notes));
+                Assert.Single(notes, n => n.Contains("verifies it again in full") && n.Contains("no app is trusted"));
+            }
+            Assert.Equal([Final(a)], Named(payload));
+
             // Anything the launcher would not load is a damaged pointer: current\, as the launcher falls back to.
             var good = Target("0.1.2", 'a');
             foreach (var bad in new[]
