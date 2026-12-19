@@ -22,6 +22,24 @@ public class RelayMessagesTests
         Assert.Equal(new RelayMessageFailed(Expected, "expired"), Read(Result("\"failed\"", reason: "\"expired\"")));
     }
 
+    // S9 (O3): uncertain is exactly true on host custody, late is delivered or uncertain on expiry; out of place it is unreadable.
+    [Theory]
+    [InlineData("\"failed\"", ",\"reason\":\"expired\",\"late\":\"delivered\"", "delivered", false)]
+    [InlineData("\"delivered-to-session\"", ",\"uncertain\":true", null, true)]
+    [InlineData("\"delivered-to-host\"", ",\"uncertain\":true", null, true)]
+    [InlineData("\"queued\"", ",\"uncertain\":true", "-", false)]
+    [InlineData("\"delivered-to-host\"", ",\"uncertain\":false", "-", false)]
+    [InlineData("\"delivered-to-host\"", ",\"uncertain\":\"true\"", "-", false)]
+    [InlineData("\"delivered-to-host\"", ",\"late\":\"delivered\"", "-", false)]
+    [InlineData("\"failed\"", ",\"reason\":\"refused\",\"late\":\"delivered\"", "-", false)]
+    [InlineData("\"failed\"", ",\"reason\":\"expired\",\"late\":\"typed\"", "-", false)]
+    public void Uncertain_and_late_are_read_only_where_they_belong(string state, string fields, string? late, bool uncertain)
+    {
+        var json = Result(state)[..^1] + fields + "}";
+        if (late == "-") { Assert.Throws<RelayMessageException>(() => Read(json)); return; }
+        Assert.Equal((late, uncertain), (Read(json).Late, Read(json).Uncertain));
+    }
+
     [Fact]
     public void Unknown_retention_expiry_and_storage_failure_never_claim_delivery_or_each_other()
     {

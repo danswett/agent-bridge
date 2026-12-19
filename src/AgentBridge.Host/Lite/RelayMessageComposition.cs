@@ -153,10 +153,12 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
             var seat = message.Seat is { } held && owner.roleSend.TryGetValue(bound, out var offered) && offered() ? held : null;
             var result = await bound.PutAsync(b.Request, b.TargetHost, b.TargetSession, b.SenderPrincipal, message.Capsule, ct, seat?.RoleId, seat?.Epoch ?? 0, seat?.Holder);
             // The relay's answer is read by the strict S1 parser against the bound operation, never trusted as is.
-            var frame = new Dictionary<string, string?>
+            var frame = new Dictionary<string, object?>
             { ["t"] = "message-result", ["host"] = result.Host, ["request"] = result.Request.ToString("D"), ["state"] = result.State };
             if (result.Error is not null) { frame["error"] = result.Error; }
             if (result.Reason is not null) { frame["reason"] = result.Reason; }
+            if (result.Uncertain is { } uncertain) { frame["uncertain"] = uncertain; }
+            if (result.Late is { } late) { frame["late"] = late; }
             return RelayMessages.Read(JsonSerializer.SerializeToUtf8Bytes(frame), new(b.Account, b.TargetHost, b.Request, b.TargetSession));
         }
 

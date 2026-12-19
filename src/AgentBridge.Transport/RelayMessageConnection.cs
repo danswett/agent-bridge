@@ -15,7 +15,9 @@ internal sealed class RelayMessageClosedException(RelayMessageClose reason)
     public RelayMessageClose Reason => reason;
 }
 
-internal sealed record RelayMessageResult(Guid Request, string? Host, string? State, string? Error, string? Reason);
+// Uncertain and Late are kept as sent, for the strict reader to judge (S9, O3); dropping them would make a late delivery look refused.
+internal sealed record RelayMessageResult(Guid Request, string? Host, string? State, string? Error, string? Reason,
+    JsonElement? Uncertain = null, JsonElement? Late = null);
 // AcceptedAt (unix seconds) is when the relay first accepted the put; O1 bounds the sender's envelope by it.
 internal sealed record RelayMessageDelivery(Guid Request, string Session, string SenderHost, string Principal, byte[] Capsule, long AcceptedAt);
 
@@ -164,7 +166,9 @@ internal sealed class RelayMessageConnection(string account, string device,
             var host = Text(frame, "host");
             TaskCompletionSource<RelayMessageResult>? done;
             lock (gate) { if (bound != binding || !waiting.Remove((request, host ?? ""), out done)) { return; } }
-            done.TrySetResult(new(request, host, Text(frame, "state"), Text(frame, "error"), Text(frame, "reason")));
+            done.TrySetResult(new(request, host, Text(frame, "state"), Text(frame, "error"), Text(frame, "reason"),
+                frame.TryGetProperty("uncertain", out var uncertain) ? uncertain.Clone() : null,
+                frame.TryGetProperty("late", out var late) ? late.Clone() : null));
         }
         else if (type == "message-deliver" && Delivery(frame) is { } delivery)
         {
