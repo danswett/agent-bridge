@@ -815,6 +815,8 @@ suites:
     select: affected
     platforms: [linux-x64]
     runner: hosted
+    # The image builds from the relay's project references (Protocol, Roster); builds follows them, forks included.
+    builds: src/AgentBridge.Relay
     triggers: [src/AgentBridge.Relay/**, src/AgentBridge.Transport/**, .dockerignore]
     command: see ci.yml "Relay container builds and serves"
     where: ci.yml product
@@ -1495,6 +1497,8 @@ suites:
     select: affected
     platforms: [linux-x64]
     runner: hosted
+    # The image builds from the relay's project references (Protocol, Roster); builds follows them, forks included.
+    builds: src/AgentBridge.Relay
     triggers: [src/AgentBridge.Relay/**, src/AgentBridge.Transport/**, nuget.config, .github/actions/install-trivy/**]
     # Blocks on a fixable HIGH or CRITICAL vulnerability (none on main when added, #433); unfixed
     # ones go to code scanning from main only. relay.yml scan holds staging and production back.
