@@ -1261,6 +1261,58 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.True(launch.ShowForm);
     }
 
+    // #8580: an offline machine seen again since is said so while the page is shown, not only once it is opened again.
+    [Fact]
+    public async Task An_offline_machine_seen_again_says_so_while_the_page_is_shown()
+    {
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        Task<string?> Forget(string _, CancellationToken __) => Task.FromResult<string?>(null);
+        ui.Post(() => main.SetOffline([new("alpha-id", "alpha box", "host", Make.T0.AddHours(-3))], Forget, clock));
+        await Wait.UntilAsync(() => launch.Machines.Any(m => m.Why == $"Offline · last seen {Words.Ago(Make.T0.AddHours(-3), Make.T0)}"), "the offline machine");
+
+        ui.Post(() => main.SetOffline([new("alpha-id", "alpha box", "host", Make.T0.AddMinutes(-5))], Forget, clock));
+        await Wait.UntilAsync(() => launch.Machines.Any(m => m.Why == $"Offline · last seen {Words.Ago(Make.T0.AddMinutes(-5), Make.T0)}"), "when it was seen since");
+    }
+
+    // #8580: a machine back after its link dropped may offer other choices now: asked again, never drawn from before the drop.
+    [Fact]
+    public async Task A_machine_back_after_its_link_dropped_is_asked_for_its_choices_again()
+    {
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
+        remoteHost.On(LaunchProtocol.Options, _ => new LaunchOptions
+        {
+            Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }],
+            Workspaces = [new LaunchWorkspace { Label = "there", Path = "/there" }, new LaunchWorkspace { Label = "there-3", Path = "/there-3" }],
+            Defaults = new LaunchDefaults { Agent = "claude", Workspace = "there", Permissions = LaunchProtocol.Ask },
+        });
+
+        link.Set(FleetState.Connected);
+        await Wait.UntilAsync(() => launch.Machines[1].Why?.StartsWith("Offline · last seen") == true, "the machine to leave");
+        link.Set(FleetState.Connected, ("remote-id", "Build server"));
+
+        await Wait.UntilAsync(() => launch.Workspaces.Any(w => w.Value == "there-3"), "what it offers now");
+    }
+
+    // #8580: opening the page asks the account's machines what they hand on once, not once for the machines and again for the choices.
+    [Fact]
+    public async Task Opening_the_page_asks_the_other_machines_for_their_sessions_once()
+    {
+        var launch = TestUi.Read(() => new LaunchViewModel(main, ui));
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Task.Delay(200);
+        Assert.Equal(0, link.Asked);
+
+        ui.Post(launch.Opened);
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there" && link.Asked > 0, "the other machine's choices");
+        await Task.Delay(300);
+        Assert.Equal(1, link.Asked);
+    }
+
     [Fact]
     public async Task Switching_machines_clears_the_incomplete_resume_notice_before_the_new_choices_arrive()
     {
