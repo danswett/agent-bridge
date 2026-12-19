@@ -58,6 +58,16 @@ be a valid name with a folder on the machine. While `update-owner.json` names th
 host takes the root's `agent-bridge-hostw.exe` as its app. It still turns that process away when an
 agent is above it, and it turns it away whenever its ancestry can't be read in full.
 
+Starting the supervisor (S3). While `update-owner.json` names the supervisor, the app registers a
+logon task for each person and root. The task runs `agent-bridge-hostw.exe supervise`, and the app
+also runs it when the supervisor's mutex isn't held. Task Scheduler starts the supervisor outside
+any host's job, so stopping a host doesn't end it. As it starts, the supervisor starts each
+profile's host that isn't running, isn't stopped by the person, and is set to start at sign-in.
+`serve` does not hand off to the supervisor: the supervisor starts a host through that host's own
+logon task, which runs `serve`. The per-profile logon tasks stay, and the kill-on-close job stays,
+until a later slice. Before the owner names the supervisor, nothing registers or runs. No `hostw`
+path calls a control op, so `SupervisorCallers` stays the app and the CLI.
+
 ## Snapshot
 
 ```json

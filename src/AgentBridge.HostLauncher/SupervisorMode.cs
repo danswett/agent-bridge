@@ -17,6 +17,8 @@ namespace AgentBridge.HostLauncher;
 internal static class SupervisorMode
 {
     static readonly TimeSpan Every = TimeSpan.FromSeconds(2);
+    // Not a pipe op: the supervisor's own start of a host found down when it starts (at sign-in, by its logon task).
+    internal const string AtStart = "start-at-sign-in";
 
     internal static bool Requested(string[] args) => args is ["supervise", ..];
 
@@ -63,6 +65,7 @@ internal static class SupervisorMode
             log($"supervise: serving {root}");
             try
             {
+                await state.BringUpAsync(log, stop);
                 using var tick = new PeriodicTimer(Every);
                 while (await tick.WaitForNextTickAsync(stop)) { await state.TickAsync(); }
             }
@@ -121,6 +124,12 @@ internal static class SupervisorMode
         if (SlotEntry.RootForPayload(folder) is null) { folder = Path.Combine(root, "current"); }
         var manager = new HostManager(new InstallLayout(folder, profiles, profile), new WindowsLogonTasks(), new SystemProcesses()) { Log = log };
         log($"supervise: {op} {profile}");
+        if (op == AtStart)
+        {
+            // Only a host the person set to start at sign-in, and never over their Stop (as the app's own start, #7795).
+            if (manager.StartsAtSignIn) { await manager.StartUnlessStoppedAsync(ct); }
+            return;
+        }
         await (op switch
         {
             SupervisorContract.HostStart => manager.StartAsync(ct),
@@ -138,6 +147,19 @@ internal static class SupervisorMode
         readonly Lock gate = new();
         readonly List<IProtocolChannel> watching = [];
         string? last;
+
+        // Once, as it starts: each profile's host that is neither running nor stopped by the person, in turn with the
+        // pipe's presses. A host that fails to start is said in the log and left to the next press.
+        internal async Task BringUpAsync(Action<string> log, CancellationToken stop)
+        {
+            foreach (var host in Snapshot(profiles).Hosts.Where(h => h.State == SupervisorHostState.NotRunning))
+            {
+                await pressing.WaitAsync(stop);
+                try { await hosts(AtStart, host.Profile, stop); }
+                catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException)) { log($"supervise: {host.Profile}'s host was not started: {e.Message}"); }
+                finally { pressing.Release(); }
+            }
+        }
 
         internal async Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data)
         {

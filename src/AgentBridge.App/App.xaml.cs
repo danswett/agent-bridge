@@ -417,6 +417,15 @@ public partial class App : Application
             string? slotRoot = null;
             try { if (SlotInstall.RunsFromSlot(Environment.ProcessPath) && SlotEntry.RootForPayload(AppContext.BaseDirectory) is { } r) { slotRoot = r; startup = new(r, CoordinatorHandoff.RuntimeTarget); } }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException) { AppLog.Write($"startup files not looked at: {e.Message}"); }
+            // #8401 S3: an installation whose update owner is the supervisor has one running; nothing otherwise.
+            if (slotRoot is { } supervised)
+            {
+                _ = Task.Run(() =>
+                {
+                    try { AppLog.Write(SupervisorStart.Ensure(supervised)); }
+                    catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)) { AppLog.Write($"supervisor: not started: {e.Message}"); }
+                });
+            }
             var installedHostw = Path.Combine(AppContext.BaseDirectory, "agent-bridge-hostw.exe");
             var olderBootstrap = false;
             var appUpdate = AppUpdateViewModel.For(autoUpdater, () => olderBootstrap, startup is null ? null : async () =>

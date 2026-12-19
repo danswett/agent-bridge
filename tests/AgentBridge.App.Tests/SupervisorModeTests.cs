@@ -21,7 +21,8 @@ public sealed class SupervisorModeTests : IDisposable
 
     public void Dispose() { try { Directory.Delete(home, true); } catch (IOException) { } }
 
-    Task<int> Run(CancellationToken stop) => SupervisorMode.RunAsync(Root, Profiles, m => { lock (logged) { logged.Add(m); } }, stop);
+    // No test reaches this machine's Task Scheduler: bring-up and host ops do nothing unless a test names its own.
+    Task<int> Run(CancellationToken stop) => SupervisorMode.RunAsync(Root, Profiles, m => { lock (logged) { logged.Add(m); } }, stop, (_, _, _) => Task.CompletedTask);
 
     void Own() => File.WriteAllText(Path.Combine(Root, UpdateOwner.FileName), """{"Owner":"supervisor"}""");
 
@@ -99,6 +100,7 @@ public sealed class SupervisorModeTests : IDisposable
         var busy = 0;
         async Task Hosts(string op, string profile, CancellationToken ct)
         {
+            if (op == SupervisorMode.AtStart) { return; }
             Assert.Equal(1, Interlocked.Increment(ref busy));
             await Task.Delay(50, ct);
             lock (done) { done.Add((op, profile)); }
@@ -126,5 +128,35 @@ public sealed class SupervisorModeTests : IDisposable
         }
         await stop.CancelAsync();
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
+    public async Task As_it_starts_it_starts_each_host_that_is_down_and_not_stopped_and_one_failure_stops_no_other()
+    {
+        Own();
+        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(Profiles, "stopped")).FullName, HostLauncherContract.StopMarker), "");
+        using (var self = Process.GetCurrentProcess())
+        {
+            File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(Profiles, "up")).FullName, HostLauncherContract.LauncherRecord),
+                HostLauncherContract.FormatLauncher(self.Id, self.StartTime.ToUniversalTime()));
+        }
+        Directory.CreateDirectory(Path.Combine(Profiles, "a-down"));
+        Directory.CreateDirectory(Path.Combine(Profiles, "b-down"));
+        var done = new List<(string Op, string Profile)>();
+        Task Hosts(string op, string profile, CancellationToken ct)
+        {
+            lock (done) { done.Add((op, profile)); }
+            return profile == "a-down" ? Task.FromException(new IOException("no")) : Task.CompletedTask;
+        }
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var serving = SupervisorMode.RunAsync(Root, Profiles, m => { lock (logged) { logged.Add(m); } }, stop.Token, Hosts, (_, _) => null);
+        await using (var client = await LocalClient.ConnectAsync(SupervisorContract.Endpoint(Root), TimeSpan.FromSeconds(10)))
+        {
+            await client.CallAsync(SupervisorContract.HostStart, new { profile = "up" });
+        }
+        await stop.CancelAsync();
+        Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal([(SupervisorMode.AtStart, "a-down"), (SupervisorMode.AtStart, "b-down")], done.Where(d => d.Op == SupervisorMode.AtStart));
+        Assert.Contains(logged, m => m.Contains("a-down's host was not started", StringComparison.Ordinal));
     }
 }
