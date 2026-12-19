@@ -42,8 +42,11 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     readonly Dictionary<Guid, (string Fingerprint, Task<AdapterResult> Result)> answers = [];
     readonly HashSet<Guid> answerResolved = [];
     // Answered requests awaiting the server's serverRequest/resolved for that request id: the correlated evidence that it took the answer.
-    sealed class Resolving(Guid question, Guid op) { public readonly Guid Question = question, Op = op; public bool Written, Seen; }
+    // Bound to the answered request's turn and retired when it ends, so a request id the server uses again later resolves nothing old.
+    sealed class Resolving(Guid question, Guid op, string turn) { public readonly Guid Question = question, Op = op; public readonly string Turn = turn; public bool Written, Seen; }
     readonly Dictionary<string, Resolving> resolving = [];
+    // Requests of nothing but secrets read before turn/start names its turn: settled once it names theirs, dropped otherwise.
+    readonly List<(JsonElement Id, string Turn, CodexQuestion Question)> secretOnly = [];
     readonly Lock gate = new();
     readonly Dictionary<Guid, Op> ops = [];
     readonly List<Op> held = [];
@@ -113,17 +116,27 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             // adapter did not start, or one already over, would leave a question nothing here could ever close.
             if (current is not null ? current.Id != turn : writing is null) { return; }
             // Nothing but secrets: there is nothing a person could answer from here, so it is settled at once with no answers and
-            // never opened; the event is what the host's notice is raised from.
+            // never opened; the event is what the host's notice is raised from. Read before turn/start names its turn, it waits for
+            // that, so nothing is written for a turn that turns out not to be this adapter's.
             if (asked.All(a => a.Secret))
             {
                 retired.Add(qid);
-                Emit("question-secret-skipped", current?.Op ?? writing, null, qid);
-                _ = rpc.RespondAsync(id, Response("{}"u8, new(qid, item, asked))!, CancellationToken.None).ContinueWith(_ => { }, TaskScheduler.Default);
+                if (current is not null) { Skip(id, new(qid, item, asked), current.Op); } else { secretOnly.Add((id, turn, new(qid, item, asked))); }
                 return;
             }
             questions[qid] = new(id, turn, new(qid, item, asked));
             Emit("question", current?.Op ?? writing, null, qid);
         }
+    }
+    // A request of nothing but secrets, in this adapter's confirmed turn: settled with no answers. A write that fails is
+    // question-unknown (the server may still be waiting) and is never written again.
+    void Skip(JsonElement id, CodexQuestion question, Op op)
+    {
+        Emit("question-secret-skipped", op, null, question.Id);
+        _ = rpc.RespondAsync(id, Response("{}"u8, question)!, CancellationToken.None).ContinueWith(t =>
+        {
+            if (t.IsFaulted) { lock (gate) { Emit("question-unknown", op, null, question.Id); } }
+        }, TaskScheduler.Default);
     }
     // The questions of a turn that is over, or all of them once nothing more can be read: closed for good.
     void CloseQuestions(string? turn, bool others = false)
@@ -157,6 +170,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         Op op;
         lock (gate)
         {
+            if (answers.ContainsKey(f.OperationId)) { return Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
             if (ops.TryGetValue(f.OperationId, out var old)) { return old.Key.Fingerprint == envelope.Fingerprint ? old.Admission.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
             if (lost || threadId is null) { return Done(Outcome.Refused, lost ? "codex:transport-closed" : "codex:not-negotiated"); }
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
@@ -193,7 +207,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             if (answers.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
             questions.Remove(questionId); retired.Add(questionId); // claimed: no second answer can respond to the same request
             if (resolving.Count >= capacity) { resolving.Remove(resolving.Keys.First()); } // that answer stays admitted
-            resolving[asked.NativeId.GetRawText()] = new(questionId, op);
+            resolving[asked.NativeId.GetRawText()] = new(questionId, op, asked.Turn);
             (response, attempt) = (built, new(TaskCreationOptions.RunContinuationsAsynchronously));
             answers[op] = (envelope.Fingerprint, attempt.Task);
         }
@@ -257,7 +271,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         {
             if (writing is not null || current is not null || quiesced || lost || held.Count == 0) { return; }
             (writing, op) = (held[0], held[0]);
-            held.RemoveAt(0); earlyContent.Clear(); earlyEnd.Clear();
+            held.RemoveAt(0); earlyContent.Clear(); earlyEnd.Clear(); secretOnly.Clear();
             (start, op.Payload) = (new(threadId!, [new("text", Encoding.UTF8.GetString(op.Payload!.Value.Span))], planModel is { } planned ? new("plan", new(planned)) : null), null);
         }
         string id;
@@ -265,7 +279,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         // The server answered with an error, so no turn runs and dispatch goes on; the refusal is not proven no-effect, so the op reconciles.
         catch (CodexException e)
         {
-            lock (gate) { (writing, op.Now) = (null, op.Now with { Reconciling = true, Settled = true }); Emit("unknown", op, null); CloseQuestions(null); }
+            lock (gate) { (writing, op.Now) = (null, op.Now with { Reconciling = true, Settled = true }); Emit("unknown", op, null); CloseQuestions(null); secretOnly.Clear(); }
             op.Admission.TrySetResult(new(Outcome.Refused, Reason: $"codex:turn-start-error:{e.Code}")); _ = PumpAsync(); return;
         }
         // No answer, or one without a turn id: a turn may run, so `writing` stays set and dispatch stays blocked until exit or close.
@@ -281,6 +295,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             (current, writing, op.Now.Turn, op.Now.State) = (new(id, op, new(TaskCreationOptions.RunContinuationsAsynchronously)), null, id, seen ? RuntimeIngested : ProviderAdmitted);
             Emit("turn-start", op, ProviderAdmitted); if (seen) { Emit("ingested", op, RuntimeIngested); }
             CloseQuestions(id, others: true);
+            foreach (var s in secretOnly.Where(s => s.Turn == id)) { Skip(s.Id, s.Question, op); }
+            secretOnly.Clear();
             endedEarly = earlyEnd.GetValueOrDefault(id);
         }
         op.Admission.TrySetResult(new(Outcome.Admitted, id, State: ProviderAdmitted));
@@ -300,6 +316,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             if (endedOrder.Count > capacity && endedOrder.Dequeue() is var old) { ended.Remove(old); cancels.Remove(old); }
             Emit("turn-end:" + status, t.Op, status == "completed" ? Processed : null);
             CloseQuestions(id);
+            foreach (var key in resolving.Where(r => r.Value.Turn == id).Select(r => r.Key).ToArray()) { resolving.Remove(key); }
         }
         t.End.TrySetResult(status);
         _ = PumpAsync();
@@ -393,7 +410,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             (lost, dropped, open) = (true, [.. held], current);
             foreach (var op in new[] { writing, current?.Op }) { if (op is not null) { op.Now.Reconciling = true; } }
             Emit("unknown", current?.Op ?? writing, null);
-            CloseQuestions(null);
+            CloseQuestions(null); secretOnly.Clear(); resolving.Clear();
         }
         // No turn end will come: a cancel waiting on it settles cancel-unknown. `current` stays set, so nothing dispatches after it.
         open?.End.TrySetResult(null);
