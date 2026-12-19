@@ -183,6 +183,7 @@ public sealed partial class InboxStoreTests
         using (var s = Open()) { s.Admit(E(1, origin: agent)); }
         var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
         var before = new FileInfo(file).Length;
+        long charged;
         using (var s = Open())
         {
             for (var i = 0; i < n; i++)
@@ -195,8 +196,32 @@ public sealed partial class InboxStoreTests
                 Assert.Null(s.Transition(id, InboxStore.MaxRevisions - 1, new Receipt(S.Processed, false, reason)));
                 Assert.Equal("illegal-transition", s.Transition(id, InboxStore.MaxRevisions, new Receipt(S.Processed, false, reason)));
             }
+            charged = s.Usage().Metadata - InboxStore.MetaPerOp; // #8568: the settled rows' real-size charge still covers their pages
         }
-        Assert.InRange(new FileInfo(file).Length - before, 1, n * InboxStore.MetaPerOp);
+        Assert.InRange(new FileInfo(file).Length - before, 1, charged);
+    }
+
+    // #8568: the real-size charge covers the pages of short settled mail too, the common case it reprices.
+    [Fact]
+    public void The_real_size_charge_covers_the_pages_short_settled_mail_writes()
+    {
+        using (var s = Open()) { s.Admit(E(1)); }
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        var before = new FileInfo(file).Length;
+        long charged;
+        using (var s = Open(limits: StoreLimits.Default with { Wal = 1L << 30, WalBackpressure = 1L << 30, CheckpointAbove = 1L << 30, SessionBytes = 64L << 20 }))
+        {
+            for (var i = 0; i < 600; i++)
+            {
+                var e = E(i + 2, session: $"s{i % 7}");
+                Assert.Equal("ok", R(s, e));
+                Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted)));
+                Assert.Null(s.Transition(e.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted).Move(S.Processed)));
+            }
+            charged = s.Usage().Metadata - InboxStore.MetaPerOp;
+            s.Pragma("wal_checkpoint(TRUNCATE)");
+        }
+        Assert.InRange(new FileInfo(file).Length - before, 1, charged);
     }
 
     [Fact]

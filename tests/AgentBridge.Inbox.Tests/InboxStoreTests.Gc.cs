@@ -165,6 +165,45 @@ public sealed partial class InboxStoreTests
         Assert.Equal(collected / InboxStore.GcBatch, steps.Count(x => x.Point == "gc-batch"));
         Assert.Contains(steps, x => x.Point == "gc-vacuum" && x.Bytes > 0);
         Assert.All(steps, x => Assert.InRange(x.Bytes, 0, InboxStore.MaintenanceWal));
-        Assert.Equal((n / 3 * InboxStore.MetaPerOp, n / 3 * InboxStore.MaxRevisions), (s.Usage().Metadata, s.Outbox(0).Count));
+        Assert.InRange(s.Usage().Metadata, 1, n / 3 * InboxStore.MetaPerOp - 1); // real size: the names here are short
+        Assert.Equal(n / 3 * InboxStore.MaxRevisions, s.Outbox(0).Count);
+    }
+
+    // #8568: a settled row is charged at its real size. Worst-case strings and twelve longest-reason revisions price within the short names of
+    // MetaPerOp; a short settled message prices far under it; a live one keeps the worst case.
+    [Fact]
+    public void A_settled_operation_is_charged_its_real_row_size_and_a_live_one_the_worst_case()
+    {
+        using var s = Open();
+        var (settled, live) = (E(1), E(2));
+        Assert.Equal("ok", R(s, settled));
+        Assert.Equal("ok", R(s, live));
+        Assert.Equal(2 * InboxStore.MetaPerOp, s.Usage().Metadata);
+        Assert.Null(s.Transition(settled.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
+        Assert.InRange(s.Usage().Metadata - InboxStore.MetaPerOp, 1, InboxStore.MetaPerOp / 4);
+    }
+
+    // Rows settled before the real-size charge still hold MetaPerOp; the sweep reprices them, and never a live row.
+    [Fact]
+    public void The_sweep_reprices_rows_settled_at_the_worst_case_and_leaves_live_rows_alone()
+    {
+        using var s = Open();
+        var ops = Enumerable.Range(1, InboxStore.MigrationBatch + 3).Select(i => E(i)).ToList();
+        Assert.All(ops, e => Assert.Equal("ok", R(s, e)));
+        foreach (var e in ops.Skip(1)) { Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.Withdrawn))); }
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        using (var raw = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={file};Pooling=False"))
+        {
+            raw.Open();
+            using var c = raw.CreateCommand();
+            c.CommandText = $"UPDATE operations SET meta_bytes = {InboxStore.MetaPerOp}";
+            c.ExecuteNonQuery();
+        }
+        Assert.Equal(ops.Count * InboxStore.MetaPerOp, s.Usage().Metadata);
+        Assert.Equal(0, s.Collect());
+        var after = s.Usage().Metadata - InboxStore.MetaPerOp; // the live first row keeps the worst case
+        Assert.InRange(after, 1, (ops.Count - 1) * InboxStore.MetaPerOp / 4);
+        Assert.Equal(0, s.Collect());
+        Assert.Equal(after + InboxStore.MetaPerOp, s.Usage().Metadata); // repricing settles once
     }
 }

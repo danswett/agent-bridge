@@ -284,7 +284,7 @@ public sealed partial class InboxStore : IDisposable
             if (current.Receipt is { State: Queued, Reconciling: false } && next is { State: Queued, Reconciling: true } && ClaimHeld(operationId)) { return LaunchRow.SuspendedCode; }
             if (expectedRevision >= MaxRevisions || expectedRevision + 1 == MaxRevisions && !next.IsTerminal) { return "revision-limit"; }
             Record(operationId, next, expectedRevision + 1);
-            if (next.IsTerminal) { Exec("DELETE FROM bodies WHERE op = $0; UPDATE operations SET payload_bytes = 0 WHERE id = $0", operationId); }
+            if (next.IsTerminal) { Exec($"DELETE FROM bodies WHERE op = $0; UPDATE operations SET payload_bytes = 0 WHERE id = $0; {RealMeta} WHERE id = $0", operationId); }
             Commit();
             return (string?)null;
         });
