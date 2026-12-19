@@ -63,6 +63,9 @@ public sealed record FleetSession(string Node, string? Name, string State, DateT
     [JsonIgnore] public FleetTurn? Turn { get; init; }
     // The exact session its launch replaced (rosterReplacesV1).
     [JsonIgnore] public string? Replaces { get; init; }
+    // That id, then every older one its launch knew of (rosterReplacesChainV1, slice D).
+    [JsonIgnore] public IReadOnlyList<string>? ReplacesChain { get; init; }
+    internal IReadOnlyList<string> Lineage => ReplacesChain ?? (Replaces is { } id ? [id] : []);
 }
 
 public sealed record FleetWait(string Kind, DateTimeOffset Since);
@@ -328,7 +331,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             LaneHold = RosterLaneHold.Read(s) is { } hold ? new FleetLaneHold(hold.Kind, hold.Since) : null,
             LastTool = RosterLastTool.Read(s) is { } tool ? new FleetLastTool(tool.Kind, tool.State, tool.StartedAt, tool.EndedAt) : null,
             Turn = RosterTurn.Read(s) is { } turn ? new FleetTurn(turn.Id, turn.StartedAt, turn.Running) : null,
-            Replaces = RosterReplaces.Read(s) };
+            Replaces = RosterReplaces.Read(s), ReplacesChain = RosterReplaces.ReadChain(s) };
     }
 
     // Only the closed, valid measurement (roster.md "contextUse"); anything else is unknown.
@@ -419,6 +422,7 @@ public sealed record FleetListSession(string Machine, string Node, string State,
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetLastTool? LastTool { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetTurn? Turn { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Replaces { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyList<string>? ReplacesChain { get; init; }
 
     // A row from an offline machine is only ever its cached last copy, so it is always stale.
     [JsonExtensionData] public Dictionary<string, JsonElement>? EvidenceFields
@@ -758,7 +762,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
 
     // followSuccessor (owner S54): an exact full id proven ended or absent is answered by the one session that declares it replaced
     // it (roster replaces), hop by hop through ended successors. Only rows from covering machines count, never a name or short id;
-    // two successors of one id are ambiguous, and a cycle or a chain past the hop cap keeps the original notFound.
+    // two successors of one id are ambiguous, and a cycle or a chain past the hop cap keeps the original notFound. Slice D: a row
+    // succeeds every id in its replacesChain, and only the nearest count, so a live Y still answers before the Z that replaced it.
     static object Find(FleetRosterSnapshot snapshot, string sessionId, string? machine, DateTimeOffset now, out string outcome, bool followSuccessor)
     {
         var answer = FindExact(snapshot, sessionId, machine, now, out outcome);
@@ -768,8 +773,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         var from = sessionId;
         for (var hop = 0; hop < MaxSuccessorHops; hop++)
         {
-            var next = covering.SelectMany(x => x.Sessions.Where(s => s.Replaces == from && !FleetSessionMatch.IsStale(s))
+            var all = covering.SelectMany(x => x.Sessions.Where(s => s.Lineage.Contains(from) && !FleetSessionMatch.IsStale(s))
                 .Select(s => (Machine: x, Session: s, Id: FleetSessionId.ForNode(s.SessionId, s.Node)))).Where(r => r.Id is not null).ToList();
+            var next = all.Where(r => !all.Any(o => o.Id != r.Id && r.Session.Lineage.Contains(o.Id!))).ToList();
             if (next.Count == 0) { return answer; }
             if (next.Select(r => r.Id).Distinct(StringComparer.Ordinal).Count() >= 2)
             {
@@ -787,6 +793,26 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         }
         outcome = "notFound";
         return answer;
+    }
+
+    // Slice D: the lineage one trusted live row shows for this exact id, which a launch replacing it records after it; empty when unsure.
+    internal static IReadOnlyList<string> LineageOf(FleetRosterSnapshot snapshot, string id)
+    {
+        var rows = snapshot.Machines.Where(FleetLookupOutcome.Covers).SelectMany(x => x.Sessions)
+            .Where(s => !FleetSessionMatch.IsStale(s) && FleetSessionId.ForNode(s.SessionId, s.Node) == id).ToList();
+        return rows is [var row] ? row.Lineage : [];
+    }
+
+    // Fail-open: no account-scoped registry, or any failed read, is no lineage.
+    public async Task<IReadOnlyList<string>> LineageAsync(string id, CancellationToken ct)
+    {
+        if (RoutingRoster is not IScopedFleetRoster scoped || !FleetSessionId.IsCanonical(id)) { return []; }
+        try
+        {
+            using var pin = RegistryReads.PinAccount();
+            return LineageOf(await scoped.ReadForIdAsync(id, null, ct), id);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return []; }
     }
 
     static FindSession Candidate(FleetMachine m, FleetSession s) => new(s.Id ?? s.Node, s.Node, m.Id, s.State, s.Since, m.Online, m.Name, s.Model,
@@ -916,7 +942,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             Model = RosterModelContext.ValidModel(s.Model) ? s.Model : null, Compactions = s.HealthData?.Compactions,
             TranscriptBytes = s.HealthData?.TranscriptBytes, TranscriptBytesUnavailable = s.HealthData?.TranscriptBytesUnavailable,
             Effort = s.HealthData?.Effort, ContextTier = s.HealthData?.ContextTier,
-            SessionId = FleetSessionId.ForNode(s.SessionId, s.Node), ContextUse = s.ContextUse is { Valid: true } use ? use : null, Wait = s.Wait, LaneHold = s.LaneHold, LastTool = s.LastTool, Turn = s.Turn, Replaces = s.Replaces,
+            SessionId = FleetSessionId.ForNode(s.SessionId, s.Node), ContextUse = s.ContextUse is { Valid: true } use ? use : null, Wait = s.Wait, LaneHold = s.LaneHold, LastTool = s.LastTool, Turn = s.Turn, Replaces = s.Replaces, ReplacesChain = s.ReplacesChain,
         })).ToList(),
         ProjectMachines(machines, now));
 

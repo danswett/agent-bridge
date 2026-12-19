@@ -182,4 +182,22 @@ public sealed partial class LaunchFlowTests
 
         Assert.Null(Launcher(Config()).SessionRoleOf(FleetId, new SessionProcess(4242, DateTimeOffset.Parse("2026-11-23T00:00:00Z"))));
     }
+
+    // Slice D: a launch replacing Y durably records Y's own trusted chain after it; a lineage that cannot be read records none.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_replacing_launch_records_the_replaced_sessions_chain_and_fails_open(bool readable)
+    {
+        const string Y = "bbbbbbbb-0000-4000-8000-000000000002", X = "aaaaaaaa-0000-4000-8000-000000000001";
+        var launcher = Launcher(Config());
+        launcher.ReplacesLineage = (id, _) => readable && id == Y ? Task.FromResult<IReadOnlyList<string>>([X]) : throw new IOException("down");
+        var result = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App", Replaces = Y }, "phone");
+        Assert.True(result.Outcome == LaunchOutcome.Started, result.Reason);
+        var restarted = Launcher(Config());
+        var process = source.ProcessOf(result.Session!)!;
+        Assert.Equal(Y, restarted.ReplacesOf(result.Session!, process));
+        if (readable) { Assert.Equal([Y, X], restarted.ReplacesChainOf(result.Session!, process)!); }
+        else { Assert.Null(restarted.ReplacesChainOf(result.Session!, process)); }
+    }
 }
