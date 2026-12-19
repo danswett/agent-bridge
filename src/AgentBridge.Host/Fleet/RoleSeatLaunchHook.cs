@@ -144,6 +144,8 @@ public sealed class RoleSeatLaunchHook
         // Refused for good: this binding is not held (or no longer), so nothing is restored or ended for it.
         if (error is not null && !settling) { records?.Remove(role, session, activation); return; }
         if (settling) { (error, epoch) = await SettleAsync(Attempt, Retried, error, role, who, bound); }
+        // #8679: refused for good while settling is refused for good, as above.
+        if (error is not null && !Retried(error)) { records?.Remove(role, session, activation); return; }
         if (error is null) { Record(epoch); }
         await EndWhenExitedAsync(role, session, activation, who, bound);
     }

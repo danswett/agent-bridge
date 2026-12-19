@@ -285,6 +285,49 @@ public sealed class RoleSeatLaunchHookTests
         finally { Directory.Delete(folder, recursive: true); }
     }
 
+    // #8679: a settling seat the relay then refuses for good drops its record at once, as a first refusal does: no end is sent, and a host
+    // restart while its process still runs would not restore it.
+    [Fact]
+    public async Task A_settling_seat_refused_for_good_drops_its_record_at_once()
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
+            const string Activation = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+            new RoleSeatRecords(folder, _ => { }).Put(new("engineering", "engineering", Session, Activation, "dev-a", 3, 4242, bound.StartedAt!.Value));
+            var seats = new Seats();
+            var (refused, answered) = (false, 0);
+            seats.Answer = () =>
+            {
+                if (++answered <= 13) { return ("not-allowed", 0); }
+                refused = true;
+                return ("conflict", 0);
+            };
+            int? keptWhileRunning = null;
+            var ended = new List<string>();
+            var hook = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, _ => { }, _ => Task.CompletedTask,
+                end: (_, _, activation, _) => { lock (ended) { ended.Add(activation); } return Task.FromResult<string?>(null); },
+                processOf: _ => null,
+                processEnded: p =>
+                {
+                    if (p != bound) { return true; }
+                    if (!refused) { return false; }
+                    keptWhileRunning ??= new RoleSeatRecords(folder, _ => { }).All().Count;
+                    return true;
+                },
+                records: new RoleSeatRecords(folder, _ => { }), device: "dev-a");
+
+            await hook.RestoreAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.True(refused);
+            Assert.Null(keptWhileRunning);
+            Assert.Empty(ended);
+            Assert.Empty(new RoleSeatRecords(folder, _ => { }).All());
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     // #8634: removing a record that is not there leaves the file untouched, and a full file logs the oldest record it drops.
     [Fact]
     public void Records_skip_a_write_that_changes_nothing_and_log_a_dropped_record()
