@@ -15,10 +15,14 @@ H<n> is audit row n. This file is now the list of record; the audit stays as his
   its exit, in the same pull request, or it is not merged. New rows take the next free
   number and never reuse one.
 - Mark each site in code with a comment `// update-hold: H<n>` (or `# update-hold: H<n>`
-  in scripts) when the issue that owns the row touches it. `UpdateHoldsListTests` in
-  AgentBridge.Quality.Tests fails when a tag names a row that is not here, when a tag
-  sits in a file its row does not name, when a row has no owning issue, or when a named
-  file does not exist.
+  in scripts, `<!-- update-hold: H<n> -->` in docs) when the issue that owns the row
+  touches it. `UpdateHoldsListTests` in AgentBridge.Quality.Tests fails when a tag names
+  a row that is not here, when a tag sits in a file its row does not name, when a row has
+  no owning issue, or when a named file does not exist.
+- **The ratchet.** The test's `Untagged` set holds the rows not yet tagged; it only
+  shrinks. Every other row, a new one included, must be tagged in a file it names. The
+  change that tags a row, or removes it, takes it out of `Untagged` in the same pull
+  request; the test fails while a tagged or removed row is still in it.
 - **Issue** is the child of #8397 that removes or bounds the row. Every row has one,
   including a new row; the test fails on an empty cell or a placeholder.
 - **Exit today** is the audit's: self-recovery / remote recovery / what a person must
