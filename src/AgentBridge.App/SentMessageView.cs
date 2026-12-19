@@ -279,11 +279,8 @@ public sealed partial class SentMessageView : StackPanel
         // Those behind "+N more" are asked for only once the gallery opens, through the same per-host bound.
         var behind = read.Count > 4 && card is not null ? read.Skip(3).Where(r => r.Picture is null && r.File.Cached is null && !Here(r.File.Path)).Select(r => r.File).ToList() : [];
         async Task Behind(Attachment file, Task<SentThumbnail> fetch) { if (await Fetched(file, fetch, version, card!) is ({ } picture, _) && version == generation) { pictures.Add(picture); } }
-        void Open()
-        {
-            foreach (var file in behind) { if (card!.AskThumbnail("@" + file.Path) is { } fetch) { _ = Behind(file, fetch); } }
-            behind.Clear();
-        }
+        // It opens even when the first three show nothing (#8391), then waits for what is behind it.
+        var tile = new SentMoreTile(behind.Select(file => (Func<Task>)(() => card!.AskThumbnail("@" + file.Path) is { } fetch ? Behind(file, fetch) : Task.CompletedTask)));
         for (var i = 0; i < count; i++)
         {
             var (file, p) = read[i];
@@ -296,14 +293,28 @@ public sealed partial class SentMessageView : StackPanel
                 : new ProgressRing { Width = 20, Height = 20, IsActive = true };
             var button = new Button
             {
-                Content = content, Width = width, Height = height, IsEnabled = pictures.Count > 0 && (more || p is not null),
+                Content = content, Width = width, Height = height, IsEnabled = more ? tile.CanOpen(pictures.Count) : pictures.Count > 0 && p is not null,
                 Padding = new Thickness(0), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), Tag = p,
             };
             if (more) { moreButton = button; }
             AutomationProperties.SetAutomationId(button, "SentAttachment");
             AutomationProperties.SetName(button, more ? $"{read.Count - 3} more images. Opens larger."
                 : p is not null ? Named(p) : fetch is not null ? $"{file.Name}, loading" : $"{file.Name}, Not available on this device");
-            button.Click += async (_, _) => { Open(); await Enlarge(pictures, Math.Max(0, button.Tag is Picture held ? pictures.IndexOf(held) : Math.Min(3, pictures.Count - 1))); };
+            button.Click += async (_, _) =>
+            {
+                var before = pictures.Count;
+                button.IsEnabled = false;
+                await tile.OpenAsync(() => pictures.Count);
+                if (version != generation) { return; }
+                if (pictures.Count == 0)
+                {
+                    button.Content = new TextBlock { Text = $"+{read.Count - 3}\nNot available", TextAlignment = TextAlignment.Center };
+                    AutomationProperties.SetName(button, $"{read.Count - 3} more images, Not available on this device");
+                    return;
+                }
+                button.IsEnabled = true;
+                await Enlarge(pictures, Math.Max(0, button.Tag is Picture held ? pictures.IndexOf(held) : Math.Min(Math.Min(3, before), pictures.Count - 1)));
+            };
             Grid.SetRow(button, i / 2);
             Grid.SetColumn(button, i % 2);
             grid.Children.Add(button);

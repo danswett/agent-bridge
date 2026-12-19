@@ -100,5 +100,6 @@ Result: `{ "width": <px>, "height": <px>, "type": "image/png" | "image/jpeg", "d
 3. App: fetch from the host for cache misses (built). While a request runs the box shows a
    progress ring; `not-found` says "No longer on the host", `too-large` "Preview too large",
    and `busy` is asked once more, 3 s later, into the same box. Replies are checked (type, size, signature)
-   and kept in the same cache.
+   and kept in the same cache. Images behind the "+N" tile are asked for only when it opens; it opens even
+   when the boxes before it show nothing, then waits for them, and says "Not available" if none comes (#8391).
 4. PWA: show sent images.

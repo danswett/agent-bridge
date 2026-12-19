@@ -1,0 +1,21 @@
+namespace AgentBridge.App.Core;
+
+// The "+N" tile of a sent bubble's images (#8391): the images behind it are asked of the host only once it opens,
+// and it opens even when the boxes before it show nothing, waiting then for what is behind it.
+public sealed class SentMoreTile(IEnumerable<Func<Task>> behind)
+{
+    readonly List<Func<Task>> waiting = [.. behind];
+    readonly List<Task> started = [];
+
+    // Open while something is shown, or while something behind the tile has not yet been asked for or come back.
+    public bool CanOpen(int shown) => shown > 0 || waiting.Count > 0 || started.Any(t => !t.IsCompleted);
+
+    // Starts each image's fetch once; with nothing shown, completes when every one has settled, failed or not.
+    public Task OpenAsync(Func<int> shown)
+    {
+        foreach (var start in waiting) { started.Add(start()); }
+        waiting.Clear();
+        // WhenAny never faults, so a lost image only leaves the gallery shorter.
+        return shown() > 0 || started.Count == 0 ? Task.CompletedTask : Task.WhenAny(Task.WhenAll(started));
+    }
+}
