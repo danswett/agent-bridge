@@ -3,7 +3,15 @@ import Foundation
 import Testing
 
 @Test func relayDeviceIdentityMatchesThePublishedStaticKeyHash() throws {
-    let publicKey = try RelayWire.unhex("04e85d7f4bd2670d434ce4f1e2e44a9e325c885446eda6a2ea54a277da740c1efc6c16065e9abc53d827a17247f9895800ee6c5cb31432bd469b33bd7367d2154f")
+    // The initiator's static key from docs/protocol/vectors/noise-ik-p256.json, read from the file.
+    var url = URL(fileURLWithPath: #filePath)
+    for _ in 0 ..< 4 {
+        url.deleteLastPathComponent()
+    }
+    let data = try Data(contentsOf: url.appendingPathComponent("docs/protocol/vectors/noise-ik-p256.json"))
+    let keys = try #require((JSONSerialization.jsonObject(with: data) as? [String: Any])?["keys"] as? [String: Any])
+    let initiator = try #require((keys["initStatic"] as? [String: Any])?["pub"] as? String)
+    let publicKey = try RelayWire.unhex(initiator)
     #expect(try RelayWire.deviceID(publicKey: publicKey) == "ffe2dce9f4226e45a4a8c48027435db4")
 }
 
