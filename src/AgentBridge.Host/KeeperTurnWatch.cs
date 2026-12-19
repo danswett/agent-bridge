@@ -39,6 +39,10 @@ public sealed class KeeperTurnWatch
     public static bool Stuck(Session s, DateTimeOffset since, DateTimeOffset now, TimeSpan after) =>
         DeafPolicy.Unsafe(s) is null && now - (s.StatusSince > since ? s.StatusSince : since) >= after;
 
+    // The fleet row's reading (FleetPublisher keeperStuck): the keeper's last reported open turn, if any, is stuck by the same test.
+    public static bool Stuck(Session s, DateTimeOffset? openSince, DateTimeOffset now) =>
+        openSince is { } since && Stuck(s, since, now, After);
+
     public async Task SweepAsync(CancellationToken ct)
     {
         var now = clock();
