@@ -23,16 +23,20 @@ public sealed class UpdateLabWorkflowTests
     static string Run(YamlMappingNode step) => step.Children.TryGetValue("run", out var run) ? run.ToString() : "";
     static YamlMappingNode Stage(string stage) => Assert.Single(Steps, s => Run(s).Contains($"update-lab.ps1 -Stage {stage} ", StringComparison.Ordinal));
 
+    const string Main = "refs/heads/main";
+
     // GitHub's == on strings: no case, and a variable that is not set is the empty string.
-    static bool Holds(Expr expression, string? variable) => expression switch
+    static bool Holds(Expr expression, string? variable, string gitRef) => expression switch
     {
-        Expr.Or or => or.Arms.Any(arm => Holds(arm, variable)),
-        Expr.And and => and.Arms.All(arm => Holds(arm, variable)),
+        Expr.Or or => or.Arms.Any(arm => Holds(arm, variable, gitRef)),
+        Expr.And and => and.Arms.All(arm => Holds(arm, variable, gitRef)),
         // The retry also runs after a first attempt whose job failed; a cancelled run is not judged here.
         Expr.Not { Operand: Expr.Call { Name: "cancelled", Args.Length: 0 } } => true,
         Expr.Compare { Left: Expr.Path { Text: "vars.AB_UPDATE_LAB" }, Op: "==", Right: Expr.Literal { Value: string value } } =>
             string.Equals(variable ?? "", value, StringComparison.OrdinalIgnoreCase),
-        _ => throw new InvalidOperationException($"the lab's condition reads more than its own variable: {expression}"),
+        Expr.Compare { Left: Expr.Path { Text: "github.ref" }, Op: "==", Right: Expr.Literal { Value: string value } } =>
+            string.Equals(gitRef, value, StringComparison.OrdinalIgnoreCase),
+        _ => throw new InvalidOperationException($"the lab's condition reads more than its own variable and ref: {expression}"),
     };
 
     [Theory]
@@ -46,13 +50,52 @@ public sealed class UpdateLabWorkflowTests
     public void Neither_job_does_anything_unless_the_repository_variable_says_record_or_gate(string? variable, bool runs)
     {
         Assert.Equal(["lab", "retry"], ((YamlMappingNode)Workflow()["jobs"]).Children.Keys.Select(k => k.ToString()));
-        Assert.Equal(runs, Holds(Expr.Parse(Job["if"].ToString()), variable));
-        Assert.Equal("${{ !cancelled() && (vars.AB_UPDATE_LAB == 'record' || vars.AB_UPDATE_LAB == 'gate') }}", Named("retry")["if"].ToString());
-        Assert.Equal(runs, Holds(Expr.Parse(Named("retry")["if"].ToString()[3..^2]), variable));
+        Assert.Equal(runs, Holds(Expr.Parse(Job["if"].ToString()), variable, Main));
+        Assert.Equal("${{ !cancelled() && github.ref == 'refs/heads/main' && (vars.AB_UPDATE_LAB == 'record' || vars.AB_UPDATE_LAB == 'gate') }}", Named("retry")["if"].ToString());
+        Assert.Equal(runs, Holds(Expr.Parse(Named("retry")["if"].ToString()[3..^2]), variable, Main));
         Assert.All(new[] { Job, Named("retry") }, job => Assert.Equal("${{ vars.AB_UPDATE_LAB }}", ((YamlMappingNode)job["env"])["LAB_MODE"].ToString()));
         Assert.EndsWith(" -Mode $env:LAB_MODE", Run(Stage("run")), StringComparison.Ordinal);
     }
 
+    // The lab that judges is the dispatched ref's own workflow and harness, so a dispatch from any other branch,
+    // a tag or a pull request's ref would let that ref write the verdict. Only main's lab may run, in either mode.
+    [Theory]
+    [InlineData(Main, "record", true)]
+    [InlineData(Main, "gate", true)]
+    [InlineData("refs/heads/updates/lab-stage1-e", "record", false)]
+    [InlineData("refs/heads/updates/lab-stage1-e", "gate", false)]
+    [InlineData("refs/heads/main-next", "gate", false)]
+    [InlineData("refs/heads/feature/refs/heads/main", "gate", false)]
+    [InlineData("refs/tags/v1.2.3", "gate", false)]
+    [InlineData("refs/pull/8454/merge", "gate", false)]
+    [InlineData("", "gate", false)]
+    public void The_lab_runs_only_when_dispatched_on_main(string gitRef, string variable, bool runs)
+    {
+        Assert.Equal(runs, Holds(Expr.Parse(Job["if"].ToString()), variable, gitRef));
+        Assert.Equal(runs, Holds(Expr.Parse(Named("retry")["if"].ToString()[3..^2]), variable, gitRef));
+    }
+
+    // The job's if: compares without case, so a branch named Main would pass it. Its first step stops the job
+    // unless the ref is main exactly, before anything is built, run or judged.
+    [Theory]
+    [InlineData(Main, true)]
+    [InlineData("refs/heads/Main", false)]
+    [InlineData("refs/heads/MAIN", false)]
+    [InlineData("REFS/HEADS/main", false)]
+    [InlineData("refs/heads/main-next", false)]
+    [InlineData("", false)]
+    public void Its_first_step_stops_any_ref_but_main_exactly(string gitRef, bool continues)
+    {
+        var first = Steps[0];
+        Assert.Equal("pwsh", first.Children.TryGetValue("shell", out var shell) ? shell.ToString() : "");
+        Assert.False(first.Children.ContainsKey("if"));
+        var start = new System.Diagnostics.ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-Command", Run(first)]) { RedirectStandardOutput = true, RedirectStandardError = true };
+        start.Environment["GITHUB_REF"] = gitRef;
+        using var p = System.Diagnostics.Process.Start(start)!;
+        var output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+        p.WaitForExit();
+        Assert.True(continues == (p.ExitCode == 0), $"{gitRef}: exit {p.ExitCode}, {output}");
+    }
     [Fact]
     public void An_invalid_run_is_run_once_more_on_a_fresh_runner_with_the_same_steps_and_only_then()
     {
@@ -65,17 +108,17 @@ public sealed class UpdateLabWorkflowTests
         foreach (var same in new[] { "runs-on", "timeout-minutes" }) Assert.Equal(lab[same].ToString(), retry[same].ToString());
         Assert.Equal(["env", "if", "name", "needs", "permissions", "runs-on", "steps", "strategy", "timeout-minutes"], retry.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal));
 
-        // Only the lab's own checkout and the first attempt's verdict come before the decision; everything after waits for it.
+        // Only the main-only stop, the lab's own checkout and the first attempt's verdict come before the decision; everything after waits for it.
         var decide = Array.IndexOf(Steps, Stage("decide"));
-        Assert.Equal(2, decide);
+        Assert.Equal(3, decide);
         Assert.Equal("decide", Steps[decide]["id"].ToString());
         Assert.EndsWith(" -Attempt $env:LAB_ATTEMPT -First \"$env:RUNNER_TEMP/update-lab-first\"", Run(Steps[decide]), StringComparison.Ordinal);
-        Assert.False(Steps[0].Children.ContainsKey("if") || Steps[decide].Children.ContainsKey("if"));
+        Assert.False(Steps[0].Children.ContainsKey("if") || Steps[1].Children.ContainsKey("if") || Steps[decide].Children.ContainsKey("if"));
         Assert.All(Steps[(decide + 1)..^1], step => Assert.Equal(Go, step["if"].ToString()));
         Assert.Contains(" -Attempt $env:LAB_ATTEMPT ", Run(Stage("run")), StringComparison.Ordinal);
 
         // The retry reads the first attempt's own artifact, and its absence is not an error: that attempt judged nothing.
-        var first = Steps[1];
+        var first = Steps[2];
         Assert.Matches(@"\Aactions/download-artifact@[0-9a-f]{40}\z", first["uses"].ToString());
         Assert.Equal(("env.LAB_ATTEMPT == '2'", "true"), (first["if"].ToString(), first["continue-on-error"].ToString()));
         Assert.Equal(["name: update-lab-${{ matrix.arch }}-${{ matrix.case }}-attempt1", "path: ${{ runner.temp }}/update-lab-first"], ((YamlMappingNode)first["with"]).Children.Select(p => $"{p.Key}: {p.Value}"));
@@ -134,7 +177,7 @@ public sealed class UpdateLabWorkflowTests
         Assert.All(new[] { "decide", "download" }, stage => Assert.DoesNotContain("-Case", Run(Stage(stage)), StringComparison.Ordinal));
         Assert.Contains("[ValidateSet(" + string.Join(", ", cases.Select(c => $"'{c}'")) + ")][string]$Case = 'main',", Harness, StringComparison.Ordinal);
         // Each case's verdict is its own artifact, and the retry reads the one of its own architecture and case.
-        Assert.Equal("update-lab-${{ matrix.arch }}-${{ matrix.case }}-attempt1", ((YamlMappingNode)Steps[1]["with"])["name"].ToString());
+        Assert.Equal("update-lab-${{ matrix.arch }}-${{ matrix.case }}-attempt1", ((YamlMappingNode)Steps[2]["with"])["name"].ToString());
         Assert.Equal("update-lab-${{ matrix.arch }}-${{ matrix.case }}-attempt${{ env.LAB_ATTEMPT }}", ((YamlMappingNode)Steps[^1]["with"])["name"].ToString());
     }
 
