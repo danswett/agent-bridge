@@ -31,8 +31,9 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
     }
 
     readonly ConcurrentDictionary<string, Binding> held = new(StringComparer.Ordinal);
-    // Sessions whose end was asked for, by role: never taken back automatically afterwards, whatever a late renewal reply says.
-    readonly ConcurrentDictionary<(string RoleId, string SessionId), byte> ended = new();
+    // Sessions whose end was asked for, by role and activation (null: every activation): never taken back automatically
+    // afterwards, whatever a late renewal reply says. An older activation's end never stops a newer one's take-back.
+    readonly ConcurrentDictionary<(string RoleId, string SessionId, string? ActivationId), byte> ended = new();
     // Claim and end of one role run one at a time, so an end waits for a claim in flight and then ends what it bound.
     readonly ConcurrentDictionary<string, SemaphoreSlim> gates = new(StringComparer.Ordinal);
     readonly SemaphoreSlim inFlight = new(MaxInFlight, MaxInFlight);
@@ -64,7 +65,7 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
         var gate = Gate(roleId);
         await gate.WaitAsync(ct);
         // A deliberate claim (the launch hook): only the automatic take-back after a loss honours an earlier end.
-        try { ended.TryRemove((roleId, sessionId), out _); return await ClaimLockedAsync(roleId, roleClass, sessionId, activationId, ct); }
+        try { ended.TryRemove((roleId, sessionId, null), out _); ended.TryRemove((roleId, sessionId, activationId), out _); return await ClaimLockedAsync(roleId, roleClass, sessionId, activationId, ct); }
         catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return new("unavailable", roleId, 0); }
         finally { gate.Release(); }
     }
@@ -153,7 +154,7 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
             var other = activation is not null && held.TryGetValue(roleId, out var h) && h.SessionId == sessionId && h.ActivationId != activation;
             if (!other)
             {
-                ended[(roleId, sessionId)] = 0;
+                ended[(roleId, sessionId, activation)] = 0;
                 if (held.TryGetValue(roleId, out var b) && b.SessionId == sessionId) { Change(b, current => current with { Ending = true }); }
             }
             var read = await RequestAsync(id => new { t = "seat-read", id, roleId }, ct);
@@ -241,7 +242,7 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
                 await gate.WaitAsync();
                 try
                 {
-                    if (!held.ContainsKey(b.RoleId) && !ended.ContainsKey((b.RoleId, b.SessionId)))
+                    if (!held.ContainsKey(b.RoleId) && !ended.ContainsKey((b.RoleId, b.SessionId, null)) && !ended.ContainsKey((b.RoleId, b.SessionId, b.ActivationId)))
                     { await ClaimLockedAsync(b.RoleId, b.RoleClass, b.SessionId, b.ActivationId, default); }
                 }
                 catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { }

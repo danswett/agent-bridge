@@ -146,12 +146,15 @@ public sealed class RoleSeatClientTests
         // A seat the relay has no row for: its own read is bad-request; the whole list (null: unreadable) leaves it out.
         public string[]? Listed = ["other-role"];
         public bool Absent;
+        // Awaited before answering each request, by type.
+        public Func<string, Task>? Before;
 
         public async Task<JsonElement?> Send(Func<long, object> message, CancellationToken ct)
         {
             var m = JsonSerializer.SerializeToElement(message(1));
             var t = m.GetProperty("t").GetString()!;
             Sent.Add(t);
+            if (Before is { } before) { await before(t); }
             if (t == "seat-renew")
             {
                 if (HoldRenew is { } hold) { await hold; }
@@ -326,6 +329,37 @@ public sealed class RoleSeatClientTests
         release.SetResult();
         await renewing;
         Assert.Equal(claims, Claims());
+    }
+
+    // #8224 review: an older activation's exit retry that runs after a renewal dropped the newer activation's binding, but before
+    // its take-back, is stale and must not stop that take-back.
+    [Fact]
+    public async Task An_older_activations_end_never_stops_the_take_back_of_a_newer_one()
+    {
+        var (_, relay, client) = Fake();
+        using var _client = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        var block = new TaskCompletionSource();
+        var once = 0;
+        relay.Before = t => t == "seat-read" && Interlocked.Exchange(ref once, 1) == 0 ? block.Task : Task.CompletedTask;
+        var release = new TaskCompletionSource();
+        relay.HoldRenew = release.Task;
+        relay.Renewals.Enqueue("stale");
+        var renewing = client.RenewAllAsync();
+        // Holds the role gate on its read, so the older exit queues ahead of the take-back.
+        var blocker = client.EndAsync(Role, "another-session");
+        var oldExit = client.EndAsync(Role, Session, "activation-older");
+        release.SetResult();
+        await relay.Settle(1);
+        await Task.Delay(50);
+        int Opens() => relay.Sent.Count(t => t == "seat-open");
+        var opens = Opens();
+        block.SetResult();
+        Assert.Equal("stale", await blocker);
+        Assert.Equal("stale", await oldExit);
+        await renewing;
+        Assert.Equal(opens + 1, Opens());
+        Assert.DoesNotContain("seat-end", relay.Sent);
     }
 
     // Re-review: an end ends the relay's own record of the session's binding, not this host's memory of it, which a take-back whose
