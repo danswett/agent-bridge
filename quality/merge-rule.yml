@@ -17,7 +17,7 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
-    - { pr: 8458, head: 0e8ab614b5b6d3301245e31501939fbfc8629477, reason: "Owner one-time size grant Dec 18 (Chief S54, re-pointed from 71f8c06acb to the frozen head carrying Fable's #8463 P1 fix; sensitive; keeper-turn-never-ends host side, no split): 973 WHOLE, exact head only, void on growth" }
+    - { pr: 8458, head: dfb20a52b908db705d8330536ba83fc65d26ec48, reason: "Owner one-time size grant Dec 18 (Chief S55 re-point from 0e8ab614b to the MESSAGING R14 P1-fix head, allowed at WHOLE <= 1123; sensitive; keeper-turn-never-ends host side, no split): 1085 WHOLE, exact head only, void on growth" }
     - { pr: 7566, head: 074ae9f4ddc9bb97ead75f8f5bcd46482611bc17, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 563 WHOLE, exact head only, void on growth" }
     - { pr: 6292, head: f39ec37dfd34ec1432ecca5b9604fec2a1b32ad2, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 560 WHOLE, exact head only, void on growth" }
     - { pr: 5860, head: 4ebdeea9123b545701dc4c3b81ce481e14e1c94a, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 558 WHOLE, exact head only, void on growth" }
