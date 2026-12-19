@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { runInNewContext } from 'node:vm';
+import { readFileSync } from 'node:fs';
 import { installTypingMeter, summarizeTyping } from '../typing-perf.mjs';
 
 test('typing percentiles use nearest rank without discarding the slowest keystroke', () => {
@@ -73,4 +74,17 @@ test('the meter charges synchronous input work through two frames and restores i
     assert.equal(handlers.size, 0);
     assert.equal(callbacks.size, 0);
   }
+});
+
+// The under-load runs cost CI runner time, so default PR CI leaves them out (#8881); a person or
+// a scheduled run asks for them with PWA_TYPING_PERF=1.
+test('default Playwright runs leave the typing performance spec out, and PWA_TYPING_PERF=1 brings it in', async () => {
+  const { playwrightIgnores } = await import('../playwright-ignores.mjs');
+  const spec = '**/typing-perf.spec.mjs';
+  assert.deepEqual(playwrightIgnores({}), [spec]);
+  assert.deepEqual(playwrightIgnores({ PWA_SKIP_E2E: '1' }), ['**/e2e/**', spec]);
+  assert.deepEqual(playwrightIgnores({ PWA_TYPING_PERF: '1' }), []);
+  assert.deepEqual(playwrightIgnores({ PWA_TYPING_PERF: '1', PWA_SKIP_E2E: '1' }), ['**/e2e/**']);
+  const config = readFileSync(new URL('../../playwright.config.mjs', import.meta.url), 'utf8');
+  assert.match(config, /testIgnore: playwrightIgnores\(process\.env\)/);
 });
