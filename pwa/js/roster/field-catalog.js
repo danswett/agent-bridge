@@ -13,6 +13,7 @@ export const sessionMembers = Object.freeze([
   "lastTool",
   "turn",
   "replaces",
+  "doorbell",
   "model",
   "contextUse",
   "activationId",

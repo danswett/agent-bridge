@@ -288,6 +288,17 @@ other than a canonical session id rejects the record. Nothing acts on it yet. Li
 `fieldObservedAt`, `fleet list --json` carries it on the row, and it publishes live; the shard flip's reader floor must
 include this member.
 
+### Doorbell off
+
+Relays advertise `rosterDoorbellV1`. Only on that connection does a host add optional session
+`doorbell: "doorbellOff:neverReadInbox"` (#8544) while mail to the session would ring no doorbell because its reader is not
+proven (the code a send receipt already gives, #8536). It is absent when the reader is proven, when mailbox delivery is off or
+does not cover the session, and when the host cannot tell. That one value is the only one; anything else rejects the record. A
+row with it also carries `agentKind`, so a reader can say a Codex session has no doorbell at all, ahead of the execution-identity
+flip: only the dark shard reader checks `agentKind`, and the relay that offers this capability also offers
+`rosterExecutionIdentityV1`. It is display only, never grants or refuses delivery, and is never stamped in `fieldObservedAt`.
+`fleet list --json` carries it on the row; the shard flip's reader floor must include this member.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add
