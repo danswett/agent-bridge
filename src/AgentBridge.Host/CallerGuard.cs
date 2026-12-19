@@ -88,6 +88,8 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
     bool IsAppImage(string? image) => image is not null
         && (namedApps?.Invoke() is { } named ? named.Any(app => Same(image, app)) : Same(image, appImage));
 
+    // Always case-insensitive, as Windows paths are, wherever the host runs. Named entries are spelled from the
+    // installation root's final path, the spelling a caller's image is reported in.
     static bool Same(string image, string? app) => app is not null
         && string.Equals(Path.GetFullPath(image), Path.GetFullPath(app), StringComparison.OrdinalIgnoreCase);
 

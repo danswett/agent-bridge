@@ -245,6 +245,10 @@ or an incomplete parent chain. The pipe's same-user and same-elevation checks st
 apply, and the connecting process's own full executable path must be known and match; an app
 somewhere above another executable does not qualify. This never changes the caller's
 person classification or permits `host.update.depart`, management or Install presses.
+In an installation that uses slots, "the canonical `AgentBridge.exe`" is the app of any
+folder the slot pointer names, its Previous slot as well as its Current one, once each is
+verified (`SlotLayout.NamedEntries`), so the app of the slot just switched away from may
+still report.
 
 `session.launch` checks caller classification afresh. An untraceable caller is refused
 with `untraceableCaller` and audited as `unknown:local`, without trusting identity fields
