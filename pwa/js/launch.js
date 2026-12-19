@@ -11,6 +11,50 @@ export const LAUNCH = Object.freeze({
   launch: 'session.launch',
 });
 
+// The launch brief (docs/design/shared-launch-brief.md): a host that says launch.brief composes a new session's prompt from its own
+// pack, for the role and provider picked. The form shows the text brief.preview gave and sends back its digest, never the text.
+export const BRIEF = Object.freeze({
+  capability: 'launch.brief',
+  preview: 'brief.preview',
+  roles: Object.freeze(['builder', 'reviewer', 'lead', 'quality', 'helper']),
+  providers: Object.freeze(['github', 'ado']),
+  // A refusal in exactly these words: the brief changed on the machine since the form showed it.
+  stale: 'brief preview is stale; reopen the form',
+});
+
+// LaunchBriefDigest.Valid: shape only; the host checks the role and provider against its catalog and the digest against its prompt.
+const briefName = (s) => typeof s === 'string' && /^[a-z]{1,16}$/.test(s);
+export const briefDigest = (s) => typeof s === 'string' && /^sha256:[0-9a-f]{64}$/.test(s);
+const validBrief = (b) => !!b && briefName(b.role) && briefName(b.provider) && briefDigest(b.shownDigest);
+
+// brief.preview's result: the standing text and its digest, or null when the digest is not one. A text that is not one reads as "", as the host's.
+export function readBriefPreview(raw) {
+  if (!briefDigest(raw?.digest)) { return null; }
+  return { text: typeof raw.text === 'string' ? raw.text : '', digest: raw.digest };
+}
+
+// LaunchBrief.Digest, as the host's: sha256: and the lowercase hex of SHA-256 over the text's UTF-8.
+export async function briefDigestOf(text) {
+  const hash = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+  return `sha256:${Array.from(hash, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
+// LaunchBriefDigest.Shows, as the desktop's: the digest goes back as what the person saw, so a preview is shown
+// only when its text is non-empty and is what its digest is of.
+export async function briefShown(p) {
+  return typeof p?.text === 'string' && p.text.length > 0 && briefDigest(p.digest) && await briefDigestOf(p.text) === p.digest;
+}
+
+// The form's own words for a launch brief not ready to send, as the desktop's: null when it is, or there is none.
+export function briefProblem(l) {
+  const b = l.launchBrief;
+  return !b ? null
+    : !b.provider ? 'pick a provider for the launch brief, or set Brief role to None'
+      : !b.shownDigest ? 'the launch brief is not shown yet; wait for it, or set Brief role to None'
+        : !l.prompt ? "a launch brief needs the session's assignment in the first message"
+          : l.oneShot === true ? 'a launch brief is only for a session that stays' : null;
+}
+
 export const LAUNCHERS = Object.freeze(['agency', 'copilot', 'claude', 'codex']);
 export const ASK = 'ask';
 export const ALLOW_ALL = 'allowAll';
@@ -37,6 +81,10 @@ const commandPart = (s, max) => typeof s === 'string' && s.length > 0 && s.lengt
 // Null when the launch can be sent; otherwise why not, in the host's words.
 export function checkLaunch(l) {
   if (l.fleetName != null && (l.resume != null || l.transfer != null)) { return 'fleetName is only for a new session'; }
+  if (l.launchBrief != null) {
+    if (!validBrief(l.launchBrief)) { return 'launchBrief needs a role, a provider and the shownDigest of the brief.preview the form showed'; }
+    if (l.resume != null || l.transfer != null || l.oneShot === true) { return 'launchBrief is only for a new session, without oneShot'; }
+  }
   if (l.agent != null && !LAUNCHERS.includes(l.agent)) { return `unknown agent '${cut(l.agent)}'; this protocol launches ${LAUNCHERS.join(', ')}`; }
   if (l.headless === true && (!['copilot', 'codex'].includes(l.agent) || l.resume != null || l.transfer != null || l.oneShot === true || (l.attachments?.length ?? 0) > 0)) {
     return 'headless is only for an explicit new copilot or codex session, without oneShot or attachments';

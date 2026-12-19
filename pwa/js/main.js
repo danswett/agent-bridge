@@ -454,6 +454,8 @@ async function startDemo() {
     progress: params.get('progress') !== '0',
     // ?inbox=1: a host that offers each session's inbox to this device (#5891).
     inbox: params.get('inbox') === '1',
+    // ?brief=1: a host that composes a launch brief, shown in the launch form.
+    briefing: params.get('brief') === '1',
   });
   if (params.get('signin') === '1') { demoSignIn(host); }
   host.updateStepMs = Number(params.get('updateStep')) || host.updateStepMs;

@@ -119,6 +119,56 @@ test.describe('on a phone', () => {
     await expect(field(page, 'fleetName')).toBeHidden();
   });
 
+  // The launch brief (T5c, as T5b on the desktop): the machine's text for a role and provider is shown, and its digest sent; a brief changed
+  // on the machine since is refused in its words, and the new text shown for the next press.
+  test('a launch brief shows the machine\'s text and sends its digest, and a stale one is shown again', async ({ page }) => {
+    await openDemo(page, '&brief=1');
+    await openPanel(page);
+    await settled(page);
+    await expect(field(page, 'briefProvider')).toBeHidden();
+    await field(page, 'briefRole').selectOption('builder');
+    await expect(panel(page).locator('.launch-brief-note')).toHaveText('Pick a provider to see the brief.');
+    await field(page, 'briefProvider').selectOption('ado');
+    const text = panel(page).locator('.launch-brief-text');
+    await expect(text).toContainText('You are a builder on the demo fleet (pack r1).');
+    await expect(text).toContainText('Azure DevOps');
+
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText("Not launched: a launch brief needs the session's assignment in the first message.");
+    expect(await log(page)).toEqual([]);
+
+    await field(page, 'prompt').fill('Fix #1');
+    await page.evaluate(() => { window.agentBridgeDemo.host.briefRevision = 2; });
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText('Not launched: the launch brief changed on the machine. Its new text is shown; check it and press Launch again.');
+    await expect(text).toContainText('(pack r2)');
+
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText(/^Session started/);
+    const sent = (await log(page)).at(-1);
+    expect(sent.launchBrief).toEqual({ role: 'builder', provider: 'ado', shownDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/) });
+    expect(sent.prompt).toBe('Fix #1');
+  });
+
+  // Q16 on #8475: the digest goes back as what the person saw, so an answer whose text is empty, missing or not what the machine's
+  // genuine digest is of is not shown, and nothing launches with it.
+  for (const tamper of ['empty', 'other', 'missing']) {
+    test(`a brief.preview whose text is ${tamper} is not shown and does not launch`, async ({ page }) => {
+      await openDemo(page, '&brief=1');
+      await openPanel(page);
+      await settled(page);
+      await page.evaluate((t) => { window.agentBridgeDemo.host.briefTamper = t; }, tamper);
+      await field(page, 'prompt').fill('Fix #1');
+      await field(page, 'briefRole').selectOption('builder');
+      await field(page, 'briefProvider').selectOption('ado');
+      await expect(panel(page).locator('.launch-brief-note')).toHaveText(/^Couldn't read the brief/);
+      await expect(panel(page).locator('.launch-brief-text')).toBeHidden();
+      await launchButton(page).tap();
+      await expect(status(page)).toHaveText('Not launched: the launch brief is not shown yet; wait for it, or set Brief role to None.');
+      expect(await log(page)).toEqual([]);
+    });
+  }
+
   test('resuming a session reopens it in its own folder: no workspace is sent, and it leaves the list', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);

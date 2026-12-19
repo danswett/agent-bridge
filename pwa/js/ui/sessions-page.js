@@ -20,7 +20,7 @@ import { replyAccount } from '../reply-state.js';
 import { StopService } from '../stop-service.js';
 import { LaunchService } from '../launch-service.js';
 import { LaunchOptionsCache } from '../launch-options-cache.js';
-import { LAUNCH, TRUST } from '../launch.js';
+import { BRIEF, LAUNCH, TRUST } from '../launch.js';
 import { TRANSFER } from '../transfer.js';
 import { Capabilities } from '../protocol.js';
 import { AttachmentLimits } from '../attachments.js';
@@ -1138,7 +1138,14 @@ export class SessionsPage {
       transfers: link?.capabilities.includes(TRANSFER.capability) ? this.transfers(id) : null,
       // A held machine's folder-trust questions are shown, not answered.
       trust: !held && link?.capabilities.includes(TRUST.capability) ? this.trust(id) : null,
+      // A machine that composes the launch brief (launch.brief): its standing text for a role and provider.
+      brief: !held && link?.capabilities.includes(BRIEF.capability) ? { preview: (role, provider) => this.#askBrief(id, role, provider) } : null,
     };
+  }
+
+  #askBrief(id, role, provider) {
+    const client = this.hosts.link(id)?.client;
+    return client ? client.briefPreview(role, provider) : Promise.reject(new Error('not connected'));
   }
 
   #syncLoads(links) {

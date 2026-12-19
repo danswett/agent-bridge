@@ -43,7 +43,7 @@ import { USAGE } from './usage.js';
 import { UPDATE } from './update.js';
 import { SIGN_IN_DEVICES } from './signin-devices.js';
 import { DIAGNOSTICS } from './diagnostics.js';
-import { LAUNCH, TRUST, checkLaunch, flattenPrompt, trustAction } from './launch.js';
+import { BRIEF, LAUNCH, TRUST, briefDigestOf, checkLaunch, flattenPrompt, trustAction } from './launch.js';
 import { TRANSFER, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
 import { ESCAPED_CAPABILITY } from './escaped.js';
 import { P256KeyPair } from './noise-p256.js';
@@ -241,12 +241,14 @@ export class DemoHost {
   // diagnosticsReason: why this channel does not offer it, absent when it does (#1947).
   // history: false plays a host from before session.history (#292), which does not offer it.
   // inbox: true, one that offers #5868's person inbox verbs to this device (#5891).
-  constructor(fixture, { readOnly = null, machineId = 'demo', machineName = 'Demo machine', answerDelayMs = 700, answering = true, replying = answering, attaching = replying, large = attaching, stopping = answering, approving = answering, confirming = approving, stopWindowMs = 10000, usage = true, launching = answering, transferring = launching, trusting = launching, updating = false, updatingNow = false, signingIn = false, progress = true, diagnosing = false, diagnosticsReason = null, history = true, inbox = false } = {}) {
+  // briefing: true, one that composes the launch brief (launch.brief); briefRevision is its pack's, which a test raises to make a preview stale.
+  constructor(fixture, { readOnly = null, machineId = 'demo', machineName = 'Demo machine', answerDelayMs = 700, answering = true, replying = answering, attaching = replying, large = attaching, stopping = answering, approving = answering, confirming = approving, stopWindowMs = 10000, usage = true, launching = answering, transferring = launching, trusting = launching, updating = false, updatingNow = false, signingIn = false, progress = true, diagnosing = false, diagnosticsReason = null, history = true, inbox = false, briefing = false } = {}) {
     this.machine = { id: machineId, name: machineName, os: 'windows', hostVersion: '0.1.0', dev: true, ...(readOnly ? { readOnly } : {}), ...(!diagnosing && diagnosticsReason ? { diagnosticsReason } : {}) };
     this.usage = demoUsage();
     this.answerDelayMs = answerDelayMs;
     this.stopWindowMs = stopWindowMs;
-    this.capabilities = ['sessions.read', ...(answering ? ['sessions.answer'] : []), ...(answering && approving ? ['sessions.approve'] : []), ...(answering && confirming ? [ESCAPED_CAPABILITY] : []), ...(replying ? ['sessions.reply'] : []), ...(replying && attaching ? ['sessions.attach'] : []), ...(replying && attaching && large ? ['sessions.attach.blob'] : []), ...(stopping ? ['sessions.stop'] : []), ...((answering || replying) && progress ? ['sessions.progress'] : []), ...(usage ? [USAGE.capability] : []), ...(launching ? [LAUNCH.capability] : []), ...(launching && transferring ? [TRANSFER.capability] : []), ...(launching && trusting ? [TRUST.capability] : []), ...(updating ? [UPDATE.capability] : []), ...(signingIn && answering ? [SIGN_IN.capability] : []), ...(diagnosing ? [DIAGNOSTICS.capability] : []), ...(history ? [HISTORY.capability] : []), ...(inbox ? [INBOX.capability] : [])];
+    this.capabilities = ['sessions.read', ...(answering ? ['sessions.answer'] : []), ...(answering && approving ? ['sessions.approve'] : []), ...(answering && confirming ? [ESCAPED_CAPABILITY] : []), ...(replying ? ['sessions.reply'] : []), ...(replying && attaching ? ['sessions.attach'] : []), ...(replying && attaching && large ? ['sessions.attach.blob'] : []), ...(stopping ? ['sessions.stop'] : []), ...((answering || replying) && progress ? ['sessions.progress'] : []), ...(usage ? [USAGE.capability] : []), ...(launching ? [LAUNCH.capability] : []), ...(launching && transferring ? [TRANSFER.capability] : []), ...(launching && trusting ? [TRUST.capability] : []), ...(updating ? [UPDATE.capability] : []), ...(signingIn && answering ? [SIGN_IN.capability] : []), ...(diagnosing ? [DIAGNOSTICS.capability] : []), ...(history ? [HISTORY.capability] : []), ...(inbox ? [INBOX.capability] : []), ...(launching && briefing ? [BRIEF.capability] : [])];
+    this.briefRevision = 1;
     if (diagnosing) { this.diagnostics = demoDiagnostics(); }
     if (updating) {
       this.update = { current: '0.1.0', installer: true, available: '0.2.0', notes: 'Updates from your phone', checkedAt: now(), phase: 'idle', automatic: false };
@@ -352,6 +354,16 @@ export class DemoHost {
       case LAUNCH.launch:
         if (!this.capabilities.includes(LAUNCH.capability)) { break; }
         return this.#launch(data, reply);
+      case BRIEF.preview: {
+        if (!this.capabilities.includes(BRIEF.capability)) { break; }
+        const { role, provider } = data ?? {};
+        if (!BRIEF.roles.includes(role) || !BRIEF.providers.includes(provider)) {
+          return t.deliver({ re: id, ok: false, error: `no launch brief for role '${role}' and provider '${provider}'` });
+        }
+        // A test's answer that keeps the genuine digest but not its text (Q16 on #8475).
+        this.#brief(role, provider).then((brief) => reply({ empty: { ...brief, text: '' }, other: { ...brief, text: 'something else entirely' }, missing: { digest: brief.digest } }[this.briefTamper] ?? brief));
+        return;
+      }
       case TRUST.answer:
         if (!this.capabilities.includes(TRUST.capability)) { break; }
         return this.#answerTrust(data, reply);
@@ -585,6 +597,11 @@ export class DemoHost {
     return { turns: page, start: turns.length > served.length ? { limited: true } : { at: served[0]?.at ?? s.startedAt ?? now() } };
   }
 
+  async #brief(role, provider) {
+    const text = `You are a ${role} on the demo fleet (pack r${this.briefRevision}).\nWork items and pull requests are on ${provider === 'ado' ? 'Azure DevOps' : 'GitHub'}.\nYour assignment follows in the first message.`;
+    return { text, digest: await briefDigestOf(text) };
+  }
+
   #launch(data, reply) {
     this.launchLog.push(clone(data ?? null));
     const request = typeof data?.request === 'string' ? data.request : '';
@@ -599,7 +616,7 @@ export class DemoHost {
 
   // As a host decides: what it does not offer is refused, in its words; otherwise the session
   // starts in the workspace (or the resumed session's folder) and is upserted.
-  #decideLaunch(data, scripted) {
+  async #decideLaunch(data, scripted) {
     const o = this.launchOptions;
     if (scripted && scripted.outcome !== 'started') {
       const reasons = {
@@ -612,6 +629,12 @@ export class DemoHost {
     }
     const problem = checkLaunch(data);
     if (problem) { return { outcome: 'refused', reason: problem }; }
+    // The digest is the brief as the machine would compose it now: one shown before its pack changed is stale.
+    if (data.launchBrief) {
+      if (!this.capabilities.includes(BRIEF.capability)) { return { outcome: 'refused', reason: 'this machine does not compose a launch brief' }; }
+      if (!BRIEF.roles.includes(data.launchBrief.role) || !BRIEF.providers.includes(data.launchBrief.provider)) { return { outcome: 'refused', reason: `no launch brief for role '${data.launchBrief.role}' and provider '${data.launchBrief.provider}'` }; }
+      if (data.launchBrief.shownDigest !== (await this.#brief(data.launchBrief.role, data.launchBrief.provider)).digest) { return { outcome: 'refused', reason: BRIEF.stale }; }
+    }
     if (data.transfer) { return this.#decideTransfer(data); }
     const resume = data.resume ? o.resumable.find((r) => r.id === data.resume) : null;
     if (data.resume && !resume) { return { outcome: 'refused', reason: `No resumable session '${data.resume}' on this machine; it is not on its resume list` }; }

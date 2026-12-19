@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import vm from 'node:vm';
 import * as launch from '../../js/launch.js';
 import * as follow from '../../js/launch-follow.js';
@@ -152,6 +153,48 @@ test('launch options drop absent or malformed resumable omissions', () => {
     { omitted: Number.MAX_SAFE_INTEGER + 1 },
   ]) {
     assert.deepEqual(readLaunchOptions({ resumableIncomplete: raw }), olderHost);
+  }
+});
+
+test('a launch brief goes only with a role, a provider and the digest shown, and only for a new session that stays', () => {
+  const digest = `sha256:${'a1'.repeat(32)}`;
+  const brief = { role: 'builder', provider: 'github', shownDigest: digest };
+  const base = { agent: 'copilot', workspace: 'B', prompt: 'build #1' };
+  assert.equal(checkLaunch({ ...base, launchBrief: brief }), null);
+  for (const b of [{ ...brief, role: 'Builder' }, { ...brief, provider: 'gitlab1' }, { ...brief, shownDigest: 'sha256:AB' }, { role: 'builder' }, 'builder']) {
+    assert.match(checkLaunch({ ...base, launchBrief: b }), /launchBrief needs a role, a provider and the shownDigest/);
+  }
+  for (const l of [{ resume: 'x', workspace: undefined }, { transfer: {} }, { oneShot: true }]) {
+    assert.equal(checkLaunch({ ...base, ...l, launchBrief: brief }), 'launchBrief is only for a new session, without oneShot');
+  }
+  // The form's own words come first, as the desktop's, for what it has not yet got.
+  assert.equal(launch.briefProblem(base), null);
+  assert.equal(launch.briefProblem({ ...base, launchBrief: brief }), null);
+  assert.equal(launch.briefProblem({ ...base, launchBrief: { role: 'builder' } }), 'pick a provider for the launch brief, or set Brief role to None');
+  assert.equal(launch.briefProblem({ ...base, launchBrief: { role: 'builder', provider: 'ado' } }), 'the launch brief is not shown yet; wait for it, or set Brief role to None');
+  assert.equal(launch.briefProblem({ agent: 'copilot', workspace: 'B', launchBrief: brief }), "a launch brief needs the session's assignment in the first message");
+  assert.equal(launch.briefProblem({ ...base, oneShot: true, launchBrief: brief }), 'a launch brief is only for a session that stays');
+});
+
+test('a brief.preview answer is read only whole: its text and a sha256 digest', () => {
+  const digest = `sha256:${'0f'.repeat(32)}`;
+  assert.deepEqual(launch.readBriefPreview({ text: 'You are a builder.', digest, extra: 1 }), { text: 'You are a builder.', digest });
+  assert.deepEqual(launch.readBriefPreview({ text: 1, digest }), { text: '', digest });
+  for (const raw of [null, {}, { text: 'x' }, { text: 'x', digest: digest.toUpperCase() }, { text: 'x', digest: digest.slice(0, -1) }]) {
+    assert.equal(launch.readBriefPreview(raw), null);
+  }
+  assert.equal(describeLaunch({ state: 'done', outcome: 'refused', reason: launch.BRIEF.stale }).text,
+    'Not launched: the launch brief changed on the machine. Its new text is shown; check it and press Launch again.');
+});
+
+// Q16 on #8475: the digest goes back as what the person saw, so a preview is shown only when its text is what its digest is of,
+// as the host's LaunchBrief.Digest: sha256: and the lowercase hex of SHA-256 over the text's UTF-8.
+test('a brief.preview answer is shown only when its text is non-empty and is what its digest is of', async () => {
+  const text = 'You are a builder on the demo fleet — pack r1.';
+  const digest = `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`;
+  assert.equal(await launch.briefShown({ text, digest }), true);
+  for (const preview of [null, { text: '', digest }, { text: 'something else entirely', digest }, { text: `${text} `, digest }]) {
+    assert.equal(await launch.briefShown(preview), false);
   }
 });
 
