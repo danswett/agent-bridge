@@ -213,7 +213,9 @@ internal static class SupervisorMode
             {
                 await pressing.WaitAsync(stop);
                 try { await hosts(AtStart, host.Profile, stop); }
-                catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException)) { log($"supervise: {host.Profile}'s host was not started: {e.Message}"); }
+                // Only the supervisor's own stop ends bring-up; a cancel from inside one host's start is that host's failure.
+                catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)
+                    && !(e is OperationCanceledException && stop.IsCancellationRequested)) { log($"supervise: {host.Profile}'s host was not started: {e.Message}"); }
                 finally { pressing.Release(); }
             }
         }

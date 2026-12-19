@@ -266,4 +266,27 @@ public sealed class SupervisorModeTests : IDisposable
         Assert.Equal([0, 0], codes);
         Assert.Single(logged, m => m.Contains("a supervisor is already running", StringComparison.Ordinal));
     }
+
+    // #8783 review: a host start cancelled by something other than the supervisor's own stop (a timeout inside it) is
+    // that host's failure, not the end of bring-up.
+    [Fact]
+    public async Task A_host_start_cancelled_by_anything_but_the_stop_does_not_skip_the_hosts_after_it()
+    {
+        Own();
+        Directory.CreateDirectory(Path.Combine(Profiles, "a-down"));
+        Directory.CreateDirectory(Path.Combine(Profiles, "b-down"));
+        var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task Hosts(string op, string profile, CancellationToken ct)
+        {
+            if (profile == "b-down") { reached.TrySetResult(); }
+            return profile == "a-down" ? Task.FromException(new TaskCanceledException("timed out")) : Task.CompletedTask;
+        }
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var serving = SupervisorMode.RunAsync(Root, Profiles, m => { lock (logged) { logged.Add(m); } }, stop.Token, Hosts, (_, _) => null);
+        var started = await Task.WhenAny(reached.Task, Task.Delay(TimeSpan.FromSeconds(10)));
+        await stop.CancelAsync();
+        Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Same(reached.Task, started);
+        Assert.Contains(logged, m => m.Contains("a-down's host was not started", StringComparison.Ordinal));
+    }
 }
