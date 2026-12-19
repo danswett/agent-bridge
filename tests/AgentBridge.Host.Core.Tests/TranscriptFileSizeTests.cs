@@ -100,9 +100,7 @@ public class TranscriptFileSizeTests
         using var f = new Fixture();
         const string id = "77777777-7777-4777-8777-777777777777";
         var path = f.CopilotSession(id, 100);
-        Fixture.Append(path, Copilot.User("go", 1));
-        Fixture.Append(path, Copilot.TurnStart(2));
-        Fixture.Append(path, Copilot.TurnEnd(3));
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
         f.Processes.Run(AgentKind.Copilot, 100);
         await using var source = new SessionSource(f.Options(), f.Processes, f.Time, hostId: "host-one");
         await source.RefreshAsync();
@@ -136,34 +134,32 @@ public class TranscriptFileSizeTests
         Assert.True(partial.Value.Consumed < new FileInfo(path).Length);
     }
 
-    // Q8's read of #8458 at dfb20a52 (P1): a transcript emptied or replaced resets the parser, which dates nothing, while the status keeps its
-    // old idle time. That complete read of nothing is no reading until the new transcript itself dates the status.
-    [Fact]
-    public async Task A_reset_transcript_gives_no_turn_reading_until_it_dates_the_status_itself()
+    // Q8 at dfb20a52 and Q17 at f04588e9 (P1s on #8458): a transcript emptied or replaced resets the parser, which dates nothing, while the
+    // status keeps its old idle time. No consumed length is given, even when that read fails after parsing and the next pass finds it
+    // unchanged, until the new transcript itself dates the status.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_reset_transcript_gives_no_consumed_length_until_it_dates_the_status_itself(bool readFails)
     {
         using var f = new Fixture();
         const string id = "66666666-6666-4666-8666-666666666666";
         var path = f.CopilotSession(id, 100);
-        Fixture.Append(path, Copilot.User("go", 1));
-        Fixture.Append(path, Copilot.TurnStart(2));
-        Fixture.Append(path, Copilot.TurnEnd(3));
-        f.Processes.Run(AgentKind.Copilot, 100);
-        await using var source = new SessionSource(f.Options(), f.Processes, f.Time, hostId: "host-one");
-        await source.RefreshAsync();
-        Assert.NotNull(source.TurnReading(id));
-        File.WriteAllText(path, "");
+        Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        tracker.Update(discovered);
+        Assert.NotNull(tracker.TranscriptConsumed);
+        File.WriteAllText(path, readFails ? "{\"type\":\"session.info\"}\n" : "");
+        tracker.Tail!.AfterParse = readFails ? () => throw new IOException("anchor read failed") : null;
+        tracker.Update(discovered);
+        Assert.Null(tracker.TranscriptConsumed);
+        tracker.Tail.AfterParse = null;
+        tracker.Update(discovered);
+        Assert.Null(tracker.TranscriptConsumed);
+        Fixture.Append(path, Copilot.TurnStart(5), Copilot.TurnEnd(6));
         f.Time.Advance(TimeSpan.FromSeconds(1));
-        await source.RefreshAsync();
-        Assert.Null(source.TurnReading(id));
-        await source.RefreshAsync();
-        Assert.Null(source.TurnReading(id));
-        Fixture.Append(path, Copilot.TurnStart(5));
-        Fixture.Append(path, Copilot.TurnEnd(6));
-        f.Time.Advance(TimeSpan.FromSeconds(1));
-        await source.RefreshAsync();
-        var dated = source.TurnReading(id);
-        Assert.NotNull(dated);
-        Assert.Equal((SessionStatus.Idle, new FileInfo(path).Length), (dated.Value.Session.Status, dated.Value.Consumed));
+        Assert.Equal((SessionStatus.Idle, new FileInfo(path).Length), (tracker.Update(discovered).Status, tracker.TranscriptConsumed));
     }
 
     [Fact]

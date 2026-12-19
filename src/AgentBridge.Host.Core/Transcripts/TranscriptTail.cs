@@ -58,6 +58,9 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
 
     public long Offset => _offset;
 
+    // A new one each time the parser is reset, before any I/O that can fail.
+    internal Guid Epoch => _readEpoch;
+
     // I/O success does not recover state omitted by a skim or dropped line. Only a
     // restart that parses the entire transcript can establish complete evidence.
     public bool Complete { get; private set; }
