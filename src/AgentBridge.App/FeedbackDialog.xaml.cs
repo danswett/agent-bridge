@@ -19,6 +19,7 @@ public sealed partial class FeedbackDialog : ContentDialog
     readonly FeedbackAvailability availability;
     // #7700: one wake when Try again opens (RetryDueIn), not a 1 s tick for the dialog's whole life.
     readonly DispatcherTimer clock = new();
+    readonly DueWake wake;
     bool closed;
 
     internal FeedbackDialog(IFeedbackBundleSource? source = null, IFeedbackSender? sender = null,
@@ -30,6 +31,7 @@ public sealed partial class FeedbackDialog : ContentDialog
         this.recovery = recovery is not null;
         component = HostCrashOffer.IsComponent(recovery) ? recovery!.Component : null;
         InitializeComponent();
+        wake = new DueWake(() => closed || !opened ? null : send?.RetryDueIn, Arm, Draw);
         if (this.recovery)
         {
             Title = component switch { HostCrashOffer.Component => "Report the host's crash", HostCrashOffer.HookComponent => "Report the agent hook's failure", _ => "Report the previous app run" };
@@ -48,7 +50,7 @@ public sealed partial class FeedbackDialog : ContentDialog
             review.PropertyChanged += Changed;
             send.PropertyChanged += Changed;
         }
-        clock.Tick += UiCallbacks.TimerTicks((_, _) => { clock.Stop(); send?.RefreshRetry(); Schedule(); });
+        clock.Tick += UiCallbacks.TimerTicks((_, _) => { clock.Stop(); send?.RefreshRetry(); wake.Changed(); });
         Opened += (_, _) =>
         {
             if (GetTemplateChild("CloseButton") is Button close)
@@ -57,22 +59,23 @@ public sealed partial class FeedbackDialog : ContentDialog
                 AutomationProperties.SetName(close, "Close feedback");
             }
             review?.Start();
-            if (review is not null) { opened = true; Schedule(); (this.recovery ? Preview : Note).Focus(FocusState.Programmatic); }
+            if (review is not null) { opened = true; wake.Changed(); (this.recovery ? Preview : Note).Focus(FocusState.Programmatic); }
         };
         Closed += (_, _) => Clear();
         Draw();
     }
 
-    void Changed(object? sender, PropertyChangedEventArgs e) { if (!closed) { Draw(); Schedule(); } }
+    void Changed(object? sender, PropertyChangedEventArgs e) { if (!closed) { wake.Changed(); } }
 
     bool opened;
 
-    // A due-time wake for the one change time alone makes; just past it, and again if a tick comes early.
-    void Schedule()
+    // A due-time wake for the one change time alone makes: just past it, or at the recheck that
+    // catches a wall clock moved past it (FeedbackSendViewModel.RetryRecheck).
+    void Arm(TimeSpan? due)
     {
         clock.Stop();
-        if (closed || !opened || send?.RetryDueIn is not { } due) { return; }
-        clock.Interval = due + TimeSpan.FromMilliseconds(50);
+        if (due is not { } d) { return; }
+        clock.Interval = d + TimeSpan.FromMilliseconds(50);
         clock.Start();
     }
 

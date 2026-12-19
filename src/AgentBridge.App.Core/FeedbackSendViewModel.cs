@@ -72,8 +72,10 @@ public sealed class FeedbackSendViewModel : Observable
         : "";
 
     // #7700: how long until CanRetry and RetryHint next change by time alone (an AfterDelay wait still to run), else null.
+    // At most RetryRecheck, so a wall clock moved past RetryAt is seen then, not at the old deadline.
+    public static readonly TimeSpan RetryRecheck = TimeSpan.FromSeconds(15);
     public TimeSpan? RetryDueIn => !closed && state == FeedbackSendState.Failed && retry == FeedbackRetry.AfterDelay && retryAt is { } at && now() is var t && t < at
-        ? at - t : null;
+        ? (at - t < RetryRecheck ? at - t : RetryRecheck) : null;
 
     // The failure line is the one thing the "Report this" link sits beside.
     public bool Failed => state is FeedbackSendState.Failed or FeedbackSendState.TooLarge or FeedbackSendState.Refused;

@@ -144,12 +144,45 @@ public sealed class FeedbackFailureTests
         var vm = Ready(sender, () => clock);
         Assert.Null(vm.RetryDueIn);
         await vm.SendAsync();
-        Assert.Equal(TimeSpan.FromSeconds(30), vm.RetryDueIn);
+        Assert.Equal(FeedbackSendViewModel.RetryRecheck, vm.RetryDueIn);
+        clock = T0.AddSeconds(20);
+        Assert.Equal(TimeSpan.FromSeconds(10), vm.RetryDueIn);
         clock = T0.AddSeconds(30);
         Assert.Null(vm.RetryDueIn);
         Assert.True(vm.CanRetry);
         await vm.RetryAsync();
         Assert.Null(vm.RetryDueIn);
+    }
+
+    // A wall clock moved forward past RetryAt is seen at the next recheck, not at the old deadline.
+    [Fact]
+    public async Task A_long_wait_is_rechecked_so_a_clock_moved_past_RetryAt_opens_Try_again()
+    {
+        var clock = T0;
+        var vm = Ready(new FakeSender().Then(Fail(FeedbackRetry.AfterDelay, TimeSpan.FromMinutes(10), FeedbackFailureReason.RateLimited)), () => clock);
+        await vm.SendAsync();
+        Assert.Equal(FeedbackSendViewModel.RetryRecheck, vm.RetryDueIn);
+        clock = T0.AddMinutes(11);
+        Assert.Null(vm.RetryDueIn);
+        Assert.True(vm.CanRetry);
+    }
+
+    // The draw and the next wake read the clock apart: a change that falls between them is drawn now,
+    // or woken for, never neither (Try again left disabled with nothing due).
+    [Fact]
+    public async Task A_retry_opening_between_the_wake_and_the_draw_is_never_missed()
+    {
+        var clock = T0;
+        var vm = Ready(new FakeSender().Then(Fail(FeedbackRetry.AfterDelay, TimeSpan.FromSeconds(1), FeedbackFailureReason.RateLimited)), () => clock);
+        await vm.SendAsync();
+        clock = T0.AddMilliseconds(999);
+        bool? drawn = null;
+        TimeSpan? armed = null;
+        var reads = 0;
+        var wake = new DueWake(() => { var d = vm.RetryDueIn; if (++reads == 1) { clock = T0.AddSeconds(1); } return d; }, a => armed = a,
+            () => { drawn = vm.CanRetry; if (++reads == 1) { clock = T0.AddSeconds(1); } });
+        wake.Changed();
+        Assert.True(drawn == true || armed is not null, $"drawn {drawn}, armed {armed}");
     }
 
     [Fact]
