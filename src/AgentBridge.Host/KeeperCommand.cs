@@ -85,7 +85,7 @@ public static class KeeperCommand
                     // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent. #8600:
                     // the count is the session's whole backlog, not only the one prompt ACP holds while the drain's pass waits on it.
                     KeeperDrain? opened = null;
-                    (int Count, Guid? Oldest, DateTimeOffset? Since)? Backlog()
+                    (int Count, int Urgent, Guid? Oldest, DateTimeOffset? Since)? Backlog()
                     {
                         // Read off the store; at keeper end the drain may be gone, and the runtime's own count still stands.
                         try { return Volatile.Read(ref opened)?.Backlog; }
@@ -96,13 +96,7 @@ public static class KeeperCommand
                         KeeperWatch.Every, KeeperWatch.After, linked.Token, () => Backlog() is { Oldest: { } o, Since: { } s } ? (o, s) : null);
                     // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1), with the oldest op
                     // waiting and since when (#8600).
-                    KeeperTurn? Reported()
-                    {
-                        var t = adapter.TurnReport;
-                        if (t is not { Held: > 0 } || Backlog() is not { } b) { return t; }
-                        return t with { Held = Math.Max(t.Held, b.Count), Oldest = b is { Oldest: { } o, Since: { } s } ? (o, s) : null };
-                    }
-                    _ = KeeperTurnReport.RunAsync(Reported,
+                    _ = KeeperTurnReport.RunAsync(() => KeeperTurnReport.Merge(adapter.TurnReport, Backlog),
                         () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
                         async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, KeeperTurnReport.Payload(launch.RequestId, t), ct: c), "reported"),
                         () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);

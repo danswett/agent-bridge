@@ -44,14 +44,16 @@ public sealed class KeeperDrain : IDisposable
 
     // #8600: the session's mail not yet admitted by the runtime: the one a pass is waiting on and every one behind it, not the runtime's own
     // FIFO alone (ACP holds one there while the turn runs), with the oldest of them and when it was admitted. Mail held for good is skipped by
-    // the pass, so it is not behind anything.
-    public (int Count, Guid? Oldest, DateTimeOffset? Since) Backlog
+    // the pass, so it is not behind anything. #8692: with how many of them are urgent, so the turn report's urgent has the same source as its held.
+    public (int Count, int Urgent, Guid? Oldest, DateTimeOffset? Since) Backlog
     {
         get
         {
             var behind = Queued(controls: false).Where(op => store.Outcome(op)?.Receipt.Reason is not { } why
-                || !why.StartsWith(InboxHost.Held, StringComparison.Ordinal) && !why.StartsWith("unsupported:", StringComparison.Ordinal)).ToList();
-            return behind is [var first, ..] ? (behind.Count, first, store.Load(first)?.AcceptedAt) : (0, null, null);
+                || !why.StartsWith(InboxHost.Held, StringComparison.Ordinal) && !why.StartsWith("unsupported:", StringComparison.Ordinal))
+                .Select(op => (Op: op, Envelope: store.Load(op))).ToList();
+            var urgent = behind.Count(b => b.Envelope?.Fields.Class == MessageClass.Urgent);
+            return behind is [var first, ..] ? (behind.Count, urgent, first.Op, first.Envelope?.AcceptedAt) : (0, 0, null, null);
         }
     }
 
