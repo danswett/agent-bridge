@@ -175,7 +175,9 @@ public sealed class SessionReaperService : IAsyncDisposable
         var routed = new List<SessionReaperStaleIntent>(stale.Count);
         foreach (var intent in stale)
         {
-            if (intent.Operation != "notify-session" || await route(intent.Session, token) is not { } lead) { routed.Add(intent); continue; }
+            if (intent.Operation != "notify-session") { routed.Add(intent); continue; }
+            // A notice with no recorded lead is undeliverable, said so in the receipt and the log, never left unaddressed (#8256 read).
+            var lead = await route(intent.Session, token) ?? new LeadNoticeRoute(null, Undeliverable: "no recorded lead");
             routed.Add(intent with { Target = lead.Session, TargetRoleId = lead.RoleId, Undeliverable = lead.Undeliverable });
             if (lead.Undeliverable is { } why) { log($"session reaper stale dry-run: notice for {intent.Session} undeliverable: {why}"); }
         }

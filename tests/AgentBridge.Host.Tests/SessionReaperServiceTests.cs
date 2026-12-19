@@ -734,6 +734,13 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.Equal(((string?)null, "no verified holder"), (notice.Target, notice.Undeliverable));
         Assert.Contains(log, line => line == $"session reaper stale dry-run: notice for {Target.Session} undeliverable: no verified holder");
         Assert.Empty(dead.Ended);
+
+        // #8256 read: a session with no recorded lead is undeliverable in the receipt and the log, never an unaddressed notice.
+        route = null;
+        clock.Advance(TimeSpan.FromMinutes(1));
+        var orphan = Assert.Single((await service.CycleAsync())!.Stale!, intent => intent.Operation == "notify-session");
+        Assert.Equal(((string?)null, (string?)null, "no recorded lead"), (orphan.Target, orphan.TargetRoleId, orphan.Undeliverable));
+        Assert.Contains(log, line => line == $"session reaper stale dry-run: notice for {Target.Session} undeliverable: no recorded lead");
     }
 
     [Fact]

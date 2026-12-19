@@ -1258,9 +1258,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
         Action<string>? auditRegistered = null;
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
-        // Marked headless, so a restart before the keeper's launch row exists is still recovered (RecoverHeadless).
+        // Marked headless, so a restart before the keeper's launch row exists is still recovered (RecoverHeadless). An agent's headless
+        // launch records its lead as StartAsync does, so its stale notices can be routed.
+        var lead = LaunchLead(agentPrincipal);
         provenance.Preparing(key, "", worker ? "fleet" : null, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), depth: agentPrincipal is not null ? 1 : 0,
-            sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true, replaces: plan.Replaces);
+            sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true, replaces: plan.Replaces,
+            leadSessionId: lead?.SessionId, leadRoleId: lead?.RoleId);
         // H2 (Eng ruling, Dec 14): the session's agent credential, issued before Copilot chooses the session's id, one per launch under the
         // launch's provisional session with a short life to commit. It is bound to the keeper at spawn and answers nothing until the keeper
         // names its session (NameLaunched, on the first keeper.session ack). It reaches the keeper by its environment only (Eng's (5)), which
@@ -2160,9 +2163,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var depth = agentPrincipal is not null ? 1 : plan.Resume is null ? 0 : provenance.DepthKept(sessionId);
             var agentOrigin = plan.Resume is null ? agentPrincipal is not null : provenance.AgentOriginKept(sessionId);
             // The lead (#6866 slice 3): an agent's new launch records the launcher's exact session and the seat it holds now; a resume keeps its own.
-            (string SessionId, string? RoleId)? lead = plan.Resume is not null ? provenance.LeadOf(sessionId)
-                : agentPrincipal is { } caller && caller.StartsWith("agent:", StringComparison.Ordinal) && caller.LastIndexOf('/') is int slash and >= 0 && caller[(slash + 1)..] is { Length: > 0 } launcher
-                    ? (launcher, options.LauncherSeat?.Invoke(launcher)) : null;
+            (string SessionId, string? RoleId)? lead = plan.Resume is not null ? provenance.LeadOf(sessionId) : LaunchLead(agentPrincipal);
             // A crash before registration must not turn an unbound launch into an adoptable process.
             if (fleet && !fleetResume)
             {
@@ -3268,6 +3269,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     static string Short(Guid key) => key.ToString()[..8];
+
+    // The lead of an agent's new launch (#6866 slice 3): the launcher's exact session, and the seat it holds here now.
+    (string SessionId, string? RoleId)? LaunchLead(string? agentPrincipal)
+        => agentPrincipal is { } caller && caller.StartsWith("agent:", StringComparison.Ordinal) && caller.LastIndexOf('/') is int slash and >= 0 && caller[(slash + 1)..] is { Length: > 0 } launcher
+            ? (launcher, options.LauncherSeat?.Invoke(launcher)) : null;
 
     // Says what is holding it, as agent-ha-bridge's launch note learned to: "discovery is
     // incomplete" alone sent somebody through the log for the process responsible, on a
