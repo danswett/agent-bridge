@@ -34,7 +34,7 @@ public sealed class ReleaseNotesWorkflowTests
         var env = (YamlMappingNode)notes.Children[new YamlScalarNode("env")];
         Assert.Equal("${{ github.token }}", Field(env, "GH_TOKEN"));
         Assert.Equal("${{ github.repository }}", Field(env, "REPOSITORY"));
-        Assert.Equal(workflow == "app-full.yml" ? "${{ needs.verify.outputs.tested }}" : "${{ github.sha }}", Field(env, "TESTED"));
+        Assert.Equal(workflow == "app-full.yml" ? "${{ needs.verify.outputs.tested }}" : "${{ inputs.release == 'train' && inputs.commit || github.sha }}", Field(env, "TESTED"));
         var pack = steps.FindIndex(s => Field(s, "run")?.Contains(" -ReleaseNotes out/app/notes.md", StringComparison.Ordinal) == true);
         Assert.True(pack >= steps.IndexOf(notes));
         if (pack == steps.IndexOf(notes))
