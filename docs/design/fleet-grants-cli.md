@@ -151,7 +151,7 @@ also exits 2.
 
 Headless is the default (owner, Dec 15): a grantless launch that names neither `--headless` nor `--typed` is
 started headless by the host whenever it can take it (Copilot, a new session in a plain workspace, no worker role,
-agent scope, attachments, asked-for effort or context, or launch profile, the headless path composed,
+agent scope, attachments, asked-for effort or context, or launch profile, permissions `allowAll` (#8539: a headless session cannot answer a permission prompt yet, so an `ask` launch runs typed), the headless path composed,
 `agents.headless.copilot` on, the host signed in and its headless launch store with room), and typed otherwise, with the
 reason in the host's log. All of it is checked before anything is persisted or started, so it is not refused for being
 headless (only a store filled by another launch in between still refuses). An effort or context only the host's own
