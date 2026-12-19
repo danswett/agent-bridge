@@ -89,6 +89,19 @@ public sealed class CiClusterMainTests
     }
 
     [Fact]
+    public void A_failure_seen_in_a_main_run_with_an_unread_shard_is_unknown_not_main_red()
+    {
+        var f = TwoPrs();
+        f.Main((900, 2, [("T.X", "Failed")]), (800, 3, [("T.X", "Passed")]));
+        f.Rest[$"repos/{Repo}/actions/runs/900/artifacts?per_page=100"] = Artifacts(("coverage-ubuntu-latest-1", 901), ("coverage-windows-latest-2", 902));
+        f.Rest[$"repos/{Repo}/actions/runs/900/jobs?filter=latest&per_page=100"] =
+            Jobs(("product (ubuntu-latest, 1/4)", "failure"), ("product (windows-latest, 2/9)", "failure"));
+        var (findings, s) = f.Classify(); // 902's download fails
+        Assert.Equal(("UNKNOWN", (long?)900), (findings[0].Class, findings[0].MainRun));
+        Assert.Equal(["main run 900 coverage-windows-latest-2 not read"], s.Incomplete);
+    }
+
+    [Fact]
     public void Unreadable_main_runs_warn_and_leave_the_cluster_unknown_and_no_cluster_reads_nothing()
     {
         var f = TwoPrs();

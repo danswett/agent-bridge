@@ -84,9 +84,10 @@ static class CiClusterMain
         // A failure kept beside a passing retry (product-test-retry's known flake) left the run green; it isn't a pass, nor main red.
         foreach (var g in open)
             if (run.Conclusion == "success" && result.GetValueOrDefault(g.Test) == "Failed") result[g.Test] = "Retried";
+        // An unread shard could hold a worse result than any seen, so even a failure seen is no MAIN-RED evidence.
         if (!complete)
             foreach (var g in open)
-                if (result.GetValueOrDefault(g.Test) is null or "Passed") result[g.Test] = "Incomplete";
+                if (result.GetValueOrDefault(g.Test) is not "Retried") result[g.Test] = "Incomplete";
         return result;
     }
 
