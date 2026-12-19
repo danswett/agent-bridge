@@ -128,4 +128,24 @@ public sealed class FleetViewModelTests
         Assert.Equal(((string?)null, "Offline"), (vm.Line2, vm.OfflineLine));
         Assert.Equal("2 machines · 0 online", page.Summary);
     }
+
+    // #8544: a session whose mail rings no doorbell says why, from the roster row only; a junk code is not a code.
+    // A Codex row needs no code: its mailbox never covers it, so it has no doorbell at all.
+    [Fact]
+    public void A_doorbell_off_row_says_why_mail_rings_no_doorbell()
+    {
+        using var doc = JsonDocument.Parse($$"""
+        { "machines": [ { "machine": "{{A}}", "state": "online", "complete": true } ],
+          "sessions": [
+            { "machine": "{{A}}", "node": "n1", "state": "idle", "name": "a", "model": "m", "agentKind": "copilot", "doorbell": "doorbellOff:neverReadInbox" },
+            { "machine": "{{A}}", "node": "n2", "state": "idle", "name": "b", "agentKind": "codex" },
+            { "machine": "{{A}}", "node": "n3", "state": "idle", "name": "c", "agentKind": "claude", "doorbell": "doorbellOff:other" },
+            { "machine": "{{A}}", "node": "n4", "state": "idle", "name": "d" } ] }
+        """);
+        var roster = FleetRoster.Read(doc.RootElement)!;
+        Assert.Equal(["doorbellOff:neverReadInbox", null, null, null], roster.Sessions.Select(s => s.Doorbell));
+        Assert.Equal(["copilot", "codex", "claude", null], roster.Sessions.Select(s => s.AgentKind));
+        var rows = FleetViewModel.Build(roster, Now).Cards[0].Running!.Rows;
+        Assert.Equal(["m · doorbell off: never read inbox", "doorbell: none (Codex)", null, null], rows.Select(r => r.Line2));
+    }
 }

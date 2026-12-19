@@ -10,7 +10,7 @@ public sealed record RosterMachine(string Id, bool Online, string? Name = null, 
 
 // One session row. Stale: a cached copy from a machine that is offline or has not reported lately, never a current session.
 public sealed record RosterSession(string Machine, string Node, string State, string? Name = null, string? Model = null,
-    string? Effort = null, string? ContextTier = null, bool Stale = false);
+    string? Effort = null, string? ContextTier = null, bool Stale = false, string? AgentKind = null, string? Doorbell = null);
 
 public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnlyList<RosterSession> Sessions)
 {
@@ -66,7 +66,8 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
             if (Text(s, "machine") is not { } machine || Text(s, "node") is not { } node) { continue; }
             var stale = s.TryGetProperty("stale", out var st) && st.ValueKind == JsonValueKind.True
                 || s.TryGetProperty("machineOnline", out var on) && on.ValueKind == JsonValueKind.False;
-            sessions.Add(new(machine, node, Text(s, "state") ?? "unknown", Text(s, "name"), Text(s, "model"), Text(s, "effort"), Text(s, "contextTier"), stale));
+            sessions.Add(new(machine, node, Text(s, "state") ?? "unknown", Text(s, "name"), Text(s, "model"), Text(s, "effort"), Text(s, "contextTier"), stale,
+                Text(s, "agentKind"), Text(s, "doorbell") is { } bell && RosterDoorbell.IsCode(bell) ? bell : null));
         }
         return new(machines, sessions);
     }

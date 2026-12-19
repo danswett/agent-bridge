@@ -56,7 +56,7 @@ internal interface ILiteDoorbell { string? DoorbellOff(string session); }
 // The doorbell-off codes a receipt may carry; a sender passes on only these, never free text from a peer.
 public static class LiteDoorbell
 {
-    public const string Unread = "doorbellOff:neverReadInbox";
+    public const string Unread = AgentBridge.Protocol.RosterDoorbell.NeverReadInbox;
     public static bool IsCode(string? code) => code == Unread;
 }
 public interface ILiteDeliver // L5 implements; L4 default stub returns (false, "notReplyTarget")

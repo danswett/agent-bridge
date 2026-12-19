@@ -63,7 +63,7 @@ public static class FleetViewModel
     {
         var rows = sessions
             .OrderBy(s => Rank(s.State)).ThenBy(s => s.Name ?? "", StringComparer.CurrentCultureIgnoreCase).ThenBy(s => s.Node, StringComparer.Ordinal)
-            .Select(s => new FleetSessionRow(s.Node, s.Name ?? "Untitled session", StateWord(s.State), Join(s.Model, s.Effort, s.ContextTier)))
+            .Select(s => new FleetSessionRow(s.Node, s.Name ?? "Untitled session", StateWord(s.State), Join(s.Model, s.Effort, s.ContextTier, Doorbell(s))))
             .ToList();
         if (rows.Count == 0) { return new(NoSessions, rows); }
         // Counts by state from the roster's own decision counts; without them, the count from line 2 only (§6.6.1 rule 5).
@@ -87,6 +87,11 @@ public static class FleetViewModel
         "errored" => "Error",
         _ => NotConfirmed,
     };
+
+    // Why mail to the session rings no doorbell (#8544): a Codex session has none at all (its mailbox never covers it, so its
+    // row carries no code); any other has not proven it reads its inbox.
+    static string? Doorbell(RosterSession s) => s.AgentKind == "codex" ? "doorbell: none (Codex)"
+        : s.Doorbell is null ? null : "doorbell off: never read inbox";
 
     static string? Join(params string?[] parts) => parts.Where(p => p is { Length: > 0 }).ToList() is { Count: > 0 } kept ? string.Join(" · ", kept) : null;
 }
