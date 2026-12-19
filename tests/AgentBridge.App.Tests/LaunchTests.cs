@@ -397,6 +397,25 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal("claude-opus-5.5", prefs.LaunchChoices![Machine.LocalKey].Agents!["copilot"].Model);
     }
 
+    // ui.md 6.15 rules 3 and 4: checked every time the form is drawn, so a pick that survived an earlier draw and that a
+    // later answer drops falls back with its note too.
+    [Fact]
+    public async Task A_pick_a_later_answer_no_longer_offers_falls_back_with_a_note()
+    {
+        options = options with { Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Model = Pick(launch.Models, "claude-opus-5.5"); });
+        await launch.RefreshAsync();
+        Assert.Equal(("", ""), (launch.WorkspaceNote, launch.ModelNote));
+
+        options = Options() with { Agents = [Options().Agents[0] with { Models = ["gpt-6.1-sol"] }, .. Options().Agents.Skip(1)] };
+        await launch.RefreshAsync();
+        Assert.Equal("plain is no longer offered on Test PC. Using the default.", launch.WorkspaceNote);
+        Assert.Equal("claude-opus-5.5 is no longer offered on Test PC. Using the default.", launch.ModelNote);
+        var s = launch.Settings();
+        Assert.Equal(("bridge", "gpt-6.1-sol"), (s.Workspace, s.Model));
+    }
+
     [Fact]
     public async Task The_role_box_is_hidden_and_not_sent_when_resuming()
     {
