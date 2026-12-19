@@ -65,6 +65,34 @@ public sealed class McpShimStageTests : IDisposable
     }
 
     [WindowsFact("the MCP shim is staged only on Windows")]
+    public void The_pointer_also_names_the_hosts_runtime_copy_so_an_update_need_not_wait_for_or_end_the_mcp_server()
+    {
+        var copy = Path.Combine(root, "session-console", "ABC123", "agent-bridge-host.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(copy)!);
+        File.WriteAllText(copy, "copied exe");
+        File.WriteAllText(Path.Combine(Path.GetDirectoryName(copy)!, "agent-bridge-host.dll"), "copied dll");
+        File.WriteAllText(Path.Combine(Current, "agent-bridge-host.runtimeconfig.json"), "{}");
+        var pointer = Path.Combine(Profile, "runtime", "mcp", McpShimStage.PointerFile);
+
+        McpShimStage.Prepare(Profile, Current, [], problems.Add, () => copy);
+        using (var written = JsonDocument.Parse(File.ReadAllBytes(pointer)))
+        {
+            Assert.Equal(Path.Combine(Current, "agent-bridge-host.exe"), written.RootElement.GetProperty("host").GetString());
+            var runtime = written.RootElement.GetProperty("runtime");
+            Assert.Equal(copy, runtime.GetProperty("host").GetString());
+            // The installed files' hashes (and its startup configuration's), never the copy's own: a copy altered before it was staged cannot vouch for itself.
+            Assert.Equal(Hex("host exe"), runtime.GetProperty("sha256").GetProperty("agent-bridge-host.exe").GetString());
+            Assert.Equal(Hex("host dll"), runtime.GetProperty("sha256").GetProperty("agent-bridge-host.dll").GetString());
+            Assert.Equal(Hex("{}"), runtime.GetProperty("sha256").GetProperty("agent-bridge-host.runtimeconfig.json").GetString());
+        }
+
+        // No copy (it could not be prepared): the pointer names only the installed host, as before.
+        McpShimStage.Prepare(Profile, Current, [], problems.Add, () => null);
+        using (var written = JsonDocument.Parse(File.ReadAllBytes(pointer))) { Assert.False(written.RootElement.TryGetProperty("runtime", out _)); }
+        Assert.Empty(problems);
+    }
+
+    [WindowsFact("the MCP shim is staged only on Windows")]
     public void A_slots_host_names_the_installation_above_the_slots_and_anything_uninstalled_registers_itself()
     {
         var slot = Path.Combine(Install, "slots", "1.2.3-" + new string('a', 64));

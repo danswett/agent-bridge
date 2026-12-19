@@ -2,6 +2,7 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Host.Delivery.Staging;
 
 namespace AgentBridge.Host;
@@ -16,7 +17,8 @@ internal sealed record McpCommand(string Command, string[] Args)
 // host registers the MCP shim (src/AgentBridge.McpShim) instead, from a copy outside the installation: <profile>\runtime\mcp,
 // a folder only this user can open, holds one folder per shim by its SHA-256, never overwritten, and host.json, the pointer
 // to the host now serving and the hashes of its executable and assembly. The shim starts only that host, from inside the
-// installation, and starts it again after an update ends it. A host not running from an installation (a build, a test)
+// installation, and starts it again after an update ends it; or, preferred (#8417), the host's runtime copy outside the
+// installation that the pointer also names, which an update neither waits for nor ends. A host not running from an installation (a build, a test)
 // registers itself, as before.
 internal static class McpShimStage
 {
@@ -38,11 +40,11 @@ internal static class McpShimStage
 
     // The command to register: the staged shim when this host is installed and staging works, else the host itself.
     // keep: what other registrations name (their ownership records' text), so a copy one of them still runs from stays.
-    public static McpCommand Prepare(string profile, string hostFolder, IEnumerable<string?> keep, Action<string> log)
+    public static McpCommand Prepare(string profile, string hostFolder, IEnumerable<string?> keep, Action<string> log, Func<string?>? runtime = null)
     {
         var host = Path.Combine(hostFolder, HostExe);
         if (!OperatingSystem.IsWindows() || InstallRoot(hostFolder) is not { } install) { return McpCommand.Direct(host); }
-        try { return Stage(profile, hostFolder, install, keep); }
+        try { return Stage(profile, hostFolder, install, keep, runtime); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             log($"[{DirectCode}] The MCP shim could not be staged, so the host is registered as its own MCP server: {e.Message}");
@@ -50,7 +52,18 @@ internal static class McpShimStage
         }
     }
 
-    static McpCommand Stage(string profile, string hostFolder, string install, IEnumerable<string?> keep)
+    // #8417: this host's runtime copy outside the installation (SessionConsoleImage, as keepers use), which the shim starts in the
+    // installed host's place so an update neither waits for nor ends the MCP server; null (said) when it cannot be prepared, or when
+    // hostFolder is not this host's own folder (the copy is of this host).
+    public static string? RuntimeCopy(string hostFolder, Action<string> log)
+    {
+        if (!string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(hostFolder)), Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory),
+            StringComparison.OrdinalIgnoreCase)) { return null; }
+        using var image = SessionConsoleImage.TryPrepare("MCP host", log);
+        return image?.Executable;
+    }
+
+    static McpCommand Stage(string profile, string hostFolder, string install, IEnumerable<string?> keep, Func<string?>? runtime)
     {
         var source = Path.Combine(hostFolder, CallerGuard.McpShimExecutable);
         if (!File.Exists(source)) { throw new IOException("the installation has no MCP shim"); }
@@ -77,18 +90,39 @@ internal static class McpShimStage
             finally { File.Delete(temp); }
         }
         var pointer = Path.Combine(folder, PointerFile);
-        WritePointer(pointer, Path.Combine(hostFolder, HostExe), new()
-        {
-            [HostExe] = Hash(Path.Combine(hostFolder, HostExe)),
-            [HostDll] = Hash(Path.Combine(hostFolder, HostDll)),
-        });
+        WritePointer(pointer, Path.Combine(hostFolder, HostExe), Hashes(hostFolder), Runtime(runtime, hostFolder));
         Sweep(folder, hash, keep);
         return new(copy, ["--pointer", pointer, "--install", install]);
     }
 
-    static void WritePointer(string path, string host, Dictionary<string, string> hashes)
+    // The copy is held to the installed files' hashes, never its own, so a copy altered before it was staged is passed over; its
+    // startup configuration too (a startup hook could be named there). Without a copy, the pointer names only the installed host, as before.
+    static (string Host, Dictionary<string, string> Hashes)? Runtime(Func<string?>? runtime, string hostFolder)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new Dictionary<string, object> { ["host"] = host, ["sha256"] = hashes });
+        if (runtime?.Invoke() is not { } own) { return null; }
+        try
+        {
+            var hashes = Hashes(hostFolder);
+            foreach (var name in new[] { "agent-bridge-host.deps.json", "agent-bridge-host.runtimeconfig.json" })
+            {
+                if (File.Exists(Path.Combine(hostFolder, name))) { hashes[name] = Hash(Path.Combine(hostFolder, name)); }
+            }
+            return (own, hashes);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    static Dictionary<string, string> Hashes(string folder) => new()
+    {
+        [HostExe] = Hash(Path.Combine(folder, HostExe)),
+        [HostDll] = Hash(Path.Combine(folder, HostDll)),
+    };
+
+    static void WritePointer(string path, string host, Dictionary<string, string> hashes, (string Host, Dictionary<string, string> Hashes)? runtime)
+    {
+        var content = new Dictionary<string, object> { ["host"] = host, ["sha256"] = hashes };
+        if (runtime is { } copy) { content["runtime"] = new Dictionary<string, object> { ["host"] = copy.Host, ["sha256"] = copy.Hashes }; }
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(content);
         if (File.Exists(path) && new FileInfo(path).LinkTarget is null && OnlyMine(path) && File.ReadAllBytes(path).AsSpan().SequenceEqual(bytes)) { return; }
         var temp = Path.Combine(Path.GetDirectoryName(path)!, $".{Guid.NewGuid():N}.tmp");
         try

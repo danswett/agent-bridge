@@ -466,9 +466,11 @@ public sealed partial class StandaloneHooks(
     {
         if (mcp is not null) { return mcp; }
         McpShimProblem = null;
-        var command = McpShimStage.Prepare(profile, Path.GetDirectoryName(Path.GetFullPath(hookSource))!,
+        var folder = Path.GetDirectoryName(Path.GetFullPath(hookSource))!;
+        Action<string> log = problem => { McpShimProblem = problem; McpLog?.Invoke(problem); };
+        var command = McpShimStage.Prepare(profile, folder,
             new[] { "copilot", "claude", "codex" }.Select(agent => OwnershipText(Path.Combine(Home(agent), "agent-bridge-mcp.json"))),
-            problem => { McpShimProblem = problem; McpLog?.Invoke(problem); });
+            log, () => McpShimStage.RuntimeCopy(folder, line => McpLog?.Invoke(line)));
         if (McpShimProblem is null) { mcp = command; }
         return command;
     }

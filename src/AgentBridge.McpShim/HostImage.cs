@@ -22,7 +22,7 @@ internal sealed class VerifiedHost(string path, IReadOnlyList<FileStream> held) 
 // The host pointer (#7455): {"host": "<install>\...\agent-bridge-host.exe", "sha256": {"agent-bridge-host.exe": "<hex>", ...}}, written by the
 // host that last started serving. The shim starts only that image, only from inside the installation it was registered with, and only when
 // every named file beside it (the executable always) has the recorded SHA-256. Each one is held open without write or delete sharing from
-// its check until the child has started.
+// its check until the child has started. An optional "runtime": {"host", "sha256"} names the host's copy of itself (#8417), checked the same way.
 internal static partial class HostImage
 {
     public static string ExeName => OperatingSystem.IsWindows() ? "agent-bridge-host.exe" : "agent-bridge-host";
@@ -30,15 +30,44 @@ internal static partial class HostImage
     const int MaxPointer = 4096;
     const int MaxFiles = 8;
 
-    public static VerifiedHost Open(string pointer, string install)
+    // The session runtime the host copies itself to (SessionConsoleImage); derived here, never taken from the pointer.
+    public static string SessionRuntime =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AgentBridge", "session-console");
+
+    // #8417: the pointer's "runtime" entry, the host's copy of itself outside the installation, is preferred, so an update neither waits
+    // for nor ends the MCP server. It is checked as strictly, only directly under runtimeRoot; on any failure, said, the installed host starts.
+    public static VerifiedHost Open(string pointer, string install, string? runtimeRoot = null, Action<string>? log = null)
     {
-        var (host, hashes) = Read(pointer);
-        if (!Path.IsPathFullyQualified(host) || !Path.IsPathFullyQualified(install)) { throw new HostImageException("host pointer names a path that is not fully qualified"); }
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(install));
+        var (host, hashes, runtime) = Read(pointer);
+        if (runtimeRoot is not null && runtime is not null)
+        {
+            try
+            {
+                var (copy, copyHashes) = runtime.Value.Image ?? throw new HostImageException("host pointer is malformed");
+                if (!Path.IsPathFullyQualified(runtimeRoot) || !Path.IsPathFullyQualified(copy)) { throw new HostImageException("host pointer names a path that is not fully qualified"); }
+                var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(runtimeRoot));
+                var folder = Path.GetDirectoryName(Path.GetFullPath(copy))!;
+                if (Under(root, folder) && (!string.Equals(Path.GetDirectoryName(folder), root, Comparison) || !Hex().IsMatch(Path.GetFileName(folder))))
+                { throw new HostImageException("runtime copy is not a folder directly under the session runtime"); }
+                return Verify(copy, copyHashes, root, "the session runtime");
+            }
+            catch (HostImageException e) { log?.Invoke($"MCP host runtime copy not used ({e.Message}); starting the installed host"); }
+        }
+        return Verify(host, hashes, install, "the installation");
+    }
+
+    static StringComparison Comparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+    static bool Under(string root, string full) => full.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, Comparison);
+
+    static VerifiedHost Verify(string host, Dictionary<string, byte[]> hashes, string trusted, string where)
+    {
+        if (!Path.IsPathFullyQualified(host) || !Path.IsPathFullyQualified(trusted)) { throw new HostImageException("host pointer names a path that is not fully qualified"); }
+        var comparison = Comparison;
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(trusted));
         var full = Path.GetFullPath(host);
-        if (!full.StartsWith(root + Path.DirectorySeparatorChar, comparison) || !string.Equals(full, host, comparison))
-        { throw new HostImageException("host pointer names an image outside the installation"); }
+        if (!Under(root, full) || !string.Equals(full, host, comparison))
+        { throw new HostImageException($"host pointer names an image outside {where}"); }
         if (!string.Equals(Path.GetFileName(full), ExeName, comparison)) { throw new HostImageException("host pointer names something other than the host"); }
         if (!hashes.Keys.Any(k => string.Equals(k, ExeName, comparison))) { throw new HostImageException("host pointer records no hash for the host"); }
         var folder = Path.GetDirectoryName(full)!;
@@ -51,7 +80,7 @@ internal static partial class HostImage
                 NoLinks(root, file);
                 var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 1, FileOptions.SequentialScan);
                 held.Add(stream);
-                if (OperatingSystem.IsWindows() && !SameFile(stream.SafeFileHandle, root, file, comparison)) { throw new HostImageException("host image does not resolve inside the installation"); }
+                if (OperatingSystem.IsWindows() && !SameFile(stream.SafeFileHandle, root, file, comparison)) { throw new HostImageException($"host image does not resolve inside {where}"); }
                 var actual = SHA256.HashData(stream);
                 if (!CryptographicOperations.FixedTimeEquals(actual, expected)) { throw new HostImageException("host image does not match its recorded hash"); }
             }
@@ -68,8 +97,8 @@ internal static partial class HostImage
             throw;
         }
     }
-
-    static (string Host, Dictionary<string, byte[]> Hashes) Read(string pointer)
+    // Runtime: null when the pointer has no "runtime" entry; its Image null when that entry is malformed (only it is refused).
+    static (string Host, Dictionary<string, byte[]> Hashes, RuntimeEntry? Runtime) Read(string pointer)
     {
         byte[] bytes;
         try
@@ -91,19 +120,39 @@ internal static partial class HostImage
                 || !rootElement.TryGetProperty("host", out var host) || host.ValueKind != JsonValueKind.String
                 || !rootElement.TryGetProperty("sha256", out var map) || map.ValueKind != JsonValueKind.Object)
             { throw new HostImageException("host pointer is malformed"); }
-            var hashes = new Dictionary<string, byte[]>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-            foreach (var entry in map.EnumerateObject())
+            var hashes = Hashes(map);
+            RuntimeEntry? runtime = null;
+            if (rootElement.TryGetProperty("runtime", out var copy))
             {
-                if (!FileName().IsMatch(entry.Name) || entry.Value.ValueKind != JsonValueKind.String || entry.Value.GetString() is not { Length: 64 } hex
-                    || !Hex().IsMatch(hex) || hashes.Count >= MaxFiles || !hashes.TryAdd(entry.Name, Convert.FromHexString(hex)))
-                { throw new HostImageException("host pointer is malformed"); }
+                try
+                {
+                    if (copy.ValueKind != JsonValueKind.Object || !copy.TryGetProperty("host", out var copyHost) || copyHost.ValueKind != JsonValueKind.String
+                        || !copy.TryGetProperty("sha256", out var copyMap) || copyMap.ValueKind != JsonValueKind.Object)
+                    { throw new HostImageException("host pointer is malformed"); }
+                    runtime = new((copyHost.GetString()!, Hashes(copyMap)));
+                }
+                catch (HostImageException) { runtime = new(null); }
             }
-            return (host.GetString()!, hashes);
+            return (host.GetString()!, hashes, runtime);
         }
         catch (JsonException) { throw new HostImageException("host pointer is malformed"); }
     }
 
-    // Every folder below the installation root, and the file, is a plain entry: no link or junction steers the image elsewhere.
+    readonly record struct RuntimeEntry((string Host, Dictionary<string, byte[]> Hashes)? Image);
+
+    static Dictionary<string, byte[]> Hashes(JsonElement map)
+    {
+        var hashes = new Dictionary<string, byte[]>(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
+        foreach (var entry in map.EnumerateObject())
+        {
+            if (!FileName().IsMatch(entry.Name) || entry.Value.ValueKind != JsonValueKind.String || entry.Value.GetString() is not { Length: 64 } hex
+                || !Hex().IsMatch(hex) || hashes.Count >= MaxFiles || !hashes.TryAdd(entry.Name, Convert.FromHexString(hex)))
+            { throw new HostImageException("host pointer is malformed"); }
+        }
+        return hashes;
+    }
+
+    // Every folder below the trusted root (the installation, or the session runtime), and the file, is a plain entry: no link or junction steers the image elsewhere.
     static void NoLinks(string root, string file)
     {
         for (var path = file; path.Length > root.Length; path = Path.GetDirectoryName(path)!)
