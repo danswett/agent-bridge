@@ -845,15 +845,23 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_machine_with_no_approved_folder_says_how_to_approve_one_at_the_machine()
+    public async Task This_machine_with_no_approved_folder_offers_Approve_a_folder_which_only_asks_for_Settings()
     {
+        var asked = 0;
+        launch.ApproveFolderRequested += () => asked++;
+        launch.ApproveFolder();
+        Assert.Equal(0, asked);
+
         options = options with { Workspaces = [], Resumable = [] };
         await launch.RefreshAsync();
 
-        Assert.Equal($"No folder on Test PC is approved for launching yet. Use {LaunchViewModel.ApproveHint}.", launch.Note);
-        Assert.True(launch.NoteWarns);
+        Assert.Equal("No approved folders on Test PC.", launch.Note);
+        Assert.True(launch.NoteWarns && launch.ShowApproveFolder);
         ui.Post(launch.Launch);
-        Assert.Equal($"Not launched: no workspace is approved on this machine yet; use {LaunchViewModel.ApproveHint}.", launch.Problem);
+        Assert.Equal("Not launched: no approved folder on Test PC; use Approve a folder.", launch.Problem);
+        Assert.Empty(Sent());
+        launch.ApproveFolder();
+        Assert.Equal(1, asked);
         Assert.Empty(Sent());
     }
 
@@ -869,8 +877,8 @@ public sealed class LaunchTests : IAsyncLifetime
         options = options with { Workspaces = [], Resumable = [] };
         launch.Opened();
         await launch.RefreshAsync();
-        Assert.Contains("workspace add", launch.Note);
-        Assert.DoesNotContain("Windows app", launch.Note);
+        Assert.Equal("No approved folders on Test PC. At Test PC, run: agent-bridge-host workspace add <folder>.", launch.Note);
+        Assert.False(launch.ShowApproveFolder);
     }
 
     [Fact]
@@ -1673,6 +1681,28 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Task.Delay(300);
         Assert.DoesNotContain(launch.Resumes, r => r.Value.StartsWith('@'));
     }
+    [Fact]
+    public async Task Approve_a_folder_goes_when_another_machine_is_picked_whose_choices_cannot_be_had()
+    {
+        localHost.On(LaunchProtocol.Options, _ => new LaunchOptions
+        {
+            Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }],
+            Defaults = new LaunchDefaults { Agent = "claude", Permissions = LaunchProtocol.Ask },
+        });
+        remoteHost.On(LaunchProtocol.Options, _ => throw new InvalidOperationException("the host could not list them"));
+        var asked = 0;
+        var launch = LaunchPage.Open(main, ui);
+        launch.ApproveFolderRequested += () => asked++;
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowApproveFolder, "this machine with no folder");
+
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Note.StartsWith("Couldn't get the choices from Build server", StringComparison.Ordinal), "the other machine's failure");
+
+        Assert.False(launch.ShowApproveFolder);
+        TestUi.Read(() => { launch.ApproveFolder(); return true; });
+        Assert.Equal(0, asked);
+    }
+
     [Fact]
     public async Task A_picked_machine_still_on_the_offline_roster_stays_picked_after_its_connection_is_let_go()
     {
