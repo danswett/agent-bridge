@@ -1371,6 +1371,21 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal((Id, "Copilot session", @"C:\repos\app"), (found.Id, found.Summary, found.Folder));
     }
 
+    // #8170 read: retention archived a session while a read was in flight; that read's list is not kept, so the next read omits it.
+    [Fact]
+    public void A_read_forgotten_while_in_flight_is_not_kept()
+    {
+        var copilot = Path.Combine(root, ".copilot");
+        const string Id = "00000008-0000-4000-8000-000000000000";
+        var dir = Directory.CreateDirectory(Path.Combine(copilot, "session-state", Id)).FullName;
+        File.WriteAllText(Path.Combine(dir, "workspace.yaml"), "cwd: C:\\repos\\app\nsummary: Archived meanwhile\n");
+        var store = new ResumableStore(copilot, root, root);
+        store.BeforePublish = () => { Directory.Delete(dir, true); store.Forget(); store.BeforePublish = null; };
+
+        Assert.Contains(store.Read(["copilot"]), e => e.Id == Id);
+        Assert.DoesNotContain(store.Read(["copilot"]), e => e.Id == Id);
+    }
+
     [Fact]
     public void Agencys_listings_are_read_as_it_prints_them()
     {

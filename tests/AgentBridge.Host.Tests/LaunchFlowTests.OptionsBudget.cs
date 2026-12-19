@@ -138,14 +138,15 @@ public sealed partial class LaunchFlowTests
     public async Task A_resume_waiting_on_a_folder_check_is_already_held_from_retention()
     {
         var (service, _, held) = await BudgetedAsync(hold: true);
-        using var stop = new CancellationTokenSource();
+        // Vetoed at dispatch, so nothing starts once the check is let go.
+        var launch = service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Resume = Stuck }, "test", () => "test veto");
         try
         {
-            _ = service.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Resume = Stuck }, "test", stop.Token);
             await held.Reached.Task.WaitAsync(Patience);
             Assert.True(service.LaunchHolds(Stuck));
         }
-        finally { held.Release.Set(); stop.Cancel(); }
-        await held.Ended.Task.WaitAsync(Patience);
+        finally { held.Release.Set(); }
+        Assert.Equal(LaunchOutcome.Refused, (await launch.WaitAsync(Patience)).Outcome);
+        Assert.Empty(starter.Specs);
     }
 }
