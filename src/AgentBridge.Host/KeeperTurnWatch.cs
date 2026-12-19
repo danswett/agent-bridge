@@ -20,8 +20,15 @@ public sealed class KeeperTurnWatch
     readonly Action<string> log;
     readonly TimeSpan after;
     readonly Lock gate = new();
-    // The turns a recovery was started for, by session: tried once each, never again.
-    readonly Dictionary<string, string> tried = new(StringComparer.Ordinal);
+    // The turns a recovery was started for, by session: tried once each, never again. A turn is its id and when it began, since ids restart
+    // in every keeper. recent: when each session was recovered, for the cap.
+    readonly Dictionary<string, (string Turn, DateTimeOffset Since)> tried = new(StringComparer.Ordinal);
+    readonly Dictionary<string, List<DateTimeOffset>> recent = new(StringComparer.Ordinal);
+    readonly HashSet<string> capped = new(StringComparer.Ordinal);
+
+    // Fable's read of #8458: a session recovered Cap times within CapWindow is left alone (logged once) until the window allows another.
+    public const int Cap = 3;
+    public static readonly TimeSpan CapWindow = TimeSpan.FromHours(1);
 
     // turnOf: the keeper's open turn as last reported (KeeperChannels.TurnOf); recover: suspends that turn's keeper and resumes the session,
     // null once resumed, else why not.
@@ -36,9 +43,12 @@ public sealed class KeeperTurnWatch
         this.after = after ?? After;
     }
 
-    // Stuck: the turn open and the runtime idle (DeafPolicy's checks: nothing running, nothing asked), both for at least after.
+    // Stuck: the runtime idle (DeafPolicy's checks: nothing running, nothing asked) for at least after, on positive evidence only (Fable's read):
+    // its own idle transition, dated by its transcript, after the turn began (the keeper's clock, the same machine). A reading that is absent,
+    // behind or not understood (a parser's default Idle, events unread, lagging or renamed by a CLI release) is dated before the turn began,
+    // and a prompt the runtime read makes it Working: either way a healthy long turn is left alone.
     public static bool Stuck(Session s, DateTimeOffset since, DateTimeOffset now, TimeSpan after) =>
-        DeafPolicy.Unsafe(s) is null && now - (s.StatusSince > since ? s.StatusSince : since) >= after;
+        DeafPolicy.Unsafe(s) is null && s.StatusSince > since && now - s.StatusSince >= after;
 
     // The fleet row's reading (FleetPublisher keeperStuck): the keeper's last reported open turn, if any, is stuck by the same test.
     public static bool Stuck(Session s, DateTimeOffset? openSince, DateTimeOffset now) =>
@@ -58,8 +68,17 @@ public sealed class KeeperTurnWatch
             if (!Stuck(s, turn.Since, now, after)) { continue; }
             lock (gate)
             {
-                if (tried.TryGetValue(s.Id, out var was) && was == turn.Turn) { continue; }
-                tried[s.Id] = turn.Turn;
+                if (tried.TryGetValue(s.Id, out var was) && was == turn) { continue; }
+                var times = recent.TryGetValue(s.Id, out var t) ? t : recent[s.Id] = [];
+                times.RemoveAll(at => now - at >= CapWindow);
+                if (times.Count >= Cap)
+                {
+                    if (capped.Add(s.Id)) { log($"[keeper-turn] {Short(s.Id)} turn {turn.Turn} stuck, but its session was recovered {Cap} times within {CapWindow.TotalMinutes:0} min; left alone"); }
+                    continue;
+                }
+                capped.Remove(s.Id);
+                times.Add(now);
+                tried[s.Id] = turn;
             }
             log($"[keeper-turn] {Short(s.Id)} turn {turn.Turn} stuck: open since {turn.Since.UtcDateTime:HH:mm:ss}Z, runtime idle since {s.StatusSince.UtcDateTime:HH:mm:ss}Z; resuming it under a new keeper");
             _ = RecoverAsync(s.Id, turn.Turn, ct);
