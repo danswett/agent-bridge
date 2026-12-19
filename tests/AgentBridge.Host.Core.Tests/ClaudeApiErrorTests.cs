@@ -1,4 +1,6 @@
+using System.Text;
 using System.Text.Json;
+using AgentBridge.Host.Core.Parsing;
 using System.Text.Json.Nodes;
 using AgentBridge.Protocol;
 using Xunit;
@@ -27,6 +29,7 @@ public sealed class ClaudeApiErrorTests
     {
         public readonly Fixture F = new();
         readonly string _path;
+        public string Transcript => _path;
         public readonly AgentBridge.Host.Core.SessionSource Source;
 
         public Watched()
@@ -99,5 +102,81 @@ public sealed class ClaudeApiErrorTests
         var session = await w.After(Claude.User("Go", 1), ApiError(2, "rate_limit", 429, sidechain: true), ApiError(3, null, null, flagged: false));
 
         Assert.Null(session.Attention);
+    }
+
+    static SessionState Read(bool skim, params string[] lines)
+    {
+        var state = new SessionState();
+        var parser = new ClaudeParser(state, TimeProvider.System);
+        foreach (var line in lines)
+        {
+            var bytes = Encoding.UTF8.GetBytes(line);
+            if (skim) { parser.Skim(bytes); } else { parser.Parse(bytes); }
+        }
+        return state;
+    }
+
+    // #8676 gap 1: a cold re-read skims the bytes before its window, and the skim restores the attention an API error raised, as Copilot's does.
+    [Theory]
+    [InlineData(false, "authentication_failed", 401, AttentionKind.SignInNeeded, "Claude needs you to sign in again (401).")]
+    [InlineData(true, "authentication_failed", 401, AttentionKind.SignInNeeded, "Claude needs you to sign in again (401).")]
+    [InlineData(false, "rate_limit", 429, AttentionKind.Error, "Claude hit a rate limit (429).")]
+    [InlineData(true, "rate_limit", 429, AttentionKind.Error, "Claude hit a rate limit (429).")]
+    public void An_api_error_raises_the_same_attention_skimmed_as_parsed(bool skim, string error, int status, AttentionKind kind, string sentence)
+    {
+        var state = Read(skim, Claude.User("Go", 1), ApiError(2, error, status));
+
+        Assert.Equal(kind, state.Attention?.Kind);
+        Assert.Equal(sentence, state.Attention?.Message);
+        Assert.Equal(Fixture.T0.AddSeconds(2), state.FailedAt);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Skimmed_or_parsed_a_prompt_clears_another_error_and_only_the_models_answer_clears_sign_in(bool skim)
+    {
+        Assert.Null(Read(skim, Claude.User("Go", 1), ApiError(2, "rate_limit", 429), Claude.User("Again", 3)).Attention);
+        Assert.Null(Read(skim, Claude.User("Go", 1), ApiError(2, "rate_limit", 429, sidechain: true)).Attention);
+        Assert.Equal(AttentionKind.SignInNeeded, Read(skim, ApiError(2, "authentication_failed", 401), Claude.User("After /login", 3)).Attention?.Kind);
+        Assert.Null(Read(skim, ApiError(2, "authentication_failed", 401), Claude.User("After /login", 3), Claude.Assistant(4, "end_turn", Claude.Text("Done."))).Attention);
+    }
+
+    // #8676 gap 1, end to end: the error lies before the parsed window, where only the skim reads it.
+    [Fact]
+    public async Task A_sign_in_error_before_the_parsed_window_is_restored_on_a_cold_read()
+    {
+        using var f = new Fixture();
+        var path = f.ClaudeTranscript(Id);
+        f.ClaudeRegistration(Id, 900, path);
+        f.Processes.Run(AgentKind.Claude, 900);
+        var padding = new JsonObject { ["type"] = "bookkeeping", ["padding"] = new string('x', 5000) }.ToJsonString();
+        Fixture.Append(path, Claude.User("Go", 1), ApiError(2, "authentication_failed", 401), padding);
+        await using var source = f.Source(tailBytes: 4096);
+
+        await source.RefreshAsync();
+
+        Assert.Equal(AttentionKind.SignInNeeded, source.Get(Id)!.Attention?.Kind);
+    }
+
+    // #8676 gap 2: a delegate's API error, in its own transcript, shows none of the API's words in the session or its history.
+    [Fact]
+    public async Task A_delegates_api_error_in_its_own_transcript_shows_none_of_its_words()
+    {
+        await using var w = new Watched();
+        var launched = JsonNode.Parse(Claude.ToolResult("toolu_1", 3))!;
+        launched["toolUseResult"] = new JsonObject { ["status"] = "async_launched", ["agentId"] = "a1b2c3", ["description"] = "review" };
+        var delegates = Path.Combine(Path.GetDirectoryName(w.Transcript)!, Id, "subagents");
+        Directory.CreateDirectory(delegates);
+        File.WriteAllLines(Path.Combine(delegates, "agent-a1b2c3.jsonl"), [Claude.User("Review it", 4), ApiError(5, "rate_limit", 429, sidechain: true)]);
+
+        var session = await w.After(Claude.User("Review the PR", 1),
+            Claude.Assistant(2, "tool_use", Claude.ToolUse("toolu_1", "Task", new JsonObject { ["description"] = "review" })), launched.ToJsonString());
+
+        Assert.Single(session.Subagents!);
+        Assert.Null(session.Attention);
+        Assert.DoesNotContain(Secret, JsonSerializer.Serialize(session, ProtocolJson.Options));
+        var turns = (await w.Source.HistoryAsync(Id, null, HistoryLimits.DefaultTurns)).Turns!;
+        Assert.DoesNotContain(Secret, JsonSerializer.Serialize(turns, ProtocolJson.Options));
     }
 }

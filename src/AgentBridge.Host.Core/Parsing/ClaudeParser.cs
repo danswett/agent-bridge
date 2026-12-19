@@ -67,11 +67,19 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
         Marker("\"queue-operation\""),
         Marker("\"queued_command\""),
         Marker("\"SendMessage\""),
+        // An API error and what clears it are kept past the skim too (#8676), as Copilot's are.
+        Marker("\"isApiErrorMessage\""),
     ];
+
+    static readonly byte[] AssistantEntry = Marker("\"assistant\"");
 
     const string NoticeStart = "<task-notification>";
 
     protected override IReadOnlyList<byte[]> SkimMarkers => Markers;
+
+    // The model's own replies too while the session needs sign-in: only one of them clears it, on a cold read as live.
+    protected override bool SkimWants(ReadOnlySpan<byte> line) =>
+        base.SkimWants(line) || (S.Attention is { Kind: AttentionKind.SignInNeeded } && line.IndexOf(AssistantEntry) >= 0);
 
     protected override Conversation.TurnMarks Turns => Conversation.TurnMarks.Claude;
 
@@ -179,6 +187,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 if (Prompt(e) is not { } text || IsInterrupt(text)) { break; }
                 // Which turn the last is, a prompt's or a notice's, holds past the skim: the
                 // window may begin inside it.
+                NewTurn();
                 if (IsNotice(e, text)) { S.UncountedTurn = true; break; }
                 S.FirstUserMessage ??= text;
                 S.UserMessage = text;
@@ -190,6 +199,7 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 break;
             // The person's message sent while the agent worked: not a user entry (below), a prompt all the same.
             case "attachment" when QueuedPrompt(e) is { } queuedText:
+                NewTurn();
                 S.StartedAt ??= Json.Time(e, "timestamp");
                 S.FirstUserMessage ??= queuedText;
                 S.UserMessage = queuedText;
@@ -198,6 +208,18 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
                 S.Prompt(Json.Time(e, "timestamp"));
                 S.UncountedTurn = false;
                 break;
+            // As Assistant reads it: an API error fails the turn's attention; the model's own text or tool call after a sign-in error clears it.
+            case "assistant" when Json.Obj(e, "message") is { } message:
+                {
+                    var at = Now(Json.Time(e, "timestamp"));
+                    if (AgentErrors.Claude(e, at) is { } failure) { Failed(failure); break; }
+                    if (Json.Str(message, "model")?.StartsWith('<') != true && S.Attention is { Kind: AttentionKind.SignInNeeded } signIn && at > signIn.Since
+                        && Blocks(message).Any(b => Json.Str(b, "type") is "tool_use" || Json.Str(b, "type") is "text" && Text.NonBlank(Json.Str(b, "text")) is not null))
+                    {
+                        S.Attention = null;
+                    }
+                    break;
+                }
             case "system" when Json.Str(e, "subtype") == "compact_boundary":
                 S.Compactions++;
                 break;
