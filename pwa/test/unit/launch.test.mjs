@@ -254,6 +254,10 @@ test('a refusal or failure says what it was and what to do next', () => {
   assert.equal(describeLaunch(noFolder, on).text, 'Not launched: no approved folder on Desk. At Desk, run: agent-bridge-host workspace add <folder>.');
   assert.equal(describeLaunch(noFolder, { ...on, os: 'windows' }).text, `Not launched: no approved folder on Desk. ${approveRoute('Desk', 'windows').replace(/^./, (c) => c.toUpperCase())}.`);
   assert.deepEqual(classifyRefusal("profile not offered by Desk: 'p' for Copilot; it offers q"), { kind: 'notOffered', control: 'profile', value: 'p' });
+  // A machine name with " for " in it cannot swallow the value; a workspace refusal names none.
+  assert.deepEqual(classifyRefusal("model not offered by Desk for development: 'gpt-x' for Copilot; it offers a"), { kind: 'notOffered', control: 'model', value: 'gpt-x' });
+  assert.deepEqual(classifyRefusal("model not offered by Desk for development: 'gpt-x'; it offers a"), { kind: 'notOffered', control: 'model', value: 'gpt-x' });
+  assert.deepEqual(classifyRefusal('workspace not offered by Desk for development for Copilot; it offers a'), { kind: 'notOffered', control: 'workspace', value: null });
   assert.equal(describeLaunch(done('failed', 'not found', 'executableNotFound'), { ...on, agentLabel: 'Copilot' }).text, "Couldn't start Copilot: it isn't installed where Desk looks.");
   assert.equal(describeLaunch(done('failed', 'it exited'), on).text, "Couldn't start copilot: it exited.");
   assert.equal(describeLaunch(done('unconfirmed', null), on).text, 'Not confirmed whether the session started. Check Desk before launching again.');
