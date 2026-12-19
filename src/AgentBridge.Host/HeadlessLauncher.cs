@@ -506,8 +506,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // the turn as proven no-effect and the new keeper's reconcile dispatches it again. Null, and nothing changed, unless that keeper still
     // reports that turn; a suspended row whose spawn settings were not kept is given up. idle: the host's own reading of the session's runtime,
     // re-checked as the keeper is asked to end (idle, nothing running or asked). Only when it was, and the keeper, asked, was seen to exit, is
-    // what that runtime ingested settled as closed by the host (Eng R5): it was delivered, and only its turn's close was lost. Else it stays in
-    // flight and recovery decides.
+    // what that runtime ingested marked closed by the host (Eng R5, Fable): it keeps its state, outcome unknown, is never sent again and no
+    // longer holds an update. Else it stays in flight and recovery decides.
     public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct, Func<bool>? idle = null)
     {
         if (Existing() is not { } current || current.LaunchOf(session) is not { } request
@@ -537,9 +537,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             }
             exited = true;
         }
-        if (asked && exited && idleAtEnd && current.CloseTurnByHost(session, InboxStore.TurnClosedByHost) is > 0 and var closed)
+        if (asked && exited && idleAtEnd && current.CloseTurnByHost(session) is > 0 and var closed)
         {
-            log($"launch {tag}: {closed} message(s) its runtime ingested in stuck turn {turn} settled as closed by the host (idle-unanswered)");
+            log($"launch {tag}: {closed} message(s) its runtime ingested in stuck turn {turn} marked closed by the host (idle-unanswered, outcome unknown)");
         }
         if (ReadSpawn(request, session) is { } kept) { return kept; }
         GiveUpResume(request, session, "its spawn settings were not kept");

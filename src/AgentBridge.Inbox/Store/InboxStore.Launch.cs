@@ -185,27 +185,29 @@ public sealed partial class InboxStore
     });
 
     bool InFlight(string session) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
-        " (r.state IN ($1, $2, $3) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))", session, (int)Contract.ReceiptState.ProviderAdmitted,
-        (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching) > 0;
+        " (r.state = $1 OR (r.state IN ($2, $3) AND (r.reason IS NULL OR r.reason <> $6)) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))",
+        session, (int)Contract.ReceiptState.ProviderAdmitted, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied,
+        (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching, TurnClosedByHost) > 0;
 
-    // The reason a receipt is settled with when the host itself closed the turn (CloseTurnByHost).
+    // The reason a receipt is marked with when the host itself closed the turn its runtime took it in (CloseTurnByHost).
     public const string TurnClosedByHost = "turn-closed-by-host:idle-unanswered";
 
-    // Keeper-turn-never-ends (Eng R5 ruling, Dec 18): the host saw the session's runtime idle with nothing asked and its keeper then ended
-    // gracefully, so what that runtime ingested (or applied) was delivered and only its turn's close was lost. Each such receipt is settled
-    // processed with this reason, in the receipt history like any move, so the session stops holding an update (SuspendAll). Never a no-effect
-    // state, which would invite a redispatch and a duplicate. What was only admitted, or is held, stays as it is: recovery decides. The count settled.
-    public int CloseTurnByHost(string session, string reason) => Progress(() =>
+    // Keeper-turn-never-ends (Eng R5 and Fable rulings, Dec 18): the host decided the session's turn is over (its runtime idle with nothing asked,
+    // its keeper ended). What that runtime ingested (or applied) keeps its state, as #8442 leaves an idle-unanswered prompt: ended, outcome
+    // unknown, never Processed and never a no-effect state, so nothing redispatches it and nothing re-sends it to the runtime (reconcile only
+    // queries an ingested receipt, and evidence still moves it forward). It is marked with this reason, in the receipt history like any move,
+    // and is no longer in flight, so the session stops holding an update (SuspendAll). What was only admitted, or is held, stays as it is:
+    // recovery decides. The count marked.
+    public int CloseTurnByHost(string session) => Progress(() =>
     {
         using var t = Begin();
-        var open = Rows("SELECT r.op, r.state, r.reconciling, r.reason, r.revision FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0" +
-            " AND r.state IN ($1, $2)", r => (Op: r.GetGuid(0), Receipt: new Contract.Receipt((Contract.ReceiptState)r.GetInt32(1), r.GetBoolean(2),
-            r.IsDBNull(3) ? null : r.GetString(3)), Revision: r.GetInt64(4)), session, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied);
+        var open = Rows("SELECT r.op, r.state, r.revision FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0" +
+            " AND r.state IN ($1, $2) AND (r.reason IS NULL OR r.reason <> $3)", r => (Op: r.GetGuid(0), State: (Contract.ReceiptState)r.GetInt32(1),
+            Revision: r.GetInt64(2)), session, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, TurnClosedByHost);
         var closed = 0;
-        foreach (var (op, receipt, revision) in open.Where(o => o.Revision < MaxRevisions))
+        foreach (var (op, state, revision) in open.Where(o => o.Revision < MaxRevisions))
         {
-            Record(op, receipt.Move(Contract.ReceiptState.Processed, reason), revision + 1);
-            Exec("DELETE FROM bodies WHERE op = $0; UPDATE operations SET payload_bytes = 0 WHERE id = $0", op);
+            Record(op, new(state, false, TurnClosedByHost), revision + 1);
             closed++;
         }
         Commit();
