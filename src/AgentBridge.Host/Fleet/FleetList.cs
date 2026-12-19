@@ -331,7 +331,8 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             LaneHold = RosterLaneHold.Read(s) is { } hold ? new FleetLaneHold(hold.Kind, hold.Since) : null,
             LastTool = RosterLastTool.Read(s) is { } tool ? new FleetLastTool(tool.Kind, tool.State, tool.StartedAt, tool.EndedAt) : null,
             Turn = RosterTurn.Read(s) is { } turn ? new FleetTurn(turn.Id, turn.StartedAt, turn.Running) : null,
-            Replaces = RosterReplaces.Read(s), ReplacesChain = RosterReplaces.ReadChain(s) };
+            // An invalid chain voids the row's whole lineage, as the relay's catalog refuses the row, so replaces alone never stands in.
+            Replaces = RosterReplaces.ValidChainRow(s) ? RosterReplaces.Read(s) : null, ReplacesChain = RosterReplaces.ReadChain(s) };
     }
 
     // Only the closed, valid measurement (roster.md "contextUse"); anything else is unknown.
@@ -775,7 +776,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         {
             var all = covering.SelectMany(x => x.Sessions.Where(s => s.Lineage.Contains(from) && !FleetSessionMatch.IsStale(s))
                 .Select(s => (Machine: x, Session: s, Id: FleetSessionId.ForNode(s.SessionId, s.Node)))).Where(r => r.Id is not null).ToList();
-            var next = all.Where(r => !all.Any(o => o.Id != r.Id && r.Session.Lineage.Contains(o.Id!))).ToList();
+            var ids = all.Select(r => r.Id!).ToHashSet(StringComparer.Ordinal);
+            var next = all.Where(r => !r.Session.Lineage.Any(o => o != r.Id && ids.Contains(o))).ToList();
             if (next.Count == 0) { return answer; }
             if (next.Select(r => r.Id).Distinct(StringComparer.Ordinal).Count() >= 2)
             {
@@ -810,7 +812,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         try
         {
             using var pin = RegistryReads.PinAccount();
-            return LineageOf(await scoped.ReadForIdAsync(id, null, ct), id);
+            using var fresh = RegistryReads.Scope(true);
+            var snapshot = await scoped.ReadForIdAsync(id, null, ct);
+            return (IReadOnlyList<string>)snapshot.CompleteRead(() => LineageOf(snapshot, id));
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return []; }
     }

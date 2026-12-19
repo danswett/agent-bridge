@@ -61,6 +61,41 @@ public sealed partial class FleetFindTests
         Assert.Equal("notFound", Text(await Follow(Op(On(Row(X, "ended")), untrusted), X), "result"));
     }
 
+    // #8610 review: a published chain that fails validation must not leave its replaces standing as a one-hop lineage.
+    [Fact]
+    public void A_row_whose_chain_is_invalid_succeeds_nothing()
+    {
+        FleetSession Read(object row) => RelayFleetRoster.ReadMachine("a", Body(new { online = true }), Body(new { sessions = new[] { row } }), null, null, null).Sessions[0];
+        var since = Started.ToString("O");
+        Assert.Equal([X], Read(new { node = "n1", since, sessionId = Z, replaces = X }).Lineage);
+        Assert.Empty(Read(new { node = "n1", since, sessionId = Z, replaces = X, replacesChain = new[] { Y, X } }).Lineage);
+        Assert.Empty(Read(new { node = "n1", since, sessionId = Z, replaces = X, replacesChain = new[] { X } }).Lineage);
+        Assert.Empty(Read(new { node = "n1", since, sessionId = Z, replaces = X, replacesChain = "nope" }).Lineage);
+        Assert.Equal([X, Y], Read(new { node = "n1", since, sessionId = Z, replaces = X, replacesChain = new[] { X, Y } }).Lineage);
+    }
+
+    sealed class FencedRoster(FleetMachine machine) : IScopedFleetRoster
+    {
+        public readonly List<bool> Fresh = [];
+        public Func<Func<object>, object>? Completion;
+        public Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<FleetMachine>>([machine]);
+        public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct)
+        { Fresh.Add(RegistryReads.FreshRequested); return Task.FromResult(new FleetRosterSnapshot("account-a", [machine]) { Completion = Completion }); }
+    }
+
+    // #8610 review: the lineage a launch records is read fresh and through the snapshot's completion fence, failing open to none.
+    [Fact]
+    public async Task A_launch_reads_the_lineage_fresh_and_through_the_completion_fence()
+    {
+        var roster = new FencedRoster(On(Row(Y, "idle", X)));
+        var op = new FleetList(store, roster, audit: new AgentAuditLog(root));
+        Assert.Equal([X], await op.LineageAsync(Y, CancellationToken.None));
+        Assert.Equal([true], roster.Fresh);
+        roster.Completion = _ => throw new InvalidOperationException("refused: notSameAccount: changed");
+        Assert.Empty(await op.LineageAsync(Y, CancellationToken.None));
+        Assert.False(RegistryReads.FreshRequested);
+    }
+
     [Fact]
     public void A_launch_inherits_the_replaced_rows_own_chain_from_trusted_live_rows_only()
     {
