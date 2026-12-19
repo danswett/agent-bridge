@@ -299,9 +299,10 @@ public sealed class LiteDeliver(
         var delivery = result.Outcome switch
         {
             // With the flag on, a reply only the agent's own queue holds is accepted, not delivered: acked queued, and the arm stays for the prompt it will record.
-            // A restart settlement that already marked the send unconfirmed (its queue is gone) stands: the late result never acks queued (#6061 item 2).
-            AnswerOutcome.Delivered when busyQueue && result.Stage == ReplyStage.Queued => store?.Get(body.Request, peer) is { State: BusyQueueStore.Unconfirmed, Reason: "claudeRestart" }
-                ? new LiteDelivery(false, null) { Outcome = LiteKind.Unconfirmed } : new LiteDelivery(false, null) { Outcome = LiteKind.Queued },
+            // Only a send the store still holds queued (or has since seen delivered) acks queued. A restart settlement that marked it unconfirmed (its queue is
+            // gone) stands, and so does one a later send's prune already removed: the late result acks unconfirmed (#6061 item 2).
+            AnswerOutcome.Delivered when busyQueue && result.Stage == ReplyStage.Queued => store?.Get(body.Request, peer) is { State: BusyQueueStore.Queued or BusyQueueStore.Delivered }
+                ? new LiteDelivery(false, null) { Outcome = LiteKind.Queued } : new LiteDelivery(false, null) { Outcome = LiteKind.Unconfirmed },
             AnswerOutcome.Delivered => new LiteDelivery(true, null),
             // Keys went but nothing was recorded: the sender is told unconfirmed (never delivered, never resent; docs/message-delivery.md, #3856).
             AnswerOutcome.Unconfirmed => new LiteDelivery(false, null) { Outcome = LiteKind.Unconfirmed },
