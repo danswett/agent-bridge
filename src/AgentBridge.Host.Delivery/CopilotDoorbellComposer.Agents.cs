@@ -97,11 +97,12 @@ internal sealed partial class CopilotDoorbellComposer
     {
         if (incarnation is { } ring && (ring.Pid != p.Id || ring.StartedAt != p.StartedAt!.Value.UtcTicks)) { return false; }
         // #8354 review: the complete, status-delimited parse AgentSubmit reads with, so a draft below a blank row is part of the box and
-        // refuses; and the cursor must sit just past the one row's words, which proves where the input ends (a typed space the trim
-        // hides moves it) and is held as a check at the keys.
+        // refuses; and the cursor proves where the input ends, held as a check at the keys: the spaces the trim hides up to it must be
+        // the ring's own next characters (`[ab:inbox ` clears; a space typed after `run: a` refuses).
         if (text.Length == 0 || !AgentIdle(session, p) || ReadScreen(p.Id) is not { Rows: { } rows, Cursor: { } cursor }
             || AgentFind(agent, rows, rows.Count, text, cursor) is not { Empty: false } box || AgentOneRowContent(agent, box) is not ({ Length: > 0 } content, var row)
-            || !text.StartsWith(content, StringComparison.Ordinal) || Composer.Cells(content) is not (>= 0 and var cells) || cursor != new ScreenCell(2 + cells, row)) { return false; }
+            || Composer.Cells(content) is not (>= 0 and var cells) || cursor.Row != row || cursor.Column - 2 - cells is not (>= 0 and var spaces)
+            || !text.StartsWith(content + new string(' ', spaces), StringComparison.Ordinal)) { return false; }
         var pinned = box.ForHandoff(agent, rows, requireIdle: true);
         pinned = pinned with { Checks = [.. pinned.Checks!, ScreenRowCheck.Cursor(cursor)] };
         if (pinned.Checks!.Any(c => !c.Passes(rows, cursor))) { return false; }

@@ -264,6 +264,16 @@ public sealed class AgentDoorbellComposerTests
         Assert.Equal((why == "space" ? start + " " : start, 0), (screen.Input, screen.Submitted.Count));
     }
 
+    // #8354 review: a paste cut short just after one of the ring's own spaces is still the ring's, so it is cleared, not parked.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void A_ring_start_ending_in_its_own_space_is_cleared(AgentKind agent)
+    {
+        var (composer, screen, _) = Open(agent);
+        (screen.Cursor, screen.Input) = (true, Ring[..10]);
+        Assert.True(composer.ClearOwn(S, Ring, () => true));
+        Assert.Equal(("", 0), (screen.Input, screen.Submitted.Count));
+    }
+
     // Without `agents` nothing is keyed into a Claude or Codex box, a clear included.
     [Fact]
     public void Without_agents_no_clear_is_keyed_into_a_Claude_box()
