@@ -267,6 +267,13 @@ on the ledger row. A `shownDigest` that is no longer this host's digest is `refu
 `brief preview is stale; reopen the form`, and nothing starts. The client's digest is never authority:
 it only proves the person saw the text that is sent.
 
+The Windows app's Launch page (T5b) offers **Brief role** (None, then the roles) and **Brief provider**
+(no default) for a new session on a machine with `launch.brief`; a resume, a transfer, or a machine
+without it hides them and sends no `launchBrief`. Picking both previews the text read-only above
+**First message**. A press is refused locally with no provider, with no preview shown yet, or with an
+empty first message (the assignment). A `stale` refusal re-reads the preview and says so; the next
+press sends the new digest.
+
 ## Folder trust
 
 A pending folder-trust question, in `launch.options`' `trust` and a launch result's `trust`:

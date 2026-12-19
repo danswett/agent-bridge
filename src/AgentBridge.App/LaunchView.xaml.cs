@@ -88,6 +88,8 @@ public sealed partial class LaunchView : UserControl
             case "effort": viewModel.Effort = choice; break;
             case "context": viewModel.Context = choice; break;
             case "permissions": viewModel.Permissions = choice; break;
+            case "briefRole": viewModel.BriefRole = choice; break;
+            case "briefProvider": viewModel.BriefProvider = choice; break;
         }
     }
 

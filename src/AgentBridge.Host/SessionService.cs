@@ -1018,7 +1018,7 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
         return result.Trust is null ? result : result with { Trust = ForPeer(channel, result.Trust) };
     }
 
-    internal const string StaleBrief = "brief preview is stale; reopen the form";
+    internal const string StaleBrief = LaunchProtocol.BriefStale;
 
     static BriefPreviewResult BriefPreview(JsonElement data)
     {
