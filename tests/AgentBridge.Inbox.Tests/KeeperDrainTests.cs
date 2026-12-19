@@ -324,6 +324,7 @@ public sealed class KeeperDrainTests : IDisposable
     [Theory]
     [InlineData("held", "b c")]
     [InlineData("marked", "c")]
+    [InlineData("write-failed", "c")]
     [InlineData("written", "c")]
     [InlineData("admitted", "c")]
     public async Task A_killed_keepers_successor_sends_only_the_prompt_it_held_unwritten_once_and_in_order(string died, string expected)
@@ -343,8 +344,10 @@ public sealed class KeeperDrainTests : IDisposable
             agent.Reply(running, """{"stopReason":"end_turn"}""");
             await WaitUntil(() => adapter.Running is null);
             Action<string> crash = point => { if (point == "after-call") { throw new IOException("crash"); } };
-            if (died == "marked") { agent.OnPrompt = () => throw new IOException("the keeper died before the prompt's bytes left"); }
-            if (died != "admitted") { (journal.Fault, keeper.Fault) = (crash, crash); await Assert.ThrowsAsync<IOException>(() => keeper.DispatchAsync(b)); }
+            if (died is "marked" or "write-failed") { agent.OnPrompt = () => throw new IOException("the keeper died before the prompt's bytes left"); }
+            // #8770: the write itself fails and the keeper lives on: the receipt is reconciling for that failure, not for a host restart.
+            if (died == "write-failed") { var w = (await keeper.DispatchAsync(b)).Receipt!; Assert.Equal((S.Queued, true, "outcome-unknown:IOException"), (w.State, w.Reconciling, w.Reason)); }
+            else if (died != "admitted") { (journal.Fault, keeper.Fault) = (crash, crash); await Assert.ThrowsAsync<IOException>(() => keeper.DispatchAsync(b)); }
             else { Assert.Equal(S.ProviderAdmitted, (await keeper.DispatchAsync(b)).Receipt!.State); }
         }
         keeper.Dispose(); // the keeper dies: nothing more of it reaches the store
@@ -366,7 +369,7 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.True(await next.Silent()); // nothing twice, and never the turn the dead keeper was running
         var (was, after) = (host.Outcome(b)!.Value.Receipt, host.Outcome(c)!.Value.Receipt);
         // One that may have been written says so, for good; the others went through (admitted, or processed once the turn's end is persisted).
-        if (died is "marked" or "written") { Assert.Equal(new Receipt(S.Queued, true, "unknown:written-unconfirmed"), was); }
+        if (died is "marked" or "write-failed" or "written") { Assert.Equal(new Receipt(S.Queued, true, "unknown:written-unconfirmed"), was); }
         else { Assert.True(was is { Reconciling: false, State: S.ProviderAdmitted or S.Processed }, $"{was}"); }
         Assert.True(after is { Reconciling: false, State: S.ProviderAdmitted or S.Processed }, $"{after}");
     }
