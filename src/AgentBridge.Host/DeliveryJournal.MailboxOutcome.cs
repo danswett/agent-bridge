@@ -31,8 +31,14 @@ public sealed partial class DeliveryJournal
             };
             if (mapped is not { } m) { return null; }
             var (outcome, older) = m;
-            return new(e.Accepted.Header.Id, outcome, older, e.Closed ?? e.Accepted.RecordedAt);
+            return new(e.Accepted.Header.Id, outcome, older, e.Closed ?? e.Accepted.RecordedAt, Unrung(e));
         }
+    }
+
+    // #6669 slice 1: unread or TTL-expired mail that no ring ever announced because the console was too narrow.
+    internal bool Unrung(MailboxEntry e)
+    {
+        lock (gate) { return (e.State, e.Reason) is ("mailboxed", _) or ("dropped", "ttl") && Unrung(e.Accepted.Session, e.M, e.Closed ?? DateTimeOffset.MaxValue); }
     }
 
     // #5979 F3: an authentic acceptance binding this target and sender, held or not, so an unavailable outcome waits, never refuses.

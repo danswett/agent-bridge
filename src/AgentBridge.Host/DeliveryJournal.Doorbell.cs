@@ -9,6 +9,27 @@ internal sealed record DoorbellRing(string Id, int Tag, int N, long First, long 
 public sealed partial class DeliveryJournal
 {
     readonly Dictionary<string, List<DoorbellRing>> rings = new(StringComparer.Ordinal);
+    // #6669 slice 1: mail a console too narrow for the pointer never rang (reason width). Closure is derived: a later ring covering it.
+    readonly Dictionary<string, List<(long First, long Last, DateTimeOffset At)>> unrung = new(StringComparer.Ordinal);
+
+    // Once per range: a restart's replay already holds the open one, so the same refusal adds nothing.
+    internal void Unrung(string session, long first, long last, int n)
+    {
+        lock (gate)
+        {
+            if (unrung.GetValueOrDefault(session) is [.., var u] && (u.First, u.Last) == (first, last) && !Rung(session, u.At, DateTimeOffset.MaxValue, null)) { return; }
+            var record = Sealed(session, new("system", Guid.NewGuid().ToString("D"), null, Now(), "normal", n), "unrung", "", new("doorbell", last, First: first), "width");
+            if (Uncertain || !RingApplies(record)) { throw new InvalidOperationException("Doorbell transition lacks durable evidence."); }
+            ApplyRing(AppendMailbox(record));
+        }
+    }
+
+    // Open at until: a width refusal covered m by then, and no ring that typed anything covered it after.
+    bool Unrung(string session, long m, DateTimeOffset until) => unrung.GetValueOrDefault(session)?.Any(u => u.First <= m && m <= u.Last &&
+        u.At <= until && !Rung(session, u.At, until, m)) == true;
+
+    bool Rung(string session, DateTimeOffset since, DateTimeOffset until, long? m) => rings.GetValueOrDefault(session)?.Any(r => r.Reason != "not-typed" &&
+        r.At >= since && r.At <= until && (m is not { } x || r.First <= x && x <= r.Last)) == true;
 
     internal DoorbellRing[] Rings(string session) { lock (gate) { return rings.TryGetValue(session, out var list) ? [.. list] : []; } }
     internal string[] RingingSessions() { lock (gate) { return [.. rings.Where(p => p.Value.Any(r => r.Pending)).Select(p => p.Key)]; } }
@@ -42,6 +63,11 @@ public sealed partial class DeliveryJournal
     bool RingApplies(DeliveryJournalRecord r)
     {
         var list = rings.GetValueOrDefault(r.Session) ?? [];
+        if (r.State == "unrung")
+        {
+            return r.Reason == "width" && Guid.TryParseExact(r.Header.Id, "D", out _) && r.Mailbox is { First: long a, M: long b } && a > 0 && b >= a &&
+                r.Header.N is >= 1 and <= 999;
+        }
         if (r.State == "ring")
         {
             return Guid.TryParseExact(r.Header.Id, "D", out _) && list.All(x => !x.Pending && x.Id != r.Header.Id) &&
@@ -55,8 +81,14 @@ public sealed partial class DeliveryJournal
 
     void ApplyRing(DeliveryJournalRecord r)
     {
-        if (!rings.TryGetValue(r.Session, out var list)) { rings[r.Session] = list = []; }
         var f = r.Mailbox!;
+        if (r.State == "unrung")
+        {
+            if (!unrung.TryGetValue(r.Session, out var open)) { unrung[r.Session] = open = []; }
+            open.Add((f.First!.Value, f.M!.Value, r.RecordedAt));
+            return;
+        }
+        if (!rings.TryGetValue(r.Session, out var list)) { rings[r.Session] = list = []; }
         if (r.State == "ring")
         {
             list.Add(new(r.Header.Id, f.Tag!.Value, r.Header.N, f.First!.Value, f.M!.Value, f.Position!.Value, f.Pid!.Value,

@@ -83,9 +83,14 @@ id is not a secret (the roster already shows it) and grants nothing alone: the r
 the caller's process ancestry (section 3). **Q2** keeps the id in the doorbell.
 
 **Narrow consoles (#6412).** Submit proves only one composer row, so the pointer plus cursor must
-fit that row. When a fresh read shows it cannot (a 120-column console), the host types and
-journals nothing, returns `doorbell-width` and logs `doorbell refused: reason=width` once per
-pointer text; the mail stays readable. A wider console or the next pointer rings as usual.
+fit that row. When a fresh read shows it cannot, the host types nothing, returns `doorbell-width`
+and logs `doorbell refused: reason=width` once per pointer text; the mail stays readable. A wider
+console or the next pointer rings as usual. Since #6669 slice 1 it also journals one `unrung`
+record (doorbell route, reason `width`, the pointer's `m` range) per new range; a later ring that
+typed and covers a message closes it. While open, the sender's status reads
+`Mailbox: queued; not rung, console too narrow.` (or `expired; ...`), `inbox show` adds
+`unrung=width`, and the expiry log adds `unrung=<count>`. An older host replaying this record
+rejects it as damaged mailbox history, so a downgrade past it needs a repair.
 
 **Ring tag.** The tag makes each ring's text distinct, so a consumed sighting settles only its own
 ring, even when a replacement covers the same range. The host takes the next value, mod 100, that

@@ -75,7 +75,7 @@ internal sealed class MailboxPersonCommands(MailboxStore store, DeliveryJournal 
         foreach (var e in entries)
         {
             text.Append(CultureInfo.InvariantCulture, $"m{e.M} class={e.Class} sender={Label(Sender(e))} pri={e.Accepted.Header.Priority} " +
-                $"state={State(e)} size={e.Size} at={e.Accepted.RecordedAt.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}\n");
+                $"state={State(e)}{(journal.Unrung(e) ? " unrung=width" : "")} size={e.Size} at={e.Accepted.RecordedAt.UtcDateTime:yyyy-MM-ddTHH:mm:ssZ}\n");
         }
         return Fit(text.Length == 0 ? "no messages\n" : text.ToString());
     }

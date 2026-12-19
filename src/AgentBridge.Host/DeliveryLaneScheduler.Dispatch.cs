@@ -221,7 +221,7 @@ internal sealed partial class DeliveryLaneScheduler
             {
                 var mailed = mail.Outcome switch { "queued" => DeliveryOfferState.Queued, "read" => DeliveryOfferState.Delivered, _ => DeliveryOfferState.Dropped };
                 // #5968: queued mail behind a parked doorbell says so, whether filed directly or migrated.
-                var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked" : "";
+                var why = mailed == DeliveryOfferState.Queued && RingParked(target) is not null ? "; doorbell parked" : mail.Unrung ? "; not rung, console too narrow" : "";
                 return new(mailed, $"Mailbox: {mail.Outcome}{why}.", mailed == DeliveryOfferState.Dropped ? mail.Older : null, mailed == DeliveryOfferState.Queued ? null : mail.At);
             }
             var found = journal.Find(request, target);
