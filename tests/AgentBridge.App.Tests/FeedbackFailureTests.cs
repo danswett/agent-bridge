@@ -192,6 +192,34 @@ public sealed class FeedbackFailureTests
         Assert.True(drawn == true || armed is not null, $"drawn {drawn}, armed {armed}");
     }
 
+    // #7700: a window minimised or hidden in the tray arms no wake, whatever changes meanwhile; shown
+    // again, it draws the state at once and arms only the wait that is left.
+    [Fact]
+    public async Task A_hidden_window_arms_no_wake_and_shown_again_draws_now_and_arms_what_is_left()
+    {
+        var mono = TimeSpan.Zero;
+        var vm = Ready(new FakeSender().Then(Fail(FeedbackRetry.AfterDelay, TimeSpan.FromSeconds(10), FeedbackFailureReason.RateLimited)), () => T0, elapsed: () => mono);
+        await vm.SendAsync();
+        TimeSpan? armed = null;
+        bool? drawn = null;
+        var wake = new DueWake(() => vm.RetryDueIn, a => armed = a, () => drawn = vm.CanRetry);
+        wake.Changed();
+        Assert.Equal(TimeSpan.FromSeconds(10), armed);
+        wake.Shown = false;
+        Assert.Null(armed);
+        mono = TimeSpan.FromSeconds(4);
+        wake.Changed();
+        Assert.Null(armed);
+        wake.Shown = true;
+        Assert.Equal(TimeSpan.FromSeconds(6), armed);
+        wake.Shown = false;
+        mono = TimeSpan.FromSeconds(11);
+        drawn = null;
+        wake.Shown = true;
+        Assert.Null(armed);
+        Assert.True(drawn);
+    }
+
     [Fact]
     public async Task Typed_words_and_the_preview_survive_a_failure()
     {

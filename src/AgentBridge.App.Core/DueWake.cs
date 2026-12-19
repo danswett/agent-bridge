@@ -5,9 +5,19 @@ namespace AgentBridge.App.Core;
 // could be missed by both (drawn just before, and no longer due just after).
 public sealed class DueWake(Func<TimeSpan?> due, Action<TimeSpan?> arm, Action draw)
 {
+    bool shown = true;
+
+    // #7700: while the window is minimised or hidden in the tray nothing is armed; shown again, it
+    // draws at once and arms what is left.
+    public bool Shown
+    {
+        get => shown;
+        set { if (shown != value) { shown = value; Changed(); } }
+    }
+
     public void Changed()
     {
-        arm(due());
+        arm(shown ? due() : null);
         draw();
     }
 }

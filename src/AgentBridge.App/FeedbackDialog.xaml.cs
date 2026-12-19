@@ -67,6 +67,14 @@ public sealed partial class FeedbackDialog : ContentDialog
 
     void Changed(object? sender, PropertyChangedEventArgs e) { if (!closed) { wake.Changed(); } }
 
+    // The main window on screen or not (minimised, hidden in the tray); see MainWindow.SyncSessionsOnScreen.
+    internal void OnScreen(bool shown)
+    {
+        if (closed || wake.Shown == shown) { return; }
+        if (shown) { send?.RefreshRetry(); }
+        wake.Shown = shown;
+    }
+
     bool opened;
 
     // A due-time wake for the one change time alone makes, just past it. The wait is timed on a
