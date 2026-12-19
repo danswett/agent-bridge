@@ -246,7 +246,8 @@ static class Lifecycle
     }
 
     // Everything the app put outside its folder: owned hooks, the host stopped, its logon task,
-    // the app's Run entry, toast registration and the host's logon marker (#780). The host's profile
+    // the app's Run entry, toast registration, the host's logon marker (#780) and, after the hooks are
+    // gone, the profile's shim and update copies (#8716). The host's profile
     // (key, account, config) stays, like any app's data, so reinstalling picks up where it was;
     // docs/app-windows.md.
     public static void BeforeUninstall()
@@ -266,7 +267,15 @@ static class Lifecycle
         if (stopped)
         {
             using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            try { AppLog.Write($"uninstall: {manager.RemoveOwnedHooksAsync(new CommandRunner(), cleanup.Token).GetAwaiter().GetResult()}"); }
+            try
+            {
+                AppLog.Write($"uninstall: {manager.RemoveOwnedHooksAsync(new CommandRunner(), cleanup.Token).GetAwaiter().GetResult()}");
+                // #8716: nothing registered points at the profile's shim and update copies any more.
+                if (VelopackLocator.IsCurrentSet && VelopackLocator.Current.RootAppDir is { Length: > 0 } root)
+                {
+                    UninstallLeftovers.Remove(manager.Layout.ProfileFolder, root, line => AppLog.Write($"uninstall: {line}"));
+                }
+            }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or TimeoutException or OperationCanceledException)
             {
                 AppLog.Write($"uninstall: hooks were not fully disconnected: {e.Message}");

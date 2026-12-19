@@ -1450,7 +1450,12 @@ controls consume that same contract; this extraction does not disable or remove 
 * Uninstall (`OnBeforeUninstallFastCallback`) stops the host and removes the logon task,
   the app's `Run` entry, the toast registration and the host's empty logon markers
   (`HKCU\Software\AgentBridge\logon-*`, volatile, [host-launch.md](host-launch.md#restoring-after-a-reboot-or-a-crash)),
-  and that key once nothing else is in it. The host's profile (device key,
+  and that key once nothing else is in it. Once the host has stopped and its owned hooks
+  are removed, it also deletes the default profile's staged copies
+  ([#8716](https://github.com/danswett/agent-bridge/issues/8716)): `app-update-coordinator`,
+  `app-update-helper`, and `runtime\mcp` when its `host.json` points into this install's
+  root (a shim another copy serves stays). A linked folder is never followed, and a file
+  in use stays and is logged. The host's profile (device key,
   account, `config.json`, logs) stays in `%LOCALAPPDATA%\AgentBridge`, like any app's
   data, so a reinstall picks up where it was.
 
