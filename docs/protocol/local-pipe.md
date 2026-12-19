@@ -284,6 +284,22 @@ stopped. Sessions acting as an agent rather than as the person (design §5.5) ar
 On macOS and Linux the host cannot trace a socket client yet, so nothing there manages the
 host, and there is no app there to do it.
 
+**A lost parent is an accepted residual ([#8488](https://github.com/danswett/agent-bridge/issues/8488)).**
+A parent that has gone, or whose id a later process holds, ends the ancestry complete, so a
+process an agent started detached, whose agent-side parents have all exited, reads as started
+from nothing. If it is the app beside the host, or the host's own program, it is classified as
+the app or the command line. Reaching that takes the same user at the same elevation, and an
+executable the check accepts staged where it accepts it. What still holds: a known agent, by id
+and start time, or an agent CLI anywhere in what was read is an agent; an ancestry read only in
+part is never the app or the command line; and `AGENT_BRIDGE_SESSION`, which survives
+detaching, still refuses the host's own commands and the app's install hooks, which read it in
+their own process (the pipe cannot read a caller's environment). So invariant 13
+is not proved for detached callers. Denying every vanished parent would refuse installers,
+aliases, the updater and desktop or service launches without a matrix of them, so it is not
+done here. A future fail-closed or positive-person check (C1) is not waived by this note
+([verdict](https://github.com/danswett/agent-bridge/issues/8488#issuecomment-7869287662)).
+Tests pin the current behaviour: `LocalPipeTests` and `CallerGuardTests`.
+
 **The restart exception: the host's own command line may restart it.** `agent-bridge-host migrate`
 and `rollback` must restart the host to hand agent-ha-bridge's hook spool over and back
 ([migration.md](../migration.md)), and they are run by a person, from a terminal of their own.
