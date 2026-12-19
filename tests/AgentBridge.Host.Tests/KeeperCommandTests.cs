@@ -18,8 +18,19 @@ public sealed class KeeperCommandTests
         Assert.Equal((null, "version"), KeeperCommand.ReadAck(Json(new { result = "refused", reason = "version", message = "x" })));
     }
 
+    // L1 (Eng R5, Dec 18): forms is additive on the ack, with no version bump; an ack from a host before it means forms on.
+    [Fact]
+    public void An_ack_without_forms_means_forms_on_and_a_stated_false_turns_them_off()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.True(KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe" })).Host!.Forms);
+        Assert.True(KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", forms = true })).Host!.Forms);
+        Assert.False(KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", forms = false })).Host!.Forms);
+    }
+
     public static TheoryData<object> BadAcks => new()
     {
+        new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", forms = "false" },
         new { result = "registered" },
         new { result = "registered", account = "acct", store = "relative", copilot = @"C:\tools\copilot.exe" },
         new { result = "registered", account = "", store = @"C:\store", copilot = @"C:\tools\copilot.exe" },

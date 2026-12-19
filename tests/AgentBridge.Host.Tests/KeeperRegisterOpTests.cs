@@ -150,6 +150,19 @@ public sealed class KeeperRegisterOpTests : IDisposable
         var ack = JsonSerializer.SerializeToElement(await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce)));
         Assert.Equal(("registered", "acct", @"C:\store", @"C:\tools\copilot.exe"), (ack.GetProperty("result").GetString(),
             ack.GetProperty("account").GetString(), ack.GetProperty("store").GetString(), ack.GetProperty("copilot").GetString()));
+        Assert.True(ack.GetProperty("forms").GetBoolean());
+    }
+
+    // L1: the person's agents.headless.forms, read at each registration, goes on the ack; the keeper protocol version is unchanged.
+    [Fact]
+    public async Task The_ack_carries_the_persons_forms_switch_without_a_version_bump()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details, forms: () => false);
+        var ack = JsonSerializer.SerializeToElement(await op.HandleAsync(new Chan(), Body(request, nonce)));
+        Assert.Equal(("registered", false), (ack.GetProperty("result").GetString(), ack.GetProperty("forms").GetBoolean()));
+        Assert.Equal(1, KeeperRegisterOp.Version);
     }
 
     // #7424 (#7313 P3): a keeper from before the version field (a request and a nonce only) is another version, refused as one.
@@ -361,6 +374,39 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(0, ConfigCommands.Run(["config", "unset", "agents.headless.copilot"], root, TextWriter.Null, TextWriter.Null));
         Assert.True(HostSettings.CurrentAgents(root) is { Problem: null, Policy.HeadlessCopilot: true });
         Assert.Equal(1, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "yes"], root, TextWriter.Null, TextWriter.Null));
+    }
+
+    // L1: agents.headless.forms is on unless the person states false, set at the machine only; manage.agents.set (the app's agent
+    // switches and every remote press) cannot name it.
+    [Theory]
+    [InlineData("""{"version":1}""", true)]
+    [InlineData("""{"agents":{"headless":{"copilot":true}}}""", true)]
+    [InlineData("""{"agents":{"headless":{"forms":false}}}""", false)]
+    [InlineData("""{"agents":{"headless":{"forms":"false"}}}""", false)]
+    public void Headless_forms_are_on_unless_the_person_states_false(string config, bool on)
+    {
+        Directory.CreateDirectory(root);
+        File.WriteAllText(Path.Combine(root, HostSettings.FileName), config);
+        Assert.Equal(on, KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(root)));
+    }
+
+    [Fact]
+    public void A_person_sets_headless_forms_at_the_machine_and_the_agent_switches_cannot()
+    {
+        Directory.CreateDirectory(root);
+        var output = new StringWriter();
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agents.headless.forms", "false"], root, output, TextWriter.Null));
+        Assert.Contains("no restart is needed", output.ToString());
+        Assert.False(KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(root)));
+        Assert.True(HostSettings.CurrentAgents(root).Policy.HeadlessCopilot);
+        Assert.Equal(0, ConfigCommands.Run(["config", "unset", "agents.headless.forms"], root, TextWriter.Null, TextWriter.Null));
+        Assert.True(KeeperRegisterOp.FormsOn(HostSettings.CurrentAgents(root)));
+        Assert.True(ConfigCommands.Writes(["config", "set", "agents.headless.forms", "true"]));
+        foreach (var named in new[] { """{"forms":true}""", """{"headlessForms":true}""", """{"headless":{"forms":true}}""" })
+        {
+            using var args = JsonDocument.Parse(named);
+            Assert.Null(ManageAgents.Parse(args.RootElement).Change);
+        }
     }
 
     // agents: null is a person turning agents off; setting the headless key under it must not quietly turn them back on.
