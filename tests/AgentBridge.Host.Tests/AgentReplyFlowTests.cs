@@ -1116,6 +1116,32 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Single(console.Plans);
     }
 
+    // #8504 (c), CCR r4987534367: Codex shows a pasted burst only after buffering it, two to four seconds on (docs/host-replies.md),
+    // so its box reading empty just after the stop is not yet proof: the paste that then shows stays marked, and no reply joins it.
+    [Fact]
+    public async Task A_stopped_Codex_lane_handoff_waits_out_paste_buffering_before_believing_an_empty_box()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        long? injected = null;
+        console.OnInject = _ => injected ??= clock.GetTimestamp();
+        console.AfterRead = _ =>
+        {
+            if (injected is { } at && clock.GetElapsedTime(at) > TimeSpan.FromSeconds(1)) { console.Rows = CodexIdle(frame[..100]); }
+        };
+        var service = Replier();
+        var result = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw composer-unverified", StringComparison.Ordinal));
+        console.AfterRead = null;
+        var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+        Assert.Single(console.Plans);
+    }
+
     // #8504: words in the box that are not the start of the handoff (the owner typed on) are never cleared, and
     // they are marked: a later reply that would have gone on the end of them (#8328's m125 path) is refused.
     [Fact]
