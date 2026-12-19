@@ -29,7 +29,7 @@ internal sealed class LaneNoticeSink : IDisposable
 
     internal void Accept(LaneNoticeEvent notice)
     {
-        if (!Guid.TryParseExact(notice.Notice.Item.Id, "D", out var id) || Words(id, notice.Notice.Cause) is not { } text) { return; }
+        if (!Guid.TryParseExact(notice.Notice.Item.Id, "D", out var id) || Words(id, notice.Notice.Cause, notice.Notice.Again) is not { } text) { return; }
         lock (sync)
         {
             if (!seen.Add((id, text))) { return; }
@@ -44,14 +44,16 @@ internal sealed class LaneNoticeSink : IDisposable
         }
     }
 
-    // Only a drop or an unconfirmed handoff is told; a demotion or a full lane is not a lost item.
-    static string? Words(Guid id, DeliveryNoticeCause cause) => cause switch
+    // Only a drop, an unconfirmed handoff or a send taken back out and offered again is told; a demotion or a full lane is not a lost item.
+    // #8504: a send the host took back out of the box (cut off, or typed whole but never submitted) replaces its earlier "not retried" line, so its sender does not resend it.
+    static string? Words(Guid id, DeliveryNoticeCause cause, Guid? again) => cause switch
     {
         DeliveryNoticeCause.Overflow => $"dropped id={id:D} reason=overflow",
         DeliveryNoticeCause.Expired => $"dropped id={id:D} reason=ttl",
         DeliveryNoticeCause.Superseded => $"dropped id={id:D} reason=superseded",
         DeliveryNoticeCause.RevokedAuthority => $"dropped id={id:D} reason=revoked authority",
         DeliveryNoticeCause.Unconfirmed => $"unconfirmed id={id:D}: may have been delivered; not retried",
+        DeliveryNoticeCause.Reoffered when again is { } fresh => $"taken back id={id:D}: never submitted; taken back out of the box; offered again as id={fresh:D}",
         _ => null,
     };
 
