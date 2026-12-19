@@ -38,7 +38,8 @@ import { HostClient } from './host-client.js';
 import { TRUST } from './launch.js';
 import { TRANSFER, PRESS_LIFETIME_S, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
 import { pinnedIdsFor } from './push-filters.js';
-import { holdersFrom } from './role-seats.js';
+import { holdersFrom, SeatReader } from './role-seats.js';
+import { replyAccount } from './reply-state.js';
 import { PushRegistrar, closeMachineNotices, closeNotices, closeReadNotices, closeStaleNotices, fetchVapidKey } from './push.js';
 import { Capabilities, PROTOCOL_VERSION } from './protocol.js';
 import { offlineMachines } from './ui/views.js';
@@ -1037,26 +1038,29 @@ function begin(account) {
   });
 
   // Who holds which role (#4977 R9, role-seats.js), so a successor takes its predecessor's row: read
-  // once connected, and again when a session not seen before arrives or one ends.
-  let seatsTimer = null;
+  // once connected, soon after a session not seen before arrives or one ends, and at most once a
+  // gap when a session already seen changes, which is how a seat claimed after a read is seen.
+  // Roles are this account's: another account signed in here keeps none of their places.
+  const seatAccount = replyAccount(account);
+  const seatReader = new SeatReader({
+    read: () => connection.relay?.seatRead() ?? Promise.resolve(null),
+    apply: (seats) => { page.order.setHolders(holdersFrom(seats, seatAccount)); page.view.render(); },
+    fail: () => feedbackDiagnostics.recordEvent('seats.read-failed'),
+  });
   const seatsSeen = new Set();
-  const readSeats = () => {
-    clearTimeout(seatsTimer);
-    seatsTimer = setTimeout(() => {
-      connection.relay?.seatRead().then((seats) => {
-        if (seats === null) { return; }
-        page.order.setHolders(holdersFrom(seats));
-        page.view.render();
-      }).catch(() => feedbackDiagnostics.recordEvent('seats.read-failed'));
-    }, 1000);
-  };
   hosts.sessions.onChange((c) => {
     const id = c?.session?.id ?? c?.id;
-    if (c?.type === 'upsert' && (typeof id !== 'string' || seatsSeen.has(id))) { return; }
-    if (typeof id === 'string') { seatsSeen.add(id); }
-    if (['upsert', 'remove', 'synced'].includes(c?.type)) { readSeats(); }
+    if (c?.type === 'upsert') {
+      if (typeof id !== 'string') { return; }
+      if (seatsSeen.has(id)) { seatReader.later(); return; }
+      seatsSeen.add(id);
+      seatReader.soon();
+    } else if (c?.type === 'remove' || c?.type === 'synced') {
+      if (typeof id === 'string') { seatsSeen.add(id); }
+      seatReader.soon();
+    }
   });
-  connection.on('state', ({ state }) => { if (state === 'connected') { readSeats(); } });
+  connection.on('state', ({ state }) => { if (state === 'connected') { seatReader.soon(); } });
 
   // The same for a machine forgotten from another of the account's devices: it leaves the
   // offline list without coming online.
