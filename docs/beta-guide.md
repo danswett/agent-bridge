@@ -271,8 +271,9 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    choose **Machine**, **Agent**, **Workspace**, **Permissions** and **First message**
    (required for a new Codex session, otherwise optional), optionally a **Fleet name** (the name
    agents find a new session by; 1-64 letters, digits, spaces or `_.+()-`),
-   then **Launch**. **Allow all** is the default unless you picked **Ask for permissions** on that
-   machine before; neither is permission to answer trust questions. The phone submits on Launch; it has no extra
+   then **Launch**. In the Windows form, **Allow all** is the default unless you picked **Ask for
+   permissions** on that machine before; the phone starts from the host's default for now. Neither
+   is permission to answer trust questions. The phone submits on Launch; it has no extra
    generic launch-confirmation dialog. CLI sign-in and relay sign-in are separate. Copilot
    and Agency also need the launch-account check's user-level `COPILOT_GITHUB_TOKEN` and
    provider access/quota; a stored CLI login is not a fallback. Report that gate if blocked.
