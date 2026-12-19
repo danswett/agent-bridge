@@ -106,6 +106,36 @@ public sealed class ConversationBlocksTests
         Assert.Same(first, shown[0]);
     }
 
+    // #4581: the last of a turn's replies growing (a minute on, its earlier reply's time reading anew)
+    // keeps the earlier reply and its end where they are drawn, so nothing above it reflows.
+    [Fact]
+    public void A_turns_last_reply_growing_keeps_the_earlier_reply_and_its_end_in_place()
+    {
+        var sent = new DateTimeOffset(2026, 12, 19, 12, 0, 0, TimeSpan.Zero);
+        MessageClock At(int minutes) => new(sent.AddMinutes(minutes), TimeZoneInfo.Utc, System.Globalization.CultureInfo.InvariantCulture);
+        IReadOnlyList<MdBlock> Turn(string last, int minutes) => ConversationBlocks.Replies([MarkdownModel.Parse("Earlier."), MarkdownModel.Parse(last)], [sent, null], At(minutes));
+        var shown = new ConversationItems(Turn("Lat", 1).Select(b => new ConversationBlock(b)));
+        var had = shown.ToList();
+
+        Assert.True(ConversationBlocks.Update(shown, Turn("Later.\n\nAnd more.", 3)));
+
+        Assert.Equal(["Earlier.", At(3).Stamp(sent).Exact, "Later.", "And more."], shown.Select(b => b.Text));
+        Assert.Same(had[0], shown[0]);
+        Assert.Same(had[1], shown[1]);
+        Assert.True(shown[1].IsEnd);
+    }
+
+    // #4581: one reply is drawn as it always was; an earlier reply with no time yet (words only the live
+    // session holds) is drawn with no end rather than an empty one.
+    [Fact]
+    public void One_reply_has_no_end_and_an_earlier_reply_with_no_time_gets_none()
+    {
+        var clock = MessageClock.Local;
+        var one = MarkdownModel.Parse("Only.");
+        Assert.Same(one, ConversationBlocks.Replies([one], [null], clock));
+        Assert.DoesNotContain(ConversationBlocks.Replies([MarkdownModel.Parse("First."), MarkdownModel.Parse("Second.")], [null, null], clock), b => b is MdReplyEnd);
+    }
+
     [Fact]
     public void A_response_cut_at_its_start_keeps_the_blocks_that_are_left_where_they_are_drawn()
     {
