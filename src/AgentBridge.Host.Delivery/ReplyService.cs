@@ -1033,7 +1033,7 @@ public sealed partial class ReplyService : ISessionReplier
                 Unmark(session.Id);
                 return new Attempt(Unconfirmed("the input box no longer proves the reserved text, and it emptied without the host taking anything out, so what was typed may have been sent; it is not offered again"), null, KeysWent: true);
             }
-            if (left is null) { Unmark(session.Id); } else { Mark(session.Id, pid); }
+            if (left is null) { Unmark(session.Id); } else { Mark(session.Id, pid, process); }
             // #8527: the transcript moved past the handoff's boundary, so what was typed may have been sent: never offered again.
             if (left == TranscriptAdvanced)
             {
@@ -1105,7 +1105,7 @@ public sealed partial class ReplyService : ISessionReplier
             // #8504: words a stopped handoff could not take back out are never sent on with the next text, whoever's it is.
             if (fragments.TryGetValue(session.Id, out var fragment))
             {
-                if (fragment.Pid != pid || fragment.Started is { } started && source.ProcessOf(session.Id)?.StartedAt != started || box.Empty) { Unmark(session.Id); }
+                if (fragment.Pid != pid || fragment.Started is { } started && source.ProcessOf(session.Id)?.StartedAt is { } current && current != started || box.Empty) { Unmark(session.Id); }
                 else { return Done(Refused($"{name}'s input box still holds part of an agent message the host could not take back out; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
             }
             if (agent == AgentKind.Claude && SubmitGuard.ComposerRefusal(agent, box, requireEmptyBox) == ReplyRefusal.Occupied)
@@ -1173,7 +1173,7 @@ public sealed partial class ReplyService : ISessionReplier
                     catch (Exception e)
                     {
                         // Keys have gone: the staged files must stay for the agent; a handoff's words may be in the box, so nothing joins them.
-                        if (handoff is not null) { Mark(session.Id, pid); }
+                        if (handoff is not null) { Mark(session.Id, pid, process); }
                         return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"could not read the screen of {name} {Short(session.Id)} part way through a reply", e), null, KeysWent: true);
                     }
                     if (shown is null)
@@ -1197,7 +1197,7 @@ public sealed partial class ReplyService : ISessionReplier
                 catch (Exception e)
                 {
                     // #8527 P2: the injector may have typed part of this send before it threw, so a handoff's words may be in the box.
-                    if (handoff is not null) { Mark(session.Id, pid); }
+                    if (handoff is not null) { Mark(session.Id, pid, process); }
                     return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"the injector failed while typing a reply into {name} {Short(session.Id)}", e), null, KeysWent: true);
                 }
                 finally { timeline.InjectEnd(); }
@@ -1215,7 +1215,7 @@ public sealed partial class ReplyService : ISessionReplier
                         var bound = (send.After?.Length ?? 0) + wrote;
                         return await StoppedAsync(plan.Composed, $"injector {result.Status}: {result.Detail}", result.Status == InjectionStatus.NothingTyped || result.TextWritten is not null ? bound : null, bound, box.Rows);
                     }
-                    if (handoff is not null && entered) { Mark(session.Id, pid); }
+                    if (handoff is not null && entered) { Mark(session.Id, pid, process); }
                     break;
                 }
                 sent = true;

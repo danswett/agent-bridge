@@ -123,6 +123,10 @@ occupied after the owned text is removed; no live-host test or restart is claime
 A stopped handoff whose words could not be taken back out marks its session, and every later reply to that process is refused
 as occupied until its box reads empty. The mark outlives a host restart: `<host>\fragment-marks` keeps one file per session
 with only its process id and start time, never words. At start, a mark whose process no longer runs is dropped.
+A mark names the process its words were typed into, as the send's fence checked it, so it is kept even when that start time
+can no longer be read afterwards. Only a different start time read for the session's process clears the mark; an unreadable one does not
+([#8631](https://github.com/danswett/agent-bridge/issues/8631)). Marks are restored only at start, by design: a mark was taken while its
+process ran, so a process not running then cannot come back with the same id and start time.
 
 **Initial lane submit ([#6694](https://github.com/danswett/agent-bridge/issues/6694), first half).**
 Before either paste or submit, the attached worker repeats the same authority,

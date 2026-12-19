@@ -1062,6 +1062,40 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.DoesNotContain("could not take back out", next.Reason, StringComparison.Ordinal);
     }
 
+    // #8631: the mark names the process the handoff was typed into, as the fence checked it (id and start time), so it is kept on
+    // disk even when that process's start time can no longer be read once the handoff stops.
+    [Fact]
+    public async Task A_fragment_mark_keeps_the_fenced_process_when_its_start_time_can_no_longer_be_read()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        var started = source.ProcessOf(CodexId)!.StartedAt!.Value;
+        console.Rows = CodexIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var typed = "";
+        console.OnInject = plan =>
+        {
+            typed += Typed(plan);
+            console.Rows = CodexIdle(typed[..^10]);
+            f.Processes.RunUndated(AgentKind.Codex, 400);
+            source.RefreshAsync().GetAwaiter().GetResult();
+        };
+        var marks = new Marks();
+        var service = Replier();
+        service.Marks = marks;
+        var result = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Null(source.ProcessOf(CodexId)?.StartedAt);
+        var mark = Assert.Single(marks.Kept.Values);
+        Assert.Equal((CodexId, 400, started), (mark.Session, mark.ProcessId, mark.ProcessStarted));
+        // A start time that cannot be read is not another process: the next reply is still refused, and the mark kept.
+        console.OnInject = null;
+        var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+        Assert.Single(marks.Kept);
+    }
+
     sealed class Marks : IFragmentMarks
     {
         public readonly Dictionary<string, FragmentMark> Kept = new(StringComparer.Ordinal);

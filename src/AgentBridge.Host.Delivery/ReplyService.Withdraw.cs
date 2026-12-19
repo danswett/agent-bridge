@@ -51,9 +51,11 @@ public sealed partial class ReplyService
         }
     }
 
-    void Mark(string session, int pid)
+    // typedInto: the process as the fence checked it before the words went in, so the mark names it even when its start time can no
+    // longer be read once the handoff stops (#8631). Without one for this pid, the mark is kept in memory only.
+    void Mark(string session, int pid, AgentBridge.Host.Core.SessionProcess? typedInto)
     {
-        var started = source.ProcessOf(session) is { Id: var id, StartedAt: { } s } && id == pid ? s : (DateTimeOffset?)null;
+        var started = typedInto is { Id: var id, StartedAt: { } s } && id == pid ? s : (DateTimeOffset?)null;
         fragments[session] = (pid, started);
         if (marks is null || started is null) { return; }
         try { marks.Save(new FragmentMark(session, pid, started.Value)); }
