@@ -47,11 +47,17 @@ public sealed partial class LayoutCycleTrace(int processId, int capacity = 4000)
     // AppLog keeps only the last 40 lines of a single entry.
     public const int LinesPerEntry = 40;
 
-    // Internal: it carries the redacted projections, which only Summarize may turn into text.
-    internal readonly record struct Batch(Kept[] Lines, int Dropped);
+    // Opaque outside Core: it carries the redacted projections, which only Summarize may turn into text. The app holds
+    // one across threads (LayoutCycleCapture) but can neither read nor build its lines.
+    public readonly struct Batch
+    {
+        internal Batch(Kept[] lines, int dropped) { Lines = lines; Dropped = dropped; }
+        internal Kept[] Lines { get; }
+        internal int Dropped { get; }
+    }
 
     // The cheap part, for the UI thread: copies at most capacity lines out under the lock and clears them. No parsing.
-    internal Batch Take()
+    public Batch Take()
     {
         lock (lines)
         {
@@ -67,9 +73,9 @@ public sealed partial class LayoutCycleTrace(int processId, int capacity = 4000)
         [.. summary.Chunk(perEntry).Select(chunk => string.Join("\n", chunk))];
 
     // The parse, for a pool thread.
-    internal static IReadOnlyList<string> Summarize(Batch batch, int rawLines = RawLines, int elements = Elements)
+    public static IReadOnlyList<string> Summarize(Batch batch, int rawLines = RawLines, int elements = Elements)
     {
-        var kept = batch.Lines;
+        var kept = batch.Lines ?? [];
         var older = batch.Dropped;
         if (kept.Length == 0) { return []; }
 
