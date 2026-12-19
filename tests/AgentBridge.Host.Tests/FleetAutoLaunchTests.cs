@@ -420,7 +420,9 @@ public sealed class FleetAutoLaunchTests
                 if (failure == "ledger") { Directory.CreateDirectory(Path.Combine(f.Root, LaunchRequestStore.FileName) + ".tmp"); }
                 return Task.FromResult(Candidate(Self) with { Load = null });
             },
-            (_, _) => throw new Exception("must not dispatch"));
+            (_, _) => throw new Exception("must not dispatch"),
+            // #8426: a log sink that throws on the unauditable refusal's line never escapes the refusal.
+            log: failure == "audit" ? _ => throw new IOException("log sink") : null);
         var result = await adapter.RunAsync(caller, new(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto"));
         Assert.Equal(LaunchOutcome.Refused, result.Result.Outcome);
         Assert.NotNull(result.Reason);

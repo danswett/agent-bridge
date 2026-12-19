@@ -2824,6 +2824,51 @@ public sealed class AgentPipeLaunchTests : IDisposable
         Assert.Equal(0, launcher.Launches);
     }
 
+    // #8426: a failed log write never changes a refusal whose audit row could not be written; the line goes through the guarded Write.
+    [Theory]
+    [InlineData("local")]
+    [InlineData("remote")]
+    [InlineData("sender")]
+    public async Task A_throwing_log_sink_never_escapes_a_refusal_that_could_not_be_audited(string route)
+    {
+        using var key = P256KeyPair.Generate();
+        var broken = false;
+        Action<string> log = _ => { if (broken) { throw new IOException("log sink"); } };
+        string Rows() => Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl").Single();
+        if (route == "local")
+        {
+            var source = new FleetPublisherTests.Source();
+            var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+            pipe.Launch.Log = log;
+            RegistrationEvidence(pipe, source);
+            JsonElement Unapproved() => JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty,
+                "SG Builder unapproved", "repos", "claude", Permissions: "ask"), ProtocolJson.Options);
+            Assert.Equal("workspace", (await GrantedLaunch(pipe, Unapproved())).Reason);
+            using var blocked = new BlockedAuditFile(Rows());
+            broken = true;
+            Assert.Equal("workspace", (await GrantedLaunch(pipe, Unapproved())).Reason);
+        }
+        else if (route == "remote")
+        {
+            var r = OpenRemote(key, log: log);
+            var other = FleetActionEnvelope.SubjectDigest("123", r.Channel.PeerId, Guid.NewGuid().ToString("D"), "AQEBAQEBAQEBAQEBAQEBAQ", 4242, 1);
+            Assert.Equal("scope", (await r.Receiver.ReceiveAsync(r.Channel, r.Data(subject: other))).Reason);
+            using var blocked = new BlockedAuditFile(Rows());
+            broken = true;
+            Assert.Equal("audit-unavailable", (await r.Receiver.ReceiveAsync(r.Channel, r.Data(subject: other))).Reason);
+        }
+        else
+        {
+            var s = OpenSender(key, mode: new Mode(false), audited: true, log: log);
+            await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
+            using var blocked = new BlockedAuditFile(Rows());
+            broken = true;
+            var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
+            Assert.Equal((LaunchOutcome.Refused, "kill-switch", 0), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
+        }
+        Assert.Equal(0, launcher.Launches);
+    }
+
     sealed class FakeLauncher : ISessionLauncher
     {
         public int Launches;
