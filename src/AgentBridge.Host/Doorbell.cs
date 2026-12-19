@@ -54,9 +54,10 @@ internal sealed record DoorbellLane(bool? Ended, bool? Idle, bool? ComposerEmpty
 // An inbox-owned session (inbox-contract §2, inputOwner = inbox) has no console input: the doorbell rings, probes and presses nothing there,
 // and every key fence re-checks, so a session taken over by the inbox mid-ring gets no further key.
 internal sealed class DoorbellRinger(MailboxStore store, DeliveryJournal journal, IDoorbellComposer composer, TimeProvider time,
-    Action<string> log, DeliveryGate gate, Func<DoorbellTarget, long?>? readerVersion = null, IInputOwnership? ownership = null)
+    Action<string> log, DeliveryGate gate, Func<DoorbellTarget, long?>? readerVersion = null, IInputOwnership? ownership = null, Func<DoorbellTarget, bool>? compactable = null)
 {
     bool InboxOwns(string session) => ownership?.InboxOwns(session) == true;
+    bool Compactable(DoorbellTarget target) => compactable?.Invoke(target) == true;
 
     // Owner, Dec 5 20:04 PT: an unanswered settled doorbell re-rings after 10, 30 and 60 minutes, then hourly.
     static readonly TimeSpan[] Backoff = [TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(30), TimeSpan.FromMinutes(60)];
