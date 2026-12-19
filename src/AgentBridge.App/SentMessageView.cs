@@ -239,7 +239,7 @@ public sealed partial class SentMessageView : StackPanel
     }
 
     // An image from the host fills the box reserved for it, at the same size; otherwise the box says why not.
-    async Task Fill(Attachment file, Task<SentThumbnail> fetch, Button button, Button? more, List<Picture> pictures, bool single, int version, SessionCardViewModel card)
+    async Task Fill(Attachment file, Task<SentThumbnail> fetch, Button button, Button? more, SentMoreTile tile, List<Picture> pictures, bool single, int version, SessionCardViewModel card)
     {
         var (picture, note) = await Fetched(file, fetch, version, card);
         if (version != generation) { return; }
@@ -248,7 +248,7 @@ public sealed partial class SentMessageView : StackPanel
         button.Content = Preview(picture, single, new ProgressRing { IsActive = false, Visibility = Visibility.Collapsed }, button.Width, button.Height);
         button.Tag = picture;
         button.IsEnabled = true;
-        if (more is not null) { more.IsEnabled = true; }
+        if (more is not null) { more.IsEnabled = tile.CanOpen(pictures.Count); }
         AutomationProperties.SetName(button, Named(picture));
     }
 
@@ -304,7 +304,8 @@ public sealed partial class SentMessageView : StackPanel
             {
                 var before = pictures.Count;
                 button.IsEnabled = false;
-                await tile.OpenAsync(() => pictures.Count);
+                // A click while an earlier open waits is ignored; that open enlarges (#8693).
+                if (!await tile.OpenAsync(() => pictures.Count)) { return; }
                 if (version != generation) { return; }
                 if (pictures.Count == 0)
                 {
@@ -326,7 +327,7 @@ public sealed partial class SentMessageView : StackPanel
         decoded.Clear();
         panel.Children.Insert(0, grid);
         decoded.Add(grid);
-        foreach (var (file, fetch, button) in fetches) { _ = Fill(file, fetch, button, moreButton, pictures, read.Count == 1, version, card!); }
+        foreach (var (file, fetch, button) in fetches) { _ = Fill(file, fetch, button, moreButton, tile, pictures, read.Count == 1, version, card!); }
         // Reserve each box from its header before decoding pixels, so loading cannot reflow the bubble.
         foreach (var (picture, button, busy) in previews)
         {

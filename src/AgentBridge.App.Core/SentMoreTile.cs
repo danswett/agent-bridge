@@ -6,16 +6,27 @@ public sealed class SentMoreTile(IEnumerable<Func<Task>> behind)
 {
     readonly List<Func<Task>> waiting = [.. behind];
     readonly List<Task> started = [];
+    bool opening;
 
-    // Open while something is shown, or while something behind the tile has not yet been asked for or come back.
-    public bool CanOpen(int shown) => shown > 0 || waiting.Count > 0 || started.Any(t => !t.IsCompleted);
+    // Open while something is shown, or while something behind the tile has not yet been asked for or come back;
+    // never while an open is still waiting (#8693).
+    public bool CanOpen(int shown) => !opening && (shown > 0 || waiting.Count > 0 || started.Any(t => !t.IsCompleted));
 
     // Starts each image's fetch once; with nothing shown, completes when every one has settled, failed or not.
-    public Task OpenAsync(Func<int> shown)
+    // Single-flight: false at once while an earlier open waits, so only that open enlarges (#8693).
+    public async Task<bool> OpenAsync(Func<int> shown)
     {
+        if (opening) { return false; }
         foreach (var start in waiting) { started.Add(start()); }
         waiting.Clear();
-        // WhenAny never faults, so a lost image only leaves the gallery shorter.
-        return shown() > 0 || started.Count == 0 ? Task.CompletedTask : Task.WhenAny(Task.WhenAll(started));
+        if (shown() == 0 && started.Count > 0)
+        {
+            opening = true;
+            // WhenAny never faults, so a lost image only leaves the gallery shorter.
+            try { await Task.WhenAny(Task.WhenAll(started)); }
+            finally { opening = false; }
+        }
+
+        return true;
     }
 }
