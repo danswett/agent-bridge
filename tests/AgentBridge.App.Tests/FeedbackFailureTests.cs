@@ -135,6 +135,23 @@ public sealed class FeedbackFailureTests
         Assert.Equal(1, sender.Calls);
     }
 
+    // #7700 (Battery B5): the screen's only timed change is Try again opening at RetryAt, so it wakes once then, not every second.
+    [Fact]
+    public async Task The_next_timed_change_is_due_at_RetryAt_and_none_otherwise()
+    {
+        var clock = T0;
+        var sender = new FakeSender().Then(Fail(FeedbackRetry.AfterDelay, TimeSpan.FromSeconds(30), FeedbackFailureReason.RateLimited)).Then(Fail(FeedbackRetry.WhenOnline));
+        var vm = Ready(sender, () => clock);
+        Assert.Null(vm.RetryDueIn);
+        await vm.SendAsync();
+        Assert.Equal(TimeSpan.FromSeconds(30), vm.RetryDueIn);
+        clock = T0.AddSeconds(30);
+        Assert.Null(vm.RetryDueIn);
+        Assert.True(vm.CanRetry);
+        await vm.RetryAsync();
+        Assert.Null(vm.RetryDueIn);
+    }
+
     [Fact]
     public async Task Typed_words_and_the_preview_survive_a_failure()
     {

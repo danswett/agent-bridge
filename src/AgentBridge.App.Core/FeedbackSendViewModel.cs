@@ -57,7 +57,7 @@ public sealed class FeedbackSendViewModel : Observable
     public bool CanSend => !closed && bundle is not null && state == FeedbackSendState.Ready;
 
     // What the sender said Try again does: Never hides it; Now and WhenOnline allow it; AfterDelay allows
-    // it once RetryAt has passed. Nothing retries by itself; call RefreshRetry from a timer to update it.
+    // it once RetryAt has passed. Nothing retries by itself; call RefreshRetry when RetryDueIn has run to update it.
     public bool CanRetry => !closed && bundle is not null && state == FeedbackSendState.Failed && retry switch
     {
         FeedbackRetry.Now or FeedbackRetry.WhenOnline => true,
@@ -70,6 +70,10 @@ public sealed class FeedbackSendViewModel : Observable
     public string RetryHint => state == FeedbackSendState.Failed && retry == FeedbackRetry.AfterDelay && retryAt is { } at && now() < at
         ? $"You can try again at {at.ToLocalTime().ToString("t", CultureInfo.CurrentCulture)}."
         : "";
+
+    // #7700: how long until CanRetry and RetryHint next change by time alone (an AfterDelay wait still to run), else null.
+    public TimeSpan? RetryDueIn => !closed && state == FeedbackSendState.Failed && retry == FeedbackRetry.AfterDelay && retryAt is { } at && now() is var t && t < at
+        ? at - t : null;
 
     // The failure line is the one thing the "Report this" link sits beside.
     public bool Failed => state is FeedbackSendState.Failed or FeedbackSendState.TooLarge or FeedbackSendState.Refused;

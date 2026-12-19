@@ -17,7 +17,8 @@ public sealed partial class FeedbackDialog : ContentDialog
     readonly bool autoSend;
     readonly string? component;
     readonly FeedbackAvailability availability;
-    readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
+    // #7700: one wake when Try again opens (RetryDueIn), not a 1 s tick for the dialog's whole life.
+    readonly DispatcherTimer clock = new();
     bool closed;
 
     internal FeedbackDialog(IFeedbackBundleSource? source = null, IFeedbackSender? sender = null,
@@ -47,7 +48,7 @@ public sealed partial class FeedbackDialog : ContentDialog
             review.PropertyChanged += Changed;
             send.PropertyChanged += Changed;
         }
-        clock.Tick += UiCallbacks.TimerTicks((_, _) => send?.RefreshRetry());
+        clock.Tick += UiCallbacks.TimerTicks((_, _) => { clock.Stop(); send?.RefreshRetry(); Schedule(); });
         Opened += (_, _) =>
         {
             if (GetTemplateChild("CloseButton") is Button close)
@@ -56,13 +57,24 @@ public sealed partial class FeedbackDialog : ContentDialog
                 AutomationProperties.SetName(close, "Close feedback");
             }
             review?.Start();
-            if (review is not null) { clock.Start(); (this.recovery ? Preview : Note).Focus(FocusState.Programmatic); }
+            if (review is not null) { opened = true; Schedule(); (this.recovery ? Preview : Note).Focus(FocusState.Programmatic); }
         };
         Closed += (_, _) => Clear();
         Draw();
     }
 
-    void Changed(object? sender, PropertyChangedEventArgs e) { if (!closed) { Draw(); } }
+    void Changed(object? sender, PropertyChangedEventArgs e) { if (!closed) { Draw(); Schedule(); } }
+
+    bool opened;
+
+    // A due-time wake for the one change time alone makes; just past it, and again if a tick comes early.
+    void Schedule()
+    {
+        clock.Stop();
+        if (closed || !opened || send?.RetryDueIn is not { } due) { return; }
+        clock.Interval = due + TimeSpan.FromMilliseconds(50);
+        clock.Start();
+    }
 
     void Draw()
     {
