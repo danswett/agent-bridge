@@ -7,6 +7,8 @@ public sealed record UpdateRelease(string Version, string? Notes, string? Url)
     public object? Handle { get; init; }
 }
 
+// A host updater as a native client would drive it. Nothing in the product implements it now: the one
+// that did served Home Assistant's Install and Check buttons, and is removed (#8411).
 public interface IHostUpdates
 {
     // Null when this copy is not one its updater can update.
@@ -14,8 +16,8 @@ public interface IHostUpdates
     string? ReleasesUrl { get; }
     // The newest release when it is newer than the one installed; null when current.
     Task<UpdateRelease?> CheckAsync(CancellationToken cancellationToken);
-    // pressed: a person asked (Home Assistant's Check), so a release list kept for background
-    // checks is revalidated rather than reused (#3441).
+    // pressed: a person asked, so a release list kept for background checks is revalidated rather
+    // than reused (#3441).
     Task<UpdateRelease?> CheckAsync(CancellationToken cancellationToken, bool pressed) => CheckAsync(cancellationToken);
     Task DownloadAsync(UpdateRelease release, Action<int> progress, CancellationToken cancellationToken);
     // Hands the downloaded release to the updater, which applies it once this process has exited,
