@@ -17,7 +17,7 @@ name: CodeQL
 # because main's own runs still upload every language. A draft runs nothing; ready for review
 # runs it on the same head (ci.yml's fast ring, quality/README.md §2).
 #
-# A pull request head with languages to analyse waits for its first read (#8471): until the head
+# A pull request head with languages to analyse waits for its first read (#8490): until the head
 # has a success independent-review or independent-review-2 status, `languages` cancels the run,
 # which merge-rule reads as a failure. codeql-after-read.yml re-runs it when the first receipt
 # lands. Most pushes are superseded before they are read, so most heads never queue an analysis.
@@ -87,7 +87,7 @@ jobs:
               picked+=(actions)
             fi
           fi
-          # Read first (#8471): a head with languages to analyse and no success receipt yet
+          # Read first (#8490): a head with languages to analyse and no success receipt yet
           # (independent-review or independent-review-2, live) cancels this run instead. Merge-rule
           # reads a cancelled CodeQL as failure, so this never passes a head; codeql-after-read.yml
           # re-runs it when the first receipt lands. Most heads are superseded before any read.

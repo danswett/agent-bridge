@@ -1453,7 +1453,7 @@ suites:
     # pull request changes (its `languages` job, #459); main pushes and the weekly run analyse all
     # three. A pull request head with languages to analyse waits for its first read: with no
     # success independent-review or independent-review-2 status, `languages` cancels the run, and
-    # codeql-after-read.yml re-runs it when the first receipt lands (#8471).
+    # codeql-after-read.yml re-runs it when the first receipt lands (#8490).
     command: see codeql.yml (csharp build-mode none, javascript-typescript, actions)
     where: codeql.yml languages, analyze; codeql-after-read.yml rerun
     status: exists

@@ -787,7 +787,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      This caches dependencies, not a scan: every selected language still analyses the
      current commit with unchanged source scope, queries and SARIF category. Cold/warm
      savings and the four-minute CodeQL target remain unmeasured.
-     A pull request head waits for its first read before CodeQL analyses it (#8471): if the
+     A pull request head waits for its first read before CodeQL analyses it (#8490): if the
      head has languages to analyse and no success `independent-review` or
      `independent-review-2` status, `languages` cancels the run. `codeql-after-read.yml`
      (a `status` event; it checks out nothing) re-runs that cancelled or failed run when the

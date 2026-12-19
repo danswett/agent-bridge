@@ -1,6 +1,6 @@
 name: CodeQL after a read
 
-# Re-runs a pull request's deferred CodeQL run when its head gets its first read (#CODEQL_PR;
+# Re-runs a pull request's deferred CodeQL run when its head gets its first read (#8490;
 # codeql.yml's header). codeql.yml's `languages` job cancels a pull request run whose head has
 # languages to analyse but no success independent-review or independent-review-2 status. When such
 # a receipt lands, this re-runs that run: same event, same head, and its `languages` job then finds
