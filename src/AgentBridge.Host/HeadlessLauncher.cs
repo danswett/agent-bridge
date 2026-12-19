@@ -532,7 +532,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // end and waited out, so a new keeper resumes the session as after an update. Ending gracefully, the keeper withdraws what it held behind
     // the turn as proven no-effect and the new keeper's reconcile dispatches it again. Null, and nothing changed, unless that keeper still
     // reports that turn; a suspended row whose spawn settings were not kept is given up. idle: the host's own fresh reading of the session's
-    // runtime, re-checked before anything changes, given when the turn began: unless it is still stuck (KeeperTurnWatch.Stuck), null.
+    // runtime, re-checked before anything changes, given when the turn began: unless it is still stuck (KeeperTurnWatch.Stuck), null. Once the keeper is gone, what that runtime ingested
+    // is marked closed by the host (Eng R5, Fable): it keeps its state, outcome unknown, is never sent again and no longer holds an update.
     public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct, Func<DateTimeOffset, bool>? idle = null,
         Action<string>? failed = null)
     {
@@ -549,6 +550,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             return null;
         }
         if (!current.Suspend(request, keeper)) { return null; }
+        var idleAtEnd = idle is not null;
         bool asked;
         using (var bound = CancellationTokenSource.CreateLinkedTokenSource(ct))
         {
@@ -583,6 +585,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 }
                 await Task.Delay(KeeperCheck, ct);
             }
+        }
+        // Its keeper gone, gracefully or not, the turn is over: nothing may stay in flight for it and hold an update (Fable, Eng R5 18:29). Only
+        // what reached RuntimeIngested is closed; one left keeper:submitting is the journal reconcile's.
+        if (current.CloseTurnByHost(session, since) is > 0 and var closed)
+        {
+            log($"launch {tag}: {closed} message(s) its runtime ingested in stuck turn {turn} marked closed by the host (outcome unknown; runtime {(idleAtEnd ? "seen idle" : "not read")} before its keeper was asked to end)");
         }
         if (ReadSpawn(request, session) is { } kept) { return kept; }
         GiveUpResume(request, session, "its spawn settings were not kept");
