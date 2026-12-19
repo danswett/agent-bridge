@@ -1185,11 +1185,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         : request.Attachments is { Count: > 0 } ? "it has attachments"
         : plan.Role is not null ? "a worker role runs typed (launch.workerMcp)"
         : plan.AgentScope is not null ? "the agent launch scope runs typed"
+        : !plan.AllowAll ? AskTyped
         // Asked for by the launcher; the host's own defaults alone do not keep it typed (they are not applied, logged in RunAsync).
         : request.Effort is not null || request.Context is not null ? "an effort or context was asked for (the headless runtime applies only the model)"
         : request.Profile is not null || request.McpProfiles is { Count: > 0 } ? "a launch profile or MCP profiles"
         // Last: it may open the headless store, so a launch that is typed anyway never touches it.
         : options.Headless.Admits();
+
+    // #8539: a headless session's permission requests are not routed (AnswerService answers only its forms), so an Ask session would wait on
+    // its first prompt for good. Until they are, Ask runs typed by default, and an asked-for headless Ask launch is refused.
+    const string AskTyped = "permissions are ask (a headless session cannot answer permission prompts yet)";
+    const string AskRefused = "a headless session cannot answer permission prompts yet; launch it with permissions allowAll, or typed; nothing was started";
 
     async Task<LaunchResult> HeadlessAsync(Plan plan, LaunchRequest request, Guid key, string peer, CancellationToken ct,
         Func<Guid, Action<string>?>? prepare = null, bool fleet = false, Func<string?>? dispatch = null, bool worker = false)
@@ -1205,6 +1211,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (plan.AgentScope is not null) { return Refused("a headless session cannot be given the agent launch scope yet; nothing was started"); }
         // launch.workerMcp narrows a role's MCP servers by Copilot's command line (#1525), which the keeper's ACP runtime does not take yet.
         if (plan.Role is not null) { return Refused("a headless session cannot take a worker role yet (launch.workerMcp is not applied to it); nothing was started"); }
+        if (!plan.AllowAll) { return Refused(AskRefused); }
         var launched = new LaunchedWith
         {
             Agent = plan.Launcher.Id,

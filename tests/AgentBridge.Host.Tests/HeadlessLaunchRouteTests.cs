@@ -6,12 +6,13 @@ using AgentBridge.Protocol;
 using Xunit;
 
 // L3 of headless launch (inbox-contract §6): a headless request never reaches the console launcher. It is settled as a console launch is
-// (workspace, model, permissions, the launch's Copilot account) and the host's headless path takes the result, or it is refused.
+// (workspace, model, permissions, the launch's Copilot account) and the host's headless path takes the result, or it is refused. Its requests
+// ask for Allow all: a headless session cannot answer permission prompts yet (#8539), and the fixture's config asks.
 public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 {
     private protected override bool UsesRelay => false;
 
-    static LaunchRequest Request() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "go" };
+    static LaunchRequest Request() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = "App", Headless = true, Prompt = "go", Permissions = LaunchProtocol.AllowAll };
 
     sealed class Taken : IHeadlessLauncher
     {
@@ -136,6 +137,42 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal((asked ? 0 : 1, asked ? 1 : 0), (taken.Seen.Count, starter.Specs.Count));
         Assert.Equal(!asked, logged.Any(l => l.Contains("headless by default; the host's default effort 'high' and context '' are not applied", StringComparison.Ordinal)));
         Assert.Equal(asked, logged.Any(l => l.Contains("typed, not headless by default: an effort or context was asked for", StringComparison.Ordinal)));
+    }
+
+    // #8539: a headless session cannot answer permission prompts yet, so Ask runs typed by default and an asked-for headless Ask launch is
+    // refused before anything starts; allowAll stays headless.
+    [Theory]
+    [InlineData("asked", LaunchProtocol.Ask)]
+    [InlineData("default", LaunchProtocol.Ask)]
+    [InlineData("default config", null)]
+    [InlineData("asked", LaunchProtocol.AllowAll)]
+    public async Task A_headless_launch_that_would_ask_for_permissions_is_refused_or_typed(string which, string? permissions)
+    {
+        var taken = new Taken();
+        var config = which == "default config" ? Config(c => c with { Permissions = LaunchProtocol.Ask }) : Config();
+        var request = Request() with { Headless = which == "asked" ? true : null, Permissions = permissions };
+        var launcher = Launcher(config, headless: taken, headlessOn: () => true, wait: TimeSpan.FromMilliseconds(200));
+
+        var result = which == "asked" ? await launcher.LaunchAsync(request, "phone")
+            : await launcher.LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+
+        if (which == "asked" && permissions == LaunchProtocol.Ask)
+        {
+            Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+            Assert.Contains("cannot answer permission prompts", result.Reason);
+            Assert.Equal((0, 0), (taken.Seen.Count, starter.Specs.Count));
+        }
+        else if (which == "asked")
+        {
+            Assert.Equal((1, 0), (taken.Seen.Count, starter.Specs.Count));
+            Assert.True(Assert.Single(taken.Seen).AllowAll);
+        }
+        else
+        {
+            Assert.True(result.Outcome != LaunchOutcome.Refused, result.Reason);
+            Assert.Equal((0, 1), (taken.Seen.Count, starter.Specs.Count));
+            Assert.Contains(logged, l => l.Contains("typed, not headless by default: permissions are ask", StringComparison.Ordinal));
+        }
     }
 
     [Fact]
