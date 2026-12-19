@@ -228,4 +228,18 @@ public sealed partial class InboxStoreTests
         Assert.Equal(S.Queued, s.Outcome(live.Fields.OperationId)!.Value.Receipt.State);
         Assert.Equal("sequence-closed", R(s, ended[^1]));
     }
+
+    // #8593 P1-1: work admitted to the session while clear-ended runs was never previewed or confirmed, so it is never deleted.
+    [Fact]
+    public void Clearing_a_session_keeps_work_admitted_after_the_preview()
+    {
+        using var s = Open();
+        var held = Enumerable.Range(1, InboxStore.GcBatch + 2).Select(i => E(i, session: "s1")).ToList();
+        Assert.All(held, e => Assert.Equal("ok", R(s, e)));
+        Envelope? late = E(held.Count + 1, session: "s1");
+        var id = late.Fields.OperationId;
+        s.Fault = point => { if (point == "gc-batch" && late is { } e) { late = null; Assert.Equal("ok", R(s, e)); } };
+        s.ClearSessions(["s1"]);
+        Assert.Equal(S.Queued, s.Outcome(id)!.Value.Receipt.State);
+    }
 }
