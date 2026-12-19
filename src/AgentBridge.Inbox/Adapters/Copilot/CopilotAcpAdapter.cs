@@ -60,10 +60,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     // Claimed: its end is being taken, by the prompt response or by its idle (SettleAsync), never both. Idles: its idles and model-turn starts seen.
     // Done: cancelled at its end. Heard: its last runtime activity (any session/update or session event for our session).
+    // Ending: its last top-level model event was its assistant.idle, so SettleAsync may end it at any moment.
     sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End)
     {
         public readonly CancellationTokenSource Stall = new(), Done = new();
-        public bool Acted, Claimed;
+        public bool Acted, Claimed, Ending;
         public int Idles;
         public DateTimeOffset Heard;
     }
@@ -121,6 +122,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // The same, with how many held prompts are urgent: what the keeper reports to its host (KeeperTurnReport).
     public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent), RuntimeEpoch, fault is TurnSilent ? fault : null)
         : runtime is { } r ? new(r.Id, r.Since, held.Count, held.Count(o => o.Urgent), RuntimeEpoch) : null; } } }
+    // Whether our own turn is past its assistant.idle and may settle at any moment: a steer must not target it (#8143's stale:turn guard).
+    internal bool Ending { get { lock (gate) { return current?.Ending == true; } } }
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public bool CanLoadSession { get; private set; }
     // promptCapabilities.image from initialize: whether an attached image may go inline rather than as a link to its staged copy.
@@ -601,8 +604,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // (the CLI answers the held one "cancelled"); its completion later runs as a runtime turn (CLI 1.0.129 probe).
     void Settling(Turn turn, string? type, JsonElement data)
     {
-        if (type == "assistant.turn_start") { turn.Idles++; return; }
+        if (type == "assistant.turn_start") { turn.Idles++; turn.Ending = false; return; }
         if (type != "assistant.idle" || turn.Op.Now.State < RuntimeIngested) { return; }
+        turn.Ending = true;
         var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
         _ = Task.Run(() => SettleAsync(turn, ++turn.Idles, aborted));
     }
