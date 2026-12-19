@@ -77,10 +77,17 @@ internal static class SupervisorMode
     }
 
     // Who may ask (#8775 review): the supervisor has no sessions of its own, so it knows agents the way the app's
-    // LifecycleGuard does, from every agent CLI running now, besides AgentAncestry's names.
-    internal static Func<string, PipePeer, string?> Callers(string root, Func<IReadOnlyList<KnownProcess>>? agents = null) =>
-        (op, peer) => SupervisorCallers.Refusal(op, peer, root, InstallStateFile.NamedFolders(root),
-            agents ?? (() => LifecycleGuard.Running(new SystemProcessInspector())));
+    // LifecycleGuard does, from every agent CLI running now, besides AgentAncestry's names. A scan that could not list
+    // them in full (null) refuses every control op, failing closed; reads still answer (#8783 review).
+    internal static Func<string, PipePeer, string?> Callers(string root, Func<IReadOnlyList<KnownProcess>?>? agents = null) =>
+        (op, peer) =>
+        {
+            if (!SupervisorContract.ControlOps.Contains(op)) { return SupervisorCallers.Refusal(op, peer, root, [], () => []); }
+            var known = (agents ?? (() => LifecycleGuard.Scan(new SystemProcessInspector())))();
+            return known is null
+                ? $"{op} is refused: the running agents could not be listed in full"
+                : SupervisorCallers.Refusal(op, peer, root, InstallStateFile.NamedFolders(root), () => known);
+        };
 
     // Reads each profile's host as the app does: its Stop marker, then its launcher's record of itself
     // (HostLauncherContract), told apart from a reused pid by its start time.

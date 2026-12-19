@@ -41,6 +41,30 @@ public sealed class SupervisorModeTests : IDisposable
         Assert.Contains("pid 11", SupervisorMode.Callers(Root, () => [new KnownProcess(11, null, "a claude process")])(SupervisorContract.HostStop, peer));
     }
 
+    // #8783 review (blocking): when the running agents cannot be listed in full, a host op fails closed; reads still answer.
+    [Fact]
+    public void Control_is_refused_when_the_running_agents_cannot_be_listed_in_full()
+    {
+        var peer = new PipePeer(10, "S-1-5-21-1", false, "x")
+        {
+            Ancestry = new([new PeerProcess(10, null, Path.Combine(Root, "AgentBridge.exe"))], Complete: true),
+        };
+        var callers = SupervisorMode.Callers(Root, () => null);
+
+        Assert.Contains("could not be listed", callers(SupervisorContract.HostStop, peer));
+        Assert.Null(callers(SupervisorContract.Status, peer));
+
+        Assert.Null(AgentBridge.App.Core.LifecycleGuard.Scan(new Inspector(listed: false)));
+        Assert.Null(AgentBridge.App.Core.LifecycleGuard.Scan(new Inspector(known: false)));
+        Assert.Equal([7, 7, 7], AgentBridge.App.Core.LifecycleGuard.Scan(new Inspector())!.Select(p => p.Id));
+    }
+
+    sealed class Inspector(bool listed = true, bool known = true) : AgentBridge.Host.Core.Processes.IProcessInspector
+    {
+        public IReadOnlyList<AgentBridge.Host.Core.Processes.AgentProcess> GetAgentProcesses(AgentBridge.Protocol.AgentKind agent) => [new(7, null, "x")];
+        public AgentBridge.Host.Core.Processes.AgentProcessObservation Observe(AgentBridge.Protocol.AgentKind agent) => new(GetAgentProcesses(agent), known) { Listed = listed };
+    }
+
     [Fact]
     public void Only_the_supervise_verb_is_this_mode()
     {
