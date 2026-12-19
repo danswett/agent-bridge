@@ -915,6 +915,20 @@ fit, with one log line naming the question and the reason and nothing of the con
 sends exactly the five members. A refusal of a report with `asked`, `bad-argument` included, is logged and not retried: the keeper never
 sends the question again without its content, because a version difference is told by the ack, not guessed from a refusal.
 
+**Closes: the keeper's sending side only.** On a connection whose ack said `"questionContent": true`, and on no other, the keeper also tells
+the host when a question closes or resolves on the runtime, with the five members as it reported them and one flag, never with `asked`:
+
+```json
+{ "id": 4, "op": "keeper.question", "data": { "request": "<launch request id>", "session": "<session id>", "question": "<bridge question UUID>", "epoch": "<runtime epoch UUID>", "turn": "<turn id>", "closed": true } }
+```
+
+It is sent once, only for a question whose open that same connection answered `recorded`, and never before that answer: a question that
+closes while its open is still being tried is sent nothing, and if an open already on its way is then answered `recorded` the close follows
+it. A failed close is tried again each second while that connection is the one the session is named on; a refusal is logged and not retried.
+The keeper cannot tell a reconnect to the same host from one to another host process, so once its session is named on another connection
+nothing is taken as recorded until that connection records the replayed open: a close not yet answered, and the close of a question that
+closed while disconnected, are dropped, not sent to a host that may never have had the open.
+
 ### `inbox.register` (#6156)
 
 How the bridge MCP server proves its session's reader ([design §5](../design/doorbell-mailbox-delivery.md#5-fallback-and-migration), proven reader).

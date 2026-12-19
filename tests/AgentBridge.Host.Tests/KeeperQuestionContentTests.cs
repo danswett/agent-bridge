@@ -197,6 +197,8 @@ sealed class QuestionHost(Func<string, object?>? answer = null) : IClientChannel
 {
     readonly List<string> sent = [];
     public volatile bool Fails;
+    // A request waits here after the host has it, for a test to do something while it is on its way.
+    public volatile TaskCompletionSource? Hold;
     public string PeerId => "host";
     public string PeerName => PeerId;
     public string PeerKind => PeerId;
@@ -206,13 +208,14 @@ sealed class QuestionHost(Func<string, object?>? answer = null) : IClientChannel
     public Exception? CloseReason => null;
     public string[] About(Guid question) { lock (sent) { return [.. sent.Where(s => s.Contains(question.ToString("D"), StringComparison.Ordinal))]; } }
     public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
-    public Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
+    public async Task<JsonElement> RequestAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null)
     {
         if (Fails) { throw new IOException("the host went"); }
         Assert.Equal(KeeperQuestionOp.Op, op);
         var text = JsonSerializer.Serialize(data, ProtocolJson.Options);
         lock (sent) { sent.Add(text); }
-        return Task.FromResult(JsonSerializer.SerializeToElement(new { ok = true, result = answer?.Invoke(text) ?? new { result = "recorded" } }));
+        if (Hold is { } held) { await held.Task.WaitAsync(TimeSpan.FromSeconds(10), ct); }
+        return JsonSerializer.SerializeToElement(new { ok = true, result = answer?.Invoke(text) ?? new { result = "recorded" } });
     }
     public Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string op, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
         throw new NotSupportedException();
