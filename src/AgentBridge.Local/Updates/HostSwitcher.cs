@@ -24,9 +24,9 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     // The new host proves itself within this, or the previous version is started again.
     public static readonly TimeSpan ProofWithin = TimeSpan.FromSeconds(20);
     public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(50);
-    // Moves active-slot.json to the version just committed (Step.MovePointer's writer); false when it could not.
-    // After the record, never before: a crash between the two leaves a pointer the next look moves.
-    public Func<VersionRef, bool>? MovePointer { get; init; }
+    // Makes active-slot.json name the record just committed, its current and previous (Step.MovePointer's writer); false
+    // when it could not. After the record, never before: a crash between the two leaves a pointer the next look moves.
+    public Func<VersionRef, VersionRef?, bool>? MovePointer { get; init; }
 
     public async Task<SwitchOutcome> RunAsync(string profile, InstallState state, VersionRef to, HostSeen? old, CancellationToken ct = default)
     {
@@ -91,7 +91,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             if (!trial) { return Said(SwitchResult.Switched, recorded, $"{profile}'s host is on {to.Version}{relay}{unresolved}", away, forced, proof); }
             // One write: until it lands the machine is on the old version with a release on trial, after it on the new.
             return write(recorded, recorded with { Current = to, Previous = state.Current, Pending = null }) is { } committed
-                ? Said(SwitchResult.Switched, committed, $"updated to {to.Version}{relay}{unresolved}{Pointed(to)}", away, forced, proof)
+                ? Said(SwitchResult.Switched, committed, $"updated to {to.Version}{relay}{unresolved}{Pointed(committed)}", away, forced, proof)
                 : Said(SwitchResult.Unfinished, recorded, $"{to.Version} is serving but the record could not be written; the next look reads its proof again", away, forced, proof);
         }
 
@@ -115,9 +115,9 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             + $" (failed proof {counted.FailedProofsOf(to.Version, time.GetUtcNow())} of {InstallState.FailedProofLimit})", down, forced, proof);
     }
 
-    string Pointed(VersionRef to)
+    string Pointed(InstallState committed)
     {
-        try { return MovePointer is null || MovePointer(to) ? "" : "; active-slot.json could not be moved yet, and the next look moves it"; }
+        try { return MovePointer is null || MovePointer(committed.Current, committed.Previous) ? "" : "; active-slot.json could not be moved yet, and the next look moves it"; }
         catch (Exception e) when (e is not OutOfMemoryException) { return $"; active-slot.json could not be moved yet ({e.GetType().Name}), and the next look moves it"; }
     }
 

@@ -42,7 +42,10 @@ public static partial class InstallStateFile
             if (SlotsLinked(root)) { why = SlotsAreLinked; return null; }
             if (Pointer(root) is { } pointed)
             {
-                var verified = VerifiedFolders(root, runningFolder, listed, out why);
+                // A folder scan that fails costs the pending release, never what the pointer names.
+                List<VersionRef> verified;
+                try { verified = VerifiedFolders(root, runningFolder, listed, out why); }
+                catch (Exception e) when (Unreadable(e)) { why = $"the version folders cannot be read ({e.GetType().Name}); the pointer's answer is kept"; verified = []; }
                 var adopted = runningServes && runningFolder is not null
                     && verified.FirstOrDefault(f => SameFolder(root, f.Folder, runningFolder)) is { } proven
                     && VersionRef.Order(proven.Version, pointed.Current.Version) > 0
@@ -58,37 +61,45 @@ public static partial class InstallStateFile
             return new(current, folders.LastOrDefault(f => VersionRef.Order(f.Version, current.Version) < 0),
                 VersionRef.Order(newest.Version, current.Version) > 0 ? newest : null);
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or ArgumentException
-            or InvalidOperationException or NotSupportedException or System.Security.SecurityException)
+        catch (Exception e) when (Unreadable(e))
         {
             why = $"the version folders cannot be read ({e.GetType().Name})";
             return null;
         }
     }
 
+    static bool Unreadable(Exception e) => e is IOException or UnauthorizedAccessException or JsonException or ArgumentException
+        or InvalidOperationException or NotSupportedException or System.Security.SecurityException;
+
     static bool SameFolder(string root, string folder, string other) => string.Equals(
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(root, folder))),
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(root, other))), StringComparison.OrdinalIgnoreCase);
 
     // What active-slot.json names now, for the planner to compare with the record; null when there is none that can be
-    // read. Never throws.
+    // read, or one SlotPointer would refuse: a pointer is only as good as its writer's next read of it. Never throws.
     public static InstallState? PointerNames(string root)
     {
-        try { return SlotsLinked(root) ? null : Pointer(root); }
+        try { return SlotsLinked(root) ? null : Pointer(root, usable: true); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.Security.SecurityException)
         { return null; }
     }
 
-    // active-slot.json read as SlotLayout.ActiveEntry reads it: only the members needed, whatever else it holds.
-    static InstallState? Pointer(string root)
+    // active-slot.json read as SlotLayout.ActiveEntry reads it: only the members needed, whatever else it holds, and
+    // never a member twice. Adoption salvages what a damaged one still names; `usable` takes only what SlotPointer's
+    // LoadState also would (at most 8 KiB, a generation above 0, a previous that is none or a slot).
+    static InstallState? Pointer(string root, bool usable = false)
     {
-        if (Bytes(Path.Combine(root, PointerFileName), 16 * 1024, out _) is not { } bytes) { return null; }
+        if (Bytes(Path.Combine(root, PointerFileName), usable ? 8192 : 16 * 1024, out _) is not { } bytes) { return null; }
         try
         {
-            using var document = JsonDocument.Parse(bytes, new() { MaxDepth = 8 });
+            using var document = JsonDocument.Parse(bytes, new() { AllowDuplicateProperties = false, MaxDepth = 8 });
             var json = document.RootElement;
             if (json.ValueKind != JsonValueKind.Object || Slot(json, "Current") is not { } current) { return null; }
-            return new(current, Slot(json, "Previous"), null, Number(json, "Generation") is > 0 and var generation ? generation : 0, []);
+            var previous = Slot(json, "Previous");
+            var generation = Number(json, "Generation") is > 0 and var g ? g : 0;
+            if (usable && (generation == 0 || previous is null && json.TryGetProperty("Previous", out var named) && named.ValueKind != JsonValueKind.Null))
+            { return null; }
+            return new(current, previous, null, generation, []);
         }
         // A damaged pointer is no pointer: the version folders are looked at next.
         catch (JsonException) { return null; }

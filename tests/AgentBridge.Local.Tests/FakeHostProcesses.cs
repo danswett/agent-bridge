@@ -100,13 +100,13 @@ sealed class FakeHostProcesses : IHostProcesses
 
     // active-slot.json, for the tests that give the switcher its writer.
     public bool PointerFollows, PointerCannotMove;
-    public VersionRef? Pointer;
+    public VersionRef? Pointer, PointerPrevious;
 
-    bool MovePointer(VersionRef to)
+    bool MovePointer(VersionRef to, VersionRef? previous)
     {
         Guard();
         if (PointerCannotMove) { return false; }
-        Pointer = to;
+        (Pointer, PointerPrevious) = (to, previous);
         Did("pointer");
         return true;
     }
@@ -192,5 +192,5 @@ sealed class FakeHostProcesses : IHostProcesses
     // What an observer would hand the planner right now: the record, every folder verifying, the hosts that run.
     public Observed Seen(string profile, VersionRef? offered, params VersionRef[] folders) => new(StateRead.Ok, Record, null,
         [.. folders.Select(f => new FolderSeen(f, true))], [profile], [.. AliveNow.Select(p => p.Seen)], offered, Time.GetUtcNow(),
-        Pointer is null ? null : new(Pointer), PointerFollows);
+        Pointer is null ? null : new(Pointer, PointerPrevious), PointerFollows);
 }

@@ -26,17 +26,18 @@ public abstract record Step
 {
     // Write this record where none can be read.
     public sealed record RebuildState(InstallState State) : Step;
-    // Make the version's folder exist and verify (download, unpack, or unpack again). Never touches a host.
-    public sealed record Prepare(VersionRef Version) : Step;
+    // Make the version's folder exist and verify (download, unpack, or unpack again). Never touches a host. Pointer, when
+    // set, is a pointer repair to try alongside, best effort: a download never waits on it, nor it on a download.
+    public sealed record Prepare(VersionRef Version, MovePointer? Pointer = null) : Step;
     // HostSwitcher's sequence for one profile: Old (if any) leaves, a host from To must prove itself.
     public sealed record Switch(string Profile, VersionRef To, HostSeen? Old) : Step;
     // In the record only: current becomes previous's version, and what was current stays named as pending.
     public sealed record ReturnToPrevious(string Why) : Step;
     // Start a host with no trial, when the version is the only one there is to run.
     public sealed record StartHost(string Profile, VersionRef Version) : Step;
-    // Make active-slot.json name this version as current, through the pointer's own writer (SlotPointer.Publish, which
-    // keeps what it named as previous). In one direction only: the pointer follows the record.
-    public sealed record MovePointer(VersionRef Current) : Step;
+    // Make active-slot.json name exactly the record's current and previous, through a writer that keeps the pointer's
+    // generation rule. In one direction only: the pointer follows the record.
+    public sealed record MovePointer(VersionRef Current, VersionRef? Previous) : Step;
     // Everything seen is as it should be, or the one thing that is not is said, with when it changes by itself.
     public sealed record Nothing(string Why, DateTimeOffset? LookAgainAt = null) : Step;
 }
@@ -47,12 +48,24 @@ public static class Reconcile
     // active-slot.json. Left where it was, it names the record's previous after one switch and a folder the record no
     // longer names after two, and a damaged record would be rebuilt from it a release back. So a pointer that does not
     // name the record's current is moved, once nothing else is to be done: it is never what a host that is down or a
-    // switch waits behind, and a pointer that cannot be written holds nothing else up.
+    // switch waits behind, and a pointer that cannot be written holds nothing else up. Previous is compared too: a
+    // publication missed and a second switch made would otherwise leave the pointer's way back on a release the
+    // record no longer names. While offline a newer offer stays a Prepare that cannot finish, so the repair rides with it.
     public static Step Next(Observed seen)
     {
         var step = Plan(seen);
-        return step is Step.Nothing && seen is { Read: StateRead.Ok, State: { } state, PointerLooked: true }
-            && !SameFolder(seen.Pointer?.Current.Folder, state.Current.Folder) ? new Step.MovePointer(state.Current) : step;
+        if (seen is not { Read: StateRead.Ok, State: { } state, PointerLooked: true }
+            || seen.Pointer is { } pointer && SameFolder(pointer.Current.Folder, state.Current.Folder)
+                && (pointer.Previous is null ? state.Previous is null : SameFolder(pointer.Previous.Folder, state.Previous?.Folder)))
+        { return step; }
+        var move = new Step.MovePointer(state.Current, state.Previous);
+        return step switch
+        {
+            Step.Nothing => move,
+            // Never onto a current that is itself being repaired: its folder does not verify yet.
+            Step.Prepare prepare when !SameFolder(prepare.Version.Folder, state.Current.Folder) => prepare with { Pointer = move },
+            _ => step,
+        };
     }
 
     static Step Plan(Observed seen)

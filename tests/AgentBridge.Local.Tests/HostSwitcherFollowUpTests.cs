@@ -100,7 +100,7 @@ public sealed class HostSwitcherFollowUpTests
         machine.Pump(machine.Switcher().RunAsync(P, machine.Record, Y, Assert.Single(machine.AliveNow).Seen));
         machine.PowerBackOn();
         Assert.Equal((Y, X), (machine.Record.Current, machine.Pointer));
-        Assert.Equal(new Step.MovePointer(Y), Reconcile.Next(machine.Seen(P, Y, N, X, Y)));
+        Assert.Equal(new Step.MovePointer(Y, X), Reconcile.Next(machine.Seen(P, Y, N, X, Y)));
     }
 
     [Fact]
@@ -110,6 +110,18 @@ public sealed class HostSwitcherFollowUpTests
         var outcome = Switch(machine.Run(P, N));
         Assert.Equal((SwitchResult.Switched, X), (outcome.Result, machine.Record.Current));
         Assert.Equal("updated to 0.1.5; active-slot.json could not be moved yet, and the next look moves it", outcome.Said);
-        Assert.Equal(new Step.MovePointer(X), Reconcile.Next(machine.Seen(P, X, N, X)));
+        Assert.Equal(new Step.MovePointer(X, N), Reconcile.Next(machine.Seen(P, X, N, X)));
+    }
+
+    [Fact]
+    public void A_missed_publication_and_a_second_switch_leave_the_pointer_naming_the_records_way_back()
+    {
+        (machine.PointerFollows, machine.PointerCannotMove, machine.Pointer) = (true, true, N);
+        Switch(machine.Run(P, N));   // to 0.1.5; the pointer stays on 0.1.4
+        machine.PointerCannotMove = false;
+        machine.Pump(machine.Switcher().RunAsync(P, machine.Record, Y, Assert.Single(machine.AliveNow).Seen));
+        Assert.Equal((Y, X), (machine.Record.Current, machine.Record.Previous));
+        Assert.Equal((Y, X), (machine.Pointer, machine.PointerPrevious));
+        Assert.Equal(new Step.Nothing("up to date (0.1.6)"), Reconcile.Next(machine.Seen(P, Y, N, X, Y)));
     }
 }

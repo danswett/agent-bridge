@@ -137,6 +137,33 @@ public sealed class InstallStateAdoptionTests : IDisposable
     }
 
     [Fact]
+    public void A_pointer_its_writer_would_refuse_is_salvaged_by_adoption_and_never_counts_as_aligned()
+    {
+        Folder(V1);
+        // No generation, or a previous that names no slot: adoption keeps what it names, the planner sees no pointer.
+        Pointer(V2, null, generation: 0);
+        Assert.Equal(new InstallState(V2, null, null, 0, []), InstallStateFile.Adopt(root));
+        Assert.Null(InstallStateFile.PointerNames(root));
+        var text = System.IO.File.ReadAllText(File("active-slot.json"));
+        System.IO.File.WriteAllText(File("active-slot.json"), text.Replace("\"Generation\":0", "\"Generation\":7").Replace("\"Previous\":null", "\"Previous\":{}"));
+        Assert.Equal(new InstallState(V2, null, null, 7, []), InstallStateFile.Adopt(root));
+        Assert.Null(InstallStateFile.PointerNames(root));
+        // A member twice is damage, as SlotLayout.ActiveEntry and SlotPointer read it: the folders are looked at instead.
+        System.IO.File.WriteAllText(File("active-slot.json"), text.Replace("\"Generation\":0", "\"Generation\":7,\"Generation\":8"));
+        Assert.Equal(new InstallState(V1), InstallStateFile.Adopt(root));
+        Assert.Null(InstallStateFile.PointerNames(root));
+    }
+
+    [Fact]
+    public void A_folder_scan_that_fails_keeps_what_the_pointer_names_and_says_so()
+    {
+        Folder(V1);
+        Pointer(V2, V1, generation: 7);
+        Assert.Equal(new InstallState(V2, V1, null, 7, []), InstallStateFile.Adopt(root, "slots/bad\0name", out var why));
+        Assert.Equal("the version folders cannot be read (ArgumentException); the pointer's answer is kept", why);
+    }
+
+    [Fact]
     public void More_folders_than_are_looked_at_never_costs_the_running_one_or_the_newest()
     {
         // 300 folders; the one a host runs from and the newest both come last by name.
