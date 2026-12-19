@@ -295,6 +295,24 @@ public sealed class LaunchScanTests : LaunchFlowFixture
         Assert.False(Directory.Exists(archived));
     }
 
+    // #8176 read: a warm listed entry whose folder cannot be moved back (a file in its place) must not start without it.
+    [Fact]
+    public async Task A_warm_listed_resume_that_cannot_be_restored_is_refused()
+    {
+        Stored(First, "Old work", DateTime.UtcNow.AddDays(-30));
+        var service = Service(new Scans(), agencyInstalled: false);
+        Assert.Contains((await service.OptionsAsync()).Resumable, e => e.Id == First);
+        var archived = Archive(First);
+        File.WriteAllText(Path.Combine(f.CopilotHome, "session-state", First), "blocks the move");
+
+        var result = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.Contains("could not be moved back", result.Reason);
+        Assert.Empty(starter.Specs);
+        Assert.True(Directory.Exists(archived));
+    }
+
     [Fact]
     public async Task A_resume_is_held_from_retention_while_it_is_looked_up_before_it_starts()
     {
