@@ -315,6 +315,8 @@ own `issuedAt`; otherwise it is ignored and the header says `send time not given
 An agent can send files with a message, as the person's own uploads go with a reply: CLI `send --attach <path>` (repeatable),
 MCP `attachments`, pipe `agent.send` `attachments` (full paths). The same limits apply: at most 10 files, each 1 byte to 100 MiB,
 a name of at most 255 UTF-8 bytes with no control characters.
+A host whose hello lacks `agent.send.attachments` (older than #7679) ignores `attachments`, so CLI and MCP refuse files, or long text, to it `unsupported`, nothing sent.
+A `.md`, `.txt` or `.log` file of UTF-8 text keeps its name even when its first bytes match an image's magic.
 
 - **Where they go.** To a headless (inbox-owned) session on this machine (slice S1) or on another machine of the account that is
   present now (slice S2). A send with files from a script credential, from a host with no attachment store, or to another machine while

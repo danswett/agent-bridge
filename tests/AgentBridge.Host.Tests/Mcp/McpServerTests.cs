@@ -366,7 +366,13 @@ public sealed class McpServerTests
     [Fact]
     public async Task A_send_over_the_host_verbs_text_cap_goes_to_agent_send_as_an_attached_message_md_with_a_note()
     {
-        var conn = new Conn("agent:m/s", "sessions.read");
+        // #7679: a host whose agent.send doesn't take files refuses the long send rather than delivering only the note.
+        var old = new Conn("agent:m/s", "sessions.read");
+        var refused = await RunAsync(With(old), Call(9, "send_to_agent_session",
+            $$"""{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":"{{new string('x', 5000)}}"}"""));
+        Assert.Equal(1, (int?)refused[0]["result"]!["structuredContent"]!["exit_code"]);
+        Assert.Empty(old.Ops);
+        var conn = new Conn("agent:m/s", "sessions.read", AgentBridge.Host.Lite.LiteAgentSend.AttachmentsCapability);
         var request = Guid.NewGuid().ToString("D");
         var correlation = Guid.NewGuid().ToString("D");
         string? staged = null;

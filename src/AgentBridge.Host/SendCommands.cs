@@ -244,9 +244,14 @@ public static class SendCommands
                         : op == LiteAgentSend.Op && (attachments is not null || spill is not null) ? AttachTimeout : null);
                 // This host's own device id, from hello: a long CLI send to a session on this machine goes as a saved file.
                 string? self = null;
+                // An older host's agent.send ignores attachments: it would deliver only a long message's note, so files need its capability.
+                var hello = token is not null || attachments is not null || spill is not null ? await exchange(Ops.Hello, null) : default;
+                var filesOffered = hello.ValueKind == JsonValueKind.Object && hello.TryGetProperty("capabilities", out var offered)
+                    && offered.ValueKind == JsonValueKind.Array && offered.EnumerateArray().Any(c => c.ValueKind == JsonValueKind.String
+                        && c.GetString() == LiteAgentSend.AttachmentsCapability);
+                if (attachments is not null && !filesOffered) { return NoFiles(); }
                 if (token is not null)
                 {
-                    var hello = await exchange(Ops.Hello, null);
                     self = hello.ValueKind == JsonValueKind.Object && hello.TryGetProperty("machine", out var own) && own.ValueKind == JsonValueKind.Object
                         && own.TryGetProperty("id", out var ownId) && ownId.ValueKind == JsonValueKind.String && Wire.IsDeviceId(ownId.GetString()) ? ownId.GetString() : null;
                     await exchange(AgentProtocol.Hello, new AgentHelloRequest { Token = token });
@@ -429,6 +434,7 @@ public static class SendCommands
                     }
                     else if (spill is not null && (attachments?.Count ?? 0) < AttachmentLimits.PerReply)
                     {
+                        if (!filesOffered) { return NoFiles(); }
                         string md;
                         try { md = spill.Stage(); }
                         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
@@ -487,6 +493,11 @@ public static class SendCommands
                     await (busyRetryDelay is null ? Task.Delay(delay, ct) : busyRetryDelay(delay));
                     // Minutes may have passed: a by-id retry re-checks the exact execution first, as before the first send.
                     if (recheckTarget is not null && await recheckTarget() is { } changed) { return changed; }
+                }
+                LiteSendReply NoFiles()
+                {
+                    error.WriteLine($"send: not sent; this {Product.HostName} cannot send files with a message: update it");
+                    return new("refused", "unsupported", AgentLiteSender.ValidRequest(requestId) ? requestId! : "", NothingSent: true);
                 }
             }
         }

@@ -618,7 +618,7 @@ public static partial class AttachmentFiles
 
     // An image Codex takes in when its path is pasted into its input: it attaches only images,
     // and a path to anything else stays as text in the prompt.
-    public static bool IsPastableImage(ReadOnlySpan<byte> b) => Detect(b) is { } f && (f == Png || f == Jpeg || f == Gif || f == Webp);
+    public static bool IsPastableImage(ReadOnlySpan<byte> b) => Detect(b) is { } f && (f == Png || f == Jpeg || f == Gif || f == Webp) && !IsText(b, head: true);
 
     public static Format? Detect(ReadOnlySpan<byte> b)
     {
@@ -655,11 +655,21 @@ public static partial class AttachmentFiles
                 return ("", $"a file named {extension} that is not a {claimed.Kind} is not sent; attach it under another name");
             }
         }
-        else if (!format.Extensions.Contains(extension))
+        // A text file whose words happen to start like a format's magic (a long message opening "GIF89a") stays text.
+        else if (!format.Extensions.Contains(extension) && !(extension is ".md" or ".txt" or ".log" && IsText(bytes)))
         {
             extension = format.Extensions[0];
         }
         return (stem + extension, null);
+    }
+
+    // Strict UTF-8 with no control character but tab and line breaks; a file's head may end inside a character.
+    static bool IsText(ReadOnlySpan<byte> bytes, bool head = false)
+    {
+        var status = System.Text.Unicode.Utf8.ToUtf16(bytes, new char[bytes.Length], out _, out _, replaceInvalidSequences: false, isFinalBlock: !head);
+        if (status != System.Buffers.OperationStatus.Done && !(head && status == System.Buffers.OperationStatus.NeedMoreData)) { return false; }
+        foreach (var b in bytes) { if (b < 0x20 && b is not (byte)'\t' and not (byte)'\r' and not (byte)'\n' || b == 0x7F) { return false; } }
+        return true;
     }
 
     // Whether a file name is one Stage gives: 32 hex digits, a dash, then the safe name.

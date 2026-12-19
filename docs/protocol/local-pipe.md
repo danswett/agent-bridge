@@ -104,7 +104,7 @@ The first request must be `hello`. Every v1 op and event works as on a relay cha
 served by the same `SessionService` and `UsageService`, except `push.*`: Web Push is for
 devices that reach the host through the relay (`push` is not in hello's capabilities
 here). Hello's capabilities on the pipe add `host.manage` for the app, and are cut to
-reading for a process inside an agent session ([below](#who-may-manage-the-host)).
+reading for a process inside an agent session ([below](#who-may-manage-the-host)); every caller's also lists `agent.send.attachments` (#7679).
 
 `load.get` `{}` answers only what launch admission reads (#2982): `state`, `ageMs`, `runQueueAvg` and `staleAfterMs` ([MachineLoadFigures](v1-machine-load.md#the-local-pipes-load)). No session list, nothing per session, no CPU or memory totals and no sample time: the full [MachineLoad](v1-machine-load.md#machineload) stays on the relay, where the owner cleared it (#1150). A stale or unavailable sample has no `runQueueAvg`, never a 0. It is read-only, like `sessions.list`, and is served only when `load.enabled` is on. Every caller the pipe admits gets exactly these figures (the app, the host's command line, a process inside an agent session, and anything else of the user's); a script credential is refused it, as it is every op but `fleet.list`, `fleet.find`, `agent.send` and the fleet launch. `load.subscribe`,
 `load.unsubscribe`, `load.update` and the `load` capability remain relay-only.
@@ -957,7 +957,7 @@ audits the send. Text has no length limit (owner rule): over 4096 characters, th
 the note "This message is N KiB, too long to send as text, so it is attached whole as message.md.
 Read it in full." as the text; the file is deleted once the host has read it. It then goes only where
 attachments go, and with ten attachments already it is refused `textTooLong` before any
-pipe call. It returns the host's `outcome`, `code` and `request` unchanged, including the lane's
+pipe call; to a host whose hello lacks `agent.send.attachments` (#7679) it is refused `unsupported`, nothing sent. It returns the host's `outcome`, `code` and `request` unchanged, including the lane's
 `queued` and `pending` (accepted, may still arrive: never resent). A host error starting
 `refused:` is `refused`, with its code when the words carry one; the terminal `auditUnwritable`
 ("may have been sent"), any other host error, a timeout (45 s here) or a closed pipe is

@@ -278,6 +278,12 @@ public static class McpTools
 
         async Task<JsonElement> CallAsync(string op, object? data)
         {
+            // The connection's hello, already shaped for this caller: only whether its agent.send takes files is asked (#7679).
+            if (op == Ops.Hello)
+            {
+                return JsonSerializer.SerializeToElement(new { capabilities = host is IMcpConnection c && c.Has(LiteAgentSend.AttachmentsCapability)
+                    ? new[] { LiteAgentSend.AttachmentsCapability } : [] });
+            }
             // Text over the host's cap goes as an attached message.md, so it waits for staging like any attachment.
             var staged = attachments is not null || text.Length > LiteAgentSend.MaxText;
             try { return await host.CallAsync(op, data, op == LiteAgentSend.Op && staged ? SendCommands.AttachTimeout : SendTimeout, ct); }

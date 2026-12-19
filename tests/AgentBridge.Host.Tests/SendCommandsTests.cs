@@ -17,6 +17,7 @@ using Xunit;
 
 public sealed class SendCommandsTests
 {
+    static readonly string[] Files = [LiteAgentSend.AttachmentsCapability];
     static readonly string[] Normal = ["send", "--machine", new string('3', 32), "--session", "agent_bridge_0123456789abcdef", "--text", "hello"];
     static readonly string[] ById = ["send", "--session-id", "0123456789abcdef", "--text-file", "-"];
 
@@ -711,6 +712,7 @@ public sealed class SendCommandsTests
         using var error = new StringWriter();
         Assert.Equal(0, await SendCommands.RunAsync([.. Normal, "--attach", "notes.txt", "--attach", Path.Combine(Path.GetTempPath(), "b.png")], "unused", output, error, "fixture-only", (op, data) =>
         {
+            if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { capabilities = Files })); }
             if (op == LiteAgentSend.Op) { body = JsonSerializer.SerializeToElement(data); }
             return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
         }));
@@ -722,6 +724,29 @@ public sealed class SendCommandsTests
         Assert.Equal(1, await SendCommands.RunAsync([.. Normal, .. eleven], "unused", tooMany, error, "fixture-only",
             (_, _) => throw new Xunit.Sdk.XunitException("must not send")));
         Assert.Equal("invalidArgument", SingleReply(tooMany).GetProperty("code").GetString());
+    }
+
+    // #7679: an older host's agent.send drops files (and message.md), delivering only the note, so both are refused without its capability.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Files_or_long_text_to_a_host_whose_agent_send_does_not_take_files_are_refused_without_sending(bool longText)
+    {
+        var calls = new List<string>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        string[] args = longText ? [.. Normal[..^1], new string('x', 5000)] : [.. Normal, "--attach", "notes.txt"];
+        Assert.Equal(1, await SendCommands.RunAsync(args, "unused", output, error, "fixture-only", (op, _) =>
+        {
+            calls.Add(op);
+            return op == LiteAgentSend.Op ? throw new Xunit.Sdk.XunitException("must not send")
+                : Task.FromResult(JsonSerializer.SerializeToElement(new { machine = new { id = new string('4', 32) }, capabilities = new[] { "sessions.read" } }));
+        }));
+        Assert.Equal(Ops.Hello, calls[0]);
+        Assert.DoesNotContain(LiteAgentSend.Op, calls);
+        var reply = SingleReply(output);
+        Assert.Equal("unsupported", reply.GetProperty("code").GetString());
+        Assert.True(reply.GetProperty("nothingSent").GetBoolean());
     }
 
     static JsonElement SingleReply(StringWriter output)
@@ -1307,7 +1332,7 @@ public sealed class SendCommandsTests
             using var error = new StringWriter();
             var exit = await SendCommands.RunAsync(args, root, output, error, "fixture-only", (op, data) =>
             {
-                if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { protocol = 1, machine = new { id = local ? self : new string('4', 32) } })); }
+                if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { protocol = 1, machine = new { id = local ? self : new string('4', 32) }, capabilities = Files })); }
                 if (op == FleetList.FindOp) { return Task.FromResult(Found()); }
                 if (op == LiteAgentSend.Op)
                 {
@@ -1370,6 +1395,7 @@ public sealed class SendCommandsTests
             using var error = new StringWriter();
             Assert.Equal(0, await SendCommands.RunAsync(args, "unused", output, error, "fixture-only", (op, data) =>
             {
+                if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { capabilities = Files })); }
                 if (op == "fleet.find") { return Task.FromResult(Found()); }
                 if (op == LiteAgentSend.Op)
                 {
@@ -1407,7 +1433,7 @@ public sealed class SendCommandsTests
         using var error = new StringWriter();
         Assert.Equal(1, await SendCommands.RunAsync(args, "unused", output, error, "fixture-only", (op, _) =>
             op == LiteAgentSend.Op ? throw new Xunit.Sdk.XunitException("must not send")
-            : Task.FromResult(op == Ops.Hello ? JsonSerializer.SerializeToElement(new { machine = new { id = new string('4', 32) } })
+            : Task.FromResult(op == Ops.Hello ? JsonSerializer.SerializeToElement(new { machine = new { id = new string('4', 32) }, capabilities = Files })
                 : op == FleetList.FindOp ? Found() : JsonSerializer.SerializeToElement(new { }))));
         var reply = SingleReply(output);
         Assert.Equal("refused", reply.GetProperty("outcome").GetString());
@@ -1443,6 +1469,7 @@ public sealed class SendCommandsTests
             using var error = new StringWriter();
             var (_, exit) = await SendCommands.ExecuteAsync(new(null, null, "0123456789abcdef", text), "unused", "default", null, (op, data) =>
             {
+                if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { capabilities = Files })); }
                 if (op == FleetList.FindOp) { return Task.FromResult(Found()); }
                 md = JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("attachments")[0].GetString()!;
                 var folder = new DirectoryInfo(Path.GetDirectoryName(md)!).GetAccessControl();
@@ -1481,7 +1508,7 @@ public sealed class SendCommandsTests
             using var output = new StringWriter();
             using var error = new StringWriter();
             Assert.Equal(1, await SendCommands.RunAsync(Normal[..^2].Concat(["--text=" + new string('x', 5000)]).ToArray(), root, output, error, "fixture-only", (op, _) =>
-                Task.FromResult(op == Ops.Hello ? JsonSerializer.SerializeToElement(new { machine = new { id = new string('3', 32) } })
+                Task.FromResult(op == Ops.Hello ? JsonSerializer.SerializeToElement(new { machine = new { id = new string('3', 32) }, capabilities = Files })
                     : op == LiteAgentSend.Op ? JsonSerializer.SerializeToElement(new LiteSendReply("undeliverable", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options)
                     : JsonSerializer.SerializeToElement(new { }))));
             Assert.False(File.Exists(old));
@@ -1504,7 +1531,7 @@ public sealed class SendCommandsTests
                 using var error = new StringWriter();
                 Assert.Equal(0, await SendCommands.RunAsync(Normal[..^2].Concat(["--request-id", request, "--text=" + new string('x', 5000)]).ToArray(), root, output, error, "fixture-only", (op, data) =>
                 {
-                    if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { machine = new { id = new string('3', 32) } })); }
+                    if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { machine = new { id = new string('3', 32) }, capabilities = Files })); }
                     if (op != LiteAgentSend.Op) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
                     notes.Add(JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("text").GetString()!);
                     return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, request), ProtocolJson.Options));
