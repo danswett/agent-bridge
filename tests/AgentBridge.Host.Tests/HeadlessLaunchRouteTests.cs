@@ -70,6 +70,27 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
+    // #8256 (Copilot read): an agent's headless launch, asked for or by default, records its lead and the seat it holds, as a console launch does.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(null)]
+    public async Task An_agents_headless_launch_records_its_lead_and_the_seat_it_holds(bool? asked)
+    {
+        const string lead = "55555555-5555-4555-8555-555555555555", seat = "77777777-7777-4777-8777-777777777777";
+        var taken = new Taken();
+        var seats = new List<string>();
+        var launcher = Launcher(Config(), headless: taken, headlessOn: () => true, launcherSeat: id => { seats.Add(id); return seat; });
+
+        var result = await launcher.LaunchWorkerAuditedAsync(Request() with { Headless = asked }, "agent:machine/" + lead, _ => _ => { }, () => null);
+
+        Assert.True(result.Outcome != LaunchOutcome.Refused, result.Reason + " | " + string.Join(" | ", logged));
+        Assert.Single(taken.Seen);
+        Assert.Equal([lead], seats);
+        var record = File.ReadAllText(Path.Combine(f.Root, "profile", "launch-provenance.json"));
+        Assert.Contains(lead, record, StringComparison.Ordinal);
+        Assert.Contains(seat, record, StringComparison.Ordinal);
+    }
+
     // The pilot runs a new Copilot session in a plain approved workspace; an isolated workspace, a resume or another agent is refused.
     [Theory]
     [InlineData("isolated")]

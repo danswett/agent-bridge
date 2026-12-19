@@ -58,6 +58,17 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
 
     public void Attach(RelayClient? connection) => Volatile.Write(ref relay, connection);
 
+    // #6866 slice 3: the canonical roleId of the one seat this session holds here now (not ending, not lapsed), recorded as a
+    // launch's leadRoleId. None when it holds none or more than one: a lead is never guessed. The one seat must also have a
+    // confirmed renewal within a lease: unanswered or in-flight renewals keep a binding for cleanup, never verify a lead (#8256 read).
+    public string? HeldBy(string sessionId)
+    {
+        var now = time.GetUtcNow();
+        var live = held.Values.Where(b => string.Equals(b.SessionId, sessionId, StringComparison.OrdinalIgnoreCase) && !b.Ending && !b.Lapsed(now))
+            .ToArray();
+        return live is [var b] && now - b.RenewedAt < Lease && RoleSeatId.IsCanonical(b.RoleId) ? b.RoleId : null;
+    }
+
     public async Task<SeatClaim> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct = default)
     {
         var roleId = RoleSeatId.For(roleName);
