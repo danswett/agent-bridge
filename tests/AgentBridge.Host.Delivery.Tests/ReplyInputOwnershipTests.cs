@@ -150,4 +150,118 @@ public sealed class ReplyInputOwnershipTests : IDisposable
         if (how == "routed") { Assert.Equal((request, "phone"), Assert.Single(routed)); } else { Assert.Empty(routed); }
         Assert.Equal(0, injector.Calls);
     }
+
+    // Conditions C2 and C3: a permission prompt answered through an inbox is checked before anything is admitted. A caller the host cannot
+    // name is refused as no person, before the route's own refusal of approvals; from a named sender it still meets that refusal, and the
+    // audit is never prepared nor the route called. A form from an unnamed caller is unchanged (D4).
+    [Theory]
+    [InlineData(null, "approve", AnswerService.AnswerRequiresPerson)]
+    [InlineData(null, "deny", AnswerService.AnswerRequiresPerson)]
+    [InlineData("untraced:local-3", "approve", AnswerService.AnswerRequiresPerson)]
+    [InlineData("untraced:local-3", "deny", AnswerService.AnswerRequiresPerson)]
+    [InlineData(AnswerService.HomeAssistantSender, "approve", AnswerService.HomeAssistantRefused)]
+    [InlineData(AnswerService.HomeAssistantSender, "deny", AnswerService.HomeAssistantRefused)]
+    [InlineData("phone", "approve", "inbox:answer-unsupported")]
+    [InlineData("phone", "deny", "inbox:answer-unsupported")]
+    public async Task An_inbox_owned_sessions_approval_is_refused_before_the_route_and_one_from_an_unnamed_caller_as_no_person(string? sender, string decision, string reason)
+    {
+        var session = Guid.NewGuid().ToString();
+        Fixture.Append(f.CopilotSession(session, 100), Copilot.User("go", 1), Copilot.TurnStart(2),
+            Copilot.ToolStart("c1", "powershell", new { command = "Get-Date" }, 3), Copilot.Permission("r1", "c1", Copilot.Prompts["commands"], 4));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var question = source.Get(session)!.Question!;
+        Assert.Equal(QuestionKind.Approval, question.Kind);
+        var routed = 0;
+        var prepared = 0;
+        var injector = new Untouched();
+        var answers = new AnswerService(new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), injector,
+            new AnswerOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, CopilotRemoteApproval = true, InputOwnership = new Owners(session),
+                InboxAnswer = (_, _, _) => { routed++; return Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)); } });
+        var request = new AnswerRequest
+        {
+            Id = session, Question = question.Id, Request = Guid.NewGuid().ToString(),
+            Fields = new Dictionary<string, System.Text.Json.JsonElement> { ["decision"] = System.Text.Json.JsonSerializer.SerializeToElement(decision) },
+        };
+
+        var result = await answers.AnswerAuditedAsync(request, (_, _, _) => { prepared++; return _ => { }; }, sender: sender);
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.StartsWith(reason, result.Reason);
+        Assert.Equal(0, routed);
+        Assert.Equal(0, prepared);
+        Assert.Equal(0, injector.Calls);
+    }
+
+    [Fact]
+    public async Task An_inbox_owned_sessions_form_answer_from_an_unnamed_caller_still_goes_to_the_route()
+    {
+        var session = Guid.NewGuid().ToString();
+        var arguments = System.Text.Json.JsonSerializer.SerializeToElement(new
+        {
+            message = "Tea?",
+            requestedSchema = new { properties = new Dictionary<string, object> { ["drink"] = new { type = "string", @enum = new[] { "tea", "coffee" } } } },
+        });
+        Fixture.Append(f.CopilotSession(session, 100), Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.ToolStart("q1", "ask_user", arguments, 3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var routed = 0;
+        var answers = new AnswerService(new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), new Untouched(),
+            new AnswerOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, InputOwnership = new Owners(session),
+                InboxAnswer = (_, _, _) => { routed++; return Task.FromResult(new AnswerResult(AnswerOutcome.Delivered)); } });
+        var request = new AnswerRequest
+        {
+            Id = session, Question = "q1", Request = Guid.NewGuid().ToString(),
+            Fields = new Dictionary<string, System.Text.Json.JsonElement> { ["drink"] = System.Text.Json.JsonSerializer.SerializeToElement("tea") },
+        };
+
+        Assert.Equal(AnswerOutcome.Delivered, (await answers.AnswerAsync(request, sender: null)).Outcome);
+        Assert.Equal(1, routed);
+    }
+
+    // C3: from a person, Deny always passes these checks; Allow only for a call shown whole, as a typed approval is held.
+    [Theory]
+    [InlineData("deny", "plain", null)]
+    [InlineData("approve", "plain", null)]
+    [InlineData("maybe", "plain", "decision approve or deny")]
+    [InlineData("deny", "at-machine", "only be answered at the machine")]
+    [InlineData("approve", "at-machine", "only be answered at the machine")]
+    [InlineData("approve", "truncated", "only be approved at the machine")]
+    [InlineData("deny", "truncated", null)]
+    [InlineData("approve", "escaped-unconfirmed", "confirm")]
+    [InlineData("deny", "escaped-unconfirmed", null)]
+    [InlineData("approve", "escaped-confirmed", null)]
+    [InlineData("approve", "escaped-changed", AnswerService.Changed)]
+    public void An_inbox_approval_from_a_person_is_allowed_only_when_it_was_shown_whole(string decision, string question, string? reason)
+    {
+        var asked = new Question
+        {
+            Id = "r1", Kind = QuestionKind.Approval, Message = "Run Get-Date?", AskedAt = DateTimeOffset.UnixEpoch,
+            AnswerAtMachine = question == "at-machine" ? true : null,
+            Truncated = question == "truncated" ? true : null,
+            Escaped = question.StartsWith("escaped", StringComparison.Ordinal) ? new EscapedText { Shown = "", Marks = [], Approve = EscapedApproval.Confirm } : null,
+        };
+        var request = new AnswerRequest
+        {
+            Id = "s", Question = "r1", Request = Guid.NewGuid().ToString(),
+            Fields = new Dictionary<string, System.Text.Json.JsonElement> { ["decision"] = System.Text.Json.JsonSerializer.SerializeToElement(decision) },
+        };
+        IEscapedConfirmation? confirmed = question switch
+        {
+            "escaped-confirmed" => new Confirmation(null),
+            "escaped-changed" => new Confirmation(AnswerService.Changed),
+            _ => null,
+        };
+
+        var refusal = AnswerService.InboxApprovalRefusal(asked, request, "phone", confirmed);
+
+        if (reason is null) { Assert.Null(refusal); } else { Assert.Contains(reason, refusal); }
+    }
+
+    sealed class Confirmation(string? check) : IEscapedConfirmation
+    {
+        public string? Check(Question question) => check;
+    }
 }

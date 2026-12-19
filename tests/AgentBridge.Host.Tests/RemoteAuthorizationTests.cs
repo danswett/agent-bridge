@@ -1067,11 +1067,13 @@ sealed class AnswerAuditStub(ISessionSource source) : ISessionAnswerer
     public static string Ask => Copilot.ToolStart("q1", "ask_user", new { message = "Continue?" }, 4);
     public bool Available => true;
     public int Deliveries { get; private set; }
+    public List<string?> Senders { get; } = [];
 
     public Task<AnswerResult> AnswerAsync(AnswerRequest request, CancellationToken cancellationToken = default,
         DeliveryWatch? watch = null, IEscapedConfirmation? confirmed = null, string? sender = null)
     {
         Deliveries++;
+        Senders.Add(sender);
         return Task.FromResult(new AnswerResult(AnswerOutcome.Delivered));
     }
 
