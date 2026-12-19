@@ -8,6 +8,7 @@ using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
 
@@ -520,6 +521,52 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // Whether a keeper runs from the installation, which an update replaces (Program: KeeperImage.Replaceable). Null: none is looked
     // at, and every keeper is left running.
     public Func<KeeperProcess, bool>? InPackage { get; set; }
+
+    // #8439: a keeper is never replaced by an update, so it runs the release that started it for ever: on Dec 18 keepers one release
+    // behind their host held every turn found never to end, lacking a fix that host carried. Which release a keeper runs is read by the
+    // host from the keeper's own program (ReleaseOf; Program: KeeperImage.Release), never taken from the keeper: the keepers to find are
+    // those of earlier releases, which say nothing, and keeper.register takes exactly three members, so a keeper that said more would be
+    // refused by an earlier host (a rollback) and end. Release is this host's own, read the same way; null: nothing is compared.
+    public string? Release { get; set; }
+    public Func<KeeperProcess, string?>? ReleaseOf { get; set; }
+    readonly ConcurrentDictionary<Guid, KeeperSeen> seen = new();
+    int olderSaid = -1;
+
+    // keeper.register acked (each ack: a reconnect's too): the host reaches the keeper on this connection, and says which release it runs.
+    // A keeper this host started runs this host's release; any other is read. Not read (its process or program gone) is unknown, which
+    // counts as another release. Since is kept while the same process stays registered, At is this connection's.
+    public void Registered(Guid request, IProtocolChannel channel)
+    {
+        Channels.Registered(request, channel);
+        try
+        {
+            if (Existing()?.Launch(request) is not { Registered: true, Keeper: { } identity }) { return; }
+            var now = clock();
+            var keeper = seen.AddOrUpdate(request, _ => new(identity, ReadRelease(request, identity), now, now),
+                (_, was) => was.Keeper == identity ? was with { At = now } : new(identity, ReadRelease(request, identity), now, now));
+            log($"[keeper-release] launch {request:D} keeper {identity.Split(':')[0]} runs release {keeper.Release ?? "unknown"}"
+                + (Release is null || keeper.Release == Release ? "" : $"; this host runs {Release}"));
+            var older = OlderKeepers().Count;
+            if (Interlocked.Exchange(ref olderSaid, older) != older && Release is not null)
+            { log($"[keeper-release] {older} connected headless keeper(s) run another release than this host's ({Release})"); }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {request.ToString("D")[..8]}: its keeper's release could not be read ({e.GetType().Name})"); }
+    }
+
+    string? ReadRelease(Guid request, string identity) =>
+        keepers.TryGetValue(request, out var own) && own.Identity == identity ? Release : Process(identity) is { } process ? UpdateTurns.Plain(ReleaseOf?.Invoke(process)) : null;
+
+    // What the host knows of a launch's registered keeper; null before it registered with this host, or once another process holds the row.
+    public KeeperSeen? KeeperOf(Guid request) =>
+        seen.TryGetValue(request, out var keeper) && Existing()?.Launch(request) is { Registered: true, Keeper: { } identity } && identity == keeper.Keeper ? keeper : null;
+
+    // The connected keepers, each with its named session, that run another release than this host's, or one that could not be read.
+    public IReadOnlyList<(Guid Request, string Session, KeeperSeen Keeper)> OlderKeepers()
+    {
+        if (Release is null || Existing() is not { } current) { return []; }
+        return [.. Channels.Connected().Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: { } s } && seen.TryGetValue(r, out var was)
+            && was.Keeper == k && was.Release != Release ? (r, s, was) : default).Where(k => k.s is not null)];
+    }
     // How long the new host gives the keepers that were in a turn to register again before it says which did.
     public TimeSpan CameBackWithin { get; init; } = TimeSpan.FromMinutes(2);
     // After an update's restart: the sessions that had a turn running across it, or whose keeper is gone, and what became of each keeper.
@@ -629,6 +676,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 // HeadlessLauncher.SuspendForUpdateAsync: the suspended keepers' processes, and whether every one of them was asked to end.
 public sealed record KeeperSuspension(IReadOnlyList<KeeperProcess> Ended, bool Complete);
 
+// A launch's registered keeper as this host knows it: the process (its identity on the launch row), the release it runs (null: not
+// read), when that process first registered with this host, and when it registered over its present connection.
+public sealed record KeeperSeen(string Keeper, string? Release, DateTimeOffset Since, DateTimeOffset At);
+
 // What became of a keeper across an update's restart: the same process connected again, another one resumed the session, or none.
 public enum KeeperFate { Same, Resumed, Gone }
 
@@ -650,16 +701,31 @@ public static class KeeperImage
 
     public static bool Replaceable(string image, string own) => Payloads(own).Any(folder => Under(image, folder));
 
-    public static bool? InFolder(KeeperProcess keeper, string folder)
+    public static bool? InFolder(KeeperProcess keeper, string folder) => Image(keeper) is { } image ? Replaceable(image, folder) : null;
+
+    // The keeper's program; null when its process is gone or cannot be read.
+    static string? Image(KeeperProcess keeper)
     {
         try
         {
             using var process = System.Diagnostics.Process.GetProcessById(keeper.Pid);
             // The pid may be another process's by now: only the one that started when the keeper did is read.
-            if ((process.StartTime.ToUniversalTime() - keeper.StartedAt.UtcDateTime).Duration() > TimeSpan.FromSeconds(1) || process.MainModule?.FileName is not { } image) { return null; }
-            return Replaceable(image, folder);
+            return (process.StartTime.ToUniversalTime() - keeper.StartedAt.UtcDateTime).Duration() > TimeSpan.FromSeconds(1) ? null : process.MainModule?.FileName;
         }
         catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return null; }
+    }
+
+    public const string Library = "agent-bridge-host.dll";
+
+    // #8439: the release a keeper runs is the product version of the host library beside its program. The runtime copy is one release's
+    // whole payload in a folder named by its content (SessionConsoleImage), so it is never rewritten under a running keeper.
+    public static string? Release(KeeperProcess keeper) => Image(keeper) is { } image && Path.GetDirectoryName(image) is { } folder ? Version(Path.Combine(folder, Library)) : null;
+
+    // Without the build's commit ("+..."), as the host's own version is said everywhere else; null when the file has none or cannot be read.
+    public static string? Version(string library)
+    {
+        try { return System.Diagnostics.FileVersionInfo.GetVersionInfo(library).ProductVersion?.Split('+')[0] is { Length: > 0 } version ? version : null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return null; }
     }
 
     public static bool Under(string image, string folder) =>
