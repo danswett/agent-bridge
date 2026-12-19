@@ -976,5 +976,14 @@ public static partial class CommandLine
     }
 
     // A headless keeper's runtime (AcpRuntime): `copilot --acp`, whose command line names no session (#8665).
-    public static bool IsCopilotAcp(string? commandLine) => Split(commandLine).Skip(1).Contains("--acp");
+    // As in IsEmbedded, `--acp` counts only as an option before any prompt (-p, -i, or after `--`).
+    public static bool IsCopilotAcp(string? commandLine)
+    {
+        foreach (var a in Split(commandLine).Skip(1))
+        {
+            if (a == "--" || CopilotPromptOptions.Any(o => a == o || a.StartsWith(o + "=", StringComparison.Ordinal))) { return false; }
+            if (a == "--acp") { return true; }
+        }
+        return false;
+    }
 }
