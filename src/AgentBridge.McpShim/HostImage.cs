@@ -45,8 +45,8 @@ internal static partial class HostImage
             {
                 var (copy, copyHashes) = runtime.Value.Image ?? throw new HostImageException("host pointer is malformed");
                 if (!Path.IsPathFullyQualified(runtimeRoot) || !Path.IsPathFullyQualified(copy)) { throw new HostImageException("host pointer names a path that is not fully qualified"); }
-                var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(runtimeRoot));
-                var folder = Path.GetDirectoryName(Path.GetFullPath(copy))!;
+                var root = Path.TrimEndingDirectorySeparator(Full(runtimeRoot));
+                var folder = Path.GetDirectoryName(Full(copy))!;
                 if (Under(root, folder) && (!string.Equals(Path.GetDirectoryName(folder), root, Comparison) || !Hex().IsMatch(Path.GetFileName(folder))))
                 { throw new HostImageException("runtime copy is not a folder directly under the session runtime"); }
                 return Verify(copy, copyHashes, root, "the session runtime");
@@ -58,14 +58,21 @@ internal static partial class HostImage
 
     static StringComparison Comparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
+    // A path no file can have (a NUL, say) fails the check like any other, so the caller falls back rather than errs (#8713 review).
+    static string Full(string path)
+    {
+        try { return Path.GetFullPath(path); }
+        catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { throw new HostImageException("host pointer names an invalid path"); }
+    }
+
     static bool Under(string root, string full) => full.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, Comparison);
 
     static VerifiedHost Verify(string host, Dictionary<string, byte[]> hashes, string trusted, string where)
     {
         if (!Path.IsPathFullyQualified(host) || !Path.IsPathFullyQualified(trusted)) { throw new HostImageException("host pointer names a path that is not fully qualified"); }
         var comparison = Comparison;
-        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(trusted));
-        var full = Path.GetFullPath(host);
+        var root = Path.TrimEndingDirectorySeparator(Full(trusted));
+        var full = Full(host);
         if (!Under(root, full) || !string.Equals(full, host, comparison))
         { throw new HostImageException($"host pointer names an image outside {where}"); }
         if (!string.Equals(Path.GetFileName(full), ExeName, comparison)) { throw new HostImageException("host pointer names something other than the host"); }

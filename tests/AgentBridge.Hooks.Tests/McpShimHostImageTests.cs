@@ -142,6 +142,12 @@ public sealed class McpShimHostImageTests : IDisposable
         Assert.Equal(host, Started());
         Assert.Contains("runtime copy is not a folder directly under the session runtime", Assert.Single(said));
 
+        // #8713 review (Q17): a path no file can have (an escaped NUL) is a failed check too, never an error that leaves no host.
+        said.Clear();
+        PointWithRuntime(Path.Combine(SessionRuntime, "a\0b", HostImage.ExeName), Both());
+        Assert.Equal(host, Started());
+        Assert.Contains("host pointer names an invalid path", Assert.Single(said));
+
         said.Clear();
         File.WriteAllText(pointer, JsonSerializer.Serialize(new Dictionary<string, object> { ["host"] = host, ["sha256"] = Both(), ["runtime"] = "not an object" }));
         Assert.Equal(host, Started());
@@ -161,6 +167,9 @@ public sealed class McpShimHostImageTests : IDisposable
 
         Point(host, new() { [HostImage.ExeName] = Hash(host), [@"..\agent-bridge-host.dll"] = Hash(host) });
         Assert.Equal("host pointer is malformed", Assert.Throws<HostImageException>(() => HostImage.Open(pointer, install)).Message);
+
+        Point(Path.Combine(install, "a\0b", HostImage.ExeName), Both());
+        Assert.Equal("host pointer names an invalid path", Assert.Throws<HostImageException>(() => HostImage.Open(pointer, install)).Message);
 
         File.WriteAllText(pointer, new string(' ', 5000));
         Assert.Equal("host pointer is empty or too large", Assert.Throws<HostImageException>(() => HostImage.Open(pointer, install)).Message);
