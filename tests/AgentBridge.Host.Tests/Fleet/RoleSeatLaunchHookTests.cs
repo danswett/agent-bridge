@@ -166,6 +166,39 @@ public sealed class RoleSeatLaunchHookTests
         Assert.Empty(seats.Claims);
     }
 
+    // Known limit (Eng R7b, #8224 finding 4986689045; persistence is a follow-up): bindings and exit watches live only in memory.
+    // A restarted host fails safe: it never claims again or sends seat-end for a session it did not watch, even once that process
+    // has ended, so the lapsed seat stays pending (routes to no one) until a person vacates it. No stop proof is ever invented.
+    [Fact]
+    public async Task A_restarted_host_never_reports_an_end_for_a_seat_it_no_longer_watches()
+    {
+        var seats = new Seats();
+        var ends = 0;
+        var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
+        var exited = false;
+        var key = Guid.NewGuid();
+        var before = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, _ => { }, _ => new TaskCompletionSource().Task,
+            end: (_, _, _, _) => { Interlocked.Increment(ref ends); return Task.FromResult<string?>(null); },
+            processOf: _ => bound, processEnded: _ => exited);
+        await before.Wrap((_, _, start) => start())(
+            new LaunchRequest { Request = key.ToString("D"), FleetName = "w", SeatRole = "engineering", SeatClass = "engineering" }, "agent:x",
+            () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
+        Assert.Single(seats.Claims);
+
+        // The host restarts: a new hook, the old one's watch gone with its process. The session then exits and is seen again.
+        var launcher = new Launcher();
+        var after = new RoleSeatLaunchHook(launcher, seats.ClaimAsync, _ => { }, _ => Task.CompletedTask,
+            end: (_, _, _, _) => { Interlocked.Increment(ref ends); return Task.FromResult<string?>(null); },
+            processOf: _ => bound, processEnded: _ => exited);
+        exited = true;
+        launcher.Register(key, Session);
+        launcher.Register(Guid.NewGuid(), Session);
+        await Task.Yield();
+        Assert.Single(seats.Claims);
+        Assert.Equal(0, Volatile.Read(ref ends));
+        GC.KeepAlive((before, after));
+    }
+
     // The wire: seatRole is a role name and needs its catalog kind (displayRole); absent, the input binds exactly as before.
     [Theory]
     [InlineData(null, null, true)]

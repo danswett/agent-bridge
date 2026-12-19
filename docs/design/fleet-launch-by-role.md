@@ -178,6 +178,10 @@ supersedes "records no launch role" for the lead classes `quality`, `engineering
 claim is logged and the session runs unseated; the launch never fails for it. Once claimed, the host watches that
 session's exact process (pid and start time) and, when it ends, sends `seat-end` (resent until the relay confirms), the stop
 proof a successor waits for ([roster-seats-phase1.md](roster-seats-phase1.md#succession)); leaving discovery proves nothing.
+Known limit: the claim's binding and this exit watch live only in the host's memory. A host restart while the session runs
+loses both, so the lease lapses within 60 seconds into a pending binding that routes to no one, and because the restarted
+host never reports an end it did not watch, a successor waits for a person's `seat-vacate`. Persisting the binding and
+restoring renewal and the exit watch at startup is tracked in #8601.
 `--role` cannot be combined with `--json`. Handover limits are not applied here. The class's
 `brief` (#6071, N9) is the launched session's prompt, followed by a blank line and the caller's own
 prompt when one is given; together they must fit the prompt limit, or the launch refuses the same
