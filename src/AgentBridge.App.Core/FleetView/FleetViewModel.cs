@@ -8,9 +8,10 @@ namespace AgentBridge.App.Core.FleetView;
 public sealed record FleetPage(string Summary, IReadOnlyList<FleetCard> Cards);
 
 // Header (name, state word, line 2) and Running; an offline card has its Offline line and no figures. Updates: the roster's update
-// line; UpdatePending: the roster says this machine has an update to take; LaunchWhy: why Launch here is not offered, in words.
+// line; UpdateOffered: the roster says this machine has an update to take, or its last update failed (a retry, still only as
+// far as its host allows); LaunchWhy: why Launch here is not offered, in words.
 public sealed record FleetCard(string Id, string Name, string State, string? Line2, string? HostVersion, bool Online,
-    FleetRunning? Running, string? OfflineLine, FleetCanRun? CanRun = null, string? Updates = null, bool UpdatePending = false, string? LaunchWhy = null);
+    FleetRunning? Running, string? OfflineLine, FleetCanRun? CanRun = null, string? Updates = null, bool UpdateOffered = false, string? LaunchWhy = null);
 
 // Can run (§6.6.1 rule 4): "2 agents · 6 models", then each agent with what its host lists, in the host's order.
 public sealed record FleetCanRun(string Line, IReadOnlyList<FleetCanRunAgent> Agents);
@@ -70,7 +71,7 @@ public static class FleetViewModel
         var version = confirmed ? m.HostVersion : null;
         var line2 = version is { } v ? $"{count} · {v}" : count;
         return new(m.Id, name, m.Id == viewing ? "Viewing" : "Online", line2, version, true, confirmed ? Running(m, live) : new(NotConfirmed, []), null,
-            Updates: Updates(m.UpdateState, version), UpdatePending: m.UpdateState == "pending");
+            Updates: Updates(m.UpdateState, version), UpdateOffered: m.UpdateState is "pending" or "failed");
     }
 
     // The roster's word for the machine's updater (roster.md: current, pending or failed), never its diagnostic text; absent is unknown.

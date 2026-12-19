@@ -492,7 +492,7 @@
                                                             AutomationProperties.AutomationId="InstallMachineUpdate"
                                                             AutomationProperties.Name="{x:Bind Actions.Update.UpdateNowName, Mode=OneWay}"
                                                             IsEnabled="{x:Bind Actions.Update.CanUpdateNow, Mode=OneWay, FallbackValue=False}"
-                                                            Visibility="{x:Bind local:Ui.Both(UpdatePending, Actions.HasUpdate), Mode=OneWay, FallbackValue=Collapsed}"
+                                                            Visibility="{x:Bind local:Ui.Both(UpdateOffered, Actions.HasUpdate), Mode=OneWay, FallbackValue=Collapsed}"
                                                             Click="OnInstallMachine" />
                                                         <Button
                                                             Content="Diagnose"

@@ -142,13 +142,15 @@ public sealed class FleetViewModelTests
 
         FleetCard Card(string? update, bool complete = true, bool online = true) =>
             FleetViewModel.Build(new([new(A, online, "Studio", Now, complete, "0.1.14156", UpdateState: update)], []), Now).Cards[0];
-        Assert.Equal(("Up to date · 0.1.14156", false), (Card("current").Updates, Card("current").UpdatePending));
-        Assert.Equal(("Update available · running 0.1.14156", true), (Card("pending").Updates, Card("pending").UpdatePending));
+        Assert.Equal(("Up to date · 0.1.14156", false), (Card("current").Updates, Card("current").UpdateOffered));
+        Assert.Equal(("Update available · running 0.1.14156", true), (Card("pending").Updates, Card("pending").UpdateOffered));
         Assert.Equal("Update available", Card("pending", complete: false).Updates);
-        Assert.Equal(("The last update failed", false), (Card("failed").Updates, Card("failed").UpdatePending));
-        Assert.Equal(FleetViewModel.UpdatesNotReported, Card(null).Updates);
+        // A failed update keeps its words and still offers Update now, as a retry the host may allow (#8208).
+        Assert.Equal(("The last update failed", true), (Card("failed").Updates, Card("failed").UpdateOffered));
+        Assert.Equal((FleetViewModel.UpdatesNotReported, false), (Card(null).Updates, Card(null).UpdateOffered));
         Assert.Null(Card("current").LaunchWhy);
         var offline = Card("pending", online: false);
-        Assert.Equal(((string?)null, false, "Offline: it can't start sessions now."), (offline.Updates, offline.UpdatePending, offline.LaunchWhy));
+        Assert.Equal(((string?)null, false, "Offline: it can't start sessions now."), (offline.Updates, offline.UpdateOffered, offline.LaunchWhy));
+        Assert.False(Card("failed", online: false).UpdateOffered);
     }
 }

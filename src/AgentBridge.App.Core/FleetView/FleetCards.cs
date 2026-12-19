@@ -41,7 +41,7 @@ namespace AgentBridge.App.Core.FleetView
         public bool HasRunning => card.Running is not null;
         public string RunningLine => card.Running?.Line ?? "";
         public string? Updates => card.Updates;
-        public bool UpdatePending => card.UpdatePending;
+        public bool UpdateOffered => card.UpdateOffered;
         public string? LaunchWhy => card.LaunchWhy;
 
         // A disclosure, closed by default under 760 px (rule 10); its state is kept while the page is shown, never saved.
