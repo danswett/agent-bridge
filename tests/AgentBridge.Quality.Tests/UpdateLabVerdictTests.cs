@@ -127,11 +127,62 @@ public sealed class UpdateLabVerdictTests
         Assert.Equal(["setup: pack fail"], UpdateLabVerdict.Judge(new([new("pack", "fail")], [], []), []).Reasons);
         Assert.Equal(["the candidate was never offered"], UpdateLabVerdict.Judge(Run(), Readings("......")).Reasons);
         Assert.Equal(["the outside probe recorded nothing"], UpdateLabVerdict.Judge(run, []).Reasons);
-        var stalled = UpdateLabVerdict.Judge(run, Readings("......", step: 2001));
-        Assert.Equal((UpdateLabVerdict.Invalid, 2001L), (stalled.Verdict, stalled.LongestSpacingMs));
+        // A stalled probe cannot pass a run in which nothing else went wrong: it saw too little.
+        var arrived = Run(Update("n", "0.1.2", 200, 400));
+        var stalled = UpdateLabVerdict.Judge(arrived, Readings("......", step: 2001));
+        Assert.Equal((UpdateLabVerdict.Invalid, 2001L, null), (stalled.Verdict, stalled.LongestSpacingMs, stalled.Stalled));
         Assert.Equal(["the outside probe went 2001 ms without a reading (at most 2000 ms)"], stalled.Reasons);
-        Assert.Equal(("n", false, 0L), (stalled.Updates[0].Name, stalled.Updates[0].Reached, stalled.Updates[0].LongestHostAwayMs));
-        Assert.Equal(UpdateLabVerdict.Fail, UpdateLabVerdict.Judge(run, Readings("......", step: 2000)).Verdict);
+        Assert.Equal(("n", true, 0L), (stalled.Updates[0].Name, stalled.Updates[0].Reached, stalled.Updates[0].LongestHostAwayMs));
+        Assert.Equal(UpdateLabVerdict.Pass, UpdateLabVerdict.Judge(arrived, Readings("......", step: 2000)).Verdict);
+    }
+
+    // Readings at the times given, in the letters of Readings.
+    static UpdateLabSample[] At(params (long T, char C)[] readings) => [.. readings.Select(r =>
+        new UpdateLabSample(r.T, Start.AddMilliseconds(r.T), r.C is not ('h' or 'x'), r.C is '.' or 'w', r.C is '.' or 'h' or 'p'))];
+
+    [Fact]
+    public void A_stalled_probe_never_hides_a_fail_the_harness_read_or_a_gap_it_saw_whole()
+    {
+        const string stall = "the outside probe went 2500 ms without a reading (at most 2000 ms)";
+        // Never reaching the version is the harness's own reading: a fail, with the stall said beside it.
+        var never = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 200, null, app: "0.1.1", host: "0.1.1")), At((0, '.'), (100, '.'), (2600, '.')));
+        Assert.Equal((UpdateLabVerdict.Fail, stall), (never.Verdict, never.Stalled));
+        Assert.Equal(["n: never reached 0.1.2 within 1200 s (last read: app 0.1.1, host 0.1.1)"], never.Reasons);
+        Assert.Equal(["n:never-reached"], never.Kinds);
+        // So is what failed after the updates.
+        var after = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 200, 400)) with { After = [new("uninstall", "fail", "left-folder")] }, At((0, '.'), (100, '.'), (2600, '.')));
+        Assert.Equal((UpdateLabVerdict.Fail, "after: uninstall fail (left-folder)", stall), (after.Verdict, after.Reasons.Single(), after.Stalled));
+        // A gap over the limit with good readings either side and no stall inside it was seen whole, wherever else the probe stalled.
+        var whole = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 0, 600)), At((0, '.'), (100, '.'), (200, 'h'), (300, 'h'), (400, 'h'), (500, '.'), (3000, '.'), (3100, '.')), limitMs: 300);
+        Assert.Equal((UpdateLabVerdict.Fail, "n: the host was away 400 ms (limit 300 ms)", stall), (whole.Verdict, whole.Reasons.Single(), whole.Stalled));
+        // A host or window still away at the last reading is away, stall or no stall.
+        var open = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 0, 100)), At((0, '.'), (2500, '.'), (2600, 'h'), (2700, 'h')), limitMs: 300);
+        Assert.Equal((UpdateLabVerdict.Fail, "n: host-away had not ended when the readings stopped", stall), (open.Verdict, open.Reasons.Single(), open.Stalled));
+        // A short gap seen whole does not lend its proof to a long one the probe stalled inside.
+        var lent = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 0, 3000)), At((0, '.'), (100, 'h'), (200, '.'), (300, 'h'), (2800, 'h'), (2900, '.')), limitMs: 300);
+        Assert.Equal((UpdateLabVerdict.Invalid, 2700L), (lent.Verdict, lent.Updates[0].LongestHostAwayMs));
+        // With no stall nothing is said of one.
+        Assert.Null(UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 200, null)), Readings("......")).Stalled);
+    }
+
+    [Theory]
+    // The stall is between two readings of the host away, between the last good reading and the first away, or between the last away and the next good one.
+    [InlineData(100, 2600, 2700)]
+    [InlineData(2500, 2600, 2700)]
+    [InlineData(100, 200, 2700)]
+    public void A_gap_the_probe_stalled_inside_proves_nothing_so_only_then_is_the_run_invalid(int first, int second, int back)
+    {
+        (long, char)[] readings = [(0, '.'), (first, 'h'), (second, 'h'), (back, '.'), (back + 100, '.')];
+        var undecided = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 0, 2800)), At(readings), limitMs: 300);
+        Assert.Equal((UpdateLabVerdict.Invalid, null), (undecided.Verdict, undecided.Stalled));
+        Assert.Equal(["the outside probe went 2500 ms without a reading (at most 2000 ms)"], undecided.Reasons);
+        Assert.Empty(undecided.Kinds);
+        Assert.Equal(back, undecided.Updates[0].LongestHostAwayMs);
+        // Beside a fail that does not rest on it, the undecided gap is left out: the fail stands on what was seen.
+        var mixed = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 0, null, app: "0.1.1", host: "0.1.1")), At(readings), limitMs: 300);
+        Assert.Equal((UpdateLabVerdict.Fail, "n:never-reached"), (mixed.Verdict, mixed.Kinds.Single()));
+        // The same readings with a probe allowed that silence are a plain fail on the gap.
+        Assert.Equal(["n:host-away"], UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 0, 2800)), At(readings), limitMs: 300, stallMs: 2500).Kinds);
     }
 
     [Fact]
