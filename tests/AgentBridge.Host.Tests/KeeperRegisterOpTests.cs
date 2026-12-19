@@ -272,6 +272,10 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".exe"))])));
         Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, null)])));
         Assert.Null(KeeperRegisterOp.PipeRelease((PipePeer?)null));
+        // #8649 (Q17 on #8618): ProcessChain falls back to the bare image name when the full path cannot be read; a name that is not fully
+        // qualified is never read against the host's working directory.
+        Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, Path.GetRelativePath(Environment.CurrentDirectory, image))])));
+        Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, Path.GetFileName(image))])));
     }
 
     // #8439 item 3: registration accepts a range of keeper versions; below the oldest accepted or above this host's is refused as another version.

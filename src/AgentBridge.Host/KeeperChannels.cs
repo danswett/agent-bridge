@@ -19,6 +19,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
 
     // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
     readonly ConcurrentDictionary<Guid, string?> releases = new();
+    readonly Lock gate = new();
 
     public void Registered(Guid request, IProtocolChannel channel) => Register(request, channel, null);
 
@@ -31,10 +32,19 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
 
     void Register(Guid request, IProtocolChannel channel, string? release)
     {
-        channels[request] = channel;
-        releases[request] = release;
-        _ = channel.Closed.ContinueWith(_ => { if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); releases.TryRemove(request, out var _); } }, CancellationToken.None,
-            TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        // One lock for registering and for a close's forgetting (#8649): an old connection's close never takes a reconnect's release or turn.
+        lock (gate)
+        {
+            channels[request] = channel;
+            releases[request] = release;
+        }
+        _ = channel.Closed.ContinueWith(_ =>
+        {
+            lock (gate)
+            {
+                if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); releases.TryRemove(request, out var _); }
+            }
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     // FABLE-TURNS-REVIEW step 1: a keeper's report of its session's turn (KeeperTurnReport), taken only over the connection that keeper
@@ -101,10 +111,13 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         foreach (var (request, _) in channels)
         {
             if (!releases.TryGetValue(request, out var release) || release is null || Fleet.FleetHostBuild.Numeric(release) is not { } version) { unknown++; continue; }
-            if (host is not null && (version < host || version == host && release.Contains('-') && !current.Contains('-'))) { older.Add(request); }
+            if (host is not null && (version < host || version == host && Prerelease(release) && !Prerelease(current))) { older.Add(request); }
         }
         return (older, unknown);
     }
+
+    // A prerelease marker is a hyphen before any build metadata ('+'), which may hold hyphens of its own (#8649).
+    static bool Prerelease(string release) => release.Split('+')[0].Contains('-');
 
     // The launches whose keepers are connected now (an app update suspends these), and ending one by its launch.
     public IReadOnlyList<Guid> Connected() => [.. channels.Where(c => c.Value.IsOpen).Select(c => c.Key)];
