@@ -22,7 +22,7 @@ public sealed class LiteDeliver(
     Action<string> log,
     TimeProvider? clock = null,
     Func<string, Func<bool>>? targetFence = null,
-    Func<string?>? account = null) : ILiteDeliver, ILiteReplayQuery, ILiteAttention
+    Func<string?>? account = null) : ILiteDeliver, ILiteReplayQuery, ILiteAttention, ILiteDoorbell
 {
     public const int MaxChars = 4096;
     public const int MaxPerMinute = TargetTypingRate.MaxPerMinute;
@@ -30,6 +30,7 @@ public sealed class LiteDeliver(
 
     // Audit item 5: the receipt says when this host has stopped lane delivery; typed outcomes and codes are unchanged.
     string? ILiteAttention.Attention => Composition?.DeliveryStopped is { } stop ? LaneDeliveryStop.Text(stop.Reason, stop.Since) : null;
+    string? ILiteDoorbell.DoorbellOff(string session) => Composition?.DoorbellOff(session);
 
     readonly TimeProvider time = clock ?? TimeProvider.System;
     static readonly TimeSpan SettleMargin = TimeSpan.FromMilliseconds(100);

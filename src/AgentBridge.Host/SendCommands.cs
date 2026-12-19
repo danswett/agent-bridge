@@ -120,6 +120,8 @@ public static class SendCommands
                 _ => throw new JsonException(),
             };
             output.WriteLine(JsonSerializer.Serialize(reply with { Outcome = outcome }, ProtocolJson.Options));
+            // #8536: the receiver typed or held it because the target never read its inbox; the exit code is unchanged.
+            if (reply.Doorbell == LiteDoorbell.Unread) { error.WriteLine("send: doorbell off: the target session has never read its inbox, so this went typed (or is held for a probe)"); }
             return exit;
         }
     }

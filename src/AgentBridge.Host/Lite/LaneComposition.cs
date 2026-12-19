@@ -162,6 +162,15 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         }
     }
 
+    // #8536: the doorbell-off code for a session's receipt (LiteDoorbell), or null while it rings, the lane is off or its mailbox is not open.
+    internal string? DoorbellOff(string session)
+    {
+        if (!Enabled()) { return null; }
+        MailboxDelivery? mail;
+        lock (sync) { mail = disposed ? null : mailbox; }
+        return mail?.DoorbellOff(session);
+    }
+
     internal DateTimeOffset? StoppedSince { get { lock (sync) { return laneStopped?.Since; } } }
 
     // Stamps the stop when an admission or journal write raises the doubt, not when health is next read; the first time is kept.

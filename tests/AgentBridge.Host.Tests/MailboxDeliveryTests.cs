@@ -312,6 +312,27 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(3, composer.Typed.Count); Assert.Empty(typed);
     }
 
+    // #8536: the sender's receipt names why a covered session gets no doorbell: its live incarnation never proved a reader.
+    [Theory]
+    [InlineData("unproven", true)]
+    [InlineData("proven", false)]
+    [InlineData("off", false)]
+    [InlineData("notFleetLaunched", false)]
+    [InlineData("noIncarnation", false)]
+    public void DoorbellOff_names_a_covered_unproven_session_and_nothing_else(string state, bool named)
+    {
+        bound = _ => target;
+        switch (state)
+        {
+            case "unproven": doors.Close(target); break;
+            case "off": doors.Close(target); mode = MessageDeliverySettings.Off; break;
+            case "notFleetLaunched": doors.Close(target); mode = MessageDeliverySettings.Fleet; break;
+            case "noIncarnation": doors.Close(target); bound = null; break;
+        }
+        var rig = Open();
+        Assert.Equal(named ? LiteDoorbell.Unread : null, rig.Mail!.DoorbellOff(S));
+    }
+
     [Fact]
     public async Task Owner_words_are_typed_at_once_while_a_probe_holds_agent_mail()
     {

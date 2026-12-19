@@ -13,6 +13,8 @@ public sealed record LiteOutcome(LiteKind Kind, string? Code, string Request, st
     public Guid? ReplyTo { get; init; }
     // e-s: whole seconds until the target's update deadline, only on a send held pending host-updating (inbox-contract §7.2).
     public int? RetryAfter { get; init; }
+    // #8536: LiteDoorbell's code when the receiver says the target gets no doorbell; null otherwise or from an older receiver.
+    public string? Doorbell { get; init; }
 }
 public sealed record LiteSendInput(string Machine, string Session, string Text, long? SentAt = null, string Priority = "normal", string? Reason = null, string? Request = null, string? Topic = null, Guid? ReplyTo = null) // Text max 4096 chars
 {
@@ -43,6 +45,14 @@ internal interface ILiteReplayQuery
 }
 // What a receiver adds to a delivery acknowledgement when its host stopped lane delivery: "lane delivery stopped: <reason> since <t>".
 internal interface ILiteAttention { string? Attention { get; } }
+// #8536: why the target session gets no doorbell (LiteDoorbell.Unread), so a sender learns its message went typed or is held for a probe.
+internal interface ILiteDoorbell { string? DoorbellOff(string session); }
+// The doorbell-off codes a receipt may carry; a sender passes on only these, never free text from a peer.
+public static class LiteDoorbell
+{
+    public const string Unread = "doorbellOff:neverReadInbox";
+    public static bool IsCode(string? code) => code == Unread;
+}
 public interface ILiteDeliver // L5 implements; L4 default stub returns (false, "notReplyTarget")
 {
     Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct);
