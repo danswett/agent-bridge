@@ -425,6 +425,25 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal("claude-opus-5.5", prefs.LaunchChoices![Machine.LocalKey].Agents!["copilot"].Model);
     }
 
+    // ui.md 6.15 rules 3 and 4: checked every time the form is drawn, so a pick that survived an earlier draw and that a
+    // later answer drops falls back with its note too.
+    [Fact]
+    public async Task A_pick_a_later_answer_no_longer_offers_falls_back_with_a_note()
+    {
+        options = options with { Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Model = Pick(launch.Models, "claude-opus-5.5"); });
+        await launch.RefreshAsync();
+        Assert.Equal(("", ""), (launch.WorkspaceNote, launch.ModelNote));
+
+        options = Options() with { Agents = [Options().Agents[0] with { Models = ["gpt-6.1-sol"] }, .. Options().Agents.Skip(1)] };
+        await launch.RefreshAsync();
+        Assert.Equal("plain is no longer offered on Test PC. Using the default.", launch.WorkspaceNote);
+        Assert.Equal("claude-opus-5.5 is no longer offered on Test PC. Using the default.", launch.ModelNote);
+        var s = launch.Settings();
+        Assert.Equal(("bridge", "gpt-6.1-sol"), (s.Workspace, s.Model));
+    }
+
     [Fact]
     public async Task The_role_box_is_hidden_and_not_sent_when_resuming()
     {
@@ -522,6 +541,10 @@ public sealed class LaunchTests : IAsyncLifetime
     [InlineData("model not offered by Test PC: 'gpt-x' for Copilot; it offers a, b", null, "Not launched: Test PC doesn't offer gpt-x.")]
     [InlineData("Unknown effort 'max' for Copilot; it offers low", null, "Not launched: Test PC doesn't offer max.")]
     [InlineData("launching is turned off on this machine", "kill-switch", "Test PC isn't taking launches: launching is turned off on this machine.")]
+    [InlineData("agent launch is off on this machine (agents.launch.enabled), so a launch cannot give the session the agent launch scope", "kill-switch",
+        "Not launched: agent launch is off on this machine (agents.launch.enabled), so a launch cannot give the session the agent launch scope.")]
+    [InlineData("Unknown profile 'Bob's work' - this machine has default", null, "Not launched: Test PC doesn't offer Bob's work.")]
+    [InlineData("profile not offered by Test PC: 'Bob's work'; it offers default", null, "Not launched: Test PC doesn't offer Bob's work.")]
     [InlineData("the prompt names a file", "bad-argument", "Not launched: the prompt names a file.")]
     [InlineData(null, null, "Not launched: Test PC gave no reason. Nothing was started.")]
     public async Task A_refusal_says_what_to_do_next(string? reason, string? code, string expected)
@@ -549,13 +572,29 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_failed_start_names_the_agent_and_a_missing_one_says_it_is_not_installed()
+    public async Task A_refusal_that_arrives_after_the_page_is_left_neither_opens_nor_focuses_anything()
+    {
+        string? focused = null;
+        launch.FocusRequested += f => focused = f;
+        var gate = new TaskCompletionSource();
+        held = async _ => { await gate.Task; return new LaunchResult(LaunchOutcome.Refused, "model not offered by Test PC: 'gpt-x' for Copilot; it offers a"); };
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => Sent().Length > 0, "sent");
+        ui.Post(launch.Closed);
+        gate.SetResult();
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        Assert.Equal((null, false), (focused, launch.MoreOpen));
+    }
+
+    [Fact]
+    public async Task A_failed_start_names_the_agent_and_a_missing_program_says_what_was_not_found()
     {
         outcome = _ => new LaunchResult(LaunchOutcome.Failed, "not found") { Code = "executableNotFound" };
         ui.Post(launch.Launch);
 
         await Wait.UntilAsync(() => launch.State == "failed", "failed");
-        Assert.Matches("^Couldn't start [A-Z][^:]*: it isn't installed where Test PC looks\\.", launch.StatusText);
+        Assert.Matches("^Couldn't start [A-Z][^:]*: Test PC couldn't find a program it needs to start it\\.", launch.StatusText);
     }
 
     [Fact]
