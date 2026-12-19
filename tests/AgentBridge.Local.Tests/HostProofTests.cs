@@ -95,6 +95,18 @@ public sealed class HostProofTests : IDisposable
         Assert.False(InstallStateFile.WriteProof(Path.Combine(root, "gone"), Said()));
     }
 
+    // A timestamp the converter cannot read is a damaged report too.
+    [Theory]
+    [InlineData("\"at\":\"not-a-date\"")]
+    [InlineData("\"at\":null")]
+    [InlineData("\"at\":5")]
+    [InlineData("\"cutSends\":[{\"pid\":7,\"at\":\"not-a-date\"}]")]
+    public void A_report_with_a_timestamp_that_cannot_be_read_is_no_proof(string member)
+    {
+        File.WriteAllText(InstallStateFile.ProofPath(root, "default")!, "{\"pid\":7,\"started\":638700000000000000," + member + "}");
+        Assert.Null(InstallStateFile.ReadProof(root, Seen(pid: 7)));
+    }
+
     [Fact]
     public void The_report_cannot_grow_past_its_bound_or_be_written_outside_the_installation()
     {
@@ -104,12 +116,14 @@ public sealed class HostProofTests : IDisposable
         Assert.False(InstallStateFile.WriteProof(root, Said(unresolved: [new string('x', InstallStateFile.Limit)]) with { Pid = 1 }));
         Assert.Equal(4120, InstallStateFile.ReadProof(root, Seen())!.Pid);
 
-        foreach (var profile in new[] { "", "..", "a/b", "a\\b", "..\\up", "trailing.", new string('p', 65) })
+        foreach (var profile in new[] { "", "..", "a/b", "a\\b", "..\\up", ".", new string('p', 65) })
         {
             Assert.Null(InstallStateFile.ProofPath(root, profile));
             Assert.False(InstallStateFile.WriteProof(root, Said(profile: profile)));
             Assert.Null(InstallStateFile.ReadProof(root, Seen(profile)));
         }
+        // The profile grammar is the one every profile folder has, on every platform.
+        Assert.All(new[] { ".work", "trailing." }, p => Assert.True(InstallStateFile.WriteProof(root, Said(profile: p))));
     }
 
     // A file an earlier host of the profile left (it may well have been serving) is not the running host's proof: the read
@@ -134,7 +148,7 @@ public sealed class HostProofTests : IDisposable
         Assert.Null(InstallStateFile.ReadProof(root, Seen(pid: 0)));
     }
 
-    // A link left where the staging file goes is removed, not written through to wherever it points.
+    // A link left where a staging file once went is never written through to wherever it points.
     [Fact]
     public void A_link_where_the_staging_file_goes_is_not_written_through()
     {
@@ -148,9 +162,17 @@ public sealed class HostProofTests : IDisposable
             Assert.True(InstallStateFile.WriteProof(root, Said()));
             Assert.NotNull(InstallStateFile.ReadProof(root, Seen()));
             Assert.Empty(Directory.EnumerateFileSystemEntries(elsewhere));
-            Assert.False(Path.Exists(staging));
         }
         finally { Directory.Delete(elsewhere, recursive: true); }
+    }
+
+    // Each write stages under a name of its own, so nothing left at a predictable name can stop or redirect it.
+    [Fact]
+    public void Something_left_where_a_staging_file_once_went_does_not_stop_the_write()
+    {
+        Directory.CreateDirectory(Path.Combine(InstallStateFile.ProofPath(root, "default")! + ".tmp", "x"));
+        Assert.True(InstallStateFile.WriteProof(root, Said()));
+        Assert.Single(Directory.GetFiles(root));
     }
 
     [Theory]

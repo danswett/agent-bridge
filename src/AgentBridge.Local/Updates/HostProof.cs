@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 
 namespace AgentBridge.Local.Updates;
 
@@ -41,33 +42,32 @@ public static partial class InstallStateFile
     public static string? FolderOf(string payload) => UpdateOwner.RootOf(payload) is { } root
         ? Path.GetRelativePath(root, Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload))).Replace('\\', '/') : null;
 
-    // Beside the record, one per profile (each profile has its own host). Null for a profile that is not a plain name.
+    // Beside the record, one per profile (each profile has its own host). Null for a name no profile folder may have.
     public static string? ProofPath(string root, string profile) =>
-        profile is { Length: > 0 and <= 64 } && profile.Trim('.', ' ') == profile && profile.IndexOfAny(Path.GetInvalidFileNameChars()) < 0
-            ? Path.Combine(root, $"host-proof.{profile}.json") : null;
+        ProfileFolders.IsValidProfile(profile) ? Path.Combine(root, $"host-proof.{profile}.json") : null;
 
     // The host's write: whole or not at all, and replaced each time, so it holds one start and never grows. False when
     // it was not written; nothing is thrown, because nothing the host does may depend on this file.
     public static bool WriteProof(string root, HostProof proof)
     {
         if (ProofPath(root, proof.Profile) is not { } path) { return false; }
+        // A name of its own, made new: nothing left at a predictable name (a link, say) can redirect the write.
+        var staging = $"{path}.{Guid.NewGuid():N}.tmp";
         try
         {
             if (Linked(path)) { return false; }
             var bytes = JsonSerializer.SerializeToUtf8Bytes(proof, ProtocolJson.Options);
             if (bytes.Length > Limit) { return false; }
-            var staging = path + ".tmp";
-            // A link left where the staging file goes would have the write land somewhere else: it is removed, not written through.
-            if (Linked(staging))
-            {
-                if (Directory.Exists(staging)) { Directory.Delete(staging); }
-                else { File.Delete(staging); }
-            }
-            File.WriteAllBytes(staging, bytes);
+            using (var file = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { file.Write(bytes); }
             File.Move(staging, path, overwrite: true);
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException) { return false; }
+        finally
+        {
+            try { File.Delete(staging); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
     }
 
     // The supervisor's read: what the host it names last said, or null when that cannot be read. Never throws. A file
@@ -87,6 +87,8 @@ public static partial class InstallStateFile
                 CutSends = [.. (read.CutSends ?? []).OfType<CutSend>().Take(HostProof.MostUnresolved)],
             };
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or NotSupportedException or System.Security.SecurityException) { return null; }
+        // A timestamp the converter cannot parse throws Format, Argument or InvalidOperation, not Json.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or FormatException or ArgumentException
+            or InvalidOperationException or NotSupportedException or System.Security.SecurityException) { return null; }
     }
 }
