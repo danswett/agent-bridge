@@ -1758,7 +1758,10 @@ one compiled in that shard. Each of the six steps tolerates its own failure (a w
 cut short by its timeout or a cancel is removed, file by file from the tar's own list, before the build; what they cost in
 time and disk still counts against the job. `CiPlan` fails if another `ci.yml` job could download the artifact: a
 `download-artifact` step with no name, or a name or pattern (`*`, `?`, sets; expressions by the strings they quote) that
-could match either system's, or a `gh run download`. It does not see other ways of calling the artifacts API. Main
+could match either system's (a negated or escaped selector counts as a match), or a `gh run download`, a run naming an artifact's zip
+or `archive_download_url`, a reusable workflow, or a local action outside the two it has checked for artifact access. The
+product job's token reads only contents and actions, and a taker runs `dotnet restore` in place of the build, so packages
+a maker's build put in its own NuGet folder, which the tar does not carry, are there for `--no-build` tests and `publish`. Main
 pushes, dispatches, the daily ring, self-hosted and Arm64 legs never look for one.
 
 #### Cache-key preparation; T2 wiring pending
