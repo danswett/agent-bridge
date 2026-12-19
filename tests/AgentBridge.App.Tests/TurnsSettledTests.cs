@@ -57,4 +57,45 @@ public sealed class TurnsSettledTests : IAsyncLifetime
         await Wait.UntilAsync(() => TestUi.Read(() => main.AllCards.Single(c => c.Id == "idle").Session.UpdatedAt == Make.T0.AddMinutes(3)), "the later update");
         Assert.Equal(1, Volatile.Read(ref settled));
     }
+
+    sealed class FakeTimingsLink : ITimingsLink
+    {
+        public List<TurnTiming> Sent { get; } = [];
+        public TimeSpan TimingsDueIn { get; set; }
+        public Task ReportTimingsAsync(Func<IReadOnlyList<TurnTiming>> drain) { Sent.AddRange(drain()); return Task.CompletedTask; }
+    }
+
+    // A turn that settles while the app is still loading its device key (no relay link yet) is reported when the link is made,
+    // not stranded until another turn settles.
+    [Fact]
+    public void A_turn_settled_before_the_link_is_reported_when_the_link_is_made()
+    {
+        List<TurnTiming> waiting = [new(1200, 1)];
+        var armed = new List<TimeSpan?>();
+        var reports = new TimingReports(() => { var d = waiting.ToArray(); waiting.Clear(); return d; }, () => waiting.Count > 0, armed.Add);
+
+        reports.Report();
+        Assert.Single(waiting);
+
+        var link = new FakeTimingsLink();
+        reports.LinkMade(link);
+        Assert.Equal([new TurnTiming(1200, 1)], link.Sent);
+        Assert.Empty(waiting);
+    }
+
+    // One the gate holds is woken for when it opens, and the wake is dropped once nothing waits.
+    [Fact]
+    public void A_report_the_gate_holds_arms_one_wake_for_when_it_opens()
+    {
+        List<TurnTiming> waiting = [new(900, 1)];
+        var armed = new List<TimeSpan?>();
+        var link = new FakeTimingsLink { TimingsDueIn = TimeSpan.FromSeconds(40) };
+        var reports = new TimingReports(() => [], () => waiting.Count > 0, armed.Add);
+        reports.LinkMade(link);
+        Assert.Equal(TimeSpan.FromSeconds(40), armed[^1]);
+
+        waiting.Clear();
+        reports.Report();
+        Assert.Null(armed[^1]);
+    }
 }
