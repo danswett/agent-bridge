@@ -121,6 +121,19 @@ public partial class ClaudeAndCodexPlannerTests
         var box = ClaudeComposer.Find([rule, ">\u00A0" + lines[0], .. lines.Skip(1).Select(line => "  " + line), rule])!;
         Assert.Equal(exact, box.HoldsExactly(AgentKind.Claude, words));
     }
+    // #8742 review: Codex's continuation rows were read trimmed, so a person's newline and space inside an owned word read
+    // back as a wrap and the Clear keys would erase that edit. With no proven Codex wrap geometry, a take-back is held to a
+    // box whose words fill one row; a box spanning more rows is never claimed as only the host's.
+    [Theory]
+    [InlineData(new[] { "› journal envelope q1" }, true)]
+    [InlineData(new[] { "› journal enve", "  lope q1" }, false)]
+    [InlineData(new[] { "› journal enve", "   lope q1" }, false)]
+    [InlineData(new[] { "› journal", "  envelope q1" }, false)]
+    public void A_Codex_take_back_claims_only_a_one_row_box(string[] box, bool claimed)
+    {
+        var found = CodexComposer.Find(["• Done.", "", .. box, "", "  GPT-6.1-Sol default · ~\\repo · Fix it", ""])!;
+        Assert.Equal(claimed, found.BeginsExactly(AgentKind.Codex, "journal envelope q1 words", 19));
+    }
 
     [Theory]
     [InlineData("────── name ─")] // six line characters lead, not seven
