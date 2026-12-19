@@ -42,7 +42,7 @@ public static class SupervisorStart
         return "supervisor: started";
     }
 
-    // Whether this user's supervisor task for the root is registered as Ensure registers it: an enabled sign-in trigger
+    // Whether this user's supervisor task for the root is registered as Ensure registers it: an enabled task, an enabled sign-in trigger
     // and the root's launcher running supervise. Until it is, no profile's own task loses its trigger (S3c), so a
     // sign-in always starts the hosts one way or the other.
     [System.Runtime.Versioning.SupportedOSPlatform("windows")]
@@ -59,7 +59,9 @@ public static class SupervisorStart
             if (tasks.Xml(TaskName(root, userSid)) is not { } xml) { return false; }
             XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
             var task = XDocument.Parse(xml);
-            var signIn = task.Descendants(ns + "LogonTrigger").Any(t => (string?)t.Element(ns + "Enabled") != "false");
+            // A task disabled as a whole never runs, whatever its trigger says: both must be enabled.
+            var taskEnabled = (string?)task.Root?.Element(ns + "Settings")?.Element(ns + "Enabled") != "false";
+            var signIn = taskEnabled && task.Descendants(ns + "LogonTrigger").Any(t => (string?)t.Element(ns + "Enabled") != "false");
             var exec = task.Descendants(ns + "Exec").FirstOrDefault();
             var command = ((string?)exec?.Element(ns + "Command"))?.Trim().Trim('"');
             var launcher = Path.Combine(root, SupervisorContract.Launcher);

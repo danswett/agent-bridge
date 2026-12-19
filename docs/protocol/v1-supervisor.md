@@ -76,7 +76,7 @@ Cutting over (S3c). Once `update-owner.json` names the supervisor, three things 
   only the supervisor's own logon task starts hosts at sign-in. The task itself stays, with its
   actions, for the supervisor to run. Enabling start at sign-in registers the task without a
   trigger. Both happen only once the supervisor's own logon task is verified registered (an
-  enabled sign-in trigger running the root's launcher with `supervise`); until then every
+  enabled task with an enabled sign-in trigger, running the root's launcher with `supervise`); until then every
   profile's task keeps its trigger, so a failed registration never loses start at sign-in.
 - A slot's `hostw` launcher no longer ties its host to its kill-on-close job. Ending a launcher, or
   replacing the supervisor, never ends a host. An untied host checks for the person's Stop itself

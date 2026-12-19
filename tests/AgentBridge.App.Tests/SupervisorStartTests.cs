@@ -1,6 +1,7 @@
 using AgentBridge.App.Core;
 using AgentBridge.Local.Supervisor;
 using AgentBridge.Local.Updates;
+using System.Xml.Linq;
 using Xunit;
 
 public sealed class SupervisorStartTests : IDisposable
@@ -72,9 +73,20 @@ public sealed class SupervisorStartTests : IDisposable
 
         var name = SupervisorStart.TaskName(root, "S-1-5-21-1");
         var xml = tasks.Registered[name];
+        // The task and its sign-in trigger are disabled one at a time: either alone means no start at sign-in.
+        string DisableOnly(string parent)
+        {
+            var doc = XDocument.Parse(xml);
+            var enabled = doc.Descendants().Single(e => e.Name.LocalName == "Enabled" && e.Parent!.Name.LocalName == parent);
+            enabled.Value = "false";
+            return doc.ToString();
+        }
+        tasks.Registered[name] = XDocument.Parse(xml).ToString();
+        Assert.True(Verified());
         foreach (var broken in new[]
         {
-            xml.Replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>", StringComparison.Ordinal),
+            DisableOnly("LogonTrigger"),
+            DisableOnly("Settings"),
             xml.Replace("LogonTrigger", "BootTrigger", StringComparison.Ordinal),
             xml.Replace("<Arguments>supervise</Arguments>", "<Arguments>serve</Arguments>", StringComparison.Ordinal),
             xml.Replace(SupervisorContract.Launcher, "other.exe", StringComparison.Ordinal),
