@@ -158,7 +158,7 @@ public sealed class AgentLiteSender(
         if (relayed)
         {
             var (staged, refused) = await StageAsync(caller, input, request, peerId, account, Open, ct).ConfigureAwait(false);
-            return staged is null ? refused! : await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter, staged).ConfigureAwait(false);
+            return staged is null ? refused! : await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter, staged).ConfigureAwait(false) with { Files = staged };
         }
         // Put in the store under the principal the receiver names this sender by, so only this agent's message can claim them.
         var store = Files!.Invoke() ?? throw new InvalidOperationException();
@@ -177,7 +177,7 @@ public sealed class AgentLiteSender(
         catch { LiteAttachments.Discard(store, peer, files); throw; }
         // Kept only where the receiver may have taken them: one it claimed is its own, and Discard leaves it.
         if (sent.Kind is not (LiteKind.Delivered or LiteKind.Queued or LiteKind.Unconfirmed)) { LiteAttachments.Discard(store, peer, files); }
-        return sent;
+        return sent with { Files = files };
     }
 
     // S2: seals each file into the relay's blob store for the target host, then asks that host (LiteAttachments.Op, on its own channel) to
