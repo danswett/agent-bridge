@@ -23,11 +23,15 @@ internal sealed record UpdateLabResult(string Verdict, IReadOnlyList<string> Rea
     int Samples, long LongestSpacingMs)
 {
     public IReadOnlyList<string> Kinds { get; init; } = [];
+    // Set when the probe stalled and the run is a fail all the same: what the stall hid is not in Reasons.
+    public string? Stalled { get; init; }
 }
 
 // The lab's three verdicts (#8399):
 //   invalid  the harness or the runner failed before the candidate was exercised, or the probe's
 //            readings cannot carry a judgement. The candidate was not judged: "lab not run".
+//            A probe that stalled never hides a fail: what the harness read, and every gap whose
+//            own readings were not interrupted, is judged as it is, and the stall is said beside it.
 //   fail     the candidate was offered and the product did not do what the owner's rules ask
 //            (#8397): it never reached the version, came back on another one, was away longer
 //            than the limit, or was not healthy or removable afterwards.
@@ -60,12 +64,22 @@ internal static class UpdateLabVerdict
         var host = UpdateLabIntervals.Gaps(samples, UpdateLabIntervals.HostAway, UpdateLabIntervals.HostServing);
         var window = UpdateLabIntervals.Gaps(samples, UpdateLabIntervals.WindowGone, s => s.Window);
         List<string> failed = [], kinds = [];
+        // For each failure, whether a stalled probe could have made it up: only a gap it stalled inside.
+        List<bool> sure = [];
+        // A gap is measured from the good reading before it to the good reading after it. One the
+        // probe stalled inside may have ended unseen, so its length proves nothing.
+        bool Unbroken(UpdateLabGap gap)
+        {
+            for (var s = 1; s < samples.Count; s++)
+                if (samples[s].T - samples[s - 1].T > stallMs && samples[s - 1].T >= gap.StartMs && samples[s].T <= gap.EndMs) return false;
+            return true;
+        }
         List<UpdateLabUpdateResult> updates = [];
         for (var i = 0; i < run.Updates.Count; i++)
         {
             var update = run.Updates[i];
             var offer = Offer(update)!;
-            void Failed(string kind, string what) { kinds.Add($"{update.Name}:{kind}"); failed.Add($"{update.Name}: {what}"); }
+            void Failed(string kind, string what, bool proved = true) { kinds.Add($"{update.Name}:{kind}"); failed.Add($"{update.Name}: {what}"); sure.Add(proved); }
             bool On(string version) => (!offer.App || update.AppAfter == version) && update.HostAfter == version;
             var read = offer.App ? $"app {Or(update.AppAfter)}, host {Or(update.HostAfter)}" : $"host {Or(update.HostAfter)}, the app being closed";
             // A gap belongs to every update it overlaps: one still open at an offer is not lost between them.
@@ -82,15 +96,26 @@ internal static class UpdateLabVerdict
             if (stay) { if (!On(update.From)) Failed("moved", $"ended on {read}, not on {Or(update.From)} where it was before the offer"); }
             else if (!reached) Failed("never-reached", $"never reached {update.Target} within {update.WaitSeconds} s (last read: {read})");
             else if (!On(update.Target)) Failed("settled-elsewhere", $"settled on {read}, not {update.Target}");
-            if (offer.Timed && away > limitMs) Failed("host-away", $"the host was away {away} ms (limit {limitMs} ms)");
-            if (offer.Timed && offer.Window && gone > limitMs) Failed("window-gone", $"the app window was gone {gone} ms (limit {limitMs} ms)");
+            bool Proved(string kind) => mine.Any(g => g.Kind == kind && g.LengthMs > limitMs && Unbroken(g));
+            if (offer.Timed && away > limitMs) Failed("host-away", $"the host was away {away} ms (limit {limitMs} ms)", Proved(UpdateLabIntervals.HostAway));
+            if (offer.Timed && offer.Window && gone > limitMs) Failed("window-gone", $"the app window was gone {gone} ms (limit {limitMs} ms)", Proved(UpdateLabIntervals.WindowGone));
             // Still away at the end is never right, timed or not; a window that is not there by the case's own staging is not judged.
             string[] open = [.. mine.Where(g => g.Open && (offer.Window || g.Kind != UpdateLabIntervals.WindowGone)).Select(g => g.Kind)];
             if (open.Length > 0) Failed("still-away", $"{string.Join(" and ", open)} had not ended when the readings stopped");
         }
-        // A probe that stalled measured too little to judge by: what it did see is still reported, as numbers and not as a verdict.
-        if (spacing > stallMs) return new(Invalid, [$"the outside probe went {spacing} ms without a reading (at most {stallMs} ms)"], updates, samples.Count, spacing);
-        foreach (var p in run.After.Where(p => p.Outcome != "pass")) { kinds.Add($"after:{p.Name}"); failed.Add($"after: {p.Name} {Said(p)}"); }
+        foreach (var p in run.After.Where(p => p.Outcome != "pass")) { kinds.Add($"after:{p.Name}"); failed.Add($"after: {p.Name} {Said(p)}"); sure.Add(true); }
+        if (spacing > stallMs)
+        {
+            // A probe that stalled measured too little to pass anything, but a product's fail is never
+            // hidden as "lab not run": what the harness itself read (a version never reached, a
+            // failed uninstall), a host or window still away at the last reading, and a gap over the
+            // limit with no stall inside it are fails whatever the stall hid. Only with none of
+            // those is the run undecided, and invalid; what it did see is still reported as numbers.
+            var stall = $"the outside probe went {spacing} ms without a reading (at most {stallMs} ms)";
+            int[] kept = [.. Enumerable.Range(0, failed.Count).Where(i => sure[i])];
+            if (kept.Length == 0) return new(Invalid, [stall], updates, samples.Count, spacing);
+            return new(Fail, [.. kept.Select(i => failed[i])], updates, samples.Count, spacing) { Kinds = [.. kept.Select(i => kinds[i])], Stalled = stall };
+        }
         return new(failed.Count > 0 ? Fail : Pass, failed, updates, samples.Count, spacing) { Kinds = kinds };
     }
 

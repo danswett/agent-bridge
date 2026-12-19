@@ -23,11 +23,16 @@ public sealed class UpdateLabWorkflowTests
     static string Run(YamlMappingNode step) => step.Children.TryGetValue("run", out var run) ? run.ToString() : "";
     static YamlMappingNode Stage(string stage) => Assert.Single(Steps, s => Run(s).Contains($"update-lab.ps1 -Stage {stage} ", StringComparison.Ordinal));
 
-    // GitHub's == on strings: no case, and a variable that is not set is the empty string.
-    static bool Holds(Expr expression, string? variable) => expression switch
+    const string Main = "refs/heads/main";
+
+    // GitHub's == on strings: no case, and a variable that is not set is the empty string. The
+    // only other thing a condition may read is the ref the workflow itself was dispatched from.
+    static bool Holds(Expr expression, string? variable, string dispatchedFrom = Main) => expression switch
     {
-        Expr.Or or => or.Arms.Any(arm => Holds(arm, variable)),
-        Expr.And and => and.Arms.All(arm => Holds(arm, variable)),
+        Expr.Or or => or.Arms.Any(arm => Holds(arm, variable, dispatchedFrom)),
+        Expr.And and => and.Arms.All(arm => Holds(arm, variable, dispatchedFrom)),
+        Expr.Compare { Left: Expr.Path { Text: "github.ref" }, Op: "==" or "!=", Right: Expr.Literal { Value: string value } } compare =>
+            string.Equals(dispatchedFrom, value, StringComparison.OrdinalIgnoreCase) == (compare.Op == "=="),
         // The retry also runs after a first attempt whose job failed; a cancelled run is not judged here.
         Expr.Not { Operand: Expr.Call { Name: "cancelled", Args.Length: 0 } } => true,
         Expr.Compare { Left: Expr.Path { Text: "vars.AB_UPDATE_LAB" }, Op: "==", Right: Expr.Literal { Value: string value } } =>
@@ -45,12 +50,42 @@ public sealed class UpdateLabWorkflowTests
     [InlineData("gate", true)]
     public void Neither_job_does_anything_unless_the_repository_variable_says_record_or_gate(string? variable, bool runs)
     {
-        Assert.Equal(["lab", "retry"], ((YamlMappingNode)Workflow()["jobs"]).Children.Keys.Select(k => k.ToString()));
+        Assert.Equal(["lab", "retry", "not-main"], ((YamlMappingNode)Workflow()["jobs"]).Children.Keys.Select(k => k.ToString()));
         Assert.Equal(runs, Holds(Expr.Parse(Job["if"].ToString()), variable));
-        Assert.Equal("${{ !cancelled() && (vars.AB_UPDATE_LAB == 'record' || vars.AB_UPDATE_LAB == 'gate') }}", Named("retry")["if"].ToString());
+        Assert.Equal("${{ !cancelled() && (vars.AB_UPDATE_LAB == 'record' || (vars.AB_UPDATE_LAB == 'gate' && github.ref == 'refs/heads/main')) }}", Named("retry")["if"].ToString());
         Assert.Equal(runs, Holds(Expr.Parse(Named("retry")["if"].ToString()[3..^2]), variable));
+        Assert.False(Holds(Expr.Parse(Named("not-main")["if"].ToString()), variable));
         Assert.All(new[] { Job, Named("retry") }, job => Assert.Equal("${{ vars.AB_UPDATE_LAB }}", ((YamlMappingNode)job["env"])["LAB_MODE"].ToString()));
         Assert.EndsWith(" -Mode $env:LAB_MODE", Run(Stage("run")), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("gate", "refs/heads/main", true)]
+    [InlineData("gate", "refs/heads/updates/lab-stage2", false)]
+    [InlineData("gate", "refs/heads/main-2", false)]
+    [InlineData("gate", "refs/tags/main", false)]
+    [InlineData("gate", "refs/pull/1/merge", false)]
+    [InlineData("gate", "", false)]
+    [InlineData("record", "refs/heads/main", true)]
+    [InlineData("record", "refs/heads/updates/lab-stage2", true)]
+    [InlineData("off", "refs/heads/updates/lab-stage2", false)]
+    [InlineData(null, "refs/heads/main", false)]
+    public void Under_gate_the_lab_judges_only_from_the_workflows_own_ref_main_which_the_candidate_ref_input_cannot_change(string? variable, string dispatchedFrom, bool runs)
+    {
+        // Both attempts, by the ref the WORKFLOW was dispatched from: that is the ref whose lab code judges, and the one the merge rule sees.
+        Assert.Equal(runs, Holds(Expr.Parse(Job["if"].ToString()), variable, dispatchedFrom));
+        Assert.Equal(runs, Holds(Expr.Parse(Named("retry")["if"].ToString()[3..^2]), variable, dispatchedFrom));
+        // A gate dispatch that runs nothing says why: exactly when the lab is refused for its ref, and never beside a lab that runs.
+        var refused = Named("not-main");
+        Assert.Equal(variable == "gate" && !runs, Holds(Expr.Parse(refused["if"].ToString()), variable, dispatchedFrom));
+        // No condition reads an input, so the candidate's ref (inputs.ref) cannot stand in for the workflow's.
+        Assert.All(new[] { Job, Named("retry"), refused }, job => Assert.DoesNotContain("inputs", job["if"].ToString(), StringComparison.Ordinal));
+        Assert.DoesNotMatch(@"github\.(head_ref|base_ref|ref_name|event)|inputs\.ref\s*[=!]=", Regex.Replace(Text, @"(?m)^\s*#.*$", ""));
+        // The refusal holds nothing and runs nothing of the repository's: no rights, no checkout, no expression in its script.
+        Assert.Empty(((YamlMappingNode)refused["permissions"]).Children);
+        var step = (YamlMappingNode)Assert.Single(((YamlSequenceNode)refused["steps"]).Children);
+        Assert.Equal(["name", "shell", "run"], step.Children.Keys.Select(k => k.ToString()));
+        Assert.Matches(@"\Aecho 'Update lab not run\. Under gate it judges only when dispatched from main[^'$`\\]*' >> ""\$GITHUB_STEP_SUMMARY""\z", step["run"].ToString());
     }
 
     [Fact]

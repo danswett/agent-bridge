@@ -96,6 +96,20 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
     [InlineData("{", "", "the harness left no run record that can be read")]
     [InlineData("""{"setup":[],"updates":[]}""", "", "the harness left no run record that can be read")]
     [InlineData("null", "", "the harness left no run record that can be read")]
+    // JSON that says null where the record has a list or a text is no record either, and never an exception.
+    [InlineData("""{"setup":null,"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":null,"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[],"after":null}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[null],"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[null],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[{"name":null,"outcome":"fail"}],"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[{"name":"install","outcome":null}],"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[],"after":[{"name":"uninstall","outcome":"fail","detail":null}]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":null,"target":"0.1.2","offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":"","hostAfter":""}],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":"n","target":null,"offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":"","hostAfter":""}],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":"n","target":"0.1.2","offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":null,"hostAfter":""}],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":"n","target":"0.1.2","offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":"","hostAfter":null}],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":"n","target":"0.1.2","offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":"","hostAfter":"","from":null}],"after":[]}""", "", "the harness left no run record that can be read")]
     [InlineData("", null, "the outside probe recorded nothing")]
     [InlineData("", "{\n{\n", "line 1 of the probe's readings is not a reading")]
     [InlineData("", """{"t":5,"utc":"2026-12-18T09:00:00Z","hostProcess":true,"hostPipe":true,"window":true}""" + "\n"
@@ -151,6 +165,21 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         // An offer the case does not make is the harness's mistake: not run, and run again.
         var (other, _, otherResult) = Verdict("gate", Run, Readings("...hh....."), "--case", "bad-release");
         Assert.Equal((0, "invalid", "invalid", false), (other, otherResult.GetProperty("verdict").GetString(), otherResult.GetProperty("standing").GetString(), otherResult.GetProperty("final").GetBoolean()));
+    }
+
+    [Fact]
+    public void A_fail_the_probes_stall_could_not_have_made_is_a_fail_with_the_stall_said_beside_it()
+    {
+        var never = Run.Replace("\"reachedUtc\":\"2026-12-18T09:00:00.7000000Z\"", "\"reachedUtc\":null", StringComparison.Ordinal).Replace("\"appAfter\":\"0.1.2\"", "\"appAfter\":\"0.1.1\"", StringComparison.Ordinal);
+        var readings = string.Join('\n', new[] { 0, 100, 2600 }.Select(t => UpdateLabProbe.Line(new(t, Start.AddMilliseconds(t), true, true, true))));
+        var (exit, summary, result) = Verdict("gate", never, readings);
+        Assert.Equal((1, "fail", "fail", true, "the outside probe went 2500 ms without a reading (at most 2000 ms)"), (exit, result.GetProperty("verdict").GetString(),
+            result.GetProperty("standing").GetString(), result.GetProperty("final").GetBoolean(), result.GetProperty("stalled").GetString()));
+        Assert.Contains("\n- n: never reached 0.1.2 within 1200 s (last read: app 0.1.1, host 0.1.2)\n\nAlso: the outside probe went 2500 ms without a reading (at most 2000 ms). What it could not see is not judged; the failures above did not depend on it.\n", summary, StringComparison.Ordinal);
+        // The same stall over a run with nothing else wrong is still "lab not run", and run again.
+        var (again, _, undecided) = Verdict("gate", Run, readings);
+        Assert.Equal((0, "invalid", false, JsonValueKind.Undefined), (again, undecided.GetProperty("verdict").GetString(), undecided.GetProperty("final").GetBoolean(),
+            undecided.TryGetProperty("stalled", out var none) ? none.ValueKind : JsonValueKind.Undefined));
     }
 
     [Fact]

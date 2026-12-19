@@ -887,10 +887,11 @@ suites:
     # more on a fresh runner (the retry job); invalid twice is a warning, never a fail. The case
     # input adds eight fault cases staged from outside the product; a case that fails only as
     # today's product is expected to is a known gap (tools/AgentBridge.Quality/UpdateLabCases.cs).
+    # Under gate it runs only when dispatched from main; from another ref, not-main says so.
     platforms: [win-x64, win-arm64]
     runner: hosted
     command: gh workflow run update-lab.yml --ref main [-f ref=<candidate>] [-f case=<case or all>]
-    where: update-lab.yml lab, retry
+    where: update-lab.yml lab, retry, not-main
     status: partial
 
   # ---------------------------------------------------------------- integration

@@ -52,7 +52,7 @@ internal static class UpdateLabVerdictCommand
         File.WriteAllText(options["out"], JsonSerializer.Serialize(new
         {
             schemaVersion = 1, verdict = result.Verdict, standing, headline, mode, attempt, final, limitMs = limit, reasons = result.Reasons,
-            kinds = result.Kinds, @case = @case?.Name, today = @case?.Today, target = @case?.Target, knownGaps = @case?.KnownGaps,
+            kinds = result.Kinds, stalled = result.Stalled, @case = @case?.Name, today = @case?.Today, target = @case?.Target, knownGaps = @case?.KnownGaps,
             samples = result.Samples, longestSpacingMs = result.LongestSpacingMs, updates = result.Updates, run = record,
         }, new JsonSerializerOptions(UpdateLabProbe.Json) { WriteIndented = true }));
         var summary = Summary(result, headline, limit, record, @case) + (final ? attempt > 1 ? "This is the retry on a fresh runner: its verdict is the final one.\n" : ""
@@ -74,6 +74,8 @@ internal static class UpdateLabVerdictCommand
             var text = File.ReadAllText(runFile);
             using (var document = JsonDocument.Parse(text)) record = document.RootElement.Clone();
             run = JsonSerializer.Deserialize<UpdateLabRun>(text, UpdateLabProbe.Json) ?? throw new JsonException();
+            // JSON may say null where the record has a list or a text: such a record is as unreadable as a torn one.
+            if (!Whole(run)) throw new JsonException();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -90,6 +92,13 @@ internal static class UpdateLabVerdictCommand
         {
             return new(UpdateLabVerdict.Invalid, ["the outside probe's readings cannot be read"], [], 0, 0);
         }
+    }
+
+    static bool Whole(UpdateLabRun run)
+    {
+        static bool Phases(IReadOnlyList<UpdateLabPhase>? phases) => phases is not null && phases.All(p => p is { Name: not null, Outcome: not null, Detail: not null });
+        return Phases(run.Setup) && Phases(run.After) && run.Updates is not null
+            && run.Updates.All(u => u is { Name: not null, Target: not null, AppAfter: not null, HostAfter: not null, From: not null });
     }
 
     internal static string Summary(UpdateLabResult result, string headline, long limit, JsonElement? record, UpdateLabCase? @case = null)
@@ -120,6 +129,7 @@ internal static class UpdateLabVerdictCommand
             var known = @case is null || i >= result.Kinds.Count ? "" : @case.KnownGaps.Contains(result.Kinds[i]) ? " (known gap)" : " (NOT expected)";
             text.Append(CultureInfo.InvariantCulture, $"- {result.Reasons[i]}{known}\n");
         }
+        if (result.Stalled is { } stalled) text.Append(CultureInfo.InvariantCulture, $"\nAlso: {stalled}. What it could not see is not judged; the failures above did not depend on it.\n");
         if (@case is not null && UpdateLabCases.Unseen(@case, result) is { Count: > 0 } unseen)
             text.Append(CultureInfo.InvariantCulture, $"\nKnown gaps this run did not show (closed, or not reached): {string.Join(", ", unseen)}.\n");
         text.Append(CultureInfo.InvariantCulture, $"\n{result.Samples} readings by the outside probe, at most {result.LongestSpacingMs} ms apart; the limit judged is {Ms(limit)} for the host and for the window, each on its own.\n");
