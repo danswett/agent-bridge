@@ -1068,7 +1068,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         link.Endpoints[LaptopId] = laptopHost.Endpoint;
         local = localHost.Connect(ui);
         await Wait.UntilAsync(() => local.State == LinkState.Connected, "this machine's host");
-        main = new MainViewModel(Build(Machine.LocalKey, local), new UsageViewModel());
+        main = new MainViewModel(Build(Machine.LocalKey, local), new UsageViewModel()) { Time = clock };
         fleet = new Fleet(link, main, ui, h => Build(h.Id, new HostConnection(ct => link.OpenAsync(h.Id, ct), ui) { RetryDelay = TimeSpan.FromMilliseconds(100) }, remoteUi), clock);
         link.Set(FleetState.Connected, ("remote-id", "Build server"));
     }
@@ -1290,6 +1290,25 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.ShowSourcesIncomplete, "the laptop named as missing");
         Assert.Equal("Sessions on Laptop are not listed: it did not answer. Reload choices to try again.", launch.SourcesIncompleteText);
         Assert.Equal($"@{LaptopId}/{Brought}", launch.Resume!.Value);
+    }
+
+    // Eng R7b, #7708: a machine that does not answer in time counts as one that failed, so the page says so rather than waiting on it.
+    [Fact]
+    public async Task A_machine_that_does_not_answer_by_the_deadline_is_named_as_missing()
+    {
+        var hold = Hold();
+        await LaptopOnlineAsync();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => laptopHost.Sent(LaunchProtocol.Options).Count > 0, "the laptop asked");
+        Assert.False(launch.ShowSourcesIncomplete);
+
+        clock.Advance(LaunchViewModel.SourcesDeadline);
+
+        await Wait.UntilAsync(() => launch.ShowSourcesIncomplete, "the laptop named as missing");
+        Assert.Equal("Sessions on Laptop are not listed: it did not answer. Reload choices to try again.", launch.SourcesIncompleteText);
+        hold.SetResult();
     }
 
     [Fact]

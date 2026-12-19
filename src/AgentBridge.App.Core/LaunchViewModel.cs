@@ -40,6 +40,9 @@ public sealed partial class LaunchViewModel : Observable
     // launch.options can take a minute on a slow machine: Agency's profiles are two commands of up
     // to 20 s each, and listing resumable sessions another 20 s.
     static readonly TimeSpan OptionsTimeout = TimeSpan.FromSeconds(90);
+    // How long a machine has to answer for the sessions it hands on when what its link holds is not fresh: past it, it counts as
+    // one that did not answer (SourcesIncompleteText), on the page's clock (MainViewModel.Time; Eng R7b, #7708).
+    public static readonly TimeSpan SourcesDeadline = TimeSpan.FromSeconds(15);
 
     readonly MainViewModel main;
     readonly IUiDispatcher ui;
@@ -567,7 +570,7 @@ public sealed partial class LaunchViewModel : Observable
                 from = SourcesFor(f, m);
                 takes.SetResult(TakesTransfers(m));
             });
-            if (await takes.Task) { got = await Transfers.FromCachesAsync(from, OptionsTimeout); }
+            if (await takes.Task) { got = await Transfers.FromCachesAsync(from, SourcesDeadline, main.Time); }
         }
         ui.Post(() =>
         {

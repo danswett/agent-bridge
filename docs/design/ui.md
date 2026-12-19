@@ -3809,7 +3809,7 @@ only, the same fields and rules; the native form is that track's decision.
      the sessions another of the account's machines can bring over (`transfer`,
      [v1-transfer.md](../protocol/v1-transfer.md)), newest first, each "Title · on Machine", as
      **Today**; `resumableIncomplete` is one quiet line, "Some sessions are not shown yet", with
-     Reload. A machine whose read failed is one quiet line, "Sessions on Laptop are not listed: it
+     Reload. A machine whose read failed, or that did not answer within 15 s, is one quiet line, "Sessions on Laptop are not listed: it
      did not answer. Reload choices to try again."; one still being asked says nothing, and a
      session picked on it stays picked until it answers (#7708).
    - **With a session picked to resume**, Workspace reads that session's folder and cannot be

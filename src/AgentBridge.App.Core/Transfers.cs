@@ -85,9 +85,9 @@ public static class Transfers
     }
 
     // What each machine (by its host id) hands on, from the launch.options its own connection holds (LaunchOptionsCache, #7708): read
-    // over that connection only when what it holds is not fresh, all at once, never over a channel of its own. One that does not serve
+    // over that connection only when what it holds is not fresh, all at once, never over a channel of its own; one not answering by the deadline (on that clock) counts as failed. One that does not serve
     // (no sessions.transfer.serve) offers nothing; its key is the one its link's handshake proved, which signing checks (SignTransfer).
-    public static async Task<TransferSources> FromCachesAsync(IReadOnlyList<(string HostId, Machine Machine)> machines, TimeSpan timeout)
+    public static async Task<TransferSources> FromCachesAsync(IReadOnlyList<(string HostId, Machine Machine)> machines, TimeSpan deadline, TimeProvider time)
     {
         var missing = new List<(string, string, bool)>();
         var found = await Task.WhenAll(machines.Select(async p =>
@@ -106,7 +106,7 @@ public static class Transfers
                 try
                 {
                     var asked = cache.Generation;
-                    options = await h.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: timeout);
+                    options = await h.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: deadline).WaitAsync(deadline, time);
                     cache.Offer(options, asked);
                 }
                 catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException)
