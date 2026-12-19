@@ -576,6 +576,9 @@ public sealed partial class MainViewModel : Observable
     // device or another, takes its usage readings with it (#50, #172).
     internal void Forgotten(string machineId) => Usage.Forget(machineId);
 
+    // A reply's turn settled with this update and waits to be reported (TurnClock, #7700).
+    public event Action? TurnsSettled;
+
     void OnUpsert(Machine m, Session s)
     {
         Order.Observe(m.Key, s, snapshot: !m.Host.Sessions.Complete);
@@ -622,6 +625,7 @@ public sealed partial class MainViewModel : Observable
             SyncNeedsYou();
         }
         finally { askedNow = null; }
+        if (card.Reply?.Turns.Pending == true) { TurnsSettled?.Invoke(); }
         Raise(nameof(Empty));
         if (pendingOpens.Contains((m.Key, s.Id)) || launchOpens.Contains((m.Key, s.Id))) { Open(m.Key, s.Id); }
         if (m.Host.Sessions.Complete) { RestoreSelection(m); }

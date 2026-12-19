@@ -10,12 +10,16 @@ public sealed class AppTimings(HttpClient? http = null, TimeProvider? time = nul
     long? last;
     volatile bool busy;
 
-    // Called on the UI tick: a failure drops this batch, never delays or retries a reply.
+    // How long until the once-a-minute gate opens again; zero when a post may go now.
+    public TimeSpan DueIn => last is { } from && clock.GetElapsedTime(from) is var gone && gone < Gate ? Gate - gone : TimeSpan.Zero;
+    static readonly TimeSpan Gate = TimeSpan.FromMinutes(1);
+
+    // Called when turns settle: a failure drops this batch, never delays or retries a reply.
     public async Task PostAsync(Uri? relay, string? token, Func<IReadOnlyList<TurnTiming>> drain, CancellationToken ct = default)
     {
         if (relay is null || token is null) { drain(); return; }
         var now = clock.GetTimestamp();
-        if (busy || (last is { } from && clock.GetElapsedTime(from, now) < TimeSpan.FromMinutes(1))) { return; }
+        if (busy || (last is { } from && clock.GetElapsedTime(from, now) < Gate)) { return; }
         var samples = drain().Take(50).Select(s => new { app = TurnClock.App, route = "send-to-settled", ms = Math.Clamp(s.Ms, 0, 600000), at = s.At }).ToList();
         var body = JsonSerializer.SerializeToUtf8Bytes(new { samples });
         while (body.Length > 4096) { samples.RemoveAt(samples.Count - 1); body = JsonSerializer.SerializeToUtf8Bytes(new { samples }); }

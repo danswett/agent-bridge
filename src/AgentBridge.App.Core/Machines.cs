@@ -586,6 +586,8 @@ public sealed class RelayFleetLink : IFleetLink
         return timings.PostAsync(c?.Relay.Relay, c?.Token, drain, stop.Token);
     }
 
+    public TimeSpan TimingsDueIn => timings.DueIn;
+
     public IReadOnlyList<FleetHost> Hosts => current is { } c ? HostsOf(c, c.Relay.Presence) : [];
 
     static IReadOnlyList<FleetHost> HostsOf(Current c, IReadOnlyList<PresenceEntry> presence) =>

@@ -366,11 +366,22 @@ public partial class App : Application
         {
             main.Tick();
             window.TryShowRecovery();
-            if (link is RelayFleetLink relay)
-            {
-                _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
-            }
         });
+        // Timing reports go as turns settle; one held by the relay's once-a-minute gate wakes the app when it opens.
+        var timingsDue = new DispatcherTimer();
+        void ReportTimings()
+        {
+            timingsDue.Stop();
+            if (link is not RelayFleetLink relay) { return; }
+            _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
+            if (main.AllCards.Any(c => c.Reply?.Turns.Pending == true))
+            {
+                timingsDue.Interval = relay.TimingsDueIn + TimeSpan.FromMilliseconds(50);
+                timingsDue.Start();
+            }
+        }
+        timingsDue.Tick += UiCallbacks.TimerTicks((_, _) => ReportTimings());
+        main.TurnsSettled += ReportTimings;
         timer.Start();
 
         // A toast click: open its session, or answer it without opening anything.
