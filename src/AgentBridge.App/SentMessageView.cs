@@ -28,6 +28,9 @@ public sealed partial class SentMessageView : StackPanel
     StackPanel? attachments;
     readonly List<UIElement> decoded = [];
     bool drawnImages = true;
+    // Boxes drawn while the host could not be asked (#8392), asked once it can; waited for only while loaded.
+    Action? askLater;
+    IDisposable? hostWait;
 
     [GeneratedRegex(@"^@((?:[a-z]:[\\/]|/|\\\\)[^\s]*[\\/]attachments[\\/][0-9a-f]{32}-([0-9a-z._-]+))$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Reference();
@@ -47,8 +50,16 @@ public sealed partial class SentMessageView : StackPanel
         // realised and recycled rows again, and the pass could never settle (LayoutCycleException). What is
         // known without reading a file is drawn with the message; Loaded only starts decoding images,
         // whose boxes are sized from their headers a turn later, and Unloaded only stops that.
-        Loaded += (_, _) => DrawImages();
-        Unloaded += (_, _) => { if (!drawnImages) { generation++; } };
+        Loaded += (_, _) => { DrawImages(); WaitForHost(); };
+        Unloaded += (_, _) => { if (!drawnImages) { generation++; } hostWait?.Dispose(); hostWait = null; };
+    }
+
+    void WaitForHost()
+    {
+        if (askLater is null || hostWait is not null || Card() is not { } card) { return; }
+        var wait = card.WhenThumbnailsAskable(() => { hostWait?.Dispose(); hostWait = null; var ask = askLater; askLater = null; ask?.Invoke(); });
+        // Run at once, it has nothing left to wait for.
+        if (askLater is not null) { hostWait = wait; }
     }
 
     void Draw()
@@ -57,6 +68,9 @@ public sealed partial class SentMessageView : StackPanel
         if (shown == Message) { return; }
         shown = Message;
         generation++;
+        askLater = null;
+        hostWait?.Dispose();
+        hostWait = null;
         Children.Clear();
         var files = new List<Attachment>();
         var parts = Regex.Split(Message ?? "", @"(\s+)");
@@ -275,6 +289,7 @@ public sealed partial class SentMessageView : StackPanel
         var count = Math.Min(read.Count, 4);
         var previews = new List<(Picture Picture, Button Button, ProgressRing Busy)>();
         var fetches = new List<(Attachment File, Task<SentThumbnail> Fetch, Button Button)>();
+        var unasked = new List<(Attachment File, Button Button)>();
         Button? moreButton = null;
         // Those behind "+N more" are asked for only once the gallery opens, through the same per-host bound.
         var behind = read.Count > 4 && card is not null ? read.Skip(3).Where(r => r.Picture is null && r.File.Cached is null && !Here(r.File.Path)).Select(r => r.File).ToList() : [];
@@ -286,7 +301,8 @@ public sealed partial class SentMessageView : StackPanel
             var (file, p) = read[i];
             var more = i == 3 && read.Count > 4;
             var busy = new ProgressRing { Width = 20, Height = 20, IsActive = false, Visibility = Visibility.Collapsed };
-            var fetch = more || p is not null || file.Cached is not null || Here(file.Path) ? null : card?.AskThumbnail("@" + file.Path);
+            var asks = !more && p is null && file.Cached is null && !Here(file.Path);
+            var fetch = asks ? card?.AskThumbnail("@" + file.Path) : null;
             object content = more ? new TextBlock { Text = $"+{read.Count - 3}" }
                 : p is not null ? Preview(p, read.Count == 1, busy, width, height)
                 : fetch is null ? Chip(file)
@@ -320,6 +336,7 @@ public sealed partial class SentMessageView : StackPanel
             grid.Children.Add(button);
             if (p is not null && !more) { previews.Add((p, button, busy)); }
             if (fetch is not null) { fetches.Add((file, fetch, button)); }
+            else if (asks && card is not null) { unasked.Add((file, button)); }
         }
         // The reserved boxes, or an earlier decode stopped by Unloaded, are replaced only now, by boxes of the same sizes.
         foreach (var element in decoded) { panel.Children.Remove(element); }
@@ -327,6 +344,22 @@ public sealed partial class SentMessageView : StackPanel
         panel.Children.Insert(0, grid);
         decoded.Add(grid);
         foreach (var (file, fetch, button) in fetches) { _ = Fill(file, fetch, button, moreButton, pictures, read.Count == 1, version, card!); }
+        // Drawn while the host reconnects: the same boxes are asked for once it can answer, the bubble unchanged (#8392).
+        if (unasked.Count > 0)
+        {
+            askLater = () =>
+            {
+                if (version != generation) { return; }
+                foreach (var (file, button) in unasked)
+                {
+                    if (card!.AskThumbnail("@" + file.Path) is not { } fetch) { continue; }
+                    button.Content = new ProgressRing { Width = 20, Height = 20, IsActive = true };
+                    AutomationProperties.SetName(button, $"{file.Name}, loading");
+                    _ = Fill(file, fetch, button, moreButton, pictures, read.Count == 1, version, card);
+                }
+            };
+            WaitForHost();
+        }
         // Reserve each box from its header before decoding pixels, so loading cannot reflow the bubble.
         foreach (var (picture, button, busy) in previews)
         {
