@@ -101,12 +101,14 @@ run "a what-if that didn't succeed fails" 1 staging what-if
 
 # role <change> <principal> <role>: a pull role assignment under the shared registry, as what-if shows it (the identities'
 # live principals come from the stand-in's identity show: id-stg's is P-STG, id-prod's p-prod).
+# An optional fourth and fifth argument are the live and the template's condition (each with condition version 2.0).
 role() {
-  jq -n --arg t "$1" --arg p "$2" --arg r "$3" --arg rg "$rg" '{status: "Succeeded", changes: [
+  jq -n --arg t "$1" --arg p "$2" --arg r "$3" --arg rg "$rg" --arg cb "${4:-}" --arg ca "${5:-}" '
+    def cond($c): if $c == "" then {} else {condition: $c, conditionVersion: "2.0"} end; {status: "Succeeded", changes: [
     {changeType: "NoChange", resourceId: "\($rg)/Microsoft.ManagedIdentity/userAssignedIdentities/id-stg"},
     {changeType: $t, resourceId: "\($rg)/Microsoft.ContainerRegistry/registries/reg/providers/Microsoft.Authorization/roleAssignments/a1",
-     before: (if $t == "Create" then null else {properties: {principalId: $p, roleDefinitionId: "/subscriptions/s/providers/Microsoft.Authorization/roleDefinitions/acrpull"}} end),
-     after: {properties: {principalId: "[reference(...).principalId]", roleDefinitionId: "/subscriptions/s/providers/Microsoft.Authorization/roleDefinitions/\($r)"}},
+     before: (if $t == "Create" then null else {properties: ({principalId: $p, roleDefinitionId: "/subscriptions/s/providers/Microsoft.Authorization/roleDefinitions/acrpull"} + cond($cb))} end),
+     after: {properties: ({principalId: "[reference(...).principalId]", roleDefinitionId: "/subscriptions/s/providers/Microsoft.Authorization/roleDefinitions/\($r)"} + cond($ca))},
      delta: [{path: "properties.principalId", propertyChangeType: "Modify"}]}]}' > "$work/what-if.json"
 }
 role Modify p-stg acrpull
@@ -120,6 +122,12 @@ role Modify p-stg owner
 run "and a different role" 1 staging what-if
 role Create p-stg acrpull
 run "and a new one" 1 staging what-if
+role Modify p-stg acrpull "@Resource[name] StringEquals 'c1'"
+run "and one that drops the live condition (widening it)" 1 staging what-if
+role Modify p-stg acrpull "@Resource[name] StringEquals 'c1'" "@Resource[name] StringEquals 'c2'"
+run "and one that changes it" 1 staging what-if
+role Modify p-stg acrpull "@Resource[name] StringEquals 'c1'" "@Resource[name] StringEquals 'c1'"
+run "but an unchanged condition passes" 0 staging what-if
 # unresolved <scope>: an assignment whose id what-if couldn't resolve, judged by the scope it names.
 unresolved() {
   jq -n --arg id "[extensionResourceId('$1', 'Microsoft.Authorization/roleAssignments', guid('$1', reference('$rg/Microsoft.ManagedIdentity/userAssignedIdentities/id-stg').principalId, 'r'))]" \

@@ -137,13 +137,16 @@ az deployment group what-if -g "$RESOURCE_GROUP" -f "$template" -p "$params" --r
   > "$work/what-if.json" || fail "the what-if failed"
 # A Modify counts only if some leaf property really changes: what-if marks its own noise NoEffect.
 # A role assignment can't change principal or role in place (RoleAssignmentUpdateNotPermitted), so a Modify of one whose live
-# principal is one of the target's own identities', with the same role, can't grant anyone anything new; a Create or a
-# foreign principal stays DENY. An id what-if couldn't resolve ([extensionResourceId('<scope>', ...)]) is judged by its scope.
+# principal is one of the target's own identities', with the same role and the same condition (dropping or changing one could
+# widen it), can't grant anyone anything new; a Create or a foreign principal stays DENY. An id what-if couldn't resolve
+# ([extensionResourceId('<scope>', ...)]) is judged by its scope.
 jq -r --argjson allowed "$allowed" --argjson principals "$principals" '
   def ours: .changeType == "Modify" and (.resourceId | ascii_downcase | test("/providers/microsoft.authorization/roleassignments/[^/]+$"))
       and ((.before.properties.principalId // "" | ascii_downcase) as $p | $p != "" and ($principals | index($p)))
       and ((.before.properties.roleDefinitionId // "" | ascii_downcase | split("/") | last)
-           == (.after.properties.roleDefinitionId // "-" | ascii_downcase | split("/") | last));
+           == (.after.properties.roleDefinitionId // "-" | ascii_downcase | split("/") | last))
+      and ((.before.properties.condition // null) == (.after.properties.condition // null))
+      and ((.before.properties.conditionVersion // null) == (.after.properties.conditionVersion // null));
   def segments: .resourceId | (capture("^\\[extensionResourceId\\(\u0027(?<s>[^\u0027]+)\u0027") // {s: .}).s | ascii_downcase | split("/");
   def real: if .changeType == "Modify" then ([.delta[]? | .. | objects | select(has("propertyChangeType") and ((.children // []) | length) == 0)
               | .propertyChangeType] | any(. != "NoEffect"))
