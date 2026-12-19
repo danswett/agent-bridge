@@ -197,8 +197,38 @@ public sealed partial class InboxStore
     });
 
     bool InFlight(string session) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
-        " (r.state IN ($1, $2, $3) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))", session, (int)Contract.ReceiptState.ProviderAdmitted,
-        (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching) > 0;
+        " (r.state = $1 OR (r.state IN ($2, $3) AND (r.reason IS NULL OR r.reason <> $6)) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))",
+        session, (int)Contract.ReceiptState.ProviderAdmitted, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied,
+        (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching, TurnClosedByHost) > 0;
+
+    // The reason a receipt is marked with when the host itself closed the turn its runtime took it in (CloseTurnByHost).
+    public const string TurnClosedByHost = "turn-closed-by-host:idle-unanswered";
+    static readonly TimeSpan CloseSlack = TimeSpan.FromSeconds(5);
+
+    // Keeper-turn-never-ends (Eng R5 and Fable rulings, Dec 18): the host decided the session's turn is over (its runtime idle with nothing asked,
+    // its keeper ended). What that runtime ingested (or applied) keeps its state, as #8442 leaves an idle-unanswered prompt: ended, outcome
+    // unknown, never Processed and never a no-effect state, so nothing redispatches it and nothing re-sends it to the runtime (reconcile only
+    // queries an ingested receipt, and evidence still moves it forward). It is marked with this reason, in the receipt history like any move,
+    // and is no longer in flight, so the session stops holding an update (SuspendAll). What was only admitted, or is held, stays as it is:
+    // recovery decides. Only what entered that state since the turn began (its keeper's clock, on this machine; CloseSlack for the gap) is
+    // the stuck turn's (Fable's read): an older receipt, and one being reconciled, keep their state, mark and body. The count marked.
+    public int CloseTurnByHost(string session, DateTimeOffset since) => Progress(() =>
+    {
+        using var t = Begin();
+        var open = Rows("SELECT r.op, r.state, r.revision FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0" +
+            " AND r.state IN ($1, $2) AND r.reconciling = 0 AND (r.reason IS NULL OR r.reason <> $3)" +
+            " AND (SELECT min(h.at) FROM receipt_history h WHERE h.op = r.op AND h.state = r.state) >= $4",
+            r => (Op: r.GetGuid(0), State: (Contract.ReceiptState)r.GetInt32(1), Revision: r.GetInt64(2)),
+            session, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, TurnClosedByHost, (since - CloseSlack).UtcTicks);
+        var closed = 0;
+        foreach (var (op, state, revision) in open.Where(o => o.Revision + 1 < MaxRevisions)) // the last revision stays free for a terminal move
+        {
+            Record(op, new(state, false, TurnClosedByHost), revision + 1);
+            closed++;
+        }
+        Commit();
+        return closed;
+    });
 
     // Transition: a dispatch claim (queued, made reconciling) on a session whose launch is suspended or failed to resume.
     bool ClaimHeld(Guid operationId) => Scalar<long>("SELECT count(*) FROM operations o JOIN launches l ON l.keeper IN ($1 || ' ' || o.session, $2 || ' ' || o.session)" +
