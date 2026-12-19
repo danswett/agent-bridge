@@ -2,7 +2,7 @@ using System.Runtime.ExceptionServices;
 
 namespace AgentBridge.App.Core;
 
-// D2 of #2869: resolves a stable entry point once, the app pinned to its last-healthy target during an update.
+// D2 of #2869: resolves a stable entry point once, from the slot pointer.
 public static class SlotEntry
 {
     public sealed class Launch : IDisposable
@@ -20,11 +20,10 @@ public static class SlotEntry
     // the previous slot, then legacy current, are tried; with none usable the first failure stands.
     public static Launch Resolve(string root, string entry, Action<string>? log = null) => Resolve(root, entry, null, log);
 
-    // Launch pinning (no-restart-update-architecture.md section 5 step 2): while a transaction record exists, in any
-    // phase, the app starts from its recorded last-healthy target (its previous slot, or legacy current), never the
-    // pointer. Readers take no lock, so the choice is one generation-validated read: the record, then the pointer's
-    // generation, lease the chosen files, then both again; if either changed, the lease is dropped and it retries.
-    // Host entries follow the pointer: the switch itself starts the new slot's pair.
+    // Every entry follows the pointer. Readers take no lock, so the app's choice is one generation-validated read: the
+    // pointer's generation, lease the chosen files, then the generation again; if it changed, the lease is dropped and
+    // it retries. update-txn.json is not read (#8406): nothing writes it, so a leftover one pinned the app to its
+    // previous slot or legacy current, or failed the start when unreadable, with nothing able to clear it.
     internal static Launch Resolve(string root, string entry, Action? leased, Action<string>? log = null)
     {
         if (entry is not ("AgentBridge.exe" or "agent-bridge-host.exe" or "agent-bridge-hostw.exe"))
@@ -32,17 +31,14 @@ public static class SlotEntry
         root = Path.GetFullPath(root);
         var pointer = new SlotPointer(root);
         if (entry != "AgentBridge.exe") { return Current(root, pointer, entry, log); }
-        var transactions = new UpdateTransaction(root);
         for (var attempt = 0; attempt < 8; attempt++)
         {
-            var record = transactions.Read();
             var generation = Generation(pointer);
-            var launch = record is null ? Current(root, pointer, entry, log)
-                : record.Previous is { } previous ? LastHealthy(root, pointer, previous, entry, log) : Legacy(root, entry);
+            var launch = Current(root, pointer, entry, log);
             try
             {
                 leased?.Invoke();
-                if (transactions.Read() == record && Generation(pointer) == generation) { return launch; }
+                if (Generation(pointer) == generation) { return launch; }
             }
             catch { launch.Dispose(); throw; }
             launch.Dispose();
@@ -63,14 +59,6 @@ public static class SlotEntry
         try { snapshot = pointer.Read(log); }
         catch (Exception e) when (SlotPointer.Damaged(e) || e is System.Text.Json.JsonException) { return LegacyFallback(root, entry, e, log); }
         return snapshot is null ? Legacy(root, entry) : Pinned(snapshot, entry);
-    }
-
-    static Launch LastHealthy(string root, SlotPointer pointer, SlotPointer.Target previous, string entry, Action<string>? log)
-    {
-        SlotPointer.Snapshot snapshot;
-        try { snapshot = pointer.Restore(previous, log); }
-        catch (Exception e) when (SlotPointer.Damaged(e)) { return LegacyFallback(root, entry, e, log); }
-        return Pinned(snapshot, entry);
     }
 
     static Launch LegacyFallback(string root, string entry, Exception failure, Action<string>? log)

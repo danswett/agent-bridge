@@ -5,8 +5,9 @@ namespace AgentBridge.App.Core;
 // Pruning (update-coordinator.md): slots no pointer, rollback, fallback or bootstrap can name again are deleted. Kept are
 // the active slot, the pointer's Previous (what recovery rolls back to and the stable entry falls back to, #7822) and
 // the bootstrap ledger's slot (SlotMigration.Prepare pins it on every update). Best effort: it never throws, and a
-// slot is retired only under the install and migration locks, with no update recorded and every image in it proven
-// unused, by a rename inside slots; retired folders are deleted after the locks are let go. Also kept: every slot an
+// slot is retired only under the install and migration locks, with every image in it proven unused, by a rename
+// inside slots; retired folders are deleted after the locks are let go. update-txn.json is not read (#8406): nothing
+// writes it, so a leftover one stopped all pruning with nothing able to clear it. Also kept: every slot an
 // agent's MCP registration still runs (SlotPins): Claude's and Codex's are written only at setup, so they can name a slot
 // long gone from the pointer. Nothing is pruned until a host has pinned once.
 public static class SlotPrune
@@ -40,8 +41,6 @@ public static class SlotPrune
         using var install = Hold(Path.Combine(root, "packages", ".velopack_lock"));
         using var migration = install is null ? null : Hold(Path.Combine(root, ".migration.lock"));
         if (migration is null) { log("slot prune skipped: an install or migration holds the lock"); return; }
-        // A record that cannot be read throws: an update in an unknown state, so nothing is pruned.
-        if (new UpdateTransaction(root).Read() is not null) { log("slot prune skipped: an update is recorded"); return; }
         var keep = new SlotPointer(root).Kept();
         if (keep is null) { log("slot prune skipped: no slot pointer"); return; }
         var ledger = Path.Combine(root, "stable-entry.json");

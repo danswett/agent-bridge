@@ -283,7 +283,7 @@ public sealed partial class SlotPreparationTests
             File.WriteAllText(PointerFile, state == "damaged-pointer" ? "{}"
                 : JsonSerializer.Serialize(new { Current = PruneTarget(slots[3]), Previous = PruneTarget(slots[2]), Generation = 2 }));
         }
-        if (state == "transaction") { File.WriteAllText(Path.Combine(Root, "update-txn.json"), "{}"); }
+        if (state is "leftover" or "leftover-unreadable") { LeftoverUpdateRecord.Write(Root, state == "leftover"); }
         Directory.CreateDirectory(Path.Combine(Root, "slots", "notes"));
         Directory.CreateDirectory(Path.Combine(Root, "slots", ".preparing-x"));
         File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(Root, "slots", ".retired-old")).FullName, "f"), "");
@@ -316,8 +316,19 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(OperatingSystem.IsWindows() ? 0 : 1, lines.Count);
     }
 
+    // #8406: nothing writes update-txn.json, so one left on disk must not hold pruning. Before, a readable one skipped
+    // every prune ("an update is recorded") and an unreadable one threw, which skipped it as well: slots piled up for good.
     [Theory]
-    [InlineData("off"), InlineData("transaction"), InlineData("install-lock"), InlineData("migration-lock")]
+    [InlineData("leftover"), InlineData("leftover-unreadable")]
+    public void A_leftover_update_record_does_not_stop_pruning(string state)
+    {
+        if (!OperatingSystem.IsWindows()) { return; } // elsewhere no slot is proven unused, so none is deleted either way
+        var slots = Pruned(state).Where(name => name.StartsWith("0.", StringComparison.Ordinal)).Select(name => name[..5]).ToArray();
+        Assert.Equal(["0.1.0", "0.3.0", "0.4.0"], slots);
+    }
+
+    [Theory]
+    [InlineData("off"), InlineData("install-lock"), InlineData("migration-lock")]
     [InlineData("no-pointer"), InlineData("damaged-pointer"), InlineData("damaged-ledger"), InlineData("running")]
     [InlineData("no-ledger"), InlineData("no-pins")]
     public void Pruning_deletes_nothing_when_it_cannot_prove_a_slot_unneeded(string state)

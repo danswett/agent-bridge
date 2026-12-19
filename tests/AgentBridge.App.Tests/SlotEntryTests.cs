@@ -131,19 +131,6 @@ public sealed partial class SlotPreparationTests
     }
 
     [Fact]
-    public void The_apps_last_healthy_slot_is_repaired_during_an_update()
-    {
-        var old = PointerTarget("old");
-        new SlotPointer(Root).Publish(old);
-        var next = PointerTarget("new");
-        Switching(next, old);
-        new SlotPointer(Root).Publish(next);
-        File.WriteAllText(Path.Combine(Root, old.Slot.RelativePath, "AgentBridge.exe"), "tampered");
-        using var app = SlotEntry.Resolve(Root, "AgentBridge.exe");
-        Assert.Equal(old, app.Target);
-    }
-
-    [Fact]
     public void Legacy_and_slot_payloads_register_the_same_stable_launcher_only_after_it_is_installed()
     {
         LegacyFile();
