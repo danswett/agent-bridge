@@ -21,13 +21,18 @@ public sealed class UpdateLabWorkflowTests
     static string Run(YamlMappingNode step) => step.Children.TryGetValue("run", out var run) ? run.ToString() : "";
     static YamlMappingNode Stage(string stage) => Assert.Single(Steps, s => Run(s).Contains($"update-lab.ps1 -Stage {stage} ", StringComparison.Ordinal));
 
+    const string Main = "refs/heads/main";
+
     // GitHub's == on strings: no case, and a variable that is not set is the empty string.
-    static bool Holds(Expr expression, string? variable) => expression switch
+    static bool Holds(Expr expression, string? variable, string gitRef) => expression switch
     {
-        Expr.Or or => or.Arms.Any(arm => Holds(arm, variable)),
+        Expr.Or or => or.Arms.Any(arm => Holds(arm, variable, gitRef)),
+        Expr.And and => and.Arms.All(arm => Holds(arm, variable, gitRef)),
         Expr.Compare { Left: Expr.Path { Text: "vars.AB_UPDATE_LAB" }, Op: "==", Right: Expr.Literal { Value: string value } } =>
             string.Equals(variable ?? "", value, StringComparison.OrdinalIgnoreCase),
-        _ => throw new InvalidOperationException($"the lab's condition reads more than its own variable: {expression}"),
+        Expr.Compare { Left: Expr.Path { Text: "github.ref" }, Op: "==", Right: Expr.Literal { Value: string value } } =>
+            string.Equals(gitRef, value, StringComparison.OrdinalIgnoreCase),
+        _ => throw new InvalidOperationException($"the lab's condition reads more than its own variable and ref: {expression}"),
     };
 
     [Theory]
@@ -41,9 +46,26 @@ public sealed class UpdateLabWorkflowTests
     public void The_only_job_does_nothing_unless_the_repository_variable_says_record_or_gate(string? variable, bool runs)
     {
         Assert.Equal(["lab"], ((YamlMappingNode)Workflow()["jobs"]).Children.Keys.Select(k => k.ToString()));
-        Assert.Equal(runs, Holds(Expr.Parse(Job["if"].ToString()), variable));
+        Assert.Equal(runs, Holds(Expr.Parse(Job["if"].ToString()), variable, Main));
         Assert.Equal("${{ vars.AB_UPDATE_LAB }}", ((YamlMappingNode)Job["env"])["LAB_MODE"].ToString());
         Assert.EndsWith(" -Mode $env:LAB_MODE", Run(Stage("run")), StringComparison.Ordinal);
+    }
+
+    // The lab that judges is the dispatched ref's own workflow and harness, so a dispatch from any other branch,
+    // a tag or a pull request's ref would let that ref write the verdict. Only main's lab may run, in either mode.
+    [Theory]
+    [InlineData(Main, "record", true)]
+    [InlineData(Main, "gate", true)]
+    [InlineData("refs/heads/updates/lab-stage1-e", "record", false)]
+    [InlineData("refs/heads/updates/lab-stage1-e", "gate", false)]
+    [InlineData("refs/heads/main-next", "gate", false)]
+    [InlineData("refs/heads/feature/refs/heads/main", "gate", false)]
+    [InlineData("refs/tags/v1.2.3", "gate", false)]
+    [InlineData("refs/pull/8454/merge", "gate", false)]
+    [InlineData("", "gate", false)]
+    public void The_lab_runs_only_when_dispatched_on_main(string gitRef, string variable, bool runs)
+    {
+        Assert.Equal(runs, Holds(Expr.Parse(Job["if"].ToString()), variable, gitRef));
     }
 
     [Fact]

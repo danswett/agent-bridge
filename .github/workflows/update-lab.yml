@@ -11,7 +11,8 @@
 # harness or runner failed before the candidate was judged) is reported as "lab not run" and never
 # blocks. Nothing reads this workflow's result yet: ci.yml's publish gate is not wired to it.
 #
-# By hand only, never on a pull request, so it never runs a pull request's own code by itself. No
+# By hand only and from main only (a dispatch on another ref is skipped), never on a pull request, so
+# it never runs a pull request's own code by itself and no other ref's lab writes a verdict. No
 # secrets, no environment, contents: read; the job's tokens are cleared before the candidate is
 # built or the product runs, and the job neither restores nor saves an Actions cache.
 #
@@ -35,7 +36,8 @@ concurrency:
 jobs:
   lab:
     name: lab (${{ matrix.arch }})
-    if: vars.AB_UPDATE_LAB == 'record' || vars.AB_UPDATE_LAB == 'gate'
+    # Main's lab only: the lab that judges is the dispatched ref's own, so a dispatch on any other ref is skipped.
+    if: github.ref == 'refs/heads/main' && (vars.AB_UPDATE_LAB == 'record' || vars.AB_UPDATE_LAB == 'gate')
     runs-on: ${{ matrix.runner }}
     # A pack (about ten minutes), two waits of at most twenty, and the install either side of them.
     timeout-minutes: 120
