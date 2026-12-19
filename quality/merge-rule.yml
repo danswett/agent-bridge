@@ -17,10 +17,13 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 7961, head: c38786c1da1fca100f789fa7c80400d3ff9fd852, reason: "Chief S54 P0 Dec 18: stack 8158 bottom layer, now based on main, +524/-50; 574 WHOLE, exact head only, void on growth" }
+    - { pr: 7723, head: bbbee88f60a3b5902d3f126ed6e0e8eef6149ecf, reason: "Chief S54 Dec 17 ruling (one grants PR; Eng waiver; re-point of the 6f28e7d1 grant after rebase): HA retire H3, deletion-heavy +116/-1376, 1492 WHOLE, exact head only, void on growth" }
+    - { pr: 7731, head: 9469045b443ad89873e67c8b3df4be8605b12e1a, reason: "Chief S54 Dec 17 ruling (one grants PR; re-point of the d24a5da5 grant after rebase): mostly deletion, +6/-910, 916 WHOLE, exact head only, void on growth" }
     - { pr: 7566, head: 074ae9f4ddc9bb97ead75f8f5bcd46482611bc17, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 563 WHOLE, exact head only, void on growth" }
     - { pr: 6292, head: f39ec37dfd34ec1432ecca5b9604fec2a1b32ad2, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 560 WHOLE, exact head only, void on growth" }
     - { pr: 5860, head: 4ebdeea9123b545701dc4c3b81ce481e14e1c94a, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 558 WHOLE, exact head only, void on growth" }
-    - { pr: 4493, head: 7e2ecfcbfe6c41d5a04d431b791693c5d1965657, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 590 WHOLE, exact head only, void on growth" }
+    - { pr: 4493, head: 3eb242c60f970546d1bd4f4c6d2e9f35e5ac8754, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 590 WHOLE, exact head only, void on growth" }
     - { pr: 2981, head: ab2513a2aa7fb53e66421ba3195fff60215921d6, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 546 WHOLE, exact head only, void on growth" }
     - { pr: 7772, head: c310c7185c6645b84c3d20c757b34c43c06fbe34, reason: "Chief S54 Dec 15 size grant (relayed by Quality 20:37 PT; replaces the 97553212b grant) for the exact head: pure deletion, +10/-1913 (HA retire H6a: delete the rehearsal soak driver and its host script): 1923 WHOLE, exact head only, void on growth" }
     - { pr: 7780, head: ab02b56cd16510f0565c81aa81419178e5daeb72, reason: "Chief S54 Dec 15 size grant (relayed by Quality 20:37 PT) for the exact head: pure deletion, +27/-9222 (HA retire: delete the host shadow comparison and its tooling): 9249 WHOLE, exact head only, void on growth" }
