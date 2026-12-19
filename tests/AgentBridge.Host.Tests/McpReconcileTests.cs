@@ -123,22 +123,6 @@ public sealed class McpReconcileTests : IDisposable
     }
 
     [WindowsFact("the MCP shim is registered only on Windows")]
-    public void A_Claude_config_with_no_slipgates_entry_is_said_once_and_left_as_it_is()
-    {
-        // Seen on a test machine (#8542): Claude's config had no slipgates entry at all, so its sessions had no mailbox, silently.
-        const string config = "{\"numStartups\": 3, \"mcpServers\": {\"other\": {\"command\": \"mine\"}}}";
-        File.WriteAllText(Claude, config);
-        var host = Host();
-
-        var line = Assert.Single(host.ReconcileMcp());
-
-        Assert.StartsWith("[mcp-reconcile] claude: ", line);
-        Assert.Contains("no slipgates entry", line);
-        Assert.Equal(config, File.ReadAllText(Claude));
-        Assert.Empty(host.ReconcileMcp());
-    }
-
-    [WindowsFact("the MCP shim is registered only on Windows")]
     public void A_config_that_does_not_parse_is_never_written_and_does_not_stop_another_agents_repair()
     {
         File.WriteAllText(Copilot, "{\"mcpServers\":{\"slipgates\":{broken");

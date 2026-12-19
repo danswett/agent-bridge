@@ -68,21 +68,6 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         catch (Exception e) when (e is ArgumentException or NotSupportedException or IOException) { return false; }
     }
 
-    // True only when the config is there, parses, and has neither entry: an agent whose CLI is set up but has no mailbox.
-    // Anything unreadable is false; the repair reports those.
-    internal static bool LacksEntry(string path)
-    {
-        try
-        {
-            var bytes = Read(path);
-            if (bytes == null) return false;
-            using var document = Parse(bytes);
-            return !document.RootElement.TryGetProperty("mcpServers", out var servers)
-                || servers.ValueKind == JsonValueKind.Object && !servers.TryGetProperty(Name, out _) && !servers.TryGetProperty(LegacyName, out _);
-        }
-        catch (Exception e) when (e is JsonException or InvalidOperationException or IOException or UnauthorizedAccessException) { return false; }
-    }
-
     // Whether the config's slipgates entry runs exactly this command line. A repair's read-back uses it: a plan with no
     // notice means the entry is current OR gone, and a writer that dropped the entry must not read as a repair.
     internal static bool Runs(string path, string command, string[] args)
