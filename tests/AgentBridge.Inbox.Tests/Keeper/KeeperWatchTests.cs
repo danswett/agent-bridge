@@ -39,4 +39,25 @@ public sealed class KeeperWatchTests
         var line = KeeperWatch.Check(("acp-turn-9", T0, 17), T0.AddMinutes(123), After, ref reported, (op, T0.AddMinutes(-5)))!;
         Assert.Contains($"has run 123 min with 17 prompt(s) held behind it; the oldest, op {op:D}, has waited 128 min;", line);
     }
+
+    // #8600 (Eng R7b): mail queued past the bound is warned of once per op, whether or not a turn is running; report-only.
+    [Fact]
+    public void An_op_queued_past_the_bound_is_warned_of_once_whatever_the_turn()
+    {
+        Guid? warned = null;
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        string? At(int minutes, Guid? op, int since = 0) =>
+            KeeperWatch.CheckOldest(op is { } o ? (o, T0.AddMinutes(since)) : null, T0.AddMinutes(minutes), After, ref warned);
+
+        Assert.Null(At(29, a));
+        Assert.Null(At(40, null));
+        Assert.Equal($"{KeeperWatch.OldCode} op {a:D} has been queued 30 min without delivery. "
+            + "End or restart the session if it is stuck.", At(30, a));
+        Assert.Equal(a, warned);
+        Assert.Null(At(90, a));
+        // Once a is delivered, the next oldest gets its own warning at its own bound.
+        Assert.Null(At(100, b, since: 80));
+        Assert.Contains($"op {b:D} has been queued 31 min", At(111, b, since: 80));
+        Assert.Null(At(200, b, since: 80));
+    }
 }
