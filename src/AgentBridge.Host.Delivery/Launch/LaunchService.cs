@@ -655,7 +655,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var labels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var unchecked_ = 0;
         string? cause = null;
-        foreach (var (e, workspace) in eligible)
+        foreach (var (e, workspace, read) in eligible)
         {
             if (offered.Count >= Config.ResumeCount) { break; }
             var title = Title(e, prefixed);
@@ -665,7 +665,6 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (!labels.Add(title)) { continue; }
             }
             if (excluded.Contains(e.Id)) { continue; }
-            var read = options.InputOwnership?.Read(e.Id) ?? default;
             if (read.Unreadable is { } why) { unchecked_++; cause ??= why; }
             else if (!read.Owned) { offered.Add(new Offered(e, title, workspace!.Label)); }
         }
@@ -681,10 +680,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // and newest first, so the older sessions past the limit are never asked about. The pass runs
     // on a worker: at the budget the caller stops waiting and takes what was checked, and the
     // worker, which checks its token before each folder and each step, starts nothing more.
-    // A session not checked is never approved. The caller's own cancellation still throws.
-    async Task<(List<(ResumeEntry Entry, WorkspaceConfig? Workspace)> Eligible, Omission? Omitted)> ApprovedWithinBudgetAsync(List<ResumeEntry> ordered, CancellationToken ct, CancellationToken budget)
+    // A session not checked (approved and its ownership read) is never offered. The caller's own cancellation still throws.
+    async Task<(List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead Read)> Eligible, Omission? Omitted)> ApprovedWithinBudgetAsync(List<ResumeEntry> ordered, CancellationToken ct, CancellationToken budget)
     {
-        var checkedSoFar = new List<(ResumeEntry Entry, WorkspaceConfig? Workspace)>();
+        var checkedSoFar = new List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead Read)>();
         var gate = new object();
         var closed = false;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, budget);
@@ -704,10 +703,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 options.BeforeFolderCheck?.Invoke(e.Folder, token);
                 WorkspaceConfig? w = null;
                 if (e.Folder is { Length: > 0 } folder && !approvals.TryGetValue(folder, out w)) { approvals[folder] = w = Approved(folder, token); }
+                // #8564 (Eng R7b, option c): an approved session's input ownership is read here, under the same token, so a stuck
+                // read is held to the budget too; a session whose read has not finished at the budget is left out as not checked.
+                var read = w is null ? default : options.InputOwnership?.Read(e.Id, token) ?? default;
                 lock (gate)
                 {
                     if (closed) { return; }
-                    checkedSoFar.Add((e, w));
+                    checkedSoFar.Add((e, w, read));
                 }
                 if (w is not null && ++approved >= KindsAmong) { return; }
             }
@@ -718,7 +720,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var expired = false;
         try { await pass.WaitAsync(token); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { expired = true; }
-        List<(ResumeEntry Entry, WorkspaceConfig? Workspace)> done;
+        List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead Read)> done;
         lock (gate)
         {
             closed = true;
