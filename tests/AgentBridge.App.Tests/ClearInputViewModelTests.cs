@@ -8,7 +8,7 @@ using Xunit;
 public sealed class ClearInputViewModelTests
 {
     static Task<JsonElement> Answer(object result) => Task.FromResult(JsonSerializer.SerializeToElement(result, ProtocolJson.Options));
-    static Task<bool> Never(int _) => throw new InvalidOperationException("no confirmation expected");
+    static Task<bool> Never(string _) => throw new InvalidOperationException("no confirmation expected");
 
     [Theory]
     [InlineData("cleared", null, "Input box cleared on Test PC.", Tone.Ok)]
@@ -29,14 +29,15 @@ public sealed class ClearInputViewModelTests
     public async Task Words_that_may_be_a_person_are_cleared_only_after_the_owner_confirms_their_count(bool yes)
     {
         var asked = new List<string?>();
-        var counts = new List<int>();
+        var shown = new List<string>();
         using var model = new ClearInputViewModel(confirm =>
         {
             asked.Add(confirm);
             return confirm is null ? Answer(new { outcome = "confirm", confirm = "digest-1", chars = 12 }) : Answer(new { outcome = "cleared" });
         }, () => true, () => "Test PC");
-        var text = await model.PressAsync(n => { counts.Add(n); return Task.FromResult(yes); });
-        Assert.Equal([12], counts);
+        // The pressing session's own words, so a view rebound to another session can't describe the wrong machine.
+        var text = await model.PressAsync(words => { shown.Add(words); return Task.FromResult(yes); });
+        Assert.Equal([ClearInputViewModel.ConfirmWords(12, "Test PC")], shown);
         Assert.Equal(yes ? [null, "digest-1"] : [null], asked);
         Assert.Equal(yes ? "Input box cleared on Test PC." : "Not cleared.", text);
         Assert.Equal("This session's input box on Test PC holds 12 characters that may be someone's typing. Clearing deletes them; they can't be recovered.",

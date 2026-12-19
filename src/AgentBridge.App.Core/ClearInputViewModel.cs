@@ -32,8 +32,8 @@ public sealed class ClearInputViewModel(Func<string?, Task<JsonElement>> clear, 
 
     string Show(Tone tone, string text) { StatusTone = tone; return StatusText = text; }
 
-    // confirm gets the character count and answers whether the owner chose Clear.
-    public async Task<string> PressAsync(Func<int, Task<bool>> confirm)
+    // confirm gets this session's words (its own machine and count) and answers whether the owner chose Clear.
+    public async Task<string> PressAsync(Func<string, Task<bool>> confirm)
     {
         if (pending) { return StatusText; }
         if (!CanPress) { return Show(Tone.Bad, "Not cleared: the session is no longer current or connected."); }
@@ -46,7 +46,7 @@ public sealed class ClearInputViewModel(Func<string?, Task<JsonElement>> clear, 
             if (Text(result, "outcome") == "confirm" && Text(result, "confirm") is { } digest
                 && result.TryGetProperty("chars", out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetInt32(out var chars))
             {
-                if (!await confirm(chars)) { return Show(Tone.Ok, "Not cleared."); }
+                if (!await confirm(ConfirmWords(chars, MachineName))) { return Show(Tone.Ok, "Not cleared."); }
                 if (disposed || !current()) { return Show(Tone.Bad, "Not cleared: the session is no longer current or connected."); }
                 Show(Tone.Progress, $"Clearing on {MachineName}...");
                 result = await clear(digest);
