@@ -31,7 +31,7 @@ public sealed class UninstallLeftoversTests : IDisposable
     public void Dispose()
     {
         // Remove the links first so the recursive delete never meets a junction.
-        foreach (var link in new[] { Profile, Path.Combine(Profile, "runtime") })
+        foreach (var link in new[] { Profile, Path.Combine(Profile, "runtime"), Path.GetDirectoryName(Profile)! })
         {
             if (new DirectoryInfo(link) is { Exists: true } d && d.Attributes.HasFlag(FileAttributes.ReparsePoint)) { d.Delete(); }
         }
@@ -181,5 +181,21 @@ public sealed class UninstallLeftoversTests : IDisposable
         Assert.True(File.Exists(Path.Combine(outside, "app-update-coordinator", "agent-bridge-hostw.exe")));
         Assert.True(File.Exists(Path.Combine(outside, "app-update-helper", "AgentBridge.exe")));
         Assert.True(Directory.Exists(Path.Combine(outside, "runtime", "mcp", new string('a', 64))));
+    }
+
+    [Fact]
+    public void A_linked_parent_of_the_profile_is_not_followed_to_the_copies_outside()
+    {
+        // The profile's parent links outside, so the profile path itself is a plain folder seen through a link.
+        var data = Path.GetDirectoryName(Profile)!;
+        var outside = Path.Combine(temp, "outside-data");
+        Directory.Move(data, outside);
+        if (!Link(data, outside)) { return; }
+        Pointer(Path.Combine(Root, "current", "agent-bridge-host.exe"));
+        Remove();
+        Assert.True(File.Exists(Path.Combine(outside, "default", "app-update-coordinator", "agent-bridge-hostw.exe")));
+        Assert.True(File.Exists(Path.Combine(outside, "default", "app-update-helper", "AgentBridge.exe")));
+        Assert.True(Directory.Exists(Path.Combine(outside, "default", "runtime", "mcp", new string('a', 64))));
+        Assert.Contains(log, l => l.Contains($"{data} is a link", StringComparison.OrdinalIgnoreCase));
     }
 }

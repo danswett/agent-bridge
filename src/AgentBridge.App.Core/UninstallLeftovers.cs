@@ -36,8 +36,9 @@ public static class UninstallLeftovers
         }
     }
 
-    // Every folder from the profile down to the target is opened as itself (never through a link) and
-    // held without delete sharing, so none can be renamed or swapped for a link until the delete is done.
+    // Every folder from the volume root down to the target (the profile's ancestors too, #8741) is opened as
+    // itself (never through a link) and held without delete sharing, so none can be renamed or swapped for a
+    // link until the delete is done.
     // A link on that chain, a folder outside the profile, or a chain that cannot be opened keeps the target.
     static Chain? Pin(string profileFolder, string folder, string what, Action<string> log)
     {
@@ -46,16 +47,17 @@ public static class UninstallLeftovers
         {
             var top = Path.TrimEndingDirectorySeparator(Path.GetFullPath(profileFolder));
             var steps = new List<string>();
-            for (var at = new DirectoryInfo(Path.GetFullPath(folder)); ; at = at.Parent)
+            var inside = false;
+            for (var at = new DirectoryInfo(Path.GetFullPath(folder)); at is not null; at = at.Parent)
             {
-                if (at is null)
-                {
-                    log($"Uninstall kept the {what} at {folder}: it is not inside the profile.");
-                    chain.Dispose();
-                    return null;
-                }
                 steps.Insert(0, at.FullName);
-                if (string.Equals(Path.TrimEndingDirectorySeparator(at.FullName), top, StringComparison.OrdinalIgnoreCase)) { break; }
+                inside |= string.Equals(Path.TrimEndingDirectorySeparator(at.FullName), top, StringComparison.OrdinalIgnoreCase);
+            }
+            if (!inside)
+            {
+                log($"Uninstall kept the {what} at {folder}: it is not inside the profile.");
+                chain.Dispose();
+                return null;
             }
             foreach (var step in steps)
             {

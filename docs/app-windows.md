@@ -1455,8 +1455,8 @@ controls consume that same contract; this extraction does not disable or remove 
   ([#8716](https://github.com/danswett/agent-bridge/issues/8716)): `app-update-coordinator`,
   `app-update-helper`, and `runtime\mcp` when its `host.json` points into this install's
   root (a shim another copy serves stays). A folder with a link anywhere on its path from the
-  profile down (the profile itself, `runtime`, or the folder) is kept unread; each folder on
-  that path is held open, not followed, while the delete runs, so none can be swapped for a
+  volume root down (a parent of the profile, the profile itself, `runtime`, or the folder) is
+  kept unread; each folder on that path is held open, not followed, while the delete runs, so none can be swapped for a
   link after the check, and a link inside is removed itself, never entered. A file
   in use stays and is logged. The host's profile (device key,
   account, `config.json`, logs) stays in `%LOCALAPPDATA%\AgentBridge`, like any app's
