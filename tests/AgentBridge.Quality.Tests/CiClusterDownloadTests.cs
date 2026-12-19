@@ -53,5 +53,10 @@ public sealed class CiClusterDownloadTests
         Assert.Throws<InvalidDataException>(() => CiClusterTrx.Drain(new Feed(CiClusterTrx.MaxArtifactBytes + (1 << 20)), new Feed(0),
             TimeSpan.FromSeconds(20), () => killed++, () => 0, "p"));
         Assert.Equal(2, killed);
+        // Both streams closed but the child never exits: still stopped at the bound.
+        var exit = new ManualResetEventSlim();
+        Assert.Throws<TimeoutException>(() => CiClusterTrx.Drain(new Feed(10), new Feed(0), TimeSpan.FromMilliseconds(200),
+            () => { killed++; exit.Set(); }, () => { exit.Wait(TimeSpan.FromSeconds(10)); return 0; }, "p"));
+        Assert.Equal(3, killed);
     }
 }
