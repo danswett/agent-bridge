@@ -139,23 +139,33 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
     // The session ended: its binding is removed (seat-end), the stop proof a successor waits for (succession). The binding ended
     // is the relay's own record of this session's binding, active or pending after a lapse or quiesce, read afresh, never this
     // host's memory of it, which a lost reply or a lapse can leave behind. Until the relay confirms it, EndAsync can be called again.
-    public async Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default)
+    public Task<string?> EndAsync(string roleName, string sessionId, CancellationToken ct = default) => EndAsync(roleName, sessionId, null, ct);
+
+    // Bound to one activation (the launch hook's watched process): a binding of the same session under another activation (a
+    // resume that claimed afresh) is not this one's to end, so it answers "stale" and leaves that binding and its take-back alone.
+    public async Task<string?> EndAsync(string roleName, string sessionId, string? activation, CancellationToken ct = default)
     {
         var roleId = RoleSeatId.For(roleName);
         var gate = Gate(roleId);
         await gate.WaitAsync(ct);
         try
         {
-            ended[(roleId, sessionId)] = 0;
-            if (held.TryGetValue(roleId, out var b) && b.SessionId == sessionId) { Change(b, current => current with { Ending = true }); }
+            var other = activation is not null && held.TryGetValue(roleId, out var h) && h.SessionId == sessionId && h.ActivationId != activation;
+            if (!other)
+            {
+                ended[(roleId, sessionId)] = 0;
+                if (held.TryGetValue(roleId, out var b) && b.SessionId == sessionId) { Change(b, current => current with { Ending = true }); }
+            }
             var read = await RequestAsync(id => new { t = "seat-read", id, roleId }, ct);
             if (Error(read) is { } unread) { return unread; }
             var seat = read!.Value.GetProperty("seat");
             var binding = seat.GetProperty("binding");
             var state = binding.GetProperty("state").GetString();
-            if (state is not ("active" or "quiescing") || binding.GetProperty("holderSessionId").GetString() != sessionId) { Forget(roleId, sessionId); return "stale"; }
-            var epoch = state == "active" ? seat.GetProperty("holderEpoch").GetInt32() : binding.GetProperty("epoch").GetInt32();
+            if (state is not ("active" or "quiescing") || binding.GetProperty("holderSessionId").GetString() != sessionId)
+            { if (!other) { Forget(roleId, sessionId); } return "stale"; }
             var activationId = binding.GetProperty("activationId").GetString();
+            if (other || activation is not null && activationId != activation) { return "stale"; }
+            var epoch = state == "active" ? seat.GetProperty("holderEpoch").GetInt32() : binding.GetProperty("epoch").GetInt32();
             var error = Error(await RequestAsync(id => new { t = "seat-end", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct));
             if (error is null or "stale" or "closed") { Forget(roleId, sessionId); }
             return error;

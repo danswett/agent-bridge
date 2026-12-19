@@ -12,9 +12,9 @@ public sealed class RoleSeatLaunchHook
     // The host seat client's claim (ROSTER's RoleSeatClient.ClaimAsync): role name, catalog kind, session id and a canonical v4
     // activation id, answered with the store's error code (null when claimed) and the seat epoch.
     public delegate Task<(string? Error, int Epoch)> Claim(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct);
-    // The host seat client's end (RoleSeatClient.EndAsync): seat-end for the binding the relay holds for that session, answered
-    // with the store's error code (null when ended).
-    public delegate Task<string?> End(string roleName, string sessionId, CancellationToken ct);
+    // The host seat client's end (RoleSeatClient.EndAsync): seat-end for the binding the relay holds for that session under that
+    // activation, answered with the store's error code (null when ended; "stale" when the binding is gone or another activation's).
+    public delegate Task<string?> End(string roleName, string sessionId, string activationId, CancellationToken ct);
 
     // Launches still waiting to register; bounded, so launches that never register cannot grow it.
     const int MaxPending = 64;
@@ -88,24 +88,28 @@ public sealed class RoleSeatLaunchHook
         SessionProcess? bound = null;
         try { bound = processOf?.Invoke(session); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"role seat: role={role} session={who} process lookup failed ({e.GetType().Name})"); }
-        try
+        // An unavailable claim (a lost reply) may have committed: it is retried with the same activation, which the client adopts if
+        // it did, and if it stays uncertain the exit is still watched, its end fenced to this activation.
+        var uncertain = false;
+        async Task<(string? Error, int Epoch)> Attempt()
         {
-            var (error, epoch) = await claim(role, kind, session, activation, CancellationToken.None);
-            for (var attempt = 1; error == "not-allowed" && attempt < Attempts; attempt++)
-            {
-                await delay(RetryEvery);
-                (error, epoch) = await claim(role, kind, session, activation, CancellationToken.None);
-            }
-            log(error is null ? $"role seat: role={role} session={who} claimed epoch={epoch}"
-                : $"role seat: role={role} session={who} not claimed ({error}); the session runs unseated");
-            if (error is not null) { return; }
+            try { var c = await claim(role, kind, session, activation, CancellationToken.None); uncertain |= c.Error == "unavailable"; return c; }
+            catch (Exception e) when (e is not OutOfMemoryException) { uncertain = true; return ($"unavailable: {e.GetType().Name}", 0); }
         }
-        catch (Exception e) when (e is not OutOfMemoryException)
-        { log($"role seat: role={role} session={who} not claimed (unavailable: {e.GetType().Name}); the session runs unseated"); return; }
-        await EndWhenExitedAsync(role, session, who, bound);
+        static bool Retried(string? e) => e is "not-allowed" or "unavailable" || e?.StartsWith("unavailable:", StringComparison.Ordinal) == true;
+        var (error, epoch) = await Attempt();
+        for (var attempt = 1; Retried(error) && attempt < Attempts; attempt++)
+        {
+            await delay(RetryEvery);
+            (error, epoch) = await Attempt();
+        }
+        log(error is null ? $"role seat: role={role} session={who} claimed epoch={epoch}"
+            : $"role seat: role={role} session={who} not claimed ({error}); the session runs unseated");
+        if (error is not null && !uncertain) { return; }
+        await EndWhenExitedAsync(role, session, activation, who, bound);
     }
 
-    async Task EndWhenExitedAsync(string role, string session, string who, SessionProcess? process)
+    async Task EndWhenExitedAsync(string role, string session, string activation, string who, SessionProcess? process)
     {
         if (end is null || processOf is null || processEnded is null) { return; }
         try
@@ -116,7 +120,7 @@ public sealed class RoleSeatLaunchHook
             for (var attempt = 1; ; attempt++)
             {
                 string? error;
-                try { error = await end(role, session, CancellationToken.None); }
+                try { error = await end(role, session, activation, CancellationToken.None); }
                 catch (Exception e) when (e is not OutOfMemoryException) { error = $"unavailable: {e.GetType().Name}"; }
                 // Confirmed: ended now, or the relay holds no binding of this session's to end (already ended, replaced or killed).
                 if (error is null or "stale" or "closed" or "killed")

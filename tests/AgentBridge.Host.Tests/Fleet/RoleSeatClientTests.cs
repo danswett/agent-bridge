@@ -265,6 +265,23 @@ public sealed class RoleSeatClientTests
         Assert.Equal("stale", await client.EndAsync(Role, Session));
     }
 
+    // #8224 read: an end bound to one activation leaves the same session's binding under another (a resume that claimed afresh)
+    // alone, sending no seat-end and keeping its renewal; the matching activation ends it.
+    [Fact]
+    public async Task An_end_for_an_older_activation_leaves_the_resumed_binding_alone()
+    {
+        var (_, relay, client) = Fake();
+        using var _ = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        Assert.Equal("stale", await client.EndAsync(Role, Session, "dddddddd-dddd-4ddd-8ddd-dddddddddddd"));
+        Assert.Empty(relay.EndEpochs);
+        var renewals = relay.Sent.Count(t => t == "seat-renew");
+        await client.RenewAllAsync();
+        Assert.Equal(renewals + 1, relay.Sent.Count(t => t == "seat-renew"));
+        Assert.Null(await client.EndAsync(Role, Session, Activation));
+        Assert.Single(relay.EndEpochs);
+    }
+
     // Self-review: once a session's end was asked for, a late renewal refusal never takes its seat back.
     [Fact]
     public async Task An_ended_session_is_never_taken_back_by_a_late_renewal_refusal()
