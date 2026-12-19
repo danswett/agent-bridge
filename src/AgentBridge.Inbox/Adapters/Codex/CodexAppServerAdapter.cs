@@ -11,8 +11,8 @@ namespace AgentBridge.Inbox.Adapters.Codex;
 // or typed. Steer (turn/steer, expected turn) is X2 and approvals X3; until then approval requests stay unanswered.
 // X3 user input, first part (#7947, INERT): the server's own item/tool/requestUserInput request, which is how Codex's
 // request_user_input reaches a client however the model called it (seen live Dec 16: a TUI session wrote the call to its rollout
-// only as code-mode JavaScript), is an open question bound to its turn, with its questions and options as data. It is shown, not
-// yet answered: Answer stays unsupported until the next slice, and the request stays unanswered as an approval's does.
+// only as code-mode JavaScript), is an open question bound to its turn, with its questions and options as data. It is
+// answered by AnswerAsync with the request's own response.
 public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
@@ -23,7 +23,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         [Cap.CancelTurn] = new(Support.Qualified, "cancel-unknown-only"), [Cap.CancelScope] = new(Support.Qualified, "turn"),
         [Cap.EffectTimeFencing] = new(Support.Unsupported, "deferred:x2"), [Cap.KeyedIdempotence] = new(Support.Unsupported, "codex:no-client-message-id"),
         [Cap.DurableIngestionQuery] = new(Support.Unsupported, "adapter-lifetime-only"), [Cap.StateEvents] = new(Support.Qualified, "codex:turn-started-completed"),
-        [Cap.Answer] = new(Support.Unsupported, "deferred:x3"), [Cap.Questions] = new(Support.Qualified, "codex:request-user-input-shown-not-answered"), [Cap.AnswerResolution] = new(Support.Unsupported, "deferred:x3"),
+        [Cap.Answer] = new(Support.Qualified, "codex:request-user-input-one-string-a-question"), [Cap.Questions] = new(Support.Qualified, "codex:request-user-input-only"), [Cap.AnswerResolution] = new(Support.Qualified, "codex:server-request-resolved"),
     }, MaxInputBytes);
     sealed class Op(Guid id, string fingerprint, ReadOnlyMemory<byte> payload)
     {
@@ -38,6 +38,12 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     readonly Dictionary<Guid, Asked> questions = [];
     // Questions opened and since closed, so a request the server repeats never reopens one. Past the cap nothing new opens.
     readonly HashSet<Guid> retired = [];
+    // Answer operations: reserved before the response is written, so a retry shares the one attempt and another fingerprint conflicts.
+    readonly Dictionary<Guid, (string Fingerprint, Task<AdapterResult> Result)> answers = [];
+    readonly HashSet<Guid> answerResolved = [];
+    // Answered requests awaiting the server's serverRequest/resolved for that request id: the correlated evidence that it took the answer.
+    sealed class Resolving(Guid question, Guid op) { public readonly Guid Question = question, Op = op; public bool Written, Seen; }
+    readonly Dictionary<string, Resolving> resolving = [];
     readonly Lock gate = new();
     readonly Dictionary<Guid, Op> ops = [];
     readonly List<Op> held = [];
@@ -97,6 +103,15 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             // here until then; a question that turns out to be another turn's is closed when the answer names it). A turn this
             // adapter did not start, or one already over, would leave a question nothing here could ever close.
             if (current is not null ? current.Id != turn : writing is null) { return; }
+            // Nothing but secrets: there is nothing a person could answer from here, so it is settled at once with no answers and
+            // never opened; the event is what the host's notice is raised from.
+            if (asked.All(a => a.Secret))
+            {
+                retired.Add(qid);
+                Emit("question-secret-skipped", current?.Op ?? writing, null, qid);
+                _ = rpc.RespondAsync(id, Response("{}"u8, new(qid, item, asked))!, CancellationToken.None).ContinueWith(_ => { }, TaskScheduler.Default);
+                return;
+            }
             questions[qid] = new(id, turn, new(qid, item, asked));
             Emit("question", current?.Op ?? writing, null, qid);
         }
@@ -140,7 +155,88 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         return op.Admission.Task;
     }
     public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.Steer));
-    public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct) => Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.Answer));
+    // X3 user input, second part (#7947): the answer is the request's own JSON-RPC response, { answers: { <question id>: { answers: [ <string> ] } } }.
+    // No key is typed and no screen read. The payload is a JSON object naming every question of the request, and no other, each with one
+    // string: a label the question offered, or words of the person's own where the question takes them (isOther, or no options at all).
+    // A secret question is never answered from here (rulings Dec 16: a secret is not carried as ordinary text, and a headless session
+    // has no prompt of its own to answer at, so the request must still be settled): the payload names the other questions only, the
+    // secret one goes back with no answer, and a question-secret-skipped event says so, for the host's notice. Writing the
+    // response is provider admission only; resolution is the server's later serverRequest/resolved for that request id. The operation and
+    // its question are claimed together under the gate, so a retry shares the one attempt and no second answer reaches the same request.
+    public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope envelope, CancellationToken ct)
+    {
+        var op = envelope.Fields.OperationId;
+        Asked asked; string response; TaskCompletionSource<AdapterResult> attempt;
+        lock (gate)
+        {
+            if (answers.TryGetValue(op, out var known)) { return known.Fingerprint == envelope.Fingerprint ? known.Result : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
+            if (ops.ContainsKey(op)) { return Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
+            if (envelope.Origin.Kind != OriginKind.Person) { return Done(Outcome.Refused, "answer-requires-person"); }
+            if (envelope.Fields.QuestionId != questionId || !questions.TryGetValue(questionId, out asked!)) { return Done(Outcome.Stale, "stale:question", RejectedStale); }
+            if (lost) { return Done(Outcome.Refused, "codex:transport-closed"); }
+            if (asked.Turn != current?.Id) { return Done(Outcome.Stale, "stale:turn", RejectedStale); }
+            if (Response(envelope.Fields.Payload.Span, asked.Question) is not { } built) { return Done(Outcome.Refused, "answer:not-the-questions-answers"); }
+            if (answers.Count >= capacity && answers.FirstOrDefault(a => a.Value.Result.IsCompleted) is { Value.Result: not null } done) { answers.Remove(done.Key); answerResolved.Remove(done.Key); }
+            if (answers.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
+            questions.Remove(questionId); retired.Add(questionId); // claimed: no second answer can respond to the same request
+            if (resolving.Count >= capacity) { resolving.Remove(resolving.Keys.First()); } // that answer stays admitted
+            resolving[asked.NativeId.GetRawText()] = new(questionId, op);
+            (response, attempt) = (built, new(TaskCreationOptions.RunContinuationsAsynchronously));
+            answers[op] = (envelope.Fingerprint, attempt.Task);
+        }
+        return Written();
+
+        async Task<AdapterResult> Written()
+        {
+            AdapterResult result;
+            try { await rpc.RespondAsync(asked.NativeId, response, CancellationToken.None); result = new(Outcome.Answered, asked.Question.ItemId, State: ProviderAdmitted); }
+            catch (Exception e) when (e is not OutOfMemoryException) { result = new(Outcome.Unknown, asked.Question.ItemId, "outcome-unknown:" + e.GetType().Name); }
+            lock (gate)
+            {
+                Emit(result.Outcome == Outcome.Answered ? "question-answered" : "question-unknown", null, result.State, questionId, op);
+                if (result.Outcome == Outcome.Answered && asked.Question.Questions.Any(q => q.Secret)) { Emit("question-secret-skipped", null, null, questionId, op); }
+                var key = asked.NativeId.GetRawText();
+                if (resolving.TryGetValue(key, out var r) && r.Op == op)
+                {
+                    if (result.Outcome != Outcome.Answered) { resolving.Remove(key); }
+                    else if (r.Seen) { Resolved(key, r); }
+                    else { r.Written = true; }
+                }
+            }
+            attempt.TrySetResult(result);
+            return result;
+        }
+    }
+    void Resolved(string key, Resolving r) { resolving.Remove(key); if (answers.ContainsKey(r.Op)) { answerResolved.Add(r.Op); } Emit("question-resolved", null, AnswerResolved, r.Question, r.Op); }
+    // The response for a payload that answers exactly this request's questions, or null. Written by a JSON writer: nothing of the payload
+    // reaches the line unescaped.
+    static string? Response(ReadOnlySpan<byte> payload, CodexQuestion question)
+    {
+        JsonDocument doc;
+        try { doc = JsonDocument.Parse(payload.ToArray()); }
+        catch (JsonException) { return null; }
+        using (doc)
+        {
+            if (doc.RootElement.ValueKind != JsonValueKind.Object || doc.RootElement.EnumerateObject().Count() != question.Questions.Count(q => !q.Secret)) { return null; }
+            using var buffer = new MemoryStream();
+            using (var w = new Utf8JsonWriter(buffer))
+            {
+                w.WriteStartObject(); w.WriteStartObject("answers");
+                foreach (var q in question.Questions)
+                {
+                    // A secret question: no answer, and nothing the payload said of it (it may not name it at all, by the count above).
+                    if (q.Secret) { w.WriteStartObject(q.Id); w.WriteStartArray("answers"); w.WriteEndArray(); w.WriteEndObject(); continue; }
+                    if (!doc.RootElement.TryGetProperty(q.Id, out var given) || given.ValueKind != JsonValueKind.String || given.GetString() is not { Length: > 0 } answer) { return null; }
+                    var offered = q.Options?.Any(o => o.Label == answer) == true;
+                    // Words of the person's own only where the question takes them, and never blank.
+                    if (!offered && (q.Options is { Count: > 0 } && !q.Other || string.IsNullOrWhiteSpace(answer))) { return null; }
+                    w.WriteStartObject(q.Id); w.WriteStartArray("answers"); w.WriteStringValue(answer); w.WriteEndArray(); w.WriteEndObject();
+                }
+                w.WriteEndObject(); w.WriteEndObject();
+            }
+            return Encoding.UTF8.GetString(buffer.ToArray());
+        }
+    }
     async Task PumpAsync()
     {
         Op op; CodexTurnStart start;
@@ -231,7 +327,10 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             foreach (var e in batch) { yield return e; afterCursor = e.Cursor; }
         }
     }
-    public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(!ops.TryGetValue(operationId, out var op)
+    public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(answers.TryGetValue(operationId, out var answer)
+        ? !answer.Result.IsCompleted ? new AdapterResult(Outcome.Unknown, Reason: "reconciling") : answer.Result.Result.Outcome != Outcome.Answered ? answer.Result.Result
+            : new(Outcome.Evidence, answer.Result.Result.NativeId, State: answerResolved.Contains(operationId) ? AnswerResolved : ProviderAdmitted)
+        : !ops.TryGetValue(operationId, out var op)
         ? new AdapterResult(Outcome.Unknown, Reason: "unknown-operation") : new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : null, State: op.Now.State)); } }
     public Task QuiesceAsync(CancellationToken ct) { lock (gate) { quiesced = true; } return Task.CompletedTask; }
     public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => runtimeEpoch != RuntimeEpoch ? throw new InvalidOperationException("stale:runtime-epoch") : Resume();
@@ -245,9 +344,15 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         lock (gate)
         {
             if (threadId is null || Text(p, "threadId") != threadId) { return; }
-            // The server settled a request itself (answered elsewhere, or its turn interrupted): that question is closed.
+            // The server settled a request: one this adapter answered is resolved by it (read before or after the write returns); one
+            // still open was settled without us (answered elsewhere, or its turn interrupted) and is closed.
             if (method == "serverRequest/resolved")
             {
+                if (Prop(p, "requestId") is { ValueKind: JsonValueKind.String or JsonValueKind.Number } answered && resolving.TryGetValue(answered.GetRawText(), out var r))
+                {
+                    if (r.Written) { Resolved(answered.GetRawText(), r); } else { r.Seen = true; }
+                    return;
+                }
                 if (Prop(p, "requestId") is { ValueKind: JsonValueKind.String or JsonValueKind.Number } settled
                     && questions.Values.FirstOrDefault(q => q.NativeId.GetRawText() == settled.GetRawText()) is { } done)
                 {
@@ -286,9 +391,10 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         lock (gate) { if (!held.Remove(op)) { return; } ops.Remove(op.Key.Id); op.Payload = null; }
         op.Admission.TrySetResult(new(Outcome.Refused, Reason: reason, ProvenNoEffect: true));
     }
-    void Emit(string kind, Op? op, ReceiptState? state, Guid? question = null)
+    // answer: an answer operation's id, for a question event that is about one (it is not a send, so it has no Op).
+    void Emit(string kind, Op? op, ReceiptState? state, Guid? question = null, Guid? answer = null)
     {
-        log.Add(new(++cursor, kind, op?.Key.Id, op?.Now.Turn, question, state));
+        log.Add(new(++cursor, kind, answer ?? op?.Key.Id, op?.Now.Turn, question, state));
         if (log.Count > capacity) { log.RemoveAt(0); }
         Interlocked.Exchange(ref changed, new(TaskCreationOptions.RunContinuationsAsynchronously)).SetResult();
     }
