@@ -31,6 +31,8 @@ public static class ApproveCommands
             if (!Supported(session, id, questionId)) { return Fail(4, "refused: unsupported or stale approval"); }
             var shown = session.Question!;
             output.WriteLine(shown.Message);
+            // An approval's Input (P9a): what Approve lets run, printed after the message; Supported refused one that would mislead.
+            if (shown.Input is { } input) { output.WriteLine("It runs:"); output.WriteLine(input); }
             for (var i = 0; i < shown.Fields[0].Options!.Count; i++) { output.WriteLine($"{i + 1}. {shown.Fields[0].Options![i].Label}"); }
             output.WriteLine($"Choice: {choice}");
             await output.FlushAsync();
@@ -44,6 +46,9 @@ public static class ApproveCommands
             {
                 Id = id, Question = questionId, Request = request,
                 Fields = new Dictionary<string, JsonElement> { ["decision"] = JsonSerializer.SerializeToElement(choice) },
+                // Approve names the Input printed above to a host that asks for it (sessions.approveInput); Deny never does.
+                InputShown = choice == "approve" && shown.Input is { } printed && hello.Capabilities.Contains(QuestionInputs.Capability)
+                    ? QuestionInputs.Shown(printed) : null,
             };
             if (Answers.Check(shown, answer) is not null) { return Fail(4, "refused: unsupported answer"); }
             if (refused()) { return Fail(4, "refused: person invocation required"); }
@@ -78,6 +83,7 @@ public static class ApproveCommands
         session.Id == id && session.Agent == AgentKind.Copilot && session.Status == SessionStatus.Waiting
         && session.Question is { Kind: QuestionKind.Approval, Agent: null, Truncated: not true, AnswerAtMachine: not true, Escaped: null } question
         && question.Id == questionId && !string.IsNullOrWhiteSpace(question.Message) && !ShownText.Misleads(question.Message)
+        && (question.Input is null || !ShownText.Misleads(question.Input))
         && question.Fields is [{ Name: "decision", Type: FieldType.Choice, Required: true, AllowOther: not true,
             Title: null, Description: null, Default: null, Constraints: null,
             Options: [{ Value: "approve", Label: "Approve once" }, { Value: "deny", Label: "Deny" }] }];

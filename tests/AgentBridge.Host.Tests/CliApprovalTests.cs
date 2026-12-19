@@ -38,7 +38,9 @@ public sealed class CliApprovalTests : IAsyncLifetime
             object result = op switch
             {
                 Ops.Hello => new HelloResult(ProtocolJson.Version, new("fixture", "Fixture", "windows", "test"),
-                    scenario == "no-capability" ? [Capabilities.SessionsRead] : [Capabilities.SessionsRead, Capabilities.SessionsApprove]),
+                    scenario == "no-capability" ? [Capabilities.SessionsRead]
+                    : scenario == "old-host" ? [Capabilities.SessionsRead, Capabilities.SessionsApprove]
+                    : [Capabilities.SessionsRead, Capabilities.SessionsApprove, QuestionInputs.Capability]),
                 Ops.SessionGet => Read(data),
                 Ops.SessionAnswer => Answer(data),
                 _ => throw new InvalidOperationException("unexpected operation"),
@@ -57,7 +59,8 @@ public sealed class CliApprovalTests : IAsyncLifetime
             Id = scenario == "wrong-session" ? "another-session" : Id,
             Agent = scenario == "other-adapter" ? AgentKind.Codex : AgentKind.Copilot,
             Status = SessionStatus.Waiting, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new(),
-            Question = scenario == "missing" ? null : scenario == "changed" && reads > 1 ? question with { Message = "A different operation" } : question,
+            Question = scenario == "missing" ? null : scenario == "changed" && reads > 1 ? question with { Message = "A different operation" }
+                : scenario == "changed-input" && reads > 1 ? question with { Input = "rm -rf ./caf\u00e9" } : question,
         };
     }
 
@@ -91,6 +94,7 @@ public sealed class CliApprovalTests : IAsyncLifetime
         Assert.Equal(("decision", choice), (Assert.Single(sent.Fields!).Key, sent.Fields!["decision"].GetString()));
         Assert.Null(sent.Text);
         Assert.Null(sent.Confirm);
+        Assert.Null(sent.InputShown);
         Assert.Contains(question.Message, output.ToString());
         Assert.Contains("1. Approve once", output.ToString());
         Assert.Contains("2. Deny", output.ToString());
@@ -113,6 +117,8 @@ public sealed class CliApprovalTests : IAsyncLifetime
     [InlineData("wrong-session")]
     [InlineData("other-adapter")]
     [InlineData("changed")]
+    [InlineData("changed-input")]
+    [InlineData("hidden-input")]
     [InlineData("no-capability")]
     [InlineData("invalid-choice")]
     [InlineData("person-lost")]
@@ -129,6 +135,8 @@ public sealed class CliApprovalTests : IAsyncLifetime
             "form" => question with { Kind = QuestionKind.Form },
             "multiple" => question with { Fields = [.. question.Fields, question.Fields[0] with { Name = "another" }] },
             "hidden" => question with { Message = "\u001b[2JHidden operation" },
+            "changed-input" => question with { Input = "git push --force origin main" },
+            "hidden-input" => question with { Input = "\u001b[2Jgit push --force origin main" },
             "field-text" => question with { Fields = [question.Fields[0] with { Description = "Unrendered instruction" }] },
             _ => question,
         };
@@ -138,6 +146,21 @@ public sealed class CliApprovalTests : IAsyncLifetime
         Assert.DoesNotContain(Ops.SessionAnswer, operations);
         Assert.NotEqual("", error.ToString());
         Assert.DoesNotContain("\u001b", output.ToString(), StringComparison.Ordinal);
+    }
+
+    // P9a: an approval's Input is printed after its message, and Approve names it with #8492's vector to a host offering
+    // sessions.approveInput. Deny, and a host from before it, send none.
+    [Theory]
+    [InlineData("approve", "", "d20c97f7d0825f2f93cb4052cd7e62799a2f731d5cecc35b5e6e21910362d940")]
+    [InlineData("deny", "", null)]
+    [InlineData("approve", "old-host", null)]
+    public async Task Cli_approve_prints_an_approvals_Input_and_names_it_on_Approve(string choice, string host, string? shown)
+    {
+        scenario = host;
+        question = question with { Input = "git push --force origin main" };
+        Assert.Equal(0, await Run(choice));
+        Assert.Equal(shown, sent!.InputShown);
+        Assert.Contains("It runs:" + Environment.NewLine + "git push --force origin main" + Environment.NewLine, output.ToString());
     }
 
     [Theory]
