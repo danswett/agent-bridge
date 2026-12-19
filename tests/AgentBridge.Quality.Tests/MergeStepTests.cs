@@ -262,6 +262,7 @@ public sealed class MergeStepTests : IDisposable
     [InlineData("running", "0\n", "", "")]
     [InlineData("unlisted", "0\n", "", "")]
     [InlineData("other-head", "0\n", "", "")]
+    [InlineData("dirty", "0\n", "", "it conflicts with main (DIRTY)")]
     public void It_refreshes_nothing_it_cannot_show_is_safe(string shape, string stack, string calls, string why)
     {
         var vars = Fresh();
@@ -274,6 +275,7 @@ public sealed class MergeStepTests : IDisposable
             if (shape == "running") suites["nodes"]!.AsArray().Add(JsonNode.Parse("""{"workflowRun":{"databaseId":10,"event":"pull_request","workflow":{"name":"CI"}},"status":"QUEUED","checkRuns":{"totalCount":0,"nodes":[]}}"""));
             if (shape is "running" or "unlisted") suites["totalCount"] = 2;
             if (shape == "other-head") pr["headRefOid"] = Main;
+            if (shape == "dirty") pr["mergeStateStatus"] = "DIRTY";
         }, vars: vars, stack: stack);
 
         Assert.Equal((0, calls, ""), (run.Exit, run.Calls, run.Summary));
@@ -323,6 +325,7 @@ public sealed class MergeStepTests : IDisposable
     [InlineData("held", "arm-check no longer refuses it only as stale (arm: no reason=")]
     [InlineData("review-failed", "arm-check no longer refuses it only as stale (arm: no reason=")]
     [InlineData("stacked", "it is the base of another open pull request")]
+    [InlineData("conflicted", "it conflicts with main (DIRTY)")]
     public void A_pull_request_that_changed_since_the_snapshot_is_not_closed(string shape, string why)
     {
         var run = Run(Stale, vars: Fresh(), stack: shape == "stacked" ? "0\n|1\n" : "0\n", reread: root =>
@@ -334,6 +337,7 @@ public sealed class MergeStepTests : IDisposable
             if (shape == "ci-again") suites["nodes"]![0]!["status"] = "IN_PROGRESS";
             if (shape == "closed") pr["state"] = "CLOSED";
             if (shape == "drafted") pr["isDraft"] = true;
+            if (shape == "conflicted") pr["mergeStateStatus"] = "DIRTY";
             if (shape == "held") pr["labels"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"name":"hold"}]}""");
             if (shape == "review-failed")
                 pr["commits"]!["nodes"]![0]!["commit"]!["status"]!["contexts"]!.AsArray().First(s => (string?)s!["context"] != "merge-rule")!["state"] = "FAILURE";

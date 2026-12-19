@@ -224,6 +224,7 @@ static class MergeStepCommand
                 : !Is(pull["isCrossRepository"], false) ? "it is from another repository"
                 : Text(pull["baseRefName"]) != "main" ? "its base is not main"
                 : Text(pull["headRefOid"]) != head ? "its head is not the one judged"
+                : Text(pull["mergeStateStatus"]) == "DIRTY" ? "it conflicts with main (DIRTY)"
                 : suites?["totalCount"] is not JsonValue total || !total.TryGetValue<int>(out var count) || count != nodes.Count ? "its CI runs could not all be read"
                 : ci.Any(s => Text(s?["status"]) != "COMPLETED") ? "its CI is queued or running"
                 : hours is not { } h ? "the age of its newest CI run is unreadable"

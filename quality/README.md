@@ -2039,7 +2039,8 @@ A green run says nothing about a main it never saw.
 - **The refresh** (merge-step, so only with `MERGE_STEP` on). A ready pull request into main that arm-check refuses only as stale
   (its stale line, above) is closed and reopened so CI runs on a new merge with current main, with one comment saying why, when
   `FRESHNESS_REFRESH` is `on`; otherwise merge-step logs `#<n> would refresh at <head>: ...`. It never refreshes a draft, one from
-  another repository, one another open pull request is based on, one whose CI is queued or running, or one whose suites it can't
+  another repository, one another open pull request is based on, one that conflicts with main (`DIRTY`: GitHub runs no CI on it, so
+  a refresh would only repeat), one whose CI is queued or running, or one whose suites it can't
   all read; anything it can't read is no refresh, logged `#<n> not refreshed at <head>: <why>`. At most `FRESHNESS_REFRESH_MAX`
   (default 2; a value that isn't a count refreshes none) a run, oldest first. Just before the close it reads the pull request again and
   judges it again: arm-check must still refuse it only as stale at the same head, and the guards and the stack-base read must
