@@ -974,4 +974,7 @@ public static partial class CommandLine
         }
         return found?.ToLowerInvariant();
     }
+
+    // A headless keeper's runtime (AcpRuntime): `copilot --acp`, whose command line names no session (#8665).
+    public static bool IsCopilotAcp(string? commandLine) => Split(commandLine).Skip(1).Contains("--acp");
 }

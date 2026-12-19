@@ -454,6 +454,33 @@ public sealed class HeadlessLauncherTests : IDisposable
         return (key, session);
     }
 
+    // #8665: discovery's link from a keeper's `copilot --acp` runtime (no lock, no session on its command line) to its session: under a
+    // registered keeper that named it, by pid and start, a resumed keeper too; none while suspended, under another keeper or at another start.
+    [Fact]
+    public async Task A_runtime_under_a_keeper_that_named_its_session_is_that_sessions_for_discovery()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var at = DateTimeOffset.UtcNow;
+        var runtime = new AgentBridge.Host.Core.Processes.AgentProcess(5001, at, "copilot --acp");
+        AgentBridge.Local.PeerProcess P(int id, DateTimeOffset? started) => new(id, started, null);
+        var trees = new Dictionary<int, AgentBridge.Local.ProcessAncestry> { [5001] = new([P(5001, at), P(Keeper.Pid, Keeper.StartedAt)], true) };
+        HeadlessLauncher Over() => Open(ancestry: id => trees.GetValueOrDefault(id, AgentBridge.Local.ProcessAncestry.Unknown));
+        var (key, session) = await Suspended(Over());
+        var headless = Over();
+        Assert.Empty(headless.SessionsOf([runtime]));
+
+        var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await resuming);
+        Assert.Equal(session, headless.SessionsOf([runtime])[5001]);
+        Assert.Empty(headless.SessionsOf([runtime with { StartedAt = at.AddSeconds(5) }]));
+        trees[5001] = new([P(5001, at), P(Keeper.Pid, Keeper.StartedAt.AddMinutes(-3))], true);
+        Assert.Empty(headless.SessionsOf([runtime]));
+    }
+
     [Fact]
     public async Task A_suspended_launch_is_resumed_by_a_keeper_that_loads_its_session()
     {

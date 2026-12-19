@@ -86,6 +86,11 @@ public sealed partial class InboxStore
     public IReadOnlyList<(Guid Request, LaunchRow Row)> StartingLaunches() => Rows("SELECT request, nonce, started FROM launches WHERE keeper IS NULL",
         r => (r.GetGuid(0), new LaunchRow(r.GetGuid(1), null, new DateTimeOffset(r.GetInt64(2), TimeSpan.Zero))));
 
+    // #8665: each registered keeper that named its session, as (keeper identity, session); discovery links the keeper's runtime by it.
+    public IReadOnlyList<(string Keeper, string Session)> NamedKeepers() => [.. Rows("SELECT keeper FROM launches WHERE keeper LIKE '% %'",
+            r => LaunchRow.Read(Guid.Empty, r.GetString(0), default))
+        .Where(row => row is { Registered: true, Keeper: not null, Session: not null }).Select(row => (row.Keeper!, row.Session!))];
+
     // Persists `starting(request, nonce)` before any spawn; a known request keeps its row and nonce.
     public string? BeginLaunch(Guid requestId, Guid nonce) => Progress(() =>
     {
