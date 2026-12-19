@@ -900,7 +900,11 @@ only.
 
 **What a question asks.** The host says it takes this: its `keeper.session` ack is `{ "result": "committed", "questionContent": true }`.
 It accepts `asked` only in exactly the shape below (no other member, no null, every cap the keeper keeps, and `AskedQuestion.Invalid()`
-null), keeps it with the report, and refuses anything else `bad-argument` and keeps nothing. Showing it on the session is a later slice. A keeper whose adapter can say what
+null), keeps it with the report, and refuses anything else `bad-argument` and keeps nothing. A Claude session the host's inbox owns shows it as its
+`question` (status `waiting`), with id the bridge question UUID: an approval as the host's own (`decision`, approve once or deny) with the call as
+`input`, a form with the keeper's fields in its order (an option's description listed under its field's). The first still open is shown, with
+`waiting` the count when more are; it goes when it closes, or once the connection it was said on closes (a keeper lost), and comes back
+when the keeper reports it again, asked when it first was. A Copilot session still shows what its own events say. A keeper whose adapter can say what
 its questions ask (`IQuestionSource`, [inbox-contract.md](inbox-contract.md) §6) reads the `keeper.session` ack of each connection it names
 its session on. Only an ack carrying `"questionContent": true` (JSON true; absent, false or any other kind is a host that does not take it)
 makes the keeper add one optional member to the reports it sends on that connection, until it names its session again:

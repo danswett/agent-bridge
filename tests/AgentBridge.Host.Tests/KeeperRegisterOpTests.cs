@@ -99,7 +99,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Null(questions.Find(Session, question));
 
         Assert.Equal("recorded", Of(new KeeperQuestionOp(() => launch, questions, _ => Keeper).Handle(new Chan(), Asked()), "result"));
-        Assert.Equal(new KeeperQuestions.Asked(epoch, "acp-turn-1"), questions.Find(Session, question));
+        Assert.Equal(new KeeperQuestions.Asked(epoch, "acp-turn-1"), questions.Find(Session, question)! with { Via = null });
     }
 
     // R5 (P6b1): the host says it takes what a question asks; the keeper's own `asked` (KeeperQuestionReports.Wire) is kept whole, and its
@@ -129,7 +129,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal("recorded", Of(Report("another-turn", true), "result"));
         Assert.NotNull(questions.Find(Session, question)!.Content);
         Assert.Equal("recorded", Of(Report("t1", true), "result"));
-        Assert.Equal(new KeeperQuestions.Asked(epoch, "t1", null, true), questions.Find(Session, question));
+        Assert.Equal(new KeeperQuestions.Asked(epoch, "t1", null, true), questions.Find(Session, question)! with { Via = null });
     }
 
     // Anything but exactly the keeper's shape is refused whole, never kept in part: a question that cannot be shown whole is not shown.

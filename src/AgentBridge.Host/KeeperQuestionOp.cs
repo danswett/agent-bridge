@@ -1,7 +1,9 @@
 using System.Text;
 using System.Text.Json;
+using AgentBridge.Host.Core.Parsing;
 using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Launch;
+using AgentBridge.Protocol;
 using AgentBridge.Transport;
 
 namespace AgentBridge.Host;
@@ -41,7 +43,7 @@ public sealed class KeeperQuestionOp(Func<HeadlessLaunch?> launch, KeeperQuestio
         if (client(channel) is not { } keeper) { return Refused(KeeperRegistration.NotSpawned, "the keeper process could not be read"); }
         if (!headless.Keeps(request, keeper.Identity, session)) { return Refused("wrong-keeper", "this keeper does not keep that session"); }
         if (closed) { questions.Close(session, question, epoch, turn); }
-        else { questions.Open(session, question, epoch, turn, asked); }
+        else { questions.Open(session, question, epoch, turn, asked, channel); }
         return new { result = "recorded" };
     }
 
@@ -109,24 +111,79 @@ public sealed class KeeperQuestionOp(Func<HeadlessLaunch?> launch, KeeperQuestio
 // keeper reconnects and reports again. An entry is kept past its form's close (the host never hears one close), so an answer the host admits
 // as its form closes on the runtime (HostInboxDelivery.AnswerAsync) is still appended and its keeper settles it stale (stale:question); the
 // oldest go past Capacity. A form reported again (a reconnect, a new keeper's epoch) is replaced.
-public sealed class KeeperQuestions
+// R5 (P6b2): what a headless Claude session shows it asks is what its keeper said (Showing): no transcript holds a pending permission ask.
+public sealed class KeeperQuestions(Func<DateTimeOffset>? now = null)
 {
     public const int Capacity = 1024;
     // Content: what it asks, when its keeper said (R5); null once it closes, or when not said. Closed: its keeper said it closed.
-    public sealed record Asked(Guid Epoch, string Turn, AskedQuestion? Content = null, bool Closed = false);
+    // Shown: Content as a session shows it, built once; Via: the connection it was said on, and shown only while that is open (a keeper lost).
+    public sealed record Asked(Guid Epoch, string Turn, AskedQuestion? Content = null, bool Closed = false)
+    {
+        public Question? Shown { get; init; }
+        public IProtocolChannel? Via { get; init; }
+    }
 
+    readonly Func<DateTimeOffset> now = now ?? (() => DateTimeOffset.UtcNow);
     readonly Lock gate = new();
     readonly Dictionary<(string Session, Guid Question), Asked> open = [];
     readonly Queue<(string Session, Guid Question)> order = new();
 
-    public void Open(string session, Guid question, Guid epoch, string turn, AskedQuestion? content = null)
+    // A session whose shown question may have changed: one opened or closed, or the connection one was said on gone.
+    public event Action<string>? Changed;
+
+    public void Open(string session, Guid question, Guid epoch, string turn, AskedQuestion? content = null, IProtocolChannel? via = null)
     {
         lock (gate)
         {
             if (!open.ContainsKey((session, question))) { order.Enqueue((session, question)); }
-            open[(session, question)] = new(epoch, turn, content);
+            // Reported again (a reconnect), it was asked when it was first.
+            var at = open.GetValueOrDefault((session, question)) is { Closed: false, Shown: { } was } ? was.AskedAt : now();
+            open[(session, question)] = new(epoch, turn, content) { Shown = content is null ? null : Shown(question, content, at), Via = via };
             while (open.Count > Capacity && order.TryDequeue(out var oldest)) { open.Remove(oldest); }
         }
+        via?.Closed.ContinueWith(_ => Changed?.Invoke(session), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        Changed?.Invoke(session);
+    }
+
+    // The question a session shows: the first still open of those its keeper said the content of, on a connection still open, saying how many wait.
+    public Question? Showing(string session)
+    {
+        lock (gate)
+        {
+            var shown = order.Where(k => k.Session == session).Select(k => open.GetValueOrDefault(k))
+                .Where(a => a is { Closed: false, Shown: not null } && a.Via?.IsOpen != false).Select(a => a!.Shown!).ToList();
+            return shown.Count switch { 0 => null, 1 => shown[0], _ => shown[0] with { Waiting = shown.Count } };
+        }
+    }
+
+    // An approval keeps the host's own decision (approve once or deny, InboxReplies says Allow or Deny to the keeper) and carries the call as
+    // Input, so the input gate and every client treat it as any other; a form's fields are the keeper's, in its order.
+    internal static Question Shown(Guid id, AskedQuestion asked, DateTimeOffset at)
+    {
+        if (asked.Kind == AskedKind.Approval) { return QuestionMapper.Approval(id.ToString("D"), asked.Message, at) with { Input = asked.Input }; }
+        var fields = asked.Fields.Select(f => new Field
+        {
+            Name = f.Name,
+            Title = f.Title,
+            Description = Described(f),
+            Type = f.Type switch { AskedType.Multi => FieldType.Multi, AskedType.Text => FieldType.Text, _ => FieldType.Choice },
+            Options = f.Type == AskedType.Text ? null : [.. f.Options.Select(o => new Option(o.Value))],
+            AllowOther = f.AllowOther ? true : null,
+            Required = true,
+        }).ToList();
+        var message = Limits.KeepStart(asked.Message, Limits.QuestionMessage)!;
+        return new Question
+        {
+            Id = id.ToString("D"), Kind = QuestionKind.Form, Message = message, Truncated = message.Length < asked.Message.Length ? true : null,
+            Fields = fields, AskedAt = at,
+        };
+    }
+
+    // An option's description has nowhere of its own on a Field: it is listed under the field's.
+    static string? Described(AskedField f)
+    {
+        var about = f.Options.Where(o => o.Description is { Length: > 0 }).Select(o => $"- **{o.Value}**: {o.Description}").ToList();
+        return about.Count == 0 ? f.Description : string.Join("\n", f.Description is { Length: > 0 } d ? [d, "", .. about] : about);
     }
 
     public Asked? Find(string session, Guid question) { lock (gate) { return open.GetValueOrDefault((session, question)); } }
@@ -137,10 +194,9 @@ public sealed class KeeperQuestions
     {
         lock (gate)
         {
-            if (open.GetValueOrDefault((session, question)) is { } asked && asked.Epoch == epoch && asked.Turn == turn)
-            {
-                open[(session, question)] = asked with { Content = null, Closed = true };
-            }
+            if (open.GetValueOrDefault((session, question)) is not { } asked || asked.Epoch != epoch || asked.Turn != turn) { return; }
+            open[(session, question)] = asked with { Content = null, Closed = true, Shown = null };
         }
+        Changed?.Invoke(session);
     }
 }

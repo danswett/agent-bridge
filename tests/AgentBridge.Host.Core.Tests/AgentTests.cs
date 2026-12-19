@@ -248,6 +248,37 @@ public class ClaudeTests
         // Shown, not answered from: a name that is not what was written has no answer to be matched to.
         Assert.True(session.Question.AnswerAtMachine);
     }
+
+    [Fact]
+    public async Task A_question_its_keeper_says_a_headless_Claude_session_asks_is_shown_waiting_until_it_goes_and_never_on_another_agent()
+    {
+        await using var s = new Session_();
+        const string copilot = "77777777-7777-4777-8777-777777777777";
+        s.F.CopilotSession(copilot, 100);
+        s.F.Processes.Run(AgentKind.Copilot, 100);
+        var working = await s.After(Claude.User("push it", 1), Claude.Assistant(2, null, Claude.Thinking("pushing")));
+        Assert.Equal(SessionStatus.Working, working.Status);
+        var asked = new Question
+        {
+            Id = "0b6c8a1e-3f0e-4f8a-9c55-1d2e3f405162", Kind = QuestionKind.Approval, Message = "Allow **Bash**?", AskedAt = Fixture.T0.AddSeconds(3),
+            Fields = [new Field { Name = "decision", Type = FieldType.Choice, Options = QuestionMapper.ApprovalOptions, Required = true }],
+            Input = "git push --force origin main",
+        };
+        Question? kept = asked;
+        s.Source.KeeperQuestion = _ => kept;
+        await s.Source.KeeperQuestionChangedAsync(Id);
+        await s.Source.KeeperQuestionChangedAsync(copilot);
+        var waiting = s.Source.Get(Id)!;
+        Assert.Equal((SessionStatus.Waiting, Fixture.T0.AddSeconds(3)), (waiting.Status, waiting.StatusSince));
+        Assert.Equal(asked, waiting.Question);
+        Assert.Null(s.Source.Get(copilot)!.Question);
+
+        kept = null;
+        await s.Source.KeeperQuestionChangedAsync(Id);
+        var resumed = s.Source.Get(Id)!;
+        Assert.Equal(SessionStatus.Working, resumed.Status);
+        Assert.Null(resumed.Question);
+    }
 }
 
 public class CodexTests

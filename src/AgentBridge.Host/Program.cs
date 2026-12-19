@@ -670,6 +670,9 @@ async Task<int> ServeAsync(HostHandover handover)
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.
     using var inboxDelivery = new HostInboxDelivery(hostInbox, () => identity.Account?.AccountId, ServeReadOnly, headless.Channels.WakeAsync, () => DateTimeOffset.UtcNow, Log)
         { OpenQuestion = headless.Questions.Find };
+    // R5 (P6b2): a headless Claude session shows what its keeper says it asks, while the host's inbox owns it.
+    source.KeeperQuestion = id => { try { return hostInbox.Owns(id) ? headless.Questions.Showing(id) : null; } catch (Exception) { return null; } };
+    headless.Questions.Changed += id => _ = source.KeeperQuestionChangedAsync(id);
     headless.HoldFirstPrompt = inboxDelivery.Hold;
     headless.DeliverFirstPrompt = inboxDelivery.DeliverFirstPromptAsync;
     var (answers, replies, attachments, stops) = Typists(source, g5, processes, writes, Path.Combine(identity.Folder, "attachments"), attempts, replyClaims, relayBlobs, codexUnsettled, deliveryGate, Fenced, inputOwnership, headless, inboxDelivery);
