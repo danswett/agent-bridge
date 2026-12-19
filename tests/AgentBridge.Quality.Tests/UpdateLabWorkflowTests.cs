@@ -247,4 +247,22 @@ public sealed class UpdateLabWorkflowTests
         Assert.InRange(alive, relay, Harness.IndexOf("finally {", relay, StringComparison.Ordinal));
         Assert.True(Harness.IndexOf("Set-Content $stopProbe 'stop'", StringComparison.Ordinal) > alive);
     }
+    // #8399: the three uploaded files are chosen by name; once the verdict is written each is held to a cap, and the verdict's exit code survives.
+    [Fact]
+    public void The_harness_caps_each_uploaded_file_after_the_verdict_and_keeps_its_exit_code()
+    {
+        var verdict = Harness.IndexOf("dotnet $quality update-lab-verdict ", StringComparison.Ordinal);
+        var tail = Harness[verdict..];
+        Assert.StartsWith("dotnet $quality update-lab-verdict --run $runFile --samples $samples --mode $Mode.ToLowerInvariant() --attempt $Attempt --case $Case --out (Join-Path $Out 'result.json') @summary\n$code = $LASTEXITCODE\n", tail, StringComparison.Ordinal);
+        Assert.Contains("foreach ($cap in @{ 'result.json' = 2MB; 'run.json' = 2MB; 'samples.jsonl' = 64MB }.GetEnumerator()) {\n"
+            + "    $file = Get-Item -LiteralPath (Join-Path $Out $cap.Key) -Force -ErrorAction SilentlyContinue\n"
+            + "    if ($file -and ($file.LinkType -or $file.PSIsContainer -or $file.Length -gt $cap.Value)) {\n"
+            + "        Remove-Item -LiteralPath $file.FullName -Recurse -Force\n"
+            + "        Set-Content -LiteralPath $file.FullName '{\"removed\":\"not a plain file within the lab''s upload cap\"}'\n", tail, StringComparison.Ordinal);
+        Assert.EndsWith("}\nexit $code\n", tail, StringComparison.Ordinal);
+        Assert.Single(Regex.Matches(Harness, @"^exit ", RegexOptions.Multiline));
+        // The caps are the upload's three paths and no others.
+        var path = ((YamlMappingNode)Assert.Single(Steps, s => s.Children.TryGetValue("uses", out var a) && a.ToString().StartsWith("actions/upload-artifact@", StringComparison.Ordinal))["with"])["path"].ToString();
+        Assert.Equal(["result.json", "run.json", "samples.jsonl"], path.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(p => p[30..]));
+    }
 }
