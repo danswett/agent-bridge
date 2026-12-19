@@ -261,12 +261,16 @@ public sealed class LaunchScanTests : LaunchFlowFixture
         return archived;
     }
 
-    [Fact]
-    public async Task Resuming_an_archived_session_restores_it_and_resumes_it()
+    // An Agency-only host resumes Copilot's sessions too, so it restores them as well.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Resuming_an_archived_session_restores_it_and_resumes_it(bool agencyOnly)
     {
         Stored(First, "Old work", DateTime.UtcNow.AddDays(-30));
         var archived = Archive(First);
-        var service = Service(new Scans(), agencyInstalled: false);
+        if (agencyOnly) { locator.Installed.Remove("copilot"); }
+        var service = Service(new Scans(), agencyInstalled: agencyOnly);
 
         var result = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
 
