@@ -35,6 +35,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         public ReadOnlyMemory<byte>? Payload = payload;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
+        public bool First { get; init; }
     }
     sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End);
     // An open item/tool/requestUserInput: the server's request id as written (to answer it by, next slice), its turn, and what it asks.
@@ -48,9 +49,9 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     // Steers (§5a): reserved before turn/steer is written, so a retry shares the one attempt and another fingerprint conflicts. Now is
     // the steer's receipt: provider-admitted once the server accepts it, runtime-ingested on an item that names it, processed when its
     // turn completes.
-    sealed class Steered(string fingerprint, string turn, TaskCompletionSource<AdapterResult> attempt)
+    sealed class Steered(string fingerprint, string digest, string turn, TaskCompletionSource<AdapterResult> attempt)
     {
-        public readonly string Fingerprint = fingerprint, Turn = turn;
+        public readonly string Fingerprint = fingerprint, Digest = digest, Turn = turn;
         public readonly TaskCompletionSource<AdapterResult> Attempt = attempt;
         public ReceiptState? Now;
     }
@@ -163,8 +164,25 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         lock (gate) { (threadId, planModel) = (id, plan ? model ?? Text(thread, "model") : null); Emit("negotiated", null, null); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
     }
-    // Admitted only once turn/start is answered with a turn id; until it is sent a caller cancel withdraws it without effect.
+    // §5a: the keeper decides. It steers through SteerAsync with the turn it read, and it holds the rules about when (one a minute for
+    // agents' mail, the owner's exemption, ordinary mail held two minutes). So a send never steers on its own: if it did, a message the
+    // keeper chose to send because the limit said "not now" would be steered anyway. An urgent append that is sent (no turn open, the
+    // limit, or a steer refused or stale with no effect) waits for the turn's end like any other, ahead of ordinary mail and behind
+    // earlier urgent mail. A message whose steer was admitted, or whose outcome is unknown, is never written again by this door:
+    // that attempt answers it.
     public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct)
+    {
+        var f = envelope.Fields;
+        lock (gate)
+        {
+            if (steers.TryGetValue(f.OperationId, out var known))
+            { return known.Digest.Equals(f.PayloadDigest, StringComparison.OrdinalIgnoreCase) ? known.Attempt.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
+        }
+        return QueueAsync(envelope, ct, first: f.Verb == Verb.Append && f.Class == MessageClass.Urgent);
+    }
+    // Admitted only once turn/start is answered with a turn id; until it is sent a caller cancel withdraws it without effect.
+    // first: ahead of what already waits (urgent and owner mail), behind any other such message.
+    Task<AdapterResult> QueueAsync(Envelope envelope, CancellationToken ct, bool first)
     {
         var f = envelope.Fields;
         if (f.Payload.Length > MaxInputBytes) { return Done(Outcome.Unsupported, "unsupported:max-input-bytes"); }
@@ -175,7 +193,9 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             if (lost || threadId is null) { return Done(Outcome.Refused, lost ? "codex:transport-closed" : "codex:not-negotiated"); }
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
-            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload));
+            ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload) { First = first };
+            // Ahead of ordinary mail, in acceptance order among its own kind.
+            if (first) { held.Insert(held.TakeWhile(h => h.First).Count(), op); } else { held.Add(op); }
         }
         if (ct.CanBeCanceled) { ct.Register(() => Withdraw(op, "withdrawn-before-turn-start")); }
         _ = PumpAsync();
@@ -189,7 +209,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     // was taken into the turn (runtime-ingested), and the turn's completed end that it was processed.
     public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => SteerInto(envelope, envelope.Fields.ExpectedTurnId);
 
-    // turn: the turn the message is meant for.
+    // turn: the turn the message is meant for, as the keeper read it.
     Task<AdapterResult> SteerInto(Envelope envelope, string? turn)
     {
         var f = envelope.Fields;
@@ -203,7 +223,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             if (string.IsNullOrEmpty(turn) || current?.Id != turn) { return Done(Outcome.Stale, "stale:turn", RejectedStale); }
             if (steers.Count >= capacity && steers.FirstOrDefault(s => s.Value.Attempt.Task.IsCompleted) is { Value: not null } done) { steers.Remove(done.Key); }
             if (steers.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
-            steers[f.OperationId] = steer = new(envelope.Fingerprint, turn, new(TaskCreationOptions.RunContinuationsAsynchronously));
+            steers[f.OperationId] = steer = new(envelope.Fingerprint, f.PayloadDigest, turn, new(TaskCreationOptions.RunContinuationsAsynchronously));
             call = new(threadId, [new("text", Encoding.UTF8.GetString(f.Payload.Span))], turn, f.OperationId.ToString("D"));
         }
         return Written();
