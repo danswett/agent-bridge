@@ -65,6 +65,20 @@ public sealed class SupervisorModeTests : IDisposable
         public AgentBridge.Host.Core.Processes.AgentProcessObservation Observe(AgentBridge.Protocol.AgentKind agent) => new(GetAgentProcesses(agent), known) { Listed = listed };
     }
 
+    // #8401 S3c: a slot's launcher ties its host to its kill job until the supervisor owns the root, then never.
+    [Fact]
+    public void A_slots_launcher_ties_its_host_until_the_supervisor_owns_the_root()
+    {
+        var slot = Directory.CreateDirectory(Path.Combine(Root, "slots", "a")).FullName;
+        File.WriteAllText(Path.Combine(Root, "Update.exe"), "");
+        Assert.True(SupervisorMode.TiesHost(slot));
+
+        Own();
+
+        Assert.False(SupervisorMode.TiesHost(slot));
+        Assert.True(SupervisorMode.TiesHost(Directory.CreateDirectory(Path.Combine(Root, "elsewhere")).FullName));
+    }
+
     [Fact]
     public void Only_the_supervise_verb_is_this_mode()
     {

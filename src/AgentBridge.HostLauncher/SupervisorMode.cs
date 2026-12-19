@@ -89,6 +89,11 @@ internal static class SupervisorMode
                 : SupervisorCallers.Refusal(op, peer, root, InstallStateFile.NamedFolders(root), () => known);
         };
 
+    // #8401 S3c: whether the launcher ties its host to its kill-on-close job (HostJob). Not once the supervisor owns the
+    // root, so neither a launcher ended nor a supervisor replacing itself ever ends a host; the host then looks for the
+    // app's Stop itself and starts its own replacement on host.restart, as an untied host always has.
+    internal static bool TiesHost(string payload) => !(SlotEntry.RootForPayload(payload) is { } root && UpdateOwner.Supervisor(root));
+
     // Reads each profile's host as the app does: its Stop marker, then its launcher's record of itself
     // (HostLauncherContract), told apart from a reused pid by its start time.
     internal static SupervisorStatus Snapshot(string profiles)
