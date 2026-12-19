@@ -19,11 +19,14 @@ public sealed class ClaudeClientTests
         // Returns once every line said so far was handled: the client is back asking for the one after them.
         public async Task Handled() { for (var i = 0; Volatile.Read(ref asked) <= Volatile.Read(ref said) && i < 1000; i++) { await Task.Delay(5); } }
         public bool FailWrites; // the stream stays open but writes fail
+        public Exception? FailWith; // the write throws this, whatever it is
+        public volatile bool Holding; // a write reached Hold and waits there
         public Task? Hold; // while set and not complete, a write waits here, holding the client's write lock
         public readonly List<string> Written = []; // every line the client wrote, in order
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
-            if (Hold is { } held) { await held; }
+            if (Hold is { } held) { Holding = true; await held; }
+            if (FailWith is { } thrown) { throw thrown; }
             if (FailWrites) { throw new IOException("write failed"); }
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); } // a line is read only after earlier ones were taken
             lock (Written) { Written.Add(line); }

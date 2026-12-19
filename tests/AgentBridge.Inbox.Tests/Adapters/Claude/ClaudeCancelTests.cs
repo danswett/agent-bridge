@@ -62,7 +62,7 @@ public sealed class ClaudeCancelTests
         Assert.Equal(Unknown(turn, "cancel-unknown-only:no-ownership-proof"), Brief(result));
         Assert.Equal((result, result), (await Cancel(turn).WaitAsync(Within), await Cancel(turn).WaitAsync(Within)));
         var id = Guid.Parse(turn);
-        Assert.Equal([("question-closed", null, null, null), ("cancel-requested", id, turn, S.CancelRequested), ("still-queued", queued.Fields.OperationId, turn, null), ("turn-end:error_during_execution", id, turn, null)],
+        Assert.Equal([("question-closed", null, turn, null), ("cancel-requested", id, turn, S.CancelRequested), ("still-queued", queued.Fields.OperationId, turn, null), ("turn-end:error_during_execution", id, turn, null)],
             (await Events(4, 4)).Select(e => (e.Kind, e.Op, e.Turn, e.State)));
         // Nothing queued was dropped: the runtime starts the queued message, and its receipts go on as for any message.
         claude.Lifecycle($"{queued.Fields.OperationId:D}", "started");
