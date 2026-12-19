@@ -325,14 +325,11 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     FleetLaunchReceipt Recorded(FleetLaunchContext context, GrantCounterResult record)
     {
         var row = record.Reservation!;
-        if (row.Caps is null) { return new(context.Input.Request, row.Grant, row.Generation,
-            new(row.Outcome switch { GrantLaunchOutcome.Refused => LaunchOutcome.Refused,
-                GrantLaunchOutcome.Failed => LaunchOutcome.Failed, _ => LaunchOutcome.Unconfirmed }),
-            null, false, null, null, "policy"); }
         var outcome = row.Outcome switch { GrantLaunchOutcome.Started => LaunchOutcome.Started, GrantLaunchOutcome.Refused => LaunchOutcome.Refused,
             GrantLaunchOutcome.Failed => LaunchOutcome.Failed, _ => LaunchOutcome.Unconfirmed };
         return new(context.Input.Request, row.Grant, row.Generation, new(outcome) { Session = row.Target?.Session },
-            row.Permissions, row.Target is not null && row.Permissions is "ask" or "allowAll", record.Usage, row.Caps, row.Reason);
+            row.Permissions, row.Target is not null && row.Permissions is "ask" or "allowAll", record.Usage, row.Caps,
+            row.Caps is null ? "policy" : row.Reason);
     }
     // On a registered (started) receipt, this reason is a note: the start's audit proof could not be read; the launch is not refused.
     internal const string AuditPending = "audit-unavailable";
