@@ -1279,6 +1279,13 @@ controls consume that same contract; this extraction does not disable or remove 
     A durable probe owner is spared the hold, never the account check; one whose pipe is dead
     goes on as before but is not restored.
     A demo app is a separate blocking instance, even when it names the updating profile.
+    A window swap (#8404) is a second way: `AgentBridge.exe --take-over --profile <profile>` starts
+    beside the running window, loads hidden, claims `Local\AgentBridgeApp.<profile>.next` (one
+    take-over at a time) and sets `.ready`. The old window, if nothing has quit it, saves its
+    placement and whether it was shown (`<profile>-view.json`, read once), releases the profile's
+    lock and quits; the new one takes the lock and shows as the old one was (or stays in the tray).
+    No lock within 5 s, or another take-over first, and the new one quits without saving its
+    placement, leaving the old window up. Nothing starts a take-over yet (#8401).
     An Install pressed on
     another device also waits while the host is not running or its sessions are not yet read in
     full (`sessions.synced`), so that it cannot say whether they are busy. Just before stopping the

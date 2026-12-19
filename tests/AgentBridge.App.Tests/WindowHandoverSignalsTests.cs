@@ -74,6 +74,20 @@ public sealed class WindowHandoverSignalsTests : IDisposable
         main.ReleaseMutex();
     }
 
+    // The old window hands over only to a take-over still waiting: one that gave up (OldStayed) let go of .next.
+    [Fact]
+    public void A_take_over_is_waiting_only_while_it_holds_the_next_lock()
+    {
+        using var main = new Mutex(false, $@"Local\{name}");
+        Assert.False(NamedHandoverSignals.Waiting(name));
+        using (var signals = new NamedHandoverSignals(name, main))
+        {
+            Assert.True(signals.ClaimNext());
+            Assert.True(OnAnotherThread(() => NamedHandoverSignals.Waiting(name)));
+        }
+        Assert.False(OnAnotherThread(() => NamedHandoverSignals.Waiting(name)));
+    }
+
     [Fact]
     public void The_view_is_read_once_and_a_missing_or_broken_one_reads_as_none()
     {
