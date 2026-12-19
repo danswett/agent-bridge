@@ -235,7 +235,8 @@ and `ubuntu-product` stay empty on such a push). SRE's conditions (notes `ci-vms
 - **C4:** the run summary names the borrowed shards ("Borrowed PR runners: …").
 
 A failed inventory read borrows nothing. A failed `runner-pool` job does not stop main either (SRE read of #8456): on a
-main push with static lists, product also runs after `runner-pool` ends `failure`, with `borrow` at `[]`, so every shard
+main push with static lists, product also runs after `runner-pool` ends `failure`, and reads `borrow` only from a job that
+ended `success` (a job that failed after its pool step still carries the output), so every shard
 takes its static runner, and quality-gate reports that failure as a warning rather than a failure. A running job that
 hangs hits its 5-minute timeout and falls back the same way. Elsewhere a failed `runner-pool` still stops product and fails
 the gate, since there it routes the shards.

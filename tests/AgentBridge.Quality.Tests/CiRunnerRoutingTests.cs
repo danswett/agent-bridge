@@ -416,10 +416,13 @@ public sealed class CiRunnerRoutingTests
     [InlineData("push", "windows-latest", false, "true", "windows-latest")]
     [InlineData("push", "ubuntu-latest", true, "", "ubuntu-latest")]
     [InlineData("workflow_dispatch", "windows-latest", true, "", "ab-ci-release")]
-    public void A_borrowed_main_shard_queues_for_the_pr_pool(string eventName, string os, bool borrowed, string spill, string expected)
+    // A runner-pool job that failed after its pool step still carries the borrow output (#8456 Q2): only a successful job lends.
+    [InlineData("push", "windows-latest", true, "", "ab-ci-main", "failure")]
+    [InlineData("push", "windows-latest", true, "true", "windows-latest", "failure")]
+    public void A_borrowed_main_shard_queues_for_the_pr_pool(string eventName, string os, bool borrowed, string spill, string expected, string pool = "success")
         => Assert.Equal(expected, $"{ProductRoute(eventName, 5, "true", "true", false, os, "true", false, "[]", "",
             new() { ["github.ref"] = "refs/heads/main", ["inputs.use_ab_ci"] = "true", ["vars.AB_CI_MAIN_PUSH_SHARDS"] = "1,2,3,4,5,6,7,8,9",
-                ["needs.plan.outputs.main-spill"] = spill, ["borrowReady"] = borrowed ? "true" : "false" })}");
+                ["needs.plan.outputs.main-spill"] = spill, ["borrowReady"] = borrowed ? "true" : "false", ["needs.runner-pool.result"] = pool })}");
 
     // ... and no push or pull request reaches the release pool: a PR, same repo or fork, with every switch on.
     [Theory]
@@ -683,7 +686,7 @@ public sealed class CiRunnerRoutingTests
             ["matrix.os"] = os, ["vars.AB_CI_SELF_HOSTED"] = enabled, ["vars.AB_CI_PR_SHARDS"] = prShards,
             ["github.repository"] = "owner/repo",
             ["github.event.pull_request.head.repo.full_name"] = eventName == "pull_request" ? (fork ? "fork/repo" : "owner/repo") : null,
-            ["vars.AB_CI_RUNNER_POOLS"] = reserved, ["poolReady"] = idle ? "true" : "false", ["borrowReady"] = "false",
+            ["vars.AB_CI_RUNNER_POOLS"] = reserved, ["poolReady"] = idle ? "true" : "false", ["borrowReady"] = "false", ["needs.runner-pool.result"] = "success",
             ["vars.AB_CI_LINUX_PRODUCT"] = linuxEnabled,
             ["linuxReady"] = System.Text.Json.JsonSerializer.Deserialize<int[]>(linux)!.Contains(shard) ? "true" : "false",
         };
