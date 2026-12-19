@@ -415,7 +415,8 @@ switch (command)
             return await AccountsCommands.RunAsync(rest, LoadIdentity().Folder, OperatingSystem.IsWindows() ? new WindowsCredentialVault() : null,
                 () => SecretInput.Read(Console.Error),
                 () => OperatingSystem.IsWindows() ? Environment.GetEnvironmentVariable(AccountsCommands.LegacyVariable, EnvironmentVariableTarget.User) : null,
-                (name, token, login) => accountCheck.CheckTokenAsync(name, token, login, CancellationToken.None), Console.Out, Console.Error);
+                (name, token, login) => accountCheck.CheckTokenAsync(name, token, login, CancellationToken.None), Console.Out, Console.Error,
+                scoped: p >= 0);
         }
     case "shadow":
         return await AgentBridge.Host.Shadow.ShadowCommand.RunAsync(arguments, options, HostVersion(), IsDevBuild(), Console.Out, Console.Error);

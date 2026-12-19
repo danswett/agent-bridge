@@ -35,13 +35,17 @@ public sealed class AccountsCommandsTests : IDisposable
 
     Task<int> Run(params string[] args) => Run(vault, args);
 
-    Task<int> Run(ICredentialVault? store, params string[] args) => AccountsCommands.RunAsync(["accounts", .. args], folder, store, () => secret, () => userToken,
+    Task<int> Run(bool scoped, params string[] args) => Run(vault, args, scoped);
+
+    Task<int> Run(ICredentialVault? store, params string[] args) => Run(store, args, false);
+
+    Task<int> Run(ICredentialVault? store, string[] args, bool scoped) => AccountsCommands.RunAsync(["accounts", .. args], folder, store, () => secret, () => userToken,
         (name, token, expected) =>
         {
             checks.Add((name, token, expected));
             return Task.FromResult(expected is { } e && !string.Equals(e, login, StringComparison.OrdinalIgnoreCase)
                 ? LaunchAccount.Refuse($"token '{name}' belongs to {login}, not {e}") : LaunchAccount.Allowed(token));
-        }, output, error);
+        }, output, error, scoped);
 
     LaunchConfig Launch()
     {
@@ -182,33 +186,38 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.Equal(1, await Run("remove", "work"));
     }
 
-    // #8449 (#7203 CCR): AgentBridge/agent-token/<name> is one credential for every profile of the user, so a token another
-    // profile's agent launches with is not removed from this one.
+    // #8449 (#7203 CCR): AgentBridge/agent-token/<name> is one credential for every profile of the user. Removing it with
+    // --profile unlinks that profile only, and deletes the value once no other profile lists or launches with it.
     [Fact]
-    public async Task Remove_refuses_a_token_another_profile_uses()
+    public async Task Remove_with_a_profile_keeps_the_value_another_profile_still_uses()
     {
         Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
         var other = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(folder)!, "fleet")).FullName;
         File.WriteAllText(Path.Combine(other, HostSettings.FileName), """{"launch":{"agents":{"agency":{"account":{"source":"token","name":"Work"}}}}}""");
 
-        Assert.Equal(1, await Run("remove", "work"));
+        Assert.Equal(0, await Run(true, "remove", "work"));
 
-        Assert.Contains("in use by agency in profile 'fleet'", error.ToString());
+        Assert.Contains("still used by profile 'fleet'", output.ToString());
+        Assert.Empty(Launch().Tokens);
         Assert.True(vault.Exists("AgentBridge/agent-token/work"));
-        Assert.Single(Launch().Tokens);
+        Assert.Equal(1, await Run(true, "remove", "work"));
+        Assert.Contains("not listed in this profile; still used by profile 'fleet'", error.ToString());
     }
 
     [Fact]
-    public async Task Remove_refuses_while_another_profiles_settings_cannot_be_read()
+    public async Task Remove_with_a_profile_deletes_the_value_no_other_profile_uses_and_counts_an_unreadable_one_as_using_it()
     {
         Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+        Assert.Equal(0, await Run("set", "spare", "--agent", "copilot"));
         var other = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(folder)!, "fleet")).FullName;
+        File.WriteAllText(Path.Combine(other, HostSettings.FileName), """{"launch":{"tokens":[{"name":"spare","agent":"copilot"}]}}""");
+        Assert.Equal(0, await Run(true, "remove", "work"));
+        Assert.False(vault.Exists("AgentBridge/agent-token/work"));
+
         File.WriteAllText(Path.Combine(other, HostSettings.FileName), "{ not json");
-
-        Assert.Equal(1, await Run("remove", "work"));
-
-        Assert.Contains("profile 'fleet', whose settings could not be read", error.ToString());
-        Assert.True(vault.Exists("AgentBridge/agent-token/work"));
+        Assert.Equal(0, await Run(true, "remove", "spare"));
+        Assert.Contains("'fleet' (its config.json could not be read)", output.ToString());
+        Assert.True(vault.Exists("AgentBridge/agent-token/spare"));
     }
 
     [Fact]

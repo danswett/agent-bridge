@@ -28,7 +28,8 @@ public static class AccountsCommands
     // vault: null off Windows. readSecret: the masked prompt or a piped line. userToken: the user-level COPILOT_GITHUB_TOKEN.
     // check: GitHub's answer for a token (name, value, expectedLogin), the launch's own identity check, before it is saved.
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string folder, ICredentialVault? vault, Func<string?> readSecret,
-        Func<string?> userToken, Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error)
+        Func<string?> userToken, Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error,
+        bool scoped = false)
     {
         var path = Path.Combine(folder, HostSettings.FileName);
         try
@@ -57,7 +58,7 @@ public static class AccountsCommands
                         return code;
                     }
                 case "remove" when args.Count == 3:
-                    return Remove(path, vault, args[2], output, error);
+                    return Remove(path, vault, args[2], scoped, output, error);
                 case "use" when args.Count == 4:
                     return Use(path, vault, args[2], args[3], output, error);
                 default:
@@ -180,7 +181,9 @@ public static class AccountsCommands
         return 0;
     }
 
-    static int Remove(string path, ICredentialVault? vault, string name, TextWriter output, TextWriter error)
+    // scoped (--profile given): the token is unlinked from that profile only. AgentBridge/agent-token/<name> is one credential
+    // for every profile of the user, so it is deleted only once no other profile lists or launches with the name.
+    static int Remove(string path, ICredentialVault? vault, string name, bool scoped, TextWriter output, TextWriter error)
     {
         if (!AgentToken.IsName(name)) { error.WriteLine($"'{name}' is not a token name."); return 2; }
         // Credential Manager ignores case, so `Work` is the same credential as `work`: names are matched as it would.
@@ -195,12 +198,7 @@ public static class AccountsCommands
                 error.WriteLine($"Token '{name}' is in use by {string.Join(", ", users)}; first run agent-bridge-host accounts use <agent> login|default. Nothing changed.");
                 return 1;
             }
-            // The credential is the user's, not this profile's: an agent in another profile launching with it keeps it.
-            if (OtherProfileUser(path, name, Same) is { } other)
-            {
-                error.WriteLine($"Token '{name}' {other}. Nothing changed.");
-                return 1;
-            }
+            var others = scoped ? OtherProfiles(path, name, Same) : [];
             var listed = 0;
             if (launch?["tokens"] is JsonArray tokens)
             {
@@ -210,6 +208,12 @@ public static class AccountsCommands
                 }
             }
             if (listed > 0 && !ConfigCommands.Save(path, root, error)) { return 1; }
+            if (others.Count > 0)
+            {
+                if (listed == 0) { error.WriteLine($"Token '{name}' is not listed in this profile; still used by profile {string.Join(", ", others)}."); return 1; }
+                output.WriteLine($"Removed token '{name}' from this profile; its saved value stays, still used by profile {string.Join(", ", others)}. Restart agent-bridge-host serve to apply it.");
+                return 0;
+            }
             bool deleted;
             try { deleted = vault?.Delete(AgentTokenTarget(name)) ?? false; }
             catch (Exception e) when (e is System.ComponentModel.Win32Exception or ExternalException)
@@ -223,28 +227,29 @@ public static class AccountsCommands
         return 0;
     }
 
-    static string? OtherProfileUser(string path, string name, Func<string?, string, bool> same)
+    // The profiles beside this one that list or launch with the token; one whose settings cannot be read is counted as using it.
+    static List<string> OtherProfiles(string path, string name, Func<string?, string, bool> same)
     {
         var folder = Path.GetDirectoryName(Path.GetFullPath(path))!;
-        if (Path.GetDirectoryName(folder) is not { } root) { return null; }
+        if (Path.GetDirectoryName(folder) is not { } root) { return []; }
+        var found = new List<string>();
         foreach (var other in Directory.EnumerateDirectories(root).Order(StringComparer.OrdinalIgnoreCase))
         {
             var profile = Path.GetFileName(other);
             var config = Path.Combine(other, HostSettings.FileName);
             if (!AgentBridge.Transport.ProfileFolders.IsValidProfile(profile) || string.Equals(Path.GetFullPath(other), folder, StringComparison.OrdinalIgnoreCase) || !File.Exists(config)) { continue; }
-            JsonObject read;
-            try { read = ConfigCommands.Read(config); }
+            JsonObject launch;
+            try { launch = ConfigCommands.Read(config)["launch"] as JsonObject ?? []; }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
             {
-                return $"may be in use in profile '{profile}', whose settings could not be read ({e.Message})";
+                found.Add($"'{profile}' (its config.json could not be read)");
+                continue;
             }
-            var users = ((read["launch"] as JsonObject)?["agents"] as JsonObject)?.Where(a => same(Text((a.Value as JsonObject)?["account"], "name"), name)).Select(a => a.Key).ToList() ?? [];
-            if (users.Count > 0)
-            {
-                return $"is in use by {string.Join(", ", users)} in profile '{profile}'; first run agent-bridge-host accounts use <agent> login|default --profile {profile}";
-            }
+            var listed = (launch["tokens"] as JsonArray)?.Any(t => same(Text(t, "name"), name)) ?? false;
+            var used = (launch["agents"] as JsonObject)?.Any(a => same(Text((a.Value as JsonObject)?["account"], "name"), name)) ?? false;
+            if (listed || used) { found.Add($"'{profile}'"); }
         }
-        return null;
+        return found;
     }
 
     static int Use(string path, ICredentialVault? vault, string agent, string choice, TextWriter output, TextWriter error)
