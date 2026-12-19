@@ -91,6 +91,8 @@ public static class KeeperCommand
                         (adapter, sessionId) = (claude, () => claude.SessionId);
                         _ = KeeperWatch.RunAsync(() => claude.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
                         turns = () => claude.TurnReport;
+                        // The process's real exit ends the session and closes its questions, not only its stdout closing.
+                        _ = runtime.Exited.ContinueWith(_ => claude.ProcessExited(), TaskScheduler.Default);
                     }
                     else
                     {
