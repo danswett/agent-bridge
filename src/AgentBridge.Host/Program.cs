@@ -119,6 +119,20 @@ if (command == "stop")
     return await StopCommands.RunWithProfileAsync(arguments, Identity.DefaultRoot, () => Refused("end a session"), Console.Out, Console.Error);
 }
 if (command == "send") { return await SendCommands.RunAsync(arguments, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "bundles")
+{
+    if (arguments.ElementAtOrDefault(1) == "pin" && Refused("pin a managed bundle", stateOnly: true)) { return 4; }
+    var callers = new CallerGuard(() => KnownAgents.Running(new SystemProcessInspector()), null, hostImage: Environment.ProcessPath);
+    using var stop = new CancellationTokenSource();
+    ConsoleCancelEventHandler cancel = (_, e) => { e.Cancel = true; stop.Cancel(); };
+    Console.CancelKeyPress += cancel;
+    try
+    {
+        return await ManagedBundleCommands.RunAsync(arguments, () => callers.Classify(ProcessChain.Read(Environment.ProcessId)),
+            !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN")), Console.Out, Console.Error, ct: stop.Token);
+    }
+    finally { Console.CancelKeyPress -= cancel; }
+}
 // Headless launch (L3c): the keeper the host spawns for a headless session; never run by a person.
 if (command == "keeper") { return await KeeperCommand.RunAsync(arguments, Identity.DefaultRoot, Console.Error); }
 if (command == "inbox" && args.ElementAtOrDefault(1) == "read") { return await InboxReadCommand.RunAsync(args, Identity.DefaultRoot, InboxReadCommand.Stdout(), Console.Error); }
