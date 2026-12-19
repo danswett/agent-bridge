@@ -79,4 +79,48 @@ public sealed class UpdateStatusTests
 
     [Fact]
     public void A_copy_no_updater_can_update_has_no_status() => Assert.Null(Of(new() { Unavailable = "no app" }));
+
+    // Q2 on #8730: the app's first start after a failed install reports To = the release still running
+    // (AutoUpdater.Announce); that is a failure, never "Up to date", and its target is not guessed.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("0.1.6")]
+    public void An_install_that_did_not_take_is_a_failure_even_when_its_target_is_the_running_release(string? available)
+    {
+        var line = Of(new()
+        {
+            Current = "0.1.5", Available = available, Automatic = true,
+            Last = new() { Outcome = UpdateOutcome.Failed, From = "0.1.5", To = "0.1.5", Reason = "the update did not take: still 0.1.5", Step = "restarting", At = Now },
+        })!;
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.CouldNotSwitch,
+            "The update could not switch: the installer left the old version in place. Still on 0.1.5, which works. It tries again at the next update check."), line);
+    }
+
+    // Q2 on #8730: the host's version-skew verdict (UpdateService.Report) keeps To = the app's release.
+    [Fact]
+    public void An_app_and_host_on_different_releases_say_the_update_has_not_finished() =>
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.CouldNotSwitch,
+            "The update has not finished: the app is on 0.1.6 but the host is on 0.1.5. Update again to retry."),
+            Of(new()
+            {
+                Current = "0.1.6",
+                Last = new()
+                {
+                    Outcome = UpdateOutcome.Failed, From = "0.1.5", To = "0.1.6", Code = "version-skew", Step = "host-version", At = Now,
+                    Reason = "the app is on 0.1.6 but the host is on 0.1.5; the update has not converged",
+                },
+            }));
+
+    // A departure that has passed its return time, or that a later result answered, no longer says "switching now".
+    [Fact]
+    public void An_expired_or_answered_departure_does_not_mask_a_later_failure()
+    {
+        var failed = new UpdateResult { Outcome = UpdateOutcome.Failed, From = "0.1.5", To = "0.1.6", Reason = "installing 0.1.6 failed: exit code 1603", At = Now.AddMinutes(-1) };
+        var s = new UpdateState { Current = "0.1.5", Available = "0.1.6", Last = failed };
+        const string Failed = "Could not switch to 0.1.6: the installer for 0.1.6 failed: exit code 1603. Still on 0.1.5, which works. Update again to retry.";
+        Assert.Equal(Failed, Of(s with { Leaving = new("0.1.6", Now.AddMinutes(-10), Now.AddMinutes(-7)) })!.Text);
+        Assert.Equal(Failed, Of(s with { Leaving = new("0.1.6", Now.AddMinutes(-2), Now.AddMinutes(1)) })!.Text);
+        Assert.Equal("Running 0.1.5; 0.1.6 is available.", Of(s with { Last = null, Leaving = new("0.1.6", Now.AddMinutes(-10), Now.AddMinutes(-7)) })!.Text);
+        Assert.Equal("Ready: switching to 0.1.6 now.", Of(s with { Leaving = new("0.1.6", Now.AddSeconds(-30), Now.AddMinutes(2)) })!.Text);
+    }
 }
