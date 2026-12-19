@@ -598,9 +598,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public static readonly TimeSpan DeafAfter = TimeSpan.FromMinutes(7);
 
     // Reads every connected keeper's release against current and returns the sessions whose keeper is new, changed or gone, to be shown again.
-    // observed gives a session's last transcript event and whether a question is open. Deaf is only observed and reported, never acted on
+    // observed gives a session's last transcript event, whether a question is open and whether a tool call is running. Deaf is only observed and reported, never acted on
     // (Eng R7b: nothing ends an open turn until #8600), and at most one keeper is newly shown deaf a tick.
-    public IReadOnlyList<string> KeepersChanged(string current, Func<string, (DateTimeOffset LastEvent, bool Asking)?>? observed = null)
+    public IReadOnlyList<string> KeepersChanged(string current, Func<string, (DateTimeOffset LastEvent, bool Asking, bool Tool)?>? observed = null)
     {
         var now = new Dictionary<string, SessionKeeper>(StringComparer.Ordinal);
         if (Existing() is { } store)

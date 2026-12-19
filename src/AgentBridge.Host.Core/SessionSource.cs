@@ -236,10 +236,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         return full is null ? null : full with { QueueDeferral = QueueDeferral?.Invoke(id) };
     }
 
-    // What a keeper's deaf check goes by (#8439 part 5): when the agent was last heard and whether it is asking.
-    public (DateTimeOffset LastEvent, bool Asking)? Heard(string id)
+    // What a keeper's deaf check goes by (#8439 part 5): when the agent was last heard, whether it is asking, and (#8646) whether a tool it
+    // called is still running, which writes nothing until it ends.
+    public (DateTimeOffset LastEvent, bool Asking, bool Tool)? Heard(string id)
     {
-        lock (_gate) { return _entries.TryGetValue(id, out var e) ? (e.LastEvent ?? e.Full.UpdatedAt, e.Full.Question is not null) : null; }
+        lock (_gate) { return _entries.TryGetValue(id, out var e) ? (e.LastEvent ?? e.Full.UpdatedAt, e.Full.Question is not null, false) : null; }
     }
 
     public long? StopSafetyGeneration

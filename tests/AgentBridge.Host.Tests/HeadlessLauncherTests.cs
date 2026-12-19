@@ -728,7 +728,7 @@ public sealed class HeadlessLauncherTests : IDisposable
         IReadOnlyList<string> Tick()
         {
             for (var i = 0; i < 2; i++) { headless.Channels.Report(channels[i], KeeperChannelsTests.Turn(requests[i], "acp-turn-1"), now); }
-            return headless.KeepersChanged("1.0.1", _ => (heard, asking));
+            return headless.KeepersChanged("1.0.1", _ => (heard, asking, false));
         }
 
         Assert.Equal(2, Tick().Count);
@@ -749,6 +749,37 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(Tick());
         Assert.All(channels, c => Assert.Empty(c.Sent));
         Assert.All(requests, r => Assert.True(Store()!.Launch(r)!.Registered));
+    }
+
+    // #8646: a tool call running for DeafAfter writes nothing to the transcript, so its turn is not reported deaf; once it ends unheard, it is.
+    [Fact]
+    public async Task A_keeper_whose_agent_runs_one_long_tool_call_is_not_reported_deaf()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = DateTimeOffset.UtcNow;
+        var lines = new List<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now, log: lines.Add)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        var request = await Named(headless);
+        var session = Store()!.Launch(request)!.Session!;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(request, channel, "1.0.1");
+        var (heard, tool) = (now, true);
+        IReadOnlyList<string> Tick()
+        {
+            headless.Channels.Report(channel, KeeperChannelsTests.Turn(request, "acp-turn-1"), now);
+            return headless.KeepersChanged("1.0.1", _ => (heard, false, tool));
+        }
+
+        Assert.Single(Tick());
+        now += HeadlessLauncher.DeafAfter + TimeSpan.FromMinutes(5);
+        Assert.Empty(Tick());
+        Assert.False(headless.KeeperOf(session)!.Value.Deaf);
+        Assert.DoesNotContain(lines, l => l.Contains("[keeper-deaf]", StringComparison.Ordinal));
+        tool = false;
+        Assert.Single(Tick());
+        Assert.True(headless.KeeperOf(session)!.Value.Deaf);
     }
 
     // Q2 GPT on #8626: an update's suspension taken while a refresh still waits for its keeper names that keeper among those to end, so its

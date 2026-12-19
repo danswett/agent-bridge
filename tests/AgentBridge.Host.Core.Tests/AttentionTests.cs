@@ -650,17 +650,30 @@ public class AttentionTests
         using var __ = w.F;
         await using var _ = w.Source;
         await Read(w, TimeSpan.Zero, Copilot.User("Carry on", Now), Copilot.TurnStart(Now));
-        Assert.Equal((Fixture.T0.AddSeconds(Now), false), w.Source.Heard(Id));
+        Assert.Equal((Fixture.T0.AddSeconds(Now), false, false), w.Source.Heard(Id));
 
         await Read(w, TimeSpan.FromMinutes(5), Copilot.Event("model.model_call_started", new { kind = "model_call_started" }, Now + 300));
 
         Assert.Equal(Fixture.T0.AddSeconds(Now), w.Source.GetForStop(Id)!.UpdatedAt);
-        Assert.Equal((Fixture.T0.AddSeconds(Now + 300), false), w.Source.Heard(Id));
+        Assert.Equal((Fixture.T0.AddSeconds(Now + 300), false, false), w.Source.Heard(Id));
         // Only hidden events for over DeafAfter (7 min): still heard within it.
         await Read(w, TimeSpan.FromMinutes(4), Copilot.Event("model.model_call_started", new { kind = "model_call_started" }, Now + 540));
         Assert.Equal(Fixture.T0.AddSeconds(Now), w.Source.GetForStop(Id)!.UpdatedAt);
-        Assert.Equal((Fixture.T0.AddSeconds(Now + 540), false), w.Source.Heard(Id));
+        Assert.Equal((Fixture.T0.AddSeconds(Now + 540), false, false), w.Source.Heard(Id));
         Assert.Null(w.Source.Heard("66666666-6666-4666-8666-666666666666"));
+    }
+
+    // #8646: a tool call still running writes nothing until it ends, so the deaf check is told it is running, and told once it ends.
+    [Fact]
+    public async Task A_keepers_deaf_check_is_told_a_tool_call_is_still_running()
+    {
+        var w = await Watched();
+        using var __ = w.F;
+        await using var _ = w.Source;
+        await Read(w, TimeSpan.Zero, Copilot.User("Run the build", Now), Copilot.TurnStart(Now), Copilot.ToolStart("c1", "powershell", new { command = "dotnet build" }, Now));
+        Assert.Equal((Fixture.T0.AddSeconds(Now), false, true), w.Source.Heard(Id));
+        await Read(w, TimeSpan.FromMinutes(10), Copilot.ToolDone("c1", Now + 600));
+        Assert.Equal((Fixture.T0.AddSeconds(Now + 600), false, false), w.Source.Heard(Id));
     }
 
     // #634 review, H1: a hung session's transcript stops changing, which is what lets a pass skip
