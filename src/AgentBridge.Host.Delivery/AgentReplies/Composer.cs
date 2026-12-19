@@ -64,7 +64,10 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
 
     // #8527: whether the box shows, character for character, the start of the first `typed` characters of these words (the
     // most the sends so far put there), under the same wrap rules as HoldsExactly; a box whose spacing differs does not.
-    internal bool BeginsExactly(AgentKind agent, string words, int typed) => Consumed(agent, words[..Math.Clamp(typed, 0, words.Length)]) > 0;
+    // #8742 review: Codex's wrap geometry is not proven, and its continuation rows read trimmed take in a person's newline
+    // and spaces inside a word, so a take-back claims a Codex box only while its words fill one row.
+    internal bool BeginsExactly(AgentKind agent, string words, int typed) => (agent != AgentKind.Codex || Rows.Count == 1)
+        && Consumed(agent, words[..Math.Clamp(typed, 0, words.Length)]) > 0;
 
     // How many characters of `words` the box's rows read back as, from the start; -1 when any row does not.
     int Consumed(AgentKind agent, string words)

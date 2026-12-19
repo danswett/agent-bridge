@@ -54,8 +54,9 @@ public sealed partial class ReplyService
     // empty before any; ForeignDraft when the box holds anything that is not, character for character, the start of the
     // `Typed` characters of these words the sends put there (or ever did); TranscriptAdvanced when the transcript moved past
     // the handoff's boundary before a press or before an empty box could be credited to one; "composer-unverified" when it
-    // cannot be shown either way. Codex is never pressed: it ignores control characters sent as characters (only real key
-    // events edit its box), so its words are left marked instead.
+    // cannot be shown either way. Codex ignores control characters sent as characters (only real key events edit its box),
+    // so its words come out with the same two keys pressed as real Ctrl+E and Ctrl+U (SubmitKey.Clear); a box that ignores
+    // those too stays marked.
     async Task<string?> WithdrawAsync(Taking t)
     {
         for (var round = 0; round <= WithdrawRounds; round++)
@@ -68,17 +69,21 @@ public sealed partial class ReplyService
             // #8527: once the box held someone else's words it is never pressed on again, whatever it shows later.
             if (t.Lost) { return ForeignDraft; }
             // #8527 review (r4987542642): a box showing every planned word still claims only what was provably written.
-            if (t.Agent == AgentKind.Claude ? !box.BeginsExactly(t.Agent, t.Owned, t.Typed) : !box.Holds(t.Owned) && !box.Begins(t.Owned)) { t.Lost = true; return ForeignDraft; }
-            // #8527 review (GsvUR): read before any reason not to press (Codex, a moved fence, the last round), so words
+            // #8742 P1 (Q17): Codex too needs the exact written words; a respaced or longer box is a person's edit.
+            if (!box.BeginsExactly(t.Agent, t.Owned, t.Typed)) { t.Lost = true; return ForeignDraft; }
+            // #8527 review (GsvUR): read before any reason not to press (a moved box or fence, the last round), so words
             // that may have been sent are never parked as unverified and offered again.
             if (!t.Unchanged()) { return TranscriptAdvanced; }
             // Codex draws no rules round its box, so one that moved may have taken in rows above it: it is left alone.
             if (t.Agent == AgentKind.Codex && t.Was.Count > 0 && box.Rows[0].Row != t.Was[0].Row) { return "composer-unverified"; }
-            if (round == WithdrawRounds || t.Agent == AgentKind.Codex || t.Fence() is not null) { return "composer-unverified"; }
+            if (round == WithdrawRounds || t.Fence() is not null) { return "composer-unverified"; }
             var pinned = box.ForHandoff(t.Agent, rows, t.RequireIdle);
             if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor))) { return "composer-unverified"; }
             string? Fenced() => t.Fence() ?? (t.Unchanged() ? null : "the transcript moved");
-            var plan = new KeyPlan([new KeySend("\u0005\u0015", false, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = Fenced, Final = Fenced };
+            var send = t.Agent == AgentKind.Codex
+                ? new KeySend("", SubmitKey.Clear, 0, 0, pinned.Rows, pinned.Checks)
+                : new KeySend("\u0005\u0015", false, 0, 0, pinned.Rows, pinned.Checks);
+            var plan = new KeyPlan([send]) { Proceed = Fenced, Final = Fenced };
             InjectionResult result;
             try { result = await ResumeKeysAsync(t.Pid, plan); }
             catch (Exception e) { log($"the injector failed taking back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
