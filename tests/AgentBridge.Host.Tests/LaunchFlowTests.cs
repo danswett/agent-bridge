@@ -1586,6 +1586,24 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.False(launcher.LaunchHolds(Id));
     }
 
+    // #8734: retention archives only Copilot sessions, so a Claude session's resume is not refused when the Copilot-home hold cannot be taken.
+    [Fact]
+    public async Task A_Claude_resume_is_not_refused_when_the_copilot_hold_cannot_be_taken()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575762";
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        ClaudeResumable(Id, app, "Plan the release");
+        var launcher = Launcher(Config(c => c with { Permissions = LaunchProtocol.Ask }));
+        launcher.ResumeHoldWait = TimeSpan.FromMilliseconds(100);
+
+        using (ResumableHold.Alone(f.CopilotHome, Id))
+        {
+            // Awaited, a launch waits for its session to appear; that it reached the starter is what is checked.
+            _ = launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "claude", Resume = Id, Permissions = "ask" }, "phone");
+            await WaitAsync(() => Task.FromResult(starter.Specs.Count == 1));
+        }
+    }
+
     // Self-review (Dec 15): an agent's resume still honours the person's agent workspace exclusions, for the workspace its folder is in.
     [Fact]
     public async Task An_agents_resume_into_a_workspace_excluded_for_agents_is_refused_scope()
