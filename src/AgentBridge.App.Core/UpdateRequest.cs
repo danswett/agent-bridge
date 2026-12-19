@@ -9,8 +9,8 @@ namespace AgentBridge.App.Core;
 // helper's writer intent (WriterIntent.Register), and only then is the helper admitted: it finds itself named there.
 // The request is consumed either way: claimed by a rename before it is read, so one written meanwhile waits for the
 // next look rather than being lost. update-request.json, written whole and read strictly (its slot reference too).
-// Not yet among the gates (a later slice, before production admission): the halt and kill-switch policy and the
-// trigger's eligibility. No caller yet.
+// The halt policy is among the gates (U5, AdmissionGates.Halt). Not yet among them: the kill switch and the trigger's
+// eligibility (an install window).
 public sealed class UpdateRequest(string root, Action? claimed = null)
 {
     public const string FileName = "update-request.json";
@@ -57,7 +57,8 @@ public sealed class UpdateRequest(string root, Action? claimed = null)
     }
 
     // Under the package lock: the request's gates, then the helper's durable intent. Null when admitted; otherwise why not.
-    public static string? Admit(string root, WriterIntent.PackageLock held, Request request, Func<int, long, bool> running, TimeProvider? time = null)
+    public static string? Admit(string root, WriterIntent.PackageLock held, Request request, Func<int, long, bool> running,
+        Func<string, string?> halt, TimeProvider? time = null)
     {
         string? Gates()
         {
@@ -69,7 +70,8 @@ public sealed class UpdateRequest(string root, Action? claimed = null)
             // Newer than every generation used, a legacy restoration's durable mark included.
             if (request.Generation <= Math.Max(pointer ?? 0, mark ?? 0)) { return "generation-not-newer"; }
             if (!Directory.Exists(Path.Combine(root, request.Next.Slot.RelativePath))) { return "slot-missing"; }
-            return null;
+            // The release itself, as late as possible: a halt published while the request waited still refuses it.
+            return halt(request.Next.Slot.Version);
         }
         try
         {
