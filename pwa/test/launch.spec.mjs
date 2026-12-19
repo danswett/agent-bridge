@@ -150,6 +150,25 @@ test.describe('on a phone', () => {
     expect(sent.prompt).toBe('Fix #1');
   });
 
+  // Q16 on #8475: the digest goes back as what the person saw, so an answer whose text is empty, missing or not what the machine's
+  // genuine digest is of is not shown, and nothing launches with it.
+  for (const tamper of ['empty', 'other', 'missing']) {
+    test(`a brief.preview whose text is ${tamper} is not shown and does not launch`, async ({ page }) => {
+      await openDemo(page, '&brief=1');
+      await openPanel(page);
+      await settled(page);
+      await page.evaluate((t) => { window.agentBridgeDemo.host.briefTamper = t; }, tamper);
+      await field(page, 'prompt').fill('Fix #1');
+      await field(page, 'briefRole').selectOption('builder');
+      await field(page, 'briefProvider').selectOption('ado');
+      await expect(panel(page).locator('.launch-brief-note')).toHaveText(/^Couldn't read the brief/);
+      await expect(panel(page).locator('.launch-brief-text')).toBeHidden();
+      await launchButton(page).tap();
+      await expect(status(page)).toHaveText('Not launched: the launch brief is not shown yet; wait for it, or set Brief role to None.');
+      expect(await log(page)).toEqual([]);
+    });
+  }
+
   test('resuming a session reopens it in its own folder: no workspace is sent, and it leaves the list', async ({ page }) => {
     await openDemo(page);
     await openPanel(page);

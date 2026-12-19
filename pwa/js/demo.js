@@ -43,7 +43,7 @@ import { USAGE } from './usage.js';
 import { UPDATE } from './update.js';
 import { SIGN_IN_DEVICES } from './signin-devices.js';
 import { DIAGNOSTICS } from './diagnostics.js';
-import { BRIEF, LAUNCH, TRUST, checkLaunch, flattenPrompt, trustAction } from './launch.js';
+import { BRIEF, LAUNCH, TRUST, briefDigestOf, checkLaunch, flattenPrompt, trustAction } from './launch.js';
 import { TRANSFER, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
 import { ESCAPED_CAPABILITY } from './escaped.js';
 import { P256KeyPair } from './noise-p256.js';
@@ -360,7 +360,9 @@ export class DemoHost {
         if (!BRIEF.roles.includes(role) || !BRIEF.providers.includes(provider)) {
           return t.deliver({ re: id, ok: false, error: `no launch brief for role '${role}' and provider '${provider}'` });
         }
-        return reply(this.#brief(role, provider));
+        // A test's answer that keeps the genuine digest but not its text (Q16 on #8475).
+        this.#brief(role, provider).then((brief) => reply({ empty: { ...brief, text: '' }, other: { ...brief, text: 'something else entirely' }, missing: { digest: brief.digest } }[this.briefTamper] ?? brief));
+        return;
       }
       case TRUST.answer:
         if (!this.capabilities.includes(TRUST.capability)) { break; }
@@ -595,9 +597,9 @@ export class DemoHost {
     return { turns: page, start: turns.length > served.length ? { limited: true } : { at: served[0]?.at ?? s.startedAt ?? now() } };
   }
 
-  #brief(role, provider) {
+  async #brief(role, provider) {
     const text = `You are a ${role} on the demo fleet (pack r${this.briefRevision}).\nWork items and pull requests are on ${provider === 'ado' ? 'Azure DevOps' : 'GitHub'}.\nYour assignment follows in the first message.`;
-    return { text, digest: demoDigest(text) };
+    return { text, digest: await briefDigestOf(text) };
   }
 
   #launch(data, reply) {
@@ -614,7 +616,7 @@ export class DemoHost {
 
   // As a host decides: what it does not offer is refused, in its words; otherwise the session
   // starts in the workspace (or the resumed session's folder) and is upserted.
-  #decideLaunch(data, scripted) {
+  async #decideLaunch(data, scripted) {
     const o = this.launchOptions;
     if (scripted && scripted.outcome !== 'started') {
       const reasons = {
@@ -631,7 +633,7 @@ export class DemoHost {
     if (data.launchBrief) {
       if (!this.capabilities.includes(BRIEF.capability)) { return { outcome: 'refused', reason: 'this machine does not compose a launch brief' }; }
       if (!BRIEF.roles.includes(data.launchBrief.role) || !BRIEF.providers.includes(data.launchBrief.provider)) { return { outcome: 'refused', reason: `no launch brief for role '${data.launchBrief.role}' and provider '${data.launchBrief.provider}'` }; }
-      if (data.launchBrief.shownDigest !== this.#brief(data.launchBrief.role, data.launchBrief.provider).digest) { return { outcome: 'refused', reason: BRIEF.stale }; }
+      if (data.launchBrief.shownDigest !== (await this.#brief(data.launchBrief.role, data.launchBrief.provider)).digest) { return { outcome: 'refused', reason: BRIEF.stale }; }
     }
     if (data.transfer) { return this.#decideTransfer(data); }
     const resume = data.resume ? o.resumable.find((r) => r.id === data.resume) : null;
@@ -1273,18 +1275,6 @@ export function demoDelegating(base = Date.now()) {
       { id: 'demo-agent-lint', kind: 'task', name: 'Lint the PWA', model: 'claude-haiku-5.5', status: 'ended', outcome: 'failed', startedAt: at(15 * 60000), endedAt: at(14 * 60000), line: 'eslint could not start: no config found.', shells: 0 },
     ],
   };
-}
-
-// A brief's digest as a host writes one (sha256: and 64 lowercase hex), from FNV-1a: the demo's
-// briefs differ only by pack revision, role and provider, which is all it needs to tell apart.
-function demoDigest(text) {
-  let hex = '';
-  for (let round = 0; round < 8; round++) {
-    let h = 0x811c9dc5 ^ round;
-    for (let i = 0; i < text.length; i++) { h = Math.imul(h ^ text.charCodeAt(i), 0x01000193); }
-    hex += (h >>> 0).toString(16).padStart(8, '0');
-  }
-  return `sha256:${hex}`;
 }
 
 // A few changes on a loop, so the demo looks alive: the working session's tool moves on,

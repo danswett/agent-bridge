@@ -17,7 +17,7 @@ import {
 import { checkAnswer } from '../../js/answers.js';
 import { checkReply } from '../../js/replies.js';
 import { checkHistoryRequest, readDelegateEvent, readHistoryResult, readPart, readPrompt, readStart, readTurn } from '../../js/history.js';
-import { checkLaunch, readBriefPreview, readLaunchOptions, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
+import { briefDigestOf, checkLaunch, readBriefPreview, readLaunchOptions, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
 import { acceptOf, nowArgs, readBusy, readUpdateCommandResult, readUpdateState } from '../../js/update.js';
 import { readSignInDevices } from '../../js/signin-devices.js';
 import { readUsage } from '../../js/usage.js';
@@ -384,7 +384,7 @@ const BUILDS = {
     build: async (j) => {
       const t = fakeTransport();
       const p = new HostClient(t, { timeoutMs: 1000 }).briefPreview(j.role, j.provider);
-      await respond(t, 'brief.preview', { text: '', digest: `sha256:${'0'.repeat(64)}` });
+      await respond(t, 'brief.preview', { text: 'x', digest: await briefDigestOf('x') });
       await p;
       return t.lastRequest('brief.preview').data;
     },

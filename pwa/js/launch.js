@@ -33,6 +33,18 @@ export function readBriefPreview(raw) {
   return { text: typeof raw.text === 'string' ? raw.text : '', digest: raw.digest };
 }
 
+// LaunchBrief.Digest, as the host's: sha256: and the lowercase hex of SHA-256 over the text's UTF-8.
+export async function briefDigestOf(text) {
+  const hash = new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+  return `sha256:${Array.from(hash, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
+// LaunchBriefDigest.Shows, as the desktop's: the digest goes back as what the person saw, so a preview is shown
+// only when its text is non-empty and is what its digest is of.
+export async function briefShown(p) {
+  return typeof p?.text === 'string' && p.text.length > 0 && briefDigest(p.digest) && await briefDigestOf(p.text) === p.digest;
+}
+
 // The form's own words for a launch brief not ready to send, as the desktop's: null when it is, or there is none.
 export function briefProblem(l) {
   const b = l.launchBrief;

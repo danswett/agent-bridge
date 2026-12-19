@@ -9,7 +9,7 @@ import { Capabilities, Events, Ops, readAnswerResult, readReplyResult, readAttac
 import { PatchError, applyPatch, readPatch, readHandles, resolveId } from './session-patch.js';
 import { USAGE, readUsage } from './usage.js';
 import { UPDATE, readUpdateState } from './update.js';
-import { BRIEF, LAUNCH, TRUST, readBriefPreview, readLaunchOptions, readLaunchResult, readTrustResult } from './launch.js';
+import { BRIEF, LAUNCH, TRUST, briefShown, readBriefPreview, readLaunchOptions, readLaunchResult, readTrustResult } from './launch.js';
 import { SIGN_IN } from './auth-state.js';
 import { Limits, hostJsonBytes } from './answers.js';
 import { checkReply } from './replies.js';
@@ -264,6 +264,7 @@ export class HostClient {
   async briefPreview(role, provider) {
     const result = readBriefPreview(await this.request(BRIEF.preview, { role, provider }));
     if (!result) { throw new HostError(BRIEF.preview, 'the machine sent a brief this app cannot read'); }
+    if (!(await briefShown(result))) { throw new HostError(BRIEF.preview, 'the machine sent a brief whose text is not what its digest is of'); }
     return result;
   }
 
