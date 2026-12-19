@@ -90,7 +90,7 @@ public sealed class ConversationResponseTests
                 bool ReaderScrolling => scrolling;
                 double? anchoring, keyTarget;
                 string shownHistory = "probe";
-                int pinReleases, responseAnchors;
+                int pinReleases, responseAnchors, endKeepsQueued;
                 object? restoreReading, navigationPending;
                 DrawTimer? historyDraw = null;
                 readonly HashSet<uint> scrollbarPointers = [];
