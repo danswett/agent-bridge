@@ -194,11 +194,14 @@ public sealed class AttachmentThumbnailsTests : IDisposable
         Assert.Equal(1, codec.Calls);
         for (var i = 1; i < AttachmentThumbnails.Decodes; i++) { Assert.Equal(ThumbnailProtocol.TooLarge, (await Ask(Stage())).Outcome); }
         Assert.Equal(ThumbnailProtocol.Busy, (await Ask(Stage())).Outcome);
-        codec.Next = null;
+        // On a slow runner, the first decode after the release can itself run past the 50 ms (#8696): replay that.
+        var slowOnce = 1;
+        codec.Next = () => { if (Interlocked.Exchange(ref slowOnce, 0) == 1) { Thread.Sleep(200); } return new ThumbnailImage(4000, 3000, "image/png", codec.Bytes); };
         release.Set();
         var deadline = DateTime.UtcNow.AddSeconds(10);
         var freed = await Ask(Stage());
-        while (freed.Outcome == ThumbnailProtocol.Busy && DateTime.UtcNow < deadline) { await Task.Delay(10); freed = await Ask(Stage()); }
+        // The freed slot must serve a fresh file; a slow decode on that file is too-large too, so ask again with another file.
+        while (freed.Outcome is ThumbnailProtocol.Busy or ThumbnailProtocol.TooLarge && DateTime.UtcNow < deadline) { await Task.Delay(10); freed = await Ask(Stage()); }
         Assert.Null(freed.Outcome);
     }
 
