@@ -6,6 +6,8 @@ namespace AgentBridge.Inbox.Store;
 public sealed partial class InboxStore
 {
     internal static readonly TimeSpan Retention = TimeSpan.FromHours(24);
+    // #8586 B: the longest mail waits for a keeper before it settles Expired (ExpireStale) when no end of its target was ever proven.
+    public static readonly TimeSpan Backstop = TimeSpan.FromDays(7);
     // Each GC transaction must fit the 2 MiB maintenance WAL reservation (§4), so both are bounded by the pages they can dirty, not by rows.
     // A collected operation's rows are not clustered: its revisions and outbox rows were written interleaved with every other operation's, so
     // each can sit on its own table page (12 history and 12 outbox pages, plus its operations, receipts, keeper and index entries and their

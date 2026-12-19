@@ -84,6 +84,7 @@ public sealed partial class InboxStore : IDisposable
         if (!IsStoreFolder(folder) || !File.Exists(file)) { return (0, 0); }
         using var store = new InboxStore(Path.GetFullPath(root), file, "", clock, limits ?? StoreLimits.Default);
         using (new HostGate(store.host)) { store.db.Open(); store.Init(protect); }
+        store.ExpireStale();
         return (store.AckAllSettled(), store.Collect());
     }
 
@@ -357,6 +358,20 @@ public sealed partial class InboxStore : IDisposable
         }
         return queued.Count(q => (runtimeEpoch is null || Load(q.Id)?.Fields.Destination.RuntimeEpoch == runtimeEpoch)
             && Transition(q.Id, q.Revision, new Receipt(q.State).Move(TargetEnded, reason)) is null);
+    }
+
+    // #8586 B, the backstop under EndTarget: Queued work (not reconciling) admitted Backstop ago or more settles Expired, so mail no keeper
+    // ever takes, for a session whose end is never proven, still frees its row. A cancel waits for its turn's evidence; a claimed row is left to
+    // its dispatcher (the revision check). Returns the count.
+    public int ExpireStale()
+    {
+        List<(Guid Id, long Revision)> stale;
+        lock (gate)
+        {
+            stale = Rows("SELECT o.id, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE r.reconciling = 0 AND r.state = $0" +
+                " AND o.accepted_at <= $1", r => (r.GetGuid(0), r.GetInt64(1)), (int)Queued, (clock() - Backstop).UtcTicks);
+        }
+        return stale.Count(q => Transition(q.Id, q.Revision, new Receipt(Queued).Move(Expired, $"expired: undelivered {Backstop.TotalDays:0} days")) is null);
     }
 
     // #8586: the sessions with work EndTarget would settle and no dispatch claim (a reconciling row) on any of their work.

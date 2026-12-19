@@ -149,6 +149,7 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
         {
             try { EndProven(store, now); }
             catch (Exception e) when (e is not ObjectDisposedException) { ending.Clear(); log?.Invoke($"inbox: end check failed ({e.GetType().Name}: {e.Message})"); }
+            if (store.ExpireStale() is > 0 and var expired) { log?.Invoke($"inbox: expired {expired} operations undelivered for {InboxStore.Backstop.TotalDays:0} days"); }
         }
         var (acked, collected) = store is null ? (0, 0) : (store.AckAllSettled(), store.Collect());
         string[] others = [];
