@@ -1673,6 +1673,9 @@ folder is known, the account check passes, and the session is idle and ready wit
 asking. It then types `/exit`, waits up to 30 s for the console to exit, adopts the session
 as a launch and resumes it headless in the same folder with the same model. Allow all
 carries over only if this host launched the session with it; a session started by hand asks.
+It also refuses while mail already accepted for the console still waits ("the session still has N message(s) waiting for its
+console; try again once they are delivered"), or when that cannot be read, since the exit would drop it as `target-ended`;
+from that check until the adopt settles, new lane mail to the session is refused `busy` with no record, so its retry is admitted after.
 
 Result is `{ "outcome", "reason"? }` (`ToHeadlessResult`): `converted` once the keeper
 loaded the session, or `refused` with a reason. A reason from before `/exit` (such as
