@@ -2214,9 +2214,10 @@ any version, then ` CLEAN FULL exact head`, and no `NOT CLEAN` or Opus in any ca
 A sensitive change over 400 still arms, with a warning. The
 native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing itself.
 
-`.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On a pull request's event
-(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request;
-after each Merge rule run, every 30 minutes and on a dispatch without a number it sweeps the open
+`.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On an armed pull request's event
+(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request; an unarmed
+one's event starts no job (CI congestion, Dec 18), since each such event starts a Merge rule run whose completion
+sweeps. After each Merge rule run that passed or failed (a skipped or cancelled one posted no verdict), every 30 minutes and on a dispatch without a number it sweeps the open
 same-repository pull requests into main (every page) that are armed or ready with merge-rule green. Per pull
 request it reads one GraphQL snapshot (`quality/auto-arm-snapshot.graphql`, plus REST's
 `previous_filename` for a rename or copy), runs main's arm-check on it, and acts only on `arm: yes`
@@ -2250,7 +2251,8 @@ commits went green. Unset or anything else keeps the
 arming above, which is the kill switch. Only with `MERGE_STEP` on do merge-rule's scoped writers take head locks (with
 `MERGE_RULE_HEAD_LOCK` not off and `FLEET_MERGERULE` not off). While it is on, an armer outside this workflow (the Chief
 watcher) has its arms removed on the next run; turn off the repository's "Allow auto-merge" so none is made.
-It checks out and builds main only, never the pull request, refuses a fork's event before
+It checks out and builds main only, never the pull request (it restores the evaluator merge-rule.yml caches per main
+commit, under the same key, and publishes main only on a miss), refuses a fork's event before
 anything runs, and mints the automation App's (6005029) token after the build with contents and pull
 requests write and nothing else. merge-rule leaves out its runs by file, not name
 (`ignore_workflow_paths`), and only under pull_request_target, workflow_run or schedule, which run
