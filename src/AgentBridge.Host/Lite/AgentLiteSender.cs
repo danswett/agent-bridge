@@ -207,8 +207,9 @@ public sealed class AgentLiteSender(
 
         var body = JsonSerializer.SerializeToElement(LiteAttachments.Stage(caller.Session, sealedNow));
         var deadline = time.GetUtcNow() + StageFor;
-        // Once the target has taken the files it holds them by these blobs: a later refusal (its mode turned off) forgets none of them.
+        // Once the target has taken the files it may be fetching these blobs: a later refusal (its mode turned off) forgets none of them.
         var taken = false;
+        var whole = new HashSet<int>();
         try
         {
             while (true)
@@ -226,13 +227,16 @@ public sealed class AgentLiteSender(
                 taken = true;
                 var complete = 0;
                 var dropped = new List<(int Index, string Error)>();
+                var had = new List<BlobRef>();
                 foreach (var (state, i) in states.EnumerateArray().Select((x, i) => (x, i)))
                 {
                     if (state.ValueKind != JsonValueKind.Object || !state.TryGetProperty("id", out var sid) || sid.ValueKind != JsonValueKind.String || sid.GetString() != sealedNow[i].File.Id)
                     { throw new IOException("the target host's answer did not name every file"); }
                     if (state.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String) { dropped.Add((i, error.GetString()!)); }
-                    else if (state.TryGetProperty("complete", out var done) && done.ValueKind == JsonValueKind.True) { complete++; }
+                    else if (state.TryGetProperty("complete", out var done) && done.ValueKind == JsonValueKind.True) { complete++; if (whole.Add(i)) { had.Add(sealedNow[i].Blob); } }
                 }
+                // Whole there: the target needs no blob for it now, and may have taken it from an earlier attempt's, never fetching this one.
+                await ForgetAsync(had).ConfigureAwait(false);
                 if (dropped.Count > 0)
                 {
                     // The files the target dropped: their blobs are no use to it now. Those it holds or is fetching keep theirs.
