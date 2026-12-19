@@ -471,6 +471,29 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal(before, File.ReadAllBytes(path));
     }
 
+    // #8629: a retention value already invalid in the file (serve ignores it) is warned about, never a reason to refuse an unrelated
+    // change; a change that sets that key, or makes another retention value invalid, is still refused, and a valid value fixes it.
+    [Fact]
+    public void An_invalid_retention_value_already_in_the_file_blocks_only_changes_to_retention()
+    {
+        With("""{"push":{"enabled":false},"launch":{"resumableKeep":10}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+
+        Assert.Equal(0, Run("config", "set", "launch.remoteFolderTrust", "true"));
+        Assert.Contains("Warning: launch.resumableKeep is not 0 (off) or at least 50", Said);
+        Assert.True(With(File.ReadAllText(path)).Settings.Launch.RemoteFolderTrust);
+
+        var before = File.ReadAllBytes(path);
+        Assert.Equal(1, Run("config", "set", "launch.resumableKeep", "20"));
+        Assert.Contains("Not written: launch.resumableKeep", Said);
+        Assert.Equal(1, Run("config", "set", "launch.resumableMinAgeDays", "0"));
+        Assert.Contains("Not written: launch.resumableMinAgeDays", Said);
+        Assert.Equal(before, File.ReadAllBytes(path));
+
+        Assert.Equal(0, Run("config", "set", "launch.resumableKeep", "60"));
+        Assert.DoesNotContain("Warning", Said);
+    }
+
     [Fact]
     public void The_home_assistant_connector_is_off_by_default_and_a_wrong_section_turns_off_only_it()
     {

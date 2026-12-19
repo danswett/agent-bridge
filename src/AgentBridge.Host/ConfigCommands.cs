@@ -204,7 +204,7 @@ public static class ConfigCommands
             catch (JsonException) { node = JsonValue.Create(value); }
             parent[parts[^1]] = node;
         }
-        if (!Save(path, root, error)) { return 1; }
+        if (!Save(path, root, error, key)) { return 1; }
         output.WriteLine($"{(value is null ? "Unset" : "Set")} {key}." + (key.StartsWith("agentMessaging.", StringComparison.Ordinal) ? " It applies from the next message; no restart is needed."
             : key == "agents.headless.copilot" ? " It applies from the next launch; no restart is needed." : " Restart agent-bridge-host serve to apply it."));
         return 0;
@@ -229,13 +229,19 @@ public static class ConfigCommands
 
     // Checked as serve would read it, in memory, so a change that is refused is never written
     // anywhere; then written in one step.
-    internal static bool Save(string path, JsonObject root, TextWriter error)
+    // key: the setting this change sets, if any.
+    internal static bool Save(string path, JsonObject root, TextWriter error, string? key = null)
     {
         root["version"] ??= HostSettings.Version;
         var text = root.ToJsonString(Pretty) + Environment.NewLine;
         var folder = Path.GetDirectoryName(path)!;
         var (settings, problem) = HostSettings.Parse(text, path);
-        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings).ToList();
+        // #8629: a retention value already invalid in the file (serve ignores it, as before) is warned about, not a reason to refuse an
+        // unrelated change; one this change introduces, or one under the key it sets, is refused.
+        var already = File.Exists(path) ? HostSettings.Parse(File.ReadAllText(path), path).Settings.Launch.RetentionWarnings : [];
+        var kept = settings.Launch.RetentionWarnings
+            .Where(w => already.Contains(w) && (key is null || !w.StartsWith(key + " ", StringComparison.Ordinal))).ToList();
+        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings.Except(kept)).ToList();
         if (problems.Count > 0)
         {
             error.WriteLine("Not written: " + string.Join("; ", problems));
@@ -244,6 +250,7 @@ public static class ConfigCommands
         var temp = Path.Combine(folder, $".{HostSettings.FileName}.{Guid.NewGuid():N}.tmp");
         try { DurableText.Replace(temp, path, text); }
         finally { File.Delete(temp); }
+        foreach (var w in kept) { error.WriteLine("Warning: " + w); }
         return true;
     }
 }
