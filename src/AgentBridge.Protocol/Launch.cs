@@ -256,6 +256,15 @@ public sealed record LaunchBriefDigest(string Role, string Provider, string Dige
     public static bool Valid(LaunchBriefDigest? brief) => brief is { Role: { Length: > 0 and <= 16 } role, Provider: { Length: > 0 and <= 16 } provider, Digest: { Length: 71 } digest }
         && role.All(char.IsAsciiLetterLower) && provider.All(char.IsAsciiLetterLower)
         && digest.StartsWith("sha256:", StringComparison.Ordinal) && digest[7..].All(char.IsAsciiHexDigitLower);
+
+    // The digest of a brief's standing text, as the host's LaunchBrief computes it.
+    public static string Of(string text) =>
+        "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+
+    // A brief.preview answer a form may show and send back: its text is present and is the text its digest is of.
+    public static bool Shows(string role, string provider, BriefPreviewResult? preview) =>
+        preview is { Text: { Length: > 0 } text, Digest: { } digest } && Valid(new(role, provider, digest))
+        && string.Equals(Of(text), digest, StringComparison.Ordinal);
 }
 
 // T5: the launch form's brief choice (launchBrief on session.launch).
