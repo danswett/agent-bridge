@@ -449,7 +449,7 @@ arrived as about 300 typed and a `[Pasted text]` block, and one of 4514 lost its
 the host wrote whole, in one `WriteConsoleInput`). Replies, Lite and relay messages alike are therefore
 typed as chunks of at most 100 UTF-16 units (`AgentReply.ChunkUnits`, never ending inside a surrogate
 pair), 40 ms apart (`ChunkPauseMs`), the Enter only on the last. They go to the worker as one plan
-(`agent-bridge-keys 3`: each chunk is a `send` with its pause), the screen check on the first
+(`agent-bridge-keys 4`: each chunk is a `send` with its pause), the screen check on the first
 send only. 4500 characters took about 3 s and arrived whole in the probe below. Copilot and Codex are
 typed as before, and a reply of 100 units or fewer is one send. Bracketed paste was not used: Claude
 would hold a `[Pasted text]` placeholder, and the recorded prompt could no longer be matched to the
@@ -476,7 +476,9 @@ not need chunking. A single burst of 400 characters shows as typed; of 1000, as 
 its own paste buffering, two to four seconds later (nothing at 1.5 s). Chunked 100/40 ended the same. A reader of
 the box a second after typing therefore sees it empty. Codex also ignores a control character sent as a character
 (the injector's Ctrl+U, Backspace): only real key events (virtual-key code set) edit its box, so the probe clears it
-with those.
+with those. A stopped lane handoff whose words the host takes back out of a Codex box is pressed the same way: the
+worker writes Ctrl+E then Ctrl+U as real key events (`SubmitKey.Clear`, protocol `agent-bridge-keys 4`), under the
+same fences and read-back as Claude's; a box that ignores them stays marked and is never offered again.
 
 **Enter again.** Claude takes a long burst as a paste and can swallow the Enter after it
 (the reason for `Confirm-DaemonClaudeSubmit`); Codex was seen live to make it a new line in

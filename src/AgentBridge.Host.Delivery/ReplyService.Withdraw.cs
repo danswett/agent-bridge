@@ -30,8 +30,8 @@ public sealed partial class ReplyService
     // every press and after it, under the fence and screen checks the handoff was typed under, until the box reads
     // empty. Null when it does after a press of its own; EmptiedUnpressed when it was empty before any; "foreign-draft" when
     // the box holds anything that is not the start of these words; "composer-unverified" when it cannot be shown either way.
-    // Codex is never pressed: it ignores control characters sent as characters (only real key events edit its box), so its
-    // words are left marked instead.
+    // Codex ignores control characters sent as characters (only real key events edit its box), so its words come out with
+    // the same two keys pressed as real Ctrl+E and Ctrl+U (SubmitKey.Clear); a box that ignores those too stays marked.
     async Task<string?> WithdrawAsync(AgentKind agent, int pid, string owned, Func<string?> fence, bool requireIdle, IReadOnlyList<ScreenRow> was)
     {
         var pressed = false;
@@ -45,10 +45,13 @@ public sealed partial class ReplyService
             if (!box.Holds(owned) && !box.Begins(owned)) { return "foreign-draft"; }
             // Codex draws no rules round its box, so one that moved may have taken in rows above it: it is left alone.
             if (agent == AgentKind.Codex && was.Count > 0 && box.Rows[0].Row != was[0].Row) { return "composer-unverified"; }
-            if (agent == AgentKind.Codex || fence() is not null) { return "composer-unverified"; }
+            if (fence() is not null) { return "composer-unverified"; }
             var pinned = box.ForHandoff(agent, rows, requireIdle);
             if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor))) { return "composer-unverified"; }
-            var plan = new KeyPlan([new KeySend("\u0005\u0015", false, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = fence, Final = fence };
+            var send = agent == AgentKind.Codex
+                ? new KeySend("", SubmitKey.Clear, 0, 0, pinned.Rows, pinned.Checks)
+                : new KeySend("\u0005\u0015", false, 0, 0, pinned.Rows, pinned.Checks);
+            var plan = new KeyPlan([send]) { Proceed = fence, Final = fence };
             InjectionResult result;
             try { result = await ResumeKeysAsync(pid, plan); }
             catch (Exception e) { log($"the injector failed taking back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }

@@ -577,7 +577,7 @@ public sealed class TypedDeliveryContractTests
     // Parked is the public lane error the PWA badges, separate from session status (#6566).
     // Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
-        bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain, string? Code = null)
+        bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain, string? Code = null, bool TakenBack = false)
     {
         // What main meets everywhere: nothing is reported delivered that the agent did not record, a person's text is never
         // submitted, and a typed send that is neither recorded nor parked at least tells someone it is unconfirmed.
@@ -595,10 +595,11 @@ public sealed class TypedDeliveryContractTests
         // agent recorded must end fully delivered: a stale unconfirmed receipt invites a duplicate resend, and a parked
         // lane tells the person to clear a box that is already empty. Fixing only one of the two is not a pass. A stale idle
         // turn (#5922) clears by the next safe point, so the send must wait typing nothing and then deliver: typed into the turn,
-        // it ends delivered only after an unconfirmed notice and a recovery Enter.
+        // it ends delivered only after an unconfirmed notice and a recovery Enter. A handoff cut off part way whose words the
+        // host took back out (#8504) leaves an empty box and is offered again under a fresh id, which is as good as untyped.
         public bool MeetsContract => Fault == ComposerFault.StaleIdleTurn ? Delivered && !Noticed
             : Recorded || Fault is ComposerFault.None or ComposerFault.DimSuggestion or ComposerFault.AdoptedDimSuggestion
-            ? Delivered : NothingTyped || Parked;
+            ? Delivered : NothingTyped || Parked || TakenBack && Box.Length == 0 && Pending;
     }
 
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null,
@@ -666,7 +667,8 @@ public sealed class TypedDeliveryContractTests
             Noticed: notices.Any(n => n.Cause == DeliveryNoticeCause.Unconfirmed),
             ForeignSubmitted: console.Recorded.Any(r => r.Contains(ComposerConsole.Foreign)),
             console.Box.Replace("\n", "\\n"), string.Join(",", results),
-            offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain, Code: queried.Code);
+            offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain, Code: queried.Code,
+            TakenBack: state == DeliveryOfferState.Unconfirmed && queried.Reason?.StartsWith("taken-back-offered-again as ", StringComparison.Ordinal) == true);
     }
 
     [Fact]
