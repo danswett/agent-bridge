@@ -11,7 +11,7 @@ public sealed partial class AgentLiteDeliveryTests
 {
     // #6061 item 2: a queued result that lands after a restart settlement marked the send unconfirmed is acked unconfirmed, never queued.
     [Fact]
-    public async Task A_late_queued_result_after_restart_settlement_acks_unconfirmed_not_queued()
+    public async Task TypedDelivery_a_late_queued_result_after_restart_settlement_acks_unconfirmed_not_queued()
     {
         var f = BusyClaude(ReplyStage.Queued); var lite = f.Build();
         f.AfterKeys = () =>
@@ -27,7 +27,7 @@ public sealed partial class AgentLiteDeliveryTests
     // #6061 item 2 (review P2): a send that waited the record window before its keys went loses its restart-settled record to the next send's prune;
     // its late queued result still acks unconfirmed, since the store no longer holds it queued.
     [Fact]
-    public async Task A_late_queued_result_whose_restart_settled_record_was_pruned_acks_unconfirmed()
+    public async Task TypedDelivery_a_late_queued_result_whose_restart_settled_record_was_pruned_acks_unconfirmed()
     {
         var f = BusyClaude(ReplyStage.Queued); var lite = f.Build();
         f.OnWait = _ => { f.OnWait = null; f.Clock.Advance(BusyQueueStore.Window); };
