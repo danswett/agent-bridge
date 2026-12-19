@@ -1,15 +1,9 @@
 name: Codex clear lab
 
-# The live check behind the Codex Clear key (agent-bridge-keys 4, SubmitKey.Clear): a candidate
-# ref's injector presses Clear in a real Codex composer, which no bridge machine may host (Codex
-# would run beside a live bridge). A hosted runner is disposable, so the check runs here instead:
-# V1 codex-clear-wrapped (300 characters over three or more rows, cleared within 16 presses) and
-# V2 codex-clear-short (40 characters, cleared by one press). Neither case ever presses Enter.
-#
-# Dispatch only, with no secrets: Codex gets a dummy key and never reaches a model because nothing
-# is submitted. The lab driver comes from this workflow's own commit, the injector from the input;
-# the job runs only when dispatched from the default branch, so the driver is always main's. Each
-# case gets a fresh copy of the logged-in CODEX_HOME, so any user turn it records is that case's.
+# The live check behind the Codex Clear key (agent-bridge-keys 4): a candidate ref's injector presses
+# Clear in a real Codex on a disposable hosted runner, never beside a bridge. V1 codex-clear-wrapped
+# (300 chars, 3+ rows, <=16 presses), V2 codex-clear-short (40 chars, one press); never Enter.
+# Dispatch from main only, no secrets: a dummy key, main's driver, a fresh CODEX_HOME per case.
 
 on:
   workflow_dispatch:

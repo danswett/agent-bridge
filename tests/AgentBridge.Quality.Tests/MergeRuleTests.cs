@@ -1972,6 +1972,19 @@ public partial class MergeRuleTests
         Assert.Equal(names, listed);
     }
 
+    // The Codex clear lab is excluded because it is dispatch only and its one job runs only from the default branch; the
+    // shared loop below accepts schedules too and never reads a job's if, so it is held to both here.
+    [Fact]
+    public void The_codex_clear_lab_is_dispatch_only_and_runs_only_from_the_default_branch()
+    {
+        var workflow = LoadWorkflow(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "codex-clear-lab.yml"));
+        Assert.Equal(["workflow_dispatch"], ((YamlMappingNode)workflow.Children[new YamlScalarNode("on")]).Children.Keys.Select(k => k.ToString()));
+        var jobs = (YamlMappingNode)workflow.Children[new YamlScalarNode("jobs")];
+        Assert.Equal(["lab"], jobs.Children.Keys.Select(k => k.ToString()));
+        Assert.Equal("github.ref == format('refs/heads/{0}', github.event.repository.default_branch)",
+            ((YamlMappingNode)jobs.Children[new YamlScalarNode("lab")]).Children[new YamlScalarNode("if")].ToString());
+    }
+
     // The exclusions above hold only while each of those workflows still cannot reach a pull request's head.
     [Fact]
     public void The_workflows_left_out_of_the_list_still_cannot_put_a_check_on_a_pull_request_head()

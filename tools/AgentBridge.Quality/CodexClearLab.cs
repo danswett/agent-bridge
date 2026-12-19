@@ -21,10 +21,7 @@ static class CodexClearLab
     internal const int Rounds = 16;
     static readonly string[] Dialog = ["Press enter to confirm", "esc to cancel", "Would you like to", "enter to submit"];
 
-    internal sealed record Box(IReadOnlyList<string> Lines, bool Empty)
-    {
-        public string Content => string.Join(' ', Lines);
-    }
+    internal sealed record Box(IReadOnlyList<string> Lines, bool Empty) { public string Content => string.Join(' ', Lines); }
     internal sealed record Verdict(bool Passed, string Reason, int Presses);
 
     // Wrapped: one logical line over three or more rows of a 100-column box. Short: one row.
@@ -57,26 +54,22 @@ static class CodexClearLab
         }
         var cwd = options.GetValueOrDefault("--cwd") ?? Directory.CreateTempSubdirectory("codex-clear-lab-").FullName;
         var codex = options.GetValueOrDefault("--codex") ?? "codex";
-        // Shell execute gives Codex a console of its own; it inherits this process's environment (CODEX_HOME, the dummy key).
-        using var console = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c \"mode con: cols=100 lines=30 & {codex}\"")
+        // A console of Codex's own, with this environment (CODEX_HOME, the dummy key); Codex starts only once it is 100x30.
+        using var console = Process.Start(new ProcessStartInfo("cmd.exe", $"/d /c \"mode con: cols=100 lines=30 && {codex}\"")
         {
             UseShellExecute = true, WorkingDirectory = cwd,
         }) ?? throw new InvalidOperationException("Codex did not start");
         try
         {
             var verdict = Execute(words, output, (script, screen) => Inject(injector, console.Id, script, screen), Thread.Sleep,
-                codexHome, name == "codex-clear-short" ? 1 : Rounds);
+                codexHome, name == "codex-clear-short" ? 1 : Rounds, () => Shutdown(console));
             output.WriteLine($"codex-clear-lab {name}: {(verdict.Passed ? "pass" : "FAIL")} {verdict.Reason} presses={verdict.Presses}");
             return verdict.Passed ? 0 : 1;
         }
-        finally
-        {
-            if (!console.HasExited) { console.Kill(entireProcessTree: true); console.WaitForExit(10_000); }
-        }
+        finally { if (!console.HasExited) { console.Kill(entireProcessTree: true); console.WaitForExit(10_000); } }
     }
 
-    // Only a disposable GitHub-hosted Windows runner, with a CODEX_HOME of the lab's own inside RUNNER_TEMP, before any
-    // directory is made or Codex started.
+    // Only a disposable GitHub-hosted Windows runner with its own CODEX_HOME inside RUNNER_TEMP, checked before anything starts.
     internal static bool Allowed(Func<string, string?> env, bool windows)
     {
         var temp = env("RUNNER_TEMP");
@@ -86,8 +79,8 @@ static class CodexClearLab
             && Path.GetFullPath(home).StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(temp)) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
-    // The Codex box as the host reads it (CodexComposer): the last row starting with '›', its wrapped rows, and empty while
-    // "? for shortcuts" shows below it. Null when there is no box or a dialog stands in its place.
+    // The Codex box as the host reads it (CodexComposer): from the last '›' row to the footer, which starts at the last blank
+    // row; a blank row inside the draft stays as "", which Held rejects. Empty while "? for shortcuts" shows; null for a dialog.
     internal static Box? Read(IReadOnlyList<string> rows)
     {
         var last = rows.Count - 1;
@@ -96,20 +89,21 @@ static class CodexClearLab
         while (top >= 0 && !rows[top].StartsWith('›')) { top--; }
         if (top < 0 || last - top > 16 || Enumerable.Range(top, last - top + 1).Any(r => Dialog.Any(d => rows[r].Contains(d, StringComparison.OrdinalIgnoreCase))))
             return null;
-        var end = top;
-        while (end < last && rows[end + 1].Trim().Length > 0) { end++; }
+        var end = last;
+        while (end > top && rows[end].Trim().Length > 0) { end--; }
+        end = end > top ? end - 1 : last;
         var lines = Enumerable.Range(top, end - top + 1).Select(r => (r == top ? rows[r][1..] : rows[r]).Trim()).ToList();
         var empty = Enumerable.Range(end + 1, last - end).Any(r => rows[r].Contains("? for shortcuts", StringComparison.Ordinal));
         return new Box(lines, empty);
     }
 
-    // How many characters of the words the box's rows hold, in order; a space of the words may go unshown only where a row
-    // wraps. -1 when the rows are not a start of the words.
+    // How many characters of the words the rows hold, in order (a space may go unshown only at a wrap); -1 if not a start.
     internal static int Held(IReadOnlyList<string> lines, string words)
     {
         var at = 0;
         for (var i = 0; i < lines.Count; i++)
         {
+            if (lines[i].Length == 0) { return -1; }
             if (i > 0 && at < words.Length && words[at] == ' ') { at++; }
             if (at + lines[i].Length > words.Length || string.CompareOrdinal(words, at, lines[i], 0, lines[i].Length) != 0) { return -1; }
             at += lines[i].Length;
@@ -117,8 +111,7 @@ static class CodexClearLab
         return at;
     }
 
-    // Codex records each user turn as a history.jsonl line and a user_message in a rollout under sessions/; any new one of
-    // those, or any new rollout file, means something was submitted.
+    // A user turn: a history.jsonl line, a new rollout, or a rollout UserMessage (0.165 on) or user_message (earlier), as CodexPrompts reads.
     internal static int Submissions(string? codexHome)
     {
         if (codexHome is null) { return 0; }
@@ -129,21 +122,19 @@ static class CodexClearLab
         {
             foreach (var file in Directory.EnumerateFiles(sessions, "*", SearchOption.AllDirectories))
             {
-                count += Text(file).Split("\"user_message\"").Length;
+                var text = Text(file);
+                count += text.Split("\"user_message\"").Length + text.Split("\"UserMessage\"").Length - 1;
             }
         }
         return count;
     }
 
-    internal static Verdict Execute(string words, TextWriter output, Func<string, bool, IReadOnlyList<string>> inject, Action<int> sleep, string? codexHome, int rounds = Rounds)
+    internal static Verdict Execute(string words, TextWriter output, Func<string, bool, IReadOnlyList<string>> inject, Action<int> sleep, string? codexHome,
+        int rounds = Rounds, Func<bool>? shutdown = null)
     {
         IReadOnlyList<string> Screen() => [.. inject("", true).Where(l => l.StartsWith("row ", StringComparison.Ordinal))
             .Select(l => Encoding.UTF8.GetString(Convert.FromBase64String(l[4..])))];
-        Verdict Fail(string reason, IReadOnlyList<string> rows, int presses)
-        {
-            foreach (var row in rows) output.WriteLine($"| {row}");
-            return new Verdict(false, reason, presses);
-        }
+        Verdict Fail(string reason, IReadOnlyList<string> rows, int presses) { foreach (var row in rows) output.WriteLine($"| {row}"); return new(false, reason, presses); }
         static string Send(string text, int submit) => $"send {Convert.ToBase64String(Encoding.UTF8.GetBytes(text))} {submit} 0 200\n";
 
         IReadOnlyList<string> rows = [];
@@ -154,8 +145,8 @@ static class CodexClearLab
         sleep(1000);
         rows = Screen();
         if (Read(rows) is not { Empty: false } typed || Held(typed.Lines, words) != words.Length) return Fail("not-typed", rows, 0);
-        // The wrapped case must really wrap (three rows or more) and the short one must not.
-        if (rounds == Rounds ? typed.Lines.Count < 3 : typed.Lines.Count != 1) return Fail("not-laid-out", rows, 0);
+        // Wrapped: three rows or more, the first wider than an 80-column box allows. Short: one row.
+        if (rounds == Rounds ? typed.Lines.Count < 3 || typed.Lines[0].Length <= 80 : typed.Lines.Count != 1) return Fail("not-laid-out", rows, 0);
         for (var press = 1; press <= rounds; press++)
         {
             inject(Header + "\n" + Send("", 4), false);
@@ -165,11 +156,27 @@ static class CodexClearLab
             if (box is null) return Fail("box-lost", rows, press);
             if (Submissions(codexHome) != before || (box.Empty && rows.Any(r => r.Contains(words[..20], StringComparison.Ordinal))))
                 return Fail("submitted", rows, press);
-            if (box.Empty) return new Verdict(true, "cleared", press);
+            if (box.Empty) return Settled(press);
             if (Held(box.Lines, words) < 0) return Fail("not-a-start", rows, press);
             output.WriteLine($"press {press}: {box.Content.Length} chars left");
         }
         return Fail("not-cleared", rows, rounds);
+
+        // Codex writes its rollout in the background: wait, shut it down so its writer flushes, and only then trust the count.
+        Verdict Settled(int press)
+        {
+            for (var wait = 0; wait < 5; wait++) { sleep(1000); if (Submissions(codexHome) != before) return Fail("submitted", rows, press); }
+            if (shutdown is not null && !shutdown()) output.WriteLine("codex-clear-lab: Codex did not close gracefully; the wait above is the only barrier");
+            return Submissions(codexHome) != before ? Fail("submitted", rows, press) : new Verdict(true, "cleared", press);
+        }
+    }
+
+    // Closing the console window gives Codex its close event, so it exits and flushes its rollout. False when it did not.
+    static bool Shutdown(Process console)
+    {
+        if (console.HasExited) return true;
+        console.Refresh();
+        return console.CloseMainWindow() && console.WaitForExit(15_000);
     }
 
     // Read alongside Codex, which may still hold the file open.
@@ -193,11 +200,7 @@ static class CodexClearLab
         var stderr = process.StandardError.ReadToEndAsync();
         process.StandardInput.Write(script);
         process.StandardInput.Close();
-        if (!process.WaitForExit(60_000))
-        {
-            process.Kill(entireProcessTree: true);
-            throw new InvalidOperationException("the injector did not finish");
-        }
+        if (!process.WaitForExit(60_000)) { process.Kill(entireProcessTree: true); throw new InvalidOperationException("the injector did not finish"); }
         var lines = stdout.GetAwaiter().GetResult().Split(["\r\n", "\n"], StringSplitOptions.RemoveEmptyEntries);
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"the injector failed (exit {process.ExitCode}): {string.Join(" ", lines)} {stderr.GetAwaiter().GetResult()}");

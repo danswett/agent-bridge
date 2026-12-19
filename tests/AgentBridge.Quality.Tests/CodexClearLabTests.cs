@@ -2,8 +2,10 @@ namespace AgentBridge.Quality.Tests;
 
 public sealed class CodexClearLabTests
 {
-    static string[] Screen(string box, bool empty, params string[] above) =>
-        [.. above, .. Wrap("› " + box, 98), "", "  gpt default · ~\\lab", empty ? "  ? for shortcuts" : "  tab to queue message", ""];
+    static string[] Screen(string box, bool empty, params string[] above) => ScreenAt(box, empty, 98, above);
+
+    static string[] ScreenAt(string box, bool empty, int width, params string[] above) =>
+        [.. above, .. Wrap("› " + box, width), "", "  gpt default · ~\\lab", empty ? "  ? for shortcuts" : "  tab to queue message", ""];
 
     // Like the terminal: a row breaks at its last space, which is not shown, or mid-word when it has none.
     static List<string> Wrap(string text, int width)
@@ -21,22 +23,28 @@ public sealed class CodexClearLabTests
 
     static IReadOnlyList<string> Rows(string[] rows) => [.. rows.Select(r => "row " + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(r))), "ok"];
 
+    static void InHome(Action<string> test)
+    {
+        var home = Directory.CreateTempSubdirectory("codex-clear-lab-test-").FullName;
+        try { test(home); } finally { Directory.Delete(home, recursive: true); }
+    }
+
     // A fake console: typing fills the box, each Clear takes the given number of characters off its end.
     static (CodexClearLab.Verdict Verdict, List<string> Scripts, string Log) Drive(string words, Func<string, string> clear, int rounds = CodexClearLab.Rounds,
-        string? codexHome = null, Action<int>? pressed = null)
+        string? codexHome = null, Action<int>? pressed = null, int width = 98, Func<bool>? shutdown = null, Action? slept = null)
     {
         var box = "";
         var scripts = new List<string>();
         var log = new StringWriter();
         var verdict = CodexClearLab.Execute(words, log, (script, screen) =>
         {
-            if (screen) return Rows(Screen(box.Length == 0 ? "Ask Codex to do anything" : box, box.Length == 0));
+            if (screen) return Rows(ScreenAt(box.Length == 0 ? "Ask Codex to do anything" : box, box.Length == 0, width, []));
             scripts.Add(script);
             var press = script.Contains(" 4 0 200", StringComparison.Ordinal);
             box = press ? clear(box) : words;
             if (press) pressed?.Invoke(scripts.Count - 1);
             return ["ok"];
-        }, _ => { }, codexHome, rounds);
+        }, _ => slept?.Invoke(), codexHome, rounds, shutdown);
         return (verdict, scripts, log.ToString());
     }
 
@@ -98,26 +106,17 @@ public sealed class CodexClearLabTests
     [Fact]
     public void A_user_turn_recorded_after_a_partial_clear_fails_even_while_the_box_still_holds_words()
     {
-        var home = Directory.CreateTempSubdirectory("codex-clear-lab-test-").FullName;
-        try
+        InHome(home =>
         {
             File.WriteAllText(Path.Combine(home, "history.jsonl"), "{\"text\":\"before\"}\n");
             var words = CodexClearLab.Words("codex-clear-wrapped");
-            var (verdict, _, _) = Drive(words, b => b.Length > 100 ? b[..^100] : "", codexHome: home, pressed: n =>
-            {
-                if (n == 2) File.AppendAllText(Path.Combine(home, "history.jsonl"), "{\"text\":\"lab0001\"}\n");
-            });
+            var (verdict, _, _) = Drive(words, b => b.Length > 100 ? b[..^100] : "", codexHome: home,
+                pressed: n => { if (n == 2) File.AppendAllText(Path.Combine(home, "history.jsonl"), "{\"text\":\"lab0001\"}\n"); });
             Assert.Equal(new CodexClearLab.Verdict(false, "submitted", 2), verdict);
             Directory.CreateDirectory(Path.Combine(home, "sessions", "2025"));
-            Assert.Equal(new CodexClearLab.Verdict(false, "submitted", 1), Drive(words, b => b[..^100], codexHome: home, pressed: n =>
-            {
-                if (n == 1) File.WriteAllText(Path.Combine(home, "sessions", "2025", "rollout.jsonl"), "{}\n");
-            }).Verdict);
-        }
-        finally
-        {
-            Directory.Delete(home, recursive: true);
-        }
+            Assert.Equal(new CodexClearLab.Verdict(false, "submitted", 1), Drive(words, b => b[..^100], codexHome: home,
+                pressed: n => { if (n == 1) File.WriteAllText(Path.Combine(home, "sessions", "2025", "rollout.jsonl"), "{}\n"); }).Verdict);
+        });
     }
 
     [Fact]
@@ -127,6 +126,33 @@ public sealed class CodexClearLabTests
         Assert.True(Drive(words, _ => "").Verdict.Passed);
         Assert.Equal("not-laid-out", Drive(words[..151], _ => "").Verdict.Reason);
         Assert.Equal("not-laid-out", Drive(words, _ => "", rounds: 1).Verdict.Reason);
+        Assert.Equal("not-laid-out", Drive(words, _ => "", width: 78).Verdict.Reason);
+    }
+
+    [Fact]
+    public void Text_below_a_blank_line_in_the_draft_is_read_and_is_not_a_start()
+    {
+        var box = CodexClearLab.Read(["› lab0001", "", "wrong text", "", "  gpt default · ~\\lab", "  tab to queue message"]);
+        Assert.Equal(["lab0001", "", "wrong text"], box!.Lines);
+        Assert.Equal(-1, CodexClearLab.Held(box.Lines, "lab0001 lab0002"));
+    }
+
+    [Fact]
+    public void A_user_message_item_appended_to_an_existing_rollout_late_or_at_shutdown_counts_as_submitted()
+    {
+        InHome(home =>
+        {
+            var rollout = Path.Combine(Directory.CreateDirectory(Path.Combine(home, "sessions", "2025")).FullName, "rollout.jsonl");
+            File.WriteAllText(rollout, "{\"type\":\"session_meta\"}\n");
+            const string item = "{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"UserMessage\"}}}\n";
+            var words = CodexClearLab.Words("codex-clear-short");
+            Assert.Equal(new CodexClearLab.Verdict(true, "cleared", 1), Drive(words, _ => "", 1, home, shutdown: () => true).Verdict);
+            Assert.Equal(new CodexClearLab.Verdict(false, "submitted", 1),
+                Drive(words, _ => "", 1, home, shutdown: () => { File.AppendAllText(rollout, item); return true; }).Verdict);
+            var after = -1;
+            Assert.Equal(new CodexClearLab.Verdict(false, "submitted", 1), Drive(words, _ => "", 1, home, pressed: _ => after = 0,
+                slept: () => { if (after >= 0 && ++after == 3) File.AppendAllText(rollout, item); }).Verdict);
+        });
     }
 
     [Fact]
@@ -145,8 +171,7 @@ public sealed class CodexClearLabTests
     public void The_lab_refuses_anywhere_but_a_hosted_windows_runner_with_its_own_codex_home()
     {
         var temp = Path.GetTempPath();
-        var home = Directory.CreateTempSubdirectory("codex-clear-lab-test-").FullName;
-        try
+        InHome(home =>
         {
             var hosted = new Dictionary<string, string?> { ["GITHUB_ACTIONS"] = "true", ["RUNNER_ENVIRONMENT"] = "github-hosted", ["RUNNER_TEMP"] = temp, ["CODEX_HOME"] = home };
             Assert.True(CodexClearLab.Allowed(k => hosted.GetValueOrDefault(k), windows: true));
@@ -156,10 +181,6 @@ public sealed class CodexClearLabTests
                 var env = new Dictionary<string, string?>(hosted) { [key] = value };
                 Assert.False(CodexClearLab.Allowed(k => env.GetValueOrDefault(k), windows: true), key + "=" + value);
             }
-        }
-        finally
-        {
-            Directory.Delete(home);
-        }
+        });
     }
 }

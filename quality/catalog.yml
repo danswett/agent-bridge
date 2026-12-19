@@ -813,9 +813,7 @@ suites:
     kind: e2e
     ring: 4
     select: always
-    # The live check behind the Codex Clear key (agent-bridge-keys 4): a candidate ref's injector
-    # presses Clear in a real Codex composer on a disposable hosted Windows runner, never beside a
-    # bridge. Dispatched by hand from main only: no pull_request trigger, no cron, no secrets.
+    # Codex Clear key (agent-bridge-keys 4) live check on a hosted runner; by hand from main only.
     platforms: [win-x64]
     runner: device
     command: gh workflow run codex-clear-lab.yml --ref main -f ref=<candidate sha>
