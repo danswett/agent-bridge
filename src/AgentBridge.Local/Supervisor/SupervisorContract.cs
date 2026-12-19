@@ -130,7 +130,7 @@ public static class SupervisorCallers
         var folder = image is null ? null : Path.GetDirectoryName(Path.GetFullPath(image));
         var installed = folder is not null && Images.Contains(Path.GetFileName(image), StringComparer.OrdinalIgnoreCase)
             && (Same(folder, root) || namedFolders.Any(f => Same(folder, f)));
-        return installed ? null : $"{op} is for only the Slipgates app or host installed in {root}";
+        return installed ? null : $"{op} is for only the {DesignBrand.Name} app or host installed in {root}";
     }
 
     static bool Same(string a, string b) => string.Equals(
