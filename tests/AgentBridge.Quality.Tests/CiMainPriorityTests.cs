@@ -173,4 +173,23 @@ public class CiMainPriorityTests
         Assert.NotEmpty(RunnerRouting.Violations(yaml.Replace(before, after, StringComparison.Ordinal), "merge-rule.yml"));
         Assert.NotEmpty(RunnerRouting.Violations(yaml, "untrusted.yml"));
     }
+
+    [Theory]
+    [InlineData("ref: main", "ref: ${{ github.event.pull_request.head.sha }}")]
+    [InlineData("persist-credentials: false", "persist-credentials: true")]
+    [InlineData("github.ref == 'refs/heads/main'", "github.ref != ''")]
+    [InlineData("if: github.event_name == 'schedule' && vars.AB_CI_LANE_YIELD == 'true'", "if: vars.AB_CI_LANE_YIELD == 'true'")]
+    [InlineData("if: github.event_name == 'schedule' && vars.AB_CI_LANE_YIELD == 'true'", "if: github.event_name == 'schedule'")]
+    [InlineData("  yield:", "  other:")]
+    [InlineData("--repository \"$GITHUB_REPOSITORY\"", "--repository ${{ github.repository }}")]
+    public void The_lane_yield_job_takes_main_s_pool_only_as_pinned(string before, string after)
+    {
+        var path = Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "main-lane-yield.yml");
+        var yaml = File.ReadAllText(path);
+        Assert.Empty(RunnerRouting.Violations(yaml, "main-lane-yield.yml"));
+        Assert.Contains(before, yaml, StringComparison.Ordinal);
+        Assert.NotEmpty(RunnerRouting.Violations(yaml.Replace(before, after, StringComparison.Ordinal), "main-lane-yield.yml"));
+        // Neither file's if admits the other's job.
+        Assert.NotEmpty(RunnerRouting.Violations(yaml, "merge-rule.yml"));
+    }
 }

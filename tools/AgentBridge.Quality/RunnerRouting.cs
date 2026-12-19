@@ -137,10 +137,18 @@ static partial class RunnerRouting
         return problems;
     }
 
+    // The scheduled jobs that may take main's pool (ab-ci-main): merge-rule.yml's backstop, and main-lane-yield.yml's yield
+    // (MainLaneYield, behind AB_CI_LANE_YIELD). A schedule runs main's copy only. Each pinned by file, job and its exact if.
+    static readonly (string File, string Job, string If)[] TrustedMainJobs =
+    [
+        ("merge-rule.yml", "backstop", "github.event_name == 'schedule'"),
+        ("main-lane-yield.yml", "yield", "github.event_name == 'schedule' && vars." + MainLaneYield.Variable + " == 'true'"),
+    ];
+
     static bool TrustedMainJob(string file, string name, YamlMappingNode job, YamlNode route)
     {
-        if (file != "merge-rule.yml" || name != "backstop" || HasMergeKey(job)
-            || !job.Children.TryGetValue("if", out var condition) || Text(condition) != "github.event_name == 'schedule'"
+        if (!TrustedMainJobs.Any(t => t.File == file && t.Job == name) || HasMergeKey(job)
+            || !job.Children.TryGetValue("if", out var condition) || !TrustedMainJobs.Contains((file, name, Text(condition)))
             || Regex.Replace(Text(route), @"\s+", " ").Trim() != TrustedMainControl
             || !job.Children.TryGetValue("steps", out var node) || node is not YamlSequenceNode steps) return false;
         var commands = steps.Children.OfType<YamlMappingNode>().ToList();

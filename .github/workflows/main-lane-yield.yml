@@ -1,0 +1,63 @@
+name: Main lane yield
+
+# Frees a main CI lane held by a superseded run (docs/design/ci-runners.md, "Lane yield"). With AB_CI_MAIN_LANES, a
+# first-attempt main push shares one of 2 or 3 concurrency groups: GitHub keeps one run going and the newest waiting in
+# each. A run whose shards wait in the hosted queue held its lane while a newer run, on a later commit, waited behind it
+# (Dec 18, twice; run 50432696265 cancelled by hand). The coalesce job can't free it: it is hosted too, and leaves a run
+# alone once a product shard has started. Every 10 minutes this cancels such a run when the run behind it is on a later
+# commit, one of its jobs has waited 10 minutes for a hosted runner, and no other run relied on it (main-lane-yield).
+# Off unless AB_CI_LANE_YIELD is true. It runs on main's own pool, so it never waits in the hosted queue it works around;
+# with every ab-ci-main runner busy it queues, and the next tick does the work. Main's copy only: a schedule runs main's.
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+
+permissions: {}
+
+concurrency:
+  group: main-lane-yield
+  cancel-in-progress: false
+
+jobs:
+  yield:
+    if: github.event_name == 'schedule' && vars.AB_CI_LANE_YIELD == 'true'
+    runs-on: ${{ vars.AB_CI_SELF_HOSTED == 'true' && github.ref == 'refs/heads/main' && fromJSON('["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Isolate reused main runner state
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        # Fixed settings and runner-owned temp paths only; no event or PR inputs.
+        run: | # zizmor: ignore[github-env]
+          $t = $env:RUNNER_TEMP
+          "NUGET_PACKAGES=$t/nuget-packages", "NUGET_HTTP_CACHE_PATH=$t/nuget-http", "NUGET_PLUGINS_CACHE_PATH=$t/nuget-plugins", "DOTNET_CLI_HOME=$t/dotnet-home", "MSBUILDDISABLENODEREUSE=1", "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0", "DOTNET_GENERATE_ASPNET_CERTIFICATE=false", "DOTNET_NOLOGO=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1" | Add-Content $env:GITHUB_ENV
+          git clean -ffdx
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - name: Main runner NuGet mirror
+        if: runner.environment == 'self-hosted'
+        shell: pwsh
+        # Export only a generated runner-temp path after the strict bootstrap succeeds.
+        run: | # zizmor: ignore[github-env]
+          $cfg = Join-Path $env:RUNNER_TEMP ("mirror-" + [guid]::NewGuid() + ".nuget.config")
+          dotnet run --project tools/AgentBridge.QualityBootstrap -c Release --disable-build-servers -- nuget-mirror-config --mode ab-ci --source-env AGENT_BRIDGE_NUGET_SOURCE --out $cfg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "RestoreConfigFile=$cfg", "NUGET_MIRROR_CONFIG=$cfg" | Add-Content $env:GITHUB_ENV
+      - name: Build main's lane-yield command
+        run: dotnet build tools/AgentBridge.Quality -c Release --disable-build-servers --nologo -v q
+      - name: Free lanes held by superseded runs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AB_CI_MAIN_LANES: ${{ vars.AB_CI_MAIN_LANES }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll main-lane-yield --repository "$GITHUB_REPOSITORY"
