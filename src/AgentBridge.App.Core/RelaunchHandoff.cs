@@ -10,7 +10,8 @@ namespace AgentBridge.App.Core;
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
 public static class RelaunchHandoff
 {
-    public static string ReadyName(string profile) => $@"Local\AgentBridgeApp.{profile}.ready";
+    // Bound to the handover, so no other start of the profile can say the handed-over one is up.
+    public static string ReadyName(string profile, string id) => $@"Local\AgentBridgeApp.{profile}.ready.{id}";
     public static string DecisionName(string profile, string id) => $@"Local\AgentBridgeApp.{profile}.handoff.{id}";
 
     // The id a started app is given on its command line: only what NewId makes is used in a name.
@@ -35,8 +36,7 @@ public static class RelaunchHandoff
 
         public Waiter(string profile)
         {
-            ready = new EventWaitHandle(false, EventResetMode.ManualReset, ReadyName(profile));
-            ready.Reset();
+            ready = new EventWaitHandle(false, EventResetMode.ManualReset, ReadyName(profile, Id));
             decision = new Semaphore(1, 1, DecisionName(profile, Id));
         }
 
@@ -48,9 +48,10 @@ public static class RelaunchHandoff
             if (seen == 0) { return Outcome.Ready; }
             // Ended or slow: the slot decides. Taken here, the started app can no longer show.
             if (decision.WaitOne(0)) { return seen == 1 ? Outcome.Exited : Outcome.StoodDown; }
-            // The started app took it first: it sets ready the next moment, unless it ends instead.
+            // The started app took it first: it sets ready the next moment, unless it ends or hangs instead. A hang is
+            // nothing proven, so it is stood down and the recovery start runs beside it.
             seen = WaitHandle.WaitAny(signs, proof);
-            return seen == 1 ? Outcome.Exited : Outcome.Ready;
+            return seen switch { 0 => Outcome.Ready, 1 => Outcome.Exited, _ => Outcome.StoodDown };
         }
 
         public void Dispose()
@@ -84,18 +85,19 @@ public static class RelaunchHandoff
     }
 
     // The started app's side, just before it shows: false when the app that started it has stood it down, and the
-    // app then quits without showing. A start with no handover (or one whose starter has gone) just says it is up.
+    // app then quits without showing. A start with no handover (or one whose starter has gone) just shows; only the
+    // handed-over start can say it is up.
     public static bool MayShow(string profile, string? id)
     {
-        if (ValidId(id) && Semaphore.TryOpenExisting(DecisionName(profile, id!), out var decision))
+        if (!ValidId(id) || !Semaphore.TryOpenExisting(DecisionName(profile, id!), out var decision)) { return true; }
+        using (decision)
         {
-            using (decision)
-            {
-                if (!decision.WaitOne(0)) { return false; }
-            }
+            if (!decision.WaitOne(0)) { return false; }
         }
-        using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, ReadyName(profile));
-        ready.Set();
+        if (EventWaitHandle.TryOpenExisting(ReadyName(profile, id!), out var ready))
+        {
+            using (ready) { ready.Set(); }
+        }
         return true;
     }
 }

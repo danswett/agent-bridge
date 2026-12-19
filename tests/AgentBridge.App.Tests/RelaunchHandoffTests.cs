@@ -101,6 +101,30 @@ public sealed class RelaunchHandoffTests
         Assert.True(recovery is { Owned: true });
     }
 
+    // Q8 P1 (#8499): a start that took the slot and then hangs before it says it is up must not read as up, or the
+    // ending app quits with nothing proven; it is stood down and the recovery start runs beside it.
+    [WindowsFact("named kernel objects are Windows-only here")]
+    public void A_start_that_took_the_slot_and_then_hangs_is_stood_down_not_taken_as_up()
+    {
+        using var handoff = new RelaunchHandoff.Waiter(profile);
+        using var slot = Semaphore.OpenExisting(RelaunchHandoff.DecisionName(profile, handoff.Id));
+        Assert.True(slot.WaitOne(0));
+        using var neverExits = new ManualResetEvent(false);
+        Assert.Equal(RelaunchHandoff.Outcome.StoodDown, handoff.Await(neverExits, Proof));
+    }
+
+    // Eng R7b P2 (#8499): only the start this handover made can say it is up; any other start of the profile cannot.
+    [WindowsFact("named kernel objects are Windows-only here")]
+    public void Another_start_of_the_profile_saying_it_is_up_is_not_the_handed_over_start()
+    {
+        using var handoff = new RelaunchHandoff.Waiter(profile);
+        Assert.True(RelaunchHandoff.MayShow(profile, null));
+        Assert.True(RelaunchHandoff.MayShow(profile, Guid.NewGuid().ToString("N")));
+        using var neverExits = new ManualResetEvent(false);
+        Assert.Equal(RelaunchHandoff.Outcome.StoodDown, handoff.Await(neverExits, Proof));
+        Assert.False(RelaunchHandoff.MayShow(profile, handoff.Id));
+    }
+
     [WindowsFact("named kernel objects are Windows-only here")]
     public void A_start_with_no_handover_or_a_made_up_one_just_says_it_is_up()
     {
