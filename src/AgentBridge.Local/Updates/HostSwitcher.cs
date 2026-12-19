@@ -27,6 +27,8 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     // Moves active-slot.json to the version just committed (Step.MovePointer's writer); false when it could not.
     // After the record, never before: a crash between the two leaves a pointer the next look moves.
     public Func<VersionRef, bool>? MovePointer { get; init; }
+    // True for a version the halt list stops now (Reconcile's halts). A failed proof never starts one again (#8876).
+    public Func<VersionRef, bool>? Halted { get; init; }
 
     public async Task<SwitchOutcome> RunAsync(string profile, InstallState state, VersionRef to, HostSeen? old, CancellationToken ct = default)
     {
@@ -104,6 +106,14 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             // Two hosts of one profile cannot run, so the previous one is not started over it. Not counted: the next
             // look finds this host on the pending folder and reads its proof again.
             return Said(SwitchResult.Unfinished, recorded, $"{to.Version}'s host {why} and could not be ended (pid {started.Pid}); the next look tries again", null, forced, proof);
+        }
+        if (Halted?.Invoke(back) == true)
+        {
+            // Started again it would serve a halted release; with nothing running the next look plans what runs.
+            var held = write(recorded, recorded.WithFailedProof(to.Version, time.GetUtcNow())) ?? recorded;
+            return Said(SwitchResult.Unfinished, held, $"could not switch to {to.Version}: its host {why}. {back.Version} is halted, so it was not "
+                + $"started again; the next look plans what runs (failed proof {held.FailedProofsOf(to.Version, time.GetUtcNow())} of {InstallState.FailedProofLimit})",
+                null, forced, proof);
         }
         // The version that worked comes back before anything is written: the host being away is what a person sees.
         var returned = hosts.Start(profile, back);

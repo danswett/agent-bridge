@@ -96,7 +96,8 @@ sealed class FakeHostProcesses : IHostProcesses
         return seen;
     }
 
-    public HostSwitcher Switcher() => new(this, Write, Time, Log.Add) { MovePointer = PointerFollows ? MovePointer : null };
+    public HostSwitcher Switcher() => new(this, Write, Time, Log.Add) { MovePointer = PointerFollows ? MovePointer : null, Halted = v => HaltedNow.Contains(v.Version) };
+    public HashSet<string> HaltedNow = [];
 
     // active-slot.json, for the tests that give the switcher its writer.
     public bool PointerFollows, PointerCannotMove;
