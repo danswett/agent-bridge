@@ -75,18 +75,21 @@ public sealed class KeeperTurnWatchTests
         Assert.Contains(lines, l => l.Contains("not resumed: IOException"));
     }
 
-    // Fable: a failed resume after a stuck turn is not a remembered give-up. Each try but the last keeps the launch suspended (retry), and is
-    // tried again after its backoff, logged; only the last, not retryable, gives it up (and raises the session's error).
+    // Fable, Eng R5 (18:29): a failed resume after a stuck turn is never a remembered give-up. Every try keeps the launch suspended (retry) and
+    // is tried again after its backoff, the last wait repeated for as long as it fails, each logged; once the backoff is spent it is said, once.
     [Fact]
-    public async Task A_failed_resume_is_retried_with_backoff_and_only_the_last_try_gives_up()
+    public async Task A_failed_resume_is_retried_with_backoff_and_never_given_up()
     {
         var lines = new List<string>();
         var asked = new List<bool>();
+        var stalled = new List<string>();
         TimeSpan[] backoff = [TimeSpan.Zero, TimeSpan.Zero];
-        Task<string?> Failing(bool retry, CancellationToken _) { asked.Add(retry); return Task.FromResult<string?>(retry ? HeadlessStartRetry("keeper ended") : "keeper ended"); }
-        Assert.Equal("keeper ended", await KeeperTurnWatch.ResumeWithBackoffAsync(Id, Failing, backoff, lines.Add, CancellationToken.None));
-        Assert.Equal([true, true, false], asked);
-        Assert.Equal(2, lines.Count(l => l.Contains("resume failed (keeper ended); trying again in")));
+        var tries = 0;
+        Task<string?> Failing(bool retry, CancellationToken _) { asked.Add(retry); return Task.FromResult(++tries < 5 ? HeadlessStartRetry("keeper ended") : null); }
+        Assert.Null(await KeeperTurnWatch.ResumeWithBackoffAsync(Id, Failing, backoff, lines.Add, CancellationToken.None, stalled.Add));
+        Assert.Equal([true, true, true, true, true], asked);
+        Assert.Equal(4, lines.Count(l => l.Contains("resume failed (keeper ended); trying again in")));
+        Assert.Equal(["keeper ended"], stalled);
 
         asked.Clear();
         var n = 0;
