@@ -1130,6 +1130,10 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     [InlineData("nothing", null, 1)]
     [InlineData("interrupted", 5, 6)]
     [InlineData("unknown", null, 5)]
+    // #8527 review (r4987542642): a box showing all of the planned words still holds more than was provably written.
+    [InlineData("nothing", null, 30)]
+    [InlineData("interrupted", 5, 30)]
+    [InlineData("unknown", null, 30)]
     public async Task A_stopped_lane_handoff_never_claims_text_its_last_send_did_not_write(string stop, int? written, int shown)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));

@@ -67,7 +67,8 @@ public sealed partial class ReplyService
             if (box.Empty) { return !t.Pressed || t.Lost ? EmptiedUnpressed : t.Unchanged() ? null : TranscriptAdvanced; }
             // #8527: once the box held someone else's words it is never pressed on again, whatever it shows later.
             if (t.Lost) { return ForeignDraft; }
-            if (t.Agent == AgentKind.Claude ? !box.HoldsExactly(t.Agent, t.Owned) && !box.BeginsExactly(t.Agent, t.Owned, t.Typed) : !box.Holds(t.Owned) && !box.Begins(t.Owned)) { t.Lost = true; return ForeignDraft; }
+            // #8527 review (r4987542642): a box showing every planned word still claims only what was provably written.
+            if (t.Agent == AgentKind.Claude ? !box.BeginsExactly(t.Agent, t.Owned, t.Typed) : !box.Holds(t.Owned) && !box.Begins(t.Owned)) { t.Lost = true; return ForeignDraft; }
             // Codex draws no rules round its box, so one that moved may have taken in rows above it: it is left alone.
             if (t.Agent == AgentKind.Codex && t.Was.Count > 0 && box.Rows[0].Row != t.Was[0].Row) { return "composer-unverified"; }
             if (round == WithdrawRounds || t.Agent == AgentKind.Codex || t.Fence() is not null) { return "composer-unverified"; }
