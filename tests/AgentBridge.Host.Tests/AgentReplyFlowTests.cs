@@ -1016,6 +1016,60 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Single(console.Plans);
     }
 
+    // #8623: the mark outlives a host restart, in the same process only, and goes from the store once the box reads empty.
+    [Fact]
+    public async Task A_stopped_handoffs_fragment_mark_outlives_a_host_restart()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var typed = "";
+        console.OnInject = plan => { typed += Typed(plan); console.Rows = CodexIdle(typed[..^10]); };
+        var marks = new Marks();
+        var service = Replier();
+        service.Marks = marks;
+        var result = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        var mark = Assert.Single(marks.Kept.Values);
+        Assert.Equal((CodexId, 400), (mark.Session, mark.ProcessId));
+        var restarted = Replier();
+        restarted.Marks = marks;
+        var next = await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+        Assert.Single(console.Plans);
+        console.Rows = CodexIdle();
+        console.OnInject = null;
+        var emptied = await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.NotEqual(ReplyRefusal.Occupied, emptied.Refusal);
+        Assert.Empty(marks.Kept);
+    }
+
+    // #8623: a kept mark for another process that reused the id (or one no longer running) never refuses, and is dropped.
+    [Fact]
+    public async Task A_kept_fragment_mark_for_another_process_is_dropped()
+    {
+        console.Rows = CodexIdle("words of someone else");
+        var marks = new Marks();
+        marks.Save(new FragmentMark(CodexId, 400, DateTimeOffset.UnixEpoch));
+        marks.Save(new FragmentMark(ClaudeId, 999, DateTimeOffset.UnixEpoch));
+        var service = Replier();
+        service.Marks = marks;
+        Assert.Empty(marks.Kept);
+        var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(AnswerOutcome.Refused, next.Outcome);
+        Assert.DoesNotContain("could not take back out", next.Reason, StringComparison.Ordinal);
+    }
+
+    sealed class Marks : IFragmentMarks
+    {
+        public readonly Dictionary<string, FragmentMark> Kept = new(StringComparer.Ordinal);
+        public void Save(FragmentMark mark) => Kept[mark.Session] = mark;
+        public void Drop(string session) => Kept.Remove(session);
+        public IReadOnlyList<FragmentMark> All() => [.. Kept.Values];
+    }
+
     // #8504 (c), CCR r4987534367: Codex shows a pasted burst only after buffering it, two to four seconds on (docs/host-replies.md),
     // so its box reading empty just after the stop is not yet proof: the paste that then shows stays marked, and no reply joins it.
     [Fact]

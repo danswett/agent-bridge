@@ -825,6 +825,9 @@ async Task<int> ServeAsync(HostHandover handover)
         typist.LaunchHeld = launcher.HeldForReply; typist.Stopping = stop.Token;
         // #6401: an interrupted paste's proof outlives a restart, so the lane can still take the host's own words back out.
         if (OperatingSystem.IsWindows()) { typist.Residues = new PasteResidueStore(folder, Log); }
+        // #8623: a stopped handoff's fragment mark outlives a restart too, so no reply joins words the host could not take back out.
+        try { typist.Marks = new FragmentMarkStore(folder, Log); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log($"fragment marks are kept in memory only ({e.GetType().Name})"); }
     }
     var ownerReplies = laneComposition is null ? null : new OwnerReplyQueue(laneComposition, source, replies,
         Fenced(OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens()), () => identity.Account?.AccountId,

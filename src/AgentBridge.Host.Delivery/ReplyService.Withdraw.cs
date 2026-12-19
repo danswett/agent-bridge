@@ -25,7 +25,48 @@ public sealed partial class ReplyService
     internal const string ForeignDraft = "foreign-draft";
     // Sessions whose box may still hold words of a stopped handoff that could not be taken out, with the process they
     // were typed into: every later send to that process is refused as occupied until its box reads empty.
-    readonly ConcurrentDictionary<string, (int Pid, string Words)> fragments = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, (int Pid, DateTimeOffset? Started)> fragments = new(StringComparer.Ordinal);
+    IFragmentMarks? marks;
+
+    // #8623: where the marks are kept across a host restart; null keeps them in memory only. Set once at start: the kept marks of a
+    // process still running (same id and start time) are restored, and the rest dropped. An unreadable store only loses the marks.
+    public IFragmentMarks? Marks
+    {
+        get => marks;
+        set
+        {
+            marks = value;
+            if (value is null) { return; }
+            try
+            {
+                foreach (var mark in value.All())
+                {
+                    if (processes.GetAgentProcesses(AgentKind.Claude).Concat(processes.GetAgentProcesses(AgentKind.Codex))
+                        .Any(p => p.Id == mark.ProcessId && p.StartedAt == mark.ProcessStarted))
+                    { fragments.TryAdd(mark.Session, (mark.ProcessId, mark.ProcessStarted)); }
+                    else { value.Drop(mark.Session); }
+                }
+            }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"kept fragment marks could not be read ({e.GetType().Name}); none restored"); }
+        }
+    }
+
+    void Mark(string session, int pid)
+    {
+        var started = source.ProcessOf(session) is { Id: var id, StartedAt: { } s } && id == pid ? s : (DateTimeOffset?)null;
+        fragments[session] = (pid, started);
+        if (marks is null || started is null) { return; }
+        try { marks.Save(new FragmentMark(session, pid, started.Value)); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"a fragment mark for {Short(session)} was not kept on disk ({e.GetType().Name})"); }
+    }
+
+    void Unmark(string session)
+    {
+        if (!fragments.TryRemove(session, out _) || marks is null) { return; }
+        try { marks.Drop(session); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"a fragment mark for {Short(session)} was not removed from disk ({e.GetType().Name})"); }
+    }
+
     // Stopped handoffs per session since its last whole one, which bounds the stop, take out and offer again loop.
     readonly ConcurrentDictionary<string, int> withdrawals = new(StringComparer.Ordinal);
 
@@ -102,7 +143,7 @@ public sealed partial class ReplyService
                     // P1: emptied without a press, its words may have been sent: the lane goes on unconfirmed, nothing offered again.
                     if (left == EmptiedUnpressed)
                     {
-                        fragments.TryRemove(session.Id, out _);
+                        Unmark(session.Id);
                         log($"a stopped lane handoff {requestId} left {Short(session.Id)}'s box without the host taking it out; not offered again");
                         return null;
                     }
@@ -114,7 +155,7 @@ public sealed partial class ReplyService
                     }
                     if (left is not null) { return left; }
                     cleared = true;
-                    fragments.TryRemove(session.Id, out _);
+                    Unmark(session.Id);
                     log($"took back a stopped lane handoff {requestId} from {Short(session.Id)}");
                     return ReplyResult.ResumeCleared;
                 }

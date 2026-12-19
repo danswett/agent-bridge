@@ -119,6 +119,11 @@ waits. Nothing is retyped, and the original send stays unconfirmed unless record
 Fake-console tests verify that a following person reply is no longer refused as
 occupied after the owned text is removed; no live-host test or restart is claimed.
 
+**Stopped Claude and Codex handoffs ([#8623](https://github.com/danswett/agent-bridge/issues/8623)).**
+A stopped handoff whose words could not be taken back out marks its session, and every later reply to that process is refused
+as occupied until its box reads empty. The mark outlives a host restart: `<host>\fragment-marks` keeps one file per session
+with only its process id and start time, never words. At start, a mark whose process no longer runs is dropped.
+
 **Initial lane submit ([#6694](https://github.com/danswett/agent-bridge/issues/6694), first half).**
 Before either paste or submit, the attached worker repeats the same authority,
 question and process fence as the host. After paste, the whole text must match
