@@ -186,6 +186,8 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
             if (other || activation is not null && activationId != activation) { return "stale"; }
             var epoch = state == "active" ? seat.GetProperty("holderEpoch").GetInt32() : binding.GetProperty("epoch").GetInt32();
             var error = Error(await RequestAsync(id => new { t = "seat-end", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct, on: on));
+            // A switch while the reply came back: the end stays Ending and unconfirmed, and is resent.
+            if (!Same()) { return "unavailable"; }
             if (error is null or "stale" or "closed") { Forget(roleId, sessionId); }
             return error;
         }

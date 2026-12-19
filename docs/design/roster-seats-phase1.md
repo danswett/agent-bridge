@@ -74,8 +74,8 @@ permissions or approvals transfer. A vacated binding still reads `quiescing` unt
 
 The host's seat client retakes a merely lapsed binding once (never after the session's end was asked for). The session's
 end sends `seat-end` for the binding the relay holds for that session, at the relay's epoch, and resends until confirmed.
-Its reads and its `seat-end` go on one relay connection for one account; if the connection is replaced in between, the end
-stays unconfirmed and is resent.
+Its reads and its `seat-end` go on one relay connection for one account; if the connection is replaced in between, or while
+the `seat-end` reply comes back, the end stays unconfirmed and is resent.
 
 ## Kill linearization (OPEN 3)
 

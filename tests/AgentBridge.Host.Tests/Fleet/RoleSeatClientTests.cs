@@ -295,11 +295,13 @@ public sealed class RoleSeatClientTests
     }
 
     // #8651: an end's reads and its seat-end are for one connection and account. A switch while reading (the seat, or the whole
-    // list that would confirm it absent) leaves the end unconfirmed: no seat-end goes out, nothing is settled, and it is resent.
+    // list that would confirm it absent) or while seat-end's reply comes back leaves the end unconfirmed: nothing is settled or
+    // forgotten, and it is resent.
     [Theory]
     [InlineData("read", false, null)]
     [InlineData("list", true, "stale")]
-    public async Task An_end_whose_account_switches_while_reading_is_unavailable_and_resent(string switchDuring, bool absent, string? retried)
+    [InlineData("end", false, "stale")]
+    public async Task An_end_whose_account_switches_mid_end_is_unavailable_and_resent(string switchDuring, bool absent, string? retried)
     {
         var time = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
         var relay = new FakeRelay();
@@ -311,12 +313,12 @@ public sealed class RoleSeatClientTests
         var reads = 0;
         relay.Before = t =>
         {
-            if (t == "seat-read" && ++reads == (switchDuring == "read" ? 1 : 2)) { current = (b, "account-b"); }
+            if (switchDuring == "end" ? t == "seat-end" : t == "seat-read" && ++reads == (switchDuring == "read" ? 1 : 2)) { current = (b, "account-b"); }
             return Task.CompletedTask;
         };
 
         Assert.Equal("unavailable", await client.EndAsync(Role, Session, Activation));
-        Assert.DoesNotContain("seat-end", relay.Sent);
+        Assert.Equal(switchDuring == "end" ? 1 : 0, relay.Sent.Count(t => t == "seat-end"));
 
         relay.Before = null;
         current = (a, "account-a");
