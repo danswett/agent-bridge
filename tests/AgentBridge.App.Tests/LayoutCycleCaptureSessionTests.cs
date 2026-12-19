@@ -135,6 +135,23 @@ public sealed class LayoutCycleCaptureSessionTests
         Assert.Equal(2, rig.Writes.Count);
     }
 
+    // #8466 review: one cycle reaches both the unhandled-exception handler and the callback guard; the second report,
+    // with nothing traced yet, must not use the minute's flush and hold back the burst that follows.
+    [Fact]
+    public void A_cycle_with_nothing_traced_leaves_the_flush_for_the_next()
+    {
+        var rig = new Rig();
+        rig.Session.Cycled();
+        rig.RunPosted();
+        Assert.Empty(rig.Writes);
+        Assert.True(rig.Session.WhenIdle().IsCompleted);
+
+        rig.Traced();
+        rig.Session.Cycled();
+        rig.RunPosted();
+        Assert.Single(rig.Writes);
+    }
+
     [Fact]
     public async Task Flushes_stop_at_the_budget_and_the_capture_disarms()
     {
@@ -195,18 +212,5 @@ public sealed class LayoutCycleCaptureSessionTests
         await rig.Session.Stopped.WaitAsync(TimeSpan.FromSeconds(5));
         var write = Assert.Single(rig.Writes);
         Assert.Equal("layout cycle trace: disarmed (#7529)", write[^1]);
-    }
-
-    [Fact]
-    public async Task A_cycle_with_nothing_traced_says_so_and_idles()
-    {
-        var rig = new Rig();
-        rig.Session.Cycled();
-        var idle = rig.Session.WhenIdle();
-        Assert.False(idle.IsCompleted);
-        rig.RunPosted();
-        await idle.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal(["layout cycle trace: nothing traced at this cycle (#7529)"], Assert.Single(rig.Writes));
-        Assert.True(rig.Session.WhenIdle().IsCompleted);
     }
 }

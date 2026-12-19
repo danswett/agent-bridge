@@ -64,7 +64,8 @@ public sealed class LayoutCycleCaptureSession
     {
         lock (gate)
         {
-            if (stopping || !pace.Due()) { return; }
+            // Nothing traced yet (the same cycle reported twice): keep the minute's flush for lines that come (#8466 review).
+            if (stopping || trace.Count == 0 || !pace.Due()) { return; }
             flushWanted = true;
             Kick();
         }
