@@ -81,23 +81,33 @@ public sealed class QuestionInputFeedTests
         Assert.Equal(person, sent.Contains(Secret, StringComparison.Ordinal));
     }
 
+    // Home Assistant, notifications, and the diagnostics, crash, feedback and debug-dump paths (Eng, R3 a).
     [Fact]
-    public void No_notification_or_home_assistant_path_reads_question_input()
+    public void No_notification_home_assistant_or_diagnostics_path_reads_question_input()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         var src = Path.Combine(root.FullName, "src");
-        var files = Directory.GetFiles(Path.Combine(src, "AgentBridge.HomeAssistant"), "*.cs", SearchOption.AllDirectories)
+        string[] folders = ["AgentBridge.HomeAssistant", "AgentBridge.FeedbackInbox", "AgentBridge.FeedbackEnvelope", Path.Combine("AgentBridge.App.Core", "Feedback"),
+            Path.Combine("AgentBridge.Host.Core", "Diagnostics")];
+        var files = folders.SelectMany(f => Directory.GetFiles(Path.Combine(src, f), "*.cs", SearchOption.AllDirectories))
+            .Concat(Directory.GetFiles(Path.Combine(src, "AgentBridge.App"), "SelfTest*Diagnos*.cs"))
             .Concat(new[]
             {
                 Path.Combine(src, "AgentBridge.App.Core", "Toasts.cs"), Path.Combine(src, "AgentBridge.App", "Toasts.cs"), Path.Combine(src, "AgentBridge.Host", "PushNotifier.cs"),
                 Path.Combine(src, "AgentBridge.Protocol", "Push.cs"), Path.Combine(src, "AgentBridge.Relay", "PushGateway.cs"),
                 Path.Combine(src, "AgentBridge.Host.Core", "NotificationClasses.cs"),
+                Path.Combine(src, "AgentBridge.Host", "RemoteDiagnostics.cs"), Path.Combine(src, "AgentBridge.Host", "DeliveryJournal.Diagnostics.cs"),
+                Path.Combine(src, "AgentBridge.Host", "PublicFeedbackCheckCommand.cs"), Path.Combine(src, "AgentBridge.Protocol", "Diagnostics.cs"),
+                Path.Combine(src, "AgentBridge.Relay", "Feedback.cs"), Path.Combine(src, "AgentBridge.App", "FeedbackDialog.xaml.cs"),
+                Path.Combine(src, "AgentBridge.App.Core", "MachineDiagnosis.cs"), Path.Combine(src, "AgentBridge.App.Core", "HostCrashOffer.cs"),
+                Path.Combine(src, "AgentBridge.App.Core", "WindowsMiniDump.cs"), Path.Combine(src, "AgentBridge.App.Core", "ReportThis.cs"),
+                Path.Combine(src, "AgentBridge.App.Core", "FeedbackSendViewModel.cs"),
             });
         foreach (var file in files)
         {
             Assert.True(File.Exists(file), file);
-            Assert.DoesNotMatch(@"\.Input\b", File.ReadAllText(file));
+            Assert.DoesNotMatch(@"(?<!Xaml)\.Input\b", File.ReadAllText(file));
         }
     }
 }
