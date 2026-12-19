@@ -20,7 +20,7 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
     [InlineData("--attempt must be 1 or 2.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--attempt", "0")]
     [InlineData("--attempt must be 1 or 2.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--attempt", "3")]
     [InlineData("--attempt must be 1 or 2.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--attempt", "12")]
-    [InlineData("case must be one of main, app-closed, host-killed, damaged-package, feed-away, in-tray, leftover-package, leftover-record, bad-release, not 'all'.",
+    [InlineData("case must be one of main, app-closed, host-killed, damaged-package, feed-away, in-tray, leftover-package, leftover-record, bad-release, slotted-update, junction-root, first-conversion, kept-file-deleted, kept-file-corrupt, pointer-truncated, inplace-slots-off, not 'all'.",
         "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--case", "all")]
     public void Arguments_are_refused_before_anything_is_read_or_written(string expected, params string[] args)
     {
