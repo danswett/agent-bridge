@@ -135,6 +135,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // A config_option_update read after session/new or session/load answered but before its continuation set configuring: it is newer than
     // the answer, so it is applied over it once the answer's id is known. One read before the answer (a load's replay) is superseded by it.
     (string Of, JsonElement Options)? pendingConfig;
+    // #8308 P2: config_option_updates applied while configuring, and how many had been when the reader read the last answer. A set's answer is
+    // applied only if none came after it (one request is in flight at a time while configuring), so a newer update is never overwritten.
+    long updates, updatesAtAnswer;
     readonly List<string> refusals = [];
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
@@ -204,7 +207,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (current) { continue; }
             if (value is null) { Refused(configId, wanted, "acp:config-not-offered"); continue; }
             using var bound = new CancellationTokenSource(ConfigureWithin);
-            try { Advertised(await acp.RequestAsync("session/set_config_option", new(id, configId, value), AcpJson.Default.AcpSetConfigOption, bound.Token)); }
+            try
+            {
+                var answer = await acp.RequestAsync("session/set_config_option", new(id, configId, value), AcpJson.Default.AcpSetConfigOption, bound.Token);
+                lock (gate) { if (updates == updatesAtAnswer) { Advertised(answer); } }
+            }
             catch (AcpException e) { Refused(configId, wanted, $"acp:config-refused: {e.GetType().Name}: {e.Message}"); }
             catch (OperationCanceledException) when (bound.IsCancellationRequested)
             { Refused(configId, wanted, $"acp:config-timeout: no answer within {ConfigureWithin.TotalSeconds:0.###} s"); }
@@ -606,7 +613,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (method == "session/update" && Text(update, "sessionUpdate") == "config_option_update" && Text(p, "sessionId") is { } of
                 && update.TryGetProperty("configOptions", out var options) && options.ValueKind == JsonValueKind.Array)
             {
-                if (of == (sessionId ?? configuring)) { config = options.Clone(); return; }
+                if (of == (sessionId ?? configuring)) { config = options.Clone(); updates++; return; }
                 if (sessionId is null && configuring is null) { pendingConfig = (of, options.Clone()); return; }
             }
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") is "tool_call" or "tool_call_update"
@@ -756,7 +763,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     void Retire(Guid question, string turn) => retired[question] = turn;
     void Lose(Turn t) { lock (gate) { (t.Op.Now.Reconciling, early) = (true, false); t.Stall.Cancel(); Emit("unknown", t, null); } }
     // A response read during negotiation supersedes any config update read before it (a load's replay); only later ones are kept.
-    void OnAnswered() { lock (gate) { if (sessionId is null && configuring is null) { pendingConfig = null; } } }
+    void OnAnswered() { lock (gate) { if (sessionId is null && configuring is null) { pendingConfig = null; } updatesAtAnswer = updates; } }
     void OnClosed()
     {
         Op[] dropped;

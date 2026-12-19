@@ -168,6 +168,28 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal("opus", adapter.Config!.Value[0].GetProperty("currentValue").GetString());
     }
 
+    // #8308 P2: a config_option_update read after a set's answer but before its continuation runs is newer than that answer; the next option is
+    // checked against it, and the answer does not overwrite it.
+    [Fact]
+    public async Task A_config_update_read_after_a_sets_answer_but_before_negotiation_resumes_is_kept()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { Options = new("opus", "high", null, null) };
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("model", "sonnet", "sonnet", "opus"))[1..]);
+        var set = await Set("model", "opus");
+        held.Open.Reset();
+        agent.Reply(set, Configs(Option("model", "opus", "sonnet", "opus")));
+        agent.Say(ConfigUpdate(Option("model", "opus", "sonnet", "opus") + "," + Option("reasoning_effort", "medium", "medium", "high")));
+        await Handled();
+        held.Open.Set();
+        agent.Reply(await Set("reasoning_effort", "high"), Configs(Option("model", "opus", "sonnet", "opus"), Option("reasoning_effort", "high", "medium", "high")));
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Empty(adapter.ConfigRefusals);
+        Assert.Equal("high", adapter.Config!.Value[1].GetProperty("currentValue").GetString());
+    }
+
     // A loaded session gets them too. A value the runtime refuses is recorded once and never retried; a mode is matched by its name; an option
     // the launch did not ask for is never sent.
     [Fact]
