@@ -2401,7 +2401,7 @@ public sealed class MigrationTasksHooksAndSettingsTests : MigrationFixture
     }
 
     [Fact]
-    public void Update_check_settings_are_carried_and_the_rest_of_the_daemons_update_section_is_not()
+    public void Nothing_of_the_daemons_update_section_is_carried_and_its_check_settings_are_answered_as_not_supported()
     {
         var ahb = (JsonObject)JsonNode.Parse("""
             {"updates":{"checkForUpdates":false,"CheckHours":2,"repository":"danswett/agent-ha-bridge","token":"secret-value","installedVersion":"1.40.0"}}
@@ -2409,16 +2409,17 @@ public sealed class MigrationTasksHooksAndSettingsTests : MigrationFixture
 
         var import = ConfigImport.Build(ahb, null);
 
+        // #8411: one fixed answer for the two settings an older import carried; the rest as before.
         Assert.Empty(import.Problems);
-        Assert.Contains("updates.checkForUpdates -> homeAssistant.updates.checkForUpdates", import.Imported);
-        Assert.Contains("updates.CheckHours -> homeAssistant.updates.checkHours", import.Imported);
-        Assert.Equal(["updates.repository", "updates.token (a secret: never copied)", "updates.installedVersion"], import.NotCarried);
-        Assert.DoesNotContain("secret-value", import.Text!, StringComparison.Ordinal);
-        var (settings, problem) = HostSettings.Parse(import.Text!, "config.json");
-        Assert.Null(problem);
-        Assert.Empty(settings.HomeAssistantProblems);
-        Assert.False(settings.HomeAssistant.CheckForUpdates);
-        Assert.Equal(2, settings.HomeAssistant.CheckHours);
+        Assert.Empty(import.Imported);
+        Assert.Equal(
+        [
+            "updates.checkForUpdates (not supported: no update is checked for or installed through Home Assistant)",
+            "updates.CheckHours (not supported: no update is checked for or installed through Home Assistant)",
+            "updates.repository", "updates.token (a secret: never copied)", "updates.installedVersion",
+        ], import.NotCarried);
+        // So there is nothing to write: no config.json text at all, and with it no secret.
+        Assert.Null(import.Text);
     }
 
     [Fact]
