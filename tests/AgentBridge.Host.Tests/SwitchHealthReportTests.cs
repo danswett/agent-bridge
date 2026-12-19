@@ -7,7 +7,7 @@ using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // U4b: a switch's new host reports its own health once the relay accepts it and discovery has a complete pass, or by
-// its budget with what holds; only a slot host with a baseline in its root reports.
+// its budget with what holds; only a slot host with a baseline in its root, of the profile marked its successor, reports.
 public sealed class SwitchHealthReportTests : IDisposable
 {
     static readonly DateTimeOffset Now = new(2026, 12, 13, 12, 0, 0, TimeSpan.Zero);
@@ -17,12 +17,16 @@ public sealed class SwitchHealthReportTests : IDisposable
     readonly Sessions sessions = new();
     RelayState relay = RelayState.Connected;
     bool pipe = true;
+    Func<CancellationToken, Task<bool>>? probe;
+    string? unsettled;
     string Slot => Path.Combine(root, "slots", "0.2.0-abc");
+    string Profile => Path.Combine(root, "profile");
 
     public SwitchHealthReportTests()
     {
         File.WriteAllText(Path.Combine(root, "Update.exe"), "");
         Directory.CreateDirectory(Slot);
+        Directory.CreateDirectory(Profile);
         // The old host (this process here) writes a baseline only for the installation's pending switch, before its deadline.
         using var self = System.Diagnostics.Process.GetCurrentProcess();
         File.WriteAllText(Path.Combine(root, "update-txn.json"), $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"pending-health","OldPair":{"HostPid":{{self.Id}},"HostStarted":{{self.StartTime.ToUniversalTime().Ticks}},"LauncherPid":77,"LauncherStarted":1},"UpdateDeadline":"2100-01-01T00:00:00+00:00"}""");
@@ -33,14 +37,14 @@ public sealed class SwitchHealthReportTests : IDisposable
     sealed class Sessions : ISessionSource
     {
         public readonly Dictionary<string, SessionProcess?> Live = [];
-        public readonly HashSet<string> PartlyRead = [], Unread = [];
+        public readonly HashSet<string> PartlyRead = [], Unread = [], Dropped = [];
         public DiscoveryHeld? HeldNow;
         public bool InProgress;
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
         public IReadOnlyList<Session> Snapshot() => throw new InvalidOperationException("not coherent");
         public SessionStopSafetySnapshot? CaptureStopSafety() => InProgress ? null
-            : new(2, HeldNow, [.. Live.Select(e => new SessionStopSafety(S(e.Key), e.Value, !Unread.Contains(e.Key), !PartlyRead.Contains(e.Key)))]);
+            : new(2, HeldNow, [.. Live.Select(e => new SessionStopSafety(S(e.Key), e.Value, !Unread.Contains(e.Key), !PartlyRead.Contains(e.Key) && !Dropped.Contains(e.Key)) { TranscriptDropped = Dropped.Contains(e.Key) })]);
         public Session? Get(string id) => null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public SessionSubscription Subscribe() => throw new NotSupportedException();
@@ -51,10 +55,12 @@ public sealed class SwitchHealthReportTests : IDisposable
 
     static Session S(string id) => new() { Id = id, Agent = AgentKind.Copilot, Status = SessionStatus.Idle, StatusSince = Now, UpdatedAt = Now, Activity = new Activity() };
 
-    void Baseline() => Assert.Null(SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
+    // As the old host does: its profile's next host is the successor, then the baseline.
+    void Baseline() => Assert.Null(SwitchHealthReport.MarkSuccessor(Profile, Txn, 7) ?? SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
 
     Task<SwitchHealthFiles.Result?> Report(string? payload = null) =>
-        SwitchHealthReport.RunAsync(payload ?? Slot, 300, 400, Machine, sessions, _ => Task.FromResult(pipe), () => relay, time, _ => { }, TimeSpan.FromSeconds(20), CancellationToken.None);
+        SwitchHealthReport.RunAsync(payload ?? Slot, Profile, 300, 400, Machine, sessions, probe ?? (_ => Task.FromResult(pipe)), () => relay, () => unsettled, time, _ => { },
+            TimeSpan.FromSeconds(20), CancellationToken.None);
 
     SwitchHealthFiles.Result? Written => SwitchHealthFiles.Read<SwitchHealthFiles.Result>(root, SwitchHealthFiles.ResultFile);
 
@@ -117,7 +123,7 @@ public sealed class SwitchHealthReportTests : IDisposable
         sessions.Live["s1"] = new(4242, Now);
         Baseline();
 
-        await Drive(SwitchHealthReport.RunAsync(Slot, 300, 400, "", sessions, _ => Task.FromResult(pipe), () => relay, time, _ => { }, TimeSpan.FromSeconds(20), CancellationToken.None));
+        await Drive(SwitchHealthReport.RunAsync(Slot, Profile, 300, 400, "", sessions, _ => Task.FromResult(pipe), () => relay, () => null, time, _ => { }, TimeSpan.FromSeconds(20), CancellationToken.None));
 
         Assert.Equal(["no machine name"], Written!.Unresolved);
         Assert.Empty(Written.Sessions);
@@ -165,6 +171,34 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal(["s1"], Written.Sessions.Select(l => l.SessionId));
     }
 
+    // A record dropped while parsing (one past the line cap) is lost, not merely left unread: its session is not as it was.
+    [Fact]
+    public async Task A_session_whose_transcript_lost_a_record_is_unresolved()
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        Baseline();
+        sessions.Dropped.Add("s1");
+
+        await Drive(Report());
+
+        Assert.Equal(["session s1: a transcript record was dropped"], Written!.Unresolved);
+        Assert.Equal(["s1"], Written.Sessions.Select(l => l.SessionId));
+    }
+
+    // A restore that failed to start, or whose record could not be read, owes what nobody knows: not restored, and named.
+    [Fact]
+    public async Task A_restore_that_did_not_settle_is_not_claimed()
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        Baseline();
+        unsettled = "restore failed to start";
+
+        await Drive(Report());
+
+        Assert.False(Written!.Restored);
+        Assert.Equal(["restore: restore failed to start"], Written.Unresolved);
+    }
+
     [Fact]
     public async Task A_pipe_that_does_not_answer_is_reported_so()
     {
@@ -174,6 +208,22 @@ public sealed class SwitchHealthReportTests : IDisposable
         await Drive(Report());
 
         Assert.False(Written!.PipeAnswered);
+    }
+
+    // The probe has only what the wait left of the budget: one still unanswered by then did not answer, and the report keeps its deadline.
+    [Theory]
+    [InlineData(RelayState.Connected)]
+    [InlineData(RelayState.Connecting)]
+    public async Task A_probe_still_waiting_at_the_budget_did_not_answer(RelayState state)
+    {
+        Baseline();
+        relay = state;
+        probe = ct => Task.Delay(Timeout.InfiniteTimeSpan, ct).ContinueWith(_ => true, TaskScheduler.Default);
+
+        await Drive(Report());
+
+        Assert.False(Written!.PipeAnswered);
+        Assert.InRange(time.GetUtcNow(), Now.AddSeconds(20), Now.AddSeconds(20.25));
     }
 
     [Fact]
@@ -205,9 +255,14 @@ public sealed class SwitchHealthReportTests : IDisposable
     [InlineData("no-baseline")]
     [InlineData("legacy")]
     [InlineData("elsewhere")]
+    // Each profile has its own host, the result file is the installation's: only the profile whose old host wrote the baseline reports.
+    [InlineData("no-successor")]
+    [InlineData("earlier-successor")]
     public async Task Only_a_slot_host_with_a_switch_baseline_reports(string start)
     {
         if (start != "no-baseline") { Baseline(); }
+        if (start == "no-successor") { File.Delete(Path.Combine(Profile, "switch-successor")); }
+        if (start == "earlier-successor") { Assert.Null(SwitchHealthReport.MarkSuccessor(Profile, Txn, 6)); }
         var payload = start switch { "legacy" => Directory.CreateDirectory(Path.Combine(root, "current")).FullName, "elsewhere" => root, _ => Slot };
 
         Assert.Null(await Drive(Report(payload)));
@@ -222,8 +277,9 @@ public sealed class SwitchHealthReportTests : IDisposable
         while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
 
         Assert.Contains("""
-                    _ = SwitchHealthReport.RunAsync(AppContext.BaseDirectory, self.Id, self.StartTime.ToUniversalTime().Ticks, Wire.DeviceId(identity.Key.Public), source,
-                        ct => SwitchHealthReport.PipeAnswersAsync(identity.Folder, TimeSpan.FromSeconds(5), ct), () => control.RelayNow.State, TimeProvider.System, Log, TimeSpan.FromSeconds(20), stop.Token);
+                    _ = SwitchHealthReport.RunAsync(AppContext.BaseDirectory, identity.Folder, self.Id, self.StartTime.ToUniversalTime().Ticks, Wire.DeviceId(identity.Key.Public), source,
+                        ct => SwitchHealthReport.PipeAnswersAsync(identity.Folder, TimeSpan.FromSeconds(5), ct), () => control.RelayNow.State,
+                        () => heldProblem is { } held ? $"the restored boundaries were not held: {held}" : restore.Unsettled, TimeProvider.System, Log, TimeSpan.FromSeconds(20), stop.Token);
             """.Replace("\r\n", "\n"), File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.Host", "Program.cs")).Replace("\r\n", "\n"));
     }
 }
