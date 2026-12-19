@@ -513,9 +513,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     public static readonly TimeSpan NeverIdleAfter = TimeSpan.FromMinutes(30);
     // The refresh whose keeper was asked to end and has not yet exited: later ticks resume it once it has, and start no other meanwhile.
     // Suspension replaced its nonce, so it cannot be undone; the session resumes once the keeper is gone, here or at the next host start.
-    (Guid Request, KeeperProcess? Process, string Release, DateTimeOffset Since, bool Told)? ending;
+    (Guid Request, KeeperProcess? Process, string Release, DateTimeOffset Since, bool Told, int Tries)? ending;
     // How long a refreshed keeper may take to exit before that is logged (once); the refresh keeps waiting for it.
     public TimeSpan RefreshExit { get; init; } = TimeSpan.FromMinutes(1);
+    // #8638: how many ticks may try a refreshed session's resume before it is left, logged once, for the next host start's resume.
+    public int ResumeTries { get; init; } = 3;
 
     // #8439 part 2: one connected keeper on a release older than current, between turns, is suspended (none while its session has a turn in
     // flight) and asked to end; once it has exited (on this tick or a later one) it is resumed alone by resume. The launch resumed, or null.
@@ -540,7 +542,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     {
                         notIdle.TryRemove(request, out _);
                         var release = Channels.ReleaseOf(request) ?? "unknown";
-                        ending = (request, Process(keeper), release, now, false);
+                        ending = (request, Process(keeper), release, now, false, 0);
                         await AskToEndAsync(request, release);
                         return await ResumeEndedAsync(ending.Value);
                     }
@@ -569,9 +571,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 }
             }
 
-            async Task<Guid?> ResumeEndedAsync((Guid Request, KeeperProcess? Process, string Release, DateTimeOffset Since, bool Told) e)
+            async Task<Guid?> ResumeEndedAsync((Guid Request, KeeperProcess? Process, string Release, DateTimeOffset Since, bool Told, int Tries) e)
             {
-                if (e.Process is { } process && alive is not null && alive(process))
+                // #8638: a keeper with no process identity is gone once its channel has closed, as it holds the session's drain until it exits.
+                if (e.Process is { } process ? alive is not null && alive(process) : Channels.Connected().Contains(e.Request))
                 {
                     if (!e.Told && clock() - e.Since >= RefreshExit)
                     {
@@ -581,7 +584,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     return null;
                 }
                 log($"[keeper-release] launch {e.Request:D}: its keeper on release {e.Release} ended between turns; resuming it on {current}");
-                await resume(e.Request, ct);
+                try { await resume(e.Request, ct); }
+                catch (Exception x) when (x is not OutOfMemoryException && !(x is OperationCanceledException && ct.IsCancellationRequested))
+                {
+                    // #8638: each tick tries again until ResumeTries have failed; the row stays suspended for the next host start's resume.
+                    if (e.Tries + 1 < ResumeTries) { ending = e with { Tries = e.Tries + 1 }; throw; }
+                    ending = null;
+                    log($"[keeper-release] launch {e.Request:D}: its session could not be resumed on {current} after {ResumeTries} tries" +
+                        $" ({x.GetType().Name}); it resumes at the next host start");
+                    return null;
+                }
                 ending = null;
                 return e.Request;
             }
