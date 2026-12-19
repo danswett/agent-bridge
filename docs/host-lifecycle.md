@@ -354,3 +354,11 @@ reads the file once as it starts, off the path to serving, removes it, and says 
 `a typed message to session <id> may not have arrived: the host before this one ended while typing it`. "May": the
 worker is a process of its own and can finish after its host has gone. Nothing is written unless `update-owner.json`
 names the supervisor, and nothing else in the host reads the file.
+
+**The proof** (`ProofReport`, `HostProof`). Every start of the host, not only one a switch began, reports what it has
+proved: its pipe answers, its stores are open, its sessions are listed again; and beside those, never required, the
+relay's state, how many keepers have registered, and by name whatever is not back. `host.proof` answers it at any moment.
+It runs beside the start, reads only what the host already holds, and looks four times a second until it is final (all
+three proved and every headless session's keeper registered) or for 20 s. Where `update-owner.json` names the supervisor
+it is also written to `host-proof.<profile>.json` in the installation's root, replaced on each change and then left
+alone. The host never reads that file, and nothing in the host waits for the report or for the relay.
