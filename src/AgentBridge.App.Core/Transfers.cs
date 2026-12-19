@@ -15,6 +15,10 @@ namespace AgentBridge.App.Core;
 // static key from the channel's handshake, which a command for it is signed for.
 public sealed record TransferSource(string HostId, string MachineName, byte[] Key, IReadOnlyList<ResumableSession> Resumable);
 
+// What the account's other machines hand on (Found), and those not heard from (Missing): one whose link is not up yet, or whose read
+// failed (Failed, named on the page as not listed).
+public sealed record TransferSources(IReadOnlyList<TransferSource> Found, IReadOnlyList<(string HostId, string Name, bool Failed)> Missing);
+
 public static class Transfers
 {
     // How long a command may be carried out for, as the PWA signs it: the source takes at most ten
@@ -80,17 +84,41 @@ public static class Transfers
         };
     }
 
-    // One machine asked, over a short channel of its own, what it hands on: null when it does
-    // not (no sessions.transfer.serve), has nothing resumable this app can launch, or does not
-    // answer (asleep, offline, older). As collectRemote in the PWA.
-    public static async Task<TransferSource?> AskAsync(IClientChannel ch, string hostId, string presenceName, TimeSpan optionsTimeout, CancellationToken ct)
+    // What each machine (by its host id) hands on, from the launch.options its own connection holds (LaunchOptionsCache, #7708): read
+    // over that connection only when what it holds is not fresh, all at once, never over a channel of its own. One that does not serve
+    // (no sessions.transfer.serve) offers nothing; its key is the one its link's handshake proved, which signing checks (SignTransfer).
+    public static async Task<TransferSources> FromCachesAsync(IReadOnlyList<(string HostId, Machine Machine)> machines, TimeSpan timeout)
     {
-        if (ch is not RelayClientChannel { Channel.PeerStatic: { } key }) { return null; }
-        var hello = await ch.HelloAsync(ct);
-        if (!hello.Capabilities.Contains(TransferProtocol.ServeCapability)) { return null; }
-        var options = await ch.ReadAsync<LaunchOptions>(LaunchProtocol.Options, null, optionsTimeout, ct);
-        var resumable = options.Resumable.Where(r => LaunchProtocol.Agents.Contains(r.Launcher)).ToList() ?? [];
-        if (resumable.Count == 0) { return null; }
-        return new TransferSource(hostId, hello.Machine.Name is { Length: > 0 } n ? n : presenceName, [.. key], resumable);
+        var missing = new List<(string, string, bool)>();
+        var found = await Task.WhenAll(machines.Select(async p =>
+        {
+            var h = p.Machine.Host;
+            if (h.State != LinkState.Connected || h.Hello is null)
+            {
+                lock (missing) { missing.Add((p.HostId, p.Machine.Name, false)); }
+                return null;
+            }
+            if (!h.Can(TransferProtocol.ServeCapability)) { return null; }
+            var cache = h.LaunchOptionsCache;
+            var options = cache.Fresh(h.Can(LaunchProtocol.Notice)) ? cache.Options : null;
+            if (options is null)
+            {
+                try
+                {
+                    var asked = cache.Generation;
+                    options = await h.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: timeout);
+                    cache.Offer(options, asked);
+                }
+                catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException)
+                {
+                    cache.Failed();
+                    lock (missing) { missing.Add((p.HostId, p.Machine.Name, true)); }
+                    return null;
+                }
+            }
+            List<ResumableSession> resumable = [.. options.Resumable.Where(r => LaunchProtocol.Agents.Contains(r.Launcher))];
+            return resumable.Count == 0 ? null : new TransferSource(p.HostId, p.Machine.Name, h.PeerKey ?? [], resumable);
+        }));
+        return new TransferSources([.. found.OfType<TransferSource>()], missing);
     }
 }

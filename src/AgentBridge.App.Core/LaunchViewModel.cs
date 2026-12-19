@@ -84,6 +84,10 @@ public sealed partial class LaunchViewModel : Observable
     // they have been asked yet, since a session picked from one before is kept until they answer.
     IReadOnlyList<TransferSource> sources = [];
     bool sourcesKnown;
+    // The machines not heard from in the last answer, by host id (a session picked on one stays picked), and the names of those whose
+    // read failed (said on the page). Turned over by each notice from another machine's catalog, which asks again.
+    IReadOnlyList<(string HostId, string Name, bool Failed)> sourcesMissing = [];
+    int sourceNotices;
     // Discovery's bookkeeping: each run is numbered and only the latest one's answer is taken (an
     // answer from before an account switch never is); what it asked with (SourcesKey); and whether
     // one is on its way, so a change meanwhile asks again once it is back rather than twice at once.
@@ -121,6 +125,8 @@ public sealed partial class LaunchViewModel : Observable
         }
         var now = main.Fleet?.CurrentLoopback;
         if (now == watchedLoopback) { return; }
+        if (watchedLoopback is { } before) { before.Host.LaunchOptionsCache.Changed -= OnSourceNotice; }
+        if (now is not null) { now.Host.LaunchOptionsCache.Changed += OnSourceNotice; }
         if (watchedLoopback is { } was)
         {
             // Dropped (another account): the local machine stays in AllMachines, so its leaving is
@@ -154,6 +160,7 @@ public sealed partial class LaunchViewModel : Observable
     {
         sources = [];
         sourcesKnown = false;
+        sourcesMissing = [];
         sourcesRun++;
         sourcesBusy = false;
         sourcesAsked = null;
@@ -167,10 +174,23 @@ public sealed partial class LaunchViewModel : Observable
     }
 
     // What discovery depends on: the account and the relay's state, the machine's own link (for this
-    // one, its loopback's), whether it takes sessions from others now, and the hosts online, this
-    // machine's among them (a source for any other).
+    // one, its loopback's), whether it takes sessions from others now, the hosts online, this
+    // machine's among them (a source for any other), each other machine's link and their notices.
     string SourcesKey(Machine m) =>
-        $"{main.Fleet?.Account}|{main.Fleet?.State}|{(m.IsLocal ? watchedLoopback : m)?.Host.State}|{TakesTransfers(m)}|{main.Fleet?.Presence}";
+        $"{main.Fleet?.Account}|{main.Fleet?.State}|{(m.IsLocal ? watchedLoopback : m)?.Host.State}|{TakesTransfers(m)}|{main.Fleet?.Presence}" +
+        $"|{string.Join(',', main.AllMachines.Where(o => !o.IsLocal).Select(o => $"{o.Key}:{o.Host.State}:{o.Offline}"))}|{watchedLoopback?.Host.State}|{sourceNotices}";
+
+    // Another machine's catalog changed (a session ended there), or its events gapped: what it hands on is read again.
+    void OnSourceNotice() => ui.Post(() => { sourceNotices++; Rediscover(); });
+
+    // The machines a session may be brought to m from (#7708): every other machine of the account online, and this one, through its
+    // loopback (as a transfer to this one goes), when m is another.
+    List<(string HostId, Machine Machine)> SourcesFor(Fleet f, Machine m)
+    {
+        List<(string, Machine)> list = [.. main.AllMachines.Where(o => !o.IsLocal && o != m && !o.Offline).Select(o => (o.Key, o))];
+        if (!m.IsLocal && main.LocalMachineId is { } id && f.Loopback() is { } lb) { list.Add((id, lb)); }
+        return list;
+    }
 
     // Asks again when that has changed since it last asked: a page opened while the relay was
     // still connecting, or this machine's loopback connecting after discovery stopped waiting,
@@ -288,6 +308,11 @@ public sealed partial class LaunchViewModel : Observable
     public bool ShowResume { get; private set; }
     public bool ShowResumeIncomplete => ShowForm && options?.ResumableIncomplete is not null;
     public string ResumeIncompleteText => ResumeIncompleteNotice;
+    // The machines whose read failed: their sessions are not listed (#7708). One still being asked is not said.
+    public bool ShowSourcesIncomplete => ShowForm && sourcesMissing.Any(s => s.Failed);
+    public string SourcesIncompleteText => sourcesMissing.Where(s => s.Failed).Select(s => s.Name).ToList() is { Count: > 0 } names
+        ? $"Sessions on {(names.Count == 1 ? names[0] : $"{string.Join(", ", names[..^1])} and {names[^1]}")} are not listed: {(names.Count == 1 ? "it" : "they")} did not answer. Reload choices to try again."
+        : "";
     public bool ShowWorkspace { get; private set; }
     public bool ShowProfile { get; private set; }
     public bool ShowModel { get; private set; }
@@ -349,9 +374,11 @@ public sealed partial class LaunchViewModel : Observable
             void Watch(Delivery d) => OnDelivery(m, d);
             watching[m] = Watch;
             m.Deliveries.Changed += Watch;
+            if (!m.IsLocal) { m.Host.LaunchOptionsCache.Changed += OnSourceNotice; }
         }
         foreach (var (m, watch) in watching.Where(p => !main.AllMachines.Contains(p.Key)).ToList())
         {
+            m.Host.LaunchOptionsCache.Changed -= OnSourceNotice;
             // An outcome already in, whose notice is still on its way, is handled before letting go.
             // One still on its way leaves with the machine (one that comes back is a new one, with no
             // memory of it), and the session may have started.
@@ -513,12 +540,13 @@ public sealed partial class LaunchViewModel : Observable
         var start = new TaskCompletionSource();
         ui.Post(() => { run = ++sourcesRun; sourcesBusy = true; key = SourcesKey(m); start.SetResult(); });
         await start.Task;
-        IReadOnlyList<TransferSource> got = [];
+        var got = new TransferSources([], []);
         // Only an answer asked with everything up is an answer: one while the relay or the machine
         // (for this one, its loopback) is down says nothing about what there is, and taking it would
         // drop a session picked to bring over; it is asked again once they are back.
         var definitive = false;
-        if (main.Fleet is { } f && DeviceOf(m) is { } target)
+        List<(string, Machine)> from = [];
+        if (main.Fleet is { } f && DeviceOf(m) is not null)
         {
             if (m.IsLocal)
             {
@@ -536,9 +564,10 @@ public sealed partial class LaunchViewModel : Observable
             {
                 key = SourcesKey(m);
                 definitive = f.State == FleetState.Connected && (m.IsLocal ? watchedLoopback : m)?.Host.State == LinkState.Connected;
+                from = SourcesFor(f, m);
                 takes.SetResult(TakesTransfers(m));
             });
-            if (await takes.Task) { got = await f.TransferSourcesAsync(target, CancellationToken.None); }
+            if (await takes.Task) { got = await Transfers.FromCachesAsync(from, OptionsTimeout); }
         }
         ui.Post(() =>
         {
@@ -551,7 +580,8 @@ public sealed partial class LaunchViewModel : Observable
             // meanwhile leaves an empty or partial answer, which would drop a session picked.
             if (definitive && SourcesKey(m) == key)
             {
-                sources = got;
+                sources = got.Found;
+                sourcesMissing = got.Missing;
                 sourcesKnown = true;
                 if (options is not null) { Draw(); }
             }
@@ -629,11 +659,14 @@ public sealed partial class LaunchViewModel : Observable
             }
             else
             {
-                var away = sources.SelectMany(s => s.Resumable.Select(r => new Choice($"@{s.HostId}/{r.Id}", $"{r.Title} · on {s.MachineName}"))).ToList();
+                // Newest first, whichever machine they are on (#7708).
+                var away = sources.SelectMany(s => s.Resumable.Select(r => (r.UpdatedAt, Choice: new Choice($"@{s.HostId}/{r.Id}", $"{r.Title} · on {s.MachineName}"))))
+                    .OrderByDescending(p => p.UpdatedAt).Select(p => p.Choice).ToList();
                 // The options can answer before the other machines do: a session picked from one
-                // on an earlier visit stays picked until they have, rather than becoming "New
+                // on an earlier visit stays picked until its machine has, rather than becoming "New
                 // session" (and launching one).
-                if (!sourcesKnown && resume is { Value: ['@', ..] } waiting && away.All(c => c.Value != waiting.Value)) { away.Add(waiting); }
+                if (resume is { Value: ['@', ..] } waiting && away.All(c => c.Value != waiting.Value)
+                    && (!sourcesKnown || sourcesMissing.Any(s => waiting.Value.StartsWith($"@{s.HostId}/", StringComparison.Ordinal)))) { away.Add(waiting); }
                 Resumes = [new Choice("", "New session"), .. o.Resumable.Select(r => new Choice(r.Id, $"{r.Title}{(r.Workspace is { Length: > 0 } w ? $" · {w}" : "")}")), .. away];
                 resume = Keep(Resumes, resume, "");
                 var resumed = Resumed;
@@ -676,7 +709,7 @@ public sealed partial class LaunchViewModel : Observable
         finally { filling = false; }
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowSourcesIncomplete), nameof(SourcesIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);

@@ -170,6 +170,11 @@
                                 Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
                                 Text="{x:Bind ViewModel.ResumeIncompleteText, Mode=OneWay}"
                                 Visibility="{x:Bind local:Ui.Show(ViewModel.ShowResumeIncomplete), Mode=OneWay}" />
+                            <TextBlock
+                                AutomationProperties.AutomationId="LaunchSourcesIncomplete"
+                                Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                                Text="{x:Bind ViewModel.SourcesIncompleteText, Mode=OneWay}"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowSourcesIncomplete), Mode=OneWay}" />
                             <ComboBox
                                 Tag="profile" Header="Profile" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchProfile"
                                 ItemTemplate="{StaticResource ChoiceTemplate}"
