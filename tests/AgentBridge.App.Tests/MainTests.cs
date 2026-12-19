@@ -550,6 +550,32 @@ public sealed class MainTests : IAsyncLifetime
         await Wait.UntilAsync(() => main.Sessions.Single(c => c.Id == "old").Question is not null, "the new question");
         Assert.True(TestUi.Read(() => told) > 0);
         Assert.Equal(TimeSpan.FromSeconds(2), TestUi.Read(() => main.NextDue));
+        clock.Advance(TimeSpan.FromSeconds(2));
+        TestUi.Read(() => { main.Tick(); return 0; });
+        lock (shown) { Assert.Equal(2, shown.Count); }
+    }
+
+    // Idle off screen (no timer), a sign-in that comes due arms the timer at once and is toasted on that wake.
+    [Fact]
+    public async Task Off_screen_and_idle_a_sign_in_arms_the_timer_and_is_toasted_on_that_wake()
+    {
+        await SnapshotAsync();
+        clock.Advance(ToastPlanner.QuestionDelay);
+        TestUi.Read(() => { main.Tick(); main.OnScreen = false; return 0; });
+        lock (shown) { shown.Clear(); }
+        Assert.Null(TestUi.Read(() => main.NextDue));
+        var told = 0;
+        TestUi.Read(() => { main.DueChanged += () => told++; return 0; });
+
+        var needing = JsonSerializer.SerializeToNode(Make.Session("old", response: "Earlier.", updated: Make.T0.AddMinutes(2)), ProtocolJson.Options)!.AsObject();
+        needing["attention"] = new System.Text.Json.Nodes.JsonObject { ["kind"] = "signInNeeded", ["agent"] = "copilot", ["account"] = "octo" };
+        await host.SendAsync(Events.SessionUpsert, needing);
+        await Wait.UntilAsync(() => AuthState.Of(main.Sessions.Single(c => c.Id == "old").Session) is not null, "the sign-in");
+
+        Assert.True(TestUi.Read(() => told) > 0);
+        Assert.Equal(TimeSpan.Zero, TestUi.Read(() => main.NextDue));
+        TestUi.Read(() => { main.Tick(); return 0; });
+        lock (shown) { Assert.Contains(shown, t => t.Tag.StartsWith("signin:", StringComparison.Ordinal)); }
     }
 
     // A finished turn's toast, off screen, is raised on its due second, as the 1 s tick raised it.
