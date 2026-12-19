@@ -669,6 +669,8 @@ async Task<int> ServeAsync(HostHandover handover)
         { OpenQuestion = headless.Questions.Find };
     headless.HoldFirstPrompt = inboxDelivery.Hold;
     headless.DeliverFirstPrompt = inboxDelivery.DeliverFirstPromptAsync;
+    inboxDelivery.TurnAge = id => source.Get(id) is { Status: SessionStatus.Working } s && (s.TurnStartedAt ?? s.StatusSince) is { } at
+        ? DateTimeOffset.UtcNow - at : null;
     var (answers, replies, attachments, stops) = Typists(source, g5, processes, writes, Path.Combine(identity.Folder, "attachments"), attempts, replyClaims, relayBlobs, codexUnsettled, deliveryGate, Fenced, inputOwnership, headless, inboxDelivery);
     using var attachmentsLifetime = attachments;
     // Notifications: the account's phones hear of questions and finished turns even with the

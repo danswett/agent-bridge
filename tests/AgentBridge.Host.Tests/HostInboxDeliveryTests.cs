@@ -36,6 +36,23 @@ public sealed class HostInboxDeliveryTests : IDisposable
 
     static ReplyRequest Reply(string session = "s1") => new() { Id = session, Request = Guid.NewGuid().ToString(), Text = "next" };
 
+    // Chief S54: mail to a headless session whose turn is still running (an ACP session takes one prompt per turn) tells its sender it is
+    // held behind that turn and for how long, not merely queued; with no open turn it reads as before.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_reply_queued_behind_a_running_turn_says_how_long_that_turn_has_run()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        var delivery = Open(inbox, "s1");
+        TimeSpan? age = null;
+        delivery.TurnAge = session => session == "s1" ? age : throw new InvalidOperationException();
+        Assert.Equal("inbox:queued", (await delivery.ReplyAsync(Reply(), "phone", default)).Reason);
+        age = TimeSpan.FromMinutes(47.9);
+        var held = await delivery.ReplyAsync(Reply(), "phone", default);
+        Assert.Equal((AnswerOutcome.Queued, "inbox:queued; held behind a turn running 47 min"), (held.Outcome, held.Reason));
+        delivery.TurnAge = _ => throw new InvalidOperationException();
+        Assert.Equal("inbox:queued", (await delivery.ReplyAsync(Reply(), "phone", default)).Reason);
+    }
+
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_launchs_first_prompt_is_appended_once_under_its_request_for_the_session_its_keeper_named()
     {

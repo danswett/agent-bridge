@@ -49,7 +49,22 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     readonly Dictionary<Guid, Task> retries = [];
     readonly CancellationTokenSource stopping = new();
 
-    public Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct) => AppendAsync(account(), request, peer, ct, first: false);
+    // How long the session's current turn has run, or null when none is open; a queued reply then tells its sender it is held behind that
+    // turn (an ACP session takes one prompt per turn, so mail waits for the turn to end), not merely queued.
+    internal Func<string, TimeSpan?>? TurnAge { get; set; }
+
+    public async Task<ReplyResult> ReplyAsync(ReplyRequest request, string? peer, CancellationToken ct)
+    {
+        var result = await AppendAsync(account(), request, peer, ct, first: false);
+        return result is { Outcome: AnswerOutcome.Queued, Reason: { } reason } && reason.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) &&
+            Held(request.Id) is { } age ? result with { Reason = $"{reason}; held behind a turn running {(int)age.TotalMinutes} min" } : result;
+    }
+
+    TimeSpan? Held(string session)
+    {
+        try { return TurnAge?.Invoke(session); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
 
     // Headless ask_user Q3: the open form a session's keeper reported (keeper.question), by session and bridge question id; null: not reported.
     internal Func<string, Guid, KeeperQuestions.Asked?>? OpenQuestion { get; set; }
