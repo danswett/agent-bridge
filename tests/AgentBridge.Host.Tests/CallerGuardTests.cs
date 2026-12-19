@@ -268,8 +268,11 @@ public sealed class CallerGuardTests
             Point(root, Target("0.1.2", 'a'), null);
             Assert.Equal([Final(a)], Named(payload));
 
-            // A kept verification binds this target and this app, or Current is refused; with nothing else named, the
-            // launcher's fallback, current\, is what is trusted (Ruling B), said in one line.
+            // A kept verification binds this target and this app, or Current is refused. With nothing else named, current\
+            // is NOT trusted either (Fable's design call on #8485): for a mismatched kept file SlotEntry.Current ->
+            // SlotPointer.Read -> Restore -> Launch finds Recall null and takes a full Pin, which rewrites the kept file and
+            // starts the slot; it reaches LegacyFallback (current\) only if that Pin and a Repair both fail, which a host
+            // cannot tell beforehand. So it stays refused, said in one line, until the launcher has verified the slot again.
             foreach (var (target, entry, length) in new (string?, string, long)[]
             {
                 (Target("0.1.1", 'b'), CallerGuard.AppExecutable, 3),       // another slot's
@@ -280,14 +283,22 @@ public sealed class CallerGuardTests
             {
                 Verify(root, "0.1.2", 'a', target, entry, length);
                 notes.Clear();
-                Assert.Equal([Final(current)], Named(payload, notes));
-                Assert.Single(notes, n => n.Contains("names no usable folder") && n.Contains("(Current)") && n.Contains("falls back"));
+                Assert.Empty(Named(payload, notes));
+                Assert.Single(notes);
+                Assert.Contains("(Current)", notes[0]);
+                Assert.Contains("verifies it again in full", notes[0]);
+                Assert.Contains("not trusted", notes[0]);
+                Assert.DoesNotContain("falls back to", notes[0]);
             }
             foreach (var damaged in new[] { "", "{}", "{not json", $$"""{"Target":{{Target("0.1.2", 'a')}},"PackageLength":10,"Files":[],"Required":[],"Extra":1}""" })
             {
                 File.WriteAllText(Path.Combine(root, "slots", $"0.1.2-{Hex('a')}.verified.json"), damaged);
-                Assert.Equal([Final(current)], Named(payload));
+                Assert.Empty(Named(payload));
             }
+            // A verified Previous is still trusted beside a mismatched Current: the launcher starts it if the Pin fails.
+            Point(root, Target("0.1.2", 'a'), Target("0.1.1", 'b'));
+            Assert.Equal([Final(b)], Named(payload));
+            Point(root, Target("0.1.2", 'a'), null);
             Verify(root, "0.1.2", 'a');
             Assert.Equal([Final(a)], Named(payload));
 
