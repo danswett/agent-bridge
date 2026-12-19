@@ -59,7 +59,7 @@ internal sealed partial class DeliveryLaneScheduler
         Func<bool>? revoked = null, DeliveryPriorityRequest? priority = null, GrantAudience? receiver = null, string? preview = null,
         DeliveryQueueItem? durable = null, Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? dispatch = null,
         AgentPrincipal? verifiedPrincipal = null, Func<bool>? admitting = null, Func<string, bool>? composerFit = null, bool recoverTyped = true, Action? mailing = null,
-        Func<bool>? admissionCurrent = null)
+        Func<bool>? admissionCurrent = null, string? dataSha256 = null)
     {
         if (request == Guid.Empty || string.IsNullOrWhiteSpace(target) ||
             string.IsNullOrWhiteSpace(sender.Id) || body is null)
@@ -160,7 +160,7 @@ internal sealed partial class DeliveryLaneScheduler
                 if (chosen.Route == MessageRoute.Mailbox) { mailing?.Invoke(); }
                 var sent = MailboxSenderClass.Of(sender);
                 MessageRoute route;
-                try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, current, Revoked, out var code, admissionCurrent: admission);
+                try { route = mail.Route(durable!, chosen, sent, sent == DeliveryClass.Owner ? "urgent" : header.Priority, current, Revoked, out var code, admissionCurrent: admission, dataSha256: dataSha256);
                     if (route == MessageRoute.Refused) { return Refuse("the mailbox store refuses this offer", code!, mailbox: true); } }
                 finally { LatchJournalUncertainty(); }
                 if (route == MessageRoute.Mailbox) { return Query(request, target, sender); }
@@ -171,7 +171,7 @@ internal sealed partial class DeliveryLaneScheduler
                 recoverable.Add(request);
             }
             fences[(target, id)] = new(sender, current, Revoked, dispatch, verifiedPrincipal);
-            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview, priority?.Topic);
+            Enqueue(target, header, body, MailboxSenderClass.Of(sender), granted, preview, priority?.Topic, dataSha256);
             if (granted is null && !sender.Owner && priority?.Topic is { } topic) { Supersede(target, id, topic, sender, verifiedPrincipal, notices); }
             return Query(request, target, sender);
         } }
@@ -191,6 +191,9 @@ internal sealed partial class DeliveryLaneScheduler
         }
         return low == 0 ? 0 : cuts[low - 1];
     }
+
+    // #8018: whether the request's record was admitted for this signed text (its keyed receipt digest).
+    internal bool Proves(Guid request, string dataSha256) => journal.Proves(request, dataSha256);
 
     public string? BoundTarget(Guid request, DeliverySender sender)
     {

@@ -52,6 +52,29 @@ public sealed class DeliveryJournalMailboxTests
         Assert.Throws<InvalidOperationException>(() => Typed(journal, agent));
     }
 
+    // #8018: a receipt proves a text only by a keyed digest the record carries, typed or mailboxed, across a restart; the file never
+    // holds the signed hash in plain, another text under the id proves nothing, and an old record without the digest proves nothing.
+    [Fact]
+    public void A_record_proves_only_the_signed_text_it_was_written_for_by_a_keyed_digest()
+    {
+        const string signed = "c2lnbmVkLXRleHQtaGFzaC1vZi10aGlydHktdHdvLWJ5dGU";
+        var typed = Item(); var mailed = Item(); var old = Item();
+        using (var journal = Journal())
+        {
+            journal.Write("s1", new DeliveryHeader(typed.Sender.From, typed.Request.ToString("D"), null, typed.At, "normal", 0), typed.Body,
+                DeliveryState.Enqueued, null, null, null, null, signed);
+            journal.Mailboxed(mailed, "agent", "normal", 100, dataSha256: signed);
+            Typed(journal, old);
+        }
+        using var reopened = Journal(lines.ToArray());
+        Assert.True(reopened.Proves(typed.Request, signed));
+        Assert.True(reopened.Proves(mailed.Request, signed));
+        Assert.False(reopened.Proves(typed.Request, signed[..^1] + "A"));
+        Assert.False(reopened.Proves(old.Request, signed));
+        Assert.False(reopened.Proves(Guid.NewGuid(), signed));
+        Assert.All(lines, line => Assert.DoesNotContain(signed, Encoding.UTF8.GetString(line)));
+    }
+
     [Fact]
     public void A_crash_inside_a_batch_applies_none_of_it_and_the_m_sequence_survives_restart()
     {

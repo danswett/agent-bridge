@@ -105,7 +105,7 @@ internal sealed partial class MailboxStore
         return Total() + Charge(item) > caps.Store + (senderClass == "owner" ? caps.OwnerReserve : 0) ? "storeFull" : null; } }
 
     // Payload blob flushed, then `mailboxed` flushed, then the index: only then is `queued` answered.
-    internal MailboxAdmission Accept(DeliveryQueueItem item, string senderClass, string priority, Func<bool>? current = null)
+    internal MailboxAdmission Accept(DeliveryQueueItem item, string senderClass, string priority, Func<bool>? current = null, string? dataSha256 = null)
     {
         // The class comes from the authenticated ingress principal, so an agent is never filed as owner.
         if (senderClass is not ("owner" or "system" or "agent") || !OwnerMatches(senderClass, item.Sender) ||
@@ -138,7 +138,7 @@ internal sealed partial class MailboxStore
             }
             catch { if (!held) { Forget(pending); } throw; }
             bool accepted;
-            try { accepted = journal.Mailboxed(item, senderClass, priority, size, current); }
+            try { accepted = journal.Mailboxed(item, senderClass, priority, size, current, dataSha256); }
             catch { if (!journal.Uncertain && !held) { remove(item.Request); Forget(pending); } throw; }
             if (!accepted)
             {

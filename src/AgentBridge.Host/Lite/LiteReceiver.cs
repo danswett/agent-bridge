@@ -119,12 +119,16 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
             // The record binds its body only by HMAC, so its answer carries a digest only from an attempt whose body the lane itself took
             // against that record (LaneBody: a lane Offer that was not refused). An inbox, refused, rate-limited or forgotten attempt lends
             // none, so the sender learns the state but cannot take it as proof for its text.
+            // #8018: `asks` (unsigned, optional) names the signed text the sender holds; it is echoed only when the record's keyed
+            // digest proves that text, and the sender believes only its own digest, so a forged or wrong `asks` proves nothing.
+            var asks = data.TryGetProperty("asks", out var a) && a.ValueKind == JsonValueKind.String && a.GetString() is { Length: 43 } named ? named : null;
             var remembered = Replays.Peek(key, owner);
+            var record = deliver as ILiteReceiptRecord;
             if (remembered is not { State: "delivered" }
-                && (deliver as ILiteReceiptRecord)?.Recorded(verified) is { Outcome: LiteKind.Delivered or LiteKind.Queued or LiteKind.Pending or LiteKind.Unconfirmed } held)
+                && record?.Recorded(verified) is { Outcome: LiteKind.Delivered or LiteKind.Queued or LiteKind.Pending or LiteKind.Unconfirmed } held)
             {
                 return new LiteAck("receipt", held.Outcome.ToString()!.ToLowerInvariant(), body.Request, mode.KillEpoch)
-                { DataSha256 = remembered is { LaneBody: true } taken ? taken.DataSha256 : null };
+                { DataSha256 = remembered is { LaneBody: true } taken ? taken.DataSha256 : asks is not null && record.Proves(verified, asks) ? asks : null };
             }
             // A refusal that could not have typed answers its own status (#3891); older receivers said `receipt` + `refused:<code>` even when it may have.
             return remembered is not { } o ? new LiteAck("unknown", null, body.Request, mode.KillEpoch)

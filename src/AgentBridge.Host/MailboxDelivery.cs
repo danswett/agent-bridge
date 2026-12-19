@@ -157,13 +157,13 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     }
 
     internal MessageRoute Route(DeliveryQueueItem item, Choice choice, DeliveryClass sender, string priority, Func<bool> current, Func<bool> revoked, out string? code,
-        Func<bool>? admissionCurrent = null)
+        Func<bool>? admissionCurrent = null, string? dataSha256 = null)
     {
         code = null;
         if (choice.Route == MessageRoute.Refused) { code = "mailboxUnavailable"; return MessageRoute.Refused; }
         if (choice.Route == MessageRoute.Typed) { return MessageRoute.Typed; }
         Remember(item.Request, current, revoked); // before filing, so live mail never looks recovered
-        try { code = store.Accept(item, MailboxSenderClass.Name(sender), priority, () => !revoked() && (admissionCurrent ?? current)()) switch
+        try { code = store.Accept(item, MailboxSenderClass.Name(sender), priority, () => !revoked() && (admissionCurrent ?? current)(), dataSha256) switch
             { MailboxAdmission.StoreFull => "storeFull", MailboxAdmission.LowDisk => "lowDisk", MailboxAdmission.AuthorityChanged => "authorityChanged", _ => null }; }
         catch when (!journal.Uncertain && !journal.MailboxOwns(item.Request))
         { authority.TryRemove(item.Request, out _); throw; }
