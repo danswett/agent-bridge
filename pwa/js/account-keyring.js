@@ -72,11 +72,15 @@ export class Keyring {
     m.version = got.version;
     const me = this.identity.deviceId;
     let key = await this.#kept(m);
-    if (!key && (m.holders.includes(me) || m.pending.some((p) => p.id === me))) { key = await this.#unwrap(m); }
+    if (!key && (m.holders.includes(me) || m.pending.some((p) => p.id === me))) {
+      key = await this.#unwrap(m);
+      if (key) { this.#selfWrapped = true; }
+    }
     if (!key) {
       if (!m.holders.includes(me) && !m.pending.some((p) => p.id === me)) { await this.#ask(m); }
       return { state: 'waiting' };
     }
+    if (m.holders.includes(me) && !this.#selfWrapped) { this.#selfWrapped = await this.#ensureSelfWrap(m, key.epochKey); }
     if (m.holders.includes(me) && (m.pending.length > 0 || m.dropped > 0)) { await this.#serve(m, key.epochKey); }
     return { state: 'ready', key };
   }
@@ -110,15 +114,33 @@ export class Keyring {
     const epoch = hex(crypto.getRandomValues(new Uint8Array(16)));
     const commitment = base64Url(await keyCommitment(epochKey, { account: this.account, generation: P1.generation, epoch }));
     const m = { account: this.account, epoch, commitment, holders: [this.identity.deviceId], pending: [] };
+    // Staged before it is published: if the relay commits but the reply is lost, the next pull
+    // keeps it because it matches the manifest's commitment, and discards it if another won.
+    await this.store.put({ epoch, epochKey });
     const put = await this.records.put('manifest', P1.id, 0, encodeManifest(m));
     // Another device created it first: its key is the account's, so this candidate goes unused.
     if (put.error === 'conflict') { return this.pull(); }
     if (put.error) { return { state: 'unavailable', reason: put.error }; }
-    await this.store.put({ epoch, epochKey });
     // Its own wrap (§4), so it can recover the key if this browser's storage is cleared.
     m.hash = await manifestHash(m);
-    await this.#wrapTo(m, epochKey, { id: this.identity.deviceId, point: this.identity.key.public }).catch(() => false);
+    this.#selfWrapped = await this.#wrapTo(m, epochKey, { id: this.identity.deviceId, point: this.identity.key.public }).catch(() => false);
     return { state: 'ready', key: { epochKey, epoch } };
+  }
+
+  // A holder's own wrap, checked once per keyring and repaired until it is in place, so a failed
+  // first wrap does not leave the only holder unable to recover after its kept key goes.
+  #selfWrapped = false;
+  async #ensureSelfWrap(m, epochKey) {
+    const me = this.identity.deviceId, point = this.identity.key.public;
+    const wrap = await this.records.get('keywrap', me);
+    if (wrap.error && wrap.error !== 'not-found') { return false; }
+    if (!wrap.error && wrap.body?.length === 163) {
+      try {
+        await unwrapEpochKey(this.identity.key.privateKey, this.#context(m, me, await addHash(point)), wrap.body, tryBase64Url(m.commitment));
+        return true;
+      } catch { /* not this key's wrap: replace it */ }
+    }
+    return this.#wrapTo(m, epochKey, { id: me, point }).catch(() => false);
   }
 
   async #ask(m) {
