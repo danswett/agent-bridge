@@ -18,6 +18,9 @@ public static class KeptVerification
 {
     const int Limit = 1 << 20, MostFiles = 20_000;
 
+    // Names compared as the file system compares them: where case counts, two names that differ only in case are two files.
+    static readonly StringComparison Names = OperatingSystem.IsWindows() || OperatingSystem.IsMacOS() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
     // The files the folder's kept verification lists; null, with the reason, when there is none that can be used.
     public static IReadOnlyList<KeptFile>? Read(string root, VersionRef version, out string? why)
     {
@@ -54,7 +57,7 @@ public static class KeptVerification
         }
     }
 
-    // Whether the folder still looks like what was verified: no link, and every listed file there with its length.
+    // Whether the folder still looks like what was verified: no link at or below it, and every listed file there with its length.
     public static bool Holds(string root, VersionRef version, out string? why)
     {
         try
@@ -63,8 +66,16 @@ public static class KeptVerification
             var folder = Path.Combine(root, version.Folder);
             if (InstallStateFile.Linked(Path.Combine(root, "slots")) || InstallStateFile.Linked(folder) || !Directory.Exists(folder))
             { why = "the folder is missing or is a link"; return false; }
+            var looked = new HashSet<string>(StringComparer.Ordinal);
             foreach (var file in files)
             {
+                // A directory between the folder and the file that is a link takes the file from somewhere else.
+                var at = folder;
+                foreach (var part in file.Name.Split('/')[..^1])
+                {
+                    at = Path.Combine(at, part);
+                    if (looked.Add(at) && InstallStateFile.Linked(at)) { why = $"{file.Name} is below a link"; return false; }
+                }
                 var entry = new FileInfo(Path.Combine(folder, file.Name));
                 if (!entry.Exists || entry.Length != file.Length || (entry.Attributes & FileAttributes.ReparsePoint) != 0)
                 { why = $"{file.Name} is missing, is a link or has another length than the one verified"; return false; }
@@ -84,10 +95,12 @@ public static class KeptVerification
         try
         {
             if (Read(root, version, out why) is not { } files) { return false; }
-            name = name.Replace('\\', '/');
-            if (files.FirstOrDefault(f => f.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) is not { } kept)
+            // Only Windows reads '\' as a separator; elsewhere it is part of a name, and no listed name holds one.
+            if (OperatingSystem.IsWindows()) { name = name.Replace('\\', '/'); }
+            if (files.FirstOrDefault(f => f.Name.Equals(name, Names)) is not { } kept)
             { why = $"{name} is not a file of the verified folder"; return false; }
-            using var file = new FileStream(Path.Combine(root, version.Folder, kept.Name), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            // The file asked about is the one hashed, never another the comparison took for it.
+            using var file = new FileStream(Path.Combine(root, version.Folder, name), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             if (file.Length != kept.Length || !Convert.ToHexString(SHA256.HashData(file)).Equals(kept.Sha256, StringComparison.OrdinalIgnoreCase))
             { why = $"{name} is not the file that was verified"; return false; }
             return true;
