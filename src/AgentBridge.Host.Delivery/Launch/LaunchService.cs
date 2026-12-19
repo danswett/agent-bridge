@@ -1031,7 +1031,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Everything a launch was settled on before it starts.
     sealed record Plan(Launcher Launcher, string Executable, string Directory, string? Workspace, WorkspaceConfig? Isolated, ResumeEntry? Resume,
-        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null);
+        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null, LaunchBriefDigest? Brief = null);
 
     // ct: a restore's, cancelled as the host stops or its caller withdraws it. Honoured until the
     // agent is started, never after: a started session is followed whatever happens.
@@ -1724,7 +1724,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var allowAll = (r.Permissions ?? Config.Permissions) == LaunchProtocol.AllowAll;
 
         return (new Plan(launcher, resolved.Executables[launcher.Id], directory, workspace?.Label, workspace?.Isolate == true ? workspace : null, resume, where,
-            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName), null);
+            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName, r.Brief), null);
     }
 
     // No account checker is a refusal, not a pass: production always wires one, and a launch must
@@ -2255,7 +2255,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     {
                         creatingConsole = null;
                         follow = new Pending(key, plan.Launcher, sessionId, identity, plan.Where, options.Time.GetUtcNow(), codexBefore, reserved, reservation, launched)
-                        { Transcript = TranscriptOf(plan.Launcher, sessionId, identity.StartedAt), AuditRegistered = auditRegistered, Principal = principal };
+                        { Transcript = TranscriptOf(plan.Launcher, sessionId, identity.StartedAt), AuditRegistered = auditRegistered, Principal = principal, Brief = plan.Brief };
                         pending.Add(follow);
                         preparing = follow;
                     }
@@ -2776,7 +2776,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     void Decide(Pending p, LaunchResult result)
     {
         if (result.Outcome == LaunchOutcome.Started && Interlocked.Exchange(ref p.StartedDecided, 1) != 0) { return; }
-        PublishStatus(p.Principal, p.Key, result.Outcome.ToString().ToLowerInvariant(), result);
+        // With its brief: a late outcome (trust follow-up) may land after the earlier row was retired, so it must not depend on a merge.
+        PublishStatus(p.Principal, p.Key, result.Outcome.ToString().ToLowerInvariant(), result, p.Brief);
         // Before the outcome is told, so the record has it by the time anyone hears of the session.
         if (result is { Outcome: LaunchOutcome.Started, Session: { } id })
         {
@@ -3206,6 +3207,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     {
         public Guid Key { get; } = key;
         public required string Principal { get; init; }
+        public LaunchBriefDigest? Brief { get; init; }
         public Launcher Launcher { get; } = launcher;
         public string SessionId { get; } = sessionId;
         public Started Started { get; } = started;
