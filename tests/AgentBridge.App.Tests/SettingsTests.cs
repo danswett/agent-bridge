@@ -3501,36 +3501,20 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal($"The update didn't download. {Product.Name} will try again at {observed.RetryAt!.Value.ToLocalTime():t}.", page.Error);
     }
 
-    // When an update is ready (#689, 6674007815; owner, Dec 14 15:09): Install between turns unless this machine was set
-    // otherwise, kept per machine and profile, each choice saying what it does.
+    // #8409 (D2 "at once, everywhere"; Eng R7b): one choice per machine and profile, At once (the default) or Daily window
+    // (02:00-05:00 Pacific Time as offered). Restart to update and the hold are no longer offered; a saved one reads as
+    // At once (UpdateWhenMigration). A person's own Restart to update is never limited, and each choice says so.
     [Fact]
-    public async Task When_an_update_is_ready_starts_at_Install_between_turns_and_keeps_Restart_to_update_once_chosen()
-    {
-        await Connected();
-        Assert.Equal(1, settings.WhenReadyIndex);
-        Assert.Equal(SettingsViewModel.WhenReadyBetweenTurns, settings.WhenReadyNote);
-        Assert.Null(prefs.WhenUpdateReady);
-
-        settings.WhenReadyIndex = 0;
-
-        Assert.Equal(UpdateWhenReady.RestartToUpdate, prefs.WhenUpdateReady);
-        Assert.Equal(SettingsViewModel.WhenReadyRestart, settings.WhenReadyNote);
-    }
-
-    // #4468 slice 2: when this machine installs by itself, per machine and profile: any time (the default; owner, Dec 13
-    // 10:27 PT), the update window (02:00-05:00 Pacific Time as offered), or a hold. A person's own Restart to update is
-    // never limited, and each choice says so.
-    [Fact]
-    public async Task The_default_installs_at_any_time_and_choosing_the_window_offers_02_to_05_Pacific_Time()
+    public async Task Updates_install_At_once_by_default_and_Daily_window_offers_02_to_05_Pacific_Time()
     {
         await Connected();
 
-        Assert.Equal(1, settings.InstallWhenIndex);
+        Assert.Equal(0, settings.InstallWhenIndex);
         Assert.False(settings.InstallWindowEditable);
         Assert.Equal("Installs by itself at any hour. Restart to update is never limited.", settings.InstallWhenNote);
-        Assert.Equal(((string?)null, (string?)null, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
+        Assert.Equal(((string?)null, (string?)null, false, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold, prefs.InstallWindowOff));
 
-        settings.InstallWhenIndex = 0;
+        settings.InstallWhenIndex = 1;
 
         Assert.True(settings.InstallWindowEditable);
         Assert.Equal(("02:00", "05:00"), (prefs.InstallWindowStart, prefs.InstallWindowEnd));
@@ -3540,32 +3524,27 @@ public sealed partial class SettingsTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Each_install_choice_is_kept_for_the_machine_and_a_new_page_shows_it()
+    public async Task At_once_keeps_the_daily_hours_a_person_set_and_a_new_page_shows_the_choice()
     {
         await Connected();
-        settings.InstallWhenIndex = 0;
-
         settings.InstallWhenIndex = 1;
-        Assert.Equal(((string?)null, (string?)null, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
+        settings.InstallWindowStartTime = new TimeSpan(1, 30, 0);
+        settings.InstallWindowEndTime = new TimeSpan(4, 0, 0);
+
+        settings.InstallWhenIndex = 0;
+        Assert.Equal(("01:30", "04:00", true, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallWindowOff, prefs.InstallHold));
         Assert.True(InstallWindow.Of(prefs).IsOpen(Make.T0));
         Assert.False(settings.InstallWindowEditable);
         Assert.Equal("Installs by itself at any hour. Restart to update is never limited.", settings.InstallWhenNote);
-
-        settings.InstallWhenIndex = 2;
-        Assert.True(prefs.InstallHold);
-        Assert.False(InstallWindow.Of(prefs).IsOpen(Make.T0));
-        Assert.False(settings.InstallWindowEditable);
-        Assert.Equal("Nothing installs by itself. Restart to update still works.", settings.InstallWhenNote);
         var again = new SettingsViewModel(connection, manager, updater, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
-        Assert.Equal(2, again.InstallWhenIndex);
+        Assert.Equal(0, again.InstallWhenIndex);
 
-        // Back to the window: the offered hours, not the all day it was.
-        settings.InstallWhenIndex = 0;
-        Assert.Equal(("02:00", "05:00", false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
-        Assert.Equal(0, settings.InstallWhenIndex);
-        Assert.Equal(new TimeSpan(2, 0, 0), settings.InstallWindowStartTime);
+        // Back to Daily window: the hours the person set, not the offered ones.
+        settings.InstallWhenIndex = 1;
+        Assert.Equal(("01:30", "04:00", false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallWindowOff));
+        Assert.Equal(1, settings.InstallWhenIndex);
+        Assert.Equal("Installs by itself only from 01:30 to 04:00 Pacific Time. Restart to update is never limited.", settings.InstallWhenNote);
     }
-
     [Theory]
     [InlineData("00:00", false)]
     [InlineData("12:34", false)]
@@ -3598,13 +3577,14 @@ public sealed partial class SettingsTests : IAsyncLifetime
             Assert.Equal(2, rounds);
             Assert.Equal(0, saves);
             Assert.Equal(before, prefs);
-            Assert.Equal(held ? 2 : 1, page.InstallWhenIndex);
+            // Saved all day, or a hold (read as At once since #8409): At once.
+            Assert.Equal(0, page.InstallWhenIndex);
         }
         finally { page.Detach(); }
     }
 
     [Fact]
-    public async Task Install_window_picker_write_backs_cannot_change_any_time_or_hold()
+    public async Task Install_window_picker_write_backs_cannot_change_At_once()
     {
         await Connected();
         settings.PropertyChanged += (_, e) =>
@@ -3615,21 +3595,20 @@ public sealed partial class SettingsTests : IAsyncLifetime
                 settings.InstallWindowEndTime = settings.InstallWindowEndTime;
             }
         };
-        settings.InstallWhenIndex = 1;
         var anytime = prefs;
         settings.InstallWindowStartTime = new TimeSpan(3, 0, 0);
         settings.InstallWindowEndTime = new TimeSpan(6, 0, 0);
         Assert.Equal(anytime, prefs);
-        Assert.Equal(1, settings.InstallWhenIndex);
+        Assert.Equal(0, settings.InstallWhenIndex);
 
-        settings.InstallWhenIndex = 0;
+        settings.InstallWhenIndex = 1;
         settings.InstallWindowStartTime = new TimeSpan(1, 30, 0);
-        settings.InstallWhenIndex = 2;
-        var held = prefs;
+        settings.InstallWhenIndex = 0;
+        var atOnce = prefs;
         settings.InstallWindowStartTime = new TimeSpan(3, 0, 0);
         settings.InstallWindowEndTime = new TimeSpan(6, 0, 0);
-        Assert.Equal(held, prefs);
-        settings.InstallWhenIndex = 0;
+        Assert.Equal(atOnce, prefs);
+        settings.InstallWhenIndex = 1;
         Assert.Equal(new TimeSpan(1, 30, 0), settings.InstallWindowStartTime);
     }
 
@@ -3652,27 +3631,11 @@ public sealed partial class SettingsTests : IAsyncLifetime
             page.InstallWindowStartTime = page.InstallWindowStartTime;
             page.InstallWindowEndTime = page.InstallWindowEndTime;
             Assert.Equal(before, prefs);
-            Assert.Equal(0, page.InstallWhenIndex);
+            Assert.Equal(1, page.InstallWhenIndex);
         }
         finally { page.Detach(); }
     }
 
-    [Fact]
-    public async Task A_hold_keeps_the_hours_the_person_set_for_when_it_is_turned_off()
-    {
-        await Connected();
-        settings.InstallWhenIndex = 0;
-        settings.InstallWindowStartTime = new TimeSpan(1, 30, 0);
-        settings.InstallWindowEndTime = new TimeSpan(4, 0, 0);
-        Assert.Equal(("01:30", "04:00"), (prefs.InstallWindowStart, prefs.InstallWindowEnd));
-        Assert.Equal(0, settings.InstallWhenIndex);
-
-        settings.InstallWhenIndex = 2;
-        settings.InstallWhenIndex = 0;
-
-        Assert.Equal(("01:30", "04:00", false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
-        Assert.Equal("Installs by itself only from 01:30 to 04:00 Pacific Time. Restart to update is never limited.", settings.InstallWhenNote);
-    }
 
     [Theory]
     [InlineData(2, 0)]
@@ -3682,7 +3645,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
     public async Task A_window_time_that_is_the_other_end_or_not_a_time_of_day_is_refused_and_the_picker_told(int hours, int minutes)
     {
         await Connected();
-        settings.InstallWhenIndex = 0;
+        settings.InstallWhenIndex = 1;
         var told = new List<string?>();
         settings.PropertyChanged += (_, e) => told.Add(e.PropertyName);
         var before = prefs;
@@ -3691,7 +3654,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
         if (hours == 5) { settings.InstallWindowStartTime = new TimeSpan(hours, minutes, 0); } else { settings.InstallWindowEndTime = new TimeSpan(hours, minutes, 0); }
 
         Assert.Equal(before, prefs);
-        Assert.Equal(0, settings.InstallWhenIndex);
+        Assert.Equal(1, settings.InstallWhenIndex);
         Assert.Contains(hours == 5 ? nameof(SettingsViewModel.InstallWindowStartTime) : nameof(SettingsViewModel.InstallWindowEndTime), told);
     }
 
@@ -3721,7 +3684,8 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal("", page.InstallWaitNote);
         Assert.False(page.HasInstallWaitNote);
 
-        page.InstallWhenIndex = 2;
+        // A hold is no longer offered here (#8409), but one set by other means (the supervisor) is still said.
+        prefs = prefs with { InstallHold = true };
         Assert.Equal("An update is ready; it is held until you turn the hold off or choose Restart to update.", page.InstallWaitNote);
 
         // Restart to update mode, or downloads off: nothing installs by itself, so nothing is waiting for the window.

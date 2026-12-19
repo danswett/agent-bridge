@@ -125,9 +125,9 @@ static partial class SelfTest
                     && ById<Button>(row, "InstallUpdate") is { Visibility: Visibility.Visible }, TimeSpan.FromSeconds(5));
                 check(ready, $"captures Settings' update row with a release ready under the banner offering it, without repeating the offer{where} ({(status is null ? "" : Text(status))})");
                 check(status is not null && AutomationProperties.GetLiveSetting(status) == AutomationLiveSetting.Polite, $"makes Settings' update line a polite live region{where}");
-                // When an update is ready (#689, 6674007815), drawn with the row: Restart to update unless this machine was set otherwise.
-                var mode = row is null ? null : ById<RadioButtons>(row, "WhenUpdateReady");
-                check(mode is { SelectedIndex: var at } && AutomationProperties.GetName(mode) == "When an update is ready" && at == page.WhenReadyIndex && mode.Items.Count == 2, $"draws When an update is ready with this machine's choice in Settings' update row{where} ({mode?.SelectedIndex})");
+                // When updates install (#8409), drawn with the row: At once unless this machine was set to a Daily window.
+                var mode = row is null ? null : ById<RadioButtons>(row, "InstallWhen");
+                check(mode is { SelectedIndex: var at } && AutomationProperties.GetName(mode) == "When updates install" && at == page.InstallWhenIndex && mode.Items.Count == 2, $"draws When updates install with this machine's choice in Settings' update row{where} ({mode?.SelectedIndex})");
                 if (ready)
                 {
                     row!.StartBringIntoView();

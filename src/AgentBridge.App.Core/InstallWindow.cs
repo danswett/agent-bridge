@@ -22,7 +22,8 @@ public sealed record InstallWindow(TimeOnly Start, TimeOnly End, TimeZoneInfo? Z
     public static InstallWindow Of(AppPreferences prefs, Func<string, TimeZoneInfo?>? find = null)
     {
         find ??= FindZone;
-        var (start, end) = prefs.InstallWindowStart is null && prefs.InstallWindowEnd is null ? (TimeOnly.MinValue, TimeOnly.MinValue)
+        // At once kept hours a person set for Daily window (#8409): all day meanwhile.
+        var (start, end) = prefs.InstallWindowOff || prefs.InstallWindowStart is null && prefs.InstallWindowEnd is null ? (TimeOnly.MinValue, TimeOnly.MinValue)
             : Time(prefs.InstallWindowStart) is { } s && Time(prefs.InstallWindowEnd) is { } e ? (s, e) : (DefaultStart, DefaultEnd);
         var zone = (string.IsNullOrWhiteSpace(prefs.InstallWindowZone) ? null : find(prefs.InstallWindowZone)) ?? find(DefaultZone) ?? find("Pacific Standard Time");
         var window = zone is null ? new InstallWindow(start, end, null, "no time zone for it is known on this machine") : new InstallWindow(start, end, zone);

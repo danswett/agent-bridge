@@ -2301,21 +2301,22 @@ machine, online ones first, then the account's offline machines (#213):
   version *v*. *Product* is still on *old*.", with **Try again**, and a toast too when the window
   was closed: never silent, never an error's own text. Where the installer never started, nothing
   was attempted, and nothing is said.
-- **When an update is ready** (owner decision on #689, 6674007815; Product, 6674016765; Creative,
-  6674096426): a per-machine setting, a two-choice picker, never a toggle. Each choice carries its
-  note.
-  - **Restart to update**, *For a machine you use*: only when a person chooses it. A release
-    downloads in the background and waits for the person's Restart to update (#516); after six
-    hours it says "Needs you", at most daily.
-  - **Install between turns**, *For a machine agents use*: the default, for a new install and any
-    machine not set (owner, Dec 14 15:09: machines take updates as often as they are offered); a
-    person's explicit Restart to update is kept. Running turns and pending questions never hold automatic
+- **When updates install** (#8409, D2 "at once, everywhere"; was "When an update is ready", #689): a per-machine
+  setting, a two-choice picker, never a toggle. Each choice carries its note. A person's own Restart to update is
+  never limited by either.
+  - **At once**, *The default: as soon as one is ready*: for a new install and any machine not set (owner, Dec 14
+    15:09: machines take updates as often as they are offered).
+  - **Daily window**, *Only between the hours set below*: 02:00-05:00 Pacific Time as offered; the hours a person
+    sets are kept when they choose At once, for when they choose the window again.
+  - Restart to update and Hold are no longer offered. A saved Restart to update or hold becomes At once, once
+    (`UpdateWhenMigration`, kept reusable for the supervisor's settings, #8401); hours already set are kept for
+    Daily window. A window set without either stays Daily window.
+  - What installs by itself: running turns and pending questions never hold automatic
     installation (#6500, #6530); with a complete readable snapshot, it installs promptly, not at a
     six-hour backstop. Idle snapshots still settle for five seconds, with no two-minute wait.
     Unread snapshots retain their separate hold. The six-hour threshold governs reminders only:
     "Needs you: …" on the row and in its log, at most daily in the log.
-  - Set in the Windows app's Settings for now. On the phone it is a row in that machine's Settings,
-    the current choice in text2; tapping it opens the same two choices with their notes (#801).
+  - Set in the Windows app's Settings for now.
 - **Who can sign Copilot in (#972 slice 2; Creative, 6700914747):** inside the row, under its two
   lines, in its text column like its updates, and only when the machine has "Let my devices sign
   Copilot in on this machine" on (it offers `signin.devices`). Lines 1 and 2 stay as they are.

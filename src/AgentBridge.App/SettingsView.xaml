@@ -463,58 +463,26 @@
                     <!-- C6 (#7820): only a person turns slot installs on or off. -->
                     <ToggleSwitch Header="Install updates beside running sessions" AutomationProperties.AutomationId="SlotInstalls" IsOn="{x:Bind ViewModel.SlotInstalls, Mode=TwoWay}" />
                     <TextBlock Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap" Text="Updates install into a new folder, so running hosts and headless sessions keep running and move over when they next start." />
-                    <!-- Per machine and profile (#689 6674007815; Product's names and hints, 6674016765). -->
+                    <!-- When this machine installs by itself, per machine and profile (#4468; #8409 D2): At once or Daily window. -->
                     <!-- Headed as the toggles above are, a group's gap below them (Creative, 6675195544). -->
                     <RadioButtons
                         Margin="0,12,0,0"
-                        AutomationProperties.AutomationId="WhenUpdateReady"
-                        AutomationProperties.Name="When an update is ready"
-                        SelectedIndex="{x:Bind ViewModel.WhenReadyIndex, Mode=TwoWay}">
-                        <RadioButtons.Header>
-                            <TextBlock Text="When an update is ready" FontFamily="{StaticResource ContentControlThemeFontFamily}" FontSize="{ThemeResource ControlContentThemeFontSize}" Foreground="{ThemeResource ToggleSwitchHeaderForeground}" />
-                        </RadioButtons.Header>
-                        <RadioButton AutomationProperties.AutomationId="RestartToUpdateMode" AutomationProperties.Name="Restart to update" AutomationProperties.HelpText="For a machine you use">
-                            <StackPanel>
-                                <TextBlock Text="Restart to update" />
-                                <TextBlock Style="{StaticResource AbSecondaryText}" Text="For a machine you use" />
-                            </StackPanel>
-                        </RadioButton>
-                        <RadioButton AutomationProperties.AutomationId="InstallBetweenTurnsMode" AutomationProperties.Name="Install between turns" AutomationProperties.HelpText="For a machine agents use">
-                            <StackPanel>
-                                <TextBlock Text="Install between turns" />
-                                <TextBlock Style="{StaticResource AbSecondaryText}" Text="For a machine agents use" />
-                            </StackPanel>
-                        </RadioButton>
-                    </RadioButtons>
-                    <TextBlock
-                        Style="{StaticResource AbSecondaryText}"
-                        AutomationProperties.AutomationId="WhenUpdateReadyNote"
-                        Text="{x:Bind ViewModel.WhenReadyNote, Mode=OneWay}" />
-                    <!-- When this machine installs by itself, per machine and profile (#4468): the update window, any time, or a hold. -->
-                    <RadioButtons
-                        Margin="0,12,0,0"
                         AutomationProperties.AutomationId="InstallWhen"
-                        AutomationProperties.Name="When updates install by themselves"
+                        AutomationProperties.Name="When updates install"
                         SelectedIndex="{x:Bind ViewModel.InstallWhenIndex, Mode=TwoWay}">
                         <RadioButtons.Header>
-                            <TextBlock Text="When updates install by themselves" FontFamily="{StaticResource ContentControlThemeFontFamily}" FontSize="{ThemeResource ControlContentThemeFontSize}" Foreground="{ThemeResource ToggleSwitchHeaderForeground}" />
+                            <TextBlock Text="When updates install" FontFamily="{StaticResource ContentControlThemeFontFamily}" FontSize="{ThemeResource ControlContentThemeFontSize}" Foreground="{ThemeResource ToggleSwitchHeaderForeground}" />
                         </RadioButtons.Header>
-                        <RadioButton AutomationProperties.AutomationId="InstallInWindowMode" AutomationProperties.Name="Only in the update window" AutomationProperties.HelpText="Only between the hours set below">
+                        <RadioButton AutomationProperties.AutomationId="InstallAtOnceMode" AutomationProperties.Name="At once" AutomationProperties.HelpText="The default: as soon as one is ready">
                             <StackPanel>
-                                <TextBlock Text="Only in the update window" />
+                                <TextBlock Text="At once" />
+                                <TextBlock Style="{StaticResource AbSecondaryText}" Text="The default: as soon as one is ready" />
+                            </StackPanel>
+                        </RadioButton>
+                        <RadioButton AutomationProperties.AutomationId="InstallInWindowMode" AutomationProperties.Name="Daily window" AutomationProperties.HelpText="Only between the hours set below">
+                            <StackPanel>
+                                <TextBlock Text="Daily window" />
                                 <TextBlock Style="{StaticResource AbSecondaryText}" Text="Only between the hours set below" />
-                            </StackPanel>
-                        </RadioButton>
-                        <RadioButton AutomationProperties.AutomationId="InstallAnyTimeMode" AutomationProperties.Name="Any time" AutomationProperties.HelpText="The default: at any hour">
-                            <StackPanel>
-                                <TextBlock Text="Any time" />
-                                <TextBlock Style="{StaticResource AbSecondaryText}" Text="The default: at any hour" />
-                            </StackPanel>
-                        </RadioButton>
-                        <RadioButton AutomationProperties.AutomationId="InstallHoldMode" AutomationProperties.Name="Hold" AutomationProperties.HelpText="Only when you choose Restart to update">
-                            <StackPanel>
-                                <TextBlock Text="Hold" />
-                                <TextBlock Style="{StaticResource AbSecondaryText}" Text="Only when you choose Restart to update" />
                             </StackPanel>
                         </RadioButton>
                     </RadioButtons>

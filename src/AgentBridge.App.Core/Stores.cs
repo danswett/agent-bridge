@@ -175,8 +175,13 @@ public sealed record AppPreferences
     public string? InstallWindowEnd { get; init; }
     public string? InstallWindowZone { get; init; }
     // A person's hold (Settings, #4468): nothing unasked installs at any hour until they turn it off; their press still does.
-    // The hours above are kept meanwhile, for when it is off.
+    // The hours above are kept meanwhile, for when it is off. Since #8409 Settings no longer offers it; one already saved
+    // reads as At once (UpdateWhenMigration), and the supervisor may still set one.
     public bool InstallHold { get; init; }
+    // At once chosen while hours are set (#8409): installs at any hour, and the hours stay for Daily window.
+    public bool InstallWindowOff { get; init; }
+    // UpdateWhenMigration has run on these preferences, so it never runs again.
+    public bool UpdateWhenMigrated { get; init; }
     // Set just before an update is applied, and cleared by the new version's first start, which
     // announces it: the version updated from, and the new one's release notes.
     public string? UpdatedFrom { get; init; }
@@ -250,8 +255,8 @@ public sealed record AppPreferences
 
     public static AppPreferences Load(string path)
     {
-        try { return File.Exists(path) ? JsonSerializer.Deserialize<AppPreferences>(File.ReadAllText(path), Json) ?? new() : new(); }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return new(); }
+        try { return UpdateWhenMigration.Apply(File.Exists(path) ? JsonSerializer.Deserialize<AppPreferences>(File.ReadAllText(path), Json) ?? new() : new()); }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return UpdateWhenMigration.Apply(new()); }
     }
 
     public void Save(string path)

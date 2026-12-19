@@ -873,18 +873,19 @@ controls consume that same contract; this extraction does not disable or remove 
   non-PE or a missing/duplicate app entry, and exit 2 means arguments or input failed.
   It neither loads nor executes code nor validates signatures or release admission.
   Existing PowerShell packaging callers remain unchanged.
-* **When updates install by themselves** (#4468): what installs unasked, Install between turns and
+* **When updates install** (#4468; #8409, D2 "at once, everywhere"): what installs unasked, Install between turns and
   the host's version heal, goes at **any time** by default (owner, Dec 13 10:27 PT: no 02:00-05:00
-  window; `installWindowStart` and `installWindowEnd` unset). Settings' **When updates install by
-  themselves**, per machine and profile, chooses **Any time** (the default), **Only in the update
-  window** (offered as 02:00-05:00 Pacific Time, with its start and end kept in `installWindowStart`
-  and `installWindowEnd`; `InstallWindow`, read at the instant from the updater's clock, so daylight
-  saving moves it), or **Hold** (`installHold`: nothing unasked at any hour until it is turned off;
-  the hours are kept).
+  window; `installWindowStart` and `installWindowEnd` unset). Settings' **When updates install**, per machine and
+  profile, chooses **At once** (the default) or **Daily window** (offered as 02:00-05:00 Pacific Time, with its start
+  and end kept in `installWindowStart` and `installWindowEnd`; `InstallWindow`, read at the instant from the updater's
+  clock, so daylight saving moves it). At once with hours set keeps them (`installWindowOff`) for Daily window.
+  Hold and Restart to update are no longer offered: a saved one becomes At once, once (`UpdateWhenMigration`,
+  `updateWhenMigrated`), keeping set hours; a window set without either stays Daily window. A hold set by other means
+  (`installHold`, the supervisor) still holds everything unasked and is said.
   A person's own press (Restart to update, a device's Install) is never limited by any of them. A
   release ready and kept waiting says so in Settings, and when it installs.
-  The hour pickers are hidden and disabled for Any time and Hold. Loading or refreshing their hours is not an edit:
-  saved equal endpoints remain Any time (or Hold), without rewriting preferences or re-entering the setters.
+  The hour pickers are hidden and disabled for At once. Loading or refreshing their hours is not an edit:
+  saved equal endpoints remain At once (or a hold), without rewriting preferences or re-entering the setters.
   Unreadable hours display the whole default pair; merely opening Settings does not repair or save them.
   With an update staged, the updater logs each observed window opening and closing, even under Hold:
   installing, or its deferral reason; the closing line retains the last in-window decision.
@@ -906,11 +907,11 @@ controls consume that same contract; this extraction does not disable or remove 
   sessions" (per installation, person-only; `HostManager.ActivateSlotsAsync` and
   `DeactivateSlotsAsync`, docs/design/update-coordinator.md) installs into a new slot so running
   hosts and headless sessions keep running and move at their next start (from a terminal:
-  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`); older slots are deleted at a later start, keeping the active one and the previous one recovery can return to. Then **When an update is ready**, a two-choice
-  picker kept per machine and profile (`whenUpdateReady`, unset meaning the default,
-  `AppPreferences.DefaultWhenReady`), says what happens:
-  * **Restart to update** (*For a machine you use*), the default for a new install and any
-    machine not set: it waits, for as long as it takes, for the person's Restart to update:
+  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`); older slots are deleted at a later start, keeping the active one and the previous one recovery can return to. What
+  happens follows `whenUpdateReady` (unset meaning the default, `AppPreferences.DefaultWhenReady`, Install between
+  turns). Settings no longer offers it (#8409: **When updates install** above), and a saved Restart to update reads as
+  At once, once; the updater still honours one set by other means:
+  * **Restart to update** (*For a machine you use*): it waits, for as long as it takes, for the person's Restart to update:
     **nothing installs because the host is idle, or because it has waited long enough**. Before
     #516 the app installed by itself once the host had been idle for two minutes, or six hours
     after it found the release whatever the sessions were doing, and so exited under the person

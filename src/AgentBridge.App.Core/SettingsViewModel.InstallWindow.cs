@@ -2,9 +2,10 @@ using System.Globalization;
 
 namespace AgentBridge.App.Core;
 
-// When this machine installs by itself (#4468, slice 2; owner, Nov 24 ~08:15 PT: "Window 02:00-05:00 PT"): the update
-// window, any time, or a hold, per machine and profile, kept in the app's preferences for AutoUpdater to read at its next
-// look (InstallWindow.Of). A person's own Restart to update is never limited by any of them.
+// When this machine installs by itself (#4468; #8409 D2 "at once, everywhere"): At once (the default) or Daily window,
+// 02:00-05:00 Pacific Time as offered, per machine and profile, kept in the app's preferences for AutoUpdater to read at
+// its next look (InstallWindow.Of). A person's own Restart to update is never limited by either. A hold is no longer
+// offered; one set by other means (the supervisor) is still honoured and said.
 public sealed partial class SettingsViewModel
 {
     readonly TimeProvider clock;
@@ -13,28 +14,25 @@ public sealed partial class SettingsViewModel
     public const string InstallHeldNote = "Nothing installs by itself. Restart to update still works.";
     public const string InstallHeldWaiting = "An update is ready; it is held until you turn the hold off or choose Restart to update.";
 
-    // 0 the update window, 1 any time, 2 hold: the order Settings lists them in.
+    // 0 At once, 1 Daily window: the order Settings lists them in. A hold set by other means shows as At once, with its note.
     public int InstallWhenIndex
     {
-        get => InstallWindow.Of(prefs()) is { Held: true } ? 2 : InstallWindow.Of(prefs()).AllDay ? 1 : 0;
+        get => InstallWindow.Of(prefs()) is { Held: false, AllDay: false } ? 1 : 0;
         set
         {
-            if (value is < 0 or > 2 || value == InstallWhenIndex) { return; }
-            var p = prefs();
-            Save(value switch
-            {
-                2 => p with { InstallHold = true },
-                // Any time is the default: unset, so a later default reaches it too.
-                1 => p with { InstallHold = false, InstallWindowStart = null, InstallWindowEnd = null },
-                // The window: the hours a person set and kept through a hold stay; from all day, the offered default hours.
-                _ => InstallWindow.Of(p with { InstallHold = false }).AllDay
-                    ? p with { InstallHold = false, InstallWindowStart = InstallWindow.DefaultStart.ToString("HH:mm"), InstallWindowEnd = InstallWindow.DefaultEnd.ToString("HH:mm") }
-                    : p with { InstallHold = false },
-            });
+            if (value is < 0 or > 1 || value == InstallWhenIndex) { return; }
+            var p = prefs() with { InstallHold = false };
+            Save(value == 0
+                // At once: hours a person set are kept for Daily window; none set stays unset, so a later default reaches it.
+                ? p with { InstallWindowOff = p.InstallWindowStart is not null || p.InstallWindowEnd is not null }
+                // Daily window: the hours a person set and kept through At once; from none, the offered default hours.
+                : InstallWindow.Of(p with { InstallWindowOff = false }).AllDay
+                    ? p with { InstallWindowOff = false, InstallWindowStart = InstallWindow.DefaultStart.ToString("HH:mm"), InstallWindowEnd = InstallWindow.DefaultEnd.ToString("HH:mm") }
+                    : p with { InstallWindowOff = false });
         }
     }
 
-    public bool InstallWindowEditable => InstallWhenIndex == 0;
+    public bool InstallWindowEditable => InstallWhenIndex == 1;
 
     public TimeSpan InstallWindowStartTime { get => InstallWindow.Of(prefs()).Start.ToTimeSpan(); set => SetInstallTime(value, start: true); }
     public TimeSpan InstallWindowEndTime { get => InstallWindow.Of(prefs()).End.ToTimeSpan(); set => SetInstallTime(value, start: false); }

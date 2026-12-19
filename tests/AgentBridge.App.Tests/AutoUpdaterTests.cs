@@ -39,7 +39,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     // An update window open all day (#4468): these tests are of what happens inside it, at Make.T0 (21:00 Pacific, outside
     // the default 02:00-05:00). The window's own tests set the default back (DefaultWindow).
     // Restart to update, chosen: these tests follow what a person's press does; each test of Install between turns sets it.
-    AppPreferences prefs = new() { InstallWindowStart = "00:00", InstallWindowEnd = "00:00", WhenUpdateReady = UpdateWhenReady.RestartToUpdate };
+    // Restart to update set after #8409's migration (by other means), so a restart's Load keeps it.
+    AppPreferences prefs = new() { InstallWindowStart = "00:00", InstallWindowEnd = "00:00", WhenUpdateReady = UpdateWhenReady.RestartToUpdate, UpdateWhenMigrated = true };
     Action<AppPreferences>? saved;
     HostConnection connection = null!;
     HostManager manager = null!;
@@ -2085,7 +2086,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     void InstallBetweenTurns() => prefs = prefs with { WhenUpdateReady = UpdateWhenReady.InstallBetweenTurns };
 
     // Owner, Dec 14 15:09: machines take updates as often as they are offered. Unset is Install between turns, so every
-    // machine nobody set moves over; a person's explicit Restart to update stays.
+    // machine nobody set moves over. Since #8409 a Restart to update saved before it reads as At once, once; one set after
+    // (by other means: Settings no longer offers it) stays.
     [Fact]
     public void When_an_update_is_ready_is_Install_between_turns_on_a_machine_nobody_set()
     {
@@ -2097,6 +2099,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.DoesNotContain("whenReady", File.ReadAllText(file), StringComparison.Ordinal);
         Assert.DoesNotContain("whenUpdateReady", File.ReadAllText(file), StringComparison.Ordinal);
         (new AppPreferences() with { WhenUpdateReady = UpdateWhenReady.RestartToUpdate }).Save(file);
+        Assert.Equal(UpdateWhenReady.InstallBetweenTurns, AppPreferences.Load(file).WhenReady);
+        (AppPreferences.Load(file) with { WhenUpdateReady = UpdateWhenReady.RestartToUpdate }).Save(file);
         Assert.Equal(UpdateWhenReady.RestartToUpdate, AppPreferences.Load(file).WhenReady);
     }
 

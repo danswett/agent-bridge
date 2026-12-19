@@ -141,4 +141,44 @@ public sealed class InstallWindowTests
         var night = InstallWindow.Of(new AppPreferences { InstallWindowStart = "23:00", InstallWindowEnd = "01:00", InstallWindowZone = "UTC" });
         Assert.Equal(open, night.IsOpen(Utc(utc)));
     }
+
+    // #8409 (D2 "at once, everywhere"; Eng R7b): a saved Restart to update or hold reads as At once, once, and the
+    // window hours a person set are kept for Daily window. A window chosen without either stays the window.
+    [Theory]
+    [InlineData(UpdateWhenReady.RestartToUpdate, false)]
+    [InlineData(UpdateWhenReady.InstallBetweenTurns, true)]
+    [InlineData(null, true)]
+    public void A_saved_Restart_to_update_or_hold_reads_as_At_once_and_keeps_the_hours(UpdateWhenReady? when, bool hold)
+    {
+        var migrated = UpdateWhenMigration.Apply(new AppPreferences { WhenUpdateReady = when, InstallHold = hold, InstallWindowStart = "01:30", InstallWindowEnd = "04:00" });
+
+        Assert.Equal((UpdateWhenReady.InstallBetweenTurns, false, true, true), (migrated.WhenReady, migrated.InstallHold, migrated.InstallWindowOff, migrated.UpdateWhenMigrated));
+        Assert.Equal(("01:30", "04:00"), (migrated.InstallWindowStart, migrated.InstallWindowEnd));
+        Assert.True(InstallWindow.Of(migrated).AllDay);
+        Assert.True(InstallWindow.Of(migrated with { InstallWindowOff = false }) is { AllDay: false, Start.Hour: 1, End.Hour: 4 });
+    }
+
+    [Fact]
+    public void A_window_chosen_without_a_hold_stays_the_window_and_the_migration_runs_once()
+    {
+        var window = UpdateWhenMigration.Apply(new AppPreferences { InstallWindowStart = "02:00", InstallWindowEnd = "05:00" });
+        Assert.Equal((false, true), (window.InstallWindowOff, window.UpdateWhenMigrated));
+        Assert.False(InstallWindow.Of(window).AllDay);
+
+        // Whatever is set after the migration (the supervisor's own hold, say) is not migrated again.
+        var later = window with { InstallHold = true, WhenUpdateReady = UpdateWhenReady.RestartToUpdate };
+        Assert.Same(later, UpdateWhenMigration.Apply(later));
+    }
+
+    [Fact]
+    public void Preferences_read_from_disk_are_migrated()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8409-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(file, """{"whenUpdateReady":"RestartToUpdate","installHold":true}""");
+            Assert.Equal((UpdateWhenReady.InstallBetweenTurns, false, true), (AppPreferences.Load(file) is var p ? (p.WhenReady, p.InstallHold, p.UpdateWhenMigrated) : default));
+        }
+        finally { File.Delete(file); }
+    }
 }

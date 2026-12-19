@@ -717,25 +717,6 @@ public sealed partial class SettingsViewModel : Observable
         { throw new InvalidOperationException($"Updates now replace the installed app, but a host was not restarted; it moves at its next restart: {string.Join("; ", notRestarted)}"); }
     }
     public bool AutoSendCrashReports { get => prefs().AutoSendCrashReports; set { if (value != AutoSendCrashReports) { Save(prefs() with { AutoSendCrashReports = value }); } } }
-    // When an update is ready (#689, 6674007815; Product's names, 6674016765): the options in the
-    // order Settings lists them, Restart to update first. Kept for this machine and profile; the
-    // AutoUpdater reads it at its next look (the app asks for one at once).
-    public int WhenReadyIndex
-    {
-        get => prefs().WhenReady == UpdateWhenReady.InstallBetweenTurns ? 1 : 0;
-        set
-        {
-            var chosen = value == 1 ? UpdateWhenReady.InstallBetweenTurns : UpdateWhenReady.RestartToUpdate;
-            if (value is 0 or 1 && chosen != prefs().WhenReady) { Save(prefs() with { WhenUpdateReady = chosen }); }
-        }
-    }
-    // What the option chosen does, in one sentence (ui.md §8).
-    public string WhenReadyNote => prefs().WhenReady == UpdateWhenReady.InstallBetweenTurns
-        ? WhenReadyBetweenTurns
-        : WhenReadyRestart;
-    public const string WhenReadyRestart = "Nothing restarts until you choose Restart to update, here or on the banner at the top of the app.";
-    public const string WhenReadyBetweenTurns = "Installs without waiting for running turns; still waits for questions to be answered and sessions to be read in full.";
-
     public string? Error { get => error; private set { if (Set(ref error, value)) { Raise(nameof(HasError)); } } }
     public bool HasError => error is not null;
     public bool Busy
