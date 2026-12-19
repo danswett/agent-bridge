@@ -165,6 +165,82 @@ public sealed partial class InboxStoreTests
         Assert.Equal(collected / InboxStore.GcBatch, steps.Count(x => x.Point == "gc-batch"));
         Assert.Contains(steps, x => x.Point == "gc-vacuum" && x.Bytes > 0);
         Assert.All(steps, x => Assert.InRange(x.Bytes, 0, InboxStore.MaintenanceWal));
-        Assert.Equal((n / 3 * InboxStore.MetaPerOp, n / 3 * InboxStore.MaxRevisions), (s.Usage().Metadata, s.Outbox(0).Count));
+        Assert.InRange(s.Usage().Metadata, 1, n / 3 * InboxStore.MetaPerOp - 1); // real size: the names here are short
+        Assert.Equal(n / 3 * InboxStore.MaxRevisions, s.Outbox(0).Count);
+    }
+
+    // #8568: a settled row is charged at its real size. Worst-case strings and twelve longest-reason revisions price within the short names of
+    // MetaPerOp; a short settled message prices far under it; a live one keeps the worst case.
+    [Fact]
+    public void A_settled_operation_is_charged_its_real_row_size_and_a_live_one_the_worst_case()
+    {
+        using var s = Open();
+        var (settled, live) = (E(1), E(2));
+        Assert.Equal("ok", R(s, settled));
+        Assert.Equal("ok", R(s, live));
+        Assert.Equal(2 * InboxStore.MetaPerOp, s.Usage().Metadata);
+        Assert.Null(s.Transition(settled.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
+        Assert.InRange(s.Usage().Metadata - InboxStore.MetaPerOp, 1, InboxStore.MetaPerOp / 4);
+    }
+
+    // Rows settled before the real-size charge still hold MetaPerOp; the sweep reprices them, and never a live row.
+    [Fact]
+    public void The_sweep_reprices_rows_settled_at_the_worst_case_and_leaves_live_rows_alone()
+    {
+        using var s = Open();
+        var ops = Enumerable.Range(1, InboxStore.MigrationBatch + 3).Select(i => E(i)).ToList();
+        Assert.All(ops, e => Assert.Equal("ok", R(s, e)));
+        foreach (var e in ops.Skip(1)) { Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.Withdrawn))); }
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        using (var raw = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={file};Pooling=False"))
+        {
+            raw.Open();
+            using var c = raw.CreateCommand();
+            c.CommandText = $"UPDATE operations SET meta_bytes = {InboxStore.MetaPerOp}";
+            c.ExecuteNonQuery();
+        }
+        Assert.Equal(ops.Count * InboxStore.MetaPerOp, s.Usage().Metadata);
+        Assert.Equal(0, s.Collect());
+        var after = s.Usage().Metadata - InboxStore.MetaPerOp; // the live first row keeps the worst case
+        Assert.InRange(after, 1, (ops.Count - 1) * InboxStore.MetaPerOp / 4);
+        Assert.Equal(0, s.Collect());
+        Assert.Equal(after + InboxStore.MetaPerOp, s.Usage().Metadata); // repricing settles once
+    }
+
+    // #8568 item 4: the person's clear-ended deletes an ended session's operations (live ones too, past one GC batch) and its ownership row, and
+    // leaves a live session and every stream's dedup alone.
+    [Fact]
+    public void Clearing_ended_sessions_deletes_their_rows_and_ownership_and_keeps_dedup_and_live_sessions()
+    {
+        using var s = Open();
+        var ended = Enumerable.Range(1, InboxStore.GcBatch + 2).Select(i => E(i, session: "s1")).ToList();
+        var live = E(ended.Count + 1, session: "s2");
+        Assert.All(ended.Append(live), e => Assert.Equal("ok", R(s, e)));
+        Assert.Null(s.Transition(ended[0].Fields.OperationId, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
+        Assert.Null(s.SetOwner("s1", InputOwner.Legacy, InputOwner.Inbox));
+        Assert.Null(s.SetOwner("s3", InputOwner.Legacy, InputOwner.Inbox));
+        Assert.Equal(new (string, int)[] { ("s1", ended.Count), ("s2", 1), ("s3", 0) }, s.HeldSessions());
+
+        Assert.Equal(ended.Count, s.ClearSessions([("s1", s.OpsOf("s1")), ("s3", [])], _ => true));
+        Assert.Equal(new (string, int)[] { ("s2", 1) }, s.HeldSessions());
+        Assert.Equal(InputOwner.Legacy, s.OwnerOf("s1"));
+        Assert.Equal(InboxStore.MetaPerOp, s.Usage().Metadata);
+        Assert.Equal(S.Queued, s.Outcome(live.Fields.OperationId)!.Value.Receipt.State);
+        Assert.Equal("sequence-closed", R(s, ended[^1]));
+    }
+
+    // #8593 P1-1: work admitted while clear-ended runs was never previewed, so it is never deleted; a session that comes back keeps the rest.
+    [Fact]
+    public void Clearing_a_session_keeps_work_admitted_after_the_preview()
+    {
+        using var s = Open();
+        var held = Enumerable.Range(1, InboxStore.GcBatch + 2).Select(i => E(i, session: "s1")).ToList();
+        Assert.All(held, e => Assert.Equal("ok", R(s, e)));
+        Envelope? late = E(held.Count + 1, session: "s1");
+        var id = late.Fields.OperationId;
+        s.Fault = point => { if (point == "gc-batch" && late is { } e) { late = null; Assert.Equal("ok", R(s, e)); } };
+        Assert.Equal(InboxStore.GcBatch, s.ClearSessions([("s1", s.OpsOf("s1"))], _ => late is not null));
+        Assert.Equal(S.Queued, s.Outcome(id)!.Value.Receipt.State);
+        Assert.Equal(new (string, int)[] { ("s1", 3) }, s.HeldSessions());
     }
 }

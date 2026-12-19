@@ -145,7 +145,57 @@ public sealed class HostInboxDeliveryTests : IDisposable
     }
 
     (Receipt? Receipt, string? Refused) Admit(InboxStore store, string session) => store.Admit(Mail(session));
+    // #8568 item 4: `inbox clear-ended` previews the ended sessions' rows, clears only on a typed yes and only the total previewed, and never
+    // touches a live session.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task Clear_ended_previews_then_clears_only_ended_sessions_on_a_typed_yes_and_refuses_a_changed_total()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        foreach (var s in new[] { "gone", "gone", "live" }) { Assert.Null(Admit(store, s).Refused); }
+        Func<string, bool> live = s => s == "live";
+        Task<System.Text.Json.JsonElement> Call(AgentBridge.Local.LocalEndpoint _, object data) =>
+            Task.FromResult(System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(data), live)));
+        async Task<(int, string)> Run(string typed)
+        {
+            var output = new StringWriter();
+            return (await InboxCommands.ClearEndedAsync(["inbox", "clear-ended"], root, () => false, new StringReader(typed + "\n"), output, TextWriter.Null, Call), output.ToString());
+        }
 
+        var (code, said) = await Run("no");
+        Assert.Equal(0, code);
+        Assert.Contains("gone  2", said, StringComparison.Ordinal);
+        Assert.DoesNotContain("  live  ", said, StringComparison.Ordinal);
+        Assert.Contains("Nothing cleared.", said, StringComparison.Ordinal);
+        Assert.Equal(3, store.HeldSessions().Sum(s => s.Ops));
+        Assert.StartsWith("refused:", Assert.Throws<InvalidOperationException>(() =>
+            inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { apply = true, expect = "0" }), live)).Message);
+        Assert.Equal(4, await InboxCommands.ClearEndedAsync(["inbox", "clear-ended"], root, () => false, null, TextWriter.Null, TextWriter.Null, Call)); // piped: refused
+
+        (code, said) = await Run("yes");
+        Assert.Equal(0, code);
+        Assert.Contains("Cleared 2 operation(s).", said, StringComparison.Ordinal);
+        Assert.Equal(new (string, int)[] { ("live", 1) }, store.HeldSessions());
+        Assert.Contains(logged, l => l.Contains("cleared 2 of 2 operations of 1 ended sessions", StringComparison.Ordinal));
+    }
+
+    // #8593 P2-1: the confirmation binds the previewed operations, not their count: a different ended set of the same size is refused.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task Clear_ended_refuses_a_different_set_of_the_same_size()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        foreach (var s in new[] { "a", "a", "b", "b" }) { Assert.Null(Admit(store, s).Refused); }
+        var ended = "a";
+        Task<System.Text.Json.JsonElement> Call(AgentBridge.Local.LocalEndpoint _, object data)
+        {
+            var result = inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(data), s => s != ended);
+            ended = "b";
+            return Task.FromResult(System.Text.Json.JsonSerializer.SerializeToElement(result));
+        }
+        Assert.NotEqual(0, await InboxCommands.ClearEndedAsync(["inbox", "clear-ended"], root, () => false, new StringReader("yes\n"), TextWriter.Null, TextWriter.Null, Call));
+        Assert.Equal(4, store.HeldSessions().Sum(s => s.Ops));
+    }
     // #7218 verdict follow-up: an agent's headless launch keeps its authenticated agent origin on the first prompt (never a person's), as an
     // agent's later mail does; a person's launch stays a person's.
     [Theory]
