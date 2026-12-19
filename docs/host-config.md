@@ -1035,7 +1035,10 @@ agent-bridge-host config unset launch.permissions
 
 A value is read as JSON when it is JSON (`true`, `12`, `["a","b"]`), and as text otherwise.
 Only the keys above can be set. Each change is read back as `serve` would read it first, and
-one that would leave a problem is not written; the file is replaced in one step. The
+one that would leave a problem is not written; the file is replaced in one step. The one
+exception is a `launch.resumableKeep` or `launch.resumableMinAgeDays` value that was already
+wrong in the file and that the change leaves as it was: `serve` only ignores it, so a change to
+another key is written and the wrong value is said as a `Warning:`. The
 commands rewrite the file without its comments.
 
 Then restart `serve`. It logs `launching sessions is on: 1 workspace(s) approved (Bridge

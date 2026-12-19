@@ -235,7 +235,9 @@ public static class ConfigCommands
         var text = root.ToJsonString(Pretty) + Environment.NewLine;
         var folder = Path.GetDirectoryName(path)!;
         var (settings, problem) = HostSettings.Parse(text, path);
-        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings).ToList();
+        var untouched = settings.Launch.RetentionWarnings.Where(Untouched(path, root)).ToList();
+        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems)
+            .Concat(settings.Launch.RetentionWarnings.Except(untouched, StringComparer.Ordinal)).ToList();
         if (problems.Count > 0)
         {
             error.WriteLine("Not written: " + string.Join("; ", problems));
@@ -244,6 +246,22 @@ public static class ConfigCommands
         var temp = Path.Combine(folder, $".{HostSettings.FileName}.{Guid.NewGuid():N}.tmp");
         try { DurableText.Replace(temp, path, text); }
         finally { File.Delete(temp); }
+        foreach (var w in untouched) { error.WriteLine("Warning: " + w); }
         return true;
+    }
+
+    // A retention value already wrong in the file, that this change leaves exactly as it was, is said but does not
+    // block an unrelated change (#8629): serve only ignores it. Setting that key, even to another wrong value, is refused.
+    static Func<string, bool> Untouched(string path, JsonObject root)
+    {
+        JsonObject? old = null;
+        try
+        {
+            if (File.Exists(path)) { old = JsonNode.Parse(File.ReadAllText(path), documentOptions: HostSettings.Options) as JsonObject; }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { }
+        if (old?["launch"] is not JsonObject was || root["launch"] is not JsonObject now) { return _ => false; }
+        return w => w.Split(' ')[0] is "launch.resumableKeep" or "launch.resumableMinAgeDays" && w.Split(' ')[0][7..] is var key
+            && was[key] is not null && JsonNode.DeepEquals(was[key], now[key]);
     }
 }

@@ -471,6 +471,26 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal(before, File.ReadAllBytes(path));
     }
 
+    // #8629: a wrong retention value already in the file does not block a change to another key; changing it to another wrong value still does.
+    [Fact]
+    public void A_retention_value_already_wrong_in_the_file_is_said_but_does_not_block_an_unrelated_set()
+    {
+        With("""{"push":{"enabled":false},"launch":{"resumableKeep":10}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+
+        Assert.Equal(0, Run("config", "set", "launch.permissions", "ask"));
+        Assert.Contains("Warning: launch.resumableKeep is not 0 (off) or at least 50; ignored", Said);
+        using (var saved = JsonDocument.Parse(File.ReadAllText(path)))
+        {
+            Assert.Equal((10, "ask"), (saved.RootElement.GetProperty("launch").GetProperty("resumableKeep").GetInt32(), saved.RootElement.GetProperty("launch").GetProperty("permissions").GetString()));
+        }
+
+        var before = File.ReadAllBytes(path);
+        Assert.Equal(1, Run("config", "set", "launch.resumableKeep", "20"));
+        Assert.Contains("Not written: launch.resumableKeep", Said);
+        Assert.Equal(before, File.ReadAllBytes(path));
+    }
+
     [Fact]
     public void The_home_assistant_connector_is_off_by_default_and_a_wrong_section_turns_off_only_it()
     {
