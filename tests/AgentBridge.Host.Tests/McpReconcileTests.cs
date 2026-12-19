@@ -140,6 +140,26 @@ public sealed class McpReconcileTests : IDisposable
         Assert.False(File.Exists(Path.Combine(root, "claude", "agent-bridge-mcp.json")));
     }
 
+    // The refusal is logged, so what it repeats of a foreign command is bounded: a long one is cut with an ellipsis, its tail never said.
+    [WindowsFact("the MCP shim is registered only on Windows")]
+    public void A_foreign_command_is_echoed_at_most_EchoLimit_characters()
+    {
+        var command = @"C:\elsewhere\" + new string('x', 4000) + @"\TAIL-NOT-ECHOED.exe";
+        File.WriteAllText(Claude, "{\"mcpServers\":{\"slipgates\":{\"command\":" + JsonSerializer.Serialize(command) + ",\"args\":[]}}}");
+
+        var line = Assert.Single(Host().ReconcileMcp());
+
+        Assert.DoesNotContain("TAIL-NOT-ECHOED", line);
+        var echoed = line[(line.IndexOf(" It runs ", StringComparison.Ordinal) + " It runs ".Length)..line.IndexOf(", which is not", StringComparison.Ordinal)];
+        Assert.Equal(CopilotMcpRegistration.EchoLimit, echoed.Length);
+        Assert.EndsWith("…", echoed);
+        Assert.Equal("\"C:\\\\elsewhere", CopilotMcpRegistration.Echo("\"C:\\\\elsewhere"));
+        // A cut that would split a surrogate pair keeps the pair whole or drops it.
+        var pair = CopilotMcpRegistration.Echo(new string('a', CopilotMcpRegistration.EchoLimit - 2) + "😀" + "zz");
+        Assert.False(char.IsHighSurrogate(pair[^2]));
+        Assert.True(pair.Length <= CopilotMcpRegistration.EchoLimit);
+    }
+
     [WindowsFact("the MCP shim is staged only on Windows")]
     public void An_older_shim_copy_a_config_still_names_is_kept_though_no_ownership_record_names_it()
     {

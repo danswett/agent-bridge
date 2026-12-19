@@ -68,6 +68,16 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
         catch (Exception e) when (e is ArgumentException or NotSupportedException or IOException) { return false; }
     }
 
+    // At most EchoLimit characters of what a refused entry runs, so a message the host logs never carries a whole foreign
+    // command line, however long (an ordinary path, up to MAX_PATH, is shown whole); never splits a surrogate pair.
+    internal const int EchoLimit = 260;
+    internal static string Echo(string text)
+    {
+        if (text.Length <= EchoLimit) { return text; }
+        var keep = char.IsHighSurrogate(text[EchoLimit - 2]) ? EchoLimit - 2 : EchoLimit - 1;
+        return text[..keep] + "…";
+    }
+
     // repairOnly (serve start, any agent): only an entry that is already there is brought up to date; nothing is
     // registered or removed, and a missing entry is nobody's problem.
     public static CopilotMcpRegistration Plan(string home, string profile, string executable, bool install, bool refreshOnly = false, string? configPath = null, string[]? args = null, string? direct = null, bool repairOnly = false)
@@ -135,7 +145,7 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
                 : !JsonElement.DeepEquals(current, owner.Entry)
                 && !(owner.Previous is { } previous && JsonElement.DeepEquals(current, previous))))
             throw new InvalidOperationException($"Copilot {Product.Name} MCP entry is foreign or edited; no changes made."
-                + $" It runs {(current.ValueKind == JsonValueKind.Object && current.TryGetProperty("command", out var runs) ? runs.GetRawText() : "nothing this host can read")}, which is not this profile's MCP server.");
+                + $" It runs {(current.ValueKind == JsonValueKind.Object && current.TryGetProperty("command", out var runs) ? Echo(runs.GetRawText()) : "nothing this host can read")}, which is not this profile's MCP server.");
         if (!install && existing == null && owner != null) owner = owner with { CreatedFile = false, CreatedMap = false };
         byte[]? after;
         byte[]? ownerAfter = null;
