@@ -557,6 +557,8 @@ Check 'With -Omit win-arm64, x64 publishes alone, the notes and run say why, and
     Assert ($global:PpPublishedBody -like '*No Arm64 (win-arm64) package in this release: its installed self-test failed in run 42.*') "notes: $global:PpPublishedBody"
     Assert ($global:PpPublishedBody -notlike '*Windows on Arm PC*') "notes offer an Arm64 installer: $global:PpPublishedBody"
     Assert ($plan -like '*without win-arm64: its installed self-test failed in run 42*') "plan: $plan"
+    # The newest release carries the halt list whichever architectures it has (audit H81).
+    Assert ((CallIndex 'gh release upload v0.1.600 *halts.json*') -ge 0) "no halts.json upload"
     # The site shows the newest release with both installers; this one has one, so it is left alone.
     Assert (($said -replace "`r", '') -ceq 'published=true') "said: '$said'"
 }
