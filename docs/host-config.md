@@ -922,12 +922,15 @@ Closed days still target 30 days; unknown actions, incomplete rows and active-ru
 are not expired. Optional messaging/read/renewal and known stop/answer/gate-control, push,
 audit-failure, fleet resume/limit, script-management and grant-control days are classified for deletion,
 subject to active-run and batch-evidence holds. Held-day classification
-is cached until its length or write time changes. Admission first tries eligible age retirement
+is cached until its length or write time changes. Each unresolved gate intent reserves space
+for its terminal in its own stream. Admission first tries eligible age retirement
 under pressure, preserving a successor as the anchored root and never expiring recent days.
-Retiring grant-control coverage causes grant operations to refuse with `AuditIncomplete`.
-Quota-driven settled-day retirement and
-completion reservations are separate follow-up work.
-If retained evidence cannot fit, appending refuses the audited action
+Under continued quota pressure, closed settled prior days retire through the authenticated
+recovery plan, including when only one old day remains. An incoming grant row protects the
+gated history it needs. Retiring grant-control coverage causes grant operations to refuse with
+`AuditIncomplete`. Explicit archive still moves evidence unchanged; archived bytes do not become
+quota credit.
+If retained evidence plus reservations cannot fit, appending refuses the audited action
 instead of growing past the budget. Sticky `audit-incomplete` still refuses launches.
 Age pruning does not trust a clock jump; unreadable oldest evidence is held. A torn line is not joined to
 the next event. An unwritable log (a read-only folder, a full disk) refuses the action being
