@@ -211,9 +211,10 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             // As Assistant reads it: an API error fails the turn's attention; the model's own text or tool call after a sign-in error clears it.
             case "assistant" when Json.Obj(e, "message") is { } message:
                 {
-                    var at = Now(Json.Time(e, "timestamp"));
-                    if (AgentErrors.Claude(e, at) is { } failure) { Failed(failure); break; }
-                    if (Json.Str(message, "model")?.StartsWith('<') != true && S.Attention is { Kind: AttentionKind.SignInNeeded } signIn && at > signIn.Since
+                    var stamp = Json.Time(e, "timestamp");
+                    if (AgentErrors.Claude(e, Now(stamp)) is { } failure) { Failed(failure); break; }
+                    // As Assistant: only a reply dated after the error clears it (#8787).
+                    if (Json.Str(message, "model")?.StartsWith('<') != true && S.Attention is { Kind: AttentionKind.SignInNeeded } signIn && stamp > signIn.Since
                         && Blocks(message).Any(b => Json.Str(b, "type") is "tool_use" || Json.Str(b, "type") is "text" && Text.NonBlank(Json.Str(b, "text")) is not null))
                     {
                         S.Attention = null;
