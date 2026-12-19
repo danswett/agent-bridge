@@ -49,6 +49,20 @@ public sealed class HostHandoverTests : IDisposable
         Assert.Null(HostLock.TryAcquire(profile, TimeSpan.Zero));
     }
 
+    // #8401 S3b: with the supervisor owning the root, its start (StartUnlessStopped) and the profile's logon serve task
+    // can both start a host at sign-in. Both serves wait on the lock at once; one serves and the other stands back.
+    [Fact]
+    public async Task The_supervisors_start_and_the_logon_serve_racing_bring_up_exactly_one_host()
+    {
+        using var go = new Barrier(2);
+        HostLock? Serve() { go.SignalAndWait(); return HostLock.TryAcquire(profile, TimeSpan.FromSeconds(1)); }
+
+        var both = await Task.WhenAll(Task.Run(Serve), Task.Run(Serve));
+        serving.AddRange(both.OfType<HostLock>());
+
+        Assert.Single(serving);
+    }
+
     [Fact]
     public async Task A_restart_whose_old_host_fails_on_its_way_out_still_starts_its_replacement()
     {
