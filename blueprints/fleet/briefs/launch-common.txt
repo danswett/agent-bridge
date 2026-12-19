@@ -6,5 +6,5 @@
 - Messaging: agent-bridge-host send --session-id <16hex> --text-file <file> --profile <your launch profile>. Without --profile both commands use the default profile's inbox and host. Exit 6 = queued, never resend. Exit 2/7 = uncertain, never resend. One message per batch, no acks.
 - CI: nobody cancels PR CI runs to make room, ever. Re-runs are failed-jobs-only, and LANE-CI is their one owner; no watcher, script or delegate re-runs by itself.
 - Phase 1 is grantless. No new or patched .ps1. Never put a token on a command line or print one. No polling of the provider; batch reads.
-- Only a P1 fails a review. Two families: one GPT read plus one Sonnet read.
+- Only a P1 fails a review. Required reads follow quality/README.md: ordinary PRs need one independent receipt; sensitive or two-family heads need two, one GPT read plus one Sonnet read.
 - Only leads ask the owner, and only through the Chief.

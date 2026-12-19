@@ -124,4 +124,14 @@ public class LaunchBriefTests
         Assert.NotEqual(Composed("builder", "ado").Digest, sent.Digest);
         Assert.True(Encoding.UTF8.GetByteCount(sent.Prompt) <= LaunchProtocol.MaxPrompt);
     }
+
+    [Fact]
+    public void A_received_prompt_whose_assignment_was_removed_is_refused()
+    {
+        var sent = Composed("builder", "github");
+        var emptied = sent.Prompt[..(sent.Prompt.LastIndexOf(Task, StringComparison.Ordinal))] + " \n";
+        var (received, problem) = LaunchBrief.Receive(emptied, "builder", "github", sent.Digest);
+        Assert.Null(received);
+        Assert.Equal("the assignment is empty", problem);
+    }
 }

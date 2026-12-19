@@ -51,6 +51,7 @@ public static class LaunchBrief
     {
         var at = prompt.IndexOf(Separator, StringComparison.Ordinal);
         if (at <= 0) { return (null, "the prompt holds no composed launch brief"); }
+        if (string.IsNullOrWhiteSpace(prompt[(at + Separator.Length)..])) { return (null, "the assignment is empty"); }
         if (Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt) { return (null, $"the prompt is over {LaunchProtocol.MaxPrompt} bytes"); }
         return Digest(role, provider, prompt[..at]) == digest ? (prompt, null) : (null, "the launch brief does not match its digest");
     }
