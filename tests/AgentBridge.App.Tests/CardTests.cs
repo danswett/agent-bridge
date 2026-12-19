@@ -481,7 +481,7 @@ public sealed class CardTests : IAsyncLifetime
     public async Task An_inbox_queued_answer_is_asked_after_when_the_session_moves_until_it_is_delivered()
     {
         var calls = 0;
-        host.On(Ops.SessionAnswer, _ => ++calls <= 2 ? new AnswerResult(AnswerOutcome.Queued, "inbox:queued") : new AnswerResult(AnswerOutcome.Delivered));
+        host.On(Ops.SessionAnswer, _ => ++calls <= 3 ? new AnswerResult(AnswerOutcome.Queued, "inbox:queued") : new AnswerResult(AnswerOutcome.Delivered));
         var asked = Make.Choice();
         var waiting = Make.Session(question: asked) with { Status = SessionStatus.Waiting };
         var card = new SessionCardViewModel(waiting, Context());
@@ -490,15 +490,18 @@ public sealed class CardTests : IAsyncLifetime
             card.Question!.Choose(card.Question.Fields[0].Options.Single(o => o.Value == "sqlite"));
             await Wait.UntilAsync(() => card.Question?.StatusText == QuestionViewModel.QueuedText, "queued");
 
-            // Unchanged, nothing is asked.
+            // The first update since it queued asks again, as the PWA does; unchanged after that, nothing is asked.
+            card.Update(waiting);
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 2, "the first update's re-ask");
+            await Task.Delay(50);
             card.Update(waiting);
             await Task.Delay(50);
-            Assert.Single(host.Sent(Ops.SessionAnswer));
+            Assert.Equal(2, host.Sent(Ops.SessionAnswer).Count);
 
             // The session moves on (its form closed): asked again, still queued.
             var working = Make.Session() with { Status = SessionStatus.Working };
             card.Update(working);
-            await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 2, "the first re-ask");
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 3, "the move's re-ask");
             await Task.Delay(50);
             Assert.Equal(QuestionViewModel.QueuedText, card.ReceiptText.Replace("Your answer: ", "", StringComparison.Ordinal));
 
@@ -506,15 +509,50 @@ public sealed class CardTests : IAsyncLifetime
             await Wait.UntilAsync(() => card.ReceiptText == "You answered · \u2068sqlite\u2069", "delivered");
 
             var sent = host.Sent(Ops.SessionAnswer).Select(d => d.Deserialize<AnswerRequest>(ProtocolJson.Options)!).ToList();
-            Assert.Equal(3, sent.Count);
+            Assert.Equal(4, sent.Count);
             Assert.Single(sent.Select(s => s.Request).Distinct());
 
             // Once delivered, nothing more is asked.
             card.Update(working);
             await Task.Delay(50);
-            Assert.Equal(3, host.Sent(Ops.SessionAnswer).Count);
+            Assert.Equal(4, host.Sent(Ops.SessionAnswer).Count);
         }
         finally { card.Detach(); }
+    }
+
+    // #8489 Q12: the session moved on while the answer was still being sent, and its queued acknowledgement came late. That move
+    // must not be lost: the next update, even unchanged, asks again.
+    [Fact]
+    public async Task A_late_queued_acknowledgement_is_asked_after_at_the_next_update_though_the_session_moved_while_it_was_sent()
+    {
+        var calls = 0;
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(Ops.SessionAnswer, async _ =>
+        {
+            if (++calls > 1) { return new AnswerResult(AnswerOutcome.Delivered); }
+            received.SetResult();
+            await release.Task.WaitAsync(FakeHost.Patience);
+            return new AnswerResult(AnswerOutcome.Queued, "inbox:queued");
+        });
+        var waiting = Make.Session(question: Make.Choice()) with { Status = SessionStatus.Waiting };
+        var card = new SessionCardViewModel(waiting, Context());
+        try
+        {
+            card.Question!.Choose(card.Question.Fields[0].Options.Single(o => o.Value == "sqlite"));
+            await received.Task.WaitAsync(FakeHost.Patience);
+            var working = Make.Session() with { Status = SessionStatus.Working };
+            card.Update(working);
+            release.SetResult();
+            await Wait.UntilAsync(() => card.ReceiptText.Contains(QuestionViewModel.QueuedText, StringComparison.Ordinal), "queued late");
+
+            card.Update(working);
+            await Wait.UntilAsync(() => card.ReceiptText == "You answered · \u2068sqlite\u2069", "delivered");
+            var sent = host.Sent(Ops.SessionAnswer).Select(d => d.Deserialize<AnswerRequest>(ProtocolJson.Options)!).ToList();
+            Assert.Equal(2, sent.Count);
+            Assert.Single(sent.Select(s => s.Request).Distinct());
+        }
+        finally { release.TrySetResult(); card.Detach(); }
     }
 
     [Fact]

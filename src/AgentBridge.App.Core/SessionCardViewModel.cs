@@ -462,14 +462,13 @@ public sealed partial class SessionCardViewModel : Observable
     {
         var first = !synced;
         synced = true;
-        var moved = next.Status != session.Status || next.Question?.Id != session.Question?.Id;
         if (next.DisplayTitle != session.DisplayTitle) { displayTitleRevision++; }
         session = next;
         Queue.RefreshAvailability();
         Stored?.Observe(next);
         RefreshPrompt();
         Sync();
-        if (moved) { RecheckAnswer(); }
+        RecheckAnswer();
         Delegates.Update(next, ctx.Time.GetUtcNow());
         // A new question opens a folded card: it waits on you, and must not stay folded away.
         if (ctx.Folds.NoteQuestion(next.Id, next.Question?.Id) || first) { Set(ref folded, ctx.Folds.IsFolded(next.Id), nameof(Folded)); }
@@ -481,14 +480,21 @@ public sealed partial class SessionCardViewModel : Observable
     // #8467: a queued answer (a headless session's inbox holds it) is taken at the session's next step and the host says nothing of
     // it: each move of the session (its status, or its question) asks again with the same request, which the host answers from the
     // outcome it retained and never types twice. Bounded by Deliveries.QueuedRecheckFor; once delivered nothing more is asked.
+    // The first update since it queued asks too, as the PWA does (#8489 Q12): a move while the answer was still being sent is not lost.
     void RecheckAnswer()
     {
-        if ((question?.Key ?? receiptKey) is not { } key) { return; }
-        if (ctx.Deliveries.Get(key) is { State: DeliveryState.Done, Outcome: "queued", Payload: AnswerRequest asked })
+        if ((question?.Key ?? receiptKey) is { } key
+            && ctx.Deliveries.Get(key) is { State: DeliveryState.Done, Outcome: "queued", Payload: AnswerRequest asked })
         {
+            var seen = (key, session.Status, session.Question?.Id);
+            if (queuedSeen == seen) { return; }
+            queuedSeen = seen;
             _ = ctx.Deliveries.RecheckAsync(key, Ops.SessionAnswer, r => asked with { Request = r }, inbox: true);
         }
+        else { queuedSeen = null; }
     }
+
+    (string Key, SessionStatus Status, string? Question)? queuedSeen;
 
     void RefreshPrompt()
     {
