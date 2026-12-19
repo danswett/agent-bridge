@@ -476,6 +476,7 @@ public sealed class SendCommandsTests
     [InlineData("noSeat", 1, "noRoleHolder")]
     [InlineData("noHolder", 1, "noRoleHolder")]
     [InlineData("unreadable", 1, "unavailable")]
+    [InlineData("unreadableAgain", 1, "unavailable")]
     public async Task A_role_class_send_goes_to_the_subjects_seat_holder_only(string race, int exit, string? code)
     {
         var sends = 0;
@@ -491,6 +492,9 @@ public sealed class SendCommandsTests
                 Assert.False(json.TryGetProperty("role", out _) || json.TryGetProperty("roleId", out _) || json.TryGetProperty("sessionId", out _));
                 if (race == "noHolder") { throw new HostErrorException("refused: fleet.find roleClass builder: the subject's seat has no holder now; held, never routed elsewhere"); }
                 if (race == "unreadable") { throw new HostErrorException("refused: fleet.find roleClass builder: seats unavailable"); }
+                // Only the fresh re-check cannot read custody: that is unavailable too, never a changed target.
+                if (race == "unreadableAgain" && ++finds == 2) { throw new HostErrorException("refused: fleet.find roleClass builder: custody unavailable"); }
+                if (race == "unreadableAgain") { return Task.FromResult(Seated(Found(sessionId: FullId), 3)); }
                 if (race == "noSeat") { return Task.FromResult(Found(sessionId: FullId)); }
                 return Task.FromResult(Seated(Found(sessionId: FullId), ++finds == 1 || race == "same" ? 3 : 4));
             }

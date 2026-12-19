@@ -808,9 +808,18 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             // The class's seats are read for the same account and connection as the custody, rechecked with the registry read.
             "noMatch" => string.IsNullOrWhiteSpace(held.Account) || held.Current is null
                 ? throw new InvalidOperationException($"{at}: custody unknown (no account it was read for); held, never routed elsewhere")
-                : (await LeastLoadedAsync(roleClass, at, ct), held.Revision, held.Account, held.Current),
+                : (await Unchanged(await LeastLoadedAsync(roleClass, at, ct)), held.Revision, held.Account, held.Current),
             _ => throw new InvalidOperationException($"{at}: custody unknown (expired or unconfirmed); held, never routed elsewhere"),
         };
+
+        // Custody and the class's loads are two reads: a subject assigned between them would be routed past its new owner, so the
+        // custody is read again after the class and must still be the same no-match, on the same connection, or it holds.
+        async Task<SeatHolder> Unchanged(SeatHolder least)
+        {
+            var again = await Seats.ResolveCustodyAsync(roleClass, subject, ct);
+            return again is { Error: null, Outcome: "noMatch" } && again.Revision == held.Revision && again.Account == held.Account && held.Current!()
+                ? least : throw new InvalidOperationException($"{at}: custody changed while the class's seats were read; held, never routed elsewhere");
+        }
     }
 
     // A proven no-match: of the class's seats at one store view, the open seat with a holder now and the smallest
