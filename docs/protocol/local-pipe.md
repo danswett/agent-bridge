@@ -1200,9 +1200,10 @@ registers `agent-bridge-host.exe mcp` as before, as does an installed host whose
 host's log says why).
 On startup/update an owned registration is refreshed, subject to read-only and messaging/kill guards. An entry is
 this profile's by its ownership record or by its shape (its command is under `<profile>\runtime\mcp` and its args carry
-`--pointer` to that folder's `host.json`); one that is ours only by shape has its `command` and `args` repaired and every
+`--pointer` to that folder's `host.json`); either way it has its `command` and `args` repaired and every
 other key kept. After that refresh the host repairs Copilot's and Claude's existing entries the same way, each on its own
-(one log line each, starting `[mcp-reconcile]`, once per cause), registering and removing nothing; Codex's entry is
+(one log line each, starting `[mcp-reconcile]`, once per cause), registering and removing nothing; while messaging is
+on, a `.claude.json` with no `slipgates` entry at all is logged the same way and left as it is. Codex's entry is
 written only by its CLI at setup. An older shim copy is removed only when no ownership record and no agent's config
 (`mcp-config.json`, `.claude.json`, `config.toml`) names it, and never while one of them cannot be read. Before
 that, the host registers one itself (Chief, Dec 15): with messaging on (not killed or `off`) and
