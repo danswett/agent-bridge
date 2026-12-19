@@ -118,6 +118,18 @@ public sealed class CallerGuardTests
     }
 
     [Fact]
+    public void The_update_observer_is_trusted_only_by_a_complete_ancestry_with_no_agent()
+    {
+        const string Observer = @"C:\Users\me\AppData\Local\AgentBridge\current\AgentBridge.UpdateObserver.exe";
+        var guard = new CallerGuard(() => [], App, observerImage: Observer);
+
+        Assert.Equal(CallerKind.UpdateObserver, guard.Classify(new ProcessAncestry([P(40, Observer, 5), P(4, App)], Complete: true)).Kind);
+        Assert.Equal(new Caller(CallerKind.Other, "AgentBridge.UpdateObserver.exe (pid 40), whose ancestry could not be read in full"),
+            guard.Classify(new ProcessAncestry([P(40, Observer, 5)], Complete: false)));
+        Assert.Equal(CallerKind.Agent, guard.Classify(new ProcessAncestry([P(40, Observer, 5), P(20, @"C:\bin\copilot.exe")], Complete: true)).Kind);
+    }
+
+    [Fact]
     public void The_hosts_command_line_knows_it_runs_inside_a_session_by_its_ancestry_or_by_the_variable_a_launch_sets()
     {
         var inAgent = new ProcessAncestry([P(30, @"C:\app\agent-bridge-host.exe", 9), P(20, @"C:\bin\copilot.exe")], true);

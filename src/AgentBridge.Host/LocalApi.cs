@@ -359,6 +359,8 @@ public static class LocalApi
         {
             if (!Reads.Contains(op) && callers.Classify(channel, fresh: true) is { Kind: not CallerKind.App } caller
                 && !(caller.Kind == CallerKind.HostCli && op == HostOps.Restart)
+                // The update observer only for a switch's restart, which the host binds to the pending transaction.
+                && !(caller.Kind == CallerKind.UpdateObserver && op == HostOps.Restart && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("switch", out _))
                 && !(op == HostOps.UpdateReport && callers.IsUpdateReporter(channel)))
             {
                 throw Refuse(op, caller, op is HostOps.UpdateReport or HostOps.UpdateDepart
@@ -370,7 +372,8 @@ public static class LocalApi
             if (authorization is not null && op.StartsWith("host.peers.", StringComparison.Ordinal)) { return authorization.Manage(op, data); }
             return await control.HandleAsync(channel, op, data);
         }
-        if (op == LaunchProtocol.Launch && callers.Classify(channel, fresh: true) is { Kind: CallerKind.Other } untraced)
+        // The update observer is anything else of the user's here: it may ask only for a switch's restart.
+        if (op == LaunchProtocol.Launch && callers.Classify(channel, fresh: true) is { Kind: CallerKind.Other or CallerKind.UpdateObserver } untraced)
         {
             const string why = "untraceableCaller: launching sessions requires the app or the host's own command line";
             AuditRefusal("unknown:local", [], op, data, audit, why, refusals);
