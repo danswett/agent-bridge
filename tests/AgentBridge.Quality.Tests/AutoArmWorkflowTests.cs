@@ -386,6 +386,20 @@ public class AutoArmWorkflowTests
         Assert.Contains("""if .data.repository.pullRequest.mergeQueueEntry != null then "queued" elif .data.repository.mergeQueue != null then "on" else "" end""", Raw, StringComparison.Ordinal);
     }
 
+    // #8282 slice 3: with the queue on, arm_one reads the pull request's stacks for arm-check (ArmCheckTests judges them) and
+    // a layer (exit 3) returns before act: nothing enqueued, dequeued or disarmed. An unread stack fails with no mutation.
+    [Fact]
+    public void With_the_queue_on_arm_one_hands_arm_check_the_stacks_and_leaves_a_layer_alone()
+    {
+        var raw = Raw.ReplaceLineEndings("\n");
+        var read = raw.IndexOf("""gh api "repos/$GITHUB_REPOSITORY/stacks?pull_request=$pr" > stacks.json || { echo "::warning::#$pr not judged: its native stacks could not be read"; return 1; }""", StringComparison.Ordinal);
+        Assert.True(raw.IndexOf("""if [ -n "$queue" ]; then""", StringComparison.Ordinal) is var gate and > 0 && gate < read);
+        Assert.Contains("stacks=(--stacks-json stacks.json)", raw, StringComparison.Ordinal);
+        var check = raw.IndexOf("""arm-check --pr-json snap.json --repo . "${stacks[@]}") || rc=$?""", StringComparison.Ordinal);
+        var layer = raw.IndexOf("""[ "$rc" -ne 3 ] || { echo "#$pr is a layer of a native stack: its top enqueues it"; return 0; }""", StringComparison.Ordinal);
+        Assert.True(read > 0 && read < check && check < layer && layer < raw.IndexOf("act \"$pr\" \"$id\"", StringComparison.Ordinal), "read, check, layer, act");
+    }
+
     // With the queue on, a refused enqueue or dequeue fails the step (the next run judges again); it never falls back to a merge.
     [Theory]
     [InlineData("CLEAN", "arm: yes", "on", "enqueue", "enqueue")]
@@ -490,14 +504,16 @@ public class AutoArmWorkflowTests
         Assert.False(succeeded);
     }
 
-    // Only pull requests into main are reached (the event's branch filter, the sweep's list), and arm-check refuses any
-    // other base (ArmCheckTests, Guard0): on that refusal the step calls nothing, so a stacked layer is never merged.
+    // Only pull requests into main trigger it (the event's branch filter); a sweep lists every base, but without the queue
+    // arm_one acts on main's only, and arm-check refuses any other base (ArmCheckTests, Guard0): on that refusal the step
+    // calls nothing, so a stacked layer is never merged.
     [Fact]
     public void With_the_merge_step_on_a_pull_request_not_into_main_is_never_merged()
     {
         var on = (YamlMappingNode)Load("auto-arm.yml")["on"];
         Assert.Equal(["main"], ((YamlSequenceNode)on["pull_request_target"]["branches"]).Children.Select(b => b.ToString()));
-        Assert.Contains("pullRequests(states: OPEN, baseRefName: \"main\", first: 50, after: $endCursor,", Raw, StringComparison.Ordinal);
+        Assert.Contains("pullRequests(states: OPEN, first: 50, after: $endCursor,", Raw, StringComparison.Ordinal);
+        Assert.Contains("elif [ \"$(jq -r .data.repository.pullRequest.baseRefName snap.json)\" != main ]; then\n              return 0", Raw.ReplaceLineEndings("\n"), StringComparison.Ordinal);
 
         var (calls, succeeded, output) = Act("on", "false", "CLEAN", "arm: no reason=base lane/layer-1 is not main");
 

@@ -14,7 +14,7 @@ public sealed class ArmCheckTests : IDisposable
     // The main generation merge-rule last judged against (its merge-rule-generation checkpoint), and the success tagged with it.
     const string Generation = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    (int Exit, string Output) Run(Action<JsonNode> change, Action<JsonNode>? checkpoint = null, string? freshnessRule = null, string? maxAgeHours = null)
+    (int Exit, string Output) Run(Action<JsonNode> change, Action<JsonNode>? checkpoint = null, string? freshnessRule = null, string? maxAgeHours = null, params string[] extra)
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
         Status(pr, "merge-rule")["targetUrl"] = "https://run/1?generation=" + Generation[..16];
@@ -35,7 +35,7 @@ public sealed class ArmCheckTests : IDisposable
         File.WriteAllText(path, new JsonObject { ["data"] = new JsonObject { ["repository"] = new JsonObject { ["pullRequest"] = pr, ["main"] = main } } }.ToJsonString());
         using var output = new StringWriter();
         string? Variable(string name) => name switch { "FRESHNESS_RULE" => freshnessRule, "FRESHNESS_MAX_AGE_HOURS" => maxAgeHours, _ => null };
-        return (ArmCheckCommand.Run(["--pr-json", path, "--repo", Root], output, Variable), output.ToString());
+        return (ArmCheckCommand.Run(["--pr-json", path, "--repo", Root, .. extra], output, Variable), output.ToString());
     }
 
     static JsonNode Status(JsonNode pr, string context) =>
@@ -137,6 +137,39 @@ public sealed class ArmCheckTests : IDisposable
         var result = Run(pr => { Tested(pr, 29.5); pr["baseRefName"] = "feature"; }, freshnessRule: "on");
         No("base feature is not main", result);
         Assert.DoesNotContain("stale", result.Output, StringComparison.Ordinal);
+    }
+
+    // #8282 slice 3: with main's merge queue on, auto-arm hands arm-check the pull request's stacks (members lowest first).
+    (int Exit, string Output) InStack(string stacks, string baseRef = "lane/layer-1")
+    {
+        var path = Path.Combine(directory, "stacks.json");
+        File.WriteAllText(path, stacks);
+        return Run(pr => pr["baseRefName"] = baseRef, extra: ["--stacks-json", path]);
+    }
+
+    static string Member(int number, string state, bool merged = false) =>
+        "{\"number\":" + number + ",\"state\":\"" + state + "\",\"merged_at\":" + (merged ? "\"2025-01-01T00:00:00Z\"" : "null") + ",\"head\":{\"sha\":\"x\",\"ref\":\"r" + number + "\"}}";
+
+    static string Stack(string baseRef, bool open, params string[] members) =>
+        "[{\"open\":" + (open ? "true" : "false") + ",\"base\":{\"ref\":\"" + baseRef + "\"},\"pull_requests\":[" + string.Join(",", members) + "]}]";
+
+    // A whole stack's top may be into its layer (merge-rule judged it with every layer); a layer is left to its top (exit 3,
+    // nothing done); a stack not whole, over 40 open layers, or unreadable refuses; outside a stack the base must be main.
+    [Fact]
+    public void With_the_queue_on_a_whole_stacks_top_arms_into_its_layer_and_a_layer_is_left_to_its_top()
+    {
+        Clear(InStack(Stack("main", true, Member(1, "closed", merged: true), Member(7000, "open"), Member(7001, "open"))));
+        Assert.Equal((3, "arm: layer top=7002"), (InStack(Stack("main", true, Member(7001, "open"), Member(7002, "open"))) is var r ? (r.Exit, r.Output.Trim()) : default));
+        No("base lane/layer-1 is not main", InStack("[]"));
+        No("base lane/layer-1 is not main", InStack(Stack("release", true, Member(7000, "open"), Member(7001, "open"))));
+        No("base lane/layer-1 is not main", InStack(Stack("main", false, Member(7000, "open"), Member(7001, "open"))));
+        Clear(InStack("[]", baseRef: "main"));
+        No("stack a layer of its native stack was closed without merging", InStack(Stack("main", true, Member(1, "closed"), Member(7000, "open"), Member(7001, "open"))));
+        No("stack a layer of its native stack was closed without merging", InStack(Stack("main", true, Member(7000, "open"), Member(7001, "open"), Member(7002, "closed")), baseRef: "main"));
+        No("stack its native stack has 41 open layers (at most 40 are judged)", InStack(Stack("main", true, Enumerable.Range(6961, 41).Select(n => Member(n, "open")).ToArray())));
+        No("stack unreadable (Json", InStack("{", baseRef: "main"));
+        No("draft", Run(pr => { pr["baseRefName"] = "lane/layer-1"; pr["isDraft"] = true; }, extra: ["--stacks-json", Path.Combine(directory, "stacks.json")]));
+        Assert.Equal(2, Run(_ => { }, extra: ["--stacks-json"]).Exit);
     }
 
     // base= is the newest commit of main at or before the run's creation, when the snapshot's history of main reaches that far.

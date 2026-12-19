@@ -186,20 +186,31 @@ jobs:
             else echo "::warning::#$pr not merged at $head: $err"; fi
           }
           arm_one() {
-            local pr=$1 out rc=0 id
+            local pr=$1 out rc=0 id queue stacks=()
             gh api graphql -F owner="$owner" -F name="$name" -F number="$pr" -F query=@quality/auto-arm-snapshot.graphql > snap.json || return 1
             if jq -e '[.data.repository.pullRequest.files.nodes[] | select(.changeType == "RENAMED" or .changeType == "COPIED")] | length > 0' snap.json > /dev/null; then
               gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$pr/files?per_page=100" --jq '.[] | select(.previous_filename) | {(.filename): .previous_filename}' | jq -s 'add // {}' > previous.json || return 1
               jq --slurpfile p previous.json '.data.repository.pullRequest.files.nodes |= map(if $p[0][.path] then . + {previousPath: $p[0][.path]} else . end)' snap.json > renamed.json && mv renamed.json snap.json || return 1
             fi
             id=$(jq -er .data.repository.pullRequest.id snap.json) || return 1
-            out=$(dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll arm-check --pr-json snap.json --repo .) || rc=$?
+            queue=$(jq -r 'if .data.repository.pullRequest.mergeQueueEntry != null then "queued" elif .data.repository.mergeQueue != null then "on" else "" end' snap.json)
+            # #8282 slice 3: with the queue on, GitHub enqueues a stack's top with every layer under it and ejects them together,
+            # so arm-check reads the pull request's stacks: a layer is left to its top (exit 3, nothing done: dequeuing it would
+            # eject the stack) and a top may be into its layer. Without the queue, only pull requests into main are acted on.
+            if [ -n "$queue" ]; then
+              gh api "repos/$GITHUB_REPOSITORY/stacks?pull_request=$pr" > stacks.json || { echo "::warning::#$pr not judged: its native stacks could not be read"; return 1; }
+              stacks=(--stacks-json stacks.json)
+            elif [ "$(jq -r .data.repository.pullRequest.baseRefName snap.json)" != main ]; then
+              return 0
+            fi
+            out=$(dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll arm-check --pr-json snap.json --repo . "${stacks[@]}") || rc=$?
             printf '#%s %s\n' "$pr" "$out"
+            [ "$rc" -ne 3 ] || { echo "#$pr is a layer of a native stack: its top enqueues it"; return 0; }
             act "$pr" "$id" "$(jq -r '.data.repository.pullRequest.autoMergeRequest != null' snap.json)" \
               "$(jq -r '.data.repository.pullRequest.mergeStateStatus' snap.json)" "$rc" "$out" "$(jq -r .data.repository.pullRequest.headRefOid snap.json)" \
               "$(jq -r '.data.repository.main.target.oid // empty' snap.json)" \
               "$(jq -r '.data.repository.main.target.status.context.description // empty' snap.json)" \
-              "$(jq -r 'if .data.repository.pullRequest.mergeQueueEntry != null then "queued" elif .data.repository.mergeQueue != null then "on" else "" end' snap.json)"
+              "$queue"
           }
           prs=""
           case "$EVENT" in
@@ -209,9 +220,10 @@ jobs:
           if [ -z "$prs" ]; then
             # Same-repository pull requests that could arm (merge-rule green, ready) or must be checked to disarm (armed): every
             # page, so a sweep reaches each open pull request (95 were open on Dec 15), and one whose own run was replaced too.
+            # Every base: merge-rule's success on a stack's top (into its layer) is how the queue's stacks are reached.
             # shellcheck disable=SC2016 # $owner, $name and $endCursor are GraphQL variables, not shell expansions
             prs=$(gh api graphql --paginate -F owner="$owner" -F name="$name" -f query='query($owner: String!, $name: String!, $endCursor: String) { repository(owner: $owner, name: $name) {
-              pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) { pageInfo { hasNextPage endCursor } nodes {
+              pullRequests(states: OPEN, first: 50, after: $endCursor, orderBy: {field: CREATED_AT, direction: ASC}) { pageInfo { hasNextPage endCursor } nodes {
                 number isDraft isCrossRepository autoMergeRequest { enabledAt }
                 commits(last: 1) { nodes { commit { status { context(name: "merge-rule") { state } } } } } } } } }' \
               --jq '.data.repository.pullRequests.nodes[] | select(.isCrossRepository | not)

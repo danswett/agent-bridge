@@ -40,11 +40,14 @@ sealed class AutoArmConfig
 static class ArmCheckCommand
 {
     internal const string Usage = """
-          arm-check --pr-json FILE --repo DIR
+          arm-check --pr-json FILE --repo DIR [--stacks-json FILE]
               Offline decision only: may this pull request be armed for squash auto-merge? Reads a
               GraphQL PR snapshot and DIR's quality/merge-rule.yml and ruleset-main.json. Prints
               "arm: yes head=<oid>" (exit 0) or one "arm: no reason=<code>" line per refusal
               (exit 1); 2 = usage or unreadable input. Never arms, merges or calls GitHub.
+              --stacks-json: GitHub's stacks answer for it (merge queue on). A layer under an open
+              top prints "arm: layer top=<n>" (exit 3); a top may have a layer as its base, since
+              merge-rule judges a top with every layer; a stack not whole is a refusal.
         """;
 
     // A new pull request's WHOLE cap; a fix round (a receipt on an earlier head) may reach the hard
@@ -60,18 +63,21 @@ static class ArmCheckCommand
     {
         variable ??= Environment.GetEnvironmentVariable;
         var options = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (var i = 0; i + 1 < args.Count && args[i] is "--pr-json" or "--repo"; i += 2)
+        for (var i = 0; i + 1 < args.Count && args[i] is "--pr-json" or "--repo" or "--stacks-json"; i += 2)
             options.TryAdd(args[i], args[i + 1]);
-        if (args.Count != 4 || options.Count != 2)
+        if (args.Count != 2 * options.Count || !options.ContainsKey("--pr-json") || !options.ContainsKey("--repo"))
         {
-            output.WriteLine("arm-check: usage: arm-check --pr-json FILE --repo DIR");
+            output.WriteLine("arm-check: usage: arm-check --pr-json FILE --repo DIR [--stacks-json FILE]");
             return 2;
         }
         MergeRuleConfig config;
         (string Context, long App)[] required;
         JsonDocument snapshot;
+        string? stacks = null;
         try
         {
+            if (options.TryGetValue("--stacks-json", out var stacksPath))
+                stacks = File.ReadAllText(stacksPath);
             config = MergeRuleConfig.Load(Path.Combine(options["--repo"], "quality", "merge-rule.yml"));
             using (var ruleset = JsonDocument.Parse(File.ReadAllText(Path.Combine(options["--repo"], "quality", "ruleset-main.json"))))
                 required = ruleset.RootElement.GetProperty("rules").EnumerateArray()
@@ -98,11 +104,35 @@ static class ArmCheckCommand
             }
             List<string> no;
             string head = "", warning = "";
-            try { no = Judge(config, required, root, CurrentGeneration(config, repository), out head, out warning); }
+            // #8282 slice 3: with main's merge queue on, GitHub enqueues a stack's top with every layer under it and ejects them
+            // together, so a layer is left to its top (never enqueued or dequeued alone) and a whole stack's top, which
+            // merge-rule judged with every layer, may be into its layer. A stack not whole, or unreadable, refuses.
+            MergeRuleCommand.StackRead? stack = null;
+            string? stackNo = null;
+            try
+            {
+                if (stacks is not null)
+                {
+                    using var read = JsonDocument.Parse(stacks);
+                    stack = MergeRuleCommand.ReadStack(config.Base, read.RootElement, root.GetProperty("number").GetInt32());
+                }
+            }
+            catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
+            {
+                stackNo = $"stack unreadable ({e.GetType().Name})";
+            }
+            stackNo ??= stack?.Error is { } error ? $"stack {error}" : null;
+            if (stackNo is null && stack?.Top is { } top && top != root.GetProperty("number").GetInt32())
+            {
+                output.WriteLine($"arm: layer top={top}");
+                return 3;
+            }
+            try { no = Judge(config, required, root, CurrentGeneration(config, repository), stackNo is null && stack?.Top is not null, out head, out warning); }
             catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
             {
                 no = [$"incomplete the snapshot lacks a field the decision needs ({e.GetType().Name})"];
             }
+            if (stackNo is not null) no.Add(stackNo);
             if (warning.Length > 0)
                 output.WriteLine($"warning: {warning}");
             // Freshness enforced (FRESHNESS_RULE=on; owner, Dec 17), as merge-rule judges it: a stale tested base never arms, and
@@ -187,7 +217,7 @@ static class ArmCheckCommand
         catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return "unknown"; }
     }
 
-    static List<string> Judge(MergeRuleConfig config, (string Context, long App)[] required, JsonElement json, string? generation, out string head, out string warning)
+    static List<string> Judge(MergeRuleConfig config, (string Context, long App)[] required, JsonElement json, string? generation, bool stackTop, out string head, out string warning)
     {
         var pr = MergeRuleCommand.ParseFacts(json, config);
         head = pr.HeadSha;
@@ -216,7 +246,7 @@ static class ArmCheckCommand
         if (pr.State != "OPEN") no.Add($"not-open state={pr.State}");
         if (pr.IsDraft) no.Add("draft");
         if (json.GetProperty("isCrossRepository").GetBoolean()) no.Add("fork");
-        if (pr.BaseRef != config.Base) no.Add($"base {pr.BaseRef} is not {config.Base}");
+        if (pr.BaseRef != config.Base && !stackTop) no.Add($"base {pr.BaseRef} is not {config.Base}");
         foreach (var (context, app) in required)
         {
             var verdict = pr.Statuses.Where(s => s.Context == MergeRule.StatusContext && s.Creator == config.StatusPoster)

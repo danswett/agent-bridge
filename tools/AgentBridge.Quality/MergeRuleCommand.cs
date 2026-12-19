@@ -2047,9 +2047,9 @@ static partial class MergeRuleCommand
     internal sealed record StackRead(int? Top, IReadOnlyList<(int Number, string Sha, string Ref)> Layers, string? Error);
 
     /// <summary>One stack of GitHub's stacks answer, if it is open and on the base: null otherwise. The chain is whole when every member under the lowest open one has merged and none above it is closed.</summary>
-    static StackRead? ReadStack(Session session, JsonElement stack)
+    static StackRead? ReadStack(string @base, JsonElement stack)
     {
-        if (!stack.GetProperty("open").GetBoolean() || stack.GetProperty("base").GetProperty("ref").GetString() != session.Config.Base)
+        if (!stack.GetProperty("open").GetBoolean() || stack.GetProperty("base").GetProperty("ref").GetString() != @base)
             return null;
         var members = stack.GetProperty("pull_requests").EnumerateArray().ToList();
         static bool Open(JsonElement m) => m.GetProperty("state").GetString() == "open";
@@ -2068,15 +2068,21 @@ static partial class MergeRuleCommand
         try
         {
             using var doc = session.Rest($"repos/{session.Slug}/stacks?pull_request={number}");
-            foreach (var stack in doc.RootElement.EnumerateArray())
-                if (ReadStack(session, stack) is { } read && read.Layers.Any(l => l.Number == number))
-                    return read;
-            return new(null, [], null);
+            return ReadStack(session.Config.Base, doc.RootElement, number);
         }
         catch (Exception e) when (IsReadFailure(e))
         {
             return new(null, [], $"couldn't read #{number}'s native stack: {e.Message}");
         }
+    }
+
+    /// <summary>The stack on the base that a pull request is open in, from GitHub's stacks answer; Top is null when it is in none. Also auto-arm's (arm-check).</summary>
+    internal static StackRead ReadStack(string @base, JsonElement stacks, int number)
+    {
+        foreach (var stack in stacks.EnumerateArray())
+            if (ReadStack(@base, stack) is { } read && read.Layers.Any(l => l.Number == number))
+                return read;
+        return new(null, [], null);
     }
 
     /// <summary>A pull request's stack as this evaluation first read it, every member remembered from the one read; null with the rule off.</summary>
