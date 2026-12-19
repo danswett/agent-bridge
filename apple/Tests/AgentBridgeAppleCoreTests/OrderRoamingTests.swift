@@ -12,17 +12,26 @@ private actor Relay: AccountRecords {
     private var held: CheckedContinuation<Void, Never>?
     private(set) var traffic = 0
     private(set) var puts = 0
+    private var getRefusal: String?
+    private var putRefusal: String?
+    private var timingOut = false
 
-    func recordGet(kind: String, id: String) async -> AccountRecordResult {
+    private struct Timeout: Error {}
+
+    func recordGet(kind: String, id: String) async throws -> AccountRecordResult {
         traffic += 1
         if holding, kind == "manifest" { await withCheckedContinuation { held = $0 } }
+        if timingOut { throw Timeout() }
+        if let getRefusal { return AccountRecordResult(error: getRefusal, version: 0, body: nil) }
         guard let row = rows[kind + "/" + id] else { return AccountRecordResult(error: "not-found", version: 0, body: nil) }
         return AccountRecordResult(error: nil, version: row.version, body: row.body)
     }
 
-    func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) -> AccountRecordResult {
+    func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) throws -> AccountRecordResult {
         traffic += 1
         puts += 1
+        if timingOut { throw Timeout() }
+        if let putRefusal { return AccountRecordResult(error: putRefusal, version: 0, body: nil) }
         let current = rows[kind + "/" + id]?.version ?? 0
         guard current == expectedVersion else {
             return AccountRecordResult(error: "conflict", version: current, body: nil)
@@ -42,6 +51,19 @@ private actor Relay: AccountRecords {
     /// A relay replaying an older body as the record's next version.
     func replace(_ body: Data) {
         rows["order/p1"] = ((rows["order/p1"]?.version ?? 0) + 1, body)
+    }
+
+    /// The relay's reply to every get, every put, or both; nil answers normally.
+    func refuse(gets: String?, puts: String?) {
+        (getRefusal, putRefusal) = (gets, puts)
+    }
+
+    func timeOut() {
+        timingOut = true
+    }
+
+    func stored() -> Int {
+        rows.count
     }
 
     func count(_ kind: String) -> Int {
@@ -309,4 +331,49 @@ private func peer(_ relay: Relay) async -> (order: SessionOrder, roam: OrderRoam
     await relay.replace(old)
     await again.connected(records: relay, relayAccount: account)
     #expect(again.state == .notFullySynced, "the floors outlived the restart")
+}
+
+@MainActor @Test func aRelayAskingForDeviceApprovalWaitsWritesNothingKeepsTheSwitchOnAndTheNextTickAsksAgain() async {
+    let relay = Relay(), keys = MemoryAccountKeyStore(), prefs = freshPrefs(), timers = Timers(), order = SessionOrder()
+    await relay.refuse(gets: "needs-device-approval", puts: "needs-device-approval")
+    let roam = device(order, keys: keys, prefs: prefs, timers: timers)
+    await roam.setEnabled(true)
+    await roam.connected(records: relay, relayAccount: account)
+    #expect(roam.state == .waiting && roam.line == "Waiting for another of your devices")
+    #expect(await relay.puts == 0, "never writes after the reply")
+    #expect(await relay.stored() == 0)
+    #expect(await keys.values.isEmpty)
+    #expect(roam.enabled && prefs.string(forKey: OrderRoaming.switchKey(account)) == "on")
+
+    let before = await relay.traffic
+    await roam.tick()
+    #expect(await relay.traffic > before, "the next pull asks again")
+    #expect(roam.state == .waiting)
+    await relay.refuse(gets: nil, puts: nil)
+    await roam.tick()
+    #expect(roam.state == .synced && roam.line == "")
+
+    // Approval on the order record's put is waiting as well, and the record stays as it was.
+    await relay.refuse(gets: nil, puts: "needs-device-approval")
+    let version = await relay.orderVersion()
+    #expect(order.place(key("c"), near: key("a")))
+    await timers.flush()
+    #expect(roam.state == .waiting && roam.enabled)
+    #expect(await relay.orderVersion() == version)
+}
+
+@MainActor @Test func anUnavailableOrTimedOutRelayIsNotFullySyncedAndTheSwitchStaysOn() async {
+    for timesOut in [false, true] {
+        let relay = Relay(), keys = MemoryAccountKeyStore(), prefs = freshPrefs()
+        if timesOut { await relay.timeOut() } else { await relay.refuse(gets: "unavailable", puts: "unavailable") }
+        let roam = device(SessionOrder(), keys: keys, prefs: prefs, timers: Timers())
+        await roam.setEnabled(true)
+        await roam.connected(records: relay, relayAccount: account)
+        #expect(roam.state == .unavailable && roam.line == "Not fully synced")
+        #expect(roam.enabled && prefs.string(forKey: OrderRoaming.switchKey(account)) == "on")
+        #expect(await keys.values.isEmpty)
+        let before = await relay.traffic
+        await roam.tick()
+        #expect(await relay.traffic > before, "the next pull tries again")
+    }
 }
