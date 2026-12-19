@@ -150,6 +150,14 @@ public sealed class KeeperRegisterOpTests : IDisposable
         var ack = JsonSerializer.SerializeToElement(await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce)));
         Assert.Equal(("registered", "acct", @"C:\store", @"C:\tools\copilot.exe"), (ack.GetProperty("result").GetString(),
             ack.GetProperty("account").GetString(), ack.GetProperty("store").GetString(), ack.GetProperty("copilot").GetString()));
+        // Without a claude the ack is the one it always was.
+        Assert.Equal(["result", "account", "store", "copilot"], ack.EnumerateObject().Select(p => p.Name));
+
+        // CK R2: and a claude only on a host that serves Claude keepers, read back by one as the executable it runs.
+        var claude = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details with { Claude = @"C:\tools\claude.exe" });
+        var named = JsonSerializer.SerializeToElement(await claude.HandleAsync(new Chan(), Body(request, nonce)));
+        Assert.Equal(["result", "account", "store", "copilot", "claude"], named.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(@"C:\tools\claude.exe", KeeperCommand.ReadAck(named).Host!.Claude);
     }
 
     // #7424 (#7313 P3): a keeper from before the version field (a request and a nonce only) is another version, refused as one.
@@ -381,7 +389,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
     [InlineData("""{"agents":{"headless":{"copilot":"true"}}}""")]
     [InlineData("""{"agents":{"headless":{"copilot":1}}}""")]
     [InlineData("""{"agents":{"headless":true}}""")]
-    [InlineData("""{"agents":{"headless":{"copilot":true,"claude":true}}}""")]
+    [InlineData("""{"agents":{"headless":{"copilot":true,"gemini":true}}}""")]
     public void A_malformed_headless_setting_is_a_problem_never_on(string config)
     {
         Directory.CreateDirectory(root);

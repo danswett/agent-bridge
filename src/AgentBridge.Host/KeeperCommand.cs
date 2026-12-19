@@ -1,7 +1,9 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Threading.Channels;
+using AgentBridge.Inbox.Adapters.Claude;
 using AgentBridge.Inbox.Adapters.Copilot;
+using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Keeper;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
@@ -61,10 +63,12 @@ public static class KeeperCommand
         KeeperHostDetails? host = null;
         AcpRuntime? runtime = null;
         Task? linking = null;
+        // A Claude session is named by its keeper, on Claude's command line, before Claude starts (ClaudePermissions.Arguments).
+        var claudeSession = Guid.NewGuid().ToString("D");
         try
         {
             return await KeeperMain.RunAsync(launch, Environment.ProcessId.ToString(CultureInfo.InvariantCulture), Job.EnterSelf,
-                a => AcpRuntime.Copilot(host!.Copilot, a.WorkingDirectory, a.Model),
+                a => Runtime(a, host!, claudeSession),
                 async (request, nonce, _, ct) =>
                 {
                     (host, var refused) = ReadAck(await link.Current.CallAsync(KeeperRegisterOp.Op, Registration(), ct: ct));
@@ -74,33 +78,52 @@ public static class KeeperCommand
                 {
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
-                    var acp = new AcpClient(runtime);
-                    // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
-                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
-                    var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine);
+                    IInboxAdapter adapter;
+                    Func<string?> sessionId, resumeFailure = () => null;
+                    KeeperQuestionReports? forms = null;
+                    Func<KeeperTurn?>? turns = null;
+                    if (launch.Agent == KeeperArguments.Claude)
+                    {
+                        // CK R1: `claude -p` over stream-json, under the session id this keeper chose. Its questions are not reported to
+                        // the host yet and it has no turn report or watch: a permission it asks waits for a person, unseen, until those
+                        // land (R3, R5), and no launch path starts a Claude keeper before then (R6).
+                        var claude = ClaudeAdapter(claudeSession, runtime);
+                        (adapter, sessionId) = (claude, () => claude.SessionId);
+                    }
+                    else
+                    {
+                        // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
+                        var copilot = new CopilotAcpAdapter(new AcpClient(runtime), launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
+                        (adapter, sessionId, resumeFailure) = (copilot, () => copilot.SessionId, () => copilot.ResumeFailure);
+                        forms = new KeeperQuestionReports(launch.RequestId, sessionId, copilot.RuntimeEpoch, () => link.Current, error.WriteLine);
+                        // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
+                        _ = KeeperWatch.RunAsync(() => copilot.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
+                        turns = () => copilot.TurnReport;
+                    }
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
                     _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token);
-                    _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token);
-                    // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
-                    _ = KeeperWatch.RunAsync(() => adapter.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
-                    // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1).
-                    _ = KeeperTurnReport.RunAsync(() => adapter.TurnReport, () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
-                        async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, Turn(t), ct: c), "reported"),
-                        () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
-                    var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
+                    if (forms is not null) { _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token); }
+                    // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1). Copilot only, like the watch.
+                    if (turns is not null)
+                    {
+                        _ = KeeperTurnReport.RunAsync(turns, () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
+                            async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, Turn(t), ct: c), "reported"),
+                            () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
+                    }
+                    var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, sessionId, runtime.Exited,
                         // Each connection the session is named on (reconnects too) is told the forms still open.
                         (session, c) => link.NameAsync(async (over, c2) =>
                         {
                             if (Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed") is { } refused) { return refused; }
-                            await forms.ReportAllAsync(over, c2);
+                            if (forms is not null) { await forms.ReportAllAsync(over, c2); }
                             return null;
                         }, c),
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
-                    if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
+                    if (code != KeeperServe.NoSession || resumeFailure() is not { } why) { return code; }
                     error.WriteLine($"{KeeperServe.ResumeFailedCode} keeper: session {launch.Resume} was not loaded: {why}");
                     return KeeperServe.ResumeFailed;
                 });
@@ -123,14 +146,32 @@ public static class KeeperCommand
         }
     }
 
-    // The registration's answer: the host's details on registered, otherwise the refusal reason (null details).
+    // The Claude adapter for a launch, under the session id its command line names. The model and the permissions are on that line.
+    internal static ClaudeStreamJsonAdapter ClaudeAdapter(string session, AgentBridge.Inbox.Adapters.Copilot.IAcpLines lines) =>
+        new(new ClaudeClient(lines), session) { NegotiateWithin = NegotiateWithin };
+
+    // The runtime this launch runs, from what the host's ack named. A Claude launch on a host that named no claude starts nothing.
+    // claudeSession: the id a Claude keeper chose for its session (--session-id); the adapter is built under the same one.
+    internal const string NoClaude = "keeper:host-named-no-claude";
+    internal static System.Diagnostics.ProcessStartInfo Runtime(KeeperArguments launch, KeeperHostDetails host, string? claudeSession = null) =>
+        launch.Agent == KeeperArguments.Claude
+            ? host.Claude is { } claude
+                ? AcpRuntime.Claude(claude, launch.WorkingDirectory, claudeSession ?? throw new ArgumentNullException(nameof(claudeSession)), launch.Model)
+                : throw new InvalidOperationException(NoClaude)
+            : AcpRuntime.Copilot(host.Copilot, launch.WorkingDirectory, launch.Model);
+
+    // The registration's answer: the host's details on registered, otherwise the refusal reason (null details). The claude path is
+    // there only on a host that serves Claude keepers; one that is there and is not a full path to an executable a keeper can start
+    // (a script shim) is a bad ack, never ignored. Whether a Claude keeper's claude was named is Runtime's to say (NoClaude).
     internal static (KeeperHostDetails? Host, string? Refused) ReadAck(JsonElement reply)
     {
         if (Refusal(reply, "registered") is { } refused) { return (null, refused); }
-        return Text(reply, "account") is { Length: > 0 } account
+        string? claude = !reply.TryGetProperty("claude", out var named) ? null
+            : named.ValueKind == JsonValueKind.String && named.GetString() is { Length: > 0 } path && ClaudePermissions.Executable(path) ? path : "";
+        return claude != "" && Text(reply, "account") is { Length: > 0 } account
             && Text(reply, "store") is { Length: > 0 } store && Path.IsPathFullyQualified(store)
             && Text(reply, "copilot") is { Length: > 0 } copilot && Path.IsPathFullyQualified(copilot)
-            ? (new KeeperHostDetails(account, store, copilot), null) : (null, "bad-ack");
+            ? (new KeeperHostDetails(account, store, copilot, claude), null) : (null, "bad-ack");
     }
 
     // Null only when the host answered the op's own success; a refusal's reason; "bad-ack" for anything else, never read as success.
@@ -145,7 +186,7 @@ public static class KeeperCommand
     static string? Text(JsonElement reply, string name) =>
         reply.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error)
+    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, IInboxAdapter adapter, TextWriter error)
     {
         var store = InboxStore.Open(host.Store, host.Account, () => DateTimeOffset.UtcNow);
         var drain = KeeperDrain.TryOpen(Path.Combine(host.Store, "drain-locks"), store, host.Account, session, adapter, () => DateTimeOffset.UtcNow);
