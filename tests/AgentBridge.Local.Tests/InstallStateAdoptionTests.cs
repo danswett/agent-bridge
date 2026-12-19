@@ -113,6 +113,27 @@ public sealed class InstallStateAdoptionTests : IDisposable
     }
 
     [Fact]
+    public void Adoption_never_goes_back_a_release_from_a_pointer_left_behind()
+    {
+        Folder(V1);
+        Folder(V2);
+        Folder(V3);
+        Pointer(V2, V1, generation: 7);
+        // A host proved to be serving from a newer verified folder: that is current, and the pointer's is previous.
+        Assert.Equal(new InstallState(V3, V2, null, 7, []), InstallStateFile.Adopt(root, V3.Folder, runningServes: true, out _));
+        // Running is not serving, an older folder is not newer, and an unverified one is not adopted: the pointer wins.
+        var pointed = new InstallState(V2, V1, null, 7, []);
+        Assert.Equal(pointed, InstallStateFile.Adopt(root, V3.Folder, runningServes: false, out _));
+        Assert.Equal(pointed, InstallStateFile.Adopt(root, V3.Folder));
+        Assert.Equal(pointed, InstallStateFile.Adopt(root, V1.Folder, runningServes: true, out _));
+        System.IO.File.Delete(Full(V3) + ".verified.json");
+        Assert.Equal(pointed, InstallStateFile.Adopt(root, V3.Folder, runningServes: true, out _));
+        Assert.Equal(pointed, InstallStateFile.PointerNames(root));
+        System.IO.File.WriteAllText(File("active-slot.json"), "[1, 2");
+        Assert.Null(InstallStateFile.PointerNames(root));
+    }
+
+    [Fact]
     public void More_folders_than_are_looked_at_never_costs_the_running_one_or_the_newest()
     {
         // 300 folders; the one a host runs from and the newest both come last by name.

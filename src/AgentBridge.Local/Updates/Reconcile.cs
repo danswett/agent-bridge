@@ -17,8 +17,10 @@ public sealed record HostSeen(string Profile, int Pid, long Started, string? Ver
 // Profiles are those whose host is meant to be running: one a person stopped is not listed, and stays stopped.
 // Adoptable is InstallStateFile.Adopt's answer, used only when the record cannot be. Offered is the newest release this
 // machine is offered, null while that is not known (offline is not a reason to do nothing else).
+// Pointer is what active-slot.json names (InstallStateFile.PointerNames), PointerLooked whether it was looked at.
 public sealed record Observed(StateRead Read, InstallState? State, InstallState? Adoptable, IReadOnlyList<FolderSeen> Folders,
-    IReadOnlyList<string> Profiles, IReadOnlyList<HostSeen> Hosts, VersionRef? Offered, DateTimeOffset Now);
+    IReadOnlyList<string> Profiles, IReadOnlyList<HostSeen> Hosts, VersionRef? Offered, DateTimeOffset Now,
+    InstallState? Pointer = null, bool PointerLooked = false);
 
 public abstract record Step
 {
@@ -32,13 +34,28 @@ public abstract record Step
     public sealed record ReturnToPrevious(string Why) : Step;
     // Start a host with no trial, when the version is the only one there is to run.
     public sealed record StartHost(string Profile, VersionRef Version) : Step;
+    // Make active-slot.json name this version as current, through the pointer's own writer (SlotPointer.Publish, which
+    // keeps what it named as previous). In one direction only: the pointer follows the record.
+    public sealed record MovePointer(VersionRef Current) : Step;
     // Everything seen is as it should be, or the one thing that is not is said, with when it changes by itself.
     public sealed record Nothing(string Why, DateTimeOffset? LookAgainAt = null) : Step;
 }
 
 public static class Reconcile
 {
+    // The root launchers already on machines, and the host's look for its own app (SlotLayout.ActiveEntry), read only
+    // active-slot.json. Left where it was, it names the record's previous after one switch and a folder the record no
+    // longer names after two, and a damaged record would be rebuilt from it a release back. So a pointer that does not
+    // name the record's current is moved, once nothing else is to be done: it is never what a host that is down or a
+    // switch waits behind, and a pointer that cannot be written holds nothing else up.
     public static Step Next(Observed seen)
+    {
+        var step = Plan(seen);
+        return step is Step.Nothing && seen is { Read: StateRead.Ok, State: { } state, PointerLooked: true }
+            && !SameFolder(seen.Pointer?.Current.Folder, state.Current.Folder) ? new Step.MovePointer(state.Current) : step;
+    }
+
+    static Step Plan(Observed seen)
     {
         if (seen.Read != StateRead.Ok || seen.State is not { } state)
         {

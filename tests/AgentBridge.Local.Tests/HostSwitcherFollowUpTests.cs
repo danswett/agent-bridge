@@ -84,4 +84,32 @@ public sealed class HostSwitcherFollowUpTests
         Assert.Equal(Old, Assert.Single(machine.AliveNow).Version);
         Assert.Equal((N, Old, (VersionRef?)null, 1), (machine.Record.Current, machine.Record.Previous, machine.Record.Pending, machine.Record.FailedProofsOf("0.1.4", machine.Time.GetUtcNow())));
     }
+
+    [Fact]
+    public void The_commit_moves_the_pointer_after_the_record_and_a_crash_between_them_is_repaired_on_the_next_look()
+    {
+        machine.PointerFollows = true;
+        machine.Pointer = N;
+        Assert.Equal("updated to 0.1.5", Switch(machine.Run(P, N)).Said);
+        Assert.Equal(["write", "ask 100", "end 100", "start 0.1.5", "proof 0.1.5", "write", "pointer"], machine.Effects);
+        Assert.Equal((X, X), (machine.Record.Current, machine.Pointer));
+        Assert.Equal(new Step.Nothing("up to date (0.1.5)"), Reconcile.Next(machine.Seen(P, X, N, X)));
+
+        // The power goes between the two writes: the record says 0.1.6, the pointer still 0.1.5.
+        machine.CrashAfter = "write:4";
+        machine.Pump(machine.Switcher().RunAsync(P, machine.Record, Y, Assert.Single(machine.AliveNow).Seen));
+        machine.PowerBackOn();
+        Assert.Equal((Y, X), (machine.Record.Current, machine.Pointer));
+        Assert.Equal(new Step.MovePointer(Y), Reconcile.Next(machine.Seen(P, Y, N, X, Y)));
+    }
+
+    [Fact]
+    public void A_pointer_that_cannot_be_moved_is_said_and_does_not_undo_the_switch()
+    {
+        (machine.PointerFollows, machine.PointerCannotMove, machine.Pointer) = (true, true, N);
+        var outcome = Switch(machine.Run(P, N));
+        Assert.Equal((SwitchResult.Switched, X), (outcome.Result, machine.Record.Current));
+        Assert.Equal("updated to 0.1.5; active-slot.json could not be moved yet, and the next look moves it", outcome.Said);
+        Assert.Equal(new Step.MovePointer(X), Reconcile.Next(machine.Seen(P, X, N, X)));
+    }
 }
