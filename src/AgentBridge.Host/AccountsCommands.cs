@@ -58,7 +58,7 @@ public static class AccountsCommands
                             error.WriteLine($"{broken}; fix it first. Nothing was imported.");
                             return 1;
                         }
-                        var code = await Save(path, vault!, args[2], "copilot", settings.Launch.CopilotAccount, "imported from " + LegacyVariable, value, args.Contains("--use"), check, output, error);
+                        var code = await Save(path, vault!, args[2], "copilot", settings.Launch.CopilotAccount, "imported from " + LegacyVariable, value, args.Contains("--use"), check, output, error, pinned: true);
                         if (code == 0) { output.WriteLine($"{LegacyVariable} in your user environment is unchanged; remove it yourself once launches use the saved token."); }
                         return code;
                     }
@@ -141,7 +141,8 @@ public static class AccountsCommands
     }
 
     static async Task<int> Save(string path, ICredentialVault vault, string name, string agent, string? expectedLogin, string? note, string value, bool use,
-        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error)
+        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error,
+        bool pinned = false)
     {
         if (!CopilotCredentials.LooksLikeToken(value)) { error.WriteLine($"That is not a token ({value.Length} characters, or a space or control character in it); nothing changed."); return 1; }
         // The same identity check a launch makes, so a token for the wrong account is never saved.
@@ -151,6 +152,18 @@ public static class AccountsCommands
         using (HostConfigFile.Lock(Path.GetDirectoryName(path)!))
         {
             var root = ConfigCommands.Read(path);
+            // pinned: expectedLogin is launch.copilotAccount, read before GitHub was asked. Saved with the token it overrides
+            // copilotAccount, so a pin another writer changed meanwhile stops the import rather than being saved over.
+            if (pinned)
+            {
+                var (now, problem) = HostSettings.Parse(root.ToJsonString(), path);
+                if ((problem ?? now.LaunchProblems.FirstOrDefault()) is { } broken) { error.WriteLine($"{broken}; fix it first. Nothing was imported."); return 1; }
+                if (!string.Equals(now.Launch.CopilotAccount, expectedLogin, StringComparison.OrdinalIgnoreCase))
+                {
+                    error.WriteLine($"launch.copilotAccount changed while the token was checked (from {expectedLogin ?? "none"} to {now.Launch.CopilotAccount ?? "none"}); nothing changed. Run it again.");
+                    return 1;
+                }
+            }
             var launch = ConfigCommands.Object(root, "launch");
             var tokens = launch["tokens"] as JsonArray ?? new JsonArray();
             launch["tokens"] = tokens;

@@ -1008,7 +1008,8 @@ treat it as the same credential. `use <agent> login|default|<name>` picks the so
 set launch.agents.<id>.account` does the same with JSON). `remove` refuses a token an agent still uses. `list` shows
 names, which are saved, and each agent's source; when `COPILOT_GITHUB_TOKEN` is set in your user environment and
 Copilot still reads it, `list` offers `import-env`, which saves that value as a named token (checked against
-`launch.copilotAccount`, and refused while config.json or its `launch` section has a problem) and, with `--use`, makes Copilot launch with it. The variable itself is left as it is.
+`launch.copilotAccount`, and refused while config.json or its `launch` section has a problem, or if
+`copilotAccount` changes while the token is checked) and, with `--use`, makes Copilot launch with it. The variable itself is left as it is.
 Restart serve to apply a change.
 
 ## Approving a workspace at the machine
