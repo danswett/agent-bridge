@@ -48,6 +48,20 @@ public sealed class LiteAgentSendTests : IDisposable
         if (kind == LiteKind.Delivered) { Assert.Equal(Started, at.GetDateTimeOffset()); }
     }
 
+    // #8536: the receipt carries the receiver's doorbell-off code on an accepted send only, never on a refusal.
+    [Theory]
+    [InlineData(LiteKind.Delivered, true)]
+    [InlineData(LiteKind.Queued, true)]
+    [InlineData(LiteKind.Refused, false)]
+    [InlineData(LiteKind.Undeliverable, false)]
+    public async Task Only_an_accepted_sender_outcome_carries_its_doorbell_code_in_the_pipe_reply(LiteKind kind, bool carried)
+    {
+        sender.Next = sender.Next with { Kind = kind, Doorbell = LiteDoorbell.Unread };
+        var json = JsonSerializer.SerializeToElement(await Send(hello, Body), ProtocolJson.Options);
+        Assert.Equal(carried, json.TryGetProperty("doorbell", out var code));
+        if (carried) { Assert.Equal(LiteDoorbell.Unread, code.GetString()); }
+    }
+
     // e-s (inbox-contract §7.2): only a send held pending host-updating carries its retryAfter onto the pipe.
     [Theory]
     [InlineData(LiteKind.Pending)]

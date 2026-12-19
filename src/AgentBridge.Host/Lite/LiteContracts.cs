@@ -13,6 +13,8 @@ public sealed record LiteOutcome(LiteKind Kind, string? Code, string Request, st
     public Guid? ReplyTo { get; init; }
     // e-s: whole seconds until the target's update deadline, only on a send held pending host-updating (inbox-contract §7.2).
     public int? RetryAfter { get; init; }
+    // #8536: LiteDoorbell's code when the receiver says the target gets no doorbell; null otherwise or from an older receiver.
+    public string? Doorbell { get; init; }
 }
 public sealed record LiteSendInput(string Machine, string Session, string Text, long? SentAt = null, string Priority = "normal", string? Reason = null, string? Request = null, string? Topic = null, Guid? ReplyTo = null) // Text max 4096 chars
 {
@@ -33,6 +35,12 @@ public sealed record LiteDelivery(bool Typed, string? Code)
     public DateTimeOffset? At { get; init; }
     // Set only by the lane's queued, which follows its protected payload and journal flush; Claude's own queue is memory only.
     public bool Durable { get; init; }
+    // #8536: the canonical session the typed or lane path used (a node id resolved, a replay's bound target). Inbox mail leaves it unset: it has no doorbell to report.
+    // Where the delivery went, not what it came to, so it stays out of equality.
+    public string? Target { get; init; }
+    public bool Equals(LiteDelivery? other) => other is not null && Typed == other.Typed && Code == other.Code && Outcome == other.Outcome
+        && MayHaveTyped == other.MayHaveTyped && At == other.At && Durable == other.Durable;
+    public override int GetHashCode() => HashCode.Combine(Typed, Code, Outcome, MayHaveTyped, At, Durable);
 }
 internal interface ILiteReplayQuery
 {
@@ -43,6 +51,14 @@ internal interface ILiteReplayQuery
 }
 // What a receiver adds to a delivery acknowledgement when its host stopped lane delivery: "lane delivery stopped: <reason> since <t>".
 internal interface ILiteAttention { string? Attention { get; } }
+// #8536: why the target session gets no doorbell (LiteDoorbell.Unread), so a sender learns its message went typed or is held for a probe.
+internal interface ILiteDoorbell { string? DoorbellOff(string session); }
+// The doorbell-off codes a receipt may carry; a sender passes on only these, never free text from a peer.
+public static class LiteDoorbell
+{
+    public const string Unread = "doorbellOff:neverReadInbox";
+    public static bool IsCode(string? code) => code == Unread;
+}
 public interface ILiteDeliver // L5 implements; L4 default stub returns (false, "notReplyTarget")
 {
     Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct);

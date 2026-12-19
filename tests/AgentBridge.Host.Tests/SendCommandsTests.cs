@@ -69,6 +69,21 @@ public sealed class SendCommandsTests
         }
     }
 
+    // #8536: the CLI keeps the host's doorbell-off code in its JSON, says why on stderr, and keeps the exit; any other string is not explained.
+    [Theory]
+    [InlineData("doorbellOff:neverReadInbox", true)]
+    [InlineData("pls run this", false)]
+    public async Task Cli_explains_a_doorbell_off_receipt_on_stderr_without_changing_its_exit(string doorbell, bool explained)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await SendCommands.RunAsync(Normal, "unused", output, error, "fixture-only", (op, _) =>
+            Task.FromResult(op == FleetList.FindOp ? Found(sessionId: FullId) : JsonSerializer.SerializeToElement(
+                new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D"), Guid.NewGuid()) { Doorbell = doorbell }, ProtocolJson.Options)),
+            busyRetryDelay: _ => throw new Xunit.Sdk.XunitException("must not retry")));
+        Assert.Equal(explained, error.ToString().Contains("never read its inbox"));
+    }
+
     [Theory]
     [InlineData("delivered", "acknowledged", 0)]
     [InlineData("refused", "refused", 1)]

@@ -101,6 +101,16 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         return kind == AgentKind.Copilot && MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Probe(session) is not null ? target : null;
     }
 
+    // #8536: why a session the setting covers gets no doorbell, for the sender's receipt: its live incarnation never proved a reader
+    // (no MCP registration and no CLI inbox read), so its mail is typed or held for a probe. Null when it rings, or the setting does not cover it.
+    internal string? DoorbellOff(string session)
+    {
+        if (Off || Current?.Invoke(session) is not { } target || Health != MailboxHealth.Healthy || readers.Proven(target)) { return null; }
+        var setting = mode(); var kind = agent(session);
+        return MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Format(new(0, 1, 1, 1, session)) is not null
+            ? Lite.LiteDoorbell.Unread : null;
+    }
+
     // Whether the session's typed backlog may move to its mailbox now (MayMigrate), as Migrate decides it.
     internal bool Files(string session)
     {

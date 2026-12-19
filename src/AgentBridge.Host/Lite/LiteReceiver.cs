@@ -24,6 +24,9 @@ public sealed record LiteAck(
 {
     [JsonPropertyName("dataSha256"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? DataSha256 { get; init; }
+    // Optional (#8536): LiteDoorbell's code when the target session gets no doorbell. Older senders ignore it.
+    [JsonPropertyName("doorbell"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Doorbell { get; init; }
 }
 
 // What the receiver needs to know about the channel a request came in on (read from the SecureChannel and the relay).
@@ -157,11 +160,15 @@ public sealed class LiteReceiver(ILiteMode mode, ILiteDeliver deliver, TimeProvi
         // otherwise busy retries lock a pair out with rate (#1117). Pending, queued, unconfirmed and a thrown delivery may have typed, so they stay spent.
         if (!replay && !result.Typed && !result.MayHaveTyped && result.Code is not null && result.Outcome is null or LiteKind.Refused) { Rates.Refund(channel.PeerId, body.Principal.SenderId + ">" + body.Target.Session, rateToken); }
         var attention = (deliver as ILiteAttention)?.Attention;
+        // #8536: a message that went typed or was held, to a session this host's setting covers but whose reader never proved itself, says so.
+        // Asked of the canonical session the deliverer used (a node id resolved, a replay's bound target); inbox mail names none, so has no doorbell.
+        string? doorbell = null;
+        try { doorbell = result.Target is { Length: > 0 } used ? (deliver as ILiteDoorbell)?.DoorbellOff(used) : null; } catch (Exception) { }
         if (!result.Typed && result.Outcome is LiteKind.Pending or LiteKind.Queued or LiteKind.Unconfirmed)
         { return Done(key, generation, new LiteAck(result.Outcome.Value.ToString().ToLowerInvariant(), result.Code, body.Request, mode.KillEpoch, attention, ReplyTo: replyTo,
-            Durable: result is { Outcome: LiteKind.Queued, Durable: true } ? true : null)); }
+            Durable: result is { Outcome: LiteKind.Queued, Durable: true } ? true : null) { Doorbell = doorbell }); }
         var ack = (result.Typed && result.Outcome is null or LiteKind.Delivered
-            ? new LiteAck("delivered", null, body.Request, mode.KillEpoch, At: result.At?.ToUniversalTime(), ReplyTo: replyTo)
+            ? new LiteAck("delivered", null, body.Request, mode.KillEpoch, At: result.At?.ToUniversalTime(), ReplyTo: replyTo) { Doorbell = doorbell }
             : Refuse(result.Code ?? DeliveryFailed, body.Request, LiteRefusalCause.Delivery)) with { Attention = attention };
         // A refused reoffer says nothing about the first attempt; only a lane outcome can advance its receipt.
         if (!replay && (result.MayHaveTyped || query is not null && result.Outcome is null) && ack.Status == "refused") { Replays.Record(key, generation, "unconfirmed", ack.Code); return ack; }
