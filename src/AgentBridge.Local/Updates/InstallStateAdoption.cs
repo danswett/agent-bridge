@@ -22,11 +22,12 @@ public static partial class InstallStateFile
     // `why` says what was left out of the answer or why there is none; null when nothing is to be said.
     public static InstallState? Adopt(string root, string? runningFolder, out string? why) => Adopt(root, runningFolder, false, out why);
 
-    // Adoption never goes back a release: `runningServes` says the host seen in `runningFolder` has proved it is serving
-    // (it answers on its pipe). When that folder is verified and newer than the pointer's current, it is current and
-    // the pointer's is previous. The pointer is moved only by a committed switch, so one a crash or an old writer
-    // left behind would otherwise put a machine that had already moved on back a release, on every profile, and lose
-    // the failed-proof counts. Without that proof the pointer wins.
+    // Adoption never goes back a release. The pointer is moved only by a committed switch, so one a crash or an old
+    // writer left behind would otherwise put a machine that had already moved on back a release, on every profile, and
+    // lose the failed-proof counts. `runningServes` says the host seen in `runningFolder` has proved it is serving (it
+    // answers on its pipe): when that folder is verified and newer than the pointer's current, it is current and the
+    // pointer's is previous. Without that proof the pointer's current stays current, and the newest verified folder
+    // above it is pending, never dropped: nothing proves it ran, and the switch to it is a trial like any other.
     public static InstallState? Adopt(string root, string? runningFolder, bool runningServes, out string? why)
     {
         why = null;
@@ -35,10 +36,14 @@ public static partial class InstallStateFile
             if (SlotsLinked(root)) { why = SlotsAreLinked; return null; }
             if (Pointer(root) is { } pointed)
             {
-                return runningServes && runningFolder is not null
-                    && VerifiedFolders(root, runningFolder, out _).FirstOrDefault(f => SameFolder(root, f.Folder, runningFolder)) is { } proven
+                var verified = VerifiedFolders(root, runningFolder, out why);
+                var adopted = runningServes && runningFolder is not null
+                    && verified.FirstOrDefault(f => SameFolder(root, f.Folder, runningFolder)) is { } proven
                     && VersionRef.Order(proven.Version, pointed.Current.Version) > 0
-                    ? pointed with { Current = proven, Previous = pointed.Current } : pointed;
+                    ? pointed with { Current = proven, Previous = pointed.Current }
+                    : pointed;
+                var newer = verified.LastOrDefault(f => VersionRef.Order(f.Version, adopted.Current.Version) > 0);
+                return adopted with { Pending = newer };
             }
             var folders = VerifiedFolders(root, runningFolder, out why);
             if (folders.Count == 0) { return null; }
