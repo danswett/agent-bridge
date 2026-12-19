@@ -29,13 +29,14 @@ public sealed class MainLaneYieldTests
     static string NotesPath(long id) => $"{Repo}/check-runs/{id * 10}/annotations?per_page=100";
     static string ComparePath(char from, char to) => $"{Repo}/compare/{C(from)}...{C(to)}";
 
-    static (int Code, string Log, List<string> Cancelled) Yield(string runs, Dictionary<string, string> reads, string? lanes = "3", params string[] args)
+    static (int Code, string Log, List<string> Cancelled) Yield(string runs, Dictionary<string, string> reads, string? lanes = "3", string? runsLater = null, params string[] args)
     {
         var cancelled = new List<string>();
+        var listed = 0;
         string Gh(IReadOnlyList<string> a)
         {
             if (a is ["api", "-X", "POST", var path]) { cancelled.Add(path); return ""; }
-            if (a[1].Contains("/workflows/", StringComparison.Ordinal)) return runs;
+            if (a[1].Contains("/workflows/", StringComparison.Ordinal)) return listed++ == 0 ? runs : runsLater ?? runs;
             return reads.TryGetValue(a[1], out var json) ? json : throw new InvalidOperationException($"gh api {a[1]} failed (1).");
         }
         var env = new Dictionary<string, string?> { ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["AB_CI_MAIN_LANES"] = lanes };
@@ -119,13 +120,44 @@ public sealed class MainLaneYieldTests
     [Fact]
     public void A_dry_run_or_a_run_that_finished_meanwhile_cancels_nothing()
     {
-        var (code, log, cancelled) = Yield(Jammed, Stuck(), "3", "--dry-run");
+        var (code, log, cancelled) = Yield(Jammed, Stuck(), "3", null, "--dry-run");
         Assert.Equal(0, code);
         Assert.Empty(cancelled);
         Assert.Contains("Would cancel run 200", log, StringComparison.Ordinal);
         var reads = Stuck();
         reads[$"{Repo}/actions/runs/200"] = Run("completed");
         Assert.Empty(Yield(Jammed, reads).Cancelled);
+    }
+
+    // ir-2: a hosted job that gates nothing (relay-image-sarif) can still wait while the run's release path runs or has run.
+    [Theory]
+    [InlineData("publish-gate", "in_progress", null, false)]
+    [InlineData("publish-gate", "completed", "success", false)]
+    [InlineData("sign", "waiting", null, false)]
+    [InlineData("publish", "in_progress", null, false)]
+    [InlineData("attest", "completed", "success", false)]
+    [InlineData("publish-gate", "completed", "skipped", true)]
+    public void A_run_whose_release_path_started_keeps_its_lane(string job, string status, string? conclusion, bool cancels)
+    {
+        var reads = Stuck();
+        var jobs = System.Text.Json.Nodes.JsonNode.Parse(Jobs(200, "completed", ("relay-image-sarif", "queued", "ubuntu-latest", 31)))!;
+        jobs["jobs"]!.AsArray().Add(new System.Text.Json.Nodes.JsonObject
+        {
+            ["id"] = 2099, ["name"] = job, ["status"] = status, ["conclusion"] = conclusion,
+            ["labels"] = new System.Text.Json.Nodes.JsonArray("ubuntu-latest"), ["created_at"] = Now.AddMinutes(-5).ToString("O", CultureInfo.InvariantCulture),
+        });
+        reads[JobsPath(200)] = jobs.ToJsonString();
+        Assert.Equal(cancels ? 1 : 0, Yield(Jammed, reads).Cancelled.Count);
+    }
+
+    [Fact]
+    public void A_push_that_arrives_while_it_reads_cancels_nothing_this_tick()
+    {
+        var later = Runs((310, 106, 'd', "queued", 1), (300, 105, 'c', "pending", 1), (250, 101, 'x', "completed", 1), (200, 104, 'b', "in_progress", 1));
+        var (code, log, cancelled) = Yield(Jammed, Stuck(), "3", later);
+        Assert.Equal(0, code);
+        Assert.Empty(cancelled);
+        Assert.Contains("changed while this tick read", log, StringComparison.Ordinal);
     }
 
     [Fact]

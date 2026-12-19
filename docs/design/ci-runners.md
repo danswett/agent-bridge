@@ -263,8 +263,11 @@ hosted Ubuntu pickups and was cancelled by hand). `coalesce` can't free it: it i
 once a product shard has started. `main-lane-yield.yml` runs main's `main-lane-yield` command every 10 minutes on
 `ab-ci-main` (the scheduled trusted-main exception in `RunnerRouting`, pinned like merge-rule's backstop). It cancels a
 lane's running first-attempt run only when the lane's newest waiting run is on a commit ahead of it (so that run's diff
-covers its change), one of its jobs has waited at least 10 minutes for a non-self-hosted runner, it hasn't finished or
-been re-run, and no other main run relied on it (a missing, unfinished or unreadable `plan-base` record counts as
+covers its change), one of its jobs has waited at least 10 minutes for a non-self-hosted runner, none of its release
+jobs (`publish-gate`, `sign`, `publish`, `attest`) is listed unskipped (a hosted job that gates nothing, such as
+`relay-image-sarif`, can wait while the run publishes, and release dispatch needs the commit's run green), it hasn't
+finished or been re-run, main's run list hasn't gained a run since the tick read it, and no other main run relied on it
+(a missing, unfinished or unreadable `plan-base` record counts as
 relying). Any failed read cancels nothing. Residuals: with every `ab-ci-main` runner busy the job itself queues and the
 next tick does the work; with `AB_CI_MAIN_PUSH_LINUX_SHARDS` unset main's Ubuntu shards are hosted, which is what jams
 lanes in the first place. Off unless the variable is `true`; anything else is the kill switch.

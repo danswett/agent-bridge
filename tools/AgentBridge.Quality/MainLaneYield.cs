@@ -12,7 +12,9 @@ namespace AgentBridge.Quality;
 /// coalesce job can't clear it: it is hosted too, and it leaves a run alone once a product shard has started.
 /// This command cancels the run going in a lane (X) only when all of these hold: a newer first-attempt run of the same lane waits
 /// behind it (N), X's commit is an ancestor of N's (so N's diff from the last passed base covers X's change), one of X's jobs has
-/// waited at least <see cref="HostedWait"/> for a hosted runner, and no other run relied on X (its plan-base record names X's
+/// waited at least <see cref="HostedWait"/> for a hosted runner, none of X's release jobs (<see cref="Release"/>) is listed unskipped
+/// (a hosted job that gates nothing can wait while X signs or publishes, and release dispatch needs the commit's run green), and no
+/// other run relied on X (its plan-base record names X's
 /// commit as relied-parent; a missing, unfinished or unreadable record counts as relying). N plans only once X is gone, so it
 /// relies on nothing of X's. Any failed read cancels nothing.
 /// </summary>
@@ -29,6 +31,8 @@ static class MainLaneYield
     // Job, annotation, compare and run reads at most, inside the job's timeout; past it nothing is cancelled.
     internal const int MaxReads = 60;
     static readonly string[] Waiting = ["queued", "waiting", "pending", "requested"];
+    // ci.yml's release path: once one of these is listed and not skipped, its needs passed and the run may be publishing.
+    internal static readonly string[] Release = ["publish-gate", "sign", "publish", "attest"];
     static readonly Regex PlanBase = new(@"\Abase=[0-9a-f]{40} relied-parent=(?<parent>none|[0-9a-f]{40})\z", RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
 
     internal sealed record CiRun(long Id, long Number, string Sha, string Status, long Attempt);
@@ -57,6 +61,10 @@ static class MainLaneYield
             var runs = Runs(gh(["api", $"repos/{repository}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100"]));
             var yields = Select(repository, runs, lanes, Read, now());
             if (yields.Count == 0) { output.WriteLine("No main lane is held by a superseded run waiting for a hosted runner."); return 0; }
+            // A push that arrived while this tick read may already plan on a held run: the next tick looks again.
+            var known = runs.Select(r => r.Id).ToHashSet();
+            if (Runs(Read($"repos/{repository}/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100")).Any(r => !known.Contains(r.Id)))
+            { output.WriteLine("Main's runs changed while this tick read them; nothing is cancelled, the next tick looks again."); return 0; }
             foreach (var (held, waiting, why) in yields)
             {
                 using (var fresh = JsonDocument.Parse(Read($"repos/{repository}/actions/runs/{held.Id}")))
@@ -94,8 +102,9 @@ static class MainLaneYield
             if (held.Status != "in_progress" || waiting.Status == "in_progress" || held.Sha == waiting.Sha) continue;
             using (var compare = JsonDocument.Parse(read($"repos/{repository}/compare/{held.Sha}...{waiting.Sha}")))
                 if (compare.RootElement.GetProperty("status").GetString() != "ahead") continue;
-            var (stuck, plan, planDone) = ReadJobs(read($"repos/{repository}/actions/runs/{held.Id}/jobs?filter=latest&per_page=100"), now);
-            if (stuck is null) continue;
+            var heldJobs = read($"repos/{repository}/actions/runs/{held.Id}/jobs?filter=latest&per_page=100");
+            var (stuck, _, _) = ReadJobs(heldJobs, now);
+            if (stuck is null || Releasing(heldJobs)) continue;
             // Another run's plan may have relied on this one: cancelling it would cost that run its green. The waiting run plans after.
             var relied = runs.Where(r => r.Id > held.Id && r.Id != waiting.Id && r.Sha != held.Sha).Any(r =>
             {
@@ -121,6 +130,14 @@ static class MainLaneYield
         return [.. runs.EnumerateArray().Where(r => r.GetProperty("event").GetString() == "push" && r.GetProperty("head_branch").GetString() == "main")
             .Select(r => new CiRun(r.GetProperty("id").GetInt64(), r.GetProperty("run_number").GetInt64(), r.GetProperty("head_sha").GetString() ?? "",
                 r.GetProperty("status").GetString() ?? "", r.GetProperty("run_attempt").GetInt64()))];
+    }
+
+    /// <summary>Whether a release job is listed and not skipped: its needs passed, so the run may sign or publish.</summary>
+    internal static bool Releasing(string json)
+    {
+        using var page = JsonDocument.Parse(json);
+        return page.RootElement.GetProperty("jobs").EnumerateArray().Any(j => Release.Contains(j.GetProperty("name").GetString()) &&
+            !(j.GetProperty("status").GetString() == "completed" && j.TryGetProperty("conclusion", out var c) && c.GetString() == "skipped"));
     }
 
     /// <summary>Why the run is stuck on a hosted pickup (null if it isn't), and its plan job.</summary>
