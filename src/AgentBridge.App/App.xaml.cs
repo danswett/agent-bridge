@@ -438,6 +438,7 @@ public partial class App : Application
             // The host's measured switch (#8398): its line once in this log too, and its number after "Updated to version X.".
             var hostSwitch = new HostSwitchLine(AppLog.Write, DateTimeOffset.UtcNow);
             appUpdate.Measured = () => windowSwitch?.Said(connection.Status?.LastSwitch);
+            if (windowSwitch is not null) { windowSwitch.Changed = () => ui.Post(appUpdate.Changed); }
             connection.Changed += () => { if (hostSwitch.Heard(connection.Status?.LastSwitch)) { appUpdate.Changed(); } };
             // How the update went (#1167): where the window was open for it, it opens again and says
             // so; an install that didn't take is said in the window either way, with Try again.
