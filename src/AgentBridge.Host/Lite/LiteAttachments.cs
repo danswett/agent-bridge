@@ -1,10 +1,12 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AgentBridge.Host.Delivery.Staging;
+using Microsoft.Win32.SafeHandles;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Lite;
@@ -128,23 +130,23 @@ public static partial class LiteAttachments
     const string NotLocal = "an attachment must be on this machine's own disks, not a network drive or a link to a share";
 
     // Walks `path` from its root, following each link (at most 32), and says why it reaches a share; null when it stays on local disks.
-    // A link to a local volume (\\?\Volume{...}\, \\?\C:\) is followed no further: what is under it is on this machine.
+    // A link to a local volume (\\?\Volume{...}\, \\?\C:\) is walked like a drive: a link beneath it can still lead to a share (#8737).
     static string? Remote(string path, Func<string, bool> networkDrive, int hops)
     {
         if (hops > 32) { return "an attachment's path has too many links"; }
-        if (path.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase)
-            || (path.Length >= 6 && path.StartsWith(@"\\?\", StringComparison.Ordinal) && char.IsAsciiLetter(path[4]) && path[5] == ':')) { return null; }
-        if (!LocalPath(path)) { return NotLocal; }
+        var volume = path.StartsWith(@"\\?\Volume{", StringComparison.OrdinalIgnoreCase);
+        var drive = path.Length >= 6 && path.StartsWith(@"\\?\", StringComparison.Ordinal) && char.IsAsciiLetter(path[4]) && path[5] == ':';
+        if (!volume && !drive && !LocalPath(path)) { return NotLocal; }
         var root = Path.GetPathRoot(path)!;
-        if (networkDrive(root)) { return NotLocal; }
+        if (networkDrive(drive ? root[4..] : root)) { return NotLocal; }
         var parts = path[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
         var at = root;
         for (var i = 0; i < parts.Length; i++)
         {
             var next = Path.Combine(at, parts[i]);
-            string? target;
-            try { target = (File.GetAttributes(next) & FileAttributes.ReparsePoint) == 0 ? null : new FileInfo(next).LinkTarget; }
+            try { if ((File.GetAttributes(next) & FileAttributes.ReparsePoint) == 0) { at = next; continue; } }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; } // not there: opening it fails
+            if (!LinkTarget(next, out var target)) { return "cannot tell where a link on the attachment's path leads"; }
             if (target is not null)
             {
                 var to = Path.IsPathFullyQualified(target) ? target : Path.GetFullPath(target, at);
@@ -154,6 +156,32 @@ public static partial class LiteAttachments
         }
         return null;
     }
+
+    // Where the link at `path` leads, as Windows stores it: false when it cannot be read; null target when the reparse point is not a link.
+    // FileInfo.LinkTarget drops the \??\ of an absolute target, so \??\Volume{...}\ and \??\GLOBALROOT\Device\Mup\... came back as names
+    // relative to the link's folder (#8737). An absolute target outside \??\ (\Device\...) is no drive path: it maps to \\?\GLOBALROOT\.
+    static bool LinkTarget(string path, out string? target)
+    {
+        target = null;
+        using var handle = CreateFile(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000 | 0x00200000, IntPtr.Zero); // read attributes; backup semantics, open the reparse point
+        var buffer = new byte[16 * 1024];
+        if (handle.IsInvalid || !DeviceIoControl(handle, 0x000900A8, IntPtr.Zero, 0, buffer, buffer.Length, out var read, IntPtr.Zero) || read < 8) { return false; }
+        var tag = BitConverter.ToUInt32(buffer, 0);
+        if (tag is not (0xA000000C or 0xA0000003)) { return true; } // a symlink or a junction; other reparse points open the file itself
+        var names = tag == 0xA000000C ? 20 : 16;
+        int offset = BitConverter.ToUInt16(buffer, 8), length = BitConverter.ToUInt16(buffer, 10);
+        if (read < names + offset + length) { return false; }
+        var name = Encoding.Unicode.GetString(buffer, names + offset, length);
+        target = tag == 0xA000000C && (BitConverter.ToUInt32(buffer, 16) & 1) != 0 ? name
+            : name.StartsWith(@"\??\", StringComparison.Ordinal) ? @"\\?\" + name[4..] : @"\\?\GLOBALROOT" + name;
+        return true;
+    }
+
+    [DllImport("kernel32", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFile(string name, uint access, int share, IntPtr security, int disposition, int flags, IntPtr template);
+
+    [DllImport("kernel32", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle device, uint code, IntPtr input, int inputSize, byte[] output, int outputSize, out int returned, IntPtr overlapped);
 
     static string? Text(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 

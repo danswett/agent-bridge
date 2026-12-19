@@ -250,6 +250,33 @@ public partial class AgentLiteSenderTests
         Assert.Null(LiteAttachments.Refusal(local));
     }
 
+    // #8737: a link to a local volume (\\?\Volume{...}\...) proves nothing about what is beneath it: a later link to a share is still
+    // refused; so is a link to a share by its NT name (\\?\GLOBALROOT\Device\Mup\...), and an extended path to a mapped drive (\\?\Z:\).
+    [Fact]
+    public void A_link_to_a_share_beneath_a_local_volume_target_is_still_refused()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.Contains("network", LiteAttachments.Refusal(@"\\?\Z:\notes.txt", root => root == @"Z:\"));
+
+        using var files = new Files();
+        var local = files.Put("a.txt", [1]);
+        var guid = new System.Text.StringBuilder(64);
+        Assert.True(GetVolumeNameForVolumeMountPoint(Path.GetPathRoot(files.Folder)!, guid, guid.Capacity));
+        string volume, mup;
+        try
+        {
+            Directory.CreateSymbolicLink(Path.Combine(files.Folder, "share"), @"\\agent-bridge.invalid\share");
+            volume = Directory.CreateSymbolicLink(Path.Combine(files.Folder, "volume"), guid + files.Folder[Path.GetPathRoot(files.Folder)!.Length..]).FullName;
+            mup = Directory.CreateSymbolicLink(Path.Combine(files.Folder, "mup"), @"\\?\GLOBALROOT\Device\Mup\agent-bridge.invalid\share").FullName;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; } // no symlink privilege here
+        Assert.Contains("network", LiteAttachments.Refusal(Path.Combine(volume, "share", "notes.txt")));
+        Assert.Contains("network", LiteAttachments.Refusal(Path.Combine(mup, "notes.txt")));
+        Assert.Null(LiteAttachments.Refusal(Path.Combine(volume, Path.GetFileName(local))));
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32", EntryPoint = "GetVolumeNameForVolumeMountPointW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    static extern bool GetVolumeNameForVolumeMountPoint(string mountPoint, System.Text.StringBuilder volume, int size);
     [Fact]
     public void Files_bind_unambiguously_and_none_bind_the_text_alone()
     {
