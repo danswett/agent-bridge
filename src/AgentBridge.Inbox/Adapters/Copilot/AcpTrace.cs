@@ -5,8 +5,8 @@ namespace AgentBridge.Inbox.Adapters.Copilot;
 // FABLE-KEEPER-TURN-NEVER-ENDS item 3: the last few things said over ACP, so the keeper's log can show what happened when a turn's answer
 // was an error, unreadable or never came. Bounded in lines and in line length, and a run of the same line (a streamed reply's chunks) is one
 // line with its count. Frames are traced by shape only (direction, method, id, update kind, stop reason, error code), never their params or
-// text, and a string that is not a short identifier shows only its length; the runtime's stderr lines are kept by length alone. Every line is
-// still made one line and cut short here, as a backstop.
+// text: a method, update kind or stop reason shows only when it is a value AcpClient knows (else "other"), and a string id only its
+// length. The runtime's stderr is kept by shape alone. Every line is still made one line and cut short here, as a backstop.
 public sealed class AcpTrace(int capacity = AcpTrace.Capacity)
 {
     public const int Capacity = 40, Width = 200;

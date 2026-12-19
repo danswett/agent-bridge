@@ -863,6 +863,31 @@ public sealed class CopilotAcpAdapterTests
         stop.Cancel();
         await logging.WaitAsync(HangGuard);
     }
+    // Q8's read of #8549: what the agent names (a method, a request id, an update kind, an event type, a stop reason) is shown only when it
+    // is a value this client knows; anything else, even a short identifier, is a fixed marker, so an agent-chosen word never reaches the log.
+    [Fact]
+    public async Task An_agent_chosen_name_never_reaches_the_trace_only_known_labels_do()
+    {
+        var (log, stop, logging) = await Traced(new AcpTrace(), clocked: true);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        agent.Say("""{"jsonrpc":"2.0","method":"hunter2","params":{"type":"hunter2","update":{"sessionUpdate":"hunter2"}}}""");
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","type":"hunter2"}}""");
+        agent.Update("hunter2");
+        agent.Say("""{"jsonrpc":"2.0","id":"hunter2","method":"hunter2","params":{}}""");
+        agent.Reply(first, """{"stopReason":"hunter2"}""");
+        await adapter.SendAsync(Env("second"), default);
+        Fail(await Prompted("second"));
+        var lines = new List<string>();
+        while (lines.LastOrDefault()?.Contains("in: error id") != true) { lines.Add(await log.Reader.ReadAsync().AsTask().WaitAsync(HangGuard)); }
+        Assert.DoesNotContain(lines, l => l.Contains("hunter2"));
+        Assert.Contains(lines, l => l.EndsWith("in: other other"));
+        Assert.Contains(lines, l => l.Contains("in: session/update other"));
+        Assert.Contains(lines, l => l.EndsWith("in: other id string(7)"));
+        Assert.Contains(lines, l => l.EndsWith("stopReason other"));
+        stop.Cancel();
+        await logging.WaitAsync(HangGuard);
+    }
     // An answer that cannot be read, and then the transport closing, are each logged under a fixed code with only the trace since the last dump.
     [Fact]
     public async Task An_unreadable_answer_and_a_closed_transport_are_logged_with_only_the_trace_since_the_last_dump()
@@ -876,7 +901,7 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(prompt, "{}");
         Assert.Equal<string>(["keeper: acp-prompt-unknown: no readable answer (malformed, or the transport closed) (acp-turn-1)", "trace: out: initialize id 0",
             "trace: in: result id 0", "trace: out: session/new id 1", "trace: in: result id 1", "trace: out: session/prompt id 2",
-            "trace: in: session/update agent_message_chunk (x2)", "trace: in: session/update string(19)", "trace: in: result id 2"], await Logged(log, 9));
+            "trace: in: session/update agent_message_chunk (x2)", "trace: in: session/update other", "trace: in: result id 2"], await Logged(log, 9));
         agent.Close();
         var closed = await Logged(log, 2);
         Assert.StartsWith("keeper: acp-prompt-unknown: ", closed[0]);

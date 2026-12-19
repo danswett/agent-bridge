@@ -47,7 +47,7 @@ public sealed class AcpClient(IAcpLines lines)
                 if (m.TryGetProperty("method", out var method))
                 {
                     var p = m.TryGetProperty("params", out var ps) ? ps.Clone() : default;
-                    Trace?.Add($"in: {Shape(method)}{(hasId ? " id " + Shape(id) : "")}{Kind(p)}");
+                    Trace?.Add($"in: {Label(method, Methods)}{(hasId ? " id " + Shape(id) : "")}{Kind(p)}");
                     if (!hasId) { Notified?.Invoke(method.GetString()!, p); }
                     else if (id.ValueKind is JsonValueKind.Number or JsonValueKind.String) { Requested?.Invoke(id.Clone(), method.GetString()!, p); }
                 }
@@ -65,7 +65,7 @@ public sealed class AcpClient(IAcpLines lines)
                         else
                         {
                             var result = m.GetProperty("result");
-                            Trace?.Add($"in: result id {Shape(id)}" + (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("stopReason", out var stop) ? " stopReason " + Shape(stop) : ""));
+                            Trace?.Add($"in: result id {Shape(id)}" + (result.ValueKind == JsonValueKind.Object && result.TryGetProperty("stopReason", out var stop) ? " stopReason " + Label(stop, StopReasons) : ""));
                             call.TrySetResult(result.Clone());
                         }
                     }
@@ -90,20 +90,28 @@ public sealed class AcpClient(IAcpLines lines)
             Closed?.Invoke();
         }
     });
-    // A value the trace may show: a string only when it is a short identifier (a method, an update kind, a stop reason, an id), else its
-    // length; a number; or its JSON kind. Agent words never reach the log this way.
+    // Names the trace may show. Q8's read of #8549: an agent-chosen string is shown only when it is one of these known values, else as
+    // "other", so no agent word (however short or identifier-like) reaches the log.
+    static readonly HashSet<string> Methods = ["initialize", "authenticate", "session/new", "session/load", "session/prompt", "session/cancel",
+        "session/update", "session/request_permission", "session/set_mode", "fs/read_text_file", "fs/write_text_file", "terminal/create",
+        "terminal/output", "terminal/release", "terminal/wait_for_exit", "terminal/kill", "elicitation/create", "github.com/copilot/sessionEvent"];
+    static readonly HashSet<string> Kinds = ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan",
+        "available_commands_update", "current_mode_update", "assistant.turn_start", "assistant.idle"];
+    static readonly HashSet<string> StopReasons = ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"];
+    static string Label(JsonElement v, HashSet<string> known) =>
+        v.ValueKind == JsonValueKind.String ? v.GetString() is { } s && known.Contains(s) ? s : "other" : v.ValueKind.ToString().ToLowerInvariant();
+    // An id: an integer, a string's length, or its JSON kind; never the agent's text.
     static string Shape(JsonElement v) => v.ValueKind switch
     {
-        JsonValueKind.String => v.GetString() is { Length: > 0 and <= 40 } s && s.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-' or '.' or '/' or ':')
-            ? s : $"string({v.GetString()?.Length ?? 0})",
-        JsonValueKind.Number => v.GetRawText(),
+        JsonValueKind.String => $"string({v.GetString()?.Length ?? 0})",
+        JsonValueKind.Number => v.TryGetInt64(out var n) ? n.ToString(System.Globalization.CultureInfo.InvariantCulture) : "number",
         var k => k.ToString().ToLowerInvariant(),
     };
-    // A session/update's kind (agent_message_chunk, tool_call...) or a session event's type, never its content.
+    // A session/update's kind (agent_message_chunk, tool_call...) or a session event's type, as a known label, never its content.
     static string Kind(JsonElement p) =>
         p.ValueKind != JsonValueKind.Object ? ""
-        : p.TryGetProperty("update", out var u) && u.ValueKind == JsonValueKind.Object && u.TryGetProperty("sessionUpdate", out var k) ? " " + Shape(k)
-        : p.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String ? " " + Shape(t) : "";
+        : p.TryGetProperty("update", out var u) && u.ValueKind == JsonValueKind.Object && u.TryGetProperty("sessionUpdate", out var k) ? " " + Label(k, Kinds)
+        : p.TryGetProperty("type", out var t) ? " " + Label(t, Kinds) : "";
     // Completes once the request is written; the returned task completes with its response.
     public async Task<Task<JsonElement>> SendRequestAsync<T>(string method, T parameters, JsonTypeInfo<T> info, CancellationToken ct)
     {
