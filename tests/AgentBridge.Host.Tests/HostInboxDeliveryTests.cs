@@ -179,6 +179,23 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Contains(logged, l => l.Contains("cleared 2 of 2 operations of 1 ended sessions", StringComparison.Ordinal));
     }
 
+    // #8593 P2-1: the confirmation binds the previewed operations, not their count: a different ended set of the same size is refused.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task Clear_ended_refuses_a_different_set_of_the_same_size()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        foreach (var s in new[] { "a", "a", "b", "b" }) { Assert.Null(Admit(store, s).Refused); }
+        var ended = "a";
+        Task<System.Text.Json.JsonElement> Call(AgentBridge.Local.LocalEndpoint _, object data)
+        {
+            var result = inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(data), s => s != ended);
+            ended = "b";
+            return Task.FromResult(System.Text.Json.JsonSerializer.SerializeToElement(result));
+        }
+        Assert.NotEqual(0, await InboxCommands.ClearEndedAsync(["inbox", "clear-ended"], root, () => false, new StringReader("yes\n"), TextWriter.Null, TextWriter.Null, Call));
+        Assert.Equal(4, store.HeldSessions().Sum(s => s.Ops));
+    }
     // #7218 verdict follow-up: an agent's headless launch keeps its authenticated agent origin on the first prompt (never a person's), as an
     // agent's later mail does; a person's launch stays a person's.
     [Theory]
