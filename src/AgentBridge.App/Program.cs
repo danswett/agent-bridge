@@ -48,7 +48,7 @@ public static class Program
         // of 49 killed at its 15 s limit). The restarted app starts the host, once (App.StartHostAsync).
         Lifecycle.SlotLocated(VelopackApp.Build())
             .SetAutoApplyOnStartup(false)
-            .OnAfterInstallFastCallback(_ => Lifecycle.RegisterHostPath())
+            .OnAfterInstallFastCallback(_ => Lifecycle.AfterInstall())
             .OnAfterUpdateFastCallback(_ => Lifecycle.RegisterHostPath())
             .OnBeforeUpdateFastCallback(_ => Lifecycle.BeforeUpdate())
             .OnBeforeUninstallFastCallback(_ => Lifecycle.BeforeUninstall())
@@ -193,6 +193,16 @@ static class Lifecycle
         SetHostPath(true);
     }
 
+    // Setup over an existing install (#8416) replaced the whole root, the root alias D3c routed the logon tasks through
+    // included: each enabled logon task of this install is registered again onto what is there now.
+    public static void AfterInstall()
+    {
+        if (Refused("install")) { return; }
+        SetHostPath(true);
+        try { AppLog.Write($"install: {Manager().RegisterSignInForThisInstall()} logon task(s) registered again"); }
+        catch (Exception e) { AppLog.Write($"install: logon tasks not registered again: {e.Message}"); }
+    }
+
     static void SetHostPath(bool installed)
     {
         try
@@ -272,7 +282,7 @@ static class Lifecycle
                 AppLog.Write($"uninstall: hooks were not fully disconnected: {e.Message}");
             }
         }
-        try { manager.SetStartAtSignIn(false); } catch (Exception e) { AppLog.Write($"uninstall: the logon task stays: {e.Message}"); }
+        try { AppLog.Write($"uninstall: {manager.RemoveSignInForThisInstall()} logon task(s) of this install removed"); } catch (Exception e) { AppLog.Write($"uninstall: the logon tasks stay: {e.Message}"); }
         try { new RunKey(Paths.Exe).Set(false); } catch (Exception e) { AppLog.Write($"uninstall: the Run entry stays: {e.Message}"); }
         try { ToastActivator.Unregister(); } catch (Exception e) { AppLog.Write($"uninstall: the toast registration stays: {e.Message}"); }
         try { AgentBridge.Host.Core.Restore.VolatileLogonMarker.RemoveAll(); } catch (Exception e) { AppLog.Write($"uninstall: the host's logon marker stays: {e.Message}"); }

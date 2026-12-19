@@ -690,6 +690,15 @@ controls consume that same contract; this extraction does not disable or remove 
   It never uninstalls a CLI, signs out an account or takes over migrated/unowned hooks.
   Failure is logged and recovery data remains; reinstall and use Settings to repair.
   Private hook binaries/runtime and profile data are retained for existing sessions.
+  Velopack runs this hook from `root\current`, which slot activation does not refresh, so on an
+  activated install it is the version from before activation that runs it (#8416).
+* Setup run over an existing install (#8416): Velopack 1.2.161 ends every process under the root,
+  moves the root aside and extracts a fresh legacy one (`current`, its root `AgentBridge.exe`
+  stub), so `slots\`, the slot pointer and settings, the bootstrap ledger and the root
+  `agent-bridge-hostw.exe` alias are all gone. `OnAfterInstallFastCallback` registers PATH and then
+  registers each profile's enabled logon task that runs from this root again, onto
+  `current`, so the hosts start at the next sign-in. Disabled tasks and another copy's are left as
+  they are. Velopack starts the app (unless silent), and the app starts the host.
 * Feed: GitHub Releases of `danswett/agent-bridge` (pre-releases included unless turned
   off; every merge to main publishes one, below), or a folder or URL holding
   `releases.<channel>.json` (`releases.win.json` for x64, `releases.win-arm64.json` for Arm64) in
@@ -1447,7 +1456,9 @@ controls consume that same contract; this extraction does not disable or remove 
   start. Hence a read-only host serves no Install button, and an agent's press of it is refused. Update.exe outlives the host
   that started it, so the update hooks may find their ancestry incomplete and leave the host
   alone (`LifecycleGuard`); the app's own start brings it back either way.
-* Uninstall (`OnBeforeUninstallFastCallback`) stops the host and removes the logon task,
+* Uninstall (`OnBeforeUninstallFastCallback`) stops the host and removes every profile's logon
+  task that runs from this installation's root (#8416; another copy's stays, and this profile's
+  own goes even when Task Scheduler cannot show its action),
   the app's `Run` entry, the toast registration and the host's empty logon markers
   (`HKCU\Software\AgentBridge\logon-*`, volatile, [host-launch.md](host-launch.md#restoring-after-a-reboot-or-a-crash)),
   and that key once nothing else is in it. The host's profile (device key,

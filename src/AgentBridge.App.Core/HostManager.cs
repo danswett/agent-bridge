@@ -278,6 +278,62 @@ public sealed partial class HostManager
         return routed;
     }
 
+    // #8416: Setup over an existing install replaces the whole root, root alias included, so a logon task D3c routed
+    // through it names a missing file. After install, every profile's enabled task that names this install is registered
+    // again through LauncherExe (the alias if it exists, current if not). A disabled task and another copy's stay as they are.
+    public int RegisterSignInForThisInstall()
+    {
+        var registered = 0;
+        foreach (var owner in ProfileManagers())
+        {
+            try
+            {
+                if (owner.TaskEnabled && owner.TaskNamesThisInstall() == true) { owner.SetStartAtSignIn(true); registered++; }
+            }
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+            {
+                Log($"install: the {owner.layout.Profile} logon task was not registered again: {e.Message}");
+            }
+        }
+        return registered;
+    }
+
+    // #8416: before uninstall, every profile's logon task that names this install is deleted, another copy's is left.
+    // This profile's own task goes even when it cannot be read, as it always did.
+    public int RemoveSignInForThisInstall()
+    {
+        var removed = 0;
+        foreach (var owner in ProfileManagers())
+        {
+            try
+            {
+                if (!owner.StartsAtSignIn) { continue; }
+                if (owner.TaskNamesThisInstall() ?? ReferenceEquals(owner, this)) { owner.SetStartAtSignIn(false); removed++; }
+            }
+            catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+            {
+                Log($"uninstall: the {owner.layout.Profile} logon task stays: {e.Message}");
+            }
+        }
+        return removed;
+    }
+
+    // Whether this profile's registered logon task runs a program under this install's root; null when it cannot be read.
+    bool? TaskNamesThisInstall()
+    {
+        string command, root;
+        try
+        {
+            if (tasks.Xml(TaskName) is not { } xml) { return null; }
+            var ns = System.Xml.Linq.XNamespace.Get("http://schemas.microsoft.com/windows/2004/02/mit/task");
+            if (System.Xml.Linq.XDocument.Parse(xml).Root?.Descendants(ns + "Command").FirstOrDefault()?.Value is not { } value) { return null; }
+            command = Path.GetFullPath(value.Trim().Trim('"'));
+            root = Path.GetFullPath(SlotEntry.RootForPayload(layout.AppFolder) ?? layout.AppFolder);
+        }
+        catch (Exception e) when (e is System.Xml.XmlException or ArgumentException or NotSupportedException or IOException or UnauthorizedAccessException) { return null; }
+        return command.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
     // This profile's manager, then one for each other profile on the machine.
     IEnumerable<HostManager> ProfileManagers()
     {

@@ -136,4 +136,77 @@ public sealed partial class HostManagerTests
         Assert.Empty(tasks.Ran);
         Assert.Empty(processes.Started);
     }
+
+    // #8416: this install's own profile, then "other" (also this install's), "copy" (another installation's) and
+    // "disabled" (this install's, turned off by a person), each with a logon task.
+    (HostManager Own, Func<string, HostManager> For) FourProfiles(string root)
+    {
+        var own = RootInstall(root, rootLauncher: true, activated: false, []);
+        var profiles = new[] { "other", "copy", "disabled" };
+        foreach (var name in profiles) { Directory.CreateDirectory(Path.Combine(host.Folder, name)); }
+        var m = new HostManager(own.Layout, tasks, processes, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
+        {
+            OtherProfiles = () => profiles.Select(n => Path.Combine(host.Folder, n)),
+            PackageHosts = () => [], Elevated = () => false,
+        };
+        HostManager For(string profile) => new(own.Layout with { Profile = profile }, tasks, processes, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001");
+        m.SetStartAtSignIn(true);
+        For("other").SetStartAtSignIn(true);
+        For("disabled").SetStartAtSignIn(true);
+        tasks.Disabled.Add(For("disabled").TaskName);
+        var elsewhere = Path.Combine(app, "second-copy", "current", "agent-bridge-hostw.exe");
+        tasks.Registered[For("copy").TaskName] = LogonTaskXml.Build(@"PC\dana", elsewhere, ["serve", "--profile", "copy"], "another copy");
+        return (m, For);
+    }
+
+    [Fact]
+    public void Setup_over_a_slot_install_registers_this_installs_enabled_logon_tasks_again_onto_current()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(app, "install");
+        var (m, For) = FourProfiles(root);
+        var alias = Path.Combine(root, "agent-bridge-hostw.exe");
+        Assert.Equal((alias, alias), (Command(m.TaskName), Command(For("other").TaskName)));
+        var copy = tasks.Registered[For("copy").TaskName];
+        var disabled = tasks.Registered[For("disabled").TaskName];
+        // Setup replaced the root: the alias is gone and the install is legacy current again.
+        File.Delete(alias);
+
+        Assert.Equal(2, m.RegisterSignInForThisInstall());
+
+        var current = Path.Combine(root, "current", "agent-bridge-hostw.exe");
+        Assert.Equal((current, current), (Command(m.TaskName), Command(For("other").TaskName)));
+        Assert.Equal((copy, disabled), (tasks.Registered[For("copy").TaskName], tasks.Registered[For("disabled").TaskName]));
+        Assert.Empty(tasks.Ran);
+        Assert.Empty(processes.Started);
+    }
+
+    [Fact]
+    public void Uninstall_removes_every_profiles_logon_task_of_this_install_and_leaves_another_copys()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (m, For) = FourProfiles(Path.Combine(app, "install"));
+
+        Assert.Equal(3, m.RemoveSignInForThisInstall());
+
+        Assert.False(tasks.Registered.ContainsKey(m.TaskName));
+        Assert.False(tasks.Registered.ContainsKey(For("other").TaskName));
+        Assert.False(tasks.Registered.ContainsKey(For("disabled").TaskName));
+        Assert.True(tasks.Registered.ContainsKey(For("copy").TaskName));
+    }
+
+    [Fact]
+    public void Uninstall_still_removes_its_own_profiles_logon_task_when_it_cannot_be_read()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (m, For) = FourProfiles(Path.Combine(app, "install"));
+        tasks.Registered[m.TaskName] = "not task xml";
+        tasks.Registered[For("other").TaskName] = "not task xml";
+
+        Assert.Equal(2, m.RemoveSignInForThisInstall());
+
+        Assert.False(tasks.Registered.ContainsKey(m.TaskName));
+        Assert.True(tasks.Registered.ContainsKey(For("other").TaskName));
+        Assert.False(tasks.Registered.ContainsKey(For("disabled").TaskName));
+    }
 }
