@@ -4203,7 +4203,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             : Task.FromResult<IClientChannel>(channel = new() { Finishing = boundary < 2 })), InlineDispatcher.Instance)
         { Subscribes = false, RetryDelay = TimeSpan.FromMilliseconds(100) };
         connection.Start();
-        await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+        await Reached(connection.WhenConnectedAsync(), "the fake trusted link connected");
         connection.Sessions.BeginSnapshot();
         connection.Sessions.Upsert(Make.Session("s1", SessionStatus.Working));
         connection.Sessions.EndSnapshot();
@@ -4212,8 +4212,10 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var status = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
+        // Held until the finally releases it, however long the runner stalls on the way: a 10 s wall-clock bound here could
+        // run out while the test's own pause-counted waits were still within their patience. A hang ends at --blame-hang.
         auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time,
-            preflight: _ => { entered.TrySetResult(); Assert.True(release.Wait(FakeHost.Patience)); return null; });
+            preflight: _ => { entered.TrySetResult(); release.Wait(); return null; });
         if (boundary == 1) { channel.ReadStatus = () => { entered.TrySetResult(); return status.Task; }; }
         var press = boundary >= 2 ? NowAsync(life: TimeSpan.FromMinutes(1)) : PressAsync();
         try
@@ -4240,7 +4242,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             await Wait.UntilAsync(() => connection.StateDetail == refusal, "permanent denial before another tick");
             blocked = ct => { entered.TrySetResult(); return new TaskCompletionSource<IClientChannel>().Task.WaitAsync(ct); };
             connection.Reconnect();
-            await entered.Task.WaitAsync(FakeHost.Patience);
+            await Reached(entered.Task, "the blocked reconnect began");
             connection.Reconnect();
             await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the denial is masked by reconnect");
             await auto.TickAsync();
@@ -4252,7 +4254,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         {
             refusal = null;
             connection.Reconnect();
-            await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+            await Reached(connection.WhenConnectedAsync(), "the fake trusted link connected");
             if (boundary < 2) { await auto.TickAsync(); }
             refusal = "the host refused this account";
             connection.Reconnect();
@@ -4261,6 +4263,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         }
         Assert.Null(prefs.UpdateInstallAsked);
         Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request));
+
+        // Counted in pauses, not read off the wall clock (Wait.UntilAsync, #909): a stalled runner costs one pause.
+        static async Task Reached(Task task, string what) { await Wait.UntilAsync(() => task.IsCompleted, what); await task; }
     }
 
     Func<string?, Task> RefusableLink()
