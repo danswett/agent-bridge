@@ -17,9 +17,10 @@ public sealed class FeedbackFailureTests
     static FeedbackBundle Bundle() => new(new byte[] { 1, 2, 3 }, new byte[16], T0, Array.Empty<FeedbackItem>());
     static FeedbackSendResult.Failed Fail(FeedbackRetry retry, TimeSpan? after = null, FeedbackFailureReason reason = FeedbackFailureReason.Offline) => new(reason, retry, after);
 
-    static FeedbackSendViewModel Ready(FakeSender sender, Func<DateTimeOffset>? now = null, Action<string, bool>? announce = null)
+    // A test's clock is both the wall clock and, from T0, the monotonic one, unless it gives the monotonic one apart.
+    static FeedbackSendViewModel Ready(FakeSender sender, Func<DateTimeOffset>? now = null, Action<string, bool>? announce = null, Func<TimeSpan>? elapsed = null)
     {
-        var vm = new FeedbackSendViewModel(sender, null, now, announce);
+        var vm = new FeedbackSendViewModel(sender, null, now, announce, elapsed ?? (now is null ? null : () => now() - T0));
         vm.Ready(Bundle());
         return vm;
     }
@@ -144,7 +145,7 @@ public sealed class FeedbackFailureTests
         var vm = Ready(sender, () => clock);
         Assert.Null(vm.RetryDueIn);
         await vm.SendAsync();
-        Assert.Equal(FeedbackSendViewModel.RetryRecheck, vm.RetryDueIn);
+        Assert.Equal(TimeSpan.FromSeconds(30), vm.RetryDueIn);
         clock = T0.AddSeconds(20);
         Assert.Equal(TimeSpan.FromSeconds(10), vm.RetryDueIn);
         clock = T0.AddSeconds(30);
@@ -154,17 +155,23 @@ public sealed class FeedbackFailureTests
         Assert.Null(vm.RetryDueIn);
     }
 
-    // A wall clock moved forward past RetryAt is seen at the next recheck, not at the old deadline.
+    // The wait is timed on a monotonic clock: the wall clock moved either way, at any moment, neither opens Try again early nor
+    // shuts it again, and the one wake stays due when the wait ends.
     [Fact]
-    public async Task A_long_wait_is_rechecked_so_a_clock_moved_past_RetryAt_opens_Try_again()
+    public async Task A_wall_clock_moved_either_way_does_not_move_the_wait()
     {
-        var clock = T0;
-        var vm = Ready(new FakeSender().Then(Fail(FeedbackRetry.AfterDelay, TimeSpan.FromMinutes(10), FeedbackFailureReason.RateLimited)), () => clock);
+        var wall = T0;
+        var mono = TimeSpan.Zero;
+        var vm = Ready(new FakeSender().Then(Fail(FeedbackRetry.AfterDelay, TimeSpan.FromMinutes(10), FeedbackFailureReason.RateLimited)), () => wall, elapsed: () => mono);
         await vm.SendAsync();
-        Assert.Equal(FeedbackSendViewModel.RetryRecheck, vm.RetryDueIn);
-        clock = T0.AddMinutes(11);
-        Assert.Null(vm.RetryDueIn);
+        wall = T0.AddMinutes(11);
+        Assert.False(vm.CanRetry);
+        Assert.Equal(TimeSpan.FromMinutes(10), vm.RetryDueIn);
+        mono = TimeSpan.FromMinutes(10);
+        wall = T0.AddHours(-1);
         Assert.True(vm.CanRetry);
+        Assert.Null(vm.RetryDueIn);
+        Assert.Equal("", vm.RetryHint);
     }
 
     // The draw and the next wake read the clock apart: a change that falls between them is drawn now,

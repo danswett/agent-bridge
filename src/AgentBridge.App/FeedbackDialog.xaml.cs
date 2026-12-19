@@ -69,8 +69,8 @@ public sealed partial class FeedbackDialog : ContentDialog
 
     bool opened;
 
-    // A due-time wake for the one change time alone makes: just past it, or at the recheck that
-    // catches a wall clock moved past it (FeedbackSendViewModel.RetryRecheck).
+    // A due-time wake for the one change time alone makes, just past it. The wait is timed on a
+    // monotonic clock, as this timer is, so a wall clock moved either way does not move it.
     void Arm(TimeSpan? due)
     {
         clock.Stop();
