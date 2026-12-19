@@ -770,9 +770,12 @@ public sealed class CopilotAcpAdapterTests
         var (first, op) = await Idled("first");
         var held = adapter.SendAsync(Env("second"), default);
         var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
+        Assert.True(adapter.Ending); // what a steer reads (#8143): this turn may end at any moment
         Runtime("assistant.turn_start", """{"turnId":"1"}""");
+        await Task.Run(async () => { while (adapter.Ending) { await Task.Delay(5); } }).WaitAsync(HangGuard); // the new model turn clears it
         Runtime("assistant.idle");
         var later = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter, nth: 1); // both seen, in order
+        Assert.True(adapter.Ending);
         settle.SetResult();
         Assert.True(await agent.Silent() && !held.IsCompleted);
         agent.Reply(first, """{"stopReason":"end_turn"}""");
