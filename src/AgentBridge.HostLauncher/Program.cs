@@ -34,6 +34,7 @@ using var files = LauncherFiles.ForServe(args, profileFolder, log);
 DateTime startedUtc;
 using (var self = Process.GetCurrentProcess()) { startedUtc = self.StartTime.ToUniversalTime(); }
 // The host ends with this launcher (HostJob, #420), until the supervisor owns the root (SupervisorMode.TiesHost).
+SupervisorMode.EnsureSupervisor(AppContext.BaseDirectory, args, log);
 HostJob? job = null;
 if (OperatingSystem.IsWindows() && SupervisorMode.TiesHost(AppContext.BaseDirectory))
 {

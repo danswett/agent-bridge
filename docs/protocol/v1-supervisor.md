@@ -66,10 +66,23 @@ profile's host that isn't running, isn't stopped by the person, and is set to st
 `serve` does not hand off to the supervisor: the supervisor starts a host through that host's own
 logon task, which runs `serve`. That is also why a host never starts twice: sign-in and the
 supervisor run the same task, which is registered IgnoreNew, and the supervisor runs it only when no
-instance is running, otherwise waiting for that instance's host to answer. The per-profile logon
-tasks stay, and the kill-on-close job stays,
-until a later slice. Before the owner names the supervisor, nothing registers or runs. No `hostw`
-path calls a control op, so `SupervisorCallers` stays the app and the CLI.
+instance is running, otherwise waiting for that instance's host to answer. Before the owner names
+the supervisor, nothing registers or runs. No `hostw` path calls a control op, so
+`SupervisorCallers` stays the app and the CLI.
+
+Cutting over (S3c). Once `update-owner.json` names the supervisor, three things change:
+
+- As it starts, the supervisor first strips the sign-in trigger from every profile's logon task, so
+  only the supervisor's own logon task starts hosts at sign-in. The task itself stays, with its
+  actions, for the supervisor to run. Enabling start at sign-in registers the task without a
+  trigger.
+- A slot's `hostw` launcher no longer ties its host to its kill-on-close job. Ending a launcher, or
+  replacing the supervisor, never ends a host. An untied host checks for the person's Stop itself
+  and starts its own replacement on `host.restart`.
+- Every `hostw serve` from a slot starts the supervisor through its logon task when its mutex isn't
+  held. If that fails, the failure is logged and the host still starts.
+
+Before the owner names the supervisor, none of this happens.
 
 ## Snapshot
 

@@ -79,6 +79,28 @@ public sealed class SupervisorModeTests : IDisposable
         Assert.True(SupervisorMode.TiesHost(Directory.CreateDirectory(Path.Combine(Root, "elsewhere")).FullName));
     }
 
+    // #8401 S3c: a slot's hostw serve brings the supervisor up, only once the supervisor owns the root; a failure is
+    // logged and never stops the host.
+    [Fact]
+    public void A_slots_hostw_serve_ensures_the_supervisor_only_once_it_owns_the_root()
+    {
+        var slot = Directory.CreateDirectory(Path.Combine(Root, "slots", "a")).FullName;
+        File.WriteAllText(Path.Combine(Root, "Update.exe"), "");
+        var asked = new List<string>();
+        var logged = new List<string>();
+        Func<string, string> ensure = r => { asked.Add(r); return "supervisor: started"; };
+        SupervisorMode.EnsureSupervisor(slot, ["serve", "--profile", "p"], logged.Add, ensure);
+        Assert.Empty(asked);
+
+        Own();
+        SupervisorMode.EnsureSupervisor(slot, ["status"], logged.Add, ensure);
+        Assert.Empty(asked);
+        SupervisorMode.EnsureSupervisor(slot, ["serve", "--profile", "p"], logged.Add, ensure);
+        Assert.Equal([Path.TrimEndingDirectorySeparator(Path.GetFullPath(Root))], asked.Select(Path.TrimEndingDirectorySeparator));
+        SupervisorMode.EnsureSupervisor(slot, ["serve"], logged.Add, _ => throw new IOException("no task"));
+        Assert.Equal(["supervisor: started", "supervisor: not started: no task"], logged);
+    }
+
     [Fact]
     public void Only_the_supervise_verb_is_this_mode()
     {

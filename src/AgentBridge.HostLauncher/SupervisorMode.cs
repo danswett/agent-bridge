@@ -96,6 +96,19 @@ internal static class SupervisorMode
     // app's Stop itself and starts its own replacement on host.restart, as an untied host always has.
     internal static bool TiesHost(string payload) => !(SlotEntry.RootForPayload(payload) is { } root && UpdateOwner.Supervisor(root));
 
+    // #8401 S3c: a host started any other way (the app, a person's own hostw serve, a slot switch) also brings up the
+    // root's supervisor if it is down, so no host runs on a supervisor-owned root without one. ensure: SupervisorStart's,
+    // which does nothing until the owner is the supervisor; never a reason not to start the host.
+    internal static void EnsureSupervisor(string payload, string[] args, Action<string> log, Func<string, string>? ensure = null)
+    {
+        if (args is not ["serve", ..] || SlotEntry.RootForPayload(payload) is not { } root || !UpdateOwner.Supervisor(root)) { return; }
+        try { log((ensure ?? (r => OperatingSystem.IsWindows() ? SupervisorStart.Ensure(r) : "supervisor: not on Windows"))(root)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            log($"supervisor: not started: {e.Message}");
+        }
+    }
+
     // Reads each profile's host as the app does: its Stop marker, then its launcher's record of itself
     // (HostLauncherContract), told apart from a reused pid by its start time.
     internal static SupervisorStatus Snapshot(string profiles)
