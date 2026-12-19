@@ -159,6 +159,8 @@ public sealed partial class SessionView
 
     // The end as it was when the wheel was last turned toward it, until that scroll stops or the reader turns away.
     double? wheelEnd;
+    // The notch that set wheelEnd began within a viewport of the end (review on #8511: judged from the notch's start).
+    bool wheelNear;
 
     // The layout, not the reader, left the view one viewport short of an end it had reached, while the wheel or a pan
     // (which released the pin) was bringing it there: the end is still the destination until the reader turns away (#4243).
@@ -181,6 +183,7 @@ public sealed partial class SessionView
         ReleasePin();
         endLost = lost;
         wheelEnd = towardEnd ? scroll.ScrollableHeight : null;
+        wheelNear = towardEnd && scroll.ScrollableHeight - scroll.VerticalOffset <= scroll.ViewportHeight;
         StartWheelLapse();
     }
 
@@ -276,7 +279,7 @@ public sealed partial class SessionView
             // left a pinned view a little short of the end, and never followed again).
             var layoutOnly = wheelAtEnd || gap <= 1.5 || drop <= 8 || shrink >= 0.5 && drop <= shrink + 1.5
                 || Math.Max(remeasure, was.Offset - was.Extent) > 8 && Math.Abs(gap - scroll.ViewportHeight) <= 8
-                || endKeepsQueued > 0 && remeasure >= 0.5;
+                || endKeepsQueued > 0 && remeasure >= 0.5 && drop <= remeasure + 8;
             if (!layoutOnly && (anchoring is not { } asked || Math.Abs(offset - asked) >= 0.5)) { ReleasePin(); }
         }
         if (anchoring is { } target && Math.Abs(target - extent) <= ConversationFollow.EndFollowSlack && Math.Abs(offset - extent) <= ConversationFollow.EndFollowSlack)
@@ -293,7 +296,7 @@ public sealed partial class SessionView
         // reaching it, not this (#1756 on 15455: bounced back from the end and never followed again).
         if (seen is { } from && Math.Abs(offset - from.Offset) >= 0.5)
         {
-            var notchToEnd = wheelEnd is not null && from.Offset >= from.Extent - scroll.ViewportHeight;
+            var notchToEnd = wheelEnd is not null && wheelNear;
             var clamped = !pinEnd && offset < from.Offset - 0.5 && offset >= extent - 0.5
                 && from.Offset < from.Extent - ConversationFollow.EndFollowSlack;
             if (clamped)
@@ -304,6 +307,8 @@ public sealed partial class SessionView
             }
             clampedToEnd = clamped && !notchToEnd;
         }
+        // A notch clamped onto a lower end part way keeps that end as its destination, so later growth is still reached.
+        if (wheelEnd is { } aim && offset >= extent - 0.5 && extent < aim) { wheelEnd = extent; }
         // The person's own scroll (wheel, arrow, key) landing on the very end re-engages the pin (#4243; #1756 case 5),
         // so the last rows realising as the end comes into view are followed, not left above it.
         // A reply that grew during the notch moved the end on; the reader still scrolled as far as there was (wheelEnd).

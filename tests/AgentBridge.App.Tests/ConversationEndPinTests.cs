@@ -1464,14 +1464,18 @@ public sealed class ConversationEndPinTests
         Assert.Equal(0, view.Releases);
     }
 
-    // A screen reader's own move back, the extent unchanged, while a reply's correction is queued is still the person's.
-    [Fact]
-    public void A_screen_readers_move_back_while_a_reply_correction_is_queued_still_lets_go_of_the_end()
+    // A screen reader's own move back while a reply's correction is queued is still the person's, the extent unchanged or
+    // grown by less than the move (review on #8511: a pixel of growth made a 1,000 move back look like the list's landing).
+    [Theory]
+    [InlineData(48000.0)]
+    [InlineData(48001.0)]
+    public void A_screen_readers_move_back_while_a_reply_correction_is_queued_still_lets_go_of_the_end(double grown)
     {
         var view = new SessionView { MeasuredExtent = 48000 };
         (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
         view.Moved(48000);
 
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = grown;
         view.ReplyForProbe();
         view.Moved(47700);
         view.DrainForProbe();
@@ -1497,6 +1501,48 @@ public sealed class ConversationEndPinTests
         view.Moved(45000, final: false); view.Moved(45000);
 
         Assert.False(view.Pinned, view.PinState());
+    }
+
+    // Review on #8511: a notch is near the end only if it began within a viewport of it. Moving on, or the end shrinking
+    // toward the view mid-notch, does not make one from further back the reader reaching the end.
+    [Theory]
+    [InlineData(46000.0, 46100.0, 46600.0, 45000.0)]
+    [InlineData(47300.0, 47500.0, 48000.0, 47000.0)]
+    public void A_notch_that_began_more_than_a_viewport_back_is_not_followed_when_the_list_clamps_it_onto_the_end(
+        double start, double moved, double remeasured, double clamped)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(start);
+
+        view.Scroller.Wheel(-120);
+        view.Moved(moved, final: false);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = remeasured;
+        view.Moved(moved, final: false);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = clamped;
+        view.Moved(clamped, final: false); view.Moved(clamped);
+
+        Assert.False(view.Pinned, view.PinState());
+    }
+
+    // Review on #8511: a notch the list clamps onto a remeasured end mid-way has reached the end, even if the reply then
+    // grows before the notch's final view change: the reader is followed again.
+    [Fact]
+    public void A_notch_clamped_onto_the_end_mid_way_still_takes_the_end_when_the_reply_then_grows()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(47700);
+
+        view.Scroller.Wheel(-120);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 47650;
+        view.Moved(47650, final: false);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 47800;
+        view.Moved(47650);
+
+        Assert.True(view.Pinned, view.PinState());
     }
 
     // Review P1 on #7929: the end a downward notch was aimed at outlived a reset of the view's input (a detach and
