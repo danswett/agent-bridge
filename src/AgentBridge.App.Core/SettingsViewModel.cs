@@ -82,6 +82,9 @@ public sealed partial class SettingsViewModel : Observable
     bool busy;
     int busyActions;
     string updateStatus = "";
+    // The "nothing newer" line a check here said ("Up to date", or a pre-release skipped), as said:
+    // the skip can clear before Reconcile looks (#8788).
+    string? upToDateSaid;
     string? updateVersion;
     // The release Settings itself saw downloaded and ready (its check, or its Restart to update),
     // whatever its status line says since (a Not now or a refusal clears that).
@@ -879,7 +882,7 @@ public sealed partial class SettingsViewModel : Observable
             }
             // "Up to date" from a check here, under a background download since gone: a newer
             // release found since is said, never hidden behind it (Copilot, ac778916).
-            else if (updateVersion is null && Downloaded is null && updater is ObservedUpdater { Found: { } since } && updateStatus == UpToDate)
+            else if (updateVersion is null && Downloaded is null && updater is ObservedUpdater { Found: { } since } && upToDateSaid is { } nothingNewer && updateStatus == nothingNewer)
             {
                 updateStatus = $"Version {since} has been found since; check for updates again.";
             }
@@ -1158,6 +1161,7 @@ public sealed partial class SettingsViewModel : Observable
         UpdateStatus = updateVersion is not { } v ? UpToDate
             : updater.Ready == v ? Ready(v)
             : $"Version {v} is available.";
+        upToDateSaid = updateVersion is null ? updateStatus : null;
         readyHere = updateVersion is { } found && updater.Ready == found ? found : null;
         foundAt = at;
         Raise(nameof(UpdateAvailable));

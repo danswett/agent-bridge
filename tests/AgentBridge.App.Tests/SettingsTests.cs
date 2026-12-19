@@ -3317,6 +3317,30 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal("Version 0.2.0 is no longer the newest; check for updates again.", page.UpdateStatus);
     }
 
+    // #8788 (Q2 on #8749): the "skipped" line a check here said gives way, as "Up to date" does, to a
+    // stable release a background check found since, even once that check clears the skip and the
+    // release's download fails.
+    [Fact]
+    public async Task A_skipped_pre_release_line_gives_way_to_a_release_found_since_whose_download_fails()
+    {
+        await Connected();
+        var observed = new ObservedUpdater(updater);
+        var page = new SettingsViewModel(connection, manager, observed, atSignIn, () => prefs, p => prefs = p, "0.1.0", "https://relay.default");
+        updater.Found = null;
+        updater.SkippedPrerelease = "0.3.0-beta.1";
+        await page.CheckForUpdatesAsync();
+        Assert.StartsWith("Running 0.1.0; 0.3.0-beta.1 is a pre-release", page.UpdateStatus);
+
+        updater.Found = "0.2.0";
+        updater.SkippedPrerelease = null;
+        Assert.Equal("0.2.0", await observed.CheckAsync());
+        updater.DownloadFails = new IOException("the connection was reset");
+        await Assert.ThrowsAsync<IOException>(() => observed.DownloadAsync(_ => { }));
+        page.UpdatesChanged();
+
+        Assert.Equal("Version 0.2.0 has been found since; check for updates again.", page.UpdateStatus);
+    }
+
     // Copilot's summary of 5d32c599: what the last check found on the old source was still what the
     // machine reported as available to its devices after Include pre-releases changed.
     [Fact]
