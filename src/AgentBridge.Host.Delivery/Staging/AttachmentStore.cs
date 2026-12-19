@@ -413,7 +413,7 @@ public sealed partial class AttachmentStore : IDisposable
         var names = new List<string>();
         foreach (var h in claim.Items)
         {
-            var (name, problem) = AttachmentFiles.Name(h.Start.Name, h.File is null ? h.Bytes : Head(h.File));
+            var (name, problem) = AttachmentFiles.Name(h.Start.Name, h.File is null ? h.Bytes : Head(h.File), head: h.File is not null);
             if (problem is not null) { throw new InvalidDataException(problem); }
             names.Add(name);
         }
@@ -637,7 +637,7 @@ public static partial class AttachmentFiles
     }
 
     // The staged file's name (without the random prefix), or why the file cannot be handed over.
-    public static (string Name, string? Problem) Name(string given, ReadOnlySpan<byte> bytes)
+    public static (string Name, string? Problem) Name(string given, ReadOnlySpan<byte> bytes, bool head = false)
     {
         var leaf = LastSegment().Replace(given, "");
         var extension = Path.GetExtension(leaf);
@@ -656,7 +656,7 @@ public static partial class AttachmentFiles
             }
         }
         // A text file whose words happen to start like a format's magic (a long message opening "GIF89a") stays text.
-        else if (!format.Extensions.Contains(extension) && !(extension is ".md" or ".txt" or ".log" && IsText(bytes)))
+        else if (!format.Extensions.Contains(extension) && !(extension is ".md" or ".txt" or ".log" && IsText(bytes, head)))
         {
             extension = format.Extensions[0];
         }
