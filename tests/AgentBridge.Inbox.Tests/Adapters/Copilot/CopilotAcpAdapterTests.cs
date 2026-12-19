@@ -826,6 +826,86 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Admitted, (await next.WaitAsync(HangGuard)).Outcome);
     }
 
+    // #8288 row 1 (N1a): a turn the runtime starts itself (a /every or /after scheduled prompt, background completion) is a turn too.
+    // Live-shaped (CLI 1.0.128 probe): github.com/copilot/sessionEvent notifications the client subscribed to at initialize.
+    void Runtime(string type, string data = "{}", string session = "sess_1", string? agentId = null) => agent.Say(
+        $$$"""{"jsonrpc":"2.0","method":"github.com/copilot/sessionEvent","params":{"sessionId":"{{{session}}}","type":"{{{type}}}","timestamp":"2026-12-17T16:24:31.355Z","data":{{{data}}}{{{(agentId is null ? "" : $",\"agentId\":\"{agentId}\"")}}}}}""");
+
+    [Fact]
+    public async Task Initialize_subscribes_to_the_runtimes_turn_events_as_an_automated_client()
+    {
+        var negotiate = adapter.NegotiateAsync(default);
+        var init = await agent.Next();
+        var meta = init.GetProperty("params").GetProperty("clientCapabilities").GetProperty("_meta").GetProperty("github.com/copilot");
+        Assert.Equal<string>(["assistant.turn_start", "assistant.idle"], meta.GetProperty("events").EnumerateArray().Select(e => e.GetString()!));
+        Assert.Equal(JsonValueKind.False, meta.GetProperty("interactive").ValueKind);
+        agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
+        await negotiate;
+    }
+
+    [Fact]
+    public async Task A_turn_the_runtime_starts_holds_prompts_until_it_settles_and_is_reported_as_a_turn()
+    {
+        await Ready();
+        // Not ours: another session's turn and a subagent's turn never start one.
+        Runtime("assistant.turn_start", """{"turnId":"0"}""", session: "sess_2");
+        Runtime("assistant.turn_start", """{"turnId":"0"}""", agentId: "sub-1");
+        Runtime("assistant.turn_start", """{"turnId":"0","interactionId":"i1","agentMode":"interactive"}""");
+        Runtime("assistant.turn_start", """{"turnId":"1"}"""); // a run has several model turns: still one runtime turn
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start").AsTask().WaitAsync(HangGuard);
+        var held = adapter.SendAsync(Env("after"), default);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        Assert.Equal(("acp-run-1", 1), adapter.Running is { } r ? (r.Turn, r.Held) : default);
+        Assert.Equal(("acp-run-1", 1), adapter.TurnReport is { } t ? (t.Turn, t.Held) : default);
+        Assert.Equal("acp-run-1", (await adapter.NegotiateAsync(default)).Snapshot.TurnId);
+        Assert.Equal(Outcome.Stale, (await adapter.CancelAsync(Guid.NewGuid(), adapter.RuntimeEpoch, "acp-run-1", 0, CancelScope.Session, default)).Outcome);
+        Runtime("assistant.idle", "{}", agentId: "sub-1");
+        Assert.True(await agent.Silent());
+        Runtime("assistant.idle");
+        var prompt = await Prompted("after");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        var events = await adapter.SubscribeAsync(0, default).Take(5).ToListAsync().AsTask().WaitAsync(HangGuard);
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:idle", "turn-start", "turn-end:end_turn"], events.Select(e => e.Kind));
+        Assert.Equal(("acp-run-1", "acp-run-1", "acp-turn-1"), (events[1].TurnId, events[2].TurnId, events[3].TurnId));
+        Assert.Null(events[1].OperationId);
+    }
+
+    [Fact]
+    public async Task The_runtimes_turn_events_during_our_own_prompt_are_that_prompts_turn()
+    {
+        var prompt = await Working("mine");
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        Runtime("assistant.idle");
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+        Assert.Null(adapter.Running);
+        await adapter.SendAsync(Env("next"), default);
+        await Prompted("next");
+    }
+
+    [Fact]
+    public async Task A_question_asked_in_a_runtime_turn_is_answerable_in_it_and_closed_when_it_settles()
+    {
+        await Ready();
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        AskPermission("7");
+        var q = await Asked();
+        Assert.NotNull(adapter.Question(q));
+        Runtime("assistant.idle", """{"aborted":true}""");
+        var closed = await agent.Next();
+        Assert.Equal((7, "cancelled"), (closed.GetProperty("id").GetInt32(), closed.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        Assert.Equal<string>(["negotiated", "turn-start", "question", "question-closed", "turn-end:aborted"], await Events(5));
+        Assert.Equal(Outcome.Stale, (await adapter.AnswerAsync(q, Answer(q, "allow_once"), default)).Outcome);
+
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        AskPermission("8");
+        var second = (await adapter.SubscribeAsync(0, default).Where(e => e.Kind == "question").Skip(1).FirstAsync().AsTask().WaitAsync(HangGuard));
+        Assert.Equal("acp-run-2", second.TurnId);
+        Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(second.QuestionId!.Value, Answer(second.QuestionId!.Value, "allow_once"), default)).Outcome);
+    }
+
     // The adapter's backoff and stall waits, each finishing only when a test releases it.
     sealed class Clock
     {

@@ -44,6 +44,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }, MaxInputBytes);
     // Turn-content session/update variants (prompt-turn#session-updates); command, mode, config, info and usage updates may come outside any turn.
     static readonly HashSet<string> TurnContent = ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"];
+    // The session events a runtime turn is read from: assistant.turn_start opens one (a run has several model turns) and assistant.idle settles it.
+    static readonly AcpClientMeta Subscribed = new(new(["assistant.turn_start", "assistant.idle"], Interactive: false));
     // Only identity, progress and result outlive submission: the payload is dropped once its prompt write was attempted or it was withdrawn.
     sealed class Op(Guid id, string fingerprint, InboxPromptBody prompt)
     {
@@ -92,6 +94,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     Task<Negotiation>? negotiation;
     string? sessionId;
     Turn? current, writing; // writing: its prompt write has started; current: written, awaiting its stopReason
+    // #8288 row 1: a turn the runtime started itself (a scheduled prompt, background work), from its assistant.turn_start to its assistant.idle.
+    // It holds prompts as our own turn does, and its questions bind to it. Never one while ours is writing or running.
+    sealed record RuntimeTurn(string Id, DateTimeOffset Since);
+    RuntimeTurn? runtime;
+    long runs;
+    string? Live => (current ?? writing)?.Id ?? runtime?.Id; // under gate: the turn a question or tool call now belongs to
     bool early, quiesced, lost, retrying; // early: turn content arrived for `writing` before its write completed
     int failures; // prompt errors since the last turn that ended normally
     object? backoff; // the backoff holding `retrying`, so only it, or a withdraw of its prompt, releases it
@@ -101,11 +109,14 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public string? Fault { get { lock (gate) { return fault; } } }
     DateTimeOffset since; // when `current`'s prompt was written
     public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
-    // The turn every next prompt waits on (one prompt per turn): its id, when its prompt was written, and how many prompts are held behind
-    // it. Null between turns. A turn that never ends (an agent looping, a lost response) holds them all, so the keeper watches this (KeeperWatch).
-    public (string Turn, DateTimeOffset Since, int Held)? Running { get { lock (gate) { return current is { } t ? (t.Id, since, held.Count) : null; } } }
+    // The turn every next prompt waits on (one prompt per turn): its id, when its prompt was written (or the runtime started it), and how many
+    // prompts are held behind it. Null between turns. A turn that never ends (an agent looping, a lost response) holds them all, so the keeper
+    // watches this (KeeperWatch).
+    public (string Turn, DateTimeOffset Since, int Held)? Running { get { lock (gate) { return current is { } t ? (t.Id, since, held.Count)
+        : runtime is { } r ? (r.Id, r.Since, held.Count) : null; } } }
     // The same, with how many held prompts are urgent: what the keeper reports to its host (KeeperTurnReport).
-    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent)) : null; } } }
+    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent), RuntimeEpoch)
+        : runtime is { } r ? new(r.Id, r.Since, held.Count, held.Count(o => o.Urgent), RuntimeEpoch) : null; } } }
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public bool CanLoadSession { get; private set; }
     // promptCapabilities.image from initialize: whether an attached image may go inline rather than as a link to its staged copy.
@@ -126,7 +137,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         lock (gate) { negotiation ??= Bounded(NegotiateOnceAsync()); }
         var n = await negotiation.WaitAsync(ct);
-        lock (gate) { return n with { Snapshot = new(current?.Id, new HashSet<Guid>(questions.Keys)) }; }
+        lock (gate) { return n with { Snapshot = new(current?.Id ?? runtime?.Id, new HashSet<Guid>(questions.Keys)) }; }
     }
     // What an open question shows a person: the tool call's title and kind, and the options the agent offered. Null once resolved.
     public AcpQuestion? Question(Guid questionId) { lock (gate) { return questions.GetValueOrDefault(questionId)?.Question; } }
@@ -146,7 +157,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     {
         acp.Notified += OnNotified; acp.Closed += OnClosed; acp.Requested += OnRequested;
         _ = acp.RunAsync();
-        var init = await acp.RequestAsync("initialize", new(1, new(new(false, false), false, forms ? new(new()) : null), new("agent-bridge", "1")), AcpJson.Default.AcpInitialize, default);
+        var init = await acp.RequestAsync("initialize", new(1, new(new(false, false), false, forms ? new(new()) : null, Subscribed), new("agent-bridge", "1")), AcpJson.Default.AcpInitialize, default);
         if (init.GetProperty("protocolVersion").GetInt32() != 1) { throw new NotSupportedException("acp:protocol-version"); }
         CanLoadSession = init.TryGetProperty("agentCapabilities", out var caps) && caps.TryGetProperty("loadSession", out var load) && load.ValueKind == JsonValueKind.True;
         TakesImages = caps.ValueKind == JsonValueKind.Object && caps.TryGetProperty("promptCapabilities", out var prompts) && prompts.ValueKind == JsonValueKind.Object
@@ -366,7 +377,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                     early = Known(op, envelope)
                         ?? (envelope.Origin.Kind != OriginKind.Person ? Done(Outcome.Refused, "answer-requires-person")
                         : envelope.Fields.QuestionId != questionId || !questions.TryGetValue(questionId, out asked!) ? Done(Outcome.Stale, "stale:question", RejectedStale)
-                        : asked.Turn != (current ?? writing)?.Id ? Done(Outcome.Stale, "stale:turn", RejectedStale)
+                        : asked.Turn != Live ? Done(Outcome.Stale, "stale:turn", RejectedStale)
                         : asked.Question.Fields is { } fields ? (content = FormContent(choice, fields)) is null ? Done(Outcome.Refused, "answer:not-the-forms-fields") : null
                         : !asked.Question.Options.Any(o => o.Id == choice) ? Done(Outcome.Refused, "answer:not-an-offered-option")
                         : answers.Count >= capacity && !answers.Any(a => a.Value.Result.IsCompleted) ? Done(Outcome.Refused, "backpressure:adapter-capacity")
@@ -421,7 +432,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         Turn turn; InboxPromptBody body; string session;
         lock (gate)
         {
-            if (writing is not null || current is not null || holdPrompts > 0 || quiesced || lost || retrying || held.Count == 0) { return; }
+            if (writing is not null || current is not null || runtime is not null || holdPrompts > 0 || quiesced || lost || retrying || held.Count == 0) { return; }
             // A prompt going again after an error answer keeps its turn id: its admission, receipt and any cancel all name that one.
             (writing, early) = (turn = new(held[0].Now.Turn ?? $"acp-turn-{++turns}", held[0], new(TaskCreationOptions.RunContinuationsAsynchronously)), false);
             held[0].Withdrawal.Unregister(); held[0].Cancel = default;
@@ -512,29 +523,37 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             foreach (var steered in turn.Steered) { steered.Now.Settled = true; }
             current = null;
             turn.Stall.Cancel();
-            // Its tool calls are done: an answer still unresolved stays admitted, never resolved later by a stray update. One whose evidence
-            // came while its response was still being written keeps it, and settles when that write does.
-            foreach (var call in resolving.Where(x => x.Value.Turn == turn.Id && !(x.Value.Seen && !x.Value.Written)).Select(x => x.Key).ToArray()) { resolving.Remove(call); }
-            foreach (var tool in tools.Where(x => x.Value.Turn == turn.Id).Select(x => x.Key).ToArray()) { tools.Remove(tool); }
-            // A question its turn outlived is closed for good: it can no longer be answered, and the agent is told "cancelled".
-            orphaned = [.. questions.Values.Where(q => q.Turn == turn.Id)];
-            foreach (var q in orphaned) { questions.Remove(q.Question.Id); Retire(q.Question.Id, q.Turn); Emit("question-closed", null, null, q.Question.Id); }
-            foreach (var gone in retired.Where(x => x.Value == turn.Id).Select(x => x.Key).ToArray()) { retired.Remove(gone); }
-            // Their "cancelled" must reach the agent before any next prompt: a later turn may reuse a native request id.
-            if (orphaned.Length > 0) { holdPrompts++; }
+            orphaned = EndUnderGate(turn.Id);
             Emit(stop is null ? "prompt-error" : "turn-end:" + stop, turn, stop is null or "cancelled" or "error" ? null : Processed);
             if (stop is not (null or "error")) { Recovered(); }
         }
-        if (orphaned.Length > 0)
-        {
-            try
-            {
-                foreach (var q in orphaned) { await Close(q.NativeId, q.Question.Fields is not null); }
-            }
-            catch (Exception e) when (e is not OutOfMemoryException) { } // the transport is gone: no next prompt can reach the agent either
-            finally { lock (gate) { holdPrompts--; } }
-        }
+        await CloseOrphansAsync(orphaned);
         turn.End.TrySetResult(stop);
+    }
+    // Under gate, as a turn ends: what it leaves behind is cleared, and the questions it outlived are closed (returned, for their "cancelled").
+    Asked[] EndUnderGate(string turnId)
+    {
+        // Its tool calls are done: an answer still unresolved stays admitted, never resolved later by a stray update. One whose evidence
+        // came while its response was still being written keeps it, and settles when that write does.
+        foreach (var call in resolving.Where(x => x.Value.Turn == turnId && !(x.Value.Seen && !x.Value.Written)).Select(x => x.Key).ToArray()) { resolving.Remove(call); }
+        foreach (var tool in tools.Where(x => x.Value.Turn == turnId).Select(x => x.Key).ToArray()) { tools.Remove(tool); }
+        // A question its turn outlived is closed for good: it can no longer be answered, and the agent is told "cancelled".
+        Asked[] orphaned = [.. questions.Values.Where(q => q.Turn == turnId)];
+        foreach (var q in orphaned) { questions.Remove(q.Question.Id); Retire(q.Question.Id, q.Turn); Emit("question-closed", null, null, q.Question.Id); }
+        foreach (var gone in retired.Where(x => x.Value == turnId).Select(x => x.Key).ToArray()) { retired.Remove(gone); }
+        // Their "cancelled" must reach the agent before any next prompt: a later turn may reuse a native request id.
+        if (orphaned.Length > 0) { holdPrompts++; }
+        return orphaned;
+    }
+    async Task CloseOrphansAsync(Asked[] orphaned)
+    {
+        if (orphaned.Length == 0) { return; }
+        try
+        {
+            foreach (var q in orphaned) { await Close(q.NativeId, q.Question.Fields is not null); }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { } // the transport is gone: no next prompt can reach the agent either
+        finally { lock (gate) { holdPrompts--; } }
     }
     // https://agentclientprotocol.com/protocol/v1/prompt-turn#cancellation: session/cancel is a session-scoped notification; the agent then
     // MUST answer the prompt with stopReason "cancelled". No expected-turn parameter exists, so the turn check is ours and pre-call only; results replay per turn.
@@ -624,11 +643,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Turn content for our session after the prompt was written is turn activity correlated to it: runtime-ingested.
     void OnNotified(string method, JsonElement p)
     {
+        if (method == "github.com/copilot/sessionEvent") { OnSessionEvent(p); return; }
         lock (gate)
         {
             var update = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var up) ? up : default;
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") is "tool_call" or "tool_call_update"
-                && Text(update, "toolCallId") is { } tool && (current ?? writing)?.Id is { } toolTurn)
+                && Text(update, "toolCallId") is { } tool && Live is { } toolTurn)
             {
                 var known = tools.GetValueOrDefault(tool);
                 if (!tools.ContainsKey(tool) && tools.Count >= capacity) { tools.Remove(tools.Keys.First()); }
@@ -644,6 +664,34 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
     }
     static string? Text(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+    // #8288 row 1: a turn the runtime started, not us (a scheduled prompt). While our own prompt is writing or running, its events are that
+    // prompt's turn. A subagent's events (params.agentId) are not the session's foreground. The wire carries no origin, so a runtime turn that
+    // starts while our prompt write is in flight is read as ours.
+    void OnSessionEvent(JsonElement p)
+    {
+        if (p.ValueKind != JsonValueKind.Object || p.TryGetProperty("agentId", out _)) { return; }
+        var data = p.TryGetProperty("data", out var d) ? d : default;
+        Asked[] orphaned;
+        lock (gate)
+        {
+            if (sessionId is null || Text(p, "sessionId") != sessionId || lost || writing is not null || current is not null) { return; }
+            switch (Text(p, "type"))
+            {
+                case "assistant.turn_start" when runtime is null:
+                    runtime = new($"acp-run-{++runs}", Clock());
+                    Emit("turn-start", null, null, turnId: runtime.Id);
+                    return;
+                case "assistant.idle" when runtime is { } r:
+                    orphaned = EndUnderGate(r.Id);
+                    var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
+                    Emit("turn-end:" + (aborted ? "aborted" : "idle"), null, null, turnId: r.Id);
+                    runtime = null;
+                    break;
+                default: return;
+            }
+        }
+        _ = Task.Run(async () => { await CloseOrphansAsync(orphaned); await PumpAsync(); });
+    }
     // session/request_permission for our session becomes one open question, bound to the turn it was asked in. Its id is derived from this
     // incarnation and the agent's request id, so a duplicate keeps its mapping, a replay after it was answered or closed never reopens it,
     // and the same native id in another session or incarnation never collides (§6). The request's toolCall may carry only its id
@@ -666,7 +714,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             var at = current ?? writing;
             // A permission request shows the agent running the prompt: a tool may have run, so an error answering it never sends it again.
             if (at is not null) { at.Acted = true; }
-            var turn = at?.Id;
+            var turn = Live;
             var qid = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes($"{RuntimeEpoch:N}|{session}|{turn}|{id.GetRawText()}")).AsSpan(0, 16));
             if (questions.ContainsKey(qid) || retired.ContainsKey(qid)) { return; }
             var toolCall = Text(call, "toolCallId");
@@ -681,7 +729,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 return;
             }
             questions[qid] = new(id, toolCall, turn, new(qid, title, kind ?? "", [.. options.Select(x => new AcpOption(x.Id!, x.Name ?? x.Id!, x.Kind ?? ""))]));
-            Emit("question", current ?? writing, null, qid);
+            Emit("question", current ?? writing, null, qid, turnId: turn);
         }
     }
     // elicitation/create (https://agentclientprotocol.com/rfds/elicitation), which Copilot's ask_user sends once forms are offered, becomes
@@ -708,7 +756,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             var at = current ?? writing;
             // A form shows the agent running the prompt (its ask_user tool ran), so the turn is never stalled or sent again, as for a permission request.
             if (at is not null && session == sessionId) { at.Acted = true; }
-            var turn = at?.Id;
+            var turn = Live;
             var qid = toolCall is null || session is null ? Guid.Empty : FormQuestionId(session, toolCall);
             // A duplicate of the open request keeps it. Another request for the same tool call (or one for an answered or closed one) cannot
             // be told apart from it by the host, so it is cancelled, as is a request-scoped form or one for another session.
@@ -721,7 +769,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 return;
             }
             questions[qid] = new(id, toolCall, turn, new(qid, message, "form", [], schema));
-            Emit("question", current ?? writing, null, qid);
+            Emit("question", current ?? writing, null, qid, turnId: turn);
         }
     }
     // The question a form for this tool call is, in this session: what the host names when it answers the ask_user it read from the events.
@@ -754,7 +802,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (current is { } t) { t.Op.Now.Reconciling = true; t.Stall.Cancel(); }
             // As is a prompt waiting to go again (Withdraw), before "unknown" is seen.
             foreach (var op in held.Where(o => o.Admission.Task.IsCompleted)) { op.Now.Reconciling = true; }
-            Emit("unknown", current, null);
+            Emit("unknown", current, null, turnId: runtime?.Id); // a runtime turn's end can no longer be seen either
+            runtime = null;
             foreach (var q in questions.Values) { Retire(q.Question.Id, q.Turn); Emit("question-closed", null, null, q.Question.Id); } // no response can reach the agent any more
             questions.Clear();
             resolving.Clear(); // nor can its evidence: answered questions stay admitted, never resolved
@@ -773,9 +822,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         op.Admission.TrySetResult(new(Outcome.Refused, Reason: reason, ProvenNoEffect: true));
     }
-    void Emit(string kind, Turn? t, ReceiptState? state, Guid? question = null, Guid? op = null)
+    void Emit(string kind, Turn? t, ReceiptState? state, Guid? question = null, Guid? op = null, string? turnId = null)
     {
-        log.Add(new(++cursor, kind, op ?? t?.Op.Key.Id, t?.Id, question, state));
+        log.Add(new(++cursor, kind, op ?? t?.Op.Key.Id, t?.Id ?? turnId, question, state));
         if (log.Count > capacity) { log.RemoveAt(0); }
         Interlocked.Exchange(ref changed, new(TaskCreationOptions.RunContinuationsAsynchronously)).SetResult();
     }
