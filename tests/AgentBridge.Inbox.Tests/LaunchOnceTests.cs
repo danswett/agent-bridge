@@ -319,7 +319,7 @@ public sealed class LaunchOnceTests : IDisposable
             Assert.Equal((2L, 0L), ((long)Sql(check, "PRAGMA user_version")!, (long)Sql(check, "SELECT count(*) FROM sqlite_schema WHERE name = 'launches'")!));
         }
         using var migrated = Open();
-        Assert.Equal((object)6L, migrated.Pragma("user_version"));
+        Assert.Equal((object)7L, migrated.Pragma("user_version"));
     }
 
     // The keeper reconnect (MESSAGING and LANE-NATIVE, Dec 14): a row still starting at a host restart is given up, never replaced, since its

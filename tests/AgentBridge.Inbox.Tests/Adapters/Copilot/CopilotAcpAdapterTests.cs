@@ -682,7 +682,7 @@ public sealed class CopilotAcpAdapterTests
         var negotiate = adapter.NegotiateAsync(default);
         var init = await agent.Next();
         var meta = init.GetProperty("params").GetProperty("clientCapabilities").GetProperty("_meta").GetProperty("github.com/copilot");
-        Assert.Equal<string>(["assistant.turn_start", "assistant.idle"], meta.GetProperty("events").EnumerateArray().Select(e => e.GetString()!));
+        Assert.Equal<string>(["assistant.turn_start", "assistant.idle", "session.schedule_created", "user.message"], meta.GetProperty("events").EnumerateArray().Select(e => e.GetString()!));
         Assert.Equal(JsonValueKind.False, meta.GetProperty("interactive").ValueKind);
         agent.Reply(init, """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
         agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
@@ -728,6 +728,33 @@ public sealed class CopilotAcpAdapterTests
         Assert.Null(adapter.Running);
         await adapter.SendAsync(Env("next"), default);
         await Prompted("next");
+    }
+
+    // #8288 row 1 (N1b): the runtime's schedules are raised for the ledger, during our own turn as well, and never another session's or a subagent's.
+    [Fact]
+    public async Task The_runtimes_schedules_and_their_fires_are_raised_for_the_ledger()
+    {
+        var seen = new List<AgentBridge.Inbox.Keeper.ScheduleNotice>();
+        adapter.Scheduled += n => { lock (seen) { seen.Add(n); } };
+        var prompt = await Working("/every 1h report");
+        Runtime("session.schedule_created", """{"id":1,"intervalMs":3600000,"prompt":"report","recurring":true,"origin":"user"}""");
+        Runtime("session.schedule_created", """{"id":2,"prompt":"tidy","recurring":true,"selfPaced":true}""");
+        Runtime("session.schedule_created", """{"id":3,"intervalMs":60000,"prompt":"x","recurring":false}""", session: "sess_2");
+        Runtime("session.schedule_created", """{"id":4,"intervalMs":60000,"prompt":"x","recurring":false}""", agentId: "sub-1");
+        Runtime("session.schedule_created", """{"id":5,"recurring":false}"""); // no prompt, no interval: not a schedule
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn"], await Events(3));
+        Runtime("user.message", """{"content":"report","source":"schedule-1"}""");
+        Runtime("user.message", """{"content":"hi","source":"user"}""");
+        Runtime("user.message", """{"content":"x","source":"schedule-+1"}""");
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start" && e.TurnId == "acp-run-1").AsTask().WaitAsync(HangGuard);
+        lock (seen)
+        {
+            Assert.Equal<string>(["1 made report 3600000 recurring", "2 made tidy  recurring", "1 fired   once"],
+                seen.Select(n => $"{n.RuntimeId} {(n.Fired ? "fired" : "made")} {n.Prompt} {n.IntervalMs} {(n.Recurring ? "recurring" : "once")}"));
+            Assert.All(seen, n => Assert.Equal(("sess_1", adapter.RuntimeEpoch), (n.Session, n.Epoch)));
+        }
     }
 
     [Fact]

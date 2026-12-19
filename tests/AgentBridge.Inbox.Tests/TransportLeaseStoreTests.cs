@@ -75,7 +75,7 @@ public sealed class TransportLeaseStoreTests : IDisposable
         using (Open()) { }
         Sql("DROP TABLE transport_lease; PRAGMA user_version=5;");
         using var migrated = Open();
-        Assert.Equal(((object)6L, (TransportLease?)null), (migrated.Pragma("user_version"), ((ITransportLeases)migrated).Current));
+        Assert.Equal(((object)7L, (TransportLease?)null), (migrated.Pragma("user_version"), ((ITransportLeases)migrated).Current));
         Assert.NotNull(Owner(migrated).Claim("sup-a"));
     }
 }
