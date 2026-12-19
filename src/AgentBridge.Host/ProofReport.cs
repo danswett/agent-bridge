@@ -80,7 +80,10 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
             // Dark: the file is written only where the supervisor owns updates. The pipe answers everywhere.
             var root = UpdateOwner.RootOf(host.Payload) is { } installation && UpdateOwner.Supervisor(installation) ? installation : null;
             var (pid, started) = (current.Pid, current.Started);
-            string[]? headless = null;
+            // The sessions a pass named, once: each is asked whether it is headless until that could be read.
+            List<string> headless = [];
+            HashSet<string>? unsure = null;
+            SessionStopSafetySnapshot? seen = null;
             // last is what was last said; written is what the file holds. A write that fails is tried again at every look
             // until the file holds what was said, so one locked moment never leaves the supervisor an earlier report.
             string? last = null, written = null;
@@ -106,19 +109,27 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
                 var left = Within - time.GetElapsedTime(began);
                 var serving = host.Serving();
                 if (serving && !pipe && left > TimeSpan.Zero) { pipe = await AnswersAsync(left < PipeWait ? left : PipeWait, stopping).ConfigureAwait(false); }
-                var pass = serving ? host.Pass() : null;
-                if (pass is not null) { headless ??= [.. pass.Sessions.Select(s => s.Session.Id).Where(IsHeadless)]; }
+                // A pass under way says nothing new: the last whole one stands.
+                var pass = serving ? (seen = host.Pass() ?? seen) : null;
+                if (pass is not null) { unsure ??= [.. pass.Sessions.Select(s => s.Session.Id)]; }
+                foreach (var id in unsure?.ToArray() ?? [])
+                {
+                    if (IsHeadless(id) is not { } known) { continue; }
+                    unsure!.Remove(id);
+                    if (known) { headless.Add(id); }
+                }
                 var back = Back();
-                var awaited = (headless ?? []).Where(id => !back.Contains(id)).ToArray();
+                var awaited = headless.Where(id => !back.Contains(id)).ToArray();
                 List<string> unresolved = [];
                 if (pass?.Held is { } held) { unresolved.Add($"discovery held: {held.Reason}"); }
                 if (host.StoreFault() is { } fault) { unresolved.Add($"inbox store: {fault}"); }
                 unresolved.AddRange((pass?.Sessions ?? []).Where(s => s.Process is not { Id: > 0 }).Select(s => $"session {s.Session.Id}: its process is unknown"));
                 unresolved.AddRange(awaited.Select(id => $"session {id}: its keeper has not registered"));
+                unresolved.AddRange((unsure ?? []).Select(id => $"session {id}: whether it is headless could not be read"));
                 if (unresolved.Count > HostProof.MostUnresolved)
                 { unresolved = [.. unresolved.Take(HostProof.MostUnresolved - 1), $"and {unresolved.Count - HostProof.MostUnresolved + 1} more"]; }
                 left = Within - time.GetElapsedTime(began);
-                var final = left <= TimeSpan.Zero || (pipe && pass is not null && awaited.Length == 0 && host.Cut.IsCompleted);
+                var final = left <= TimeSpan.Zero || (pipe && pass is not null && awaited.Length == 0 && unsure is { Count: 0 } && host.Cut.IsCompleted);
                 var proof = new HostProof(host.Version, current.Folder, host.Profile, pid, started, time.GetUtcNow(), final, pipe, serving, pass is not null,
                     host.Relay(), pass?.Sessions.Count ?? 0, back.Count, unresolved, host.Cut.IsCompletedSuccessfully ? host.Cut.Result : []);
                 // Written only when something in it changed, so a start writes a handful of times and then never again.
@@ -152,10 +163,11 @@ sealed class ProofReport(ProofInputs host, Action<string> log)
     }
 
     // A session whose input is its inbox is a headless one. A store that cannot be read is said by StoreFault, not here.
-    bool IsHeadless(string session)
+    // One that cannot be read is null: asked again at the next look, never taken as typed.
+    bool? IsHeadless(string session)
     {
         try { return host.Headless(session); }
-        catch (Exception e) when (e is not OutOfMemoryException) { return false; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
     }
 
     // The store that names a keeper's session may be unreadable for a moment: then none is counted back at this look.

@@ -175,6 +175,7 @@ public sealed class ProofReportTests : IDisposable
     [Fact]
     public async Task A_report_that_cannot_be_written_for_a_moment_is_written_once_it_can_be()
     {
+        if (!OperatingSystem.IsWindows()) { return; } // holding the file stops its replacement only on Windows
         SupervisorOwns();
         var path = InstallStateFile.ProofPath(root, "default")!;
         File.WriteAllText(path, "{\"version\":\"0.1.1\",\"pid\":4120,\"started\":638700000000000000,\"final\":true}");
@@ -192,6 +193,34 @@ public sealed class ProofReportTests : IDisposable
                 "proof: the report beside the record is written again"], logged.Where(m => !m.StartsWith("proof: serving", StringComparison.Ordinal)));
         }
         finally { held.Dispose(); }
+    }
+
+    // A pass that is under way (null) after one that completed is not "no pass": the last whole one stands at the deadline.
+    [Fact]
+    public async Task A_pass_under_way_at_the_deadline_does_not_undo_the_last_whole_one()
+    {
+        pass = Pass(("headless-1", 300));
+        headless.Add("headless-1");
+        var report = Report();
+
+        await RunAsync(report, during: () => pass = null);
+
+        Assert.True(report.Now() is { Final: true, Reattached: true, Sessions: 1 } proof && proof.ToProof().Serving);
+    }
+
+    // Whether a session is headless, unread for a moment, is asked again: it is not taken as "typed" and dropped.
+    [Fact]
+    public async Task A_session_whose_kind_could_not_be_read_at_first_is_asked_again()
+    {
+        pass = Pass(("headless-1", 300));
+        headless.Add("headless-1");
+        throws = "headless";
+        var report = Report();
+
+        var took = await RunAsync(report, during: () => throws = null);
+
+        Assert.Equal(ProofReport.Within, took);
+        Assert.Equal(["session headless-1: its keeper has not registered"], report.Now().Unresolved);
     }
 
     // A store that cannot be read for a moment is not a failed start; and whatever does stop the report stops only the report.
@@ -213,6 +242,7 @@ public sealed class ProofReportTests : IDisposable
 
     // The probe the host runs against itself, against a real pipe in this process: a refusal is an answer too.
     [Theory]
+    [Trait("Category", "Network")]
     [InlineData(false)]
     [InlineData(true)]
     public async Task The_hosts_own_probe_is_answered_by_a_pipe_that_serves_whatever_it_says(bool refuses)
