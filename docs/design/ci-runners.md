@@ -294,9 +294,12 @@ of its runners. A dispatch takes the pool only with the boolean input
 shard run on the Windows runners, with no idle check (the run skips `runner-pool` and `main-spill`) or per-VM cap (a shard
 queues for the pool, never falls back to hosted or `ab-ci-main`), and `light-node`, `light-dotnet` and `light-pwa` on the
 Linux runner, whatever `AB_CI_LINUX_PRODUCT` says. Ubuntu product shards listed in `AB_CI_RELEASE_LINUX_SHARDS` (for
-example `4`; never shard 1, whose relay container leaves state behind) queue for the Linux runners the same way. With it
-unset (the default) the Ubuntu product shards, Windows on Arm, `ha-integration`, the app
-jobs, the gates, `sign`, `publish`, `attest`, `relay-image-sarif` and `ring-drift` stay hosted: what ships, and the
+example `4`; never shard 1, whose relay container leaves state behind) queue for the Linux runners the same way. With
+the repository variable `AB_CI_RELEASE_RUNNER` `true`, `quality-gate` and `app-gate` (pwsh, `gh` and `dotnet`; no
+signing identity, nothing shipped) do too, since hosted Ubuntu starves behind PR runs; unset it to put them back.
+`publish-gate` stays hosted: it is on the shipping chain. With both unset (the default) the Ubuntu product shards,
+Windows on Arm, `ha-integration`, the app jobs, the other gates, `sign`, `publish`, `attest`, `relay-image-sarif` and
+`ring-drift` stay hosted: what ships, and the
 signing identity, are built and held only on fresh machines. The runners need what `ab-ci-main` and `ab-ci-linux` have
 (`gh`, Git's bash, `AGENT_BRIDGE_NUGET_SOURCE`). To take one out of rotation, remove its `ab-ci-release` label. With none
 online a ticked dispatch waits, the train's too: cancel it and dispatch `dev` without `use_ab_ci`. They run on the same
