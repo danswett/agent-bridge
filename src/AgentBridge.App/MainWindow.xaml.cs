@@ -215,12 +215,17 @@ public sealed partial class MainWindow : Window
     internal AutoSuggestBox Search => SearchBox;
     internal string CurrentPage => (Nav.SelectedItem as NavigationViewItem)?.Tag as string ?? "";
 
+    // Told each time the window is brought up after the start (#8446): the first one is when an app started in the tray
+    // became usable.
+    internal Action? Brought { get; set; }
+
     public void ShowInFront()
     {
         AppWindow.Show();
         if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } p) { p.Restore(); }
         Activate();
         TrayIcon.SetForegroundWindow(Handle);
+        Brought?.Invoke();
     }
 
     public void HideToTray()
