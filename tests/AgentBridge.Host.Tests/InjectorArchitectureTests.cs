@@ -28,6 +28,9 @@ public sealed class InjectorArchitectureTests
             [typeof(int), typeof(DateTimeOffset), typeof(CancellationToken)])!,
     ];
 
+    // The typed-send mark wrapper is private; it marks a send around the forwarded plan.
+    static readonly Type TypedSendMarked = typeof(TypedSendMarks).GetNestedType("Marked", BindingFlags.NonPublic)!;
+
     // Production injector constructors only wire dependencies; none takes or types a plan.
     static readonly ConstructorInfo[] InjectorConstructors =
     [
@@ -35,6 +38,7 @@ public sealed class InjectorArchitectureTests
         Constructor(typeof(GateTrackedInjector), typeof(IConsoleInjector), typeof(DeliveryGate)),
         Constructor(typeof(InboxOwnedConsoleFence), typeof(IConsoleInjector), typeof(Func<int, IEnumerable<string>>), typeof(IInputOwnership), typeof(Action<string>)),
         Constructor(typeof(HostSettings).Assembly.GetType("NoScreens", throwOnError: true)!),
+        Constructor(TypedSendMarked, typeof(IConsoleInjector), typeof(TypedSendMarks)),
     ];
 
     static ConstructorInfo Constructor(Type type, params Type[] parameters) =>
@@ -139,7 +143,7 @@ public sealed class InjectorArchitectureTests
     }
 
     // The wrappers only forward the plan they were handed, or (the inbox ownership fence) refuse it untyped.
-    static readonly Type[] Wrappers = [typeof(GateTrackedInjector), typeof(InboxOwnedConsoleFence)];
+    static readonly Type[] Wrappers = [typeof(GateTrackedInjector), typeof(InboxOwnedConsoleFence), TypedSendMarked];
 
     [Theory]
     [InlineData(typeof(GateTrackedInjector)), InlineData(typeof(InboxOwnedConsoleFence))]

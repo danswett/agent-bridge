@@ -15,3 +15,8 @@ public static class HostUpdateOps
 // Leaving: always true. WithinMs: how long from this answer until the host has exited by its own clock, whoever is
 // watching; a second ask gets what is left of the first one's time, never a new term.
 public sealed record HandOverResult(bool Leaving, int WithinMs);
+
+// A typed send the host before this one had begun and not finished when it ended (decision D3): the message may not have
+// arrived. Pid: the console's process. Sessions: the sessions bound to it then (usually one; none when that was not
+// known). At: when the send began.
+public sealed record CutSend(int Pid, IReadOnlyList<string> Sessions, DateTimeOffset At);

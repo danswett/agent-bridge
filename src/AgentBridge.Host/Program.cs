@@ -616,7 +616,12 @@ async Task<int> ServeAsync(HostHandover handover)
     source.FleetTitle = fleetNames.HeadlessTitle(id => { try { return hostInbox.Owns(id); } catch (Exception) { return false; } });
     // A process is held by every session discovery binds to it, by recorded pid or tracked process, so either binding refuses.
     IEnumerable<string> InboxHolders(int pid) => source.Snapshot().Where(s => s.ProcessId == pid || source.ProcessOf(s.Id)?.Id == pid).Select(s => s.Id);
-    IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(inner, InboxHolders, inputOwnership, Log);
+    // #8403 (decision D3): each typed send is marked in the profile before its worker starts and unmarked when it ends, so a host ended mid-send
+    // leaves the next one able to say which message may not have arrived. Marks are written only where the supervisor owns updates; what the
+    // last host left is read here once, off this thread.
+    var typedSends = new TypedSendMarks(identity.Folder, () => SupervisorHandOver.Owns(AppContext.BaseDirectory), InboxHolders, TimeProvider.System, Log);
+    _ = typedSends.Previous();
+    IConsoleInjector Fenced(IConsoleInjector inner) => new InboxOwnedConsoleFence(typedSends.Over(inner), InboxHolders, inputOwnership, Log);
     // Five-second samples for sessions or feeds; otherwise only the minute host-log cadence.
     await using var load = HostLoadSampling.Create(settings, source, new AgentBridge.Host.Core.Load.SystemProcessTable(), relay: !localOnly);
     var lastLoadLog = DateTimeOffset.MinValue;
