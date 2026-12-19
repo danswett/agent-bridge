@@ -71,10 +71,13 @@ public sealed class CodexAppServerAdapterTests
     public async Task Negotiation_declares_turn_scoped_cancel_only_and_a_send_while_idle_starts_one_turn_through_completion()
     {
         var caps = (await Ready()).Capabilities;
-        Assert.Equal((true, false), (caps.Allows(Cap.Append) && caps.Allows(Cap.NextTurn), caps.Allows(Cap.Steer) || caps.Allows(Cap.EffectTimeFencing)));
+        Assert.Equal((true, false), (caps.Allows(Cap.Append) && caps.Allows(Cap.NextTurn), caps.Allows(Cap.BackgroundPhase) || caps.Allows(Cap.SafePoints) || caps.Allows(Cap.ConcurrentOwnerInput)));
+        // Steering (§5a): Codex steers into the open turn, and its server checks the turn itself.
+        Assert.True(caps.Allows(Cap.Steer) && caps.Allows(Cap.NextEligibleBoundary) && caps.Allows(Cap.EffectTimeFencing));
         Assert.Equal((true, true, true), (caps.Allows(Cap.Questions), caps.Allows(Cap.Answer), caps.Allows(Cap.AnswerResolution)));
         Assert.Equal((Support.Qualified, "turn", "cancel-unknown-only"), (caps.Declared[Cap.CancelScope].Level, caps.Declared[Cap.CancelScope].Reason, caps.Declared[Cap.CancelTurn].Reason));
-        Assert.Equal((Outcome.Unsupported, true), await adapter.SteerAsync(Env("now"), default) is var s ? (s.Outcome, s.ProvenNoEffect) : default);
+        // An envelope that names no turn is never steered anywhere (steering: CodexSteerTests).
+        Assert.Equal((Outcome.Stale, true), await adapter.SteerAsync(Env("now"), default) is var s ? (s.Outcome, s.ProvenNoEffect) : default);
         Assert.Equal((Outcome.Unsupported, true, "unsupported:max-input-bytes"), await adapter.SendAsync(Env("", pad: 256 * 1024 + 1), default) is var big ? (big.Outcome, big.ProvenNoEffect, big.Reason) : default);
         var env = Env("hello");
         var admission = adapter.SendAsync(env, default);
