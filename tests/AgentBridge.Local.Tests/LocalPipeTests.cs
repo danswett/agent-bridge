@@ -429,6 +429,16 @@ public sealed class LocalPipeTests : IAsyncDisposable
         Assert.Empty(ProcessChain.Of(id));
     }
 
+    // #6669: an id-less inbox read compares each step's user and integrity level with the host's own.
+    [Fact]
+    public void A_windows_chain_reads_each_process_user_and_integrity_level()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var self = ProcessChain.Of(Environment.ProcessId)[0];
+        Assert.Equal(System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value, self.User);
+        Assert.True(self.Level >= 0x2000, $"level {self.Level}");
+    }
+
     static bool Listed(int id) => System.Diagnostics.Process.GetProcesses().Count(p => { using (p) { return p.Id == id; } }) > 0;
 }
 

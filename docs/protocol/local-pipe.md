@@ -768,7 +768,10 @@ Pipe only. A script credential is refused, as it is for every op except `fleet.l
 ```
 
 **Who can read.** The named `session` and the caller's process ancestry must resolve to the same live
-session.
+session. A read without `session` (#6669) resolves the one live session in the caller's ancestry, and only when every
+process from the caller up to that session runs as the host's user at the host's integrity level; otherwise it is refused
+`ancestry-foreign` (a step differs), `ancestry-unreadable` (a step, or the host's own token, could not be read, or no
+session matches) or `ancestry-ambiguous`. Its page reply adds `session`, the resolved id.
 
 **Reading.** `inbox.read` without `page` serves the next page of unread messages, up to `through`.
 With `page` it replays that earlier page instead. Either way it commits nothing.
@@ -788,7 +791,7 @@ records, and the host's `read` (committed). Whether the model processed a body i
 
 **The reply.** Every reply is `{ text, page, through, more }`, or `{ page }` for a commit, or only
 `{ refused }`. A refusal reason is one of: `unavailable`, `request`, `session-mismatch`,
-`ancestry-unreadable`, `ancestry-ambiguous`, `through`, `uncertain`, `pageBudget` or `page`.
+`ancestry-unreadable`, `ancestry-ambiguous`, `ancestry-foreign`, `through`, `uncertain`, `pageBudget` or `page`.
 `request` means the data was malformed: a field other than `session`, `through` or `page`, a field
 that isn't a string, `through` sent with `page`, or a commit without a page. A commit for `last` is
 refused `page`. A refusal returns no messages and commits nothing. Its log line holds ids and the
@@ -805,18 +808,18 @@ with `end page=<token> through=m<N> more=<bool>`. The whole reply fits in one pi
 
 #### The `inbox read` command
 
-`agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]`
+`agent-bridge-host inbox read [--session-id <id>] [--through m<N> | --page <token>|last] [--profile <name>]`
 sends `hello`, then `inbox.read`. Before printing, it records each new frame in its local ingest log
 (see below) and drops frames it already printed. It then prints the text to stdout, flushes stdout,
 and only then sends `inbox.commit` for the page it served. If the ingest log cannot be written, it
 prints nothing, commits nothing and exits 20. If printing fails, it commits nothing. A `--page`
-replay is printed as it is, is not logged and commits nothing. `--session-id` is required and is never taken from the environment. It takes the full id or the 16-hex short id fleet tools print (its first 16 hex digits); the host binds either to the caller's own session, and the ingest log is keyed by the short id, so both forms share one log. `inbox show`, `spill`, `purge` and `ring` take either form too: a short id names the one session with mail it prefixes, and refuses `session-ambiguous` if two do. stderr carries
+replay is printed as it is, is not logged and commits nothing. `--session-id` is never taken from the environment. Without it (the compact doorbell pointer, #6669), the command first asks the host to resolve the caller's session, then reads again by that id, so the ingest log is still keyed and locked per session; a refusal adds a line naming `--session-id`. `--page` needs `--session-id`. It takes the full id or the 16-hex short id fleet tools print (its first 16 hex digits); the host binds either to the caller's own session, and the ingest log is keyed by the short id, so both forms share one log. `inbox show`, `spill`, `purge` and `ring` take either form too: a short id names the one session with mail it prefixes, and refuses `session-ambiguous` if two do. stderr carries
 fixed words only: never a body, a sender or host error text. Exit codes:
 
 | Code | Meaning |
 |---|---|
 | 0 | messages printed and committed (or a replay printed) |
-| 2 | usage: missing `--session-id`, `--through` with `--page`, an unknown or repeated option, a value over 256 characters; nothing is sent |
+| 2 | usage: `--page` without `--session-id`, `--through` with `--page`, an unknown or repeated option, a value over 256 characters; nothing is sent |
 | 10 | no unread messages |
 | 11 | no unread messages, only expired counts |
 | 12 | no readable messages: only held ones the host could not verify (the page starts with `[ab:held=`) |
@@ -825,6 +828,7 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 29 | refused for a reason this command does not know |
 | 30 | printed, but not confirmed: the commit was refused or its reply was lost, or the ingest log could not record the print so nothing was committed; a later read serves the page again if it is still unread |
 | 31 | the page could not be printed (including to a pipe whose reader has closed, or to a redirected stdout with no usable handle) and was not committed |
+| 32 | refused `ancestry-foreign`: a read without `--session-id` crossed another user or integrity level |
 
 ### `keeper.register` (headless launch, L1a-2b)
 

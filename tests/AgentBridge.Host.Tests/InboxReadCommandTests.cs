@@ -101,7 +101,6 @@ public sealed class InboxReadCommandTests : IDisposable
         using var unnamed = new StringWriter();
         Assert.Equal(InboxReadCommand.Exit.Unavailable, await InboxReadCommand.ExecuteAsync(["inbox", "read"], unnamed, TextWriter.Null, Host(Served(Page)), folder));
         Assert.Empty(unnamed.ToString());
-        Assert.Equal(InboxReadCommand.Exit.Usage, await Run(Host(Served(Page)), TextWriter.Null, TextWriter.Null, "--page", Token));
     }
 
     [Fact]
@@ -373,7 +372,7 @@ public sealed class InboxReadCommandTests : IDisposable
     }
 
     [Theory]
-    [InlineData]
+    [InlineData("--page", "last")]
     [InlineData("--session-id")]
     [InlineData("--session-id", "")]
     [InlineData("--session-id", Session, "--through", "m2", "--page", "last")]

@@ -15,7 +15,7 @@ namespace AgentBridge.Host;
 // log (#6400): a confirmed emission is dropped; an unconfirmed intent replays flagged with the same id, never loses a body.
 public static class InboxReadCommand
 {
-    public const string Usage = "agent-bridge-host inbox read --session-id <id> [--through m<N> | --page <token>|last] [--profile <name>]";
+    public const string Usage = "agent-bridge-host inbox read [--session-id <id>] [--through m<N> | --page <token>|last] [--profile <name>]";
     const string Empty = "No unread messages.\n\n", Held = "[ab:held=";
     // Far above any session id, page token or m<N>, and far below the 48 KiB pipe frame, so no value can overflow it.
     const int MaxValue = 256;
@@ -30,11 +30,11 @@ public static class InboxReadCommand
     static readonly Dictionary<string, int> Refusals = new(StringComparer.Ordinal)
     {
         ["unavailable"] = Exit.Unavailable, ["request"] = Exit.Request, ["session-mismatch"] = Exit.SessionMismatch,
-        ["ancestry-unreadable"] = Exit.AncestryUnreadable, ["ancestry-ambiguous"] = Exit.AncestryAmbiguous,
+        ["ancestry-unreadable"] = Exit.AncestryUnreadable, ["ancestry-ambiguous"] = Exit.AncestryAmbiguous, ["ancestry-foreign"] = Exit.AncestryForeign,
         ["through"] = Exit.Through, ["uncertain"] = Exit.StoreDamaged, ["pageBudget"] = Exit.PageBudget, ["page"] = Exit.Page,
     };
 
-    sealed record Options(string Session, string? Through, string? Page, string Profile);
+    sealed record Options(string? Session, string? Through, string? Page, string Profile);
 
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
         Func<LocalEndpoint, Task<LocalChannel>>? connect = null)
@@ -58,6 +58,7 @@ public static class InboxReadCommand
         Func<string, object?, Task<JsonElement>> request, string? ingest = null)
     {
         if (Parse(args) is not { } options) { error.WriteLine("usage: " + Usage); return Exit.Usage; }
+        if (options.Session is null) { return await Unnamed(args, options, output, error, request, ingest); }
         const string Unrecorded = "inbox read: could not record the page before printing it; it was not printed or committed";
         InboxIngestLog? log = null;
         // Held from before the page is requested until its commit, so reads of one session fetch, print and commit in turn.
@@ -98,6 +99,25 @@ public static class InboxReadCommand
         catch (Exception e) when (Failure(e)) { }
         error.WriteLine("inbox read: the page was printed but its commit was not confirmed; a later read serves it again if it is still unread");
         return Exit.Uncommitted;
+    }
+
+    // #6669: the compact pointer names no id. The host resolves the caller's own session from its ancestry, then the read
+    // runs again by that id, so it takes the session's ingest lock first; the host serves the uncommitted page again.
+    static async Task<int> Unnamed(IReadOnlyList<string> args, Options options, TextWriter output, TextWriter error,
+        Func<string, object?, Task<JsonElement>> request, string? ingest)
+    {
+        JsonElement reply;
+        try { await request(Ops.Hello, null); reply = await request(InboxReadOps.Read, options.Through is { } through ? new { through } : new { }); }
+        catch (Exception e) when (Failure(e)) { return Unreachable(error); }
+        if (Refusal(reply) is { } refused)
+        {
+            var code = Refuse(refused, error);
+            error.WriteLine("inbox read: name your session: agent-bridge-host inbox read --session-id <id>");
+            return code;
+        }
+        if (Text(reply, "session") is not { } session || string.IsNullOrWhiteSpace(session) || session.Length > MaxValue || session.StartsWith("--", StringComparison.Ordinal))
+        { return Unreachable(error); }
+        return await ExecuteAsync([.. args, "--session-id", session], output, error, request, ingest);
     }
 
     internal static StreamWriter Redirected(nint handle) => Writer(Raw(handle));
@@ -147,8 +167,10 @@ public static class InboxReadCommand
                 || args[i + 1].Length > MaxValue || !values.TryAdd(args[i], args[i + 1])) { return null; }
         }
         var profile = values.GetValueOrDefault("--profile", "default");
-        if (!values.TryGetValue("--session-id", out var session) || !Identity.IsValidProfile(profile)
-            || values.ContainsKey("--through") && values.ContainsKey("--page")) { return null; }
+        // A --page token is its session's, so a replay names it.
+        var session = values.GetValueOrDefault("--session-id");
+        if (!Identity.IsValidProfile(profile) || values.ContainsKey("--through") && values.ContainsKey("--page")
+            || session is null && values.ContainsKey("--page")) { return null; }
         return new(session, values.GetValueOrDefault("--through"), values.GetValueOrDefault("--page"), profile);
     }
 

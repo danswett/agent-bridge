@@ -7,7 +7,7 @@ namespace AgentBridge.Local;
 
 // One process in a chain of ancestors: its id, when it started (which tells it from a later
 // process given the same id), and the full path of its executable, each null when the OS would
-// not say.
+// not say. User (its SID) and Level (its integrity RID) are read on Windows only (#6669).
 public sealed record PeerProcess(int Id, DateTimeOffset? StartedAt, string? Image)
 {
     public string? User { get; init; }
@@ -45,7 +45,9 @@ public static class ProcessChain
     }
 
     // One process as a whole-table listing gives it: its parent, start and image.
-    internal sealed record Listed(int Parent, DateTimeOffset? StartedAt, string? Image);
+    internal sealed record Listed(int Parent, DateTimeOffset? StartedAt, string? Image, string? User = null, long? Level = null);
+
+    static PeerProcess Step(int id, Listed l) => new(id, l.StartedAt, l.Image) { User = l.User, Level = l.Level };
 
     // Walks a table of every process from one to the top. Each step's parent must be in the
     // table and have started no later than its child (a second of slack): one that has gone, or
@@ -59,13 +61,13 @@ public static class ProcessChain
     internal static ProcessAncestry Walk(int processId, IReadOnlyDictionary<int, Listed> table)
     {
         if (!table.TryGetValue(processId, out var self)) { return ProcessAncestry.Unknown; }
-        var chain = new List<PeerProcess> { new(processId, self.StartedAt, self.Image) };
+        var chain = new List<PeerProcess> { Step(processId, self) };
         var seen = new HashSet<int> { processId };
         var entry = self;
         while (chain.Count < MaxDepth && entry.Parent > 0 && !seen.Contains(entry.Parent) && table.TryGetValue(entry.Parent, out var parent))
         {
             if (entry.StartedAt is { } c && parent.StartedAt is { } p && p > c + TimeSpan.FromSeconds(1)) { break; }
-            chain.Add(new PeerProcess(entry.Parent, parent.StartedAt, parent.Image));
+            chain.Add(Step(entry.Parent, parent));
             seen.Add(entry.Parent);
             entry = parent;
         }
@@ -87,8 +89,8 @@ public static class ProcessChain
         var current = processId;
         for (var depth = 0; depth <= MaxDepth && snapshot.TryGetValue(current, out var entry) && !table.ContainsKey(current); depth++)
         {
-            var (started, image) = Open(current);
-            table[current] = new Listed(entry.Parent, started, image ?? entry.Name);
+            var (started, image, user, level) = Open(current);
+            table[current] = new Listed(entry.Parent, started, image ?? entry.Name, user, level);
             current = entry.Parent;
         }
         return Walk(processId, table);
@@ -113,19 +115,36 @@ public static class ProcessChain
     }
 
     [SupportedOSPlatform("windows")]
-    static (DateTimeOffset? Started, string? Image) Open(int processId)
+    static (DateTimeOffset? Started, string? Image, string? User, long? Level) Open(int processId)
     {
         var process = OpenProcess(ProcessQueryLimitedInformation, false, (uint)processId);
-        if (process == 0) { return (null, null); }
+        if (process == 0) { return (null, null, null, null); }
         try
         {
             DateTimeOffset? started = GetProcessTimes(process, out var created, out _, out _, out _) ? DateTimeOffset.FromFileTime(created).ToUniversalTime() : null;
             var buffer = new StringBuilder(1024);
             var size = buffer.Capacity;
             var image = QueryFullProcessImageNameW(process, 0, buffer, ref size) ? buffer.ToString(0, size) : null;
-            return (started, image);
+            if (!OpenProcessToken(process, TokenQuery, out var token)) { return (started, image, null, null); }
+            try
+            {
+                var level = Sid(token, TokenIntegrityLevel);
+                return (started, image, Sid(token, TokenUser), level is null ? null : long.Parse(level[(level.LastIndexOf('-') + 1)..], System.Globalization.CultureInfo.InvariantCulture));
+            }
+            finally { CloseHandle(token); }
         }
         finally { CloseHandle(process); }
+    }
+
+    // TokenUser and TokenIntegrityLevel both begin with a pointer to the SID.
+    [SupportedOSPlatform("windows")]
+    static string? Sid(nint token, int infoClass)
+    {
+        GetTokenInformation(token, infoClass, 0, 0, out var size);
+        if (size <= 0) { return null; }
+        var buffer = Marshal.AllocHGlobal(size);
+        try { return GetTokenInformation(token, infoClass, buffer, size, out _) ? new System.Security.Principal.SecurityIdentifier(Marshal.ReadIntPtr(buffer)).Value : null; }
+        finally { Marshal.FreeHGlobal(buffer); }
     }
 
     // /proc/<pid>/stat: the parent is the fourth field, after the command in parentheses, which
@@ -208,7 +227,8 @@ public static class ProcessChain
     }
 
     const uint ProcessQueryLimitedInformation = 0x1000;
-    const uint Th32csSnapProcess = 0x2;
+    const uint Th32csSnapProcess = 0x2, TokenQuery = 0x8;
+    const int TokenUser = 1, TokenIntegrityLevel = 25;
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct ProcessEntry32
@@ -239,6 +259,12 @@ public static class ProcessChain
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool QueryFullProcessImageNameW(nint process, int flags, StringBuilder name, ref int size);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(nint process, uint access, out nint token);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool GetTokenInformation(nint token, int infoClass, nint info, int length, out int returned);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool CloseHandle(nint handle);

@@ -60,6 +60,7 @@ internal sealed class MailboxReader
     // Whether a message with no retained offer fence (a restart's recovery) may be read: what the composition wired.
     internal bool Authorized(DeliveryQueueItem item) => authorized(item);
 
+    // The host's own process, for an id-less read's user and level check; the composition wires it.
     internal Func<PeerProcess?> Self { get; init; } = () => null;
 
     // Unread messages only, up to `through`; nothing is committed until the reader sends the page token back.
@@ -69,7 +70,8 @@ internal sealed class MailboxReader
         if (through is not null && !(through.StartsWith('m') &&
             long.TryParse(through.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out limit) && limit > 0))
         { return Refuse("through", $"session={bound.Id}"); }
-        var reply = Serve(bound, limit); if (reply.Refused is null) { served?.Invoke(bound); } return reply; // #6191: under the read's locks
+        var reply = Serve(bound, limit); if (reply.Refused is null) { served?.Invoke(bound); } // #6191: under the read's locks
+        return session is null && reply.Refused is null ? reply with { Session = bound.Id } : reply;
     });
 
     // Lock order: the store's session lock, then this gate. Under both the caller binds again on a fresh roster, so a
@@ -271,13 +273,29 @@ internal sealed class MailboxReader
         var reason = caller.Processes.Count == 0 || !caller.Complete || sessions.Any(s => caller.Processes.Any(p => p.Id == s.Process.Id &&
                 (p.StartedAt is null || s.Process.StartedAt is null))) ? "ancestry-unreadable"
             : matches.Length > 1 ? "ancestry-ambiguous"
-            : matches.Length == 0 || !FleetSessionId.Names(session, matches[0].Id) ? "session-mismatch" : null;
+            : matches.Length == 0 ? session is null ? "ancestry-unreadable" : "session-mismatch"
+            : session is null ? Foreign(caller, matches[0])
+            : !FleetSessionId.Names(session, matches[0].Id) ? "session-mismatch" : null;
         if (reason is null) { refused = new(); return matches[0]; }
         // A named id is logged only when it is a live session's, never as the caller typed it.
         var named = sessions.FirstOrDefault(s => FleetSessionId.Names(session, s.Id))?.Id ?? "unknown";
         refused = Refuse(reason, $"session={named} ancestry={string.Join(',', matches.Select(m => m.Id))}");
         return null;
     }
+    // #6669: an id-less read names no session, so every process from the peer up to the one it resolves to must run as the
+    // host's own user at the host's integrity level; above that session is its launcher's, not the caller's to vouch for.
+    string? Foreign(ProcessAncestry caller, InboxSession bound)
+    {
+        if (Self() is not { User: { } user, Level: { } level }) { return "ancestry-unreadable"; }
+        foreach (var p in caller.Processes)
+        {
+            if (p.User is null || p.Level is null) { return "ancestry-unreadable"; }
+            if (p.User != user || p.Level != level) { return "ancestry-foreign"; }
+            if (p.Id == bound.Process.Id) { return null; }
+        }
+        return "ancestry-unreadable";
+    }
+
     // Checked from the journal (never the index); anything unverifiable is held, logged by id, counted in `tally` by its
     // HeldReasons index, and not shown. Head is the frame up to its closing bracket, so a part can add its `|part=k/n` field.
     (string Head, string Body)? Fenced(MailboxEntry e, InboxSession bound, int[]? tally = null)
