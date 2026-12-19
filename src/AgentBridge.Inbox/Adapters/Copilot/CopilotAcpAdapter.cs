@@ -132,6 +132,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public IReadOnlyList<string> ConfigRefusals { get { lock (gate) { return [.. refusals]; } } }
     JsonElement? config;
     string? configuring; // the session being configured, before sessionId is set
+    // A config_option_update read after session/new or session/load answered but before its continuation set configuring: it is newer than
+    // the answer, so it is applied over it once the answer's id is known. One read before the answer (a load's replay) is superseded by it.
+    (string Of, JsonElement Options)? pendingConfig;
     readonly List<string> refusals = [];
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
@@ -155,7 +158,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // https://agentclientprotocol.com/protocol/v1/initialization (version 1) then /session-setup (session/new; cwd is required).
     async Task<Negotiation> NegotiateOnceAsync()
     {
-        acp.Notified += OnNotified; acp.Closed += OnClosed; acp.Requested += OnRequested;
+        acp.Notified += OnNotified; acp.Closed += OnClosed; acp.Requested += OnRequested; acp.Answered += OnAnswered;
         _ = acp.RunAsync();
         var init = await acp.RequestAsync("initialize", new(1, new(new(false, false), false, forms ? new(new()) : null, Subscribed), new("agent-bridge", "1")), AcpJson.Default.AcpInitialize, default);
         if (init.GetProperty("protocolVersion").GetInt32() != 1) { throw new NotSupportedException("acp:protocol-version"); }
@@ -185,8 +188,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     async Task ConfigureAsync(string id, JsonElement result)
     {
-        lock (gate) { configuring = id; }
-        Advertised(result);
+        lock (gate)
+        {
+            configuring = id;
+            Advertised(result);
+            if (pendingConfig is { } e && e.Of == id) { config = e.Options; }
+            pendingConfig = null;
+        }
         if (Options is not { } o) { return; }
         // The model first: what a model offers (its efforts, its context tiers) is read again after it changes.
         foreach (var (configId, wanted) in new[] { ("model", o.Model), ("reasoning_effort", o.Effort), ("mode", o.Mode), ("contextTier", o.Context) })
@@ -595,9 +603,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             var update = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var up) ? up : default;
-            if (method == "session/update" && Text(update, "sessionUpdate") == "config_option_update" && Text(p, "sessionId") is { } of && of == (sessionId ?? configuring)
+            if (method == "session/update" && Text(update, "sessionUpdate") == "config_option_update" && Text(p, "sessionId") is { } of
                 && update.TryGetProperty("configOptions", out var options) && options.ValueKind == JsonValueKind.Array)
-            { config = options.Clone(); return; }
+            {
+                if (of == (sessionId ?? configuring)) { config = options.Clone(); return; }
+                if (sessionId is null && configuring is null) { pendingConfig = (of, options.Clone()); return; }
+            }
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") is "tool_call" or "tool_call_update"
                 && Text(update, "toolCallId") is { } tool && Live is { } toolTurn)
             {
@@ -744,6 +755,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Under gate: an opened question leaves for good within its turn.
     void Retire(Guid question, string turn) => retired[question] = turn;
     void Lose(Turn t) { lock (gate) { (t.Op.Now.Reconciling, early) = (true, false); t.Stall.Cancel(); Emit("unknown", t, null); } }
+    // A response read during negotiation supersedes any config update read before it (a load's replay); only later ones are kept.
+    void OnAnswered() { lock (gate) { if (sessionId is null && configuring is null) { pendingConfig = null; } } }
     void OnClosed()
     {
         Op[] dropped;

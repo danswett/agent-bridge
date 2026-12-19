@@ -25,6 +25,9 @@ public sealed class AcpClient(IAcpLines lines)
     // An agent-to-client request: its id (as sent, number or string), method and params. Answer it with RespondAsync.
     public event Action<JsonElement, string, JsonElement>? Requested;
     public event Action? Closed;
+    // Raised on the reading thread as a response is read, before its call completes, so it is ordered with Notified as the lines arrived;
+    // the call's own continuation runs later, on another thread.
+    public event Action? Answered;
     // A response this client could not decode, not an error the agent sent.
     public const string MalformedResponse = "acp:malformed-response";
     public Task RunAsync() => Task.Run(async () =>
@@ -50,6 +53,7 @@ public sealed class AcpClient(IAcpLines lines)
                 }
                 else if (hasId && id.ValueKind == JsonValueKind.Number && pending.TryRemove(id.GetInt64(), out var call))
                 {
+                    Answered?.Invoke();
                     // Removed from pending, so any decoding failure must fault the call rather than strand it.
                     try { _ = m.TryGetProperty("error", out var e) ? call.TrySetException(new AcpException(e.GetProperty("code").GetInt32(), e.GetProperty("message").GetString() ?? ""))
                         : call.TrySetResult(m.GetProperty("result").Clone()); }

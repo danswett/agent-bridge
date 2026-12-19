@@ -33,6 +33,7 @@ public sealed class CopilotAcpAdapterTests
         public void Reply(JsonElement request, string result) => Say($$"""{"jsonrpc":"2.0","id":{{request.GetProperty("id").GetInt64()}},"result":""" + result + "}");
         public void Update(string kind) => Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"KIND","content":{"type":"text","text":"ok"}}}}""".Replace("KIND", kind));
         public void Close() => toClient.Writer.Complete();
+        public int Pending => toClient.Reader.Count;
     }
     readonly FakeAgent agent = new();
     CopilotAcpAdapter adapter;
@@ -84,6 +85,87 @@ public sealed class CopilotAcpAdapterTests
         for (var i = 0; i < 200 && adapter.Config!.Value[0].GetProperty("id").GetString() != "mode"; i++) { await Task.Delay(10); }
         Assert.Equal(Plan, adapter.Config!.Value[0].GetProperty("currentValue").GetString());
         Assert.True(await agent.Silent());
+    }
+
+    // Holds negotiation's continuations until opened, so the reader can handle a line read after an answer but before negotiation goes on.
+    sealed class HeldContext : SynchronizationContext
+    {
+        public readonly ManualResetEventSlim Open = new(true);
+        public override void Post(SendOrPostCallback d, object? state) => ThreadPool.QueueUserWorkItem(_ =>
+        {
+            Open.Wait(HangGuard);
+            SetSynchronizationContext(this);
+            d(state);
+        });
+    }
+    Task<Negotiation> HeldNegotiation(HeldContext held)
+    {
+        var previous = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(held);
+        try { return adapter.NegotiateAsync(default); }
+        finally { SynchronizationContext.SetSynchronizationContext(previous); }
+    }
+    async Task Handled()
+    {
+        for (var i = 0; i < 200 && agent.Pending > 0; i++) { await Task.Delay(5); }
+        await Task.Delay(100);
+    }
+    static string ConfigUpdate(string option) =>
+        """{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"config_option_update","configOptions":[""" + option + "]}}}";
+
+    // #8308 thread: a config_option_update read right after session/new answers, before negotiation's continuation runs, is newer than the
+    // answer and is kept rather than dropped.
+    [Fact]
+    public async Task A_config_update_read_before_negotiation_resumes_after_session_new_is_kept()
+    {
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        var session = await agent.Next();
+        held.Open.Reset();
+        agent.Reply(session, """{"sessionId":"sess_1",""" + Configs(Option("mode", Agent, Agent, Plan))[1..]);
+        agent.Say(ConfigUpdate(Option("mode", Plan, Agent, Plan)));
+        await Handled();
+        held.Open.Set();
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Equal(Plan, adapter.Config!.Value[0].GetProperty("currentValue").GetString());
+    }
+
+    // A load replays the session's updates before it answers: those are superseded by the answer.
+    [Fact]
+    public async Task A_loaded_sessions_replayed_config_is_superseded_by_its_answer()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: "sess_1");
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        var load = await agent.Next();
+        held.Open.Reset();
+        agent.Say(ConfigUpdate(Option("model", "haiku", "haiku", "sonnet", "opus")));
+        agent.Reply(load, Configs(Option("model", "sonnet", "haiku", "sonnet", "opus")));
+        await Handled();
+        held.Open.Set();
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Equal("sonnet", adapter.Config!.Value[0].GetProperty("currentValue").GetString());
+    }
+
+    // One read after the load's answer but before negotiation goes on is newer than the answer, and is kept.
+    [Fact]
+    public async Task A_config_update_read_after_a_loads_answer_but_before_negotiation_resumes_is_kept()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", resume: "sess_1");
+        var held = new HeldContext();
+        var negotiate = HeldNegotiation(held);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        var load = await agent.Next();
+        held.Open.Reset();
+        agent.Say(ConfigUpdate(Option("model", "haiku", "haiku", "sonnet", "opus")));
+        agent.Reply(load, Configs(Option("model", "sonnet", "haiku", "sonnet", "opus")));
+        agent.Say(ConfigUpdate(Option("model", "opus", "haiku", "sonnet", "opus")));
+        await Handled();
+        held.Open.Set();
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Equal("opus", adapter.Config!.Value[0].GetProperty("currentValue").GetString());
     }
 
     // A loaded session gets them too. A value the runtime refuses is recorded once and never retried; a mode is matched by its name; an option
