@@ -79,6 +79,9 @@ public sealed record AskedField(string Name, string? Title, string? Description,
 public sealed record AskedOption(string Value, string? Description = null);
 // An adapter that can say what its open questions ask. Null: not open (closed, answered, or never opened).
 public interface IQuestionSource { AskedQuestion? Asked(Guid questionId); }
+// #7792: an adapter that may park a send asks WriteStarting(operation) strictly before its first byte is written; false means it must not
+// write it, and refuses it with no effect (Reason NotHeld).
+public interface IWriteSignal { const string NotHeld = "keeper:not-held"; Func<Guid, bool>? WriteStarting { get; set; } }
 public interface IInboxAdapter
 {
     Task<Negotiation> NegotiateAsync(CancellationToken ct);

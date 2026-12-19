@@ -168,6 +168,15 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(await agent.Silent());
     }
     [Fact]
+    public async Task A_send_whose_write_signal_is_refused_never_writes_its_prompt()
+    {
+        await Ready();
+        adapter.WriteStarting = _ => false;
+        var r = await adapter.SendAsync(Env("x"), default).WaitAsync(HangGuard);
+        Assert.Equal((Outcome.Refused, true, IWriteSignal.NotHeld), (r.Outcome, r.ProvenNoEffect, r.Reason));
+        Assert.True(await agent.Silent());
+    }
+    [Fact]
     public async Task Send_while_idle_prompts_once_per_operation_and_tracks_admission_ingestion_and_turn_end()
     {
         await Ready();

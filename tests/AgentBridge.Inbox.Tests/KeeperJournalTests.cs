@@ -19,10 +19,10 @@ public sealed class KeeperJournalTests : IDisposable
 
     public void Dispose() { if (Directory.Exists(root)) { Directory.Delete(root, true); } }
 
-    (InboxHost Host, KeeperJournal Keeper) Start()
+    (InboxHost Host, KeeperJournal Keeper) Start(IInboxAdapter? rt = null)
     {
         var store = OperatingSystem.IsWindows() ? InboxStore.Open(root, "acct", () => now) : InboxStore.Open(root, "acct", () => now, (key, _) => key);
-        var keeper = new KeeperJournal(store, runtime);
+        var keeper = new KeeperJournal(store, rt ?? runtime);
         return (new InboxHost(store, "acct", keeper, () => now), keeper);
     }
 
@@ -280,6 +280,55 @@ public sealed class KeeperJournalTests : IDisposable
         }
     }
 
+    // #7792: a send parked behind a running turn is journaled `held` and only becomes `submitting` at the runtime's write signal. A keeper
+    // killed while it is parked leaves a held row, which the replacement sends once on the same row; one killed after the signal stays unknown.
+    [Theory]
+    [InlineData("held")]
+    [InlineData("submitting")]
+    public async Task A_keeper_killed_with_a_parked_send_retries_it_only_if_no_write_started(string at)
+    {
+        var a = E(1);
+        var id = a.Fields.OperationId;
+        var first = new Signalling { Gate = new(), CrashAfterSignal = at == "submitting" };
+        var (host, _) = Start(first);
+        using (host)
+        {
+            await host.StartAsync();
+            host.Admit(a);
+            var send = host.DispatchAsync(id);
+            Assert.Equal(KeeperState.Held, host.Store.Submission(id)!.State);
+            if (at == "submitting") { first.Gate!.SetResult(); Assert.True((await send).Receipt!.Reconciling); } // the write began, then the keeper died
+        }
+        var second = new Signalling();
+        (host, _) = Start(second);
+        using (host)
+        {
+            await host.StartAsync();
+            await host.DispatchAsync(id);
+            var r = host.Query(id).Receipt!;
+            var row = host.Store.Submission(id)!;
+            Assert.Equal(at == "held" ? (S.ProviderAdmitted, false, 1, KeeperState.Admitted, 1L) : (S.Queued, true, 0, KeeperState.Submitting, 1L),
+                (r.State, r.Reconciling, second.Sends(id), row.State, row.Attempt));
+        }
+    }
+
+    // #7792 (5): a held send withdrawn before its prompt was written is proven not submitted.
+    [Fact]
+    public async Task A_held_send_withdrawn_before_its_prompt_is_not_submitted()
+    {
+        var rt = new Signalling { Gate = new(), Withdraw = true };
+        var (host, _) = Start(rt);
+        using var _ = host;
+        await host.StartAsync();
+        var a = E(1);
+        host.Admit(a);
+        var send = host.DispatchAsync(a.Fields.OperationId);
+        Assert.Equal(KeeperState.Held, host.Store.Submission(a.Fields.OperationId)!.State);
+        rt.Gate!.SetResult();
+        await send;
+        Assert.Equal((KeeperState.NotSubmitted, 0), (host.Store.Submission(a.Fields.OperationId)!.State, rt.Sends(a.Fields.OperationId)));
+    }
+
     object? Sql(string text)
     {
         using var c = new SqliteConnection($"Data Source={Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single()};Pooling=False");
@@ -296,6 +345,32 @@ public sealed class KeeperJournalTests : IDisposable
     }
 
     static (S, bool, string?) Tuple(HostReply r) => (r.Receipt!.State, r.Receipt.Reconciling, r.Receipt.Reason);
+
+    // A runtime that parks a send until Gate opens, then signals its write (counted as a send only once the signal allows it).
+    sealed class Signalling : IInboxAdapter, IWriteSignal
+    {
+        readonly Runtime inner = new();
+        public TaskCompletionSource? Gate;
+        public bool CrashAfterSignal, Withdraw;
+        public Func<Guid, bool>? WriteStarting { get; set; }
+        public int Sends(Guid id) => inner.Sends(id);
+        public Task<Negotiation> NegotiateAsync(CancellationToken ct) => inner.NegotiateAsync(ct);
+        public async Task<AdapterResult> SendAsync(Envelope e, CancellationToken ct)
+        {
+            if (Gate is { } gate) { await gate.Task; }
+            if (Withdraw) { return new(Outcome.Refused, Reason: "withdrawn-before-prompt", ProvenNoEffect: true); }
+            if (WriteStarting?.Invoke(e.Fields.OperationId) == false) { return new(Outcome.Refused, Reason: IWriteSignal.NotHeld, ProvenNoEffect: true); }
+            if (CrashAfterSignal) { throw new IOException("crash"); }
+            return await inner.SendAsync(e, ct);
+        }
+        public Task<AdapterResult> QueryOutcomeAsync(Guid id, CancellationToken ct) => inner.QueryOutcomeAsync(id, ct);
+        public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => inner.SteerAsync(e, ct);
+        public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => inner.CancelAsync(id, epoch, turn, revision, scope, ct);
+        public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => inner.AnswerAsync(questionId, e, ct);
+        public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => inner.SubscribeAsync(afterCursor, ct);
+        public Task QuiesceAsync(CancellationToken ct) => inner.QuiesceAsync(ct);
+        public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => inner.ResumeAsync(runtimeEpoch, ct);
+    }
 
     sealed class Runtime : IInboxAdapter
     {
