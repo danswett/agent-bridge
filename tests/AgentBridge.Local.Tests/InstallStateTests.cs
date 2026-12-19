@@ -64,11 +64,11 @@ public sealed class InstallStateTests : IDisposable
     [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/..\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
     [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"current\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
     [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"C:/slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
-    [InlineData("{\"Current\":{\"Version\":\"one\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
-    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":0}")]
-    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":1,\"Pending\":7}")]
-    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"},\"Generation\":1,\"Previous\":{}}")]
-    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/x\",\"PackageSha256\":\"SHA\"}")]
+    [InlineData("{\"Current\":{\"Version\":\"one\",\"Folder\":\"slots/one-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":1}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.1-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":0}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.1-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":1,\"Pending\":7}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.1-SHA\",\"PackageSha256\":\"SHA\"},\"Generation\":1,\"Previous\":{}}")]
+    [InlineData("{\"Current\":{\"Version\":\"0.1.1\",\"Folder\":\"slots/0.1.1-SHA\",\"PackageSha256\":\"SHA\"}")]
     public void A_damaged_record_reads_as_damaged_with_a_reason_and_is_never_an_exception(string text)
     {
         Record(text.Replace("SHA", new string('a', 64)));

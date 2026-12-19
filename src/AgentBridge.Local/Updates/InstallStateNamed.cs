@@ -1,0 +1,93 @@
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace AgentBridge.Local.Updates;
+
+// For the host's caller check (#8405): whether a program's image really lies in one of the folders the installation
+// names. Nothing in the product calls it yet.
+public static partial class InstallStateFile
+{
+    // True only when all of this holds, and "no" with the reason otherwise (it never throws):
+    //  - the image, with every link in its path resolved to where it finally leads, is a file below a named folder
+    //    that itself resolves to exactly <root>\slots\<name>. Paths are compared whole segment by whole segment, so
+    //    slots\1.2.3-abc-evil is not slots\1.2.3-abc, and in the file system's own case rule;
+    //  - that folder's kept verification holds now (KeptVerification.Holds: every listed file there, with its length);
+    //  - the image itself is, byte for byte, the file that was verified (KeptVerification.Matches: one file hashed).
+    // current\ has no kept verification, so a program in it is never accepted here, even while it is the only folder
+    // named: the caller check keeps its own rule for the app beside the host.
+    //
+    // What this does NOT do: it does not ask who started the image. Whether the caller is an agent is the caller
+    // check's own question (its ancestry), and a "yes" here is no answer to it.
+    // Cost of one lookup: three small files read, one stat for each file of the folder, and one hash of the image.
+    public static bool InNamedFolder(string root, string image, out string? why)
+    {
+        try
+        {
+            var named = Named(root, out why);
+            if (named.Count == 0) { why ??= "no folder is named"; return false; }
+            if (!Path.IsPathFullyQualified(image)) { why = "the image is not a full path"; return false; }
+            if (Final(Path.GetFullPath(root)) is not { } realRoot) { why = "the installation's folder cannot be resolved"; return false; }
+            if (Final(image) is not { } real || !File.Exists(image)) { why = "the image cannot be resolved to a file"; return false; }
+            foreach (var (folder, version) in named)
+            {
+                // Where the folder must be once resolved: a named folder that leads anywhere else names nothing.
+                var expected = Path.Combine(realRoot, Path.GetRelativePath(Path.GetFullPath(root), folder));
+                if (Final(folder) is not { } realFolder || !string.Equals(realFolder, expected, Case)) { why = "a named folder leads somewhere else"; continue; }
+                if (real.Length <= expected.Length + 1 || real[expected.Length] != Path.DirectorySeparatorChar || !real.StartsWith(expected, Case)) { continue; }
+                if (version is null) { why = "current\\ has no kept verification, so nothing in it is accepted here"; return false; }
+                return KeptVerification.Holds(root, version, out why) && KeptVerification.Matches(root, version, real[(expected.Length + 1)..], out why);
+            }
+            why ??= "the image is in no named folder";
+            return false;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException
+            or System.Security.SecurityException)
+        {
+            why = $"the image cannot be resolved ({e.GetType().Name})";
+            return false;
+        }
+    }
+
+    static StringComparison Case => OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+
+    // The path with every link in it followed to the end, or null when it does not resolve. On Windows the system's own
+    // answer for an open handle (long names, the volume's real letter); elsewhere each segment is followed in turn.
+    static string? Final(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            using var handle = CreateFileW(path, 0, FileShare.ReadWrite | FileShare.Delete, 0, FileMode.Open, BackupSemantics, 0);
+            if (handle.IsInvalid) { return null; }
+            var buffer = new char[1024];
+            var length = GetFinalPathNameByHandleW(handle, buffer, (uint)buffer.Length, 0);
+            return length is > 0 and < 1024 ? Path.TrimEndingDirectorySeparator(new string(buffer, 0, (int)length)) : null;
+        }
+        var full = Path.GetFullPath(path);
+        for (var hops = 0; hops < 40; hops++)
+        {
+            var at = Path.GetPathRoot(full)!;
+            var parts = full[at.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+            var followed = false;
+            for (var i = 0; i < parts.Length && !followed; i++)
+            {
+                at = Path.Combine(at, parts[i]);
+                var entry = new FileInfo(at);
+                if (!entry.Exists && !Directory.Exists(at)) { return null; }
+                if (entry.LinkTarget is null) { continue; }
+                if (entry.ResolveLinkTarget(returnFinalTarget: true) is not { } target) { return null; }
+                full = Path.GetFullPath(Path.Combine([target.FullName, .. parts[(i + 1)..]]));
+                followed = true;
+            }
+            if (!followed) { return Path.TrimEndingDirectorySeparator(full); }
+        }
+        return null;
+    }
+
+    const uint BackupSemantics = 0x02000000;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, FileShare share, nint security, FileMode mode, uint flags, nint template);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle file, [Out] char[] path, uint length, uint flags);
+}

@@ -17,14 +17,12 @@ public sealed record VersionRef(string Version, string Folder, string PackageSha
     static readonly Regex VersionShape = new(@"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\z", RegexOptions.CultureInvariant);
     static readonly Regex Sha256Shape = new(@"\A[0-9a-fA-F]{64}\z", RegexOptions.CultureInvariant);
 
-    // A folder is exactly <folder>/<name> under the root. Anything that could leave the root, and current\ (which no
-    // record ever names), is not a version folder.
-    public bool Valid => Version is not null && Folder is not null && PackageSha256 is not null
-        && VersionShape.IsMatch(Version) && Sha256Shape.IsMatch(PackageSha256)
-        && Folder.Split('/') is [var parent, var name] && SafeName(parent) && SafeName(name);
-
-    static bool SafeName(string name) => name.Length is > 0 and <= 200 && name is not ("." or "..") && name.Trim() == name
-        && name.IndexOfAny([.. Path.GetInvalidFileNameChars(), ':', '\\', '/']) < 0;
+    // A folder is exactly slots/<version>-<sha256>, the name preparation gives it, and nothing else: "current/x", a
+    // sibling of slots or a second segment would otherwise become a folder the host's caller check trusts (#8405).
+    // Version and digest hold no separator and no dot-only name, so neither can the folder.
+    public bool Valid => Version is not null && Folder is not null && PackageSha256 is not null && Folder.Length <= 200
+        && VersionShape.IsMatch(Version) && Sha256Shape.IsMatch(PackageSha256) && Folder.StartsWith("slots/", StringComparison.Ordinal)
+        && string.Equals(Folder["slots/".Length..], $"{Version}-{PackageSha256}", StringComparison.OrdinalIgnoreCase);
 
     // slots\<version>-<sha256> names both; null for any other folder name.
     public static VersionRef? FromFolderName(string name)
@@ -113,6 +111,7 @@ public static partial class InstallStateFile
     {
         try
         {
+            if (SlotsLinked(root)) { return Damaged(SlotsAreLinked); }
             var bytes = Bytes(Path.Combine(root, FileName), Limit, out var why);
             if (bytes is null) { return new(why is null ? StateRead.Missing : StateRead.Damaged, null, why); }
             using var document = JsonDocument.Parse(bytes, new() { MaxDepth = 16 });
@@ -131,6 +130,11 @@ public static partial class InstallStateFile
 
     static StateResult Damaged(string why) => new(StateRead.Damaged, null, why);
 
+    // slots\ standing as a junction or a symbolic link puts every version folder somewhere else: no record, pointer or
+    // folder under it is then believed, by Read, Adopt or NamedFolders alike.
+    public const string SlotsAreLinked = "the slots folder is a link, so no version folder under it is named";
+    static bool SlotsLinked(string root) => Linked(Path.Combine(root, "slots"));
+
     // False only when the member is there and unusable; absent or null is "none".
     static bool Reference(JsonElement json, string name, out VersionRef? reference)
     {
@@ -143,10 +147,10 @@ public static partial class InstallStateFile
         return true;
     }
 
-    static string? Text(JsonElement json, string name) =>
+    internal static string? Text(JsonElement json, string name) =>
         json.TryGetProperty(name, out var member) && member.ValueKind == JsonValueKind.String ? member.GetString() : null;
 
-    static long? Number(JsonElement json, string name) =>
+    internal static long? Number(JsonElement json, string name) =>
         json.TryGetProperty(name, out var member) && member.ValueKind == JsonValueKind.Number && member.TryGetInt64(out var number) ? number : null;
 
     // Lost or damaged history counts zero: nothing left behind may hold a release back (#7372 counted it as a failure
@@ -167,7 +171,7 @@ public static partial class InstallStateFile
     }
 
     // The file's bytes; null with no reason when it is not there, null with a reason when it cannot be used.
-    static byte[]? Bytes(string path, int limit, out string? why)
+    internal static byte[]? Bytes(string path, int limit, out string? why)
     {
         why = null;
         if (Linked(path)) { why = "a link is in its path"; return null; }
@@ -187,7 +191,7 @@ public static partial class InstallStateFile
     // itself is looked at. SlotLayout and SlotPointer refuse a link anywhere above it as well, and an installation under
     // a redirected profile folder is then refused for ever (audit row 27); what is above the root is the person's own
     // arrangement, and a record that could never be read there could never be rebuilt either.
-    static bool Linked(string path)
+    internal static bool Linked(string path)
     {
         try { return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0; }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return false; }
