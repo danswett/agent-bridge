@@ -40,6 +40,9 @@ namespace AgentBridge.App.Core.FleetView
         public bool FiguresGreyed => health.Figures is not null && health.Greyed;
         public bool HasRunning => card.Running is not null;
         public string RunningLine => card.Running?.Line ?? "";
+        public string? Updates => card.Updates;
+        public bool UpdatePending => card.UpdatePending;
+        public string? LaunchWhy => card.LaunchWhy;
 
         // A disclosure, closed by default under 760 px (rule 10); its state is kept while the page is shown, never saved.
         public bool RunningOpen
@@ -169,7 +172,7 @@ namespace AgentBridge.App.Core
         void SyncFleetCards()
         {
             var source = fleetRoster is null ? FleetRoster.Empty : rosterCurrent ? fleetRoster
-                : new FleetRoster([.. fleetRoster.Machines.Select(m => m.Online ? m with { Complete = false, HostVersion = null, SessionsByState = null } : m)], []);
+                : new FleetRoster([.. fleetRoster.Machines.Select(m => m.Online ? m with { Complete = false, HostVersion = null, SessionsByState = null, UpdateState = null } : m)], []);
             var page = FleetViewModel.Build(source, Time.GetUtcNow(), LocalMachineId, fleetCanRun);
             var want = page.Cards.Select(card =>
             {

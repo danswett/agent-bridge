@@ -237,12 +237,14 @@ public sealed partial class DemoHost : IAsyncDisposable
             new { machine = RemoteId, node = "demo-remote-claude", state = "working", name = "Nightly build", model = "claude-sonnet-4.5" },
             new { machine = RemoteId, node = "demo-remote-codex", state = "idle", name = "Flaky test triage", model = "gpt-5" },
         ];
+        object Health(string version, string update) =>
+            new { hostVersion = new { value = version, observedAt = now }, updateState = new { value = update, observedAt = now } };
         return new
         {
             machines = new object[]
             {
-                new { machine = MachineId, state = "online", machineName = MachineName, complete = true },
-                new { machine = RemoteId, state = "online", machineName = "Build server", complete = true },
+                new { machine = MachineId, state = "online", machineName = MachineName, complete = true, health = Health("0.1.14200", "current") },
+                new { machine = RemoteId, state = "online", machineName = "Build server", complete = true, health = Health("0.1.14100", "pending") },
                 new { machine = "demo-spare", state = "online", machineName = "Spare desktop", complete = true },
                 new { machine = "demo-away", state = "offline", machineName = "Travel laptop", complete = false, lastSeen = now.AddHours(-3) },
             },
