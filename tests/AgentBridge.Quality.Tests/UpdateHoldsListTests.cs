@@ -36,6 +36,9 @@ public sealed partial class UpdateHoldsListTests
     [GeneratedRegex(@"`([^`]+)`")]
     private static partial Regex CodePattern();
 
+    // The Dec 18 audit's rows, H1..H83: the ratchet below may hold only these, so it can shrink but never grow or swap.
+    const int Frozen = 83;
+
     // The ratchet: rows whose sites carry no `update-hold` tag yet. It only shrinks. The change that tags a row, or
     // removes it, takes it out here; every other row, a new one included, must be tagged in a file it names.
     static readonly IReadOnlySet<int> Untagged = new HashSet<int>([
@@ -55,7 +58,7 @@ public sealed partial class UpdateHoldsListTests
             return new Row(int.Parse(cells[0][1..]), [.. CodePattern().Matches(cell(1)).Select(c => c.Groups[1].Value)], cell(6), cell(7));
         })];
 
-    static List<string> Problems(string doc, Func<string, bool> exists, IEnumerable<(string File, string Text)> sources, IReadOnlySet<int> untagged)
+    static List<string> Problems(string doc, Func<string, bool> exists, IEnumerable<(string File, string Text)> sources, IReadOnlySet<int> untagged, int frozen = Frozen)
     {
         var problems = new List<string>();
         var rows = Rows(doc);
@@ -96,6 +99,7 @@ public sealed partial class UpdateHoldsListTests
             }
         }
         problems.AddRange(untagged.Where(n => !byNumber.ContainsKey(n)).Order().Select(n => $"Untagged names H{n}, which is not on the list"));
+        problems.AddRange(untagged.Where(n => n < 1 || n > frozen).Order().Select(n => $"Untagged names H{n}, which the frozen audit (H1..H{frozen}) never held"));
         return problems;
     }
 
@@ -160,5 +164,9 @@ public sealed partial class UpdateHoldsListTests
         Assert.Equal(["H2 is removed; take it out of Untagged"],
             Problems(Doc(one, "| H2 | `docs/a.md` | t | told | x | UA | #1 | removed by #1 | |"), exists, tags[..1], U(2)));
         Assert.Equal(["Untagged names H7, which is not on the list"], Problems(Doc(one, doc), exists, tags, U(7)));
+        // Only the frozen audit rows may be untagged: a new id, or one swapped in for a row that got its tag, is reported.
+        const string three = "| H3 | `src/A.cs` | t | told | x | UA | #1 | | |";
+        Assert.Equal(["Untagged names H3, which the frozen audit (H1..H2) never held"], Problems(Doc(one, doc, three), exists, tags[..1], U(2, 3), frozen: 2));
+        Assert.Equal(["Untagged names H3, which the frozen audit (H1..H2) never held"], Problems(Doc(one, doc, three), exists, tags, U(3), frozen: 2));
     }
 }
