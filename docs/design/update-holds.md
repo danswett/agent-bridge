@@ -104,11 +104,11 @@ H<n> is audit row n. This file is now the list of record; the audit stays as his
 | H53 | `src/AgentBridge.App.Core/AutoUpdater.cs` | Host cannot answer the usage-probe hold | Treated as busy on every tick | When it answers / no / restart host | UA | #8407 | | |
 | H54 | `src/AgentBridge.App.Core/AutoUpdater.cs` | Update now on a busy machine | Waits for 5 s all-idle with no deadline; the press expires at 15 min | At a quiet moment / press again | FE on a busy box | #8403 | | |
 | H55 | `src/AgentBridge.Host/LifecycleCoordinator.cs` | Committed departure, then the install fails | Host refuses deliveries; watchdog restarts it once at 2 min; with row 42 it stays fenced | 2-5 min | D, FE with row 42 | #8403 | | |
-| H56 | `src/AgentBridge.App.Core/AutoUpdater.cs` | Host link not connected | Nothing installs unasked; after 3 starts a day the app proceeds without the host | If the host returns / no / local Restart to update | UA | owner: pending | | |
-| H57 | `src/AgentBridge.App.Core/AutoUpdater.cs` | Session snapshot incomplete or unsure | Automatic and device installs held: "the host's sessions are not yet read in full, so whether they are busy cannot be told" | When whole / no / local press | UA | owner: pending | | |
+| H56 | `src/AgentBridge.App.Core/AutoUpdater.cs` | Host link not connected | Nothing installs unasked; after 3 starts a day the app proceeds without the host | If the host returns / no / local Restart to update | UA | #8401 | | |
+| H57 | `src/AgentBridge.App.Core/AutoUpdater.cs` | Session snapshot incomplete or unsure | Automatic and device installs held: "the host's sessions are not yet read in full, so whether they are busy cannot be told" | When whole / no / local press | UA | #8403 | | |
 | H58 | `src/AgentBridge.App.Core/HostManager.cs` | Sign-in task exists but is disabled | Start runs it regardless; it also keeps its old `current\` path. Whether the run throws was not verified | No / no / enable it | UA | #8407 | | |
 | H59 | `src/AgentBridge.App.Core/HostManager.InstallOwnership.cs` | Failed multi-profile update | Another profile's host left down, logged only | That profile's next sign-in | UA, silent | #8407 | | |
-| H60 | `src/AgentBridge.Host/HeadlessLauncher.cs` | Legacy update with headless sessions | Each suspended session has 2 min to resume, else marked never to load again | No | Session loss | owner: pending | | |
+| H60 | `src/AgentBridge.Host/HeadlessLauncher.cs` | Legacy update with headless sessions | Each suspended session has 2 min to resume, else marked never to load again | No | Session loss | #8439 | | |
 
 ## Engine loops and silent retries
 
@@ -117,15 +117,15 @@ H<n> is audit row n. This file is now the list of record; the audit stays as his
 | H61 | `src/AgentBridge.App.Core/UpdateBackoff.cs` | Any deterministic install failure | Backoff 10, 20, 40, 60, 60… min for ever, persisted; an automatic failure shows nothing locally. Devices: "update failed; trying again soon, or at Restart to update" | No; it loops | FE | #8406, #8408 | | |
 | H62 | `src/AgentBridge.App.Core/AutoUpdater.cs` | Internal cancellation before hand-over | Not counted as failure; retried every minute, uncapped: "the update was interrupted internally" | Only if transient | FE if deterministic | #8406 | | |
 | H63 | `src/AgentBridge.App.Core/HostManager.cs`, `src/AgentBridge.App.Core/AutoUpdater.cs` | Slot or legacy apply; first start after a failed install | Whole stage runs synchronously on the caller's thread: about 8 package hashes, 2 copies, a full extraction. At start, a Restart Manager scan can block up to 2 min | Yes | D | #8401 | | |
-| H64 | `src/AgentBridge.App.Core/DownloadMark.cs` | `update-downloaded.txt` missing, or shared with a profile on another pre-release choice | "no package downloaded for X from the source selected now has been checked; nothing was installed"; not re-downloaded in the same run | App restart | UA | owner: pending | | |
-| H65 | `src/AgentBridge.App.Core/ObservedUpdater.cs` | Release republished with different bytes under the same version | "the accepted update checksum changed; nothing was downloaded" | Next release | UA | owner: pending | | |
-| H66 | `src/AgentBridge.App/Platform.cs` | Feed gives no checksum | "the release feed gives no checksum for X, so its package cannot be verified" | No | FE for that release | owner: pending | | |
-| H67 | `src/AgentBridge.App.Core/ObservedUpdater.cs` | Download keeps failing | Hold 10 min doubling to 4 h, for ever: "The update didn't download. Slipgates will try again at T." | When the cause clears | D | owner: pending | | |
-| H68 | `src/AgentBridge.App.Core/AutoUpdater.cs` | Newer release found while an older one is ready | The ready one stops being offered | When the newer downloads | D | owner: pending | | |
+| H64 | `src/AgentBridge.App.Core/DownloadMark.cs` | `update-downloaded.txt` missing, or shared with a profile on another pre-release choice | "no package downloaded for X from the source selected now has been checked; nothing was installed"; not re-downloaded in the same run | App restart | UA | #8406 | | |
+| H65 | `src/AgentBridge.App.Core/ObservedUpdater.cs` | Release republished with different bytes under the same version | "the accepted update checksum changed; nothing was downloaded" | Next release | UA | #8406 | | |
+| H66 | `src/AgentBridge.App/Platform.cs` | Feed gives no checksum | "the release feed gives no checksum for X, so its package cannot be verified" | No | FE for that release | #8412 | | |
+| H67 | `src/AgentBridge.App.Core/ObservedUpdater.cs` | Download keeps failing | Hold 10 min doubling to 4 h, for ever: "The update didn't download. Slipgates will try again at T." | When the cause clears | D | #8406 | | |
+| H68 | `src/AgentBridge.App.Core/AutoUpdater.cs` | Newer release found while an older one is ready | The ready one stops being offered | When the newer downloads | D | #8406 | | |
 | H69 | `src/AgentBridge.App/App.xaml.cs` | Installed version unreadable at start | No updater for the whole run; devices told "this copy of the app was not installed by its updater" | Next app start | UA | #8401 | | |
 | H70 | `src/AgentBridge.App.Core/AutoUpdater.cs` | A tick awaits something that never completes | Serialising semaphore held; banner stuck on "Restarting to update…". Occurrence not proven | App restart | UA | #8401 | | |
-| H71 | `src/AgentBridge.App.Core/Stores.cs` | Preferences corrupt | Defaults load: failure counters and the person's update choices reset | Self-heals with altered choices | C | owner: pending | | |
-| H72 | `src/AgentBridge.App.Core/InPlaceHandoff.cs` | Legacy helper refused, or the app did not exit in 1 min | Nothing installed; host already stopped | Next app start | UA, rare | owner: pending | | |
+| H71 | `src/AgentBridge.App.Core/Stores.cs` | Preferences corrupt | Defaults load: failure counters and the person's update choices reset | Self-heals with altered choices | C | #8407 | | |
+| H72 | `src/AgentBridge.App.Core/InPlaceHandoff.cs` | Legacy helper refused, or the app did not exit in 1 min | Nothing installed; host already stopped | Next app start | UA, rare | #8410 | | |
 
 ## Nobody at the machine
 
@@ -135,15 +135,15 @@ H<n> is audit row n. This file is now the list of record; the audit stays as his
 | H74 | `docs/protocol/v1-update.md` | Default "Restart to update" on an unattended box | Downloads, never installs by itself | No / remote Install each release / change the setting | UA, every release | #8401, #8409 | | |
 | H75 | `src/AgentBridge.App.Core/HostManager.cs` | Nobody signed in, or asleep | Task is logon-triggered with no wake; no host, no app | On sign-in or wake | UA | #8401, #8409 | | |
 | H76 | `build/publish-prerelease.ps1` | "Include pre-releases" off | Every release is a pre-release, so nothing is offered: "Up to date" | No / no / turn it on | FE, silent | #8409 | | |
-| H77 | `docs/app-windows.md` | x64 package on an Arm PC | Stays on the x64 channel | No / no / reinstall | FE, degraded | owner: pending | | |
+| H77 | `docs/app-windows.md` | x64 package on an Arm PC | Stays on the x64 channel | No / no / reinstall | FE, degraded | #8412 | | |
 | H78 | `src/AgentBridge.Host/HostUpdates.cs` | Home Assistant Install on a slotted machine, or with any keeper running | Always refused: "this installation updates through the app's slots; install from the app" | No / no / use the app | UA; the button is a dead end | #8411 | | |
-| H79 | `src/AgentBridge.Host/UpdateService.cs`, `src/AgentBridge.Host/ManageService.cs` | Remote Install accepted but the app never takes it; remote manage off; read-only; restart cap (2 per 6 h) | Lapses silently after 10 min, or refused | Press again, or change config locally | D to UA | owner: pending | | |
+| H79 | `src/AgentBridge.Host/UpdateService.cs`, `src/AgentBridge.Host/ManageService.cs` | Remote Install accepted but the app never takes it; remote manage off; read-only; restart cap (2 per 6 h) | Lapses silently after 10 min, or refused | Press again, or change config locally | D to UA | #8401 | | |
 
 ## Feed and halt policy
 
 | H | Sites | Trigger | Person is told | Exit today | Sev | Issue | Target | Proof |
 |---|---|---|---|---|---|---|---|---|
-| H80 | `src/AgentBridge.Host.Core/Updates/ReleaseDiscovery.cs` | GitHub API limited beyond the 24-72 h relay grace, blocked, or TLS intercepted | Checks fail; halt policy goes stale after 6 h, so unasked installs hold: "bad-release protection could not be checked on this machine; it installs once it can be" | When GitHub answers from that network | UA to FE by environment | owner: pending | | |
-| H81 | `src/AgentBridge.Host/ReleaseEligibility.cs` | Newest release lacks a valid `halts.json` | Policy cannot renew; unasked installs and heals hold fleet-wide | Next good publish | D, fleet-wide | owner: pending | | |
+| H80 | `src/AgentBridge.Host.Core/Updates/ReleaseDiscovery.cs` | GitHub API limited beyond the 24-72 h relay grace, blocked, or TLS intercepted | Checks fail; halt policy goes stale after 6 h, so unasked installs hold: "bad-release protection could not be checked on this machine; it installs once it can be" | When GitHub answers from that network | UA to FE by environment | #8412 | | |
+| H81 | `src/AgentBridge.Host/ReleaseEligibility.cs` | Newest release lacks a valid `halts.json` | Policy cannot renew; unasked installs and heals hold fleet-wide | Next good publish | D, fleet-wide | #8412 | | |
 | H82 | `src/AgentBridge.App.Core/ObservedUpdater.cs`, `src/AgentBridge.App.Core/AutoUpdater.cs` | Halt names the newest release; app on halted N with host on N-1 | No install; the skew never heals | When N+1 ships | D | #8412 | | |
 | H83 | `src/AgentBridge.Host.Core/Updates/ReleaseDiscovery.cs` | A release is deleted from GitHub | Installed version is above the list; no downgrade | When a higher release ships | D | #8412 | | |
