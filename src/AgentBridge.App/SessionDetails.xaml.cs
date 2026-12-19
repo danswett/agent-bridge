@@ -91,5 +91,20 @@ public sealed partial class SessionDetails : UserControl
     void OnEnd(object sender, RoutedEventArgs e) => Card?.End?.Press();
     async void OnSaveFleetName(object sender, RoutedEventArgs e) { if (Card?.FleetName is { } name) { await name.SaveAsync(); } }
     async void OnShowWindow(object sender, RoutedEventArgs e) { if (Card?.Window is { } window) { await window.PressAsync(); } }
+    async void OnClearInput(object sender, RoutedEventArgs e) { if (Card?.ClearInput is { } clear) { await clear.PressAsync(ConfirmClearAsync); } }
+
+    // The PWA's confirm (#7484): the box may hold someone's typing, so the default is Cancel.
+    async Task<bool> ConfirmClearAsync(int chars)
+    {
+        if (XamlRoot is null || Card?.ClearInput is not { } clear) { return false; }
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "Clear the input box?", PrimaryButtonText = "Clear", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
+            Content = new TextBlock { Text = ClearInputViewModel.ConfirmWords(chars, clear.MachineName), TextWrapping = TextWrapping.Wrap },
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(dialog, "Person confirmation: clear the input box");
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+    }
+
     void OnResendEnd(object sender, RoutedEventArgs e) => Card?.End?.Resend();
 }

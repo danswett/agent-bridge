@@ -13,6 +13,12 @@ not inside the app. A tray notification or inline status reports refusals and pa
 foreground activation. Disconnected or stale sessions cannot be shown.
 Session consoles start at a fixed 160 columns by 50 rows, clamped to the display's largest console window, so hidden launches do not trip Copilot's under-80-column reply Narrow check.
 
+When a host offers `sessions.input.clear`, a Copilot session's Details has **Clear input box**
+([#6806](https://github.com/danswett/agent-bridge/issues/6806)), the PWA's action with the same words
+([#7484](https://github.com/danswett/agent-bridge/issues/7484)). It frees a lane parked on stale or someone's typing:
+words that may be a person's are cleared only after the owner confirms their count, and the lane's next
+look (within 2 s) unparks and delivers the queue.
+
 **Queued messages** ([#4891](https://github.com/danswett/agent-bridge/issues/4891)):
 each visible Sessions row requests one queue snapshot and shows a count badge only
 when the host reports an available queue with a positive count. A row first shown
