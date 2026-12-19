@@ -36,7 +36,16 @@ public static class AnswerReasons
         _ => throw new ArgumentException($"unknown answer reason {code}", nameof(code)),
     };
 
-    // The code a refusal's reason says, if it is one of these sentences; otherwise null. Only
-    // OtherNotSendable is a refusal's: FormReset is never derived from a reason.
-    public static string? Code(string? reason) => reason == OtherNotSendableText ? OtherNotSendable : null;
+    // The code a refusal's reason says, if it is one of these sentences; otherwise null. FormReset is never derived from a reason.
+    // InputNotShown and InputChanged (QuestionInputs) are codes only: Known stays false, so a client shows their sentence as the reason.
+    public static string? Code(string? reason) => reason switch
+    {
+        OtherNotSendableText => OtherNotSendable,
+        QuestionInputs.NotShown => InputNotShown,
+        QuestionInputs.Changed => InputChanged,
+        _ => null,
+    };
+
+    public const string InputNotShown = "inputNotShown";
+    public const string InputChanged = "inputChanged";
 }

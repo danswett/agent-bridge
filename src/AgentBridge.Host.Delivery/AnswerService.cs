@@ -294,6 +294,7 @@ public sealed class AnswerService : ISessionAnswerer
             if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
             if (session.Agent != AgentKind.Copilot || question.Kind != QuestionKind.Form) { return Refused("inbox:answer-unsupported: only a form is answered for a headless session"); }
             if (Answers.Check(question, request) is { } invalid) { return Refused(invalid); }
+            if (InputRefusal(question, request) is { } unshown) { return Refused(unshown); }
             Action<AnswerOutcome>? terminal = null;
             if (prepare is not null && (terminal = prepare(key, session, question)) is null) { return Refused("auditUnwritable: the approval audit could not be written; nothing was sent"); }
             AnswerResult result;
@@ -642,6 +643,7 @@ public sealed class AnswerService : ISessionAnswerer
             }
             if (Answers.Check(question, request) is { } invalid) { return Refused(invalid); }
             if (EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
+            if (InputRefusal(question, request) is { } unshown) { return Refused(unshown); }
 
             if (!gate.TryClaim(session.Id, key)) { return Busy(); }
             try
@@ -718,6 +720,15 @@ public sealed class AnswerService : ISessionAnswerer
     }
 
     internal const string Changed = "the approval reads differently now from what was confirmed; read it again";
+
+    // P6a: why Approve on an approval that carries Input cannot go, or null. Deny, and an approval without Input (none was produced, or
+    // a restart lost it), need nothing. Asked where EscapedRefusal is, so a question whose Input changed meanwhile stops it at the slot.
+    internal static string? InputRefusal(Question question, AnswerRequest request)
+    {
+        if (question.Kind != QuestionKind.Approval || Decision(request.Fields) != true || question.Input is not { } input) { return null; }
+        if (request.InputShown is not { } shown) { return QuestionInputs.NotShown; }
+        return string.Equals(shown, QuestionInputs.Shown(input), StringComparison.Ordinal) ? null : QuestionInputs.Changed;
+    }
 
     static string AtMachine(AgentKind agent, Question question) => question.Kind == QuestionKind.Approval
         ? $"{Name(agent)} permission prompts can only be answered at the machine"
@@ -1749,6 +1760,7 @@ public sealed class AnswerService : ISessionAnswerer
             // The confirmation again, as things are now: a device approved no longer, or a policy
             // changed, stops it here, before any key.
             if (EscapedRefusal(listed, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
+            if (InputRefusal(listed, request) is { } unshown) { return Refused(unshown); }
             var state = CopilotPermissionTranscript.Before(transcript, requestId);
             if (!state.Readable) { return Refused("the session's transcript could not be read, so nothing is typed; answer at the machine"); }
             if (state.Request is not { } pending) { return Stale("Copilot is no longer asking for that permission"); }
@@ -2015,6 +2027,7 @@ public sealed class AnswerService : ISessionAnswerer
             // exactly its id, so it is what the person confirmed (#958). What may have changed
             // meanwhile is the confirmation's own standing: a device taken off the list, or its lifetime.
             if (EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
+            if (InputRefusal(question, request) is { } unshown) { return Refused(unshown); }
             if (marker.Attempted) { return Refused("agent-ha-bridge has already typed an answer into this approval, and it is never typed again"); }
 
             if (Claim(attempt, request, by, null, question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
