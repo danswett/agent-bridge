@@ -205,7 +205,10 @@ export class LaunchPanel {
       signal: this.#alive.signal,
     });
     // Every machine's: one launched on and then left is still followed.
-    service.onAny?.((entry) => this.#follow.follow(entry?.hostId, entry, (id) => !!this.session(entry?.hostId, id), (id) => this.session(entry?.hostId, id)));
+    service.onAny?.((entry) => {
+      this.#follow.follow(entry?.hostId, entry, (id) => !!this.session(entry?.hostId, id), (id) => this.session(entry?.hostId, id));
+      this.#heldName(entry);
+    });
     this.#build();
   }
 
@@ -234,6 +237,9 @@ export class LaunchPanel {
 
   // A session registered or changed on a machine shown.
   sessionSeen(hostId, session) { this.#follow.session(hostId, session); }
+
+  // Any machine's listed sessions changed: the typed fleet name may be taken now, or free again.
+  rosterChanged() { if (this.#options) { this.#drawNameError(); } }
 
   // Everything tied to the signed-in account goes with it.
   clear() {
@@ -852,7 +858,8 @@ export class LaunchPanel {
       if (!e.fields[axis].hidden) { launch[axis] = e[axis].value; }
     }
     if (e.prompt.value.trim()) { launch.prompt = e.prompt.value; }
-    if (!e.fields.fleetName.hidden && e.fleetName.value.trim()) { launch.fleetName = e.fleetName.value.trim(); }
+    // As typed: the host refuses a space at either end, so it is said here, not trimmed away. Blank sends none.
+    if (!e.fields.fleetName.hidden && e.fleetName.value.trim()) { launch.fleetName = e.fleetName.value; }
     if (!e.fields.headless.hidden && e.headless.checked) { launch.headless = true; }
     // Omitted unless ticked, never false: a host from before the field sees the request it always saw.
     if (!e.fields.plan.hidden && e.plan.checked) { launch.plan = true; }
@@ -881,6 +888,7 @@ export class LaunchPanel {
         ? 'a headless Codex session needs permissions “Allow all” for now: nothing answers its approval requests yet' : null)
       ?? (agent?.needsPrompt && !launch.resume && !launch.transfer && !launch.prompt ? `${agent.label} starts its session only on a first message; give it a prompt` : null);
     if (problem) {
+      this.#drawNameError();
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
       return;
     }
@@ -1166,6 +1174,16 @@ export class LaunchPanel {
     this.#suggestName();
   }
 
+  // A launch started on a machine not shown (picked away while it ran) holds its name too: the
+  // box, unless edited, is suggested past it; an edit is kept, its problem drawn again.
+  #heldName(entry) {
+    const sent = entry?.state === 'done' && entry.outcome === 'started' ? entry.answer?.fleetName : null;
+    if (sent == null || entry.hostId === this.#target?.hostId || this.#launchedNames.has(sent)) { return; }
+    this.#launchedNames.add(sent);
+    if (this.els.fleetName.value.trim() === sent) { this.#nameEdited = false; }
+    this.#suggestName();
+  }
+
   // An edit or a clear is the person's: no redraw replaces it.
   #suggestName() {
     const e = this.els;
@@ -1180,13 +1198,14 @@ export class LaunchPanel {
 
   #nameProblem(name) {
     if (!FLEET_NAME.test(name)) { return 'A fleet name is 1 to 64 letters, digits, spaces or _.+()- characters.'; }
+    if (name !== name.trim()) { return 'A fleet name has no space at either end.'; }
     return this.titles().includes(name) ? `A live session is already named ${name}.` : null;
   }
 
   #drawNameError() {
     const e = this.els;
-    const name = e.fleetName.value.trim();
-    const problem = !e.fields.fleetName.hidden && name ? this.#nameProblem(name) : null;
+    const name = e.fleetName.value;
+    const problem = !e.fields.fleetName.hidden && name.trim() ? this.#nameProblem(name) : null;
     e.nameError.textContent = problem ?? '';
     e.nameError.hidden = !problem;
     if (problem) { e.fleetName.setAttribute('aria-invalid', 'true'); } else { e.fleetName.removeAttribute('aria-invalid'); }
