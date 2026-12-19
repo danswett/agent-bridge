@@ -42,6 +42,10 @@ on:
   # (which reads push runs); a red run is one comment on the standing ring-drift issue (ring-drift job, #6020).
   schedule:
     - cron: '17 12 * * *'
+  # The merge queue (#8282, docs/design/merge-queue.md): a group commit runs the fast ring (ring 0, ubuntu only) from the
+  # group's base, the per-PR full runs having already passed. Dark until the owner's ruleset turns the queue on.
+  merge_group:
+    types: [checks_requested]
 
 permissions:
   contents: read
@@ -295,8 +299,9 @@ jobs:
           # number of commits back, so it fetches the whole history: commits and trees, without old file contents
           # (blob:none). Every plan step on a push reads names, trees and the checked-out files only (the selector's
           # name diffs, the catalog check, PR-result reuse's ls-tree), so the self-hosted clone stops paying for every blob.
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
-          filter: ${{ github.event_name == 'push' && 'blob:none' || '' }}
+          # A merge-queue group diffs from the group's base, which may be several queued commits back.
+          fetch-depth: ${{ (github.event_name == 'push' || github.event_name == 'merge_group') && '0' || '2' }}
+          filter: ${{ (github.event_name == 'push' || github.event_name == 'merge_group') && 'blob:none' || '' }}
       - name: Use the PR head only when its files equal the merge checkout
         id: reuse-head
         if: github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
@@ -352,6 +357,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           DRAFT: ${{ github.event.pull_request.draft }}
+          MERGE_BASE: ${{ github.event.merge_group.base_sha }}
           REPO: ${{ github.repository }}
           SHA: ${{ inputs.release == 'train' && inputs.commit || github.sha }}
           GH_TOKEN: ${{ github.token }}
@@ -362,6 +368,12 @@ jobs:
           $odd = '^"|[\x00-\x1f\x7f\uFFFD]'
           $base = 'HEAD^1'
           $known = $env:EVENT -eq 'pull_request'
+          if ($env:EVENT -eq 'merge_group') {
+            # A queue group: the group's base is the commit main moves from; every PR in the group already passed its own full run.
+            if ($env:MERGE_BASE -cnotmatch '^[0-9a-f]{40}$') { throw "merge_group base_sha '$env:MERGE_BASE' isn't a commit id" }
+            $base = $env:MERGE_BASE
+            $known = $true
+          }
           if ($env:EVENT -eq 'push') {
             # First attempts run at once, so the first parent's own run is often still in progress here; a rerun of it counts too.
             # While the first parent's own run is in progress it will test the parent's change (never cancelled by a later
@@ -478,7 +490,7 @@ jobs:
           $changed = @((@($out) -join "`n") -split "`0" | Where-Object { $_ })
           $touched = @($changed | Where-Object { $_ -match $roots -or $_ -match $odd })
           # A run by hand, and main without a known base, run everything.
-          $whole = if (-not $known) { $true } elseif ($env:DRAFT -eq 'true') { $false } else { $touched.Count -gt 0 }
+          $whole = if (-not $known) { $true } elseif ($env:DRAFT -eq 'true' -or $env:EVENT -eq 'merge_group') { $false } else { $touched.Count -gt 0 }
           "whole-ring=$($whole.ToString().ToLowerInvariant())" | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
           "base=$base" | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
           "base-known=$($known.ToString().ToLowerInvariant())" | Add-Content -Path $env:GITHUB_OUTPUT -Encoding utf8
@@ -653,7 +665,8 @@ jobs:
           $jobs = @($env:JOBS -split '\s+' | Where-Object { $_ })
           $ring = if ($env:WHOLE_RING -eq 'true') { 2 } else { 1 }
           $compare = @(if ($ring -gt 1) { '--compare-ring1' })
-          if ($env:EVENT -eq 'pull_request' -and $env:DRAFT -eq 'true') {
+          if ($env:EVENT -eq 'merge_group' -or ($env:EVENT -eq 'pull_request' -and $env:DRAFT -eq 'true')) {
+            # A draft, and a merge-queue group (#8282: its PRs each passed their full run), run the fast ring.
             dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll plan --pull-request --fast-ring --base $env:BASE --head HEAD --jobs $jobs
           } elseif ($env:EVENT -eq 'pull_request') {
             # A pull request leaves the windows-11-arm product leg to the schedule; packaging needs
@@ -717,7 +730,7 @@ jobs:
     # (and AB_CI_LINUX_PRODUCT's Linux shards) stay hosted, and no pull-request run waits on a hosted pickup or needs the App key here.
     # With AB_CI_MAIN_BORROW_PR true a main push runs it again, for its borrow output alone (docs/design/ci-runners.md, "Main borrows
     # idle PR runners"): that hosted pickup is the price, paid only while the variable is set; unsetting it is the kill.
-    if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_BORROW_PR != 'true') && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && !(github.event_name == 'pull_request' && vars.AB_CI_PR_STATIC_SHARDS != '')"
+    if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_BORROW_PR != 'true') && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && !(github.event_name == 'pull_request' && vars.AB_CI_PR_STATIC_SHARDS != '') && github.event_name != 'merge_group'"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -996,8 +1009,8 @@ jobs:
       WHOLE_SOLUTION: ${{ needs.plan.outputs.whole-solution }}
       PRODUCT_OS: ${{ matrix.os }}
       PRODUCT_SHARD: ${{ matrix.shard }}
-      # Ring 0's filter on a draft's fast ring, and nothing anywhere else, whatever the plan said.
-      TEST_FILTER: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && needs.plan.outputs.test-filter || '' }}
+      # Ring 0's filter on a draft's or a merge-queue group's fast ring, and nothing anywhere else, whatever the plan said.
+      TEST_FILTER: ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft || github.event_name == 'merge_group') && needs.plan.outputs.test-filter || '' }}
       # 'true' only on a pull request's x64 legs while the repository variable AB_CI_BUILD_ONCE is 'true' (quality/README.md, "One
       # solution build per run and system"). Empty everywhere else, and then no step below looks for, takes or shares a build.
       BUILD_ONCE: ${{ vars.AB_CI_BUILD_ONCE == 'true' && github.event_name == 'pull_request' && matrix.os != 'windows-11-arm' && 'true' || '' }}
