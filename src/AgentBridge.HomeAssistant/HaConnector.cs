@@ -2,7 +2,6 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using AgentBridge.Host.Core;
-using AgentBridge.Host.Core.Updates;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.HomeAssistant;
@@ -102,24 +101,6 @@ public sealed record HaConnectorOptions
     // How soon a sign-in notice is sent again while an agent still needs signing in (#800, the
     // host's signIn push: at most hourly).
     public TimeSpan SignInRepeat { get; init; } = TimeSpan.FromHours(1);
-    // The host's own updates through the machine's update entity (homeAssistant.updates.checkForUpdates,
-    // agent-ha-bridge's updates.checkForUpdates): off, nothing is looked up and the Install and
-    // Check buttons are not served.
-    public bool CheckForUpdates { get; init; } = true;
-    // How often the release feed is asked (updates.checkHours, 0.5 by default), and how soon again
-    // after it could not be reached.
-    public TimeSpan UpdateCheck { get; init; } = TimeSpan.FromMinutes(30);
-    public TimeSpan UpdateRetry { get; init; } = TimeSpan.FromMinutes(5);
-    // How long a check may take before it counts as one that could not reach the feed: one that
-    // hangs must not stop every check after it.
-    public TimeSpan UpdateCheckTimeout { get; init; } = TimeSpan.FromMinutes(2);
-    // How long a press's verdict stays on the entity (DaemonUpdateVerdictMinutes), and an update's
-    // outcome once the host is back (the hour its progress record would have lasted).
-    public TimeSpan UpdateVerdict { get; init; } = TimeSpan.FromMinutes(10);
-    public TimeSpan UpdateOutcomeShown { get; init; } = TimeSpan.FromHours(1);
-    // An outcome older than this is not announced (Invoke-DaemonUpdateOutcome's six hours).
-    public TimeSpan UpdateOutcomeAge { get; init; } = TimeSpan.FromHours(6);
-
     // Upkeep (stage 7): the beat, the liveness sensor's repair, and a live session's entities put
     // back when Home Assistant has lost them. HaContract holds the daemon's values.
     public TimeSpan Heartbeat { get; init; } = HaContract.HeartbeatInterval;
@@ -142,8 +123,7 @@ public sealed record HaConnectorOptions
 // PowerShell daemon keeps its cards; and, given the host's answer, reply and stop delivery, the
 // answers, replies and End session presses given on those cards (HaConnector.Answers.cs,
 // HaConnector.Replies.cs, HaConnector.Stops.cs); given its launcher, the launch card
-// (HaConnector.Launch.cs); given its updater, the machine's Install and Check buttons
-// (HaConnector.Updates.cs); and the daemon's upkeep: the Detailed activity switch, the liveness
+// (HaConnector.Launch.cs); and the daemon's upkeep: the Detailed activity switch, the liveness
 // sensor's repair, and a live session's entities put back (HaConnector.Upkeep.cs).
 //
 // What it never does, and why:
@@ -155,8 +135,10 @@ public sealed record HaConnectorOptions
 //     entities would fight over every retained topic. Checked before every write, so the
 //     daemon starting part-way through a pass stops the rest of it;
 //   * bring a session over from another machine: a later stage. Until it lands, entities only it
-//     would serve are withdrawn rather than left as controls nothing acts on, as the update
-//     buttons are on a host its updater did not install.
+//     would serve are withdrawn rather than left as controls nothing acts on;
+//   * check for, offer, start or report an update of the app or the host (#8411). The machine's
+//     update entity says which version runs, as current, and nothing else; the Install and Check
+//     buttons an earlier bridge left are withdrawn at each start, and a press of one is read by nothing.
 public sealed partial class HaConnector : IAsyncDisposable
 {
     readonly HaConnectorOptions options;
@@ -295,7 +277,7 @@ public sealed partial class HaConnector : IAsyncDisposable
         Func<AnswerRequest, CancellationToken, Task<AnswerResult>>? answer = null,
         Func<HaReply, CancellationToken, Task<ReplyResult>>? reply = null,
         Func<StopRequest, CancellationToken, Task<StopResult>>? stop = null,
-        HaLauncher? launch = null, IHostUpdates? updates = null,
+        HaLauncher? launch = null,
         Func<AgentBridge.Host.Core.Load.ProcessLoadReport?>? load = null)
     {
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(options.LaunchHolderTimeout, TimeSpan.Zero);
@@ -303,11 +285,6 @@ public sealed partial class HaConnector : IAsyncDisposable
         this.options = options;
         drivers = options.Drivers ?? new SessionDrivers { Arm = options.DriverArm };
         launcher = launch;
-        // #8411: no update is checked for, offered or installed through Home Assistant. Whatever updater is handed in
-        // is not kept, so nothing can ask it anything: the machine's update entity only reports the version this host
-        // runs, as current, and the Install and Check buttons an earlier bridge left are withdrawn at each start, as
-        // they were on a host given no updater. The parameter and the code it fed are deleted in the changes after this.
-        this.updates = null;
         this.answer = answer;
         this.reply = reply;
         stopper = stop;
@@ -415,7 +392,6 @@ public sealed partial class HaConnector : IAsyncDisposable
             await Step("stuck", () => StuckAsync(now, cancellationToken));
             await Step("finished", () => FinishedAsync(now, cancellationToken));
             await Step("launch", () => LaunchAsync(now, cancellationToken));
-            await Step("update", () => UpdatesAsync(now, cancellationToken));
             await Step("global", () => GlobalAsync(now, cancellationToken));
             await Step("fleetload", () => FleetLoadAsync(now, cancellationToken));
             await Step("heartbeat", () => HeartbeatAsync(now, cancellationToken));
@@ -500,12 +476,17 @@ public sealed partial class HaConnector : IAsyncDisposable
             launchPressBaselined = false;
             launchOutcomesRestored = false;
         }
-        // The update buttons only where the host's updater can act on them.
-        updateInstalled = updates?.Installed;
-        updateServing = options.CheckForUpdates && updateInstalled is not null;
+        // The Install and Check buttons an earlier bridge left go here, with everything else not served.
         foreach (var topic in Unserved()) { await ha.PublishAsync(topic, "", true, ct); }
 
-        await UpdateStartupAsync(now, ct);
+        // The machine's update entity: the version this host runs, reported as current, which the machine row reads
+        // (an entity with no latest version reads unavailable, and the row with it). That is all it says: no update is
+        // checked for, offered or installed through Home Assistant (#8411), so no button is served and no press read.
+        var (updateTopic, updateConfig) = HaContract.UpdateConfig(Slug, options.MachineName);
+        await PublishAsync(updateTopic, updateConfig, true, ct);
+        await PublishAsync(HaContract.UpdateStateTopic(Slug), HaPayloads.UpdateState(options.Version), true, ct);
+        await PublishAsync(HaContract.UpdateAttributesTopic(Slug), HaPayloads.UpdateAttributes(), true, ct);
+        AddPin($"agent_bridge_{Slug}_update", HaContract.MachineEntityId("update", "update", Slug), now);
 
         // Sessions this machine published before, by whichever bridge, that are not running now:
         // the ones its retained session list names, and the remembered ones whose retirement was
@@ -594,7 +575,6 @@ public sealed partial class HaConnector : IAsyncDisposable
         };
         // The launch card, when it is served (the transfer request is a later stage). Its note,
         // outcomes and prompt payload are left as they are: the payload is the card's.
-        if (updateServing) { served.UnionWith(HaContract.UpdateButtonConfigs(Slug, options.MachineName).Select(c => c.Topic)); }
         if (launchServing)
         {
             served.UnionWith(HaContract.LaunchConfigs(Slug, options.MachineName, new HaContract.LaunchCard()).Select(c => c.Topic));
@@ -1233,8 +1213,8 @@ public sealed partial class HaConnector : IAsyncDisposable
         }
     }
 
-    // Taken by whoever saves, from the snapshot to the rename: the update beside the passes saves
-    // too, and two saves sharing the temporary file could leave an older snapshot in place.
+    // Taken by whoever saves, from the snapshot to the rename: two saves sharing the temporary
+    // file could leave an older snapshot in place.
     readonly object ledgerSave = new();
 
     // Whether it was written (or there is nowhere to write it).
@@ -1312,13 +1292,10 @@ public sealed partial class HaConnector : IAsyncDisposable
             stop.Dispose();
         }
         await StopRepliesAsync();
-        await StopUpdatesAsync();
         // Nothing is withdrawn on the way out, as the daemon withdraws nothing: liveness lapses on
         // its own (expire_after), the cards stay, and whichever bridge starts next takes them over.
         SaveLedger();
         passes.Dispose();
-        updateCancel.Dispose();
-        updatePublish.Dispose();
     }
 
     // agent-ha-bridge is running for this user: the message says how it was found.
