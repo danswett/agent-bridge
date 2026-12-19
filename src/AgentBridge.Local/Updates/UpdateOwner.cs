@@ -19,7 +19,10 @@ public static class UpdateOwner
         {
             var folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload));
             var parent = Path.GetDirectoryName(folder);
-            return string.Equals(Path.GetFileName(folder), "current", StringComparison.OrdinalIgnoreCase) ? parent : Path.GetDirectoryName(parent);
+            if (string.Equals(Path.GetFileName(folder), "current", StringComparison.OrdinalIgnoreCase)) { return parent; }
+            // Copilot on #8507: only slots\<name> and versions\<name>; any other two-level folder is in no installation.
+            return Path.GetFileName(parent) is { } kind && (kind.Equals("slots", StringComparison.OrdinalIgnoreCase)
+                || kind.Equals("versions", StringComparison.OrdinalIgnoreCase)) ? Path.GetDirectoryName(parent) : null;
         }
         catch (Exception e) when (e is ArgumentException or NotSupportedException or IOException) { return null; }
     }
