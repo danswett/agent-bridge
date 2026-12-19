@@ -6,14 +6,37 @@ using Xunit;
 public sealed partial class AutoUpdaterTests
 {
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
     [Trait("Category", "Network")]
-    public async Task An_accepted_install_reconciles_a_closed_status_pipe_and_rechecks_read_only(bool updateNow, bool readOnly)
+    // reconnectFirst: the main link reconnects before the fresh pipe's status read, and the install goes ahead at once;
+    // otherwise it is held until the test lets the link reconnect. Left to the runner, either order happened (#8318).
+    public async Task An_accepted_install_reconciles_a_closed_status_pipe_and_rechecks_read_only(bool updateNow, bool readOnly, bool reconnectFirst)
     {
+        var reconnect = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (reconnectFirst) { reconnect.TrySetResult(); }
+        var connects = 0;
+        linkConnect = async ct =>
+        {
+            if (Interlocked.Increment(ref connects) > 1) { await reconnect.Task.WaitAsync(ct); }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        };
         await StartAsync();
         Departs(Committed);
+        var lost = connection.ConnectionNumber;
+        var closed = 0;
+        managerConnect = async ct =>
+        {
+            // The fresh pipe's status read, after the main link has already reconnected (the order that flaked on CI).
+            if (reconnectFirst && Volatile.Read(ref closed) == 1 && Interlocked.Increment(ref closed) == 2)
+            {
+                await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.ConnectionNumber > lost, "the main link's reconnect");
+            }
+            return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+        };
         var reads = 0;
         host.OnAsync(HostOps.Status, async _ =>
         {
@@ -23,13 +46,19 @@ public sealed partial class AutoUpdaterTests
                 {
                     await channel.DisposeAsync();
                 }
+                Volatile.Write(ref closed, 1);
             }
             return host.Status with { ReadOnly = readOnly ? "read-only now" : null };
         });
 
         if (updateNow) { await NowAsync(); }
         else { await PressAsync(); }
-        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the reconnected fake host");
+        if (!reconnectFirst)
+        {
+            Assert.False(updater.Applied);
+            reconnect.TrySetResult();
+            await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the reconnected fake host");
+        }
         await TwoIdleTicksAsync();
 
         Assert.Null(prefs.UpdateRetryAt);

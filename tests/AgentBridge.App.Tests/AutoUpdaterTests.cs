@@ -4203,7 +4203,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             : Task.FromResult<IClientChannel>(channel = new() { Finishing = boundary < 2 })), InlineDispatcher.Instance)
         { Subscribes = false, RetryDelay = TimeSpan.FromMilliseconds(100) };
         connection.Start();
-        await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+        await ConnectedAsync();
         connection.Sessions.BeginSnapshot();
         connection.Sessions.Upsert(Make.Session("s1", SessionStatus.Working));
         connection.Sessions.EndSnapshot();
@@ -4213,12 +4213,12 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         var status = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
         auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time,
-            preflight: _ => { entered.TrySetResult(); Assert.True(release.Wait(FakeHost.Patience)); return null; });
+            preflight: _ => { entered.TrySetResult(); Assert.True(release.Wait(FakeHost.Patience * Wait.Watchdog)); return null; });
         if (boundary == 1) { channel.ReadStatus = () => { entered.TrySetResult(); return status.Task; }; }
         var press = boundary >= 2 ? NowAsync(life: TimeSpan.FromMinutes(1)) : PressAsync();
         try
         {
-            if (boundary != 0) { await entered.Task.WaitAsync(FakeHost.Patience); }
+            if (boundary != 0) { await EnteredAsync(press); }
             else { await press; }
             refusal = permanent && boundary != 0 ? permanentRefusal : DeviceKeyNotReadyException.StatusDetail
                 + (pathWarning ? "; PATH overflow: process length 33000" : "");
@@ -4234,7 +4234,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             await Wait.UntilAsync(() => connection.StateDetail == refusal, "permanent denial before another tick");
             blocked = ct => { entered.TrySetResult(); return new TaskCompletionSource<IClientChannel>().Task.WaitAsync(ct); };
             connection.Reconnect();
-            await entered.Task.WaitAsync(FakeHost.Patience);
+            await EnteredAsync(null);
             connection.Reconnect();
             await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the denial is masked by reconnect");
             await auto.TickAsync();
@@ -4246,7 +4246,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         {
             refusal = null;
             connection.Reconnect();
-            await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+            await ConnectedAsync();
             if (boundary < 2) { await auto.TickAsync(); }
             refusal = "the host refused this account";
             connection.Reconnect();
@@ -4255,6 +4255,22 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         }
         Assert.Null(prefs.UpdateInstallAsked);
         Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request));
+
+        // Counted in looks (Wait.UntilAsync), not 10 s of wall clock: on a starved hunt runner the
+        // preflight came after a bare WaitAsync(Patience) had given up (#8317). A press that ends
+        // without reaching its boundary fails at once, with what it logged.
+        async Task EnteredAsync(Task? ending)
+        {
+            await Wait.UntilAsync(() => entered.Task.IsCompleted || ending?.IsCompleted == true, "the install's async boundary");
+            if (!entered.Task.IsCompleted) { await ending!; Assert.Fail($"the press ended before its boundary: {string.Join(" | ", log)}"); }
+        }
+
+        async Task ConnectedAsync()
+        {
+            var up = connection.WhenConnectedAsync();
+            await Wait.UntilAsync(() => up.IsCompleted, "the fake trusted link connected");
+            await up;
+        }
     }
 
     Func<string?, Task> RefusableLink()
