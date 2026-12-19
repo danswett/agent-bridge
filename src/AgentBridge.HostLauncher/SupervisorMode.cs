@@ -20,6 +20,8 @@ internal static class SupervisorMode
     static readonly TimeSpan Every = TimeSpan.FromSeconds(2);
     // Not a pipe op: the supervisor's own start of a host found down when it starts (at sign-in, by its logon task).
     internal const string AtStart = "start-at-sign-in";
+    // Nor this (S3c): a profile's own logon task losing its sign-in trigger, since the supervisor starts its host now.
+    internal const string CutOver = "cut-over";
 
     internal static bool Requested(string[] args) => args is ["supervise", ..];
 
@@ -142,6 +144,11 @@ internal static class SupervisorMode
         var folder = AppContext.BaseDirectory;
         if (SlotEntry.RootForPayload(folder) is null) { folder = Path.Combine(root, "current"); }
         var manager = new HostManager(new InstallLayout(folder, profiles, profile), new WindowsLogonTasks(), new SystemProcesses()) { Log = log };
+        if (op == CutOver)
+        {
+            manager.CutOver();
+            return;
+        }
         log($"supervise: {op} {profile}");
         if (op == AtStart)
         {
@@ -171,7 +178,14 @@ internal static class SupervisorMode
         // pipe's presses. A host that fails to start is said in the log and left to the next press.
         internal async Task BringUpAsync(Action<string> log, CancellationToken stop)
         {
-            foreach (var host in Snapshot(profiles).Hosts.Where(h => h.State == SupervisorHostState.NotRunning))
+            var all = Snapshot(profiles).Hosts;
+            // First every profile's own task, running or stopped, so that no later sign-in starts a host twice.
+            foreach (var host in all)
+            {
+                try { await hosts(CutOver, host.Profile, stop); }
+                catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException)) { log($"supervise: {host.Profile}'s sign-in task was not cut over: {e.Message}"); }
+            }
+            foreach (var host in all.Where(h => h.State == SupervisorHostState.NotRunning))
             {
                 await pressing.WaitAsync(stop);
                 try { await hosts(AtStart, host.Profile, stop); }

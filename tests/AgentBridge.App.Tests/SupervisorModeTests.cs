@@ -153,7 +153,7 @@ public sealed class SupervisorModeTests : IDisposable
         var busy = 0;
         async Task Hosts(string op, string profile, CancellationToken ct)
         {
-            if (op == SupervisorMode.AtStart) { return; }
+            if (op is SupervisorMode.AtStart or SupervisorMode.CutOver) { return; }
             Assert.Equal(1, Interlocked.Increment(ref busy));
             await Task.Delay(50, ct);
             lock (done) { done.Add((op, profile)); }
@@ -211,5 +211,9 @@ public sealed class SupervisorModeTests : IDisposable
         Assert.Equal(0, await serving.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Equal([(SupervisorMode.AtStart, "a-down"), (SupervisorMode.AtStart, "b-down")], done.Where(d => d.Op == SupervisorMode.AtStart));
         Assert.Contains(logged, m => m.Contains("a-down's host was not started", StringComparison.Ordinal));
+        // S3c: every profile's own task is cut over first, running, stopped or down, and one failure stops no other.
+        Assert.All(done.Take(4), d => Assert.Equal(SupervisorMode.CutOver, d.Op));
+        Assert.Equal(["a-down", "b-down", "stopped", "up"], done.Take(4).Select(d => d.Profile).Order());
+        Assert.Contains(logged, m => m.Contains("a-down's sign-in task was not cut over", StringComparison.Ordinal));
     }
 }

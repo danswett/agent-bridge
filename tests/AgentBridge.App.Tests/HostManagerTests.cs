@@ -310,6 +310,36 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(await manager.IsRunningAsync());
     }
 
+    // #8401 S3c: once the supervisor owns the root, its own logon task starts the hosts, so a profile's task keeps no
+    // sign-in trigger (cut over once, and registered so after), yet stays for the supervisor to run.
+    [Fact]
+    public void Once_the_supervisor_owns_the_root_a_profiles_task_no_longer_starts_its_host_at_sign_in()
+    {
+        var root = Path.Combine(app, "root");
+        var slot = Directory.CreateDirectory(Path.Combine(root, "slots", "a")).FullName;
+        foreach (var file in new[] { Path.Combine(root, "Update.exe"), Path.Combine(root, "agent-bridge-hostw.exe"), Path.Combine(slot, "agent-bridge-host.exe"), Path.Combine(slot, "agent-bridge-hostw.exe") })
+        {
+            File.WriteAllText(file, "");
+        }
+        var m = new HostManager(new InstallLayout(slot, host.Folder, "test"), tasks, processes, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001");
+        m.SetStartAtSignIn(true);
+        Assert.False(m.CutOver());
+        Assert.Contains("<LogonTrigger>", tasks.Xml(m.TaskName));
+
+        File.WriteAllText(Path.Combine(root, AgentBridge.Local.Updates.UpdateOwner.FileName), """{"Owner":"supervisor"}""");
+        var signIn = tasks.Xml(m.TaskName)!;
+        Assert.True(m.CutOver());
+        Assert.False(m.CutOver());
+        var cut = tasks.Xml(m.TaskName)!;
+        Assert.DoesNotContain("LogonTrigger", cut);
+        Assert.Equal(XDocument.Parse(signIn).Descendants().Single(e => e.Name.LocalName == "Actions").ToString(),
+            XDocument.Parse(cut).Descendants().Single(e => e.Name.LocalName == "Actions").ToString());
+
+        m.SetStartAtSignIn(true);
+        Assert.DoesNotContain("LogonTrigger", tasks.Xml(m.TaskName));
+        Assert.True(m.StartsAtSignIn);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task Without_a_task_starting_runs_the_launcher_with_the_profile()
