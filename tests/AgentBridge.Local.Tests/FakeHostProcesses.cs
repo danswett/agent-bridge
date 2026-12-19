@@ -96,7 +96,20 @@ sealed class FakeHostProcesses : IHostProcesses
         return seen;
     }
 
-    public HostSwitcher Switcher() => new(this, Write, Time, Log.Add);
+    public HostSwitcher Switcher() => new(this, Write, Time, Log.Add) { MovePointer = PointerFollows ? MovePointer : null };
+
+    // active-slot.json, for the tests that give the switcher its writer.
+    public bool PointerFollows, PointerCannotMove;
+    public VersionRef? Pointer;
+
+    bool MovePointer(VersionRef to)
+    {
+        Guard();
+        if (PointerCannotMove) { return false; }
+        Pointer = to;
+        Did("pointer");
+        return true;
+    }
 
     public void PowerBackOn() { crashed = false; CrashAfter = null; }
 
@@ -178,5 +191,6 @@ sealed class FakeHostProcesses : IHostProcesses
 
     // What an observer would hand the planner right now: the record, every folder verifying, the hosts that run.
     public Observed Seen(string profile, VersionRef? offered, params VersionRef[] folders) => new(StateRead.Ok, Record, null,
-        [.. folders.Select(f => new FolderSeen(f, true))], [profile], [.. AliveNow.Select(p => p.Seen)], offered, Time.GetUtcNow());
+        [.. folders.Select(f => new FolderSeen(f, true))], [profile], [.. AliveNow.Select(p => p.Seen)], offered, Time.GetUtcNow(),
+        Pointer is null ? null : new(Pointer), PointerFollows);
 }

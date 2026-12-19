@@ -21,13 +21,15 @@ public sealed class ReconcileSettlesTests
         public Dictionary<string, string?> Hosts = [];   // profile -> the folder its host runs from; null when none runs
         public VersionRef? Offered;
         public HashSet<VersionRef> NeverProves = [];
+        public VersionRef? Pointer;   // what active-slot.json names; it is looked at on every machine here
 
         public Observed Seen() => new(Read, State, Adoptable, [.. Versions.Select(v => new FolderSeen(v, Verified.Contains(v)))],
             [.. Hosts.Keys.Order()],
-            [.. Hosts.Where(h => h.Value is not null).Select(h => new HostSeen(h.Key, 40 + h.Key.Length, 1000, null, h.Value))], Offered, Now);
+            [.. Hosts.Where(h => h.Value is not null).Select(h => new HostSeen(h.Key, 40 + h.Key.Length, 1000, null, h.Value))], Offered, Now,
+            Pointer is null ? null : new(Pointer), PointerLooked: true);
 
         public string Key() => string.Join("|", Read, State, string.Join(",", State?.FailedProofs ?? []), string.Join(",", Verified.OrderBy(v => v.Version)),
-            string.Join(",", Hosts.OrderBy(h => h.Key).Select(h => h.Key + "=" + h.Value)));
+            string.Join(",", Hosts.OrderBy(h => h.Key).Select(h => h.Key + "=" + h.Value)), Pointer?.Version);
 
         // What carrying the step out does to the machine when it goes as the step intends; a release in NeverProves
         // fails every proof, which is HostSwitcher's other outcome.
@@ -39,6 +41,7 @@ public sealed class ReconcileSettlesTests
                 case Step.Prepare prepare: Verified.Add(prepare.Version); break;
                 case Step.ReturnToPrevious: State = Reconcile.Returned(State!); break;
                 case Step.StartHost start: Hosts[start.Profile] = start.Version.Folder; break;
+                case Step.MovePointer move: Pointer = move.Current; break;
                 case Step.Switch { To: var to } go when !NeverProves.Contains(to):
                     Hosts[go.Profile] = to.Folder;
                     if (to != State!.Current) { State = State with { Current = to, Previous = State.Current, Pending = null }; }
@@ -66,7 +69,7 @@ public sealed class ReconcileSettlesTests
             }
             return state;
         }
-        var machine = new Machine { Read = (StateRead)random.Next(3), Offered = Maybe(Version) };
+        var machine = new Machine { Read = (StateRead)random.Next(3), Offered = Maybe(Version), Pointer = Maybe(Version) };
         if (machine.Read == StateRead.Ok) { machine.State = Record(); } else { machine.Adoptable = Maybe(Record); }
         foreach (var version in Versions.Where(_ => random.Next(2) == 0)) { machine.Verified.Add(version); }
         foreach (var version in Versions.Where(_ => random.Next(4) == 0)) { machine.NeverProves.Add(version); }
@@ -107,6 +110,7 @@ public sealed class ReconcileSettlesTests
             // Settled means serving: a host for every profile, on the record's current version unless a hold with an
             // end says otherwise, and that version is one whose folder verifies.
             Assert.Contains(state.Current, machine.Verified);
+            Assert.Equal(state.Current, machine.Pointer);
             Assert.All(machine.Hosts, host => Assert.True(host.Value is not null
                 && (Reconcile.SameFolder(host.Value, state.Current.Folder) || nothing.LookAgainAt is not null), $"seed {seed}: {host.Key} left on {host.Value}: {nothing.Why}"));
         }
