@@ -730,6 +730,95 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("next");
     }
 
+    // #8353 keeper-turn-never-ends (CLI 1.0.129 probe): with background work left running, the CLI holds the prompt's response until session.idle,
+    // which may never come; the prompt's own top-level assistant.idle ends its turn after IdleSettleAfter, and the late response is ignored.
+    async Task<(JsonElement Prompt, Guid Op)> Idled(string text, Action<Func<Task>>? settleRuns = null)
+    {
+        Clocked();
+        if (settleRuns is not null) { adapter.SettleRuns = settleRuns; }
+        await Ready();
+        var env = Env(text);
+        await adapter.SendAsync(env, default);
+        var prompt = await Prompted(text);
+        agent.Update("agent_message_chunk");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "ingested").AsTask().WaitAsync(HangGuard);
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        Runtime("assistant.idle");
+        return (prompt, env.Fields.OperationId);
+    }
+
+    [Fact]
+    public async Task Our_prompts_idle_ends_its_turn_when_its_response_is_held_for_background_work()
+    {
+        var (first, op) = await Idled("first");
+        var held = adapter.SendAsync(Env("second"), default);
+        var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        settle.SetResult();
+        var second = await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(first, """{"stopReason":"cancelled"}"""); // what the CLI answers the held prompt when the next one goes
+        agent.Reply(second, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:idle-unanswered", "turn-start", "turn-end:end_turn"], await Events(6));
+        Assert.Null(adapter.Running);
+        // Settled without its response: nothing proves the input was processed.
+        Assert.Equal((Outcome.Evidence, S.RuntimeIngested), await adapter.QueryOutcomeAsync(op, default) is var q ? (q.Outcome, q.State) : default);
+    }
+
+    [Fact]
+    public async Task Another_model_turn_after_our_prompts_idle_keeps_its_turn_open()
+    {
+        var (first, op) = await Idled("first");
+        var held = adapter.SendAsync(Env("second"), default);
+        var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
+        Assert.True(adapter.Ending); // what a steer reads (#8143): this turn may end at any moment
+        Runtime("assistant.turn_start", """{"turnId":"1"}""");
+        await Task.Run(async () => { while (adapter.Ending) { await Task.Delay(5); } }).WaitAsync(HangGuard); // the new model turn clears it
+        Runtime("assistant.idle");
+        var later = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter, nth: 1); // both seen, in order
+        Assert.True(adapter.Ending);
+        settle.SetResult();
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("second");
+        Assert.True(later.Task.IsCanceled);
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
+    }
+
+    // Q17 #8442: an idle's generation is taken when the idle is read, under the gate, so a settle that starts only after a later model
+    // turn's start is not that turn's idle and does not end it.
+    [Fact]
+    public async Task A_settle_that_starts_after_a_later_model_turn_does_not_end_it()
+    {
+        var runs = new List<Func<Task>>();
+        var (first, _) = await Idled("first", run => { lock (runs) { runs.Add(run); } });
+        var held = adapter.SendAsync(Env("second"), default);
+        await Task.Run(async () => { while (!adapter.Ending) { await Task.Delay(5); } }).WaitAsync(HangGuard); // the idle is read
+        Runtime("assistant.turn_start", """{"turnId":"1"}""");
+        await Task.Run(async () => { while (adapter.Ending) { await Task.Delay(5); } }).WaitAsync(HangGuard); // then the new model turn
+        Func<Task> settle;
+        lock (runs) { settle = Assert.Single(runs); }
+        _ = Task.Run(settle);
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("second");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
+    }
+
+    [Fact]
+    public async Task Our_prompts_response_within_the_grace_ends_its_turn_once()
+    {
+        var (first, op) = await Idled("first");
+        var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await settle.Task.ContinueWith(_ => { }).WaitAsync(HangGuard); // cancelled by the turn's end
+        Assert.True(settle.Task.IsCanceled);
+        await adapter.SendAsync(Env("second"), default);
+        await Prompted("second");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
+    }
+
     [Fact]
     public async Task A_question_asked_in_a_runtime_turn_is_answerable_in_it_and_closed_when_it_settles()
     {
@@ -762,11 +851,11 @@ public sealed class CopilotAcpAdapterTests
             lock (waits) { waits.Add((delay, done)); }
             return done.Task;
         }
-        public async Task<TaskCompletionSource> Pending(TimeSpan delay)
+        public async Task<TaskCompletionSource> Pending(TimeSpan delay, int nth = 0)
         {
             for (var until = DateTime.UtcNow + HangGuard; DateTime.UtcNow < until; await Task.Delay(5))
             {
-                lock (waits) { if (waits.FirstOrDefault(w => w.Delay == delay && !w.Done.Task.IsCompleted) is { Done: { } done }) { return done; } }
+                lock (waits) { if (waits.Where(w => w.Delay == delay && !w.Done.Task.IsCompleted).Skip(nth).FirstOrDefault() is { Done: { } done }) { return done; } }
             }
             throw new TimeoutException($"no {delay} wait");
         }
