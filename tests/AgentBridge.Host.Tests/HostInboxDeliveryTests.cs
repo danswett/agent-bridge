@@ -68,6 +68,20 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Contains(logged, l => l.Contains($"launch {launch:D}'s first prompt was not held: backpressure: metadata", StringComparison.Ordinal));
     }
 
+    // #8585 review: room for one new session must not let two held prompts through before either keeper appends; the second would answer
+    // Started while its append is refused. Each hold counts the prompts already held for the account.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_second_first_prompt_is_not_held_on_the_room_an_unappended_held_prompt_already_needs()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = OneSession };
+        using var delivery = Open(inbox);
+        var (first, second) = (Guid.NewGuid(), Guid.NewGuid());
+        Assert.True(delivery.Hold(first, "start", "phone"));
+        Assert.True(delivery.Hold(first, "a replay's prompt", "phone")); // a repeat is not refused
+        Assert.False(delivery.Hold(second, "start", "phone"));
+        Assert.Contains(logged, l => l.Contains($"launch {second:D}'s first prompt was not held: backpressure: metadata", StringComparison.Ordinal));
+    }
+
     // #8568: the host sweeps its own store (it is the custodian of every append it admits, contract §4): settled rows are acknowledged and
     // collected after retention, with no keeper drain, and a store still at its cap after GC is host attention until it frees.
     [WindowsFact("the inbox store is DPAPI-sealed")]
@@ -91,6 +105,25 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Null(inbox.Attention);
     }
 
+    // #8585 review: a store left by another account still charges the host-wide caps, so the sweep acks and collects it too, by its folder.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void The_host_sweep_also_acks_and_collects_another_accounts_store()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        account = "other";
+        var e = Mail("s0", "other");
+        var store = inbox.OrCreate()!;
+        Assert.Null(store.Admit(e).Refused);
+        Assert.Null(store.Transition(e.Fields.OperationId, 1, new Receipt(ReceiptState.Queued).Move(ReceiptState.Processed)));
+        account = "acct";
+
+        inbox.Sweep();
+        now += TimeSpan.FromHours(25);
+        inbox.Sweep();
+        account = "other";
+        Assert.Null(inbox.OrCreate()!.Outcome(e.Fields.OperationId));
+    }
+
     // Room for exactly one session's first append and the protected reserve it holds, as measured on a scratch store.
     StoreLimits OneSession
     {
@@ -103,10 +136,10 @@ public sealed class HostInboxDeliveryTests : IDisposable
         }
     }
 
-    Envelope Mail(string session)
+    Envelope Mail(string session, string owner = "acct")
     {
         var bytes = Encoding.UTF8.GetBytes("hi");
-        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, Guid.NewGuid()), Guid.NewGuid(), 1, 1,
+        return Envelope.Create(new(1, Guid.NewGuid(), owner, new(session, AddressMode.Exact, Guid.NewGuid()), Guid.NewGuid(), 1, 1,
             Verb.Append, MessageClass.Normal, Schedule.NextEligibleBoundary, null, null, null, "text/plain", bytes.Length,
             Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "corr", null, null), new(OriginKind.Person, "pc", null));
     }
@@ -187,7 +220,9 @@ public sealed class HostInboxDeliveryTests : IDisposable
     [WindowsFact("the inbox store is DPAPI-sealed")]
     public async Task A_prompt_never_committed_is_let_go_and_no_more_than_the_store_keeps_are_held()
     {
-        using var inbox = new HostInbox(root, () => account, () => now);
+        // Default caps fit 127 new sessions at once and held prompts are summed (#8585), so the store has room for MaxHeld here: this tests MaxHeld.
+        var d = StoreLimits.Default;
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = d with { Payload = 2 * d.Payload, Metadata = 2 * d.Metadata, Db = 2 * d.Db } };
         using var delivery = Open(inbox, "s1");
         var refused = Guid.NewGuid();
         delivery.Hold(refused, "never started", "phone");

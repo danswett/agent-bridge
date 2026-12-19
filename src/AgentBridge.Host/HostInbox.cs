@@ -12,8 +12,9 @@ namespace AgentBridge.Host;
 // A store fault is host attention (host.status inboxStore), cleared by the next read that finds every store readable. Each change tells
 // host.status subscribers (Changed); a fault is logged when it differs from the last one logged or that log is ten minutes old, so a fault
 // alternating with a clear does not log on every read.
-// The host sweeps the signed-in account's store (#8568; StartSweeping): it is the custodian of everything admitted there (§4), so every settled
-// row is acknowledged and GC collects past retention without waiting for a keeper's drain. A store still with no room for a new session's
+// The host sweeps every store under root (#8568; StartSweeping; #8585 for the others): it is the custodian of everything admitted there (§4), so every settled
+// row is acknowledged and GC collects past retention without waiting for a keeper's drain. Another account's store (left by a sign-out or a
+// switch) still charges the host-wide caps, so it is swept by its folder too. The signed-in store still with no room for a new session's
 // first append after that is its own attention (stuck), which an ownership read's clear does not hide.
 internal sealed class HostInbox(string root, Func<string?> account, Func<DateTimeOffset> clock, Action<string>? log = null) : IDisposable
 {
@@ -90,13 +91,25 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
 
     public InboxStore? OrCreate() => Open(account());
 
-    // One sweep: ack every settled row, collect what retention permits, then check a new session's first append still fits.
+    // One sweep: ack every settled row, collect what retention permits, then check a new session's first append still fits. Every other
+    // account's store under root is swept too (#8585): each still charges the host-wide caps, and its keepers may be gone.
     internal void Sweep()
     {
-        if (OrCreate() is not { } store) { Raise(ref stuck, null); return; }
-        var acked = store.AckAllSettled();
-        var collected = store.Collect();
+        var now = account();
+        var store = Open(now);
+        var mine = string.IsNullOrEmpty(now) ? null : Path.GetFileName(Path.GetDirectoryName(InboxStore.FileOf(root, now)));
+        var (acked, collected) = store is null ? (0, 0) : (store.AckAllSettled(), store.Collect());
+        string[] others = [];
+        try { others = [.. Directory.GetDirectories(root).Select(Path.GetFileName).OfType<string>().Where(InboxStore.IsStoreFolder)
+            .Where(f => !string.Equals(f, mine, StringComparison.OrdinalIgnoreCase))]; }
+        catch (DirectoryNotFoundException) { }
+        foreach (var folder in others)
+        {
+            try { var (a, c) = InboxStore.Maintain(root, folder, clock, Limits); (acked, collected) = (acked + a, collected + c); }
+            catch (Exception e) when (e is not ObjectDisposedException) { log?.Invoke($"inbox: sweep of another account's store failed ({e.GetType().Name}: {e.Message})"); }
+        }
         if (acked > 0 || collected > 0) { log?.Invoke($"inbox: sweep acknowledged {acked} settled and collected {collected} retained operations"); }
+        if (store is null) { Raise(ref stuck, null); return; }
         Raise(ref stuck, store.Headroom(0) is { } why
             ? $"Inbox store is stuck at its cap after GC ({why}): new mail and headless launches are refused until settled mail ages out"
             : null);

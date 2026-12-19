@@ -177,16 +177,27 @@ public sealed partial class InboxStore
             : bytes + payload + MetaPerOp + (progress ? 0 : afterP + Math.Max(0, ReserveMetadata - liveProgressMeta)) > limits.SessionBytes ? "backpressure: session" : null;
     }
 
-    // §4 headroom for a new session's first append of promptBytes: the host-component checks Refusal makes for a session with no live mail,
-    // including the protected reserve it would start to hold. Null when it would be admitted on those components; otherwise the refusal.
-    public string? Headroom(long promptBytes)
+    // §4 headroom for new sessions' first appends, one per prompt size: the host-component checks Refusal makes for a session with no live
+    // mail (payload, metadata, and the DB model and reserve it would start to hold), summed over every prompt, so prompts held together but
+    // not yet appended cannot each claim the same room. Null when all would be admitted on those components; otherwise the refusal.
+    public string? Headroom(params long[] promptBytes)
     {
+        var (payload, meta, model, reserve) = (0L, 0L, 0L, 0L);
+        foreach (var bytes in promptBytes)
+        {
+            payload += bytes + Sealing + ReservePayload;
+            meta += MetaPerOp + ReserveMetadata;
+            model += Paged(bytes + Sealing) + OpModel + Future;
+            reserve += (MaxRevisions - 1) * Future + ReserveDb + ReserveMetadata;
+        }
         lock (gate)
         {
             var u = Measure();
             return u.Wal + AdmissionWal > limits.WalBackpressure ? "backpressure: wal"
-                : u.Payload + promptBytes + Sealing + u.ReservedPayload + ReservePayload > limits.Payload ? "backpressure: payload"
-                : u.Metadata + MetaPerOp + u.ReservedMetadata + ReserveMetadata > limits.Metadata ? "backpressure: metadata" : null;
+                : u.Payload + payload + u.ReservedPayload > limits.Payload ? "backpressure: payload"
+                : u.Metadata + meta + u.ReservedMetadata > limits.Metadata ? "backpressure: metadata"
+                : u.Db - Charge(own.Used, own.Model, own.Free, own.Reserved) + Charge(own.Used, own.Model + model, own.Free, own.Reserved + reserve) > limits.Db
+                    ? "backpressure: db" : null;
         }
     }
     // Transitions and acks: wait, without writing, until the WAL plus this writer's worst case fits the cap; the checkpoint is retried each round.

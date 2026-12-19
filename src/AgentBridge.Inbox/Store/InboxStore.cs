@@ -72,6 +72,21 @@ public sealed partial class InboxStore : IDisposable
         catch { store.Dispose(); throw; }
     }
 
+    // #8585: the host sweep of a store other than the signed-in account's. A store left by a sign-out or an account switch still charges the
+    // host-wide caps (Measure sums every store under root), so its settled rows are acknowledged and retention collects them here too. Only an
+    // existing store is opened (by its folder, since the account is not known from it); nothing is admitted through it. (0, 0) when no store is there.
+    public static (int Acked, int Collected) Maintain(string root, string folder, Func<DateTimeOffset> clock, StoreLimits? limits = null) => OperatingSystem.IsWindows()
+        ? Maintain(root, folder, clock, Dpapi, limits) : throw new PlatformNotSupportedException("The inbox store requires DPAPI.");
+
+    internal static (int Acked, int Collected) Maintain(string root, string folder, Func<DateTimeOffset> clock, Func<byte[], bool, byte[]> protect, StoreLimits? limits = null)
+    {
+        var file = Path.Combine(Path.GetFullPath(root), folder, "inbox.db");
+        if (!IsStoreFolder(folder) || !File.Exists(file)) { return (0, 0); }
+        using var store = new InboxStore(Path.GetFullPath(root), file, "", clock, limits ?? StoreLimits.Default);
+        using (new HostGate(store.host)) { store.db.Open(); store.Init(protect); }
+        return (store.AckAllSettled(), store.Collect());
+    }
+
     void Init(Func<byte[], bool, byte[]> protect)
     {
         Exec("PRAGMA page_size=4096; PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA max_page_count=32768;" +

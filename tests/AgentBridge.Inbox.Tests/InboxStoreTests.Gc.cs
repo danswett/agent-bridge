@@ -108,6 +108,28 @@ public sealed partial class InboxStoreTests
         Assert.Equal("ok", R(s, E(2, session: "s2")));
     }
 
+    // #8585 review: Headroom checks the DB cap Refusal checks (the new session's paged first append, its rows and its protected DB reserve),
+    // so a store at its DB cap refuses the hold too, instead of a Started session whose append is refused.
+    [Fact]
+    public void Headroom_refuses_on_the_db_cap_as_the_first_append_would()
+    {
+        long db;
+        using (var s = Open()) { db = s.Usage().Db; }
+        using var tight = Open(limits: StoreLimits.Default with { Db = db + 4096 });
+        Assert.Equal("backpressure: db", tight.Headroom(64));
+        Assert.Equal("backpressure: db", R(tight, E(1, session: "s1")));
+    }
+
+    // #8585 review: room for one new session is not room for two; prompts held together are summed, so neither can claim the other's room.
+    [Fact]
+    public void Headroom_sums_every_prompt_so_two_new_sessions_cannot_share_one_sessions_room()
+    {
+        var one = InboxStore.MetaPerOp + InboxStore.ReserveMetadata;
+        using var s = Open(limits: StoreLimits.Default with { Metadata = one });
+        Assert.Null(s.Headroom(64));
+        Assert.Equal("backpressure: metadata", s.Headroom(64, 64));
+    }
+
     // Every GC transaction (each batch and each vacuum step) stays inside the maintenance WAL reservation in the worst layout: largest envelopes,
     // every revision with the longest reason, written round-robin so each operation's history and outbox rows are spread across the pages every
     // other operation wrote, and a third of the results left unacknowledged so the vacuum steps must move live pages. Measured per transaction
