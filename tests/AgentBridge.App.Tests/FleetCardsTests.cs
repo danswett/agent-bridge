@@ -92,4 +92,45 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.Same(lab, main.FleetCards.Single(c => c.Name == "Lab"));
         Assert.Equal((true, 7), (lab.RunningOpen, lab.RunningRows.Count));
     }
+
+    // #7737 review: this app's connection makes an ordinary hello, so the host refuses fleet.list (FleetList.Authorize). The page keeps
+    // its machine rows and their summary until a roster is read; once one has been, a refusal keeps the cards, nothing confirmed.
+    [Fact]
+    public async Task A_refused_roster_keeps_the_machine_rows_until_one_is_read()
+    {
+        roster = _ => throw new HostErrorException("refused: fleet.list is for an agent connection that has passed agent.hello");
+        var raised = new List<string?>();
+        main.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+        await main.ReadRosterAsync();
+        Assert.Single(asked);
+        Assert.False(main.FleetCardsShown);
+        Assert.Empty(main.FleetCards);
+        Assert.NotEmpty(main.MachineRows);
+        Assert.Equal(main.FleetSummary, main.FleetPageSummary);
+        Assert.DoesNotContain(nameof(MainViewModel.FleetCardsShown), raised);
+
+        var refused = roster;
+        roster = _ => Page(0, 1, 1, null, [S(Here, 1)]);
+        await main.ReadRosterAsync();
+        Assert.True(main.FleetCardsShown);
+        Assert.Contains(nameof(MainViewModel.FleetCardsShown), raised);
+        Assert.Equal(3, main.FleetCards.Count);
+
+        roster = refused;
+        await main.ReadRosterAsync();
+        Assert.True(main.FleetCardsShown);
+        Assert.Equal(3, main.FleetCards.Count);
+    }
+
+    // Rules 10 and 11: one column under 760 px, where Running starts closed; two from 760, three from 1100, four from 1500.
+    [Theory]
+    [InlineData(360, 1, true)]
+    [InlineData(759, 1, true)]
+    [InlineData(760, 2, false)]
+    [InlineData(1099, 2, false)]
+    [InlineData(1100, 3, false)]
+    [InlineData(1499, 3, false)]
+    [InlineData(1500, 4, false)]
+    public void The_grid_takes_its_columns_from_the_page_width(double width, int columns, bool narrow) =>
+        Assert.Equal((columns, narrow), (FleetLayout.Columns(width), FleetLayout.Narrow(width)));
 }
