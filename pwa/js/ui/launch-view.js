@@ -25,6 +25,7 @@ import { ago } from './time.js';
 import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, checkLaunch } from '../launch.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
 import { choiceLabel } from '../launch-machines.js';
+import { TUNING, goneNote, recall, remember } from '../launch-memory.js';
 import { LINGER_READ_MS } from './receipt.js';
 
 export const APPROVE_HINT = 'agent-bridge-host workspace add <folder>';
@@ -260,14 +261,16 @@ export class LaunchPanel {
     // The name agents find a new session by (fleet tools, messaging): a headless session has no other. Blank sends none.
     e.fleetName = h('input', { type: 'text', name: 'fleetName', maxlength: 64, autocomplete: 'off', placeholder: 'Optional. The name agents find this session by' });
     for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName]) { c.classList.add('text-input'); }
+    // A remembered choice no longer offered, said once at its control (ui.md 6.15 rule 4).
+    e.gone = Object.fromEntries(['agent', 'workspace', ...TUNING].map((k) => [k, h('span', { class: 'note launch-gone', hidden: true })]));
     e.fields = {
       resume: field('Resume', e.resume),
-      agent: field('Agent', e.agent),
-      workspace: field('Workspace', e.workspace),
+      agent: field('Agent', e.agent, e.gone.agent),
+      workspace: field('Workspace', e.workspace, e.gone.workspace),
       profile: field('Profile', e.profile),
-      model: field('Model', e.model),
-      effort: field('Effort', e.effort),
-      context: field('Context', e.context),
+      model: field('Model', e.model, e.gone.model),
+      effort: field('Effort', e.effort, e.gone.effort),
+      context: field('Context', e.context, e.gone.context),
       permissions: field('Permissions', e.permissions),
       headless: h('label', { class: 'check launch-headless', hidden: true }, e.headless, ' Headless (no console: messages go to its inbox)'),
       plan: h('label', { class: 'check launch-plan', hidden: true }, e.plan, ' Plan mode (Codex plans before it acts)'),
@@ -300,6 +303,8 @@ export class LaunchPanel {
     e.reload = h('button', { type: 'button', class: 'button secondary launch-reload', hidden: true, onclick: () => this.refresh() }, 'Reload choices');
     // The form's own complaint is about what was picked: a change of a setting ends it.
     for (const type of ['change', 'input']) { e.form.addEventListener(type, () => { this.#settingChanged(); this.#drawMore(); }); }
+    // Only a person's pick fires change: what a draw puts in place is never remembered.
+    e.form.addEventListener('change', (ev) => this.#remember(ev.target));
     e.status = h('p', { class: 'answer-status launch-status', role: 'status', 'aria-live': 'polite' });
     e.body.replaceChildren(e.machineField, e.note, e.age, e.busy, e.trust, e.form, e.status, h('div', { class: 'row' }, e.reload));
   }
@@ -411,6 +416,7 @@ export class LaunchPanel {
     this.els.trust.hidden = true;
     // Another machine's choices: nothing picked on the last one carries over but the prompt.
     for (const s of this.els.form.querySelectorAll('select')) { delete s.dataset.scope; }
+    for (const n of Object.values(this.els.gone)) { LaunchPanel.#gone(n, ''); }
     // With no machine able to launch, the machines listed stay in view, each with its reason (#7949).
     this.root.hidden = !target && this.els.machineField.hidden;
     if (!target) { this.#asks.clear(); this.#probes.clear(); this.#stopProbes(); this.#none(); return; }
@@ -636,7 +642,7 @@ export class LaunchPanel {
     for (const [axis, word] of [['model', 'Model'], ['effort', 'Effort'], ['context', 'Context']]) {
       if (!e.fields[axis].hidden && e[axis].value !== (agent?.defaults[axis] ?? AGENT_DEFAULT)) { parts.push(`${word} ${label(e[axis])}`); }
     }
-    if (e.permissions.value !== o.defaults.permissions) { parts.push(label(e.permissions)); }
+    if (e.permissions.value !== ALLOW_ALL) { parts.push(label(e.permissions)); }
     if (!e.fields.headless.hidden && !e.headless.checked) { parts.push('Headless off'); }
     if (!e.fields.plan.hidden && e.plan.checked) { parts.push('Plan mode'); }
     return parts;
@@ -666,14 +672,28 @@ export class LaunchPanel {
   }
 
   // Replaces a select's options, keeping what was picked if it is still there and still about
-  // the same thing (scope: the agent a model was picked for).
+  // the same thing (scope: the agent a model was picked for); else the first of preferred offered
+  // (a remembered pick, then the configured default: never the first entry over a default, #7961).
   static #fill(select, choices, preferred, scope = '') {
     const before = select.value;
     const keep = select.dataset.scope === scope;
     select.replaceChildren(...choices.map(([value, label]) => h('option', { value }, label)));
     const values = choices.map(([value]) => value);
-    select.value = keep && values.includes(before) ? before : values.includes(preferred) ? preferred : values[0] ?? '';
+    const wanted = [preferred].flat().find((v) => v != null && values.includes(v));
+    select.value = keep && values.includes(before) ? before : wanted ?? values[0] ?? '';
     select.dataset.scope = scope;
+  }
+
+  static #gone(note, text) {
+    if (note.textContent !== text) { note.textContent = text; }
+    note.hidden = !text;
+  }
+
+  #remember(control) {
+    const name = control?.name;
+    if (!this.#target || !['agent', 'workspace', 'permissions', ...TUNING].includes(name)) { return; }
+    if (this.els.gone[name]) { LaunchPanel.#gone(this.els.gone[name], ''); }
+    remember(this.storage, this.#target.hostId, name, control.value, { agentId: this.els.agent.value, label: control.selectedOptions?.[0]?.textContent ?? '' });
   }
 
   #draw() {
@@ -718,17 +738,33 @@ export class LaunchPanel {
     LaunchPanel.#fill(e.resume, [['', 'New session'], ...o.resumable.map((r) => [r.id, `${r.title}${r.workspace ? ` · ${r.workspace}` : ''}`]), ...away], '');
     const resume = this.#resumable();
     const agents = resume ? o.agents.filter((a) => a.kind === resume.agent) : o.agents;
-    LaunchPanel.#fill(e.agent, agents.map((a) => [a.id, a.label]), resume?.launcher ?? o.defaults.agent);
+    // A machine newly picked starts from what was remembered on it (ui.md 6.15 rule 4), checked against what it offers now.
+    const fresh = e.agent.dataset.scope === undefined;
+    const mem = this.#target ? recall(this.storage, this.#target.hostId) : { agents: {} };
+    // Checked on every draw, not only a fresh one (#7961): a remembered choice showing until a push removed it is named.
+    // Said once: a later draw never clears a note; a person's pick does (#remember).
+    const shown = { agent: e.agent.value, workspace: e.workspace.value };
+    const lost = (key, ok) => ok && mem[key] && (fresh || shown[key] === mem[key]) && e[key].value !== mem[key];
+    LaunchPanel.#fill(e.agent, agents.map((a) => [a.id, a.label]), resume?.launcher ?? [fresh ? mem.agent : null, o.defaults.agent]);
+    if (lost('agent', !resume)) { LaunchPanel.#gone(e.gone.agent, goneNote(mem.agentLabel ?? mem.agent, name)); } else if (fresh) { LaunchPanel.#gone(e.gone.agent, ''); }
     const agent = this.#agent(e.agent.value);
-    LaunchPanel.#fill(e.workspace, o.workspaces.map((w) => [w.label, w.isolate ? `${w.label} (new worktree)` : w.label]), o.defaults.workspace);
+    LaunchPanel.#fill(e.workspace, o.workspaces.map((w) => [w.label, w.isolate ? `${w.label} (new worktree)` : w.label]), [fresh ? mem.workspace : null, o.defaults.workspace]);
+    if (lost('workspace', (!resume || resume.remote) && o.workspaces.length > 0)) { LaunchPanel.#gone(e.gone.workspace, goneNote(mem.workspace, name)); } else if (fresh) { LaunchPanel.#gone(e.gone.workspace, ''); }
     if (agent?.profiles) { LaunchPanel.#fill(e.profile, [[AGENT_DEFAULT, 'Default profile'], ...agent.profiles.map((p) => [p, p])], agent.defaults.profile ?? AGENT_DEFAULT, agent.id); }
     for (const axis of ['model', 'effort', 'context']) {
       const values = tuning(agent?.[`${axis}s`] ?? [], agent?.defaults[axis]);
-      LaunchPanel.#fill(e[axis], [[AGENT_DEFAULT, 'Agent default'], ...values.map((v) => [v, v])], agent?.defaults[axis] ?? AGENT_DEFAULT, agent?.id ?? '');
+      // Another agent (or machine): that agent's remembered value here, else its default.
+      const was = e[axis].dataset.scope !== (agent?.id ?? '') ? mem.agents[agent?.id]?.[axis] ?? null : undefined;
+      const rem = mem.agents[agent?.id]?.[axis];
+      const held = was === undefined && rem != null && e[axis].value === rem;
+      LaunchPanel.#fill(e[axis], [[AGENT_DEFAULT, 'Agent default'], ...values.map((v) => [v, v])], [was, agent?.defaults[axis] ?? AGENT_DEFAULT], agent?.id ?? '');
+      if (was !== undefined) { LaunchPanel.#gone(e.gone[axis], values.length > 0 && was !== null && e[axis].value !== was ? goneNote(was, name) : ''); }
+      else if (held && values.length > 0 && e[axis].value !== rem) { LaunchPanel.#gone(e.gone[axis], goneNote(rem, name)); }
       e.fields[axis].hidden = values.length === 0;
       e.fields[axis].dataset.offered = values.length > 0 ? 'yes' : '';
     }
-    if (e.permissions.dataset.scope !== 'set') { e.permissions.value = o.defaults.permissions; e.permissions.dataset.scope = 'set'; }
+    // Allow all unless Ask was picked here (rule 4): the host's default no longer decides.
+    if (e.permissions.dataset.scope !== 'set') { e.permissions.value = mem.permissions === ASK ? ASK : ALLOW_ALL; e.permissions.dataset.scope = 'set'; }
 
     e.fields.resume.hidden = o.resumable.length === 0 && away.length === 0;
     e.resumeLink.hidden = e.fields.resume.hidden;
