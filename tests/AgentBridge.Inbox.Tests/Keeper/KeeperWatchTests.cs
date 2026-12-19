@@ -75,4 +75,21 @@ public sealed class KeeperWatchTests
         Assert.Equal(KeeperWatch.Remembered, warned.Count);
         Assert.DoesNotContain(a, warned);
     }
+
+    // r4988423201 on #8657: the watch itself warns of overdue mail on an idle keeper (no turn running), once across many ticks.
+    [Fact]
+    public async Task The_watch_warns_of_overdue_mail_with_no_turn_running_once()
+    {
+        var op = Guid.NewGuid();
+        var lines = new List<string>();
+        var ticks = 0;
+        using var cts = new CancellationTokenSource();
+        DateTimeOffset Clock() { if (++ticks == 5) { cts.Cancel(); } return T0.AddMinutes(30 + ticks); }
+
+        await KeeperWatch.RunAsync(() => null, Clock, lines.Add, TimeSpan.FromMilliseconds(1), After, cts.Token, () => (op, T0));
+
+        Assert.Equal(5, ticks);
+        var only = Assert.Single(lines);
+        Assert.StartsWith($"{KeeperWatch.OldCode} op {op:D} has been queued 31 min", only);
+    }
 }
