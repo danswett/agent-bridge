@@ -604,8 +604,8 @@ public sealed partial class MainWindow : Window
 
     // MITIGATION (#7529): a cycle abandons the layout pass it was raised in, and may leave nothing to ask for another, so a
     // window resized in that pass could keep drawing only the part laid out before it (the rest black). Once the failed
-    // pass has gone, the whole window is measured and arranged again. CycleRelayout bounds it: a few a run, and none after
-    // one that cycled again, so a cycle that recurs cannot keep feeding the UI exception guard a fresh layout pass to fail in.
+    // pass has gone, the whole window is measured and arranged again. CycleRelayout bounds it: a few a run, and none for a
+    // cooldown after one that cycled again, so a cycle that recurs cannot keep feeding the UI exception guard a fresh pass.
     readonly CycleRelayout cycleRelayout = new();
 
     void RelayoutAfterCycle()
@@ -613,7 +613,7 @@ public sealed partial class MainWindow : Window
         switch (cycleRelayout.Cycled())
         {
             case CycleRelayoutStep.Stopped:
-                AppLog.Write("layout cycle: a relayout cycled again; no more relayouts this run");
+                AppLog.Write($"layout cycle: a relayout cycled again; relayouts hold for {CycleRelayout.Cooldown.TotalSeconds:0} s");
                 return;
             case CycleRelayoutStep.Skip:
                 return;
