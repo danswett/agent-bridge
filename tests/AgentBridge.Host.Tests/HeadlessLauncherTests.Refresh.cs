@@ -347,4 +347,25 @@ public sealed partial class HeadlessLauncherTests
         Assert.Single(resumed);
         Assert.Contains(refreshLog, l => l.Contains("no longer waits for this refresh's resume", StringComparison.Ordinal));
     }
+
+    // The one switch off: agents.headless.refreshKeepers, on unless stated false, read fresh.
+    [Fact]
+    public void Refreshing_keepers_is_on_unless_the_person_states_it_off()
+    {
+        static AgentPolicy Read(string json) => AgentPolicy.Read(JsonDocument.Parse(json).RootElement).Policy;
+        Assert.True(AgentPolicy.Default.RefreshKeepers);
+        Assert.True(AgentPolicy.Read(null).Policy.RefreshKeepers);
+        Assert.True(Read("""{"headless":{"copilot":false}}""").RefreshKeepers);
+        Assert.True(Read("""{"headless":{"refreshKeepers":true}}""").RefreshKeepers);
+        Assert.False(Read("""{"headless":{"refreshKeepers":false}}""").RefreshKeepers);
+        Assert.Contains(AgentPolicy.Read(JsonDocument.Parse("""{"headless":{"refreshKeepers":"no"}}""").RootElement).Problems, p => p.Contains("agents.headless.refreshKeepers", StringComparison.Ordinal));
+
+        Directory.CreateDirectory(root);
+        var output = new StringWriter();
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agents.headless.refreshKeepers", "false"], root, output, TextWriter.Null));
+        Assert.Contains("It applies within seconds; no restart is needed.", output.ToString(), StringComparison.Ordinal);
+        Assert.False(HostSettings.CurrentAgents(root).Policy.RefreshKeepers);
+        Assert.Equal(0, ConfigCommands.Run(["config", "unset", "agents.headless.refreshKeepers"], root, TextWriter.Null, TextWriter.Null));
+        Assert.True(HostSettings.CurrentAgents(root) is { Problem: null, Policy.RefreshKeepers: true });
+    }
 }

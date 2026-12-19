@@ -1474,6 +1474,16 @@ async Task<int> ServeAsync(HostHandover handover)
     };
     if (local is not null) { _ = Task.Run(async () => { try { await headless.ReportUpdateTurnsAsync(stop.Token); } catch (OperationCanceledException) { } }); }
     headless.InPackage = keeper => KeeperImage.InFolder(keeper, AppContext.BaseDirectory) != false;
+    // #8439: keepers an earlier release started are replaced by this release's, one at a time, each at its next idle moment
+    // (KeeperRefresh); agents.headless.refreshKeepers false is the one switch off, read on every pass. Never while a stop is prepared:
+    // the delivery gate admits nothing then, and a row suspended at a stop is the next host's to resume.
+    var keeperRefresh = new KeeperRefresh(headless, (key, ct) => launcher.ResumeRefreshedAsync(key, ct), () => DateTimeOffset.UtcNow, Log)
+    {
+        Enabled = () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.RefreshKeepers: true },
+        Stopping = () => { if (stop.IsCancellationRequested) { return true; } using var open = deliveryGate.TryEnterDelivery(); return open is null; },
+        Said = (session, what) => _ = push?.NotifyMachine("", machine.Name, $"{fleetNames.Get(session) ?? $"session {session[..Math.Min(8, session.Length)]}"}: {what}.", silent: false),
+    };
+    if (local is not null) { _ = Task.Run(() => keeperRefresh.RunAsync(stop.Token)); }
     suspendKeepers = async () =>
     {
         if (await headless.SuspendForUpdateAsync() is not { } suspension) { return null; }

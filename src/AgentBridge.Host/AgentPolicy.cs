@@ -37,6 +37,9 @@ public sealed record AgentPolicy
     // Copilot launches and adoptions on this host. On unless stated false (owner, Dec 15: headless is the default); turning it
     // off never strands an inbox-owned or adopting session.
     public bool HeadlessCopilot { get; init; }
+    // agents.headless.refreshKeepers (#8439): the one switch for the host replacing, by itself, a keeper that runs an earlier release
+    // (KeeperRefresh). On unless stated false, whatever else is set: it starts nothing new, it only moves running sessions to this release.
+    public bool RefreshKeepers { get; init; } = true;
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -105,6 +108,7 @@ public sealed record AgentPolicy
                     foreach (var h in headless.EnumerateObject())
                     {
                         if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; headlessStated = true; }
+                        else if (h.Name == "refreshKeepers") { policy = policy with { RefreshKeepers = Bool(h.Value, "agents.headless.refreshKeepers", problems) }; }
                         else { Unknown($"agents.headless.{h.Name}", problems); }
                     }
                     break;
