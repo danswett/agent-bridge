@@ -65,6 +65,7 @@ public sealed partial class AgentLiteDeliveryTests
         public DiscoveryHeld? Held { get; set; }
         public AnswerOutcome Outcome = AnswerOutcome.Delivered;
         public ReplyRefusal Refusal;
+        public bool AttachmentFailed;
         public ReplyStage? Stage;
         public readonly TaskCompletionSource ReplyScreenRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Action<KeyPlan>? OnInject;
@@ -143,7 +144,7 @@ public sealed partial class AgentLiteDeliveryTests
             if (request.HandoffText is { } handoff) { request = request with { Text = handoff() }; }
             if (KeysGo) { request.KeysGoing?.Invoke(); AfterKeys?.Invoke(); if (ThrowAfterKeys is not null) { Typed.Add(request); throw ThrowAfterKeys; } }
             if (InjectorStops) { Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, "reason") { Refusal = Refusal, KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
-            Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, Reason) { Refusal = Refusal, Stage = Stage, KeyDisposition = KeysGo ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent });
+            Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, Reason) { Refusal = Refusal, Stage = Stage, AttachmentFailed = AttachmentFailed, KeyDisposition = KeysGo ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent });
         }
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken ct = default)
         {

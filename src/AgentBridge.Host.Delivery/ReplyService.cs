@@ -363,7 +363,7 @@ public sealed partial class ReplyService : ISessionReplier
             if (request.HandoffText is not null && (request.StillCurrent is null || request.ClearConfirmation is not null))
             { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             var refs = request.Attachments ?? [];
-            if (refs.Count > 0 && attachments is null) { return Refused("this host does not take attachments; send the text alone, or attach at the machine"); }
+            if (refs.Count > 0 && attachments is null) { return FileRefused("this host does not take attachments; send the text alone, or attach at the machine"); }
             var session = source.GetForDelivery(request.Id);
             if (session is null) { return Stale("the session has ended"); }
             // Only Claude's handoff types attachments: their @path mentions are part of the fenced text (#7670 review).
@@ -397,7 +397,7 @@ public sealed partial class ReplyService : ISessionReplier
                 if (refs.Count > 0)
                 {
                     (claim, var problem) = attachments!.Claim(peer, refs);
-                    if (problem is not null) { return Refused(problem); }
+                    if (problem is not null) { return FileRefused(problem); }
                 }
                 // The injector proved nothing typed: taken before any fallible log, keeping a cleared composer's evidence.
                 void NothingTyped()
@@ -559,7 +559,7 @@ public sealed partial class ReplyService : ISessionReplier
             staged = claim.Staged;
             if (CopilotReply.WithAttachments(text, staged) is not { } line)
             {
-                return Done(Refused("an attachment's path has a space in it, which Copilot cannot take as an attachment; attach at the machine"));
+                return Done(FileRefused("an attachment's path has a space in it, which Copilot cannot take as an attachment; attach at the machine"));
             }
             text = line;
         }
@@ -1019,13 +1019,13 @@ public sealed partial class ReplyService : ISessionReplier
         {
             if (agent == AgentKind.Codex && !AttachmentStore.AllPastableImages(claim))
             {
-                return Done(Refused("Codex takes only images (PNG, JPEG, GIF or WebP) as attachments; send other files at the machine"));
+                return Done(FileRefused("Codex takes only images (PNG, JPEG, GIF or WebP) as attachments; send other files at the machine"));
             }
             if (Stage(claim, name) is { } failed) { return Done(failed); }
             staged = claim.Staged;
         }
         var plan = agent == AgentKind.Claude ? AgentReply.Claude(text, staged) : AgentReply.Codex(text, staged);
-        if (plan is null) { return Done(Refused($"an attachment's path has a space in it, which {name} cannot take as an attachment; attach at the machine")); }
+        if (plan is null) { return Done(FileRefused($"an attachment's path has a space in it, which {name} cannot take as an attachment; attach at the machine")); }
 
         timeline.Checked();
         await gate.WaitToTypeAsync();
@@ -1367,7 +1367,7 @@ public sealed partial class ReplyService : ISessionReplier
         if (Path.GetFullPath(attachments!.StagingRoot).Any(char.IsWhiteSpace))
         {
             log($"cannot stage attachments: the folder {attachments.StagingRoot} has whitespace in its path, which an @ mention cannot carry");
-            return Refused($"the host's attachment folder has a space in its path, which {agent} cannot take as an attachment; attach at the machine");
+            return FileRefused($"the host's attachment folder has a space in its path, which {agent} cannot take as an attachment; attach at the machine");
         }
         try
         {
@@ -1375,10 +1375,10 @@ public sealed partial class ReplyService : ISessionReplier
             log($"staged {paths.Count} attachment(s) ({claim.Bytes / 1024.0:F0} KiB) privately in {attachments.StagingRoot}");
             return null;
         }
-        catch (InvalidDataException e) { return Refused(e.Message); }
+        catch (InvalidDataException e) { return FileRefused(e.Message); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
-            return Failed(AnswerOutcome.Refused, "could not stage attachments", e);
+            return Failed(AnswerOutcome.Refused, "could not stage attachments", e) with { AttachmentFailed = true };
         }
     }
 
@@ -1477,6 +1477,8 @@ public sealed partial class ReplyService : ISessionReplier
     }
 
     static ReplyResult Refused(string reason) => new(AnswerOutcome.Refused, reason);
+    // #8437: a file could not be claimed, staged or mentioned; an agent's send says attachmentFailed from this flag, never from the words.
+    static ReplyResult FileRefused(string reason) => Refused(reason) with { AttachmentFailed = true };
     static ReplyResult Stale(string reason) => new(AnswerOutcome.Stale, reason);
     static ReplyResult Busy() => new(AnswerOutcome.Busy, "another answer or reply to this session is being delivered");
     static ReplyResult Unconfirmed(string reason) => new(AnswerOutcome.Unconfirmed, reason);

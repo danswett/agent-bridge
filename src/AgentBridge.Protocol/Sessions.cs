@@ -1048,6 +1048,9 @@ public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
     public ReplyRefusal Refusal { get; init; }
     [JsonIgnore]
     public ReplyKeyDisposition KeyDisposition { get; init; }
+    // #8437: refused because a file could not be claimed, staged or mentioned (an agent's send with files says attachmentFailed). Host-only.
+    [JsonIgnore]
+    public bool AttachmentFailed { get; init; }
     // Refusal is advice to callers, not part of the result's identity.
     public bool Equals(ReplyResult? other) => other is not null && Outcome == other.Outcome && Reason == other.Reason && Mode == other.Mode && Stage == other.Stage && Equals(Timings, other.Timings) && Equals(Attachments, other.Attachments) && Equals(Cleared, other.Cleared);
     public override int GetHashCode() => HashCode.Combine(Outcome, Reason, Mode, Stage, Timings, Attachments, Cleared);
