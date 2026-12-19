@@ -5,8 +5,8 @@ namespace AgentBridge.App.Core;
 // a second start is turned away by that lock. So the two decide once, through a named one-slot semaphore made for this
 // handover: the started app takes the slot just before it shows and says it is up; the ending app, with no sign of it
 // in time, takes the slot itself, and the started app that reaches it later finds it gone and quits without showing.
-// The recovery start the ending app then makes runs even though the stood-down app still holds the lock, and takes the
-// lock as soon as it is let go. Nothing here ends a process.
+// The ending app stays up and shown the whole time; when the started app did not come up, it takes its lock back, beside
+// the stood-down app's when that one still holds it, and owns it once it is let go. Nothing here ends a process.
 [System.Runtime.Versioning.SupportedOSPlatform("windows")]
 public static class RelaunchHandoff
 {
@@ -60,6 +60,29 @@ public static class RelaunchHandoff
         }
     }
 
+    // When this app may try a restart for an update again (Fable's condition (ii) on #8499): never in a tight loop. After a
+    // failed one, the next waits 5 minutes, doubling to an hour; a restart toward a different entry starts afresh, and
+    // one that worked resets it. The supervisor's own count of failed proofs (design rule 4e) is not kept here.
+    public sealed class Backoff(TimeProvider time)
+    {
+        static readonly TimeSpan First = TimeSpan.FromMinutes(5), Most = TimeSpan.FromHours(1);
+        string? target;
+        int failures;
+        DateTimeOffset notBefore;
+
+        public bool MayTry(string to) => to != target || failures == 0 || time.GetUtcNow() >= notBefore;
+
+        public void Failed(string to)
+        {
+            if (to != target) { target = to; failures = 0; }
+            failures++;
+            var wait = TimeSpan.FromTicks(Math.Min(Most.Ticks, First.Ticks << Math.Min(failures - 1, 10)));
+            notBefore = time.GetUtcNow() + wait;
+        }
+
+        public void Succeeded() { target = null; failures = 0; }
+    }
+
     // The started app's side, just before it shows: false when the app that started it has stood it down, and the
     // app then quits without showing. A start with no handover (or one whose starter has gone) just says it is up.
     public static bool MayShow(string profile, string? id)
@@ -88,7 +111,7 @@ public sealed class ProfileLock : IDisposable
     bool disposed;
 
     public EventWaitHandle Show { get; }
-    // False only for a recovery start until the stood-down app lets the lock go.
+    // False only for a lock taken back beside a stood-down start, until that start lets it go.
     public bool Owned => owned;
 
     ProfileLock(Mutex mutex, EventWaitHandle show, bool owned)
@@ -105,12 +128,12 @@ public sealed class ProfileLock : IDisposable
             this.owned = true;
             release.Wait();
             try { mutex.ReleaseMutex(); } catch (ApplicationException) { }
-        }) { IsBackground = true, Name = "profile lock (recovery)" };
+        }) { IsBackground = true, Name = "profile lock (beside a stood-down start)" };
         waiting.Start();
     }
 
-    // Null when another start holds the lock (it is asked to show its window unless quiet). A recovery start after a
-    // stood-down handover runs anyway: the app holding the lock is one that will not show.
+    // Null when another start holds the lock (it is asked to show its window unless quiet). Beside a stood-down start
+    // (recovery) it is taken anyway: the app holding the lock is one that will not show.
     public static ProfileLock? TryClaim(string name, bool quiet, bool recovery = false)
     {
         var mutex = new Mutex(true, $@"Local\{name}", out var mine);

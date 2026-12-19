@@ -1,5 +1,6 @@
 using AgentBridge.App.Core;
 using AgentBridge.Transport.Tests;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // #8272 (Q8 P1): a restart for an update whose started app takes the lock and never says it is up must still leave the
@@ -108,4 +109,43 @@ public sealed class RelaunchHandoffTests
         Assert.True(RelaunchHandoff.MayShow(profile, Guid.NewGuid().ToString("N")));
         Assert.False(RelaunchHandoff.ValidId(@"..\x"));
     }
-}
+
+    // Fable's condition (ii) on #8499: a restart whose new start did not come up is not tried again in a tight loop.
+    [Fact]
+    public void A_failed_restart_waits_before_the_next_doubling_to_an_hour_and_a_new_entry_or_a_success_starts_afresh()
+    {
+        var time = new FakeTimeProvider();
+        var backoff = new RelaunchHandoff.Backoff(time);
+        Assert.True(backoff.MayTry("v2"));
+        backoff.Failed("v2");
+        Assert.False(backoff.MayTry("v2"));
+        time.Advance(TimeSpan.FromMinutes(5));
+        Assert.True(backoff.MayTry("v2"));
+        backoff.Failed("v2");
+        time.Advance(TimeSpan.FromMinutes(9));
+        Assert.False(backoff.MayTry("v2"));
+        time.Advance(TimeSpan.FromMinutes(1));
+        Assert.True(backoff.MayTry("v2"));
+        for (var i = 0; i < 8; i++) { backoff.Failed("v2"); }
+        time.Advance(TimeSpan.FromMinutes(59));
+        Assert.False(backoff.MayTry("v2"));
+        time.Advance(TimeSpan.FromMinutes(1));
+        Assert.True(backoff.MayTry("v2"));
+        backoff.Failed("v2");
+        Assert.True(backoff.MayTry("v3"));
+        backoff.Succeeded();
+        Assert.True(backoff.MayTry("v2"));
+    }
+
+    // #8499: the ending app lets only its lock go while the new start comes up, and takes it back when it did not.
+    [WindowsFact("named kernel objects are Windows-only here")]
+    public void A_lock_let_go_for_a_restart_can_be_taken_back_when_the_new_start_never_came()
+    {
+        var held = ProfileLock.TryClaim(LockName, quiet: true);
+        Assert.True(held is { Owned: true });
+        Assert.Null(ProfileLock.TryClaim(LockName, quiet: true));
+        held!.Dispose();
+        using var back = ProfileLock.TryClaim(LockName, quiet: true);
+        Assert.True(back is { Owned: true });
+        Assert.Null(ProfileLock.TryClaim(LockName, quiet: true));
+    }}

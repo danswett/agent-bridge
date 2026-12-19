@@ -40,6 +40,11 @@ public partial class App : Application
     LaunchViewModel? launch;
     RegisteredWaitHandle? updateQuitWait;
     bool quitting;
+    // #8499: a restart for an update is waiting for the new start; and when one may be tried again (Fable's condition (ii)).
+    bool restarting;
+    readonly RelaunchHandoff.Backoff restartBackoff = new(TimeProvider.System);
+    DispatcherQueue? uiQueue;
+    static readonly TimeSpan RestartProof = TimeSpan.FromSeconds(30);
     readonly UiExceptionGuard uiGuard = new(TimeProvider.System);
     readonly HttpClient feedbackHttp = BlobHttp.CreateClient();
 
@@ -91,6 +96,7 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         var queue = DispatcherQueue.GetForCurrentThread();
+        uiQueue = queue;
         var ui = new QueueDispatcher(queue);
         if (options.SelfTest is null && !options.Demo)
         {
@@ -406,7 +412,7 @@ public partial class App : Application
 
         // A toast click: open its session, or answer it without opening anything.
         ToastActivator.Attach((arguments, inputs) => queue.TryEnqueueGuarded(() => _ = responder.HandleAsync(arguments, inputs)));
-        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => queue.TryEnqueueGuarded(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
+        WatchShow();
         // Another same-account profile's update asks this app to quit (#7004): answered on the UI thread.
         if (manager.ProfileApps is not null)
         {
@@ -428,8 +434,6 @@ public partial class App : Application
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or WaitHandleCannotBeOpenedException) { AppLog.Write($"ready signal not set: {e.GetType().Name}"); }
         if (!options.Background && !options.ToastActivated) { window.Activate(); }
-        // A restart for an update whose new version did not come up: this version again, shown, and said once.
-        if (options.Recovery) { tray?.ShowInfo("The update's new version did not start, so this version is running again.", "Restart for an update"); }
         // Asked for now, though it runs after the setup: a Stop pressed meanwhile cancels it (StartAsync(stopsSeen)).
         var stopsSeen = manager.Stops;
         _ = StartupChores.RunAsync(setUp, options.Demo ? null : () => StartHostAsync(stopsSeen), AppLog.Write);
@@ -685,6 +689,89 @@ public partial class App : Application
         relaunchNoticeShown = notice;
         tray?.ShowInfo(store.Balloon ?? notice, "Restarted for an update");
         window?.OfferRelaunchNotice(notice, store.Dismiss);
+    }
+
+    // A second start's signal shows the window; while a restart for an update has let the lock go, nothing listens.
+    void WatchShow() =>
+        showWait = ThreadPool.RegisterWaitForSingleObject(single.Show, (_, _) => uiQueue?.TryEnqueueGuarded(() => ShowWindow(null, null)), null, Timeout.Infinite, executeOnlyOnce: false);
+
+    // #8272/#8499: the restart for an update (its caller is the supervisor, #8401). This app stays up, shown as it was
+    // and usable, while the stable entry starts and says it is up (RelaunchHandoff); only then does it quit. With no
+    // sign of it in time, or once it has ended, the start is stood down and this app takes its lock back and carries
+    // on: the window comes forward, the person is told once, and no restart is tried again before the backoff allows.
+    // Only the lock is let go meanwhile, so the new start is not turned away as a second one. On the UI thread.
+    internal async Task<bool> RestartForUpdateAsync(string stable, bool shown, string? token)
+    {
+        if (quitting || restarting || !restartBackoff.MayTry(stable)) { return false; }
+        restarting = true;
+        var outcome = RelaunchHandoff.Outcome.Exited;
+        var started = false;
+        try
+        {
+            showWait?.Unregister(null);
+            showWait = null;
+            single.Release();
+            List<string> args = ["--profile", options.Profile];
+            if (token is not null) { args.AddRange(["--relaunched", token]); }
+            if (!shown) { args.Add("--background"); }
+            var profile = options.Profile;
+            var result = await Task.Run(() => Relaunch(stable, args, profile));
+            started = result is not null;
+            outcome = result ?? RelaunchHandoff.Outcome.Exited;
+        }
+        catch (Exception e) { AppLog.Write($"restart for an update failed: {e.GetType().Name}"); }
+        AppLog.Write($"restart for an update: the new start {(started ? outcome.ToString() : "NotStarted")}");
+        // Quit meanwhile (by the person, or another update): it goes on ending, whatever the new start did.
+        if (quitting) { return false; }
+        if (started && outcome is RelaunchHandoff.Outcome.Ready)
+        {
+            restartBackoff.Succeeded();
+            Program.EndingForUpdate();
+            Quit();
+            return true;
+        }
+        bool back;
+        try { back = single.Reclaim(besideStoodDown: outcome is RelaunchHandoff.Outcome.StoodDown); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or WaitHandleCannotBeOpenedException) { AppLog.Write($"restart for an update: lock not taken back: {e.GetType().Name}"); back = false; }
+        if (!back)
+        {
+            // Another start took the lock meanwhile, and it shows itself: this one goes, so two never run.
+            AppLog.Write("restart for an update: another start holds the lock; this one quits");
+            Quit();
+            return false;
+        }
+        WatchShow();
+        restartBackoff.Failed(stable);
+        restarting = false;
+        if (quitting) { return false; }
+        if (shown) { window?.Activate(); }
+        tray?.ShowInfo("The update's new version did not start. This version is still running; the update is tried again later.", "Restart for an update");
+        return false;
+    }
+
+    // How the started app's handover went (RelaunchHandoff.Waiter.Await) within RestartProof; null when not started.
+    static RelaunchHandoff.Outcome? Relaunch(string exe, IReadOnlyList<string> args, string profile)
+    {
+        using var handoff = new RelaunchHandoff.Waiter(profile);
+        System.Diagnostics.Process? started;
+        try { started = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, [.. args, "--handoff", handoff.Id]) { UseShellExecute = false }); }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
+        {
+            AppLog.Write($"restart for an update not started: {e.GetType().Name}");
+            return null;
+        }
+        if (started is null) { return null; }
+        using (started)
+        using (var exited = new ProcessExit(started))
+        {
+            return handoff.Await(exited, RestartProof);
+        }
+    }
+
+    // A started process as a handle to wait on: signalled when it ends. The process keeps its own handle.
+    sealed class ProcessExit : WaitHandle
+    {
+        public ProcessExit(System.Diagnostics.Process process) => SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(process.Handle, ownsHandle: false);
     }
 
     void Quit()

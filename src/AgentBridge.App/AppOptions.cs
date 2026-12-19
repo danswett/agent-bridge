@@ -19,8 +19,6 @@ sealed record AppOptions
     public string? Relaunched { get; init; }
     // #8272: the handover id of the restart that started this one (RelaunchHandoff.MayShow).
     public string? Handoff { get; init; }
-    // #8272: started again by a restart for an update whose new version did not come up: runs beside that one's lock.
-    public bool Recovery { get; init; }
     // A pretend host inside the app, for trying it without agents and for CI.
     public bool Demo { get; init; }
     // Draw the demo's cards, write what was drawn to this file and exit (CI's smoke test).
@@ -44,7 +42,6 @@ sealed record AppOptions
                 case "--background": o = o with { Background = true }; break;
                 case "--relaunched" when i + 1 < args.Length: o = o with { Relaunched = args[++i] }; break;
                 case "--handoff" when i + 1 < args.Length && RelaunchHandoff.ValidId(args[i + 1]): o = o with { Handoff = args[++i] }; break;
-                case "--recovery": o = o with { Recovery = true }; break;
                 case "-ToastActivated" or "--toast-activated": o = o with { ToastActivated = true }; break;
                 case "--demo": o = o with { Demo = true }; break;
                 case "--self-test" when i + 1 < args.Length: o = o with { SelfTest = Path.GetFullPath(args[++i]), Demo = true }; break;

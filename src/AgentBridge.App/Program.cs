@@ -25,14 +25,6 @@ public static class Program
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { AppLog.Write($"run marker not marked for the update: {error.GetType().Name}"); }
     }
 
-    // #8272: the stable entry to start once this app has ended, set by the restart for an update (the supervisor, #8401).
-    internal static string? RelaunchWith { get; set; }
-    // The window was open when the restart was decided: the new start shows it rather than starting in the tray.
-    internal static bool RelaunchShown { get; set; }
-    // The token IdleRelaunch.Store.Save wrote: only the start that carries it puts the saved words back.
-    internal static string? RelaunchToken { get; set; }
-    static readonly TimeSpan RelaunchProof = TimeSpan.FromSeconds(30);
-
     [STAThread]
     static int Main(string[] args)
     {
@@ -106,53 +98,10 @@ public static class Program
             new App(options, single, installed);
         });
         ToastActivator.Stop();
-        // #8272: a restart for an update starts the stable entry once this app's lock is let go, so the new start
-        // is not turned away as a second one (the lock is why the old app cannot stay up until the new one shows).
-        // The new start says it is up by its ready signal. With no sign of it in time, or once it has ended, this
-        // version is started again, shown and told: one that took the lock and hung is stood down first, so it never
-        // shows, and the recovery start runs beside its lock (RelaunchHandoff). One recovery start, never a loop.
-        if (RelaunchWith is { } stable)
-        {
-            single.Dispose();
-            List<string> again = ["--profile", options.Profile];
-            if (RelaunchToken is { } token) { again.AddRange(["--relaunched", token]); }
-            var outcome = Relaunch(stable, RelaunchShown ? again : [.. again, "--background"], options.Profile);
-            AppLog.Write($"restart for an update: the new start {outcome?.ToString() ?? "NotStarted"}");
-            if (outcome is not RelaunchHandoff.Outcome.Ready && Environment.ProcessPath is { } self)
-            {
-                var recovered = Relaunch(self, [.. again, "--recovery"], options.Profile);
-                AppLog.Write($"restart for an update: this version started again: {recovered?.ToString() ?? "NotStarted"}");
-            }
-        }
         // Said in the self-test's log: on CI, a run whose result showed no failure once ended with
         // exit code 1, and this tells the app's own code from what happened after it.
         if (options.SelfTest is not null) { AppLog.Write($"self-test: the app ends with exit code {App.ExitCode}"); }
         return App.ExitCode;
-    }
-
-    // How the started app's handover went (RelaunchHandoff.Waiter.Await), within RelaunchProof; null when not started.
-    static RelaunchHandoff.Outcome? Relaunch(string exe, IReadOnlyList<string> args, string profile)
-    {
-        using var handoff = new RelaunchHandoff.Waiter(profile);
-        System.Diagnostics.Process? started;
-        try { started = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, [.. args, "--handoff", handoff.Id]) { UseShellExecute = false }); }
-        catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
-        {
-            AppLog.Write($"restart for an update not started: {e.GetType().Name}");
-            return null;
-        }
-        if (started is null) { return null; }
-        using (started)
-        using (var exited = new ProcessExit(started))
-        {
-            return handoff.Await(exited, RelaunchProof);
-        }
-    }
-
-    // A started process as a handle to wait on: signalled when it ends. The process keeps its own handle.
-    sealed class ProcessExit : WaitHandle
-    {
-        public ProcessExit(System.Diagnostics.Process process) => SafeWaitHandle = new Microsoft.Win32.SafeHandles.SafeWaitHandle(process.Handle, ownsHandle: false);
     }
 
     // Update.exe's apply, or in place when a held file refuses it; then the app again either way (InPlaceHandoff.Run).
@@ -189,24 +138,41 @@ static class SelfTestTrace
     }
 }
 
-// The app's single-instance lock, and the signal a second start sends to show the window (ProfileLock).
+// The app's single-instance lock, and the signal a second start sends to show the window (ProfileLock). A restart for
+// an update lets it go while the started app comes up, and takes it back when that app did not (App.RestartForUpdate).
+// The lock is a mutex: it is taken and let go on the UI thread, which is the thread Main runs the app on.
 sealed class SingleInstance : IDisposable
 {
-    readonly ProfileLock held;
-    public EventWaitHandle Show => held.Show;
+    readonly string name;
+    ProfileLock? held;
+    public EventWaitHandle Show => (held ?? throw new InvalidOperationException("the lock is let go")).Show;
 
-    SingleInstance(ProfileLock held) => this.held = held;
+    SingleInstance(string name, ProfileLock held) => (this.name, this.held) = (name, held);
 
     public static SingleInstance? TryClaim(AppOptions options)
     {
         // The self-test runs beside anything, and claims nothing.
         var name = options.SelfTest is not null ? $"AgentBridgeApp.selftest.{Environment.ProcessId}" : options.Demo ? "AgentBridgeApp.demo" : $"AgentBridgeApp.{options.Profile}";
-        var held = ProfileLock.TryClaim(name, quiet: options.Background || options.ToastActivated, recovery: options.Recovery);
-        if (held is { Owned: false }) { AppLog.Write("restart for an update: running beside the stood-down start's lock until it lets it go"); }
-        return held is null ? null : new SingleInstance(held);
+        var held = ProfileLock.TryClaim(name, quiet: options.Background || options.ToastActivated);
+        return held is null ? null : new SingleInstance(name, held);
     }
 
-    public void Dispose() => held.Dispose();
+    public void Release()
+    {
+        held?.Dispose();
+        held = null;
+    }
+
+    // False when another start took the lock meanwhile (and was asked to show nothing: it shows itself). Beside a
+    // stood-down start the lock is taken even though that start still holds it: it will never show.
+    public bool Reclaim(bool besideStoodDown)
+    {
+        held ??= ProfileLock.TryClaim(name, quiet: true, recovery: besideStoodDown);
+        if (held is { Owned: false }) { AppLog.Write("restart for an update: running beside the stood-down start's lock until it lets it go"); }
+        return held is not null;
+    }
+
+    public void Dispose() => Release();
 }
 
 // What installing, updating and uninstalling do beyond Velopack's own copying.
