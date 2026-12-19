@@ -2169,6 +2169,34 @@ A native GitHub stack lands by its top only (owner, Dec 17, 2026: "by top only, 
 - **Cost.** One stacks read before and one after, and for each layer one light and one full read plus a compare, per
   judgement of a top; a layer read at a head is not read again in the same run. A scoped run about a pull request into `main`
   makes one stacks read, to learn whether it is a stack's lowest layer.
+- **The sweep.** It reads `stacks?per_page=100&page=K`, closed stacks included (50 listed, 19 open on Dec 18; only open ones on `main` count), to the first EMPTY page (a short page may be the server's cap), at most 10; a page that repeats the one
+  before means the listing can't be trusted, a stack fault) and judges every top. It also lists every open pull
+  request not into `main` (one light query per hundred) and judges each one the status poster left a success on: a former
+  top, or any of them when the stacks can't be read, fails in place of that success (`Stack: #N is now the top...`,
+  `Stack: couldn't read the native stacks...`). Whatever goes wrong with the stacks, of any kind, is the stacks' alone: a
+  warning in the log and the summary, never a problem of the run, so pull requests into `main` are judged, may pass and the
+  sweep records its checkpoint exactly as with the rule off; a top's own `error` (a layer that can't be read) is posted on
+  the top and counts for nothing else. A top, or a former top with a standing success, that can't be read gets `error` at
+  the head the listing gave for it, said once. If the list of pull requests off `main` can't be read, the tops are still judged, but a former top's
+  success stands until a sweep that can list them; `--check-stack` (below) refuses it meanwhile. In a sweep no pull request
+  costs a stacks read of its own. Measured on the shape of Dec 18 (22 stacks, 144 members, the deepest 27), swept as the
+  workflow sweeps: 552 GraphQL queries and 336 REST reads (a test pins the range); the job has 10 minutes, reads 4 heads at once.
+- **The verdict names the chain.** A top's success reads `Stack <16 hex>: ...`: the fingerprint of the ordered layer heads it
+  judged. **Before merging a top**, run `merge-rule --pr <top> --check-stack` and merge only on `stack-check: yes` (exit 0):
+  it judges the whole stack again at that moment, every layer's reviews, checks, labels and head, and says yes only if that
+  passes and the standing success names exactly this chain; any failed read is a no. The merge call pins the top's head
+  alone, and the standing status reflects the last judgement, not the present: a layer pushed, held or failing since then is
+  caught by this check, not by the status. What remains is the moment between the check and the merge call.
+  **Nothing runs this check automatically yet**: arm-check, Auto arm and the merge step refuse a pull request that isn't into
+  `main`, so merging a top is a manual step, and `--check-stack` is its gate. A top's success can be out of date in exactly
+  these windows: from a layer's push, label or review change until the next judgement of the top (a listed workflow
+  completing on that layer's head, a check suite or status there, or the sweep); for a former top, until the next sweep that
+  can list the pull requests off `main`; and never past a `--check-stack`, which judges afresh.
+- **How soon a layer's push reaches the top.** Not at the push. `pull_request_target` runs only for pull requests into
+  `main`; the top is judged again when a workflow on the layer's new head COMPLETES (`workflow_run: completed` for the listed
+  workflows, of which Dependencies and Workflow lint finish within a minute or two; CI later), on a `check_suite: completed`
+  from another app, on a status on that head, or at the next sweep (every 30 minutes). Each of those also waits for a
+  runner. Until then the top keeps its earlier verdict, which is why the check above comes before every merge.
 - **One head's lock.** A run started with `--head-lock` (`MERGE_RULE_HEAD_LOCK`) posts only on the head it locked: an event
   about a layer then leaves the top to the sweep.
 - **Not yet.** `pull_request_target` still starts runs only for pull requests into `main` (it runs the base branch's copy of
