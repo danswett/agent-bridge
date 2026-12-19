@@ -768,7 +768,7 @@ export class SessionCard {
     } });
     // The page's notice, taken as the request goes: by its outcome the machine (and so answering()) may be gone too.
     let notice = null;
-    this.#headless = new ToHeadless({ machineName: this.machineName, confirm: (signal) => confirmHeadless(this.machineName ?? 'the machine', signal), convert: () => {
+    this.#headless = new ToHeadless({ machineName: this.machineName, key: () => (this.#s ? `${this.hostId ?? ''}\n${this.#s.id}` : null), confirm: (signal) => confirmHeadless(this.machineName ?? 'the machine', signal), convert: () => {
       const ctx = this.answering();
       if (!this.#s || !ctx?.capabilities?.includes('sessions.to-headless')) { throw new Error('converting to headless is no longer available'); }
       const title = displayName(this.#s);

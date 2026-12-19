@@ -111,3 +111,31 @@ test('an outcome after the card has gone still reaches the page, spoken there; w
   assert.deepEqual(reports, [['Converted to headless on Test PC.', 'ok', false]]);
   assert.equal(view.status.textContent, 'Converted to headless on Test PC.');
 });
+
+test('a card removed while its conversion awaits the machine hands the result to the card that replaces it', async () => {
+  let answer;
+  const reports = [];
+  const view = new ToHeadless({ machineName: 'Test PC', key: () => 'host-1\nsession-1', confirm: () => true,
+    report: (...a) => reports.push(a), convert: () => new Promise((resolve) => { answer = resolve; }) });
+  view.update({ offered: true });
+  const pressed = view.press();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(view.status.textContent, 'Converting on Test PC...');
+  view.destroy();
+  const next = new ToHeadless({ machineName: 'Test PC', key: () => 'host-1\nsession-1', confirm: () => true, report: (...a) => reports.push(a), convert: () => assert.fail('sent twice') });
+  next.update({ offered: true });
+  assert.equal(next.status.textContent, 'Converting on Test PC...');
+  assert.equal(next.pressable, false);
+  answer({ outcome: 'refused', reason: 'its console exited but it was not adopted (x); resume it at the machine' });
+  await pressed;
+  assert.equal(next.status.textContent, 'Not converted on Test PC: its console exited but it was not adopted (x); resume it at the machine.');
+  assert.deepEqual(reports, [['Not converted on Test PC: its console exited but it was not adopted (x); resume it at the machine.', 'warn', false]]);
+  assert.equal(next.status.dataset.tone, 'warn');
+  assert.equal(next.pressable, true);
+  const later = new ToHeadless({ machineName: 'Test PC', key: () => 'host-1\nsession-1', confirm: () => true, convert: () => ({}) });
+  later.update({ offered: true });
+  assert.equal(later.status.textContent, next.status.textContent);
+  const other = new ToHeadless({ machineName: 'Test PC', key: () => 'host-1\nsession-2', confirm: () => true, convert: () => ({}) });
+  other.update({ offered: true });
+  assert.equal(other.status.textContent, '');
+});
