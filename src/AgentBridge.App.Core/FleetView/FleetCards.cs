@@ -8,15 +8,24 @@ namespace AgentBridge.App.Core.FleetView
     // A Fleet page card (ui.md §6.6.1) as the page binds it: its words from the roster (FleetCard), the person's disclosure state, and the
     // machine's actions (launch, updates, diagnose, forget) from its existing row, matched by machine id. Actions call host commands; no word
     // on the card comes from them (owner rule, Dec 15).
-    public sealed class FleetCardViewModel(FleetCard card, bool narrow) : Observable
+    public sealed class FleetCardViewModel : Observable
     {
-        bool runningOpen = !narrow, showAll;
+        FleetCard card;
+        bool runningOpen, showAll;
         MachineRowViewModel? actions;
+        readonly ObservableCollection<FleetSessionRow> rows = [];
+
+        public FleetCardViewModel(FleetCard card, bool narrow)
+        {
+            this.card = card;
+            runningOpen = !narrow;
+            Reconcile();
+        }
 
         public FleetCard Card
         {
             get => card;
-            internal set { if (card != value) { card = value; RaiseAll(); } }
+            internal set { if (card != value) { card = value; Reconcile(); RaiseAll(); } }
         }
 
         public string Id => card.Id;
@@ -34,7 +43,7 @@ namespace AgentBridge.App.Core.FleetView
         public bool RunningOpen
         {
             get => runningOpen;
-            set { if (Set(ref runningOpen, value)) { Raise(nameof(RunningRows)); Raise(nameof(ShowAllText)); Raise(nameof(RunningName)); Resized(); } }
+            set { if (Set(ref runningOpen, value)) { Reconcile(); Raise(nameof(ShowAllText)); Raise(nameof(RunningName)); Raise(nameof(PreviewSlots)); Resized(); } }
         }
 
         // Changes only when the person opens, closes or shows all: the preview keeps its footprint across a refresh (rule 14).
@@ -46,7 +55,28 @@ namespace AgentBridge.App.Core.FleetView
             Raise(nameof(PreviewEpoch));
         }
 
-        public IReadOnlyList<FleetSessionRow> RunningRows => runningOpen && card.Running is { } r ? (showAll ? r.Rows : r.First) : [];
+        // One collection for the card's life, its rows matched by node across a refresh: the page keeps each row it drew (and the focus
+        // on its button); only a row whose words changed is replaced, in place (rule 14).
+        public IReadOnlyList<FleetSessionRow> RunningRows => rows;
+
+        // The open preview's place: its five rows and Show all, held whatever the count, so a refresh never grows it (rule 14). After
+        // Show all the list is the person's to grow.
+        public int PreviewSlots => runningOpen && !showAll && card.Running is not null ? FleetRunning.Preview + 1 : 0;
+
+        void Reconcile()
+        {
+            IReadOnlyList<FleetSessionRow> want = runningOpen && card.Running is { } r ? (showAll ? r.Rows : r.First) : [];
+            for (var i = 0; i < want.Count; i++)
+            {
+                var at = -1;
+                for (var j = i; j < rows.Count; j++) { if (rows[j].Node == want[i].Node) { at = j; break; } }
+                if (at < 0) { rows.Insert(i, want[i]); continue; }
+                if (at != i) { rows.Move(at, i); }
+                if (rows[i] != want[i]) { rows[i] = want[i]; }
+            }
+            while (rows.Count > want.Count) { rows.RemoveAt(rows.Count - 1); }
+        }
+
         public string? ShowAllText => runningOpen && !showAll ? card.Running?.ShowAll : null;
         public string RunningName => $"Running, {RunningLine}, {(runningOpen ? "expanded" : "collapsed")}";
 
@@ -54,8 +84,9 @@ namespace AgentBridge.App.Core.FleetView
         {
             if (showAll) { return; }
             showAll = true;
-            Raise(nameof(RunningRows));
+            Reconcile();
             Raise(nameof(ShowAllText));
+            Raise(nameof(PreviewSlots));
             Resized();
         }
 

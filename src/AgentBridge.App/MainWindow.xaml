@@ -59,7 +59,7 @@
                 <AutoSuggestBox.ItemTemplate>
                     <DataTemplate x:DataType="core:SearchHit">
                         <StackPanel Padding="0,4" AutomationProperties.Name="{x:Bind Label}">
-                            <TextBlock Style="{StaticResource AbTypeRow}" TextTrimming="CharacterEllipsis" Text="{x:Bind Title}" />
+                            <TextBlock Style="{StaticResource AbTypeRow}" TextTrimming="CharacterEllipsis" Text="{x:Bind Title}" AutomationProperties.AccessibilityView="{x:Bind local:Ui.Heard(CanOpen)}" />
                             <TextBlock
                                 Style="{StaticResource AbTypeMeta}"
                                 Foreground="{ThemeResource AbText2}"
@@ -331,14 +331,14 @@
                                                             </Grid>
                                                         </local:DisclosureButton>
                                                         <!-- The preview keeps its footprint across a background refresh; only the person's disclosure
-                                                             or Show all resizes it (rule 14). -->
-                                                        <local:RunningPreview Epoch="{x:Bind PreviewEpoch, Mode=OneWay}" Spacing="2">
+                                                             or Show all resizes it, and while open it holds room for five rows and Show all (rule 14). -->
+                                                        <local:RunningPreview Epoch="{x:Bind PreviewEpoch, Mode=OneWay}" Slots="{x:Bind PreviewSlots, Mode=OneWay}" Spacing="2">
                                                         <ItemsControl ItemsSource="{x:Bind RunningRows, Mode=OneWay}" IsTabStop="False" AutomationProperties.AutomationId="RunningRows">
                                                             <ItemsControl.ItemTemplate>
                                                                 <DataTemplate x:DataType="fleet:FleetSessionRow">
                                                                     <Grid>
-                                                                        <!-- A Needs you row opens its session as the lane does (rule 5, §6.1); its words are drawn
-                                                                             over it and are the button's name, so they are said once. -->
+                                                                        <!-- A Needs you row opens its session as the lane does (rule 5, §6.1); its title and state are drawn
+                                                                             over it and are the button's name, so they are said once; its third line is not in the name. -->
                                                                         <Button
                                                                             HorizontalAlignment="Stretch"
                                                                             VerticalAlignment="Stretch"
@@ -351,15 +351,14 @@
                                                                             AutomationProperties.Name="{x:Bind OpenName}"
                                                                             Visibility="{x:Bind local:Ui.Show(CanOpen)}"
                                                                             Click="OnOpenFleetSession" />
-                                                                        <StackPanel Padding="22,4,0,4" Spacing="2" VerticalAlignment="Center" IsHitTestVisible="False" AutomationProperties.AutomationId="RunningRow"
-                                                                            AutomationProperties.AccessibilityView="{x:Bind local:Ui.Heard(CanOpen)}">
+                                                                        <StackPanel Padding="22,4,0,4" Spacing="2" VerticalAlignment="Center" IsHitTestVisible="False" AutomationProperties.AutomationId="RunningRow">
                                                                         <Grid ColumnSpacing="12">
                                                                             <Grid.ColumnDefinitions>
                                                                                 <ColumnDefinition Width="*" />
                                                                                 <ColumnDefinition Width="Auto" />
                                                                             </Grid.ColumnDefinitions>
-                                                                            <TextBlock Style="{StaticResource AbTypeRow}" TextTrimming="CharacterEllipsis" Text="{x:Bind Title}" />
-                                                                            <TextBlock Grid.Column="1" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind State}" />
+                                                                            <TextBlock Style="{StaticResource AbTypeRow}" TextTrimming="CharacterEllipsis" Text="{x:Bind Title}" AutomationProperties.AccessibilityView="{x:Bind local:Ui.Heard(CanOpen)}" />
+                                                                            <TextBlock Grid.Column="1" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind State}" AutomationProperties.AccessibilityView="{x:Bind local:Ui.Heard(CanOpen)}" />
                                                                         </Grid>
                                                                         <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" TextTrimming="CharacterEllipsis" Text="{x:Bind Line2}" Visibility="{x:Bind local:Ui.Some(Line2), FallbackValue=Collapsed}" />
                                                                     </StackPanel>

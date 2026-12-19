@@ -103,6 +103,34 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.Equal((true, 7), (lab.RunningOpen, lab.RunningRows.Count));
     }
 
+    // Rule 14 (#7737 review): a refresh keeps the rows the page drew, so a focused row's button survives it; a changed row is replaced in
+    // place, and the open preview reserves its five rows and Show all, so going from one session to five does not grow it.
+    [Fact]
+    public async Task A_refresh_keeps_the_drawn_rows_and_the_preview_reserves_its_place()
+    {
+        roster = _ => Page(0, 1, 2, null, [S(There, 1), S(There, 2)]);
+        await main.ReadRosterAsync();
+        var lab = main.FleetCards.Single(c => c.Name == "Lab");
+        var rows = lab.RunningRows;
+        var first = rows[0];
+        Assert.Equal(FleetRunning.Preview + 1, lab.PreviewSlots);
+
+        roster = _ => Page(0, 1, 4, null, [S(There, 1), S(There, 2), S(There, 3), new { machine = There, node = $"agent_bridge_{0:x16}", state = "waiting", name = "Asks" }]);
+        await main.ReadRosterAsync();
+        Assert.Same(rows, lab.RunningRows);
+        Assert.Same(first, rows[1]);
+        Assert.Equal(["Asks", "Task 1", "Task 2", "Task 3"], rows.Select(r => r.Title));
+
+        roster = _ => Page(0, 1, 7, null, [.. Enumerable.Range(1, 7).Select(i => S(There, i))]);
+        await main.ReadRosterAsync();
+        Assert.Same(rows, lab.RunningRows);
+        Assert.Equal((5, "Show all 7"), (rows.Count, lab.ShowAllText));
+        lab.ShowAll();
+        Assert.Equal((7, 0), (rows.Count, lab.PreviewSlots));
+        lab.RunningOpen = false;
+        Assert.Equal((0, 0), (rows.Count, lab.PreviewSlots));
+    }
+
     // #7737 review: this app's connection makes an ordinary hello, so the host refuses fleet.list (FleetList.Authorize). The page keeps
     // its machine rows and their summary until a roster is read; once one has been, a refusal keeps the cards, nothing confirmed.
     [Fact]
