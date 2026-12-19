@@ -1,6 +1,7 @@
 using AgentBridge.App.Core;
 using AgentBridge.HostLauncher;
 using AgentBridge.Local;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // U3 of #6636: the first switch on a legacy machine stops the legacy pair with the stop marker, never with host.restart's
@@ -27,16 +28,30 @@ public sealed class LegacySwitchTests : IDisposable
     }
 
     LegacySwitch Switch() => new(folder, TimeProvider.System, _ => { }) { Poll = TimeSpan.FromMilliseconds(10) };
+    static readonly TimeSpan DeadlockGuard = TimeSpan.FromSeconds(10);
 
     [Fact]
     public async Task Both_the_legacy_launcher_and_its_host_end_before_the_root_alias_starts_and_the_old_host_is_never_started_again()
     {
+        // The deadline runs on a fake clock that moves only when the pair has ended (#8320: on the system clock a runner stall
+        // of 24 s passed it), so the wall-clock bound below only catches a hang.
+        var time = new FakeTimeProvider(new DateTimeOffset(2026, 12, 19, 9, 0, 0, TimeSpan.Zero));
+        var deadline = time.GetUtcNow().AddSeconds(10);
         var legacy = new Legacy(Marker);
         (bool Up, bool Locked)? atStart = null;
-        var started = await Switch().RunAsync(7, _ => { Assert.Equal(LegacySwitch.MarkerText(7), File.ReadAllText(Marker)); legacy.Asked.SetResult(); return Task.CompletedTask; },
+        var sw = new LegacySwitch(folder, time, _ => { }) { Poll = TimeSpan.FromMilliseconds(10) };
+        var run = sw.RunAsync(7, _ => { Assert.Equal(LegacySwitch.MarkerText(7), File.ReadAllText(Marker)); legacy.Asked.SetResult(); return Task.CompletedTask; },
             () => legacy.Up, () => { using var stop = HostLauncherContract.LockStopMarker(folder, TimeSpan.Zero); atStart = (legacy.Up, stop is null); },
-            // Generous: a stalled runner (24 s in #8320) passed a 10 s deadline before the pair could end.
-            DateTimeOffset.UtcNow.AddSeconds(60)).WaitAsync(TimeSpan.FromSeconds(60));
+            deadline);
+        await legacy.Launcher.WaitAsync(DeadlockGuard);
+        // The pair has ended: step the switch's pending poll, never up to its deadline.
+        var guard = Task.Delay(DeadlockGuard);
+        while (!run.IsCompleted && !guard.IsCompleted && time.GetUtcNow() + sw.Poll < deadline)
+        {
+            time.Advance(sw.Poll);
+            await Task.WhenAny(run, Task.Delay(10));
+        }
+        var started = await run.WaitAsync(DeadlockGuard);
 
         Assert.True(started);
         // Started once the pair had ended, while no Stop could be written.
