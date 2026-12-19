@@ -889,6 +889,9 @@ public sealed record AnswerRequest
     // With Approve on a question that has Escaped: the command the person's device signed when they
     // pressed the confirmation (EscapedApproval). Only a host's relay channel acts on one.
     public SignedCommand? Confirm { get; init; }
+    // With Approve on a question that has Input: QuestionInputs.Shown of the Input the client showed the person. Without it, or for
+    // other text, the host refuses Approve (P6a): a client that does not render Input must not approve what the person never saw.
+    public string? InputShown { get; init; }
 }
 
 public sealed record AnswerResult(AnswerOutcome Outcome, string? Reason = null, AnswerStage? Stage = null)
