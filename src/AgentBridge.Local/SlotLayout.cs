@@ -84,8 +84,8 @@ public static class SlotLayout
         {
             if (InstallRoot(payload) is not { } root) { return null; }
             var pointer = Path.Combine(root, "active-slot.json");
-            NoLinks(pointer);
-            if (!File.Exists(pointer)) { return Existing(Path.Combine(root, "current", entry)) is { } current ? [current] : []; }
+            NoLinksBelow(root, pointer);
+            if (!File.Exists(pointer)) { return Existing(root, Path.Combine(root, "current", entry)) is { } current ? [current] : []; }
             using var document = Read(pointer);
             if (document.RootElement.ValueKind != JsonValueKind.Object) { return []; }
             var named = new List<string>(2);
@@ -94,9 +94,9 @@ public static class SlotLayout
                 if (!document.RootElement.TryGetProperty(key, out var target) || target.ValueKind == JsonValueKind.Null) { continue; }
                 if (SlotName(target) is not { } name) { return []; }
                 var verified = Path.Combine(root, "slots", name + ".verified.json");
-                NoLinks(verified);
+                NoLinksBelow(root, verified);
                 if (!File.Exists(verified) || new FileInfo(verified).Length is <= 0 or > 1 << 20) { continue; }
-                if (Existing(Path.Combine(root, "slots", name, entry)) is { } executable) { named.Add(executable); }
+                if (Existing(root, Path.Combine(root, "slots", name, entry)) is { } executable) { named.Add(executable); }
             }
             return named;
         }
@@ -128,10 +128,25 @@ public static class SlotLayout
         && relative.GetString()!.Replace('\\', '/').Split('/') is ["slots", { Length: > 0 } name]
         && name is not ("." or "..") && name.IndexOfAny([.. Path.GetInvalidFileNameChars(), ':']) < 0 ? name : null;
 
-    static string? Existing(string executable)
+    static string? Existing(string root, string executable)
     {
-        NoLinks(executable);
+        NoLinksBelow(root, executable);
         return File.Exists(executable) ? executable : null;
+    }
+
+    // NoLinks for what lies below an installation's root only (#8415 Q2): a link at or above the root (a redirected
+    // profile folder, say) is no reason for a host to refuse its own app, and whoever can make one can write the pointer
+    // anyway. A link on the pointer, or at or below slots\ or current\, still refuses.
+    static void NoLinksBelow(string root, string path)
+    {
+        for (string? current = path; current is not null && !string.Equals(current, root, StringComparison.OrdinalIgnoreCase);
+            current = Path.GetDirectoryName(current))
+        {
+            FileAttributes attributes;
+            try { attributes = File.GetAttributes(current); }
+            catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { continue; }
+            if ((attributes & FileAttributes.ReparsePoint) != 0) { throw new InvalidDataException($"Slot activation refuses reparse points: {current}"); }
+        }
     }
 
     static void NoLinks(string path)

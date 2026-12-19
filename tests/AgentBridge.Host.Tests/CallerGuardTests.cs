@@ -189,8 +189,13 @@ public sealed class CallerGuardTests
         // The folder beside the host is no app's once it is not named.
         Assert.Equal(CallerKind.Other, guard.Classify([P(10, App, 5), .. desktop]).Kind);
         Assert.Equal(CallerKind.Other, guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.0-ef\AgentBridge.exe", 5), .. desktop]).Kind);
-        // An agent above a named app is still an agent's.
-        Assert.Equal(CallerKind.Agent, guard.Classify([P(10, Slot, 5), P(9, @"C:\tools\copilot.exe", 3), .. desktop]).Kind);
+        // An agent above any app is still an agent's, from every folder.
+        foreach (var image in new[] { Slot, Previous, App, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.0-ef\AgentBridge.exe" })
+        { Assert.Equal(CallerKind.Agent, guard.Classify([P(10, image, 5), P(9, @"C:\tools\copilot.exe", 3), .. desktop]).Kind); }
+        // A lookalike of a named folder is not it, and is refused with the text released apps match on.
+        var lookalike = guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.2-ab-evil\AgentBridge.exe", 5), .. desktop]);
+        Assert.Equal(CallerKind.Other, lookalike.Kind);
+        Assert.EndsWith($"which is not the {Product.App} beside this host", lookalike.Description);
         named = [];
         Assert.Equal(CallerKind.Other, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
         named = null;
@@ -251,6 +256,55 @@ public sealed class CallerGuardTests
             Assert.Empty(SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable)!);
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    // #8415 Q2: a link above the installation's root (a redirected profile folder) names on as before; one below it does not.
+    [Fact]
+    public void The_named_entries_ignore_a_link_above_the_root_and_refuse_one_below_it()
+    {
+        var top = Directory.CreateTempSubdirectory("ab-slot-link-").FullName;
+        var link = Path.Combine(top, "profile");
+        var outside = Path.Combine(top, "outside");
+        try
+        {
+            var real = Directory.CreateDirectory(Path.Combine(top, "real")).FullName;
+            Junction(link, real);
+            var root = Path.Combine(link, "AgentBridge");
+            var current = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "current")).FullName, CallerGuard.AppExecutable);
+            File.WriteAllText(current, "");
+            File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+            var slot = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "slots", "0.1.2-ab")).FullName, CallerGuard.AppExecutable);
+            File.WriteAllText(slot, "");
+            File.WriteAllText(Path.Combine(root, "slots", "0.1.2-ab.verified.json"), "{}");
+            var payload = Path.GetDirectoryName(current)!;
+
+            Assert.Equal([current], SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"),
+                """{"Current":{"Slot":{"RelativePath":"slots/0.1.2-ab","Version":"0.1.2"},"Package":"packages/p"},"Previous":{"Slot":{"RelativePath":"slots/0.1.1-cd","Version":"0.1.1"},"Package":"packages/p"},"Generation":1}""");
+            Assert.Equal([slot], SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable));
+
+            // A named folder that is itself a link names nothing.
+            Directory.CreateDirectory(Path.Combine(outside, "0.1.1-cd"));
+            File.WriteAllText(Path.Combine(outside, "0.1.1-cd", CallerGuard.AppExecutable), "");
+            File.WriteAllText(Path.Combine(root, "slots", "0.1.1-cd.verified.json"), "{}");
+            Junction(Path.Combine(root, "slots", "0.1.1-cd"), Path.Combine(outside, "0.1.1-cd"));
+            Assert.Empty(SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable)!);
+        }
+        finally
+        {
+            foreach (var j in new[] { Path.Combine(link, "AgentBridge", "slots", "0.1.1-cd"), link })
+            { if (Directory.Exists(j) && new DirectoryInfo(j).LinkTarget is not null) { Directory.Delete(j); } }
+            Directory.Delete(top, recursive: true);
+        }
+    }
+
+    static void Junction(string link, string target)
+    {
+        if (!OperatingSystem.IsWindows()) { Directory.CreateSymbolicLink(link, target); return; }
+        using var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, target])
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!;
+        mklink.WaitForExit();
+        Assert.True(mklink.ExitCode == 0, $"mklink /J {link} {target}: {mklink.StandardError.ReadToEnd()}");
     }
 
     [Fact]
