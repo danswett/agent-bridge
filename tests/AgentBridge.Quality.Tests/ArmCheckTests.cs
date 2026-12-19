@@ -172,6 +172,19 @@ public sealed class ArmCheckTests : IDisposable
         Assert.Equal(2, Run(_ => { }, extra: ["--stacks-json"]).Exit);
     }
 
+    // A layer is judged on arm-check's own guards: one that fails them names its top to dequeue (exit 4); merge-rule's
+    // verdict, which merge-rule gives only on the top, and the required checks, which never run into a layer, are not its.
+    [Fact]
+    public void With_the_queue_on_a_layer_failing_arm_checks_guards_names_its_top_to_dequeue()
+    {
+        var path = Path.Combine(directory, "stacks.json");
+        File.WriteAllText(path, Stack("main", true, Member(7001, "open"), Member(7002, "open")));
+        var draft = Run(pr => { pr["baseRefName"] = "lane/layer-1"; pr["isDraft"] = true; }, extra: ["--stacks-json", path]);
+        Assert.Equal((4, "arm: no reason=draft\narm: layer top=7002 dequeue"), (draft.Exit, draft.Output.Trim().ReplaceLineEndings("\n")));
+        var unjudged = Run(pr => { pr["baseRefName"] = "lane/layer-1"; Status(pr, "merge-rule")["state"] = "FAILURE"; }, extra: ["--stacks-json", path]);
+        Assert.Equal((3, "arm: layer top=7002"), (unjudged.Exit, unjudged.Output.Trim()));
+    }
+
     // base= is the newest commit of main at or before the run's creation, when the snapshot's history of main reaches that far.
     [Theory]
     [InlineData(true, "base=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")]

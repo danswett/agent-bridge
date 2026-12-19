@@ -324,7 +324,7 @@ public class AutoArmWorkflowTests
     // act() once, as arm_one calls it (the snapshot's main and generation included), against a gh that records each call
     // and fails the kinds named in failing. A null mergeStep leaves it unset. Its own job summary's lines follow the log, marked SUMMARY.
     static (string Calls, bool Succeeded, string Output) Act(string? mergeStep, string armed, string state, string verdict,
-        string mainNow = Judged, string failing = "", string error = "GraphQL: refused", string snapshotOid = Oid, string queue = "")
+        string mainNow = Judged, string failing = "", string error = "GraphQL: refused", string snapshotOid = Oid, string queue = "", string? command = null, string topState = "")
     {
         var step = Steps(Jobs).Single(s => s.Step.Children.ContainsKey("name") && Scalar(s.Step, "name").StartsWith("Merge, arm or disarm", StringComparison.Ordinal)).Step;
         var script = Scalar(step, "run").ReplaceLineEndings("\n");
@@ -332,19 +332,20 @@ public class AutoArmWorkflowTests
             exec 3>&1
             gh() {
               local m
-              case "$*" in *'mergePullRequest('*) m=merge ;; *enqueuePullRequest*) m=enqueue ;; *dequeuePullRequest*) m=dequeue ;; *enablePullRequestAutoMerge*) m=enable ;; *refs/heads/main*) m=ref ;; *) m=disable ;; esac
+              case "$*" in *'mergeQueueEntry { id }'*) m=top ;; *'mergePullRequest('*) m=merge ;; *enqueuePullRequest*) m=enqueue ;; *dequeuePullRequest*) m=dequeue ;; *enablePullRequestAutoMerge*) m=enable ;; *refs/heads/main*) m=ref ;; *) m=disable ;; esac
               echo "CALL $m $(tr '\n' ' ' <<< "$*")" >&3
               case " $ACT_FAILING " in *" $m "*) echo "$ACT_ERROR" >&2; return 1 ;; esac
               [ "$m" != ref ] || echo "$MAIN_NOW"
+              [ "$m" != top ] || echo "$TOP_STATE"
             }
 
             """;
         var start = Bash();
         var input = ((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
-            + $"owner=danswett name=agent-bridge; act 7 PR_x {armed} {state} {(verdict.StartsWith("arm: yes", StringComparison.Ordinal) ? 0 : 1)} \"$VERDICT\" {snapshotOid} {Main} {Generation} {queue}").ReplaceLineEndings("\n"));
+            + "owner=danswett name=agent-bridge; " + (command ?? $"act 7 PR_x {armed} {state} {(verdict.StartsWith("arm: yes", StringComparison.Ordinal) ? 0 : 1)} \"$VERDICT\" {snapshotOid} {Main} {Generation} {queue}")).ReplaceLineEndings("\n"));
         var summary = Path.GetTempFileName();
         foreach (var (key, value) in new Dictionary<string, string> { ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["MAIN_NOW"] = mainNow,
-            ["ACT_FAILING"] = failing, ["ACT_ERROR"] = error, ["VERDICT"] = verdict, ["GITHUB_STEP_SUMMARY"] = summary.Replace('\\', '/') })
+            ["ACT_FAILING"] = failing, ["ACT_ERROR"] = error, ["TOP_STATE"] = topState, ["VERDICT"] = verdict, ["GITHUB_STEP_SUMMARY"] = summary.Replace('\\', '/') })
             start.Environment[key] = value;
         start.Environment.Remove("MERGE_STEP");
         if (mergeStep is not null) start.Environment["MERGE_STEP"] = mergeStep;
@@ -398,6 +399,49 @@ public class AutoArmWorkflowTests
         var check = raw.IndexOf("""arm-check --pr-json snap.json --repo . "${stacks[@]}") || rc=$?""", StringComparison.Ordinal);
         var layer = raw.IndexOf("""[ "$rc" -ne 3 ] || { echo "#$pr is a layer of a native stack: its top enqueues it"; return 0; }""", StringComparison.Ordinal);
         Assert.True(read > 0 && read < check && check < layer && layer < raw.IndexOf("act \"$pr\" \"$id\"", StringComparison.Ordinal), "read, check, layer, act");
+    }
+
+    // Engineering, slice 3 GO: a layer that fails arm-check (exit 4) takes its top out of the queue and disarms it, nothing
+    // else; an unreadable top fails the step with no mutation. arm_one calls off_top on exit 4, before act.
+    [Theory]
+    [InlineData("PR_t true true", "top dequeue disable", true)]
+    [InlineData("PR_t true false", "top dequeue", true)]
+    [InlineData("PR_t false false", "top", true)]
+    [InlineData("", "top", false)]
+    public void A_layer_failing_arm_check_dequeues_and_disarms_its_top_and_nothing_else(string top, string calls, bool ok)
+    {
+        var (made, succeeded, output) = Act(null, "false", "CLEAN", "", command: "off_top 7002 7", topState: top);
+        Assert.Equal((calls, ok), (made, succeeded));
+        if (calls.Contains("dequeue", StringComparison.Ordinal)) Assert.Contains("#7002 dequeued: its layer #7 fails arm-check", output, StringComparison.Ordinal);
+        var raw = Raw.ReplaceLineEndings("\n");
+        var four = raw.IndexOf("[ \"$rc\" -ne 4 ] || { off_top \"$(sed -n 's/^arm: layer top=", StringComparison.Ordinal);
+        Assert.True(raw.IndexOf("[ \"$rc\" -ne 3 ]", StringComparison.Ordinal) < four && four < raw.IndexOf("act \"$pr\"", four, StringComparison.Ordinal), "rc 3, then rc 4, then act");
+    }
+
+    // Engineering, slice 3 GO: the enqueue is pinned to the head arm-check judged, so a head moved since the snapshot is never
+    // enqueued (GitHub refuses the stale expectedHeadOid) and that refusal does nothing else: no arm, no merge.
+    [Fact]
+    public void With_the_merge_queue_on_a_head_moved_after_the_snapshot_is_never_enqueued()
+    {
+        var (made, succeeded, output) = Act(null, "false", "CLEAN", $"arm: yes head={Oid}", failing: "enqueue", error: "GraphQL: expected head oid does not match", queue: "on");
+        Assert.Equal(("enqueue", false), (made, succeeded));
+        Assert.Contains($"head={Oid}", output.Split('\n').Single(l => l.StartsWith("CALL enqueue", StringComparison.Ordinal)), StringComparison.Ordinal);
+        Assert.Contains("expectedHeadOid: $head", Raw, StringComparison.Ordinal);
+    }
+
+    // Engineering, slice 3 GO: with no merge queue, today's auto-merge is unchanged (a ready yes merges, else arms; a no
+    // disarms), no queue call is made, and auto-arm never cancels or re-runs CI.
+    [Theory]
+    [InlineData("false", "CLEAN", true, "merge")]
+    [InlineData("false", "BLOCKED", true, "enable")]
+    [InlineData("true", "CLEAN", false, "disable")]
+    [InlineData("false", "CLEAN", false, "")]
+    public void With_no_merge_queue_auto_merge_is_unchanged_and_ci_is_never_cancelled_or_rerun(string armed, string state, bool yes, string calls)
+    {
+        var (made, succeeded, output) = Act(null, armed, state, yes ? $"arm: yes head={Oid}" : "arm: no reason=draft");
+        Assert.True(succeeded, output);
+        Assert.Equal(calls, made);
+        Assert.DoesNotMatch(@"run (cancel|rerun)|/(cancel|rerun)|cancelWorkflowRun|rerequest", Raw);
     }
 
     // With the queue on, a refused enqueue or dequeue fails the step (the next run judges again); it never falls back to a merge.

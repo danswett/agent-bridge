@@ -94,6 +94,7 @@ jobs:
           disable='mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id}) { clientMutationId } }' \
           enqueue='mutation($id: ID!, $head: GitObjectID!) { enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $head}) { clientMutationId } }' \
           dequeue='mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }' \
+          topq='query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { pullRequest(number: $number) { id mergeQueueEntry { id } autoMergeRequest { enabledAt } } } }' \
           fresh='query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ref(qualifiedName: "refs/heads/main") { target { oid ... on Commit { status { context(name: "merge-rule-generation") { state description creator { login } } } } } } } }'
           # A pull request green by the rule that the merge step could not merge is named in the job summary with GitHub's
           # reason, each run it stays so; no comment is posted, and one pull request never fails the job.
@@ -185,6 +186,18 @@ jobs:
             if err=$(gh api graphql -f id="$id" -f head="$head" -f query="$merge" 2>&1); then echo "#$pr merged at $head"
             else echo "::warning::#$pr not merged at $head: $err"; fi
           }
+          # #8282 slice 3: a layer that fails arm-check takes its stack's top out of the queue and disarms it, as GitHub
+          # enqueues and merges the whole stack with its top. Nothing else: no merge, no CI cancelled or re-run.
+          off_top() {
+            local top=$1 layer=$2 tid queued armed
+            [[ "$top" =~ ^[0-9]+$ ]] || { echo "::warning::#$layer fails arm-check but names no top"; return 1; }
+            read -r tid queued armed < <(gh api graphql -F owner="$owner" -F name="$name" -F number="$top" -f query="$topq" \
+              --jq '.data.repository.pullRequest | [.id, (.mergeQueueEntry != null | tostring), (.autoMergeRequest != null | tostring)] | join(" ")') \
+              && [ -n "$tid" ] || { echo "::warning::#$top not read: its layer #$layer fails arm-check"; return 1; }
+            if [ "$queued" = true ]; then gh api graphql -f id="$tid" -f query="$dequeue" > /dev/null || return 1; echo "#$top dequeued: its layer #$layer fails arm-check"; fi
+            if [ "$armed" = true ]; then gh api graphql -f id="$tid" -f query="$disable" > /dev/null || return 1; echo "#$top disarmed: its layer #$layer fails arm-check"; fi
+            return 0
+          }
           arm_one() {
             local pr=$1 out rc=0 id queue stacks=()
             gh api graphql -F owner="$owner" -F name="$name" -F number="$pr" -F query=@quality/auto-arm-snapshot.graphql > snap.json || return 1
@@ -206,6 +219,7 @@ jobs:
             out=$(dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll arm-check --pr-json snap.json --repo . "${stacks[@]}") || rc=$?
             printf '#%s %s\n' "$pr" "$out"
             [ "$rc" -ne 3 ] || { echo "#$pr is a layer of a native stack: its top enqueues it"; return 0; }
+            [ "$rc" -ne 4 ] || { off_top "$(sed -n 's/^arm: layer top=\([0-9]\{1,\}\) dequeue$/\1/p' <<< "$out")" "$pr"; return; }
             act "$pr" "$id" "$(jq -r '.data.repository.pullRequest.autoMergeRequest != null' snap.json)" \
               "$(jq -r '.data.repository.pullRequest.mergeStateStatus' snap.json)" "$rc" "$out" "$(jq -r .data.repository.pullRequest.headRefOid snap.json)" \
               "$(jq -r '.data.repository.main.target.oid // empty' snap.json)" \

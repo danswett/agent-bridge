@@ -5,6 +5,8 @@
   "      \"arm: yes head=<oid>\" (exit 0) or one \"arm: no reason=<code>\" line per refusal",
   "      (exit 1); 2 = usage or unreadable input. Never arms, merges or calls GitHub.",
   "      --stacks-json: GitHub's stacks answer for it (merge queue on). A layer under an open",
-  "      top prints \"arm: layer top=<n>\" (exit 3); a top may have a layer as its base, since",
-  "      merge-rule judges a top with every layer; a stack not whole is a refusal."
+  "      top that passes arm-check's own guards prints \"arm: layer top=<n>\" (exit 3); one that",
+  "      fails them prints its refusals and \"arm: layer top=<n> dequeue\" (exit 4). A top may have",
+  "      a layer as its base, since merge-rule judges a top with every layer; a stack not whole",
+  "      is a refusal."
 ]}

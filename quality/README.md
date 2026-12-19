@@ -2188,8 +2188,11 @@ statuses); DIR supplies
 `quality/merge-rule.yml` and `quality/ruleset-main.json`. It prints `arm: yes head=<oid>` (exit 0),
 the head the arming step must pass as `expectedHeadOid`, or one `arm: no reason=<code>` line per
 refusal (exit 1); 2 is usage or unreadable input. With the merge queue on, `--stacks-json FILE`
-passes GitHub's stacks answer for the pull request: a layer under an open top prints
-`arm: layer top=<n>` (exit 3) and is left to its top, and a stack that is not whole is a refusal
+passes GitHub's stacks answer for the pull request: a layer under an open top is judged on
+arm-check's own guards only (not on merge-rule or required checks, which a layer never gets). One
+that passes prints `arm: layer top=<n>` (exit 3) and is left to its top; one that fails prints its
+refusals and `arm: layer top=<n> dequeue` (exit 4), and auto-arm dequeues and disarms that top.
+A stack that is not whole is a refusal
 (see docs/design/merge-queue.md section 3). A missing field or non-string title, a
 collection whose `totalCount` isn't what it returned, or a receipt context whose newest status
 isn't an allowed poster's (it may hide a failed receipt) refuses (`incomplete`).

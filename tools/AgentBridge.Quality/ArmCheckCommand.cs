@@ -46,8 +46,10 @@ static class ArmCheckCommand
               "arm: yes head=<oid>" (exit 0) or one "arm: no reason=<code>" line per refusal
               (exit 1); 2 = usage or unreadable input. Never arms, merges or calls GitHub.
               --stacks-json: GitHub's stacks answer for it (merge queue on). A layer under an open
-              top prints "arm: layer top=<n>" (exit 3); a top may have a layer as its base, since
-              merge-rule judges a top with every layer; a stack not whole is a refusal.
+              top that passes arm-check's own guards prints "arm: layer top=<n>" (exit 3); one that
+              fails them prints its refusals and "arm: layer top=<n> dequeue" (exit 4). A top may have
+              a layer as its base, since merge-rule judges a top with every layer; a stack not whole
+              is a refusal.
         """;
 
     // A new pull request's WHOLE cap; a fix round (a receipt on an earlier head) may reach the hard
@@ -122,12 +124,11 @@ static class ArmCheckCommand
                 stackNo = $"stack unreadable ({e.GetType().Name})";
             }
             stackNo ??= stack?.Error is { } error ? $"stack {error}" : null;
-            if (stackNo is null && stack?.Top is { } top && top != root.GetProperty("number").GetInt32())
-            {
-                output.WriteLine($"arm: layer top={top}");
-                return 3;
-            }
-            try { no = Judge(config, required, root, CurrentGeneration(config, repository), stackNo is null && stack?.Top is not null, out head, out warning); }
+            // A layer is judged on arm-check's own guards only: merge-rule never judges a layer by itself (it judges the top with
+            // every layer, freshness and required checks included), and CI runs only on pull requests into main. A layer that
+            // fails takes its top out of the queue (exit 4), since GitHub would merge the whole stack.
+            int? layerOf = stackNo is null && stack?.Top is { } top && top != root.GetProperty("number").GetInt32() ? top : null;
+            try { no = Judge(config, required, root, CurrentGeneration(config, repository), stackNo is null && stack?.Top is not null, layerOf is not null, out head, out warning); }
             catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException or JsonException)
             {
                 no = [$"incomplete the snapshot lacks a field the decision needs ({e.GetType().Name})"];
@@ -135,6 +136,13 @@ static class ArmCheckCommand
             if (stackNo is not null) no.Add(stackNo);
             if (warning.Length > 0)
                 output.WriteLine($"warning: {warning}");
+            if (layerOf is { } layerTop)
+            {
+                foreach (var reason in no)
+                    output.WriteLine($"arm: no reason={MergeRule.Printable(reason)}");
+                output.WriteLine($"arm: layer top={layerTop}{(no.Count == 0 ? "" : " dequeue")}");
+                return no.Count == 0 ? 3 : 4;
+            }
             // Freshness enforced (FRESHNESS_RULE=on; owner, Dec 17), as merge-rule judges it: a stale tested base never arms, and
             // an unreadable age refuses like any other reason. Staleness ALONE (nothing else refused, or only merge-rule's own
             // failure whose whole description is the stale reason) prints one line instead, the line a refresh acts on.
@@ -217,7 +225,7 @@ static class ArmCheckCommand
         catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return "unknown"; }
     }
 
-    static List<string> Judge(MergeRuleConfig config, (string Context, long App)[] required, JsonElement json, string? generation, bool stackTop, out string head, out string warning)
+    static List<string> Judge(MergeRuleConfig config, (string Context, long App)[] required, JsonElement json, string? generation, bool stackTop, bool layer, out string head, out string warning)
     {
         var pr = MergeRuleCommand.ParseFacts(json, config);
         head = pr.HeadSha;
@@ -247,7 +255,7 @@ static class ArmCheckCommand
         if (pr.IsDraft) no.Add("draft");
         if (json.GetProperty("isCrossRepository").GetBoolean()) no.Add("fork");
         if (pr.BaseRef != config.Base && !stackTop) no.Add($"base {pr.BaseRef} is not {config.Base}");
-        foreach (var (context, app) in required)
+        foreach (var (context, app) in layer ? [] : required)
         {
             var verdict = pr.Statuses.Where(s => s.Context == MergeRule.StatusContext && s.Creator == config.StatusPoster)
                 .OrderByDescending(s => s.CreatedAt).FirstOrDefault();

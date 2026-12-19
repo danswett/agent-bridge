@@ -84,7 +84,8 @@ So auto-arm reads each pull request's stacks (`repos/{repo}/stacks?pull_request=
 (`--stacks-json`):
 
 - A whole stack's top is judged into its layer. merge-rule judged it with every layer.
-- A layer exits 3, and nothing is enqueued, dequeued or disarmed: its top acts for it.
+- A layer is judged on arm-check's own guards, not on merge-rule or required checks, which only the top gets.
+  One that passes exits 3, and its top acts for it. One that fails exits 4 naming its top, and auto-arm dequeues and disarms that top; nothing else.
 - A broken stack (a layer closed unmerged), one over 40 open layers, or an unreadable answer is refused.
 - Outside a stack, the base must be `main`.
 
