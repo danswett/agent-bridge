@@ -306,11 +306,24 @@ function reportOf(a) {
 // at, states (what the fold counts each delegate as: 'reported back', 'failed', 'ended', 'working' or null) }. A name
 // links to its delegate, and the word Delegate stays before it, outside the link, unless the label
 // says it already: these lines say what a delegate did, so no name may read as the main agent's.
-// eventParts() puts a line's words together; delegateFold() folds a run of them.
+// eventParts() puts a line's words together; delegateFold() folds a run of them. delegateGaps()
+// splits them between the turns shown (D1).
 export function delegateEvents(session, now = Date.now()) {
+  return eventLines(ownDelegates(session), now);
+}
+
+// The main agent's own delegates. One that names itself its parent (a broken host) is taken as
+// having none, as the lists do.
+function ownDelegates(session) {
   const list = Array.isArray(session?.subagents) ? session.subagents : [];
-  // A delegate that names itself its parent (a broken host) is taken as having none, as the lists do.
-  const mine = list.filter((a) => !a.parent || a.parent === a.id);
+  return list.filter((a) => !a.parent || a.parent === a.id);
+}
+
+// One gap's lines: startsHere(a) and reportsHere(a) say whether its start and its report-back are
+// in the gap. A start here that reports back in a later gap is a start-only line, and a report-back
+// here that started earlier is its merged line alone. Each line also says how many delegates it
+// records starting (started) and how a merged one ended (said), for Earlier's counts.
+function eventLines(mine, now, startsHere = () => true, reportsHere = () => true) {
   const time = (iso) => Date.parse(iso ?? '');
   const named = (a) => ({ name: delegateName(a), id: a.id });
   // What a fold counts it as (§6.4, D3), from its status and outcome alone: an end time only
@@ -319,25 +332,27 @@ export function delegateEvents(session, now = Date.now()) {
     : a.status !== 'idle' && a.status !== 'ended' ? null
       : a.outcome === 'failed' ? 'failed' : a.outcome === 'done' ? 'reported back' : 'ended');
   const lines = [];
+  const startHere = (a) => Number.isFinite(time(a.startedAt)) && startsHere(a);
   const merged = (a, r) => {
     const ran = Number.isFinite(time(a.startedAt)) ? duration(a.startedAt, time(a.endedAt)) : '';
     const said = r.said;
     const tip = ran ? `Started ${timeOfDay(a.startedAt)}, ${said} ${timeOfDay(a.endedAt)}` : `${said[0].toUpperCase()}${said.slice(1)} ${timeOfDay(a.endedAt)}`;
     return { key: `d|${a.id}`, kind: 'merged', glyph: r.glyph, before: saysDelegate(delegateName(a)) ? '' : 'Delegate', names: [named(a)],
-      after: `· ${ran ? `ran ${ran}, ` : ''}${said} · ${duration(a.endedAt, now)}`, tip, at: ran ? a.startedAt : a.endedAt, states: [counted(a)] };
+      after: `· ${ran ? `ran ${ran}, ` : ''}${said} · ${duration(a.endedAt, now)}`, tip, at: startHere(a) ? a.startedAt : a.endedAt,
+      states: [counted(a)], started: startHere(a) ? 1 : 0, said };
   };
-  const starts = mine.filter((a) => Number.isFinite(time(a.startedAt))).sort((a, b) => time(a.startedAt) - time(b.startedAt));
+  const starts = mine.filter(startHere).sort((a, b) => time(a.startedAt) - time(b.startedAt));
   for (let i = 0; i < starts.length;) {
     const batch = [starts[i]];
     while (++i < starts.length && time(starts[i].startedAt) - time(batch[batch.length - 1].startedAt) <= TOGETHER_MS) { batch.push(starts[i]); }
     const waiting = [];
     for (const a of batch) {
-      const r = reportOf(a);
+      const r = reportsHere(a) ? reportOf(a) : null;
       if (r) { lines.push(merged(a, r)); } else { waiting.push(a); }
     }
     if (!waiting.length) { continue; }
     const at = waiting[0].startedAt;
-    const common = { glyph: null, after: `· ${duration(at, now)}`, tip: `Started ${timeOfDay(at)}`, at, states: waiting.map(counted) };
+    const common = { glyph: null, after: `· ${duration(at, now)}`, tip: `Started ${timeOfDay(at)}`, at, states: waiting.map(counted), started: waiting.length };
     // Keyed by the batch, not by who is left in it, so it stays in place as they leave. A line
     // that became shared as another started (the host tells of them one at a time) was its first
     // delegate's own: was names that key, so the line it was is the one kept.
@@ -345,12 +360,57 @@ export function delegateEvents(session, now = Date.now()) {
       ? { key: batch.length > 1 ? `b|${batch[0].id}` : `d|${waiting[0].id}`, kind: 'start', before: saysDelegate(delegateName(waiting[0])) ? 'Started' : 'Started delegate', names: [named(waiting[0])], ...common }
       : { key: `b|${batch[0].id}`, was: waiting[0] === batch[0] ? `d|${batch[0].id}` : undefined, kind: 'shared', before: waiting.length === 2 ? 'Started' : `Started ${waiting.length} delegates:`, names: waiting.map(named), ...common });
   }
-  // One that reported back with no start time the host knows: its report alone.
+  // One that reported back here with no start time the host knows, or started before this gap:
+  // its report alone.
   for (const a of mine) {
-    const r = Number.isFinite(time(a.startedAt)) ? null : reportOf(a);
+    const r = startHere(a) || !reportsHere(a) ? null : reportOf(a);
     if (r) { lines.push(merged(a, r)); }
   }
   return lines.sort((x, y) => time(x.at) - time(y.at));
+}
+
+// The lines split between the turns shown (D1, D4, #661): marks are those turns in order, each
+// { id, at } with at its sent time. A start goes into the gap after the last turn sent at or
+// before it; a report-back into the gap after the last turn sent before it, so it sits just above
+// the turn it started. A turn with no sent time takes no line (time is never guessed). Lines older
+// than the oldest turn are earlier, until start (the session's start is shown) puts them in the
+// first turn's gap. With no turn timed, every line is the latest gap's, keyed null. Returns
+// { earlier: lines, gaps: Map(turn id or null -> lines) }, only gaps that have lines.
+export function delegateGaps(session, marks = [], now = Date.now(), { start = false } = {}) {
+  const mine = ownDelegates(session);
+  const timed = (Array.isArray(marks) ? marks : []).map((m) => ({ id: m.id, at: Date.parse(m.at ?? '') })).filter((m) => Number.isFinite(m.at));
+  const gaps = new Map();
+  if (!timed.length) {
+    const lines = eventLines(mine, now);
+    if (lines.length) { gaps.set(null, lines); }
+    return { earlier: [], gaps };
+  }
+  const EARLIER = Symbol('earlier');
+  const gapOf = (iso, before) => {
+    const t = Date.parse(iso ?? '');
+    let id = start ? timed[0].id : EARLIER;
+    for (const m of timed) { if (before ? m.at < t : m.at <= t) { id = m.id; } }
+    return id;
+  };
+  const where = new Map(mine.map((a) => [a, {
+    start: Number.isFinite(Date.parse(a.startedAt ?? '')) ? gapOf(a.startedAt, false) : null,
+    report: reportOf(a) ? gapOf(a.endedAt, true) : null,
+  }]));
+  const linesOf = (id) => eventLines(mine, now, (a) => where.get(a).start === id, (a) => where.get(a).report === id);
+  for (const id of new Set(timed.map((m) => m.id))) {
+    const lines = linesOf(id);
+    if (lines.length) { gaps.set(id, lines); }
+  }
+  return { earlier: linesOf(EARLIER), gaps };
+}
+
+// The Earlier line's words (D4): "Earlier · 4 delegates started, 3 reported back", failed and
+// ended counted apart and a count of 0 left out, as the fold does. Null with no lines.
+export function earlierLabel(lines) {
+  if (!Array.isArray(lines) || !lines.length) { return null; }
+  const started = lines.reduce((n, l) => n + (l.started ?? 0), 0);
+  const said = ['reported back', 'failed', 'ended'].map((s) => [lines.filter((l) => l.said === s).length, s]).filter(([n]) => n).map(([n, s]) => `${n} ${s}`);
+  return `Earlier · ${[started ? `${started} ${started === 1 ? 'delegate' : 'delegates'} started` : null, ...said].filter(Boolean).join(', ')}`;
 }
 
 // A line's words, in order: text, each name as { name, id }, and, for three or more started
