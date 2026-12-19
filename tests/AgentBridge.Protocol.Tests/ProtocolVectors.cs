@@ -914,6 +914,8 @@ public static class ProtocolVectors
 
     static readonly SignedCommand Signed = new() { Body = "eyJ2IjoxfQ", By = "BHf3a2", Mac = "_PJ9LEydaL4_cLc4dUQ-wkKfhFj1DfQi-9K7Bl_0fxs" };
     static readonly LaunchTransfer Bring = new() { From = OtherMachine, Session = SessionId, Command = Signed };
+    const string BriefDigest = "sha256:" + "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    static readonly LaunchBriefChoice Shown = new() { Role = "builder", Provider = "github", ShownDigest = BriefDigest };
 
     static readonly TrustQuestion Trust = new()
     {
@@ -965,7 +967,16 @@ public static class ProtocolVectors
             .Refused("the-same-attachment-twice", New() with { Attachments = [new AttachmentRef { Id = FileA }, new AttachmentRef { Id = FileA.ToUpperInvariant() }] })
             .Refused("a-prompt-over-16-KiB", New() with { Prompt = Repeat('a', LaunchProtocol.MaxPrompt + 1) })
             .Refused("a-slash-command-prompt", New() with { Prompt = "/clear" })
-            .Refused("a-shell-command-prompt-after-a-line-break", New() with { Prompt = "\n!ls" });
+            .Refused("a-shell-command-prompt-after-a-line-break", New() with { Prompt = "\n!ls" })
+            .Valid("a-form-launch-with-a-previewed-brief", New() with { Prompt = "Fix #1234", LaunchBrief = Shown })
+            .Refused("a-launch-brief-without-its-shown-digest", New() with { LaunchBrief = Shown with { ShownDigest = "" } })
+            .Refused("a-launch-brief-without-a-provider", New() with { LaunchBrief = Shown with { Provider = null } })
+            .Refused("a-launch-brief-on-a-resume", new LaunchRequest { Request = Request, Resume = SessionId, LaunchBrief = Shown })
+            .Refused("a-launch-brief-on-a-one-shot", New() with { Prompt = "go", OneShot = true, LaunchBrief = Shown });
+        f.Record<LaunchBriefChoice>(Client).Valid("builder-on-github", Shown);
+        f.Record<BriefPreviewRequest>(Client).Valid("builder-on-github", new BriefPreviewRequest("builder", "github"));
+        f.Record<BriefPreviewResult>(Host).Valid("the-standing-text", new BriefPreviewResult("You are a builder.", BriefDigest));
+        f.Record<LaunchBriefDigest>(Host).Valid("builder-on-github", new LaunchBriefDigest("builder", "github", BriefDigest));
         var launched = new LaunchedWith
         {
             Agent = "copilot", Workspace = "agent-bridge", Cwd = @"C:\src\agent-bridge.worktrees\launch-1", Worktree = true, Profile = "work",
