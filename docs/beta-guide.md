@@ -214,11 +214,9 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    or 2 (`unconfirmed`) must not be resent. See [native send outcomes](host-replies.md#native-send-outcomes).
    Direct pipe sends use `agent.hello`, then `agent.send` with `{machine, session, text}`
    (optional `priority`/`reason`): exact device ID, exact `agent_bridge_` node ID and at most
-   4096 characters on that op. `send` and `send_to_agent_session` take text of any length:
-   over 4096 characters they send it whole as an attached `message.md` (a CLI `send` to a
-   session on this machine saves it as a file instead), with a short note
-   naming it as the text, so it then goes only where attachments go.
-   Do not work around a refusal or resend queued/unconfirmed text.
+   4096 characters on that op. `send` and `send_to_agent_session` take any length: longer text goes
+   whole as an attached `message.md` with a short note, so only where attachments go (a CLI `send`
+   to a session on this machine saves a file instead). Do not work around a refusal or resend queued/unconfirmed text.
 
    With a connected, credential-bearing MCP server, agents use `send_to_agent_session`
    with `machine` (exact device ID), `session_id` (exact `agent_bridge_` node ID) and `text`.
