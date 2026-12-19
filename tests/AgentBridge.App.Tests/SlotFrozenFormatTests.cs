@@ -62,6 +62,32 @@ public sealed partial class SlotPreparationTests
         Assert.False(SlotActivation.IsOn(Root));
     }
 
+    // A launch consumes a kept verification in the frozen format rather than redoing the full one, and an added member sends it back
+    // to the full verification. A same-length change to the package shows which ran: only the full verification sees it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_launch_takes_a_frozen_format_verification_and_redoes_one_with_an_added_member(bool added)
+    {
+        var target = PointerTarget("new");
+        new SlotPointer(Root).Publish(target);
+        var kept = Path.Combine(Root, target.Slot.RelativePath) + ".verified.json";
+        // The frozen receipt's members, in its order, carrying this slot's values.
+        static JsonNode? Fill(JsonNode? frozen, JsonNode? mine) => frozen is JsonObject o
+            ? new JsonObject(o.Select(m => KeyValuePair.Create(m.Key, Fill(m.Value, mine![m.Key] ?? throw new InvalidDataException(m.Key)))))
+            : mine?.DeepClone();
+        var receipt = Fill(Frozen["slot.verified.json"], JsonNode.Parse(File.ReadAllText(kept)))!;
+        if (added) { receipt["Layout"] = "bridge"; }
+        File.WriteAllText(kept, receipt.ToJsonString());
+        var package = Path.Combine(Root, target.Package);
+        var bytes = File.ReadAllBytes(package);
+        bytes[bytes.Length / 2] ^= 0xFF;
+        File.WriteAllBytes(package, bytes);
+
+        if (added) { Assert.ThrowsAny<IOException>(() => SlotEntry.Resolve(Root, "agent-bridge-hostw.exe")); return; }
+        using var launch = SlotEntry.Resolve(Root, "agent-bridge-hostw.exe");
+        Assert.Equal(target, launch.Target);
+    }
     // Every member path with its value kind; array elements share their array's path.
     static IEnumerable<string> Shape(JsonNode? node, string path = "$")
     {
@@ -72,6 +98,6 @@ public sealed partial class SlotPreparationTests
             null => [p + ":null"],
             _ => [p + ":" + (n.GetValueKind() is JsonValueKind.True or JsonValueKind.False ? "bool" : n.GetValueKind().ToString().ToLowerInvariant())],
         };
-        return Walk(node, path).Where(s => !s.StartsWith("$._comment", StringComparison.Ordinal)).Distinct().Order(StringComparer.Ordinal);
+        return Walk(node, path).Distinct().Order(StringComparer.Ordinal);
     }
 }
