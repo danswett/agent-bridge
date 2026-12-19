@@ -363,6 +363,43 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(on, policy.HeadlessCopilot);
     }
 
+    // X4 (K3b): Codex's switch is off unless stated true, whatever agents.enabled is, and says nothing of Copilot's.
+    [Theory]
+    [InlineData("""{"version":1}""", false, true)]
+    [InlineData("""{"agents":{}}""", false, true)]
+    [InlineData("""{"agents":{"enabled":true}}""", false, true)]
+    [InlineData("""{"agents":{"headless":{"codex":true}}}""", true, true)]
+    [InlineData("""{"agents":{"headless":{"codex":false}}}""", false, true)]
+    [InlineData("""{"agents":{"headless":{"codex":true,"copilot":false}}}""", true, false)]
+    [InlineData("""{"agents":{"enabled":false,"headless":{"codex":true}}}""", true, false)]
+    [InlineData("""{"agents":{"restrictions":"on","headless":{"codex":true}}}""", true, false)]
+    [InlineData("""{"agents":null}""", false, false)]
+    public void The_codex_setting_is_off_unless_stated_and_leaves_copilots_default_alone(string config, bool codex, bool copilot)
+    {
+        Directory.CreateDirectory(root);
+        File.WriteAllText(Path.Combine(root, HostSettings.FileName), config);
+        var (policy, problem) = HostSettings.CurrentAgents(root);
+        Assert.Null(problem);
+        Assert.Equal((codex, copilot), (policy.HeadlessCodex, policy.HeadlessCopilot));
+    }
+
+    [Fact]
+    public void A_person_turns_headless_codex_on_with_config_set_and_a_word_that_is_not_a_boolean_is_a_problem()
+    {
+        Directory.CreateDirectory(root);
+        var output = new StringWriter();
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agents.headless.codex", "true"], root, output, TextWriter.Null));
+        Assert.Contains("no restart is needed", output.ToString());
+        Assert.Equal((true, true), (HostSettings.CurrentAgents(root).Policy.HeadlessCodex, HostSettings.CurrentAgents(root).Policy.HeadlessCopilot));
+        Assert.Equal(0, ConfigCommands.Run(["config", "unset", "agents.headless.codex"], root, new StringWriter(), TextWriter.Null));
+        Assert.False(HostSettings.CurrentAgents(root).Policy.HeadlessCodex);
+
+        File.WriteAllText(Path.Combine(root, HostSettings.FileName), """{"agents":{"headless":{"codex":"yes"}}}""");
+        Assert.NotNull(HostSettings.CurrentAgents(root).Problem);
+        File.WriteAllText(Path.Combine(root, HostSettings.FileName), """{"agents":{"headless":{"claude":true}}}""");
+        Assert.NotNull(HostSettings.CurrentAgents(root).Problem);
+    }
+
     [Fact]
     public void A_person_turns_headless_off_and_on_with_config_set_and_it_applies_with_no_restart()
     {
