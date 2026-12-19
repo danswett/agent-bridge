@@ -569,6 +569,24 @@ public sealed class ReplyViewModel : Observable
         ? throw new Local.HostErrorException("the machine's answer about the attachment was empty")
         : Received.Read<AttachmentState>(e);
 
+    // The images of a delivered reply, each with the reference the agent's prompt names it by, so
+    // this device can show them in the conversation when the file is on another machine.
+    public static event Action<IReadOnlyList<(string Ref, ReplyAttachment File)>>? ImagesSent;
+
+    // Bindings from the reply's result (v1-sessions.md: attachments [{ id, ref }]); absent for Codex.
+    public static IReadOnlyList<(string Ref, ReplyAttachment File)> SentImages(JsonElement result, IReadOnlyList<ReplyAttachment> files)
+    {
+        var found = new List<(string, ReplyAttachment)>();
+        if (result.ValueKind != JsonValueKind.Object || !result.TryGetProperty("attachments", out var list) || list.ValueKind != JsonValueKind.Array) { return found; }
+        foreach (var b in list.EnumerateArray())
+        {
+            if (b.ValueKind != JsonValueKind.Object || !b.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String
+                || !b.TryGetProperty("ref", out var r) || r.ValueKind != JsonValueKind.String || r.GetString() is not { Length: > 1 } at || at[0] != '@') { continue; }
+            if (files.FirstOrDefault(f => f.IsImage && f.Id == id.GetString()) is { } file) { found.Add((at[1..], file)); }
+        }
+        return found;
+    }
+
     public void Refresh()
     {
         var e = deliveries.Get(Key);
@@ -583,7 +601,7 @@ public sealed class ReplyViewModel : Observable
                 finally { settingText = false; }
                 foreach (var f in s.Files) { Attachments.Remove(f); }
                 if (longFile is { } l && s.Files.Contains(l)) { longFile = null; }
-                if (e.Outcome == "delivered") { ShowCheck(); }
+                if (e.Outcome == "delivered") { ShowCheck(); ImagesSent?.Invoke(SentImages(e.Result, s.Files)); }
                 // Kept to ask again with: a queued reply is text only, and the same words with the same request.
                 else if (s.Files.Count == 0) { queued = (e.Request, s.Body); }
             }
