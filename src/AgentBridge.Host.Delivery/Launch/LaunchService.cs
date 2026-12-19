@@ -1732,7 +1732,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     async Task<LaunchAccount> CheckAccount(Guid key, CancellationToken ct)
     {
         if (launchAccount is null) { return LaunchAccount.Refuse("this host has no way to check the Copilot account, so no Copilot session was started"); }
-        try { return await launchAccount.CheckAsync(Config.CopilotAccount, ct); }
+        try { return await launchAccount.CheckAsync(Config.CopilotAccount, Config.CopilotAuth, ct); }
         catch (Exception e) when (e is not OperationCanceledException)
         {
             log($"launch {Short(key)}: the account check failed: {e.GetType().Name}");

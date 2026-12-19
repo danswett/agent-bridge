@@ -9,7 +9,8 @@ owner's P0 preflight fix, is PR #7179.
 
 - **Copilot (direct):** every launch reads the single user-level `COPILOT_GITHUB_TOKEN`, checks it against GitHub
   (`/user`, then `/copilot_internal/user`) and hands it to the child (`CopilotLaunchAccount`, #1518).
-  `launch.copilotAccount` optionally pins the login. A stored `/login` is never used for a launch.
+  `launch.copilotAccount` optionally pins the login. `launch.copilotAuth` (#6893) picks the credential: `auto` (the token
+  when set, else the Copilot CLI's own `/login`, checked the same way and handed over as that variable), `pat` or `cli`.
 - **Agency (main today):** Copilot-kind, so it is checked against and handed the user-level Copilot token like a
   direct launch, which refused a launch on another account's quota (the P0). #7179 briefly left it unchecked under
   the profile's sign-in; the owner ruled (Dec 13 19:33) that a profile is not an account, so it is checked and handed

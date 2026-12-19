@@ -182,6 +182,18 @@ public sealed class UsageTests : IDisposable
         Assert.Equal(UsageSource.None, usage!.Source);
     }
 
+    // #6893: a launch's CLI sign-in is the login copilot last signed in as and that login's own stored token, never the environment's.
+    [Fact]
+    public void The_CLI_sign_in_is_the_last_login_and_its_own_stored_token()
+    {
+        CopilotConfig("first", Login);
+        var store = new FakeStore { ["https://github.com:first.copilot-cli"] = "first-token", ["https://github.com:" + Login + ".copilot-cli"] = Token };
+
+        Assert.Equal((Login, Token), CopilotCredentials.StoredSignIn(f.CopilotHome, store));
+        Assert.Equal((Login, null), CopilotCredentials.StoredSignIn(f.CopilotHome, new FakeStore()));
+        Assert.Null(CopilotCredentials.StoredSignIn(Path.Combine(f.Root, "nowhere"), store));
+    }
+
     [Fact]
     public async Task Gh_printing_more_than_one_line_is_not_taken_as_a_token()
     {

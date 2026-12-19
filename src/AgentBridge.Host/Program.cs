@@ -1748,7 +1748,8 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         HeadlessOn = () => HostSettings.CurrentAgents(serveFolder!) is { Problem: null, Policy.HeadlessCopilot: true },
         AgentWorktreeRefusalAudit = (request, principal, reason) => audit.Append(
             new("local", request.ToString("D"), principal, [], LaunchProtocol.Launch, "local", "refused", reason)),
-    }, Log, attachments, credentials: credentials, account: new CopilotLaunchAccount(launchHttp, log: Log));
+    }, Log, attachments, credentials: credentials, account: new CopilotLaunchAccount(launchHttp, log: Log,
+        signedIn: () => CopilotCredentials.StoredSignIn(options.CopilotHome, OperatingSystem.IsWindows() ? new WindowsCredentialStore() : null)));
     var why = !settings.Launch.Enabled ? "turned off (launch.enabled)" : starter.Unavailable() ?? probe.Active();
     var count = settings.Launch.Workspaces.Count;
     Log(why is null

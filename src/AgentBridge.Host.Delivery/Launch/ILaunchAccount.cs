@@ -11,9 +11,17 @@ public sealed record LaunchAccount(string? Token, string? Refusal)
 // Settles, before anything is created for a Copilot launch, which account the child will spend.
 // The Copilot CLI picks a stored login when it is given no token, and the stored danswett login is
 // out of premium quota, so a launch that inherited whatever the host's process had was refused
-// by GitHub or spent the wrong account. Never a fallback: no token, no launch.
+// by GitHub or spent the wrong account. The account is always settled here, never left to the CLI.
 public interface ILaunchAccount
 {
     // expectedLogin is launch.copilotAccount; null asks only for a valid token with quota.
     Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken);
+
+    // auth is launch.copilotAuth (#6893): which credential the child spends.
+    Task<LaunchAccount> CheckAsync(string? expectedLogin, CopilotAuth auth, CancellationToken cancellationToken) => CheckAsync(expectedLogin, cancellationToken);
 }
+
+// launch.copilotAuth (#6893): Auto spends COPILOT_GITHUB_TOKEN when it is set and the Copilot CLI's own
+// sign-in when it is not; Pat and Cli each spend only the one. A token that is set but fails never
+// switches to the other.
+public enum CopilotAuth { Auto, Pat, Cli }
