@@ -27,6 +27,9 @@ public sealed class ConversationResponseTests
     [Fact]
     public void Only_another_turns_reply_under_a_followed_end_is_an_arrival_and_the_shown_reply_growing_is_not() => RunProbe("Arrival");
 
+    [Fact]
+    public void A_turns_reply_times_arriving_with_the_same_words_redraw_the_earlier_replys_end() => RunProbe("Times");
+
     static void RunProbe(string run, string? anchor = null)
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
@@ -60,7 +63,8 @@ public sealed class ConversationResponseTests
             public sealed class TurnData { public string? ResponseTurn, Turn; }
             public sealed class SessionData { public TurnData Activity = new(); }
             public sealed class CardData { public bool HasVoice => true; public string Response = "First response."; public SessionData Session = new();
-                public IReadOnlyList<(string Text, DateTimeOffset? At)> Replies => [(Response, null)]; }
+                public IReadOnlyList<(string Text, DateTimeOffset? At)>? Parts;
+                public IReadOnlyList<(string Text, DateTimeOffset? At)> Replies => Parts ?? [(Response, null)]; }
             public sealed class Queue {
                 readonly Queue<Action> pending = new();
                 public bool TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority priority, Action action) { pending.Enqueue(action); return true; }
@@ -155,6 +159,17 @@ public sealed class ConversationResponseTests
                     Show("", "t4"); Show("The reply the fourth turn ends in.", "t4"); Expect(true, "the reply of a turn first seen empty");
                     pane.atEnd = false; pane.reading = ("row", 10);
                     Show("A fifth, while the reader is back.", "t5"); Expect(false, "a reader not at the end");
+                }
+                // #4581: the replies' times arriving from the stored history, their words unchanged, redraw the earlier reply's end.
+                public static void Times() {
+                    var pane = new Probe();
+                    pane.Card.Response = "First.\n\nSecond.";
+                    pane.Card.Parts = [("First.", null), ("Second.", null)];
+                    pane.ShowResponse(reset: false);
+                    if (pane.blocks.Any(b => b.IsEnd)) throw new InvalidOperationException("An earlier reply with no time was ended.");
+                    pane.Card.Parts = [("First.", new DateTimeOffset(2026, 12, 19, 9, 0, 0, TimeSpan.Zero)), ("Second.", null)];
+                    pane.ShowResponse(reset: false);
+                    if (!pane.blocks.Any(b => b.IsEnd)) throw new InvalidOperationException("The earlier reply's time, once known, was never drawn.");
                 }
                 public static void Run() {
                     var pane = new Probe();
