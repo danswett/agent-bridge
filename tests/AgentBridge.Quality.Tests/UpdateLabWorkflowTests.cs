@@ -137,6 +137,38 @@ public sealed class UpdateLabWorkflowTests
     }
 
     [Fact]
+    public void The_harness_records_by_phase_so_the_judge_can_attribute_by_evidence()
+    {
+        // The offer is on record before anything can break after it, and is complete only once its wait ended.
+        var recorded = Harness.IndexOf("            $run.updates = @($run.updates) + $update\n            Save-Run\n", StringComparison.Ordinal);
+        var waited = Harness.IndexOf("$reached = Wait-Lab $update.waitSeconds { & $on $target }", StringComparison.Ordinal);
+        var complete = Harness.IndexOf("            $update.complete = $true\n", StringComparison.Ordinal);
+        Assert.True(recorded > 0 && recorded < waited && waited < complete, "an offer is not recorded before its wait, or is called complete before it");
+        Assert.Contains("appAfter = ''; hostAfter = ''; complete = $false }", Harness, StringComparison.Ordinal);
+        Assert.Single(Regex.Matches(Harness, Regex.Escape("$run.updates = @($run.updates) + $update")));
+        // Before the first offer a failure is setup's; from it on, the lab's: staging, the harness itself, the probe.
+        Assert.Equal(2, Regex.Matches(Harness, Regex.Escape("$list = if (@($run.updates).Count) { 'lab' } else { 'setup' }")).Count);
+        Assert.Contains("Phase $list \"stage-$action\" {", Harness, StringComparison.Ordinal);
+        Assert.Contains("$run[$list] = @($run[$list]) + [ordered]@{ name = 'harness'; outcome = 'fail';", Harness, StringComparison.Ordinal);
+        Assert.DoesNotContain("$run.setup = @($run.setup) +", Harness, StringComparison.Ordinal);
+        Assert.Contains($"Phase lab '{UpdateLabVerdict.ProbeAlive}' {{ if ($state.Probe.HasExited) {{ throw 'lab:probe-died' }} }}\n        Set-Content $stopProbe 'stop'", Harness, StringComparison.Ordinal);
+        // The lab's relay being down is "not-checked", in the judge's word; only a relay that is up can say the host did not return.
+        Assert.Contains("if ($up) { Phase after 'relay-return' { if (-not $back) { throw 'lab:host-not-back-on-relay' } } }\n"
+            + $"            else {{ $run.after = @($run.after) + [ordered]@{{ name = 'relay-return'; outcome = '{UpdateLabVerdict.NotChecked}'; detail = 'lab-relay-down' }}; Save-Run }}", Harness, StringComparison.Ordinal);
+        // The pipe is read again once the probe has let go, under the name the judge voids the run for.
+        Assert.Contains($"Phase lab '{UpdateLabVerdict.ProbeHeldPipe}' {{", Harness, StringComparison.Ordinal);
+        Assert.Contains("if ($state.Installed -and $last -and $last.hostProcess -and -not $last.hostPipe) {", Harness, StringComparison.Ordinal);
+        Assert.Contains("-Pattern '\"hostPipe\":true' -Quiet)) { throw 'lab:host-claimed-its-pipe-once-the-probe-left' }", Harness, StringComparison.Ordinal);
+        Assert.Contains("\"hostPipe\":true", UpdateLabProbe.Line(new(0, DateTimeOffset.UnixEpoch, true, true, true)), StringComparison.Ordinal);
+        // The harness gives the judge the baseline and the settle time it asks for by default.
+        Assert.Contains("        Start-Sleep -Seconds 5\n    }\n", Harness, StringComparison.Ordinal);
+        Assert.Contains("            Start-Sleep -Seconds 35\n", Harness, StringComparison.Ordinal);
+        Assert.True(new UpdateLabCoverage().BaselineReadings * 100 < 5000 && new UpdateLabCoverage().SettleMs < 35000);
+        Assert.DoesNotContain("--baseline-readings", Harness, StringComparison.Ordinal);
+        Assert.DoesNotContain("--settle-ms", Harness, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void It_is_dispatched_by_hand_only_and_no_input_reaches_a_script()
     {
         var on = (YamlMappingNode)Workflow()["on"];

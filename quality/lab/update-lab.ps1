@@ -13,6 +13,9 @@
 #             retry job, on a fresh runner) only when the first left no pass and no fail.
 # A stage never throws: it records its phases in run.json, and the run stage always ends in a
 # verdict. Every wait is bounded; a product that never updates is a fail with what was last read.
+# Who a failure belongs to goes by phase: what fails before the first offer is recorded under
+# `setup`, and what fails on the lab's side from the first offer on under `lab`; the judge calls
+# neither the candidate's (UpdateLabVerdict).
 # Sessions are not started yet: a launch needs a host that is not elevated and, for a headless
 # session, a real Copilot token (the run record says so).
 #
@@ -42,7 +45,7 @@ $Out = (Resolve-Path $Out).Path
 $runtime = "win-$Arch"
 $runFile = Join-Path $Out 'run.json'
 $run = if (Test-Path $runFile) { Get-Content $runFile -Raw | ConvertFrom-Json -AsHashtable }
-else { [ordered]@{ schemaVersion = 1; arch = $Arch; versions = [ordered]@{}; setup = @(); updates = @(); after = @(); notes = [ordered]@{} } }
+else { [ordered]@{ schemaVersion = 1; arch = $Arch; versions = [ordered]@{}; setup = @(); updates = @(); after = @(); lab = @(); notes = [ordered]@{} } }
 function Save-Run { $run | ConvertTo-Json -Depth 6 | Set-Content $runFile }
 . (Join-Path $PSScriptRoot 'beta-pair.ps1')
 
@@ -52,7 +55,7 @@ function Get-LabCode($Exception) {
     return Get-BetaFailureCode $Exception
 }
 
-# A phase of $List (setup or after). A setup phase is not run once an earlier one did not pass.
+# A phase of $List (setup, lab or after). A setup phase is not run once an earlier one did not pass.
 function Phase([string]$List, [string]$Name, [scriptblock]$Body) {
     $entry = [ordered]@{ name = $Name; outcome = 'not-run'; detail = '' }
     if ($List -ne 'setup' -or -not @($run.setup | Where-Object { $_.outcome -ne 'pass' })) {
@@ -273,6 +276,9 @@ function Invoke-LabStaging([string]$Action, [string]$Target) {
     }
 }
 
+# Whether the lab's own machinery has failed, before the first offer or since.
+function Test-LabBroken { @(@($run.setup) + @($run.lab) | Where-Object { $_.outcome -ne 'pass' }).Count -gt 0 }
+
 # The launcher first: it would start the host again.
 function Stop-LabProduct { 'agent-bridge-hostw', 'agent-bridge-host', 'AgentBridge' | ForEach-Object { Get-LabProcess $_ } | Stop-Process -Force -ErrorAction SilentlyContinue }
 
@@ -334,6 +340,8 @@ try {
         $seen = Wait-Lab 90 { $s = Read-LabSample; $s -and $s.hostProcess -and $s.hostPipe -and $s.window }
         if ($state.Probe.HasExited) { throw 'lab:probe-exited' }
         if (-not $seen) { throw 'lab:no-baseline' }
+        # A baseline the judge can count: at 100 ms a reading, well over the twenty it asks for before the first offer.
+        Start-Sleep -Seconds 5
     }
     $run.notes.sessions = 'not-run: a launch is refused from an elevated host, and a headless session needs a Copilot token'
 
@@ -344,16 +352,21 @@ try {
             $target = if ($offer.version) { "$($run.versions[$offer.version])" } else { '' }
             # The host's end is staged once the offer is made; everything else before it.
             $staging = @($offer['before'] | Where-Object { $_ })
-            foreach ($action in $staging | Where-Object { $_ -ne 'end-host-when-downloaded' }) { Phase setup "stage-$action" { Invoke-LabStaging $action $target } }
-            if (@($run.setup | Where-Object { $_.outcome -ne 'pass' })) { $went = $false; break }
+            # Staging before the first offer is setup; once the candidate has been offered it is the lab's, beside what was already seen.
+            $list = if (@($run.updates).Count) { 'lab' } else { 'setup' }
+            foreach ($action in $staging | Where-Object { $_ -ne 'end-host-when-downloaded' }) { Phase $list "stage-$action" { Invoke-LabStaging $action $target } }
+            if (Test-LabBroken) { $went = $false; break }
             # What the lab touches besides its staging: where the installed copy looks for releases.
             # A folder of the offer's own, so the product sees the source change and checks it afresh.
             $offered = (Get-Date).ToUniversalTime()
             Set-Content (Join-Path $dataRoot 'app' 'feed.txt') (Join-Path $Out $offer.feed 'releases')
             $update = [ordered]@{ name = $offer.name; target = $target; from = $before; offeredUtc = $offered.ToString('o'); reachedUtc = $null
-                waitSeconds = $(if ($offer.waitSeconds) { $offer.waitSeconds } else { $WaitMinutes * 60 }); appAfter = ''; hostAfter = '' }
-            if ($staging -contains 'end-host-when-downloaded') { Phase setup 'stage-end-host-when-downloaded' { Invoke-LabStaging 'end-host-when-downloaded' $target } }
-            if (@($run.setup | Where-Object { $_.outcome -ne 'pass' })) { $went = $false; break }
+                waitSeconds = $(if ($offer.waitSeconds) { $offer.waitSeconds } else { $WaitMinutes * 60 }); appAfter = ''; hostAfter = ''; complete = $false }
+            # Recorded as soon as it is made: whatever breaks from here on, the offer and what was read of it are evidence.
+            $run.updates = @($run.updates) + $update
+            Save-Run
+            if ($staging -contains 'end-host-when-downloaded') { Phase lab 'stage-end-host-when-downloaded' { Invoke-LabStaging 'end-host-when-downloaded' $target } }
+            if (Test-LabBroken) { $went = $false; break }
             # A closed app has no process to read a version from, and the plan does not judge it.
             $on = {
                 param($version)
@@ -370,21 +383,28 @@ try {
                 $reached = Wait-Lab $update.waitSeconds { & $on $target }
                 if ($reached) { $update.reachedUtc = (Get-Date).ToUniversalTime().ToString('o') }
             }
+            # Watched to its end: only now does "never reached" prove anything.
+            $update.complete = $true
             # What the product's updater last said it was doing, in its own words, with the user's folder taken out.
             $said = Get-ChildItem (Join-Path $dataRoot 'app') -Filter '*.log' -ErrorAction SilentlyContinue |
                 Select-String -Pattern 'installing \d+\.\d+\.\d+' | Select-Object -Last 1
             $update.updaterSaid = if ($said) { $line = $said.Line.Replace($env:USERPROFILE, '~'); $line.Substring(0, [Math]::Min(300, $line.Length)) } else { '' }
-            $run.updates = @($run.updates) + $update
             Save-Run
             Write-Host "offer $($offer.name) ($($offer.expect) $target): as expected=$reached app=$($update.appAfter) host=$($update.hostAfter) updater: $($update.updaterSaid)"
             # Nothing more is offered to a copy that did not do what this offer asked: what it does next is not this candidate's.
             if (-not $reached) { $went = $false; break }
             if ($offer.expect -ne 'stay') { $before = $target }
-            # Long enough for the new window and host to be read as back before the next offer.
-            Start-Sleep -Seconds 30
+            # Long enough for the new window and host to be read as back before the next offer, and
+            # for the thirty seconds of readings after an arrival that the judge asks for.
+            Start-Sleep -Seconds 35
         }
         if ($run.notes.relayOnline -and $went) {
-            Phase after 'relay-return' { if (-not (Wait-Lab 60 { (Read-BetaHealth $state.Relay).online -eq 1 })) { throw 'lab:host-not-back-on-relay' } }
+            # The relay is the lab's stand-in. If it is the one that is down, whether the host came
+            # back to it was not checked, and that is never the candidate's failure.
+            $back = Wait-Lab 60 { (Read-BetaHealth $state.Relay).online -eq 1 }
+            $up = $back -or $(try { [bool](Read-BetaHealth $state.Relay).ok } catch { $false })
+            if ($up) { Phase after 'relay-return' { if (-not $back) { throw 'lab:host-not-back-on-relay' } } }
+            else { $run.after = @($run.after) + [ordered]@{ name = 'relay-return'; outcome = 'not-checked'; detail = 'lab-relay-down' }; Save-Run }
         }
         # The product's own measurement (#8398), when a version that writes it is installed: numbers only.
         $said = @(Get-ChildItem (Join-Path $dataRoot 'app'), (Join-Path $dataRoot 'default/logs') -Filter '*.log' -ErrorAction SilentlyContinue |
@@ -394,14 +414,36 @@ try {
     }
 }
 catch {
-    # The harness itself broke: whatever it had recorded is not a judgement of the candidate.
+    # The harness itself broke. Before the first offer that is setup; after it, the lab's own
+    # failure beside whatever the offers already recorded, which the judge still weighs.
     Write-Host "::error title=Update lab $Arch harness::$($_.Exception.Message)"
-    $run.setup = @($run.setup) + [ordered]@{ name = 'harness'; outcome = 'fail'; detail = (Get-LabCode $_.Exception) }
+    $list = if (@($run.updates).Count) { 'lab' } else { 'setup' }
+    $run[$list] = @($run[$list]) + [ordered]@{ name = 'harness'; outcome = 'fail'; detail = (Get-LabCode $_.Exception) }
 }
 finally {
     if ($state.Probe) {
+        # Checked at the end, not only at the baseline: a probe that died on the way watched nothing after it.
+        Phase lab 'probe-alive' { if ($state.Probe.HasExited) { throw 'lab:probe-died' } }
         Set-Content $stopProbe 'stop'
         if (-not $state.Probe.WaitForExit(15000)) { Write-Host 'the probe did not stop by itself' }
+        # The probe holds one end of the host's pipe between readings. Were that to keep a restarted
+        # host from claiming the pipe's name, every "host away" would be the probe's doing. So when
+        # the last reading shows a host process whose pipe does not answer, the pipe is read once
+        # more now that the probe has let go: a host that answers only then was in the probe's
+        # shadow, and the run judges nothing (the judge makes it invalid, never a fail).
+        $last = Read-LabSample
+        if ($state.Installed -and $last -and $last.hostProcess -and -not $last.hostPipe) {
+            Phase lab 'probe-held-pipe' {
+                $again = Join-Path $Out 'recheck.jsonl'
+                $second = New-BetaProcess 'dotnet' @($quality, 'update-lab-probe', '--root', $installDir, '--profile-folder', (Join-Path $dataRoot 'default'),
+                    '--out', $again, '--stop', (Join-Path $Out 'recheck.stop'), '--max-minutes', '1') @{ DOTNET_NOLOGO = '1' } $processes
+                Start-Sleep -Seconds 20
+                Set-Content (Join-Path $Out 'recheck.stop') 'stop'
+                $null = $second.WaitForExit(15000)
+                if ((Test-Path $again) -and (Select-String -Path $again -Pattern '"hostPipe":true' -Quiet)) { throw 'lab:host-claimed-its-pipe-once-the-probe-left' }
+                'host-not-serving-without-the-probe-either'
+            }
+        }
     }
     if ($state.Installed) {
         Phase after 'uninstall' {
@@ -434,4 +476,16 @@ finally {
 }
 $summary = if ($env:GITHUB_STEP_SUMMARY) { @('--summary', $env:GITHUB_STEP_SUMMARY) } else { @() }
 dotnet $quality update-lab-verdict --run $runFile --samples $samples --mode $Mode.ToLowerInvariant() --attempt $Attempt --case $Case --out (Join-Path $Out 'result.json') @summary
-exit $LASTEXITCODE
+$code = $LASTEXITCODE
+# The three files uploaded are chosen by name. The candidate ran as this same account and could
+# have written to them, so each is held to a size a real run cannot reach, and one that is not a
+# plain file is not uploaded at all.
+foreach ($cap in @{ 'result.json' = 2MB; 'run.json' = 2MB; 'samples.jsonl' = 64MB }.GetEnumerator()) {
+    $file = Get-Item -LiteralPath (Join-Path $Out $cap.Key) -Force -ErrorAction SilentlyContinue
+    if ($file -and ($file.LinkType -or $file.PSIsContainer -or $file.Length -gt $cap.Value)) {
+        Remove-Item -LiteralPath $file.FullName -Recurse -Force
+        Set-Content -LiteralPath $file.FullName '{"removed":"not a plain file within the lab''s upload cap"}'
+        Write-Host "::warning title=Update lab $Arch::$($cap.Key) was not a plain file within its upload cap and was replaced"
+    }
+}
+exit $code

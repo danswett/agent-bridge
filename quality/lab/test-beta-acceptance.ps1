@@ -359,6 +359,31 @@ Check 'the update lab''s staging changes only what it says, and refuses what it 
     finally { Remove-Item -LiteralPath $Out -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+Check 'the update lab holds what it uploads to plain files within a size cap' {
+    $harness = Get-Content (Join-Path $PSScriptRoot 'update-lab.ps1') -Raw
+    $at = $harness.IndexOf('$code = $LASTEXITCODE')
+    Assert ($at -gt 0 -and $harness.TrimEnd().EndsWith('exit $code')) 'the caps are not the last thing the run stage does, or they lose the verdict''s exit code'
+    $Out = Join-Path ([IO.Path]::GetTempPath()) "update-lab-test-$([guid]::NewGuid().ToString('N'))"
+    $null = New-Item -ItemType Directory $Out
+    try {
+        $Arch = 'x64'
+        Set-Content (Join-Path $Out 'result.json') '{"verdict":"pass"}'
+        [IO.File]::WriteAllBytes((Join-Path $Out 'run.json'), [byte[]]::new(2MB + 1))
+        $null = New-Item -ItemType Directory (Join-Path $Out 'samples.jsonl')
+        Set-Content (Join-Path $Out 'samples.jsonl/inside.txt') 'x'
+        $caps = $harness.Substring($at) -replace '(?m)^exit \$code\s*$', ''
+        $LASTEXITCODE = 0
+        $said = & ([scriptblock]::Create($caps)) 6>&1 | Out-String
+        Assert ((Get-Content (Join-Path $Out 'result.json') -Raw).Trim() -eq '{"verdict":"pass"}') 'a small plain file was replaced'
+        foreach ($name in 'run.json', 'samples.jsonl') {
+            $file = Get-Item (Join-Path $Out $name)
+            Assert (-not $file.PSIsContainer -and $file.Length -lt 200 -and (Get-Content $file.FullName -Raw) -match '"removed"') "$name was left as it was"
+            Assert ($said -match [regex]::Escape("$name was not a plain file")) "$name was replaced without a word"
+        }
+    }
+    finally { Remove-Item -LiteralPath $Out -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 Check 'the update lab runs a second time only when the first attempt left no pass and no fail' {
     $out = Join-Path ([IO.Path]::GetTempPath()) "update-lab-test-$([guid]::NewGuid().ToString('N'))"
     $first = Join-Path $out 'first'
