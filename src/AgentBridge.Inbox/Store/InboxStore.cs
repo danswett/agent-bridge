@@ -343,6 +343,22 @@ public sealed partial class InboxStore : IDisposable
         return settled.Count(s => AckOutcome(s.Id, s.Fingerprint, s.Revision));
     }
 
+    // #8586, as ReferenceInbox.EndTarget: a proven end of the target settles its never-dispatched work (Queued or CancelRequested, not
+    // reconciling) TargetEnded, so it no longer holds live metadata and its sender can acknowledge it. A null epoch is the logical session's
+    // end and settles all of its work, successor-allowed included; an epoch settles only work addressed to that runtime. Dispatching work stays
+    // reconciling until evidence settles it. A row the dispatcher claims meanwhile fails the revision check and is left to it. Returns the count.
+    public int EndTarget(string session, Guid? runtimeEpoch, string reason)
+    {
+        List<(Guid Id, ReceiptState State, long Revision)> queued;
+        lock (gate)
+        {
+            queued = Rows("SELECT o.id, r.state, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE o.session = $0 AND r.reconciling = 0" +
+                " AND r.state IN ($1, $2)", r => (r.GetGuid(0), (ReceiptState)r.GetInt32(1), r.GetInt64(2)), session, (int)Queued, (int)CancelRequested);
+        }
+        return queued.Count(q => (runtimeEpoch is null || Load(q.Id)?.Fields.Destination.RuntimeEpoch == runtimeEpoch)
+            && Transition(q.Id, q.Revision, new Receipt(q.State).Move(TargetEnded, reason)) is null);
+    }
+
     public (Receipt Receipt, long Revision, bool Acked)? Outcome(Guid operationId) => Rows<(Receipt, long, bool)?>("SELECT state, reconciling, reason," +
         " revision, acked FROM receipts WHERE op = $0", r => (new((ReceiptState)r.GetInt32(0), r.GetBoolean(1), r.IsDBNull(2) ? null : r.GetString(2)),
         r.GetInt64(3), r.GetBoolean(4)), operationId).SingleOrDefault();

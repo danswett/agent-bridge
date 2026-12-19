@@ -116,7 +116,7 @@ public sealed partial class AuditStorageBoundTests
 
     [Theory]
     [InlineData(-1, "none"), InlineData(0, "none"), InlineData(1, "none"), InlineData(2, "none"), InlineData(3, "none")]
-    [InlineData(-1, "active"), InlineData(-1, "unresolved"), InlineData(-1, "unknown"), InlineData(-1, "unknown-action")]
+    [InlineData(-1, "active"), InlineData(-1, "unresolved"), InlineData(-1, "attempted"), InlineData(-1, "reserved"), InlineData(-1, "unknown"), InlineData(-1, "unknown-action")]
     [InlineData(-1, "optional"), InlineData(-1, "adopted-zero"), InlineData(-1, "adopted-positive"), InlineData(-1, "adopted-invalid")]
     public void A_full_anchored_day_retires_before_admission_only_when_settled_even_after_interruption(int step, string hold)
     {
@@ -124,9 +124,9 @@ public sealed partial class AuditStorageBoundTests
         if (hold is "adopted-zero" or "adopted-invalid") { Assert.True(Writer(budget).Append(Optional() with { Chain = [] })); }
         var intent = Intent(); intent = intent with { Gate = intent.Gate! with { Run = hold == "active" ? intent.Gate.Run : Guid.Empty } };
         Assert.True(Writer(budget).Append(intent));
-        if (hold != "unresolved") { Assert.True(Writer(budget).Append(Terminal(intent))); }
+        if (hold != "unresolved") { Assert.True(Writer(budget).Append(Terminal(intent, hold is "attempted" or "reserved" ? hold : "ended"))); }
         if (hold == "adopted-positive") { File.Delete(Path.Combine(Audit, "agents.head")); Assert.True(Writer(budget).Bootstrap()); }
-        for (var i = 0; i < (hold == "unresolved" ? 2 : 3); i++)
+        for (var i = 0; i < (hold is "unresolved" or "attempted" or "reserved" ? 2 : 3); i++)
         {
             var filler = Intent();
             Assert.True(Writer(budget).Append(hold is "optional" or "unknown-action"
@@ -139,7 +139,7 @@ public sealed partial class AuditStorageBoundTests
         { var head = JsonNode.Parse(File.ReadAllText(headFile))!; head["adoptedPrefix"]!["length"] = -1; File.WriteAllText(headFile, head.ToJsonString()); }
         clock.Advance(TimeSpan.FromDays(31));
         var next = Intent();
-        if (hold is "active" or "unresolved" or "unknown" or "unknown-action")
+        if (hold is "active" or "unresolved" or "attempted" or "reserved" or "unknown" or "unknown-action")
         {
             Assert.False(Writer(budget).Append(next));
             Assert.Contains(GateAuditProjection.Load(Profile).Rows, row => row.Gate?.Operation == intent.Gate!.Operation);
