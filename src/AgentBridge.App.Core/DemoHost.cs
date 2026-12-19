@@ -377,8 +377,7 @@ public sealed partial class DemoHost : IAsyncDisposable
 
     static string DemoBrief(string role, string provider) =>
         $"You are a {role} in a demo fleet. Track your work in {(provider == "ado" ? "Azure DevOps" : "GitHub")}, report to your lead, and keep messages short.";
-    static string BriefDigest(string text) =>
-        "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+    static string BriefDigest(string text) => LaunchBriefDigest.Of(text);
 
     // A session as sent: without its history, and with its attention (#800) when it has one.
     JsonObject Wire(Session s)

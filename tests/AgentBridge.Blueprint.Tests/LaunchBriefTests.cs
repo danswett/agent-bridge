@@ -104,6 +104,10 @@ public class LaunchBriefTests
         Assert.Null(problem);
         Assert.Equal(composed.Digest, digest);
         Assert.Equal(composed.Prompt[..composed.Prompt.IndexOf("\n\n" + LaunchBrief.AssignmentHeading, StringComparison.Ordinal)], text);
+        // A form checks the text it shows against the digest it sends back (Q16 on #8475), with the same digest the host composes with.
+        Assert.Equal(digest, LaunchBriefDigest.Of(text!));
+        Assert.True(LaunchBriefDigest.Shows("reviewer", "ado", new(text!, digest!)));
+        Assert.False(LaunchBriefDigest.Shows("reviewer", "ado", new(text! + " ", digest!)));
         Assert.NotNull(LaunchBrief.Preview("reviewer", "").Problem);
         Assert.NotNull(LaunchBrief.Preview("nobody", "ado").Problem);
     }

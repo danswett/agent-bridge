@@ -47,7 +47,8 @@ public sealed partial class LaunchViewModel
         ui.Post(() =>
         {
             if (ask != briefAsks || m != machine) { return; }
-            briefShown = got is not null && LaunchBriefDigest.Valid(new(role, provider, got.Digest)) ? got : null;
+            // Q16: the digest goes back as what the person saw, so only a text the digest is of is shown and can launch.
+            briefShown = LaunchBriefDigest.Shows(role, provider, got) ? got : null;
             if (briefShown is { } shown) { SetBrief(shown.Text, ""); }
             else { SetBrief("", $"Couldn't read the brief: {Sentence(failed ?? "the machine's answer was not a brief")}"); }
         });
