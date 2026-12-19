@@ -122,23 +122,55 @@ public sealed class InstallStateTests : IDisposable
     public void A_link_where_the_lock_should_be_is_not_followed_and_nothing_is_written()
     {
         var elsewhere = Directory.CreateDirectory(Path.Combine(root, "elsewhere")).FullName;
-        var target = Path.Combine(elsewhere, "taken");
-        try { System.IO.File.CreateSymbolicLink(File(".state.lock"), target); }
-        catch (Exception e) when (OperatingSystem.IsWindows() && e is IOException or UnauthorizedAccessException)
-        {
-            // A junction where a link cannot be made without rights (Windows without developer mode).
-            target = Directory.CreateDirectory(target).FullName;
-            using var made = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{File(".state.lock")}\" \"{target}\"")
-                { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true })!;
-            made.WaitForExit();
-        }
-        Assert.True(InstallStateFile.Linked(File(".state.lock")), "the test could not make a link");
+        LinkAt(File(".state.lock"), Path.Combine(elsewhere, "taken"));
 
         var (written, why) = InstallStateFile.Write(root, null, new(V1));
         Assert.Null(written);
         Assert.Equal("a link is in the lock's path", why);
         Assert.Empty(Directory.GetFiles(elsewhere));
         Assert.Equal(StateRead.Missing, InstallStateFile.Read(root).Read);
+    }
+
+    // A link put there after the writer's own look (the lock taken straight away here) is opened as the link itself:
+    // the lock is not taken, and nothing is made where the link points.
+    [Fact]
+    public void A_link_put_at_the_lock_after_the_look_is_not_opened_through()
+    {
+        var elsewhere = Directory.CreateDirectory(Path.Combine(root, "elsewhere")).FullName;
+        var target = Path.Combine(elsewhere, "taken");
+        var junction = LinkAt(File(".state.lock"), target);
+
+        using (var held = InstallStateFile.Lock(root)) { Assert.Null(held); }
+        Assert.Equal(junction, System.IO.File.Exists(target) || Directory.Exists(target));
+        Assert.Empty(Directory.GetFiles(elsewhere));
+    }
+
+    // A lock another writer holds is waited for, not given up on at once.
+    [Fact]
+    public void A_held_lock_is_taken_once_the_other_writer_lets_go()
+    {
+        var first = InstallStateFile.Lock(root);
+        Assert.NotNull(first);
+        using var letGo = new Timer(_ => first.Dispose(), null, 200, Timeout.Infinite);
+        using var second = InstallStateFile.Lock(root);
+        Assert.NotNull(second);
+    }
+    // A file link to `target` (which is not made), or a junction to it where a link cannot be made without rights
+    // (Windows without developer mode; the folder is then made, and true is returned).
+    static bool LinkAt(string link, string target)
+    {
+        try { System.IO.File.CreateSymbolicLink(link, target); }
+        catch (Exception e) when (OperatingSystem.IsWindows() && e is IOException or UnauthorizedAccessException)
+        {
+            Directory.CreateDirectory(target);
+            using var made = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{link}\" \"{target}\"")
+                { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true })!;
+            made.WaitForExit();
+            Assert.True(InstallStateFile.Linked(link), "the test could not make a link");
+            return true;
+        }
+        Assert.True(InstallStateFile.Linked(link), "the test could not make a link");
+        return false;
     }
 
     [Fact]

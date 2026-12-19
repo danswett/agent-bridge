@@ -262,19 +262,36 @@ public static partial class InstallStateFile
     }
 
     const string LockName = ".state.lock";
+    const uint OpenReparsePoint = 0x00200000;
 
     // A handle, so a writer that dies lets go by itself. Tried for a second and then given up: a hung writer delays
-    // this look, and the next look tries again. A link put there between the caller's look and the open is let go.
-    static FileStream? Lock(string root)
+    // this look, and the next look tries again. On Windows the lock is opened as itself (never through a link, so
+    // nothing is made where a link points) and a handle that is a link is let go, whenever the link was put there.
+    internal static FileStream? Lock(string root)
     {
         var path = Path.Combine(root, LockName);
         for (var tries = 0; ; tries++)
         {
             try
             {
-                var held = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None);
-                if (!Linked(path)) { return held; }
-                held.Dispose();
+                if (!OperatingSystem.IsWindows())
+                {
+                    var plain = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None);
+                    if (!Linked(path)) { return plain; }
+                    plain.Dispose();
+                    return null;
+                }
+                var handle = CreateFileW(path, 0xC0000000, FileShare.None, 0, FileMode.OpenOrCreate, OpenReparsePoint, 0);
+                if (handle.IsInvalid)
+                {
+                    var error = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+                    handle.Dispose();
+                    // Held by another writer (sharing or lock violation): tried again. Anything else: not taken.
+                    if (error is 32 or 33) { throw new IOException("the lock is held"); }
+                    return null;
+                }
+                if ((File.GetAttributes(handle) & FileAttributes.ReparsePoint) == 0) { return new FileStream(handle, FileAccess.ReadWrite, 1); }
+                handle.Dispose();
                 return null;
             }
             catch (DirectoryNotFoundException) { return null; }
