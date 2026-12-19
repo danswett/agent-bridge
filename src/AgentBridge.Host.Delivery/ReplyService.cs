@@ -288,10 +288,13 @@ public sealed partial class ReplyService : ISessionReplier
         // never a second delivery through the inbox; only one it never saw goes to the inbox.
         if (inboxOwned && !requests.Knows(request.ClaimGeneration ?? key, scope) && Historical() is null)
         { return options.InboxReply is { } inbox ? await inbox(request, peer, cancellationToken) : Refused(IInputOwnership.ConsoleRetired); }
+        // A remembered or recorded outcome is disclosed only under a clear authorization that still holds, inbox-owned or not.
+        if (inboxOwned && authority is not null && !authority.Current()) return Refused(Revoked);
         DeliveryTimeline? timeline = null;
         var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => timeline = new DeliveryTimeline(options.Time, "reply", key, log),
             // An inbox-owned session reaches here only for a request the console path knew; should it be forgotten meanwhile, nothing is typed.
-            t => inboxOwned ? Task.FromResult(Refused(IInputOwnership.ConsoleRetired))
+            // Ownership is asked again: a session converted to headless since the check above is never typed into.
+            t => inboxOwned || options.InputOwnership?.InboxOwns(request.Id) == true ? Task.FromResult(Refused(IInputOwnership.ConsoleRetired))
                 : options.History is { } history && person && !ReplyMailboxRouter.Internal(request)
                 ? history.DeliverAsync(request, peer ?? "", () => DeliverAsync(request, key, peer ?? "", t, person))
                 : DeliverAsync(request, key, peer ?? "", t, person), settled =>
