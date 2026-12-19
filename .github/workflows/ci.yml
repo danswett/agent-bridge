@@ -940,6 +940,10 @@ jobs:
     # red and says so (the step before the last). Only this leg and only on a dispatch: the daily ring's leg, every x64 shard
     # and every other job fail their run as before, and a pull request or a main push has no such leg (plan's product-os).
     continue-on-error: ${{ matrix.os == 'windows-11-arm' && github.event_name == 'workflow_dispatch' }}
+    # look-build lists this run's artifacts (AB_CI_BUILD_ONCE), which contents: read alone refuses.
+    permissions:
+      actions: read
+      contents: read
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
@@ -1101,6 +1105,11 @@ jobs:
             Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction Ignore
           } catch { "::warning title=product-build::a partly unpacked shared build could not be removed ($("$_" -replace '[\r\n%:]', ' ')); this shard builds over it" }
           exit 0
+      # A taker skipped the build and the restore inside it, and the package cache may have missed: the tests and publishes
+      # below read packages from NuGet's folder, so it restores (a no-op where the cache already holds them). Hosted only, as takers are.
+      - run: dotnet restore AgentBridge.slnx --nologo
+        if: steps.take-build.outputs.taken == 'true'
+        timeout-minutes: 5
       - run: dotnet build AgentBridge.slnx -c Release --nologo
         if: steps.take-build.outputs.taken != 'true'
         timeout-minutes: 10
