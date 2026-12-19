@@ -76,6 +76,28 @@ public sealed class HostSwitcherClockTests : IDisposable
         Assert.Equal(call == "proof" ? 1 : 0, machine.Record.FailedProofsOf("0.1.5", machine.Time.GetUtcNow()));
     }
 
+    // #8873: the next look finds no host while a start the switch gave up on is still out. Nothing is started beside
+    // it, and when it returns late the profile has the one host.
+    [Fact]
+    public void A_start_given_up_on_that_returns_late_is_never_joined_by_a_second_host()
+    {
+        var old = machine.Run(P, N);
+        machine.Blocks = "start";
+        var switcher = machine.Switcher();
+        Assert.Equal(SwitchResult.Unfinished, machine.Pump(switcher.RunAsync(P, machine.Record, X, old)).Result);
+
+        machine.Blocks = null;
+        var next = machine.Pump(switcher.RunAsync(P, machine.Record, X, null));
+
+        Assert.Equal(SwitchResult.Unfinished, next.Result);
+        Assert.Contains("a start given up on has not returned; nothing is started beside it", next.Said);
+        Assert.Empty(machine.AliveNow);
+        Assert.True(switcher.Claimed(P));
+        machine.Over();
+        Assert.True(SpinWait.SpinUntil(() => !switcher.Claimed(P), TimeSpan.FromSeconds(10)), "the claim outlived the late start");
+        Assert.Equal(["0.1.5"], machine.AliveNow.Select(p => p.Version.Version));
+    }
+
     // From the ask to a host started, the switch is not cancelled: each step there is bounded already, and a cancel
     // between them would leave the profile with no host at all (an asked host that leaves by itself, an end that
     // still lands).

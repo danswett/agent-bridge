@@ -36,10 +36,38 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     // a cancellation callback that blocks, then holds a pool thread and not a deadline. Tests run it in place.
     public Action<Action> Run { get; init; } = work => ThreadPool.UnsafeQueueUserWorkItem(_ => work(), null);
 
+    // The profiles with a switch under way, or with a start one gave up on that has not returned (#8873). A start that
+    // returns late is a host the next look sees; one started beside it would be a second host of the profile. So a
+    // profile's claim is taken and its start made in one step, and the claim outlives the switch until the given-up
+    // start returns. Held by the switcher: the one that runs a root's switches is the one whose claims count.
+    readonly HashSet<string> claimed = [];
+
+    public bool Claimed(string profile) { lock (claimed) { return claimed.Contains(profile); } }
+
+    public async Task<SwitchOutcome> RunAsync(string profile, InstallState state, VersionRef to, HostSeen? old, CancellationToken ct = default)
+    {
+        bool taken;
+        lock (claimed) { taken = claimed.Add(profile); }
+        if (!taken)
+        {
+            return Said(SwitchResult.Unfinished, state, $"{profile}'s host is being switched, or a start given up on has not returned; nothing is "
+                + "started beside it, and the next look sees what runs", null, false, null);
+        }
+        var late = new List<Task>();
+        try { return await SwitchAsync(profile, state, to, old, late, ct).ConfigureAwait(false); }
+        finally
+        {
+            if (late.Count == 0) { Unclaim(profile); }
+            else { _ = Task.WhenAll(late).ContinueWith(_ => Unclaim(profile), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default); }
+        }
+    }
+
+    void Unclaim(string profile) { lock (claimed) { claimed.Remove(profile); } }
+
     // Every bound is measured on the clock that only goes forward (GetTimestamp): a wall clock set back mid-switch
     // would otherwise leave an old host unended for an hour, and one set forward would fail a healthy host's proof at
     // once. The wall clock is read for one thing, the time written beside a failed proof.
-    public async Task<SwitchOutcome> RunAsync(string profile, InstallState state, VersionRef to, HostSeen? old, CancellationToken ct = default)
+    async Task<SwitchOutcome> SwitchAsync(string profile, InstallState state, VersionRef to, HostSeen? old, List<Task> late, CancellationToken ct)
     {
         // A release on trial, or (to is current) a host being put on the version the record already names.
         var trial = to != state.Current;
@@ -82,7 +110,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
                 }
             }
             gone = time.GetTimestamp();
-            var start = await Unstopped(() => hosts.Start(profile, to)).ConfigureAwait(false);
+            var start = await Unstopped(() => hosts.Start(profile, to), late).ConfigureAwait(false);
             // A start that may still happen: nothing is started beside it. The next look sees what runs.
             if (!start.Returned) { return Said(SwitchResult.Unfinished, recorded, $"starting {to.Version} {NotBack}; nothing is started over it, and the next look sees what runs", null, forced, null); }
             started = start.Value;
@@ -135,7 +163,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             return Said(SwitchResult.Unfinished, recorded, $"{to.Version}'s host {why} and {NotEnded(failed.Item1)} (pid {started!.Pid}); the next look tries again", null, forced, proof);
         }
         // The version that worked comes back before anything is written: the host being away is what a person sees.
-        var returned = await Unstopped(() => hosts.Start(profile, back)).ConfigureAwait(false);
+        var returned = await Unstopped(() => hosts.Start(profile, back), late).ConfigureAwait(false);
         TimeSpan? down = gone is { } at ? time.GetElapsedTime(at) : null;
         var failedAt = time.GetUtcNow();
         var counted = write(recorded, recorded.WithFailedProof(to.Version, failedAt));
@@ -161,7 +189,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     // abandoned where it is: it is not cancelled (a blocked call hears nothing), its thread is the pool's until it
     // returns, and whatever it still does is seen by the next look, never acted on here. A call that throws, throws
     // here, as it did.
-    async Task<(bool Returned, T? Value)> Off<T>(Func<T> call, TimeSpan within, CancellationToken ct)
+    async Task<(bool Returned, T? Value)> Off<T>(Func<T> call, TimeSpan within, CancellationToken ct, List<Task>? late = null)
     {
         var done = new TaskCompletionSource<T>();
         Run(() =>
@@ -177,6 +205,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             if (first != done.Task)
             {
                 _ = done.Task.ContinueWith(late => _ = late.Exception, TaskScheduler.Default);
+                late?.Add(done.Task);
                 ct.ThrowIfCancellationRequested();
                 return (false, default);
             }
@@ -186,7 +215,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
 
     // Ending or starting a host is never cancelled part-way: once the old host is asked to go, a cancel would leave
     // no host running. Each call is still bounded by CallWithin.
-    Task<(bool Returned, T? Value)> Unstopped<T>(Func<T> call) => Off(call, CallWithin, CancellationToken.None);
+    Task<(bool Returned, T? Value)> Unstopped<T>(Func<T> call, List<Task>? late = null) => Off(call, CallWithin, CancellationToken.None, late);
 
     // Cancels what is still asked of a host, off the sequence: a cancellation callback that blocks holds nothing here.
     void Release(CancellationTokenSource asked) => Run(() =>
