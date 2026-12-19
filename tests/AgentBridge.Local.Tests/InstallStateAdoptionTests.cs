@@ -112,6 +112,24 @@ public sealed class InstallStateAdoptionTests : IDisposable
         Assert.Equal([Full(V1)], InstallStateFile.NamedFolders(root));
     }
 
+    [Fact]
+    public void More_folders_than_are_looked_at_never_costs_the_running_one_or_the_newest()
+    {
+        // 300 folders; the one a host runs from and the newest both come last by name.
+        for (var i = 1; i <= 298; i++) { Folder(Ref($"0.0.{i}", 'a')); }
+        var running = Ref("8.0.0", 'b');
+        var newest = Ref("9.0.0", 'c');
+        Folder(running);
+        Folder(newest);
+        var adopted = InstallStateFile.Adopt(root, running.Folder, out var why);
+        Assert.Equal(new InstallState(running, Ref("0.0.298", 'a'), newest), adopted);
+        Assert.Equal("more than 256 version folders; the 44 oldest are ignored", why);
+        // With no host seen the newest is current; and a host on a folder older than every one kept is still found.
+        Assert.Equal(new InstallState(newest, running), InstallStateFile.Adopt(root));
+        Assert.Equal(Ref("0.0.1", 'a'), InstallStateFile.Adopt(root, Ref("0.0.1", 'a').Folder)!.Current);
+        Assert.Equal([Full(newest), Full(running)], InstallStateFile.NamedFolders(root));
+    }
+
     // A junction where a link cannot be made without rights (Windows without developer mode).
     static void Link(string link, string target)
     {

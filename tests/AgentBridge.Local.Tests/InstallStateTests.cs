@@ -201,9 +201,53 @@ public sealed class InstallStateTests : IDisposable
     [InlineData("0.2.0", "0.10.0", -1)]
     [InlineData("0.1.5", "0.1.5-beta.1", 1)]
     [InlineData("0.1.5-alpha", "0.1.5-beta", -1)]
+    // SemVer 2.0.0, section 11: numbers by value, a number below a word, the longer list above its own beginning.
+    [InlineData("0.1.5-beta.10", "0.1.5-beta.9", 1)]
+    [InlineData("0.1.5-beta.2", "0.1.5-beta.11", -1)]
+    [InlineData("0.1.5-9", "0.1.5-alpha", -1)]
+    [InlineData("0.1.5-alpha.1", "0.1.5-alpha", 1)]
+    [InlineData("0.1.5-alpha.beta", "0.1.5-alpha.1", 1)]
+    [InlineData("0.1.5-rc.1", "0.1.5-beta.11", 1)]
+    [InlineData("0.1.5-x-y", "0.1.5-x", 1)]
+    // The product's own strings: a build number, and the commit after '+' in ProductVersion, which orders nothing.
+    [InlineData("0.1.15455+0123abc", "0.1.15455", 0)]
+    [InlineData("0.1.15456+0123abc", "0.1.15455+ffff", 1)]
+    // No number is too large to have a place.
+    [InlineData("0.1.99999999999999999999999999", "0.1.15455", 1)]
+    [InlineData("0.99999999999999999999999999.0", "0.99999999999999999999999998.7", 1)]
+    [InlineData("1.0.0", "0.99999999999999999999999999.0", 1)]
     public void Releases_are_ordered_by_number_and_a_release_is_above_its_pre_releases(string a, string b, int order)
     {
-        Assert.Equal(order, VersionRef.Order(a, b));
-        Assert.Equal(-order, VersionRef.Order(b, a));
+        Assert.Equal((int?)order, VersionRef.Order(a, b));
+        Assert.Equal((int?)-order, VersionRef.Order(b, a));
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("1.2")]
+    [InlineData("1.2.3.4")]
+    [InlineData("v1.2.3")]
+    [InlineData("01.2.3")]
+    [InlineData("1.2.3-")]
+    [InlineData("1.2.3-beta..1")]
+    [InlineData("1.2.3-01")]
+    [InlineData("1.2.x")]
+    [InlineData("1.2.3 ")]
+    [InlineData("1.2.3+")]
+    public void What_is_not_a_version_has_no_place_in_the_order_and_is_never_named(string version)
+    {
+        Assert.Null(VersionRef.Order(version, "0.0.1"));
+        Assert.Null(VersionRef.Order("0.0.1", version));
+        Assert.Null(VersionRef.Order(null, "0.0.1"));
+        var sha = new string('a', 64);
+        var reference = new VersionRef(version, $"slots/{version}-{sha}", sha);
+        Assert.False(reference.Valid);
+        Assert.Contains("version", reference.Invalid);
+        Assert.Null(VersionRef.FromFolderName($"{version}-{sha}"));
+        var (written, why) = InstallStateFile.Write(root, null, new(reference));
+        Assert.Null(written);
+        Assert.Contains(reference.Invalid!, why);
+        // Build metadata orders, and names nothing: a folder is named by the release alone.
+        Assert.False(new VersionRef("0.1.1+abc", $"slots/0.1.1+abc-{sha}", sha).Valid);
     }
 }
