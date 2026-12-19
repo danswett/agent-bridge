@@ -201,6 +201,11 @@
                                 Visibility="{x:Bind local:Ui.Show(ViewModel.ShowHeadless), Mode=OneWay}"
                                 IsChecked="{x:Bind ViewModel.Headless, Mode=TwoWay}" />
                             <CheckBox
+                                Content="Plan mode (Codex plans before it acts)"
+                                AutomationProperties.AutomationId="LaunchPlan"
+                                Visibility="{x:Bind local:Ui.Show(ViewModel.ShowPlan), Mode=OneWay}"
+                                IsChecked="{x:Bind ViewModel.Plan, Mode=TwoWay}" />
+                            <CheckBox
                                 Content="May start agents (the session can start more sessions)"
                                 AutomationProperties.AutomationId="LaunchMayStartAgents"
                                 Visibility="{x:Bind local:Ui.Show(ViewModel.ShowMayStartAgents), Mode=OneWay}"
