@@ -887,9 +887,10 @@ be addressed to it:
 
 The host takes it only from the keeper registered for that request, identified by the pipe exactly as for `keeper.register`, whose launch
 named that session and whose session is still inbox-owned. The reply is `{ "result": "recorded" }` or `{ "result": "refused", "reason",
-"message" }`. Reasons: `unavailable` (the headless path is not composed), `bad-argument` (exactly those five fields: UUIDs for request,
-question and epoch, a turn of 1 to 128 characters), `keeper-not-spawned` and `wrong-keeper`. The host keeps the latest report per session and
-question in memory only (at most 1024, the oldest evicted first; a report again replaces it) and never hears a question close. A failed
+"message" }`. Reasons: `unavailable` (the headless path is not composed), `bad-argument` (exactly those five fields, or those five and one of `asked` or
+`closed` below: UUIDs for request, question and epoch, a turn of 1 to 128 characters), `keeper-not-spawned` and `wrong-keeper`. The host keeps the latest report per session and
+question in memory only (at most 1024, the oldest evicted first; a report again replaces it), with what it asks when the report says so, until a
+close for that epoch and turn clears the content (the entry is kept, marked closed). A failed
 report is tried again each second while the question is open, and a keeper that names its session again on a new connection (a host restart)
 reports every question still open there. `session.answer` to an inbox-owned session reads the report: it appends one Answer fenced on the
 reported epoch and turn and wakes the keeper ([inbox-contract.md](inbox-contract.md), Copilot ACP adapter), and a form not reported is busy
@@ -897,8 +898,9 @@ reported epoch and turn and wakes the keeper ([inbox-contract.md](inbox-contract
 form closing on the runtime is still appended, since the entry outlives the form, and the keeper's fence settles it `stale:question`. Windows
 only.
 
-**What a question asks: the keeper's sending side only.** The host's side (saying it takes this, accepting the member, showing the question)
-is not in this slice: the host above refuses a sixth member `bad-argument`, and never says it takes one. A keeper whose adapter can say what
+**What a question asks.** The host says it takes this: its `keeper.session` ack is `{ "result": "committed", "questionContent": true }`.
+It accepts `asked` only in exactly the shape below (no other member, no null, every cap the keeper keeps, and `AskedQuestion.Invalid()`
+null), keeps it with the report, and refuses anything else `bad-argument` and keeps nothing. Showing it on the session is a later slice. A keeper whose adapter can say what
 its questions ask (`IQuestionSource`, [inbox-contract.md](inbox-contract.md) §6) reads the `keeper.session` ack of each connection it names
 its session on. Only an ack carrying `"questionContent": true` (JSON true; absent, false or any other kind is a host that does not take it)
 makes the keeper add one optional member to the reports it sends on that connection, until it names its session again:
@@ -916,7 +918,7 @@ fit, with one log line naming the question and the reason and nothing of the con
 sends exactly the five members. A refusal of a report with `asked`, `bad-argument` included, is logged and not retried: the keeper never
 sends the question again without its content, because a version difference is told by the ack, not guessed from a refusal.
 
-**Closes: the keeper's sending side only.** On a connection whose ack said `"questionContent": true`, and on no other, the keeper also tells
+**Closes.** On a connection whose ack said `"questionContent": true`, and on no other, the keeper also tells
 the host when a question closes or resolves on the runtime, with the five members as it reported them and one flag, never with `asked`:
 
 ```json
@@ -928,7 +930,8 @@ closes while its open is still being tried is sent nothing, and if an open alrea
 it. A failed close is tried again each second while that connection is the one the session is named on; a refusal is logged and not retried.
 The keeper cannot tell a reconnect to the same host from one to another host process, so once its session is named on another connection
 nothing is taken as recorded until that connection records the replayed open: a close not yet answered, and the close of a question that
-closed while disconnected, are dropped, not sent to a host that may never have had the open.
+closed while disconnected, are dropped, not sent to a host that may never have had the open. The host takes `closed` only as JSON true
+and never with `asked`; a close whose epoch and turn are not the kept report's changes nothing.
 
 ### `inbox.register` (#6156)
 

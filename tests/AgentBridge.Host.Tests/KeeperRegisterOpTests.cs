@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
 using AgentBridge.Local;
@@ -99,6 +100,70 @@ public sealed class KeeperRegisterOpTests : IDisposable
 
         Assert.Equal("recorded", Of(new KeeperQuestionOp(() => launch, questions, _ => Keeper).Handle(new Chan(), Asked()), "result"));
         Assert.Equal(new KeeperQuestions.Asked(epoch, "acp-turn-1"), questions.Find(Session, question));
+    }
+
+    // R5 (P6b1): the host says it takes what a question asks; the keeper's own `asked` (KeeperQuestionReports.Wire) is kept whole, and its
+    // close drops it while the entry stays (an answer crossing the close is still settled stale by the keeper). Only the reported open closes.
+    static readonly AskedQuestion Approval = new("toolu_01", AskedKind.Approval, "Bash wants to run a command",
+        [new(AskedQuestion.Decision, null, null, AskedType.Choice, [new(AskedQuestion.Allow), new(AskedQuestion.Deny, "and say why")])], "git push --force origin main");
+
+    [Fact]
+    public async Task A_host_that_takes_content_keeps_what_the_keeper_says_a_question_asks_until_its_close()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        var ack = JsonSerializer.SerializeToElement(new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(new Chan(), Named(request)));
+        Assert.True(KeeperQuestionReports.TakesContent(ack));
+        var (question, epoch, questions) = (Guid.NewGuid(), Guid.NewGuid(), new KeeperQuestions());
+        var op = new KeeperQuestionOp(() => launch, questions, _ => Keeper);
+        object Report(string turn, object extra) => op.Handle(new Chan(), JsonSerializer.SerializeToElement(new Dictionary<string, object>
+        { ["request"] = request.ToString("D"), ["session"] = Session, ["question"] = question.ToString("D"), ["epoch"] = epoch.ToString("D"), ["turn"] = turn,
+          [extra is JsonElement ? "asked" : "closed"] = extra }));
+
+        Assert.Equal("recorded", Of(Report("t1", KeeperQuestionReports.Wire(Approval)), "result"));
+        var kept = questions.Find(Session, question)!;
+        Assert.Equal((epoch, "t1", false), (kept.Epoch, kept.Turn, kept.Closed));
+        Assert.Equal(KeeperQuestionReports.Wire(Approval).GetRawText(), KeeperQuestionReports.Wire(kept.Content!).GetRawText());
+
+        Assert.Equal("recorded", Of(Report("another-turn", true), "result"));
+        Assert.NotNull(questions.Find(Session, question)!.Content);
+        Assert.Equal("recorded", Of(Report("t1", true), "result"));
+        Assert.Equal(new KeeperQuestions.Asked(epoch, "t1", null, true), questions.Find(Session, question));
+    }
+
+    // Anything but exactly the keeper's shape is refused whole, never kept in part: a question that cannot be shown whole is not shown.
+    [Theory]
+    [InlineData("""{"closed":false}""")]
+    [InlineData("""{"closed":true,"asked":{}}""")]
+    [InlineData("""{"asked":null}""")]
+    [InlineData("""{"asked":{"nativeId":"x","kind":"approval","message":"m","fields":[{"name":"decision","type":"choice","options":[{"value":"Allow"},{"value":"Deny"}],"allowOther":false}]}}""")]
+    [InlineData("""{"asked":{"nativeId":"x","kind":"form","message":"m","fields":[{"name":"q","title":null,"type":"text","options":[],"allowOther":false}]}}""")]
+    [InlineData("""{"asked":{"nativeId":"x","kind":"form","message":"m","fields":[{"name":"q","type":"text","options":[{"value":"a"}],"allowOther":false}]}}""")]
+    [InlineData("""{"asked":{"nativeId":"x","kind":"form","message":"m","fields":[{"name":"q","type":"text","options":[],"allowOther":false}],"more":1}}""")]
+    [InlineData("""{"asked":{"nativeId":"x","kind":"form","message":"m","fields":[]}}""")]
+    [InlineData("""{"asked":{"nativeId":"x\u0007","kind":"form","message":"m","fields":[{"name":"q","type":"text","options":[],"allowOther":false}]}}""")]
+    [InlineData("big-message")]
+    [InlineData("big-input")]
+    public async Task A_report_whose_content_is_not_exactly_the_keepers_shape_is_refused_and_nothing_is_kept(string extra)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(new Chan(), Named(request));
+        var (question, questions) = (Guid.NewGuid(), new KeeperQuestions());
+        var body = JsonSerializer.SerializeToNode(new { request = request.ToString("D"), session = Session, question = question.ToString("D"), epoch = Guid.NewGuid().ToString("D"), turn = "t" })!.AsObject();
+        var added = extra switch
+        {
+            "big-message" => JsonSerializer.SerializeToNode(new { asked = KeeperQuestionReports.Wire(Approval with { Message = new string('m', KeeperQuestionReports.MaxMessage + 1) }) }),
+            "big-input" => JsonSerializer.SerializeToNode(new { asked = KeeperQuestionReports.Wire(Approval with { Input = new string('i', KeeperQuestionReports.MaxInput + 1) }) }),
+            _ => System.Text.Json.Nodes.JsonNode.Parse(extra),
+        };
+        foreach (var (name, value) in added!.AsObject().ToList()) { body[name] = value?.DeepClone(); }
+
+        var reply = new KeeperQuestionOp(() => launch, questions, _ => Keeper).Handle(new Chan(), JsonSerializer.SerializeToElement(body));
+        Assert.Equal(("refused", "bad-argument"), (Of(reply, "result"), Of(reply, "reason")));
+        Assert.Null(questions.Find(Session, question));
     }
 
     [Fact]

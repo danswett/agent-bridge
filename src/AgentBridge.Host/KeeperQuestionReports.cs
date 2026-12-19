@@ -198,7 +198,7 @@ internal sealed class KeeperQuestionReports(Guid request, Func<string?> session,
         : asked.Fields.Any(f => f.Options.Count > MaxOptions) ? "asked:over-16-options"
         : !Enum.IsDefined(asked.Kind) || asked.Fields.Any(f => !Enum.IsDefined(f.Type)) ? "asked:unknown-kind-or-type" : null;
 
-    static JsonElement Wire(AskedQuestion asked)
+    internal static JsonElement Wire(AskedQuestion asked)
     {
         var buffer = new ArrayBufferWriter<byte>();
         using (var w = new Utf8JsonWriter(buffer))

@@ -43,7 +43,8 @@ public sealed class KeeperSessionOp(Func<bool> enabled, Func<HeadlessLaunch?> la
         }
         // L3c-2: the launch waiting for this keeper learns its session (HeadlessLauncher), after the session is inbox-owned.
         committed?.Invoke(request, session);
-        return new { result = "committed" };
+        // R5: this host takes what a question asks, and its close, on keeper.question (KeeperQuestionOp).
+        return new { result = "committed", questionContent = true };
     }
 
     static object Refused(string reason, string message) => new { result = "refused", reason, message };
