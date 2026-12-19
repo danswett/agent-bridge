@@ -92,7 +92,7 @@ CHANGES for the owner's approval (none is approved by the relayed "Finish it"):
   keyed to those, never to the marker alone, and not to the bootstrap ledger (`stable-entry.json`)
   alone, because with no pointer the root aliases resolve `current\`, which is then what runs
   (#7820). Implemented by `SlotLayout.RefusesNativeApply` (AgentBridge.Local, which also
-  holds the setting's one reader) in both of `HostUpdates`' apply paths.
+  holds the setting's one reader). Its callers were both of `HostUpdates`' apply paths, removed with the Home Assistant update path (#8411).
 - **C6** the activation setting itself.
 - **Turning it off** (#7820) is `HostManager.DeactivateSlotsAsync`, behind the same person-only
   guard as turning it on, and refused while an update transaction is recorded or unreadable. It
@@ -338,7 +338,7 @@ The adapter accepts an explicit managed-apply operation, records the pointer
 rather than a fictional native process, and retains one fresh verified snapshot
 through version confirmation and respawn. The default production factory still
 uses native apply. `SlotVelopackLocator` is wired only in the host, and only for a host running from a slot
-(`HostUpdates.RunsFromSlot`); the app does not use it yet. It preserves the
+(`HostUpdates.RunsFromSlot`, removed with the host's own updater, #8411); the app did not use it then. It preserves the
 legacy installation's package/channel identity but reports the running immutable
 slot's own version/content, never the latest pointer's version. D3c must wire both
 with non-stopping caller behavior and the single publication point.
