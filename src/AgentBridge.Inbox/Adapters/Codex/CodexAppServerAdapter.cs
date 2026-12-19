@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Inbox.Contract;
+using AgentBridge.Inbox.Keeper;
 using static AgentBridge.Inbox.Contract.ReceiptState;
 
 namespace AgentBridge.Inbox.Adapters.Codex;
@@ -13,8 +14,12 @@ namespace AgentBridge.Inbox.Adapters.Codex;
 // request_user_input reaches a client however the model called it (seen live Dec 16: a TUI session wrote the call to its rollout
 // only as code-mode JavaScript), is an open question bound to its turn, with its questions and options as data. It is shown, not
 // yet answered: Answer stays unsupported until the next slice, and the request stays unanswered as an approval's does.
-public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity) : IInboxAdapter
+// #8493: a turn whose turn/completed is lost would stay open for ever; one with no runtime activity faults turn-silent (TurnSettle), report-only.
+public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string version = "1", int capacity = CodexAppServerAdapter.Capacity,
+    Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter
 {
+    readonly Func<TimeSpan, CancellationToken, Task> after = wait ?? Task.Delay;
+    public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
@@ -32,7 +37,17 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
     }
-    sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End);
+    // Done: cancelled at its end. Since: when it was answered. Quiet: how long it has gone without runtime activity (an item/* notification
+    // for it), summed over the silent checks (Checked: when the last ran). Silent: it faulted turn-silent, until its next activity.
+    // Running: its items started and not yet completed (a long command streams nothing meanwhile).
+    sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End)
+    {
+        public readonly CancellationTokenSource Done = new();
+        public readonly HashSet<string> Running = [];
+        public DateTimeOffset Since, Checked;
+        public TimeSpan Quiet;
+        public bool Silent;
+    }
     // An open item/tool/requestUserInput: the server's request id as written (to answer it by, next slice), its turn, and what it asks.
     sealed record Asked(JsonElement NativeId, string Turn, CodexQuestion Question);
     readonly Dictionary<Guid, Asked> questions = [];
@@ -62,6 +77,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         var n = await negotiation.WaitAsync(ct);
         lock (gate) { return n with { Snapshot = new(current?.Id, new HashSet<Guid>(questions.Keys)) }; }
     }
+    // The turn as a keeper reports it to its host, with its turn-silent fault when raised. Codex has no urgent class: none are urgent.
+    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, t.Since, held.Count, 0, RuntimeEpoch, t.Silent ? TurnSettle.TurnSilent : null) : null; } } }
     // What an open question asks a person. Null once it is closed.
     public CodexQuestion? Question(Guid questionId) { lock (gate) { return questions.GetValueOrDefault(questionId)?.Question; } }
     // Bound to this thread and to the turn the request names; its identity includes both and the request id, so an id the server uses
@@ -166,16 +183,37 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             op.Admission.TrySetResult(new(Outcome.Unknown, Reason: "outcome-unknown:" + e.GetType().Name)); return;
         }
         string? endedEarly;
+        var turn = new Turn(id, op, new(TaskCreationOptions.RunContinuationsAsynchronously));
         lock (gate)
         {
             var seen = earlyContent.Contains(id);
-            (current, writing, op.Now.Turn, op.Now.State) = (new(id, op, new(TaskCreationOptions.RunContinuationsAsynchronously)), null, id, seen ? RuntimeIngested : ProviderAdmitted);
+            turn.Since = turn.Checked = Clock();
+            (current, writing, op.Now.Turn, op.Now.State) = (turn, null, id, seen ? RuntimeIngested : ProviderAdmitted);
             Emit("turn-start", op, ProviderAdmitted); if (seen) { Emit("ingested", op, RuntimeIngested); }
             CloseQuestions(id, others: true);
             endedEarly = earlyEnd.GetValueOrDefault(id);
         }
         op.Admission.TrySetResult(new(Outcome.Admitted, id, State: ProviderAdmitted));
-        if (endedEarly is not null) { End(id, endedEarly); }
+        if (endedEarly is not null) { End(id, endedEarly); } else { _ = SilentAsync(turn); }
+    }
+    // Under gate: runtime activity for our turn; it clears the turn's silence.
+    void Heard(Turn turn) { turn.Quiet = TimeSpan.Zero; if (turn.Silent) { turn.Silent = false; Emit("turn-heard", turn.Op, null); } }
+    // The silent bound (TurnSettle): logged as a fault event and carried in TurnReport; nothing is ended or sent. A turn waiting on a person
+    // (its question open) or on an item still running is not silent.
+    async Task SilentAsync(Turn turn)
+    {
+        while (true)
+        {
+            try { await after(TurnSettle.SilentCheck, turn.Done.Token); } catch (OperationCanceledException) { return; }
+            lock (gate)
+            {
+                if (current != turn || lost) { return; }
+                var now = Clock();
+                (turn.Quiet, turn.Checked) = (turn.Quiet + TurnSettle.Step(turn.Checked, now), now);
+                if (turn.Running.Count > 0 || questions.Values.Any(q => q.Turn == turn.Id)) { turn.Quiet = TimeSpan.Zero; }
+                if (!turn.Silent && TurnSettle.Silent(turn.Quiet, held.Count)) { turn.Silent = true; Emit("fault:" + TurnSettle.TurnSilent, turn.Op, null); }
+            }
+        }
     }
     void End(string id, string status)
     {
@@ -184,6 +222,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         {
             if (current?.Id != id) { return; }
             (t, current) = (current, null);
+            t.Done.Cancel();
             // Only "completed" proves the input processed; an interrupted or failed turn still started from it. Either settles the
             // outcome, even if the stream closed after turn/completed was read.
             t.Op.Now = t.Op.Now with { State = status == "completed" ? Processed : RuntimeIngested, Settled = true, Reconciling = false };
@@ -261,7 +300,17 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             else { return; }
             if (turnId is null) { return; }
             if (writing is not null) { if (status is not null) { earlyEnd[turnId] = status; } else { earlyContent.Add(turnId); } return; }
-            if (status is null) { if (current is { Op.Now.State: < RuntimeIngested } t && t.Id == turnId) { t.Op.Now.State = RuntimeIngested; Emit("ingested", t.Op, RuntimeIngested); } return; }
+            if (status is null)
+            {
+                if (current is not { } t || t.Id != turnId) { return; }
+                Heard(t);
+                if (Text(Prop(p, "item"), "id") is { } item)
+                {
+                    if (method == "item/completed") { t.Running.Remove(item); } else if (method == "item/started" && t.Running.Count < capacity) { t.Running.Add(item); }
+                }
+                if (t.Op.Now.State < RuntimeIngested) { t.Op.Now.State = RuntimeIngested; Emit("ingested", t.Op, RuntimeIngested); }
+                return;
+            }
         }
         End(turnId, status);
     }
@@ -278,6 +327,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             CloseQuestions(null);
         }
         // No turn end will come: a cancel waiting on it settles cancel-unknown. `current` stays set, so nothing dispatches after it.
+        open?.Done.Cancel();
         open?.End.TrySetResult(null);
         foreach (var op in dropped) { Withdraw(op, "codex:transport-closed"); }
     }

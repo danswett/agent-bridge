@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
+using AgentBridge.Inbox.Adapters;
 using AgentBridge.Inbox.Adapters.Codex;
 using AgentBridge.Inbox.Adapters.Copilot;
 using AgentBridge.Inbox.Contract;
@@ -36,6 +37,8 @@ public sealed class CodexAppServerAdapterTests
         public void Say(string json) => toClient.Writer.TryWrite(json);
         public void Reply(JsonElement request, string result) => Say($$"""{"id":{{request.GetProperty("id").GetInt64()}},"result":""" + result + "}");
         public void Item(string turn, string thread = "thr_1") => Say("""{"method":"item/started","params":{"threadId":"THREAD","turnId":"TURN","item":{"type":"userMessage","id":"i1"}}}""".Replace("THREAD", thread).Replace("TURN", turn));
+        public void Delta(string turn) => Say("""{"method":"item/agentMessage/delta","params":{"threadId":"thr_1","turnId":"TURN","itemId":"i2","delta":"hi"}}""".Replace("TURN", turn));
+        public void ItemDone(string turn) => Say("""{"method":"item/completed","params":{"threadId":"thr_1","turnId":"TURN","item":{"type":"userMessage","id":"i1"}}}""".Replace("TURN", turn));
         public void Completed(string turn, string status, string thread = "thr_1") => Say("""{"method":"turn/completed","params":{"threadId":"THREAD","turn":{"id":"TURN","status":"STATUS"}}}""".Replace("THREAD", thread).Replace("TURN", turn).Replace("STATUS", status));
         public void Close() => toClient.Writer.Complete();
     }
@@ -180,5 +183,84 @@ public sealed class CodexAppServerAdapterTests
         Assert.Equal((Outcome.Refused, true, "codex:transport-closed"), await working.WaitAsync(TimeSpan.FromSeconds(5)) is var h ? (h.Outcome, h.ProvenNoEffect, h.Reason) : default);
         Assert.Equal((Outcome.Refused, "codex:transport-closed"), await adapter.SendAsync(Env("late"), default) is var l ? (l.Outcome, l.Reason) : default);
         Assert.Equal<string>(["negotiated", "unknown", "unknown"], await Events(3));
+    }
+
+    // #8493: a turn whose turn/completed is lost faults turn-silent (TurnSettle) in its report and its events; report-only, the turn stays open.
+    sealed class Clock
+    {
+        readonly List<(TimeSpan Delay, TaskCompletionSource Done)> waits = [];
+        public Task Wait(TimeSpan delay, CancellationToken ct)
+        {
+            var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            ct.Register(() => done.TrySetCanceled(ct));
+            lock (waits) { waits.Add((delay, done)); }
+            return done.Task;
+        }
+        public async Task<TaskCompletionSource> Pending(TimeSpan delay)
+        {
+            for (var until = DateTime.UtcNow + TimeSpan.FromSeconds(5); DateTime.UtcNow < until; await Task.Delay(5))
+            {
+                lock (waits) { if (waits.FirstOrDefault(w => w.Delay == delay && !w.Done.Task.IsCompleted) is { Done: { } done }) { return done; } }
+            }
+            throw new TimeoutException($"no {delay} wait");
+        }
+    }
+    readonly Clock clock = new();
+    DateTimeOffset now = DateTimeOffset.UnixEpoch;
+    async Task Silenced()
+    {
+        adapter = new(new CodexClient(server), @"C:\work", wait: clock.Wait) { Clock = () => now };
+        await Ready();
+        var admission = adapter.SendAsync(Env("first"), default);
+        server.Reply(await Started("first"), """{"turn":{"id":"turn_1","status":"inProgress"}}""");
+        await admission.WaitAsync(TimeSpan.FromSeconds(5));
+        await clock.Pending(TurnSettle.SilentCheck);
+    }
+    async Task Check(TimeSpan by) { now += by; (await clock.Pending(TurnSettle.SilentCheck)).SetResult(); await clock.Pending(TurnSettle.SilentCheck); }
+    async Task Quiet(TimeSpan span) { for (var left = span; left > TimeSpan.Zero; left -= TurnSettle.SilentCheck) { await Check(left < TurnSettle.SilentCheck ? left : TurnSettle.SilentCheck); } }
+    string? Silent() => adapter.TurnReport?.Fault;
+
+    [Fact]
+    public async Task A_turn_whose_completion_is_lost_faults_turn_silent_stays_open_and_its_next_activity_clears_it()
+    {
+        await Silenced();
+        await Quiet(TurnSettle.SilentAfter - TimeSpan.FromSeconds(1));
+        Assert.Null(Silent()); // nothing held: SilentAfter applies
+        await Check(TimeSpan.FromSeconds(1));
+        Assert.Equal(("turn_1", "turn-silent"), adapter.TurnReport is { } t ? (t.Turn, t.Fault) : default);
+        Assert.Equal("turn_1", (await adapter.NegotiateAsync(default)).Snapshot.TurnId); // nothing ended or settled
+        var held = adapter.SendAsync(Env("second"), default);
+        Assert.True(await server.Silent() && !held.IsCompleted); // nothing sent
+        server.Delta("turn_1");
+        Assert.Equal<string>(["negotiated", "turn-start", "fault:turn-silent", "turn-heard", "ingested"], await Events(5));
+        Assert.Null(Silent());
+        await Quiet(TurnSettle.SilentHeld - TimeSpan.FromSeconds(1));
+        Assert.Null(Silent());
+        await Check(TimeSpan.FromSeconds(1)); // a prompt held: SilentHeld applies
+        Assert.Equal("turn-silent", Silent());
+        server.Completed("turn_1", "completed");
+        await Started("second");
+        Assert.Null(adapter.TurnReport);
+    }
+
+    // A long command streams nothing while it runs: an item started and not completed keeps the turn from silence; a clock jump adds at most SilentGap.
+    [Fact]
+    public async Task A_running_item_is_not_silence_and_a_clock_jump_counts_at_most_one_gap()
+    {
+        await Silenced();
+        await Check(TimeSpan.FromHours(8));
+        await Check(-TimeSpan.FromHours(1));
+        Assert.Null(Silent());
+        await Quiet(TurnSettle.SilentAfter - TurnSettle.SilentGap - TimeSpan.FromSeconds(1));
+        Assert.Null(Silent());
+        await Check(TimeSpan.FromSeconds(1));
+        Assert.Equal("turn-silent", Silent());
+        server.Item("turn_1");
+        Assert.Equal<string>(["fault:turn-silent", "turn-heard", "ingested"], (await Events(5))[^3..]);
+        await Quiet(TurnSettle.SilentAfter * 2);
+        Assert.Null(Silent());
+        server.ItemDone("turn_1"); // no event says when it is read: check until silent, within a few checks of the bound
+        for (var i = 0; i < TurnSettle.SilentAfter / TurnSettle.SilentCheck + 10 && Silent() is null; i++) { await Check(TurnSettle.SilentCheck); }
+        Assert.Equal("turn-silent", Silent());
     }
 }
