@@ -292,6 +292,31 @@ Check 'an update lab stage records its phase, ends cleanly on failure and skips 
     finally { Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+Check 'the update lab runs a second time only when the first attempt left no pass and no fail' {
+    $out = Join-Path ([IO.Path]::GetTempPath()) "update-lab-test-$([guid]::NewGuid().ToString('N'))"
+    $first = Join-Path $out 'first'
+    $null = New-Item -ItemType Directory $first
+    $was = $env:GITHUB_OUTPUT
+    try {
+        $env:GITHUB_OUTPUT = Join-Path $out 'output.txt'
+        # What the first attempt left, the attempt asking, and whether it runs.
+        foreach ($case in @(
+                @($null, 1, 'true'), @('{"verdict":"pass"}', 1, 'true'), @('{"verdict":"pass"}', 2, 'false'), @('{"verdict":"fail"}', 2, 'false'),
+                @('{"verdict":"invalid"}', 2, 'true'), @($null, 2, 'true'), @('{', 2, 'true'), @('{"other":1}', 2, 'true'), @('{"verdict":"Pass"}', 2, 'true'),
+                @('{"verdict":["pass"]}', 2, 'true'), @('{"verdict":"pass\n::error::x"}', 2, 'true'))) {
+            Remove-Item (Join-Path $first 'result.json'), $env:GITHUB_OUTPUT -ErrorAction SilentlyContinue
+            if ($null -ne $case[0]) { Set-Content (Join-Path $first 'result.json') $case[0] }
+            $said = pwsh -NoProfile -File (Join-Path $PSScriptRoot 'update-lab.ps1') -Stage decide -Arch x64 -Out (Join-Path $out 'lab') -Attempt $case[1] -First $first 6>&1 | Out-String
+            Assert ($LASTEXITCODE -eq 0) 'the decision must end cleanly whatever the first attempt left'
+            Assert ((Get-Content $env:GITHUB_OUTPUT -Raw).Trim() -eq "go=$($case[2])") "attempt $($case[1]) after '$($case[0])' did not say go=$($case[2])"
+            Assert ($said -notmatch '(?m)^::') 'what the first attempt left reached the job log as a workflow command'
+        }
+        pwsh -NoProfile -File (Join-Path $PSScriptRoot 'update-lab.ps1') -Stage decide -Arch x64 -Out (Join-Path $out 'lab') -Attempt 3 *> $null
+        Assert ($LASTEXITCODE -ne 0) 'a third attempt was accepted'
+    }
+    finally { $env:GITHUB_OUTPUT = $was; Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 Check 'the update lab harness reads a version from the running process''s own folder, and never from one older than the offer' {
     $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'update-lab.ps1'), [ref]$null, [ref]$null)
     foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-LabProcess', 'Read-LabVersion', 'Wait-Lab' }, $false)) {

@@ -16,7 +16,9 @@ public sealed class UpdateLabWorkflowTests
         return (YamlMappingNode)stream.Documents[0].RootNode;
     }
 
-    static YamlMappingNode Job => (YamlMappingNode)Assert.Single(((YamlMappingNode)Workflow()["jobs"]).Children, j => j.Key.ToString() == "lab").Value;
+    static YamlMappingNode Named(string job) => (YamlMappingNode)Assert.Single(((YamlMappingNode)Workflow()["jobs"]).Children, j => j.Key.ToString() == job).Value;
+    static YamlMappingNode Job => Named("lab");
+    const string Go = "steps.decide.outputs.go == 'true'";
     static readonly YamlMappingNode[] Steps = ((YamlSequenceNode)Job["steps"]).Children.Cast<YamlMappingNode>().ToArray();
     static string Run(YamlMappingNode step) => step.Children.TryGetValue("run", out var run) ? run.ToString() : "";
     static YamlMappingNode Stage(string stage) => Assert.Single(Steps, s => Run(s).Contains($"update-lab.ps1 -Stage {stage} ", StringComparison.Ordinal));
@@ -25,6 +27,9 @@ public sealed class UpdateLabWorkflowTests
     static bool Holds(Expr expression, string? variable) => expression switch
     {
         Expr.Or or => or.Arms.Any(arm => Holds(arm, variable)),
+        Expr.And and => and.Arms.All(arm => Holds(arm, variable)),
+        // The retry also runs after a first attempt whose job failed; a cancelled run is not judged here.
+        Expr.Not { Operand: Expr.Call { Name: "cancelled", Args.Length: 0 } } => true,
         Expr.Compare { Left: Expr.Path { Text: "vars.AB_UPDATE_LAB" }, Op: "==", Right: Expr.Literal { Value: string value } } =>
             string.Equals(variable ?? "", value, StringComparison.OrdinalIgnoreCase),
         _ => throw new InvalidOperationException($"the lab's condition reads more than its own variable: {expression}"),
@@ -38,12 +43,45 @@ public sealed class UpdateLabWorkflowTests
     [InlineData("true", false)]
     [InlineData("record", true)]
     [InlineData("gate", true)]
-    public void The_only_job_does_nothing_unless_the_repository_variable_says_record_or_gate(string? variable, bool runs)
+    public void Neither_job_does_anything_unless_the_repository_variable_says_record_or_gate(string? variable, bool runs)
     {
-        Assert.Equal(["lab"], ((YamlMappingNode)Workflow()["jobs"]).Children.Keys.Select(k => k.ToString()));
+        Assert.Equal(["lab", "retry"], ((YamlMappingNode)Workflow()["jobs"]).Children.Keys.Select(k => k.ToString()));
         Assert.Equal(runs, Holds(Expr.Parse(Job["if"].ToString()), variable));
-        Assert.Equal("${{ vars.AB_UPDATE_LAB }}", ((YamlMappingNode)Job["env"])["LAB_MODE"].ToString());
+        Assert.Equal("${{ !cancelled() && (vars.AB_UPDATE_LAB == 'record' || vars.AB_UPDATE_LAB == 'gate') }}", Named("retry")["if"].ToString());
+        Assert.Equal(runs, Holds(Expr.Parse(Named("retry")["if"].ToString()[3..^2]), variable));
+        Assert.All(new[] { Job, Named("retry") }, job => Assert.Equal("${{ vars.AB_UPDATE_LAB }}", ((YamlMappingNode)job["env"])["LAB_MODE"].ToString()));
         Assert.EndsWith(" -Mode $env:LAB_MODE", Run(Stage("run")), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void An_invalid_run_is_run_once_more_on_a_fresh_runner_with_the_same_steps_and_only_then()
+    {
+        var jobs = (YamlMappingNode)Workflow()["jobs"];
+        var (lab, retry) = ((YamlMappingNode)jobs["lab"], (YamlMappingNode)jobs["retry"]);
+        Assert.Equal("lab", retry["needs"].ToString());
+        Assert.Equal(("1", "2"), (((YamlMappingNode)lab["env"])["LAB_ATTEMPT"].ToString(), ((YamlMappingNode)retry["env"])["LAB_ATTEMPT"].ToString()));
+        // The same steps, runner, limits and rights: an alias of the first attempt's, not a copy that can drift.
+        foreach (var same in new[] { "steps", "strategy", "permissions" }) Assert.Same(lab[same], retry[same]);
+        foreach (var same in new[] { "runs-on", "timeout-minutes" }) Assert.Equal(lab[same].ToString(), retry[same].ToString());
+        Assert.Equal(["env", "if", "name", "needs", "permissions", "runs-on", "steps", "strategy", "timeout-minutes"], retry.Children.Keys.Select(k => k.ToString()).Order(StringComparer.Ordinal));
+
+        // Only the lab's own checkout and the first attempt's verdict come before the decision; everything after waits for it.
+        var decide = Array.IndexOf(Steps, Stage("decide"));
+        Assert.Equal(2, decide);
+        Assert.Equal("decide", Steps[decide]["id"].ToString());
+        Assert.EndsWith(" -Attempt $env:LAB_ATTEMPT -First \"$env:RUNNER_TEMP/update-lab-first\"", Run(Steps[decide]), StringComparison.Ordinal);
+        Assert.False(Steps[0].Children.ContainsKey("if") || Steps[decide].Children.ContainsKey("if"));
+        Assert.All(Steps[(decide + 1)..^1], step => Assert.Equal(Go, step["if"].ToString()));
+        Assert.Contains(" -Attempt $env:LAB_ATTEMPT ", Run(Stage("run")), StringComparison.Ordinal);
+
+        // The retry reads the first attempt's own artifact, and its absence is not an error: that attempt judged nothing.
+        var first = Steps[1];
+        Assert.Matches(@"\Aactions/download-artifact@[0-9a-f]{40}\z", first["uses"].ToString());
+        Assert.Equal(("env.LAB_ATTEMPT == '2'", "true"), (first["if"].ToString(), first["continue-on-error"].ToString()));
+        Assert.Equal(["name: update-lab-${{ matrix.arch }}-attempt1", "path: ${{ runner.temp }}/update-lab-first"], ((YamlMappingNode)first["with"]).Children.Select(p => $"{p.Key}: {p.Value}"));
+        // What the harness does with it: go on the first attempt, and on the second unless the first said pass or fail.
+        Assert.Contains("$go = $Attempt -eq 1 -or $verdict -cnotin 'pass', 'fail'\n", Harness, StringComparison.Ordinal);
+        Assert.Contains("--attempt $Attempt ", Harness, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -68,7 +106,7 @@ public sealed class UpdateLabWorkflowTests
         Assert.Equal(["contents: read"], ((YamlMappingNode)Job["permissions"]).Children.Select(p => $"{p.Key}: {p.Value}"));
         Assert.DoesNotMatch(@"secrets\.|environment:|id-token|actions/cache|:\s*write\b", Regex.Replace(Text, @"(?m)^\s*#.*$", ""));
         var uses = Steps.Where(s => s.Children.ContainsKey("uses")).Select(s => s["uses"].ToString()).ToArray();
-        Assert.All(uses, action => Assert.Matches(@"\Aactions/(checkout|setup-dotnet|upload-artifact)@[0-9a-f]{40}\z", action));
+        Assert.All(uses, action => Assert.Matches(@"\Aactions/(checkout|setup-dotnet|upload-artifact|download-artifact)@[0-9a-f]{40}\z", action));
         var checkouts = Steps.Where(s => s.Children.TryGetValue("uses", out var action) && action.ToString().StartsWith("actions/checkout@", StringComparison.Ordinal)).ToArray();
         Assert.Equal(2, checkouts.Length);
         Assert.All(checkouts, checkout => Assert.Equal("false", ((YamlMappingNode)checkout["with"])["persist-credentials"].ToString()));
@@ -109,7 +147,8 @@ public sealed class UpdateLabWorkflowTests
         Assert.All(Steps.Where(s => s.Children.ContainsKey("run")), step => Assert.Equal("pwsh", step["shell"].ToString()));
         var upload = Assert.Single(Steps, s => s.Children.TryGetValue("uses", out var action) && action.ToString().StartsWith("actions/upload-artifact@", StringComparison.Ordinal));
         Assert.Same(Steps[^1], upload);
-        Assert.Equal("always()", upload["if"].ToString());
+        Assert.Equal($"always() && {Go}", upload["if"].ToString());
+        Assert.Equal("update-lab-${{ matrix.arch }}-attempt${{ env.LAB_ATTEMPT }}", ((YamlMappingNode)upload["with"])["name"].ToString());
         Assert.Equal(["result.json", "run.json", "samples.jsonl"], ((YamlMappingNode)upload["with"])["path"].ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(path => { Assert.StartsWith("${{ runner.temp }}/update-lab/", path, StringComparison.Ordinal); return path[30..]; }));
     }
