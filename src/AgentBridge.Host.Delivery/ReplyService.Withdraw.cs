@@ -51,7 +51,8 @@ public sealed partial class ReplyService
             // #8527: once the box held someone else's words it is never pressed on again, whatever it shows later.
             if (revoked) { return ForeignDraft; }
             // #8527 review (r4987542642): a box showing every planned word still claims only what was provably written.
-            if (agent == AgentKind.Claude ? !box.BeginsExactly(agent, owned, typed) : !box.Holds(owned) && !box.Begins(owned)) { return ForeignDraft; }
+            // #8742 P1 (Q17): Codex too needs the exact written words; a respaced or longer box is a person's edit.
+            if (!box.BeginsExactly(agent, owned, typed)) { return ForeignDraft; }
             // Codex draws no rules round its box, so one that moved may have taken in rows above it: it is left alone.
             if (agent == AgentKind.Codex && was.Count > 0 && box.Rows[0].Row != was[0].Row) { return "composer-unverified"; }
             if (fence() is not null) { return "composer-unverified"; }

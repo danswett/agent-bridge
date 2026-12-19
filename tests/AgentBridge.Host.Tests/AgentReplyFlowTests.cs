@@ -1051,31 +1051,40 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
 
     // #8527 P1 (GPT review): a box that holds the handoff's words with its spacing changed (joined, doubled, or after a leading
     // space) is not the host's own typed text, whatever its letters: it is never pressed on, and the send is not offered again.
+    // #8742 P1 (Q17): Codex too, whose real Clear keys erase the whole box: a space put inside a word is a person's edit.
     [Theory]
-    [InlineData("joined")]
-    [InlineData("double")]
-    [InlineData("leading")]
-    public async Task A_stopped_lane_handoff_leaves_its_words_alone_once_their_spacing_differs(string change)
+    [InlineData(ClaudeId, "joined")]
+    [InlineData(ClaudeId, "double")]
+    [InlineData(ClaudeId, "leading")]
+    [InlineData(ClaudeId, "spaced")]
+    [InlineData(CodexId, "joined")]
+    [InlineData(CodexId, "double")]
+    [InlineData(CodexId, "leading")]
+    [InlineData(CodexId, "spaced")]
+    public async Task A_stopped_lane_handoff_leaves_its_words_alone_once_their_spacing_differs(string id, string change)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
-        console.Rows = ClaudeIdle();
+        List<string> Shows(string typed) => id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed.Length == 0 ? null : typed);
+        bool Clears(KeyPlan plan) => Typed(plan) == "\u0005\u0015" || plan.Sends.Any(s => s.Submit == SubmitKey.Clear);
+        console.Rows = Shows("");
         var frame = "journal envelope q12 harmless words " + new string('x', 110);
         string Changed(string typed) => change switch
         {
             "joined" => typed.Replace("journal envelope", "journalenvelope", StringComparison.Ordinal),
             "double" => typed.Replace("journal envelope", "journal  envelope", StringComparison.Ordinal),
+            "spaced" => typed.Replace("journal envelope", "journal enve lope", StringComparison.Ordinal),
             _ => " " + typed,
         };
         var typed = "";
-        console.OnInject = plan => { typed += Typed(plan); console.Rows = ClaudeIdle(Changed(typed)); };
-        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
+        console.OnInject = plan => { typed += Typed(plan); console.Rows = Shows(Changed(typed)); };
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = frame,
             RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
         Assert.Equal("foreign-draft", await result.ResumeHandoff!());
-        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.DoesNotContain(console.Plans, p => Clears(p.Plan));
     }
 
     // #8527 review: once a box held words that were not the handoff's, it is never pressed on again, even when a later look
@@ -1181,6 +1190,29 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
         Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+    }
+
+    // #8742 P1 (Q17): a Codex box is read back only within what its interrupted send wrote, as Claude's is: a person's matching
+    // characters past that count are not the host's, so the real Clear keys are never pressed; exactly that count comes out.
+    [Theory]
+    [InlineData(8, false)]
+    [InlineData(5, true)]
+    public async Task A_stopped_Codex_lane_handoff_takes_out_only_what_its_interrupted_send_wrote(int shown, bool cleared)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        bool Clears(KeyPlan plan) => plan.Sends is [{ Text: "", Submit: SubmitKey.Clear }];
+        console.OnInject = plan => console.Rows = Clears(plan) ? CodexIdle() : CodexIdle(frame[..shown]);
+        console.Result = plan => Clears(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal)
+            && l.Contains(cleared ? "withdraw cleared" : "withdraw foreign-draft", StringComparison.Ordinal));
+        Assert.Equal(cleared, console.Plans.Any(p => Clears(p.Plan)));
     }
 
     // #8527 review: an empty box after the host's press does not prove its press emptied it (a queued Enter, say, may have
