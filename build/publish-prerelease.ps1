@@ -230,8 +230,14 @@ if ($published) {
     Write-Plan "$tag is already published; nothing to upload"
     # A previous attempt may have published the app but failed to upload the site's manifest.
     # This signal is not 'published': a retry must not attest rebuilt packages as the old ones.
-    if (-not $DryRun -and $env:GITHUB_OUTPUT -and -not $omitted -and @($releases | Where-Object { -not $_.draft -and $_.prerelease -and $_.tag_name -ceq $tag }).Count -eq 1) {
+    # The manifest names every channel's installer: a version published without one (-Omit) stays off it,
+    # even when this re-run has the missing build (#8797).
+    $out = @($releases | Where-Object { -not $_.draft -and $_.prerelease -and $_.tag_name -ceq $tag })
+    $whole = $out.Count -eq 1 -and -not @($AppChannels.Values | Where-Object { @($out[0].feeds) -cnotcontains "releases.$($_.Channel).json" })
+    if (-not $DryRun -and $env:GITHUB_OUTPUT -and -not $omitted -and $whole) {
         Add-Content -Path $env:GITHUB_OUTPUT -Value "manifest-tag=$tag"
+    } elseif ($out.Count -eq 1 -and -not $whole) {
+        Write-Plan "$tag went out without every channel's installer; the site's manifest stays on the version before it"
     }
 } elseif ($newer) {
     # Two merges close together: the later one's build published first. Installed copies take
