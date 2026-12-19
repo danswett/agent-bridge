@@ -64,14 +64,17 @@ internal sealed class MailboxReader
     internal Func<PeerProcess?> Self { get; init; } = () => null;
 
     // Unread messages only, up to `through`; nothing is committed until the reader sends the page token back.
+    // Without a session (#6669) it only resolves the caller's own: it serves and pins nothing, so the page is served by the
+    // read by id the CLI makes under that session's ingest lock (#8847).
     internal InboxReply Read(string? session, ProcessAncestry caller, string? through = null, Action<InboxSession>? served = null) => Locked(session, caller, (bound, alive) =>
     {
+        if (session is null) { return new InboxReply(Session: bound.Id); }
         var limit = long.MaxValue;
         if (through is not null && !(through.StartsWith('m') &&
             long.TryParse(through.AsSpan(1), NumberStyles.None, CultureInfo.InvariantCulture, out limit) && limit > 0))
         { return Refuse("through", $"session={bound.Id}"); }
         var reply = Serve(bound, limit); if (reply.Refused is null) { served?.Invoke(bound); } // #6191: under the read's locks
-        return session is null && reply.Refused is null ? reply with { Session = bound.Id } : reply;
+        return reply;
     });
 
     // Lock order: the store's session lock, then this gate. Under both the caller binds again on a fresh roster, so a

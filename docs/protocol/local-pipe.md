@@ -771,7 +771,8 @@ Pipe only. A script credential is refused, as it is for every op except `fleet.l
 session. A read without `session` (#6669) resolves the one live session in the caller's ancestry, and only when every
 process from the caller up to that session runs as the host's user at the host's integrity level; otherwise it is refused
 `ancestry-foreign` (a step differs), `ancestry-unreadable` (a step, or the host's own token, could not be read, or no
-session matches) or `ancestry-ambiguous`. Its page reply adds `session`, the resolved id.
+session matches) or `ancestry-ambiguous`. It only resolves: its reply is `{ "session": "<id>" }`, and it serves and pins
+nothing (#8847), so the page is served by the read by that id the CLI makes under the session's ingest lock.
 
 **Reading.** `inbox.read` without `page` serves the next page of unread messages, up to `through`.
 With `page` it replays that earlier page instead. Either way it commits nothing.

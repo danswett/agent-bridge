@@ -101,13 +101,13 @@ public static class InboxReadCommand
         return Exit.Uncommitted;
     }
 
-    // #6669: the compact pointer names no id. The host resolves the caller's own session from its ancestry, then the read
-    // runs again by that id, so it takes the session's ingest lock first; the host serves the uncommitted page again.
+    // #6669: the compact pointer names no id. The host only resolves the caller's session from its ancestry, serving and
+    // pinning nothing (#8847); the read then runs by that id, so it takes the session's ingest lock before any page is served.
     static async Task<int> Unnamed(IReadOnlyList<string> args, Options options, TextWriter output, TextWriter error,
         Func<string, object?, Task<JsonElement>> request, string? ingest)
     {
         JsonElement reply;
-        try { await request(Ops.Hello, null); reply = await request(InboxReadOps.Read, options.Through is { } through ? new { through } : new { }); }
+        try { await request(Ops.Hello, null); reply = await request(InboxReadOps.Read, new { }); }
         catch (Exception e) when (Failure(e)) { return Unreachable(error); }
         if (Refusal(reply) is { } refused)
         {
