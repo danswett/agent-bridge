@@ -1,4 +1,5 @@
 using AgentBridge.App.Core;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 namespace AgentBridge.App.Tests;
@@ -95,13 +96,16 @@ public sealed class LayoutCycleTraceTests
     [Fact]
     public void Flushes_at_most_once_a_minute()
     {
-        var pace = new LayoutCycleTrace.Pace(TimeSpan.FromMinutes(1));
-        var start = new DateTimeOffset(2026, 12, 18, 20, 0, 0, TimeSpan.Zero);
-        Assert.True(pace.Due(start));
-        Assert.False(pace.Due(start.AddSeconds(1)));
-        Assert.False(pace.Due(start.AddSeconds(59)));
-        Assert.True(pace.Due(start.AddMinutes(1)));
-        var flushes = Enumerable.Range(0, 15 * 60).Count(s => pace.Due(start.AddMinutes(1).AddSeconds(s + 1)));
+        var time = new FakeTimeProvider();
+        var pace = new LayoutCycleTrace.Pace(TimeSpan.FromMinutes(1), time);
+        Assert.True(pace.Due());
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.False(pace.Due());
+        time.Advance(TimeSpan.FromSeconds(58));
+        Assert.False(pace.Due());
+        time.Advance(TimeSpan.FromSeconds(1));
+        Assert.True(pace.Due());
+        var flushes = Enumerable.Range(0, 15 * 60).Count(_ => { time.Advance(TimeSpan.FromSeconds(1)); return pace.Due(); });
         Assert.Equal(15, flushes);
     }
 

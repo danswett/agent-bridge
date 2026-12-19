@@ -175,14 +175,15 @@ public sealed partial class LayoutCycleTrace(int processId, int capacity = 4000)
     private static partial Regex Field();
 
     // At most one flush per interval: cycles in between keep their lines (capacity bounds them) for the next flush.
-    public sealed class Pace(TimeSpan every)
+    // Measured on the monotonic timestamp, so a wall-clock step neither silences nor hastens a flush (#8466 Q17 P2).
+    public sealed class Pace(TimeSpan every, TimeProvider time)
     {
-        DateTimeOffset? last;
+        long? last;
 
-        public bool Due(DateTimeOffset now)
+        public bool Due()
         {
-            if (last is { } at && now - at < every) { return false; }
-            last = now;
+            if (last is { } at && time.GetElapsedTime(at) < every) { return false; }
+            last = time.GetTimestamp();
             return true;
         }
     }

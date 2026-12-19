@@ -43,7 +43,7 @@ public sealed class LayoutCycleCaptureSession
         this.time = time;
         this.post = post ?? (work => ThreadPool.QueueUserWorkItem(_ => work()));
         this.flushBudget = flushBudget;
-        pace = new(flushEvery ?? TimeSpan.FromMinutes(1));
+        pace = new(flushEvery ?? TimeSpan.FromMinutes(1), time);
         expiry = time.CreateTimer(_ => Stop(), null, armedFor, Timeout.InfiniteTimeSpan);
     }
 
@@ -64,7 +64,7 @@ public sealed class LayoutCycleCaptureSession
     {
         lock (gate)
         {
-            if (stopping || !pace.Due(time.GetUtcNow())) { return; }
+            if (stopping || !pace.Due()) { return; }
             flushWanted = true;
             Kick();
         }

@@ -24,12 +24,21 @@ public sealed class LayoutCycleCaptureSessionTests
         }
     }
 
+    // The wall clock can step (NTP, a manual change) while the monotonic timestamp keeps counting.
+    sealed class SteppingClock : FakeTimeProvider
+    {
+        public TimeSpan WallStep;
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + WallStep;
+        public override long GetTimestamp() => base.GetUtcNow().UtcTicks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    }
+
     sealed class Rig
     {
         public readonly LayoutCycleTrace Trace = new(Pid);
         public readonly Queue<Action> Posted = new();
         public readonly List<IReadOnlyList<string>> Writes = [];
-        public readonly FakeTimeProvider Time = new();
+        public readonly SteppingClock Time = new();
         public int Resets;
         public readonly Reader Reader;
         public readonly LayoutCycleCaptureSession Session;
@@ -98,6 +107,29 @@ public sealed class LayoutCycleCaptureSessionTests
         Assert.Equal(3, rig.Trace.Count);
 
         rig.Time.Advance(TimeSpan.FromSeconds(1));
+        rig.Session.Cycled();
+        rig.RunPosted();
+        Assert.Equal(2, rig.Writes.Count);
+    }
+
+    // #8466 Q17 P2: pacing is monotonic, so a wall clock stepped back an hour neither silences the next flush nor
+    // lets one stepped forward flush early.
+    [Fact]
+    public void Pacing_follows_elapsed_time_not_the_wall_clock()
+    {
+        var rig = new Rig();
+        rig.Traced();
+        rig.Session.Cycled();
+        rig.RunPosted();
+
+        rig.Time.WallStep = TimeSpan.FromHours(1);
+        rig.Traced();
+        rig.Session.Cycled();
+        rig.RunPosted();
+        Assert.Single(rig.Writes);
+
+        rig.Time.WallStep = -TimeSpan.FromHours(1);
+        rig.Time.Advance(TimeSpan.FromMinutes(1));
         rig.Session.Cycled();
         rig.RunPosted();
         Assert.Equal(2, rig.Writes.Count);
