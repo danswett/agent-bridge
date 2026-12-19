@@ -101,6 +101,7 @@ public sealed class CallerGuardTests
 
     // #8599: the host's command line counts only with a person present. Below the first shell,
     // the nearest ancestor that says who started it decides; svchost 7 is the Task Scheduler.
+    // An ssh login is a person's (owner ruling), even in session 0 where Windows OpenSSH runs it.
     [Theory]
     [InlineData(true, 1, @"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\WindowsTerminal.exe", @"C:\Windows\System32\svchost.exe")]
     [InlineData(true, 1, @"C:\Windows\explorer.exe", "")]
@@ -115,7 +116,8 @@ public sealed class CallerGuardTests
     [InlineData(false, 1, @"C:\Windows\System32\taskeng.exe", "")]
     [InlineData(false, 1, @"C:\Windows\System32\wbem\WmiPrvSE.exe", "")]
     [InlineData(false, 1, @"C:\Windows\System32\services.exe", "")]
-    [InlineData(false, 1, @"C:\Windows\System32\OpenSSH\sshd.exe", "")]
+    [InlineData(true, 1, @"C:\Windows\System32\OpenSSH\sshd.exe", @"C:\Windows\System32\services.exe")]
+    [InlineData(true, 0, @"C:\Windows\System32\OpenSSH\sshd.exe", @"C:\Windows\System32\services.exe")]
     [InlineData(false, 1, @"C:\Windows\System32\wscript.exe", "scheduler")]
     [InlineData(false, 0, @"C:\Windows\explorer.exe", "")]
     [InlineData(false, -1, @"C:\Windows\explorer.exe", "")]

@@ -136,26 +136,30 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
     // #8599: what a person starts a terminal from, and what starts programs with nobody there. The
     // nearest of either above the caller decides; a chain that names neither, or a svchost that is
     // not the Task Scheduler (DcomLaunch starts packaged apps), is a person's: never refuse one.
-    static readonly HashSet<string> PersonSide = new(["explorer.exe", "sihost.exe", "RuntimeBroker.exe", "WindowsTerminal.exe", "OpenConsole.exe", "conhost.exe"], StringComparer.OrdinalIgnoreCase);
-    static readonly HashSet<string> Unattended = new(["taskhostw.exe", "taskeng.exe", "WmiPrvSE.exe", "services.exe", "wininit.exe", "sshd.exe"], StringComparer.OrdinalIgnoreCase);
+    // An ssh login is a person's too (owner, 2026-12-19), though Windows OpenSSH runs it in session 0.
+    static readonly HashSet<string> PersonSide = new(["explorer.exe", "sihost.exe", "RuntimeBroker.exe", "WindowsTerminal.exe", "OpenConsole.exe", "conhost.exe", "sshd.exe"], StringComparer.OrdinalIgnoreCase);
+    static readonly HashSet<string> Unattended = new(["taskhostw.exe", "taskeng.exe", "WmiPrvSE.exe", "services.exe", "wininit.exe"], StringComparer.OrdinalIgnoreCase);
 
     string? NoPerson(IReadOnlyList<PeerProcess> chain)
     {
         if (sessionOf is null) { return null; }
-        // Session 0 has no desktop. A caller whose session cannot be read has most likely gone.
-        if (sessionOf(chain[0].Id) is not { } session) { return "its session could not be read"; }
-        if (session == 0) { return "session 0"; }
         var tasks = scheduler?.Invoke();
+        PeerProcess? launcher = null;
+        string? why = null;
         foreach (var process in chain.Skip(1))
         {
             var file = AgentAncestry.FileName(process.Image);
             if (file is null) { continue; }
-            if (PersonSide.Contains(file)) { return null; }
-            if (Unattended.Contains(file)) { return $"started by {file}, pid {process.Id}"; }
+            if (PersonSide.Contains(file)) { launcher = process; break; }
+            if (Unattended.Contains(file)) { why = $"started by {file}, pid {process.Id}"; break; }
             if (tasks is { } pid && process.Id == pid && file.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase))
-            { return $"started by the Task Scheduler, pid {pid}"; }
+            { why = $"started by the Task Scheduler, pid {pid}"; break; }
         }
-        return null;
+        if (launcher is not null && string.Equals(AgentAncestry.FileName(launcher.Image), "sshd.exe", StringComparison.OrdinalIgnoreCase)) { return null; }
+        // Session 0 has no desktop. A caller whose session cannot be read has most likely gone.
+        if (sessionOf(chain[0].Id) is not { } session) { return "its session could not be read"; }
+        if (session == 0) { return "session 0"; }
+        return why;
     }
 
     // The Terminal Services session a process runs in, or null when it cannot be read.
