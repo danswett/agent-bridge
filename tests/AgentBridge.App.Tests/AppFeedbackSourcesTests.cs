@@ -111,6 +111,32 @@ public sealed class AppFeedbackSourcesTests : IDisposable
     }
 
     [Fact]
+    public async Task The_update_and_host_logs_read_their_newest_whole_lines()
+    {
+        var update = Path.Combine(dir, "velopack_AgentBridgeApp.log");
+        var host = Path.Combine(dir, "host.log");
+        File.WriteAllText(update, "\uFEFF[update:1] [07:11:42] [INFO] a\r\n\r\n[update:1] [07:11:43] [INFO] b\r\n[update:1] [07:11:44] [INFO] still be");
+        // Longer than the part read: the first piece read starts inside a line, so it is left out.
+        File.WriteAllText(host, string.Concat(Enumerable.Range(0, 30000).Select(i => $"2026-12-15 10:31:08 line {i:00000}\n")));
+        var sources = new AppFeedbackSources(() => AppFeedbackSources.Describe("1.2.3", "prerelease", []), dir, Settings,
+            _ => Task.FromResult<AgentBridge.Local.AgentReadinessReport?>(null), (_, _, _) => Task.FromResult<HistoryResult?>(null))
+            { UpdateLogFile = update, HostLogFile = host };
+
+        var updates = (await sources.UpdateLogAsync(default))!;
+        Assert.Equal(["[update:1] [07:11:42] [INFO] a", "[update:1] [07:11:43] [INFO] b"], updates.Lines);
+        Assert.False(updates.StartsInside);
+        var hosts = (await sources.HostLogAsync(default))!;
+        Assert.True(hosts.StartsInside);
+        Assert.All(hosts.Lines, l => Assert.Matches(@"^2026-12-15 10:31:08 line \d{5}$", l));
+        Assert.Equal("2026-12-15 10:31:08 line 29999", hosts.Lines[^1]);
+        Assert.InRange(hosts.Lines.Count, 2, 30000 - 1);
+        Assert.Null(await Sources().UpdateLogAsync(default));
+        Assert.Null(await new AppFeedbackSources(() => AppFeedbackSources.Describe("1.2.3", "prerelease", []), dir, Settings,
+            _ => Task.FromResult<AgentBridge.Local.AgentReadinessReport?>(null), (_, _, _) => Task.FromResult<HistoryResult?>(null))
+            { HostLogFile = Path.Combine(dir, "missing", "host.log") }.HostLogAsync(default));
+    }
+
+    [Fact]
     public async Task A_missing_journal_is_empty()
     {
         Assert.Empty(await Sources().JournalTailAsync(200, default));

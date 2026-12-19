@@ -96,7 +96,7 @@ public sealed class FeedbackReviewViewModel : Observable
     }
 
     public const string AdditionalLabel = "Include additional diagnostic data";
-    public static string AdditionalHelp => $"Adds up to {FeedbackLimits.MaxAdditionalLogLines} earlier lines ({FeedbackLimits.MaxAdditionalLogBytes / 1024} KB) of the activity log, masked the same way, and recent Windows error reports and event-log entries about the {Product.Name} programs (closed fields only).";
+    public static string AdditionalHelp => $"Adds up to {FeedbackLimits.MaxAdditionalLogLines} earlier lines ({FeedbackLimits.MaxAdditionalLogBytes / 1024} KB) of the activity log, masked the same way, recent Windows error reports and event-log entries about the {Product.Name} programs (closed fields only), the last {FeedbackLimits.MaxStateLogLines} lines of the update log, masked the same way, and the host's recent state changes (no names or messages).";
 
     // First gather, when the dialog opens.
     public void Start() => Regather();

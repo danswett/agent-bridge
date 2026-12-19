@@ -28,6 +28,8 @@ public class FeedbackBundleTests
         public IReadOnlyList<string>? Crashes;
         public IReadOnlyList<string>? Wer;
         public IReadOnlyList<string>? Events;
+        public FeedbackLogTail? UpdateLog;
+        public FeedbackLogTail? HostLog;
         public IReadOnlyList<FeedbackSessionTurn>? Turns;
         public FeedbackEnvironment? Env;
         public IReadOnlyList<FeedbackAgent>? Agents;
@@ -55,6 +57,8 @@ public class FeedbackBundleTests
         public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int max, CancellationToken ct) => FailTurns ? throw new IOException("x") : Task.FromResult(Turns);
         public Task<IReadOnlyList<string>?> WerRecordsAsync(int max, CancellationToken ct) => Task.FromResult(Wer);
         public Task<IReadOnlyList<string>?> EventLogRecordsAsync(int max, CancellationToken ct) => Task.FromResult(Events);
+        public Task<FeedbackLogTail?> UpdateLogAsync(CancellationToken ct) => Task.FromResult(UpdateLog);
+        public Task<FeedbackLogTail?> HostLogAsync(CancellationToken ct) => Task.FromResult(HostLog);
     }
 
     static Task<FeedbackGatherResult> Gather(Fake f, FeedbackRequest? r = null, TimeSpan? timeout = null, CancellationToken ct = default)
@@ -907,16 +911,18 @@ public class FeedbackBundleTests
         var off = Ready(await Gather(new Fake { WideJournal = wide }));
         var on = Ready(await Gather(new Fake { WideJournal = wide }, new FeedbackRequest { IncludeAdditional = true }));
 
-        Assert.Equal(["additionalLog", "werRecords", "eventLog"], on.Items.Select(i => i.Id).Except(off.Items.Select(i => i.Id)));
+        Assert.Equal(["additionalLog", "werRecords", "eventLog", "updateLog", "hostLog"], on.Items.Select(i => i.Id).Except(off.Items.Select(i => i.Id)));
         Assert.True(on.Items.Single(i => i.Id == "additionalLog").Optional);
         using var offDoc = JsonDocument.Parse(off.Text);
         using var onDoc = JsonDocument.Parse(on.Text);
         Assert.False(offDoc.RootElement.TryGetProperty("additionalLog", out _));
         Assert.False(offDoc.RootElement.GetProperty("additionalDiagnostics").GetBoolean());
         Assert.True(onDoc.RootElement.GetProperty("additionalDiagnostics").GetBoolean());
-        Assert.Equal(offDoc.RootElement.EnumerateObject().Select(p => p.Name).Append("additionalLog").Append("werRecords").Append("eventLog"), onDoc.RootElement.EnumerateObject().Select(p => p.Name));
+        Assert.Equal(offDoc.RootElement.EnumerateObject().Select(p => p.Name).Append("additionalLog").Append("werRecords").Append("eventLog").Append("updateLog").Append("hostLog"), onDoc.RootElement.EnumerateObject().Select(p => p.Name));
         Assert.Equal("unavailable", onDoc.RootElement.GetProperty("werRecords").GetString());
         Assert.Equal("unavailable", onDoc.RootElement.GetProperty("eventLog").GetString());
+        Assert.Equal("unavailable", onDoc.RootElement.GetProperty("updateLog").GetString());
+        Assert.Equal("unavailable", onDoc.RootElement.GetProperty("hostLog").GetString());
         var lines = onDoc.RootElement.GetProperty("additionalLog").EnumerateArray().Select(l => l.GetString()!).ToList();
         Assert.InRange(lines.Count, 1, FeedbackLimits.MaxAdditionalLogLines - 1);
         Assert.EndsWith("step 2599 at <path> " + Busy, lines[^1]);
@@ -1045,6 +1051,110 @@ public class FeedbackBundleTests
         Assert.False(JsonDocument.Parse(Ready(await Gather(new Fake { Events = events })).Text).RootElement.TryGetProperty("eventLog", out _));
         Assert.Equal(FeedbackLimits.MaxEventLogRecords, JsonDocument.Parse(Ready(await Gather(new Fake { Events = [.. Enumerable.Repeat(AppError(), 12)] },
             new FeedbackRequest { IncludeAdditional = true })).Text).RootElement.GetProperty("eventLog").GetArrayLength());
+    }
+
+    // Velopack's line format, with the paths and names that must not leave the machine.
+    internal static FeedbackLogTail UpdateLines() => new(
+    [
+        @"[update:14208] [07:11:42] [INFO] Update.exe is already in the correct location: C:\Users\zelda\AppData\Local\AgentBridgeApp\Update.exe",
+        @"[update:14208] [07:11:42] [INFO] Running: C:\Users\Jane Mary Doe\AppData\Local\AgentBridgeApp\Update.exe apply",
+        "[update:14208] [07:11:42] [INFO] Starting \"C:\\Users\\Jane Mary Doe\\AppData\\Local\\AgentBridgeApp\\current\\AgentBridge.exe\" again",
+        "[update:14208] [07:11:42] [INFO] No staging userId in file 'C:\\Users\\Jane O'Brien Mary Doe\\AppData\\Local\\velopack\\.betaId'",
+        "[update:14208] [07:11:42] [INFO] Package version 0.1.14021 applied successfully.",
+        "[lib-csharp:14540] [09:12:00] [Information] Initialized WindowsVelopackLocator for AgentBridgeApp v0.1.14021",
+    ], false);
+
+    // HostLog lines as the host writes them, with a GitHub login, device and machine names, ids and addresses in them.
+    internal static FeedbackLogTail HostLines() => new(
+    [
+        "2026-12-15 10:31:07 watching 3 live session(s) as \"Home workstation\" (a92902d6); local pipe agent-bridge-zelda; 1 device(s) to notify",
+        "2026-12-15 10:31:08 connected as zelda-codes on relay.contoso.example, reconnect 2",
+        "2026-12-15 10:31:09 channel from PersonalPhone (pwa, 5d0a2593)",
+        "2026-12-15 10:31:10 inbox reader registered: session=a92902d6-a52b-4a20-9322-20df7b5089ea",
+        "2026-12-15 10:31:11 connection ended after 12,5 min: 1011 zelda-codes went away",
+        "   at AgentBridge.Host.Relay.Run() in C:\\Users\\zelda\\r.cs",
+        "2026-12-15 10:31:12 connection failed: HttpRequestException: No such host is known. (relay.contoso.example:443)",
+        "2026-12-15 10:31:13 connection failed: Contoso.Payroll: zelda",
+        "2026-12-15 10:31:14 signed in as zelda-codes by another process",
+        "2026-12-15 10:31:14 restarting: asked by the app",
+        "2026-12-15 10:31:14 stopping: asked by the app",
+        "2026-12-15 10:31:15 stopped",
+        "2026-12-15 10.31.16 hook intake is off",
+        "2026-12-15 10:31:17 connection ended after 3\u066b0 min: 1000 zelda-codes left",
+    ], false);
+
+    [Fact]
+    public async Task Additional_diagnostic_data_keeps_the_update_log_masked_and_only_the_host_state_lines()
+    {
+        var f = new Fake { UpdateLog = UpdateLines(), HostLog = HostLines() };
+        var on = Ready(await Gather(f, new FeedbackRequest { IncludeAdditional = true }));
+        using var doc = JsonDocument.Parse(on.Text);
+        var update = doc.RootElement.GetProperty("updateLog").EnumerateArray().Select(l => l.GetString()!).ToList();
+
+        Assert.Equal(6, update.Count);
+        Assert.Contains("<path>", update[0]);
+        Assert.Equal("[update:14208] [07:11:42] [INFO] Running: <path>", update[1]);
+        Assert.Equal("[update:14208] [07:11:42] [INFO] Starting <path> again", update[2]);
+        Assert.Equal("[update:14208] [07:11:42] [INFO] No staging userId in file '<path>", update[3]);
+        Assert.Equal("[update:14208] [07:11:42] [INFO] Package version 0.1.14021 applied successfully.", update[4]);
+        Assert.Equal([
+            "2026-12-15 10:31:07 serving",
+            "2026-12-15 10:31:08 connected, reconnect 2",
+            "2026-12-15 10:31:11 connection ended after 12.5 min: close code 1011",
+            "2026-12-15 10:31:12 connection failed: HttpRequestException",
+            "2026-12-15 10:31:13 connection failed",
+            "2026-12-15 10:31:14 signed in by another process",
+            "2026-12-15 10:31:14 restarting, asked by the app",
+            "2026-12-15 10:31:14 stopping, asked by the app",
+            "2026-12-15 10:31:15 stopped",
+            "2026-12-15 10:31:16 hook intake off",
+            "2026-12-15 10:31:17 connection ended after 3.0 min: close code 1000"], doc.RootElement.GetProperty("hostLog").EnumerateArray().Select(l => l.GetString()!));
+        foreach (var leak in new[] { "zelda", "Mary", "Jane", "Brien", "contoso", "Home workstation", "PersonalPhone", "a92902d6", "5d0a2593", "No such host" })
+        {
+            Assert.DoesNotContain(leak, on.Text, StringComparison.OrdinalIgnoreCase);
+        }
+        Assert.False(FeedbackRedactor.BundleHasSecret(on.Text));
+        Assert.StartsWith("The last 6 of up to 200 lines", on.Items.Single(i => i.Id == "updateLog").Summary);
+        Assert.StartsWith("The last 11 of up to 200 state lines", on.Items.Single(i => i.Id == "hostLog").Summary);
+        Assert.True(on.Items.Single(i => i.Id == "hostLog").Optional);
+
+        using var offDoc = JsonDocument.Parse(Ready(await Gather(f)).Text);
+        Assert.False(offDoc.RootElement.TryGetProperty("updateLog", out _));
+        Assert.False(offDoc.RootElement.TryGetProperty("hostLog", out _));
+
+        var many = new FeedbackLogTail([.. Enumerable.Range(0, 300).Select(i => $"[update:1] [07:11:42] [INFO] step {i} " + Busy + Busy + Busy)], false);
+        using var capped = JsonDocument.Parse(Ready(await Gather(new Fake { UpdateLog = many, HostLog = new([.. Enumerable.Repeat("2026-12-15 10:31:15 stopped", 300)], false) },
+            new FeedbackRequest { IncludeAdditional = true })).Text);
+        var kept = capped.RootElement.GetProperty("updateLog").EnumerateArray().Select(l => l.GetString()!).ToList();
+        Assert.InRange(kept.Count, 1, FeedbackLimits.MaxStateLogLines);
+        Assert.StartsWith("[update:1] [07:11:42] [INFO] step 299 ", kept[^1]);
+        Assert.InRange(Encoding.UTF8.GetByteCount(capped.RootElement.GetProperty("updateLog").GetRawText()), 0, FeedbackLimits.MaxStateLogBytes);
+        Assert.Equal(FeedbackLimits.MaxStateLogLines, capped.RootElement.GetProperty("hostLog").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task The_update_log_is_masked_before_its_line_cap_and_at_the_start_of_a_partial_read()
+    {
+        // A credential's name just past the newest 200 lines still masks its value, logged as the entry after it.
+        var quiet = Enumerable.Range(0, FeedbackLimits.MaxStateLogLines - 1).Select(i => $"[update:1] [07:11:44] [INFO] idle {i}");
+        var update = new FeedbackLogTail(["[update:1] [07:11:42] [INFO] client secret is", "[update:1] [07:11:43] [INFO] MapleBoat7", .. quiet], false);
+        var cut = Ready(await Gather(new Fake { UpdateLog = update }, new FeedbackRequest { IncludeAdditional = true }));
+        Assert.DoesNotContain("MapleBoat", cut.Text);
+        using (var doc = JsonDocument.Parse(cut.Text))
+        {
+            Assert.Equal(FeedbackLimits.MaxStateLogLines, doc.RootElement.GetProperty("updateLog").GetArrayLength());
+            Assert.Equal(FeedbackBundleSource.LineMasked, doc.RootElement.GetProperty("updateLog")[0].GetString());
+        }
+
+        // A read that starts inside the file: the unread entry before it may have named a credential.
+        async Task<IEnumerable<string>> Inside(params string[] lines)
+        {
+            using var doc = JsonDocument.Parse(Ready(await Gather(new Fake { UpdateLog = new(lines, true) }, new FeedbackRequest { IncludeAdditional = true })).Text);
+            return [.. doc.RootElement.GetProperty("updateLog").EnumerateArray().Select(l => l.GetString()!)];
+        }
+        Assert.Equal([FeedbackBundleSource.LineMasked, "[update:1] [07:11:43] [INFO] applied"], await Inside("[update:1] [07:11:42] [INFO] PineLake5", "[update:1] [07:11:43] [INFO] applied"));
+        Assert.Equal([FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, "[update:1] [07:11:44] [INFO] applied"],
+            await Inside("   MapleBoat7", "[update:1] [07:11:43] [INFO] OakRiver3", "[update:1] [07:11:44] [INFO] applied"));
     }
 
     [Fact]
