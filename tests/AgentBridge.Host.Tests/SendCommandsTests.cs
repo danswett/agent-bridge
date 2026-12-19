@@ -114,11 +114,14 @@ public sealed class SendCommandsTests
     // S12b (#5658): --expects-reply needs the addressee's full session id, passes it to the host and reports the host's marker id.
     const string FullId = "01234567-89ab-cdef-0123-456789abcdef";
 
-    // Owner S54: a send to an ended id goes to its declared successor, checked again fresh under the successor's own id; only a
-    // send that went there names it, never a refusal.
+    // Owner S54: a send to an ended id goes to its declared successor, checked again fresh under the id the caller asked for;
+    // only a send that went (or may have gone) there names it, never a refusal. "lost": the reply never came after dispatch.
+    // "ambiguous": a second successor declared the same ended id before the fresh re-check, so nothing is sent (#8236 reads).
     [Theory]
     [InlineData("delivered", 0)]
     [InlineData("refused", 1)]
+    [InlineData("lost", 2)]
+    [InlineData("ambiguous", 1)]
     public async Task A_send_to_an_ended_id_goes_to_its_declared_successor_and_says_so_only_once_it_went(string outcome, int exit)
     {
         const string ended = "fedcba98-7654-4321-8765-0123456789ab";
@@ -132,17 +135,22 @@ public sealed class SendCommandsTests
             {
                 Assert.True(json.GetProperty("followSuccessor").GetBoolean());
                 asked.Add(json.GetProperty("sessionId").GetString());
+                if (outcome == "ambiguous" && asked.Count > 1) { return Task.FromResult(JsonSerializer.SerializeToElement(new { result = "ambiguous" })); }
                 var found = Found(sessionId: FullId).Deserialize<Dictionary<string, JsonElement>>()!;
                 if (asked[^1] == ended) { found["redirectedFrom"] = JsonSerializer.SerializeToElement(ended); }
                 return Task.FromResult(JsonSerializer.SerializeToElement(found));
             }
-            if (op == LiteAgentSend.Op) { Assert.Equal(FullId, json.GetProperty("sessionId").GetString()); }
+            if (op == LiteAgentSend.Op)
+            {
+                Assert.Equal(FullId, json.GetProperty("sessionId").GetString());
+                if (outcome == "lost") { throw new TimeoutException(); }
+            }
             return Task.FromResult(JsonSerializer.SerializeToElement(outcome == "refused"
                 ? new LiteSendReply(outcome, "deliveryFailed", Guid.NewGuid().ToString("D"), NothingSent: true)
                 : new LiteSendReply(outcome, null, Guid.NewGuid().ToString("D"), Guid.NewGuid()), ProtocolJson.Options));
         }));
-        Assert.Equal([ended, FullId], asked);
-        var went = outcome == "delivered";
+        Assert.Equal([ended, ended], asked);
+        var went = outcome is "delivered" or "lost";
         Assert.Equal(went, SingleReply(output).TryGetProperty("redirectedTo", out var to) && to.GetString() == FullId);
         Assert.Equal(went, error.ToString().Contains($"send: redirected to {FullId}"));
     }
