@@ -245,7 +245,6 @@ test('a refusal or failure says what it was and what to do next', () => {
   const done = (outcome, reason, code) => ({ state: 'done', outcome, reason, detail: code ? { code } : {}, answer: { agent: 'copilot' } });
   const on = { machineName: 'Desk' };
   for (const [reason, code, text] of [
-    ['no workspace is approved on this machine yet; approve one at the machine', null, 'Not launched: no approved folder on Desk.'],
     ["model not offered by Desk: 'gpt-x' for Copilot; it offers a, b", null, "Not launched: Desk doesn't offer gpt-x."],
     ['workspace not offered by Desk; it offers a', null, "Not launched: Desk doesn't offer that workspace."],
     ["Unknown effort 'max' for Copilot; it offers low", null, "Not launched: Desk doesn't offer max."],
@@ -253,6 +252,10 @@ test('a refusal or failure says what it was and what to do next', () => {
     ['the prompt names a file', 'bad-argument', 'Not launched: the prompt names a file.'],
     [null, null, 'Not launched: Desk gave no reason. Nothing was started.'],
   ]) { assert.deepEqual(describeLaunch(done('refused', reason, code), on), { text, tone: 'bad' }); }
+  // The next step goes with it, as the form says it: a refresh that fails after it leaves nothing else to say so.
+  const noFolder = done('refused', 'no workspace is approved on this machine yet; approve one at the machine');
+  assert.equal(describeLaunch(noFolder, on).text, 'Not launched: no approved folder on Desk. At Desk, run: agent-bridge-host workspace add <folder>.');
+  assert.equal(describeLaunch(noFolder, { ...on, os: 'windows' }).text, `Not launched: no approved folder on Desk. ${approveRoute('Desk', 'windows').replace(/^./, (c) => c.toUpperCase())}.`);
   assert.deepEqual(classifyRefusal("profile not offered by Desk: 'p' for Copilot; it offers q"), { kind: 'notOffered', control: 'profile', value: 'p' });
   assert.equal(describeLaunch(done('failed', 'not found', 'executableNotFound'), { ...on, agentLabel: 'Copilot' }).text, "Couldn't start Copilot: it isn't installed where Desk looks.");
   assert.equal(describeLaunch(done('failed', 'it exited'), on).text, "Couldn't start copilot: it exited.");
