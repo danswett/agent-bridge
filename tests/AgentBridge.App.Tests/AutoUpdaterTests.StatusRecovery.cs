@@ -29,7 +29,10 @@ public sealed partial class AutoUpdaterTests
 
         if (updateNow) { await NowAsync(); }
         else { await PressAsync(); }
-        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the reconnected fake host");
+        // Twice on CI (#8319) the link was not made again in 20 s; what it and the updater said then, to find where it stopped.
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the reconnected fake host",
+            why: () => $"link {connection.State} ({connection.StateDetail}); host listening {host.Listening}; status reads {Volatile.Read(ref reads)}; "
+                + $"link log: {string.Join(" | ", linkLog.TakeLast(12))}; updater log: {string.Join(" | ", log.ToArray().TakeLast(12))}");
         await TwoIdleTicksAsync();
 
         Assert.Null(prefs.UpdateRetryAt);

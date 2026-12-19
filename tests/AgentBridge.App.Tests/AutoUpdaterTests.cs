@@ -33,6 +33,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     // probe's, #238) advances this clock itself.
     readonly FakeTimeProvider held = new(Make.T0);
     readonly List<string> log = [];
+    // The connection's own log, said when a wait for it runs out (#8319).
+    readonly System.Collections.Concurrent.ConcurrentQueue<string> linkLog = new();
     readonly string app = Path.Combine(Path.GetTempPath(), "abu-" + Guid.NewGuid().ToString("N")[..8]);
     // The app's folder when it is a slot of an installation built under `app`.
     string? appFolder;
@@ -758,7 +760,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         host.Start();
         connection = linkConnect is { } connect
             ? new HostConnection(connect, linkUi ?? new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) }
-            : host.Connect(new LockedDispatcher(), start: false);
+            : host.Connect(new LockedDispatcher(), start: false, log: l => linkLog.Enqueue($"{DateTime.UtcNow:HH:mm:ss.fff} {l}"));
         connection.Start();
         manager = new HostManager(new InstallLayout(appFolder ?? app, host.Folder, "test"), tasks, processes,
             ct => managerConnect?.Invoke(ct) ?? LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
