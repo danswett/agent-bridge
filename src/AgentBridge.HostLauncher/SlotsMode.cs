@@ -53,6 +53,8 @@ internal static class SlotsMode
                 case ["slots", "off"]:
                     var (restarted, notRestarted) = await manager.DeactivateSlotsAsync(guard).ConfigureAwait(false);
                     output.WriteLine($"slots: off. Updates replace the installed app again; {restarted} host(s) restarted onto current.");
+                    // #8860: an older host in current\ admits only current\AgentBridge.exe; an app still in a slot is refused.
+                    output.WriteLine("If Slipgates is open, quit Slipgates and start it from the Start menu before you update, so it runs from current.");
                     if (notRestarted.Count == 0) { return 0; }
                     error.WriteLine($"slots: {notRestarted.Count} running host(s) were NOT restarted and still run from their slot until they restart (Restart in the app moves them now):");
                     foreach (var why in notRestarted) { error.WriteLine($"  {why}"); }
