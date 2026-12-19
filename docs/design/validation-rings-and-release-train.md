@@ -365,9 +365,17 @@ timing for now, not its design. With the variable unset, nothing changes.
   x64 R0 or R1 (`full.yml`) isn't green or after a red daily whole ring (a daily ring red only on the waived win-arm64
   legs, #2454, isn't red: Dec 15 one app-installer (win-arm64) failure held the train 20 hours). `dev` and `critical` count against 4 a day;
   `train`, dispatched by `publish-pending` once the newest release is 4 hours old, doesn't. `publish-pending
-  --release-train true` (the variable's value) dispatches it at main's head only when that head would pass the guard,
-  no release run is going and no train for that head got past the guard (a
-  refused one, as when main moved after the check, may go again after an hour); it wakes on its schedule and when CI or Full finishes on main.
+  --release-train true` (the variable's value) dispatches it for the **newest fully green main commit**, not the head
+  (Fable plan 6.1, owner P0 Dec 18, on Eng R3's Dec 17 conditions): it walks main's first-parent line from the head and
+  takes the first commit whose x64 R0 and R1 are green, stopping at the latest release, at a commit more than 8 hours
+  older than the head, or at a revert (a commit before a revert is never released). The candidate must follow the latest
+  release (compare `ahead`), no release run is going and no train for it got past the guard (a refused one may go again
+  after an hour); it wakes on its schedule and when CI or Full finishes on main. A train behind the head names the
+  commit in the train-only `commit` input (a full commit id). The workflow and its guards still run from main's head
+  and read the halts there; the code, scripts and actions are checked out at the commit. The plan guard requires the
+  head to be ahead of the commit and the commit ahead of the latest release; at publish, under the lock, the commit must
+  be on main's first-parent line with no `Revert` subject after it and descend from the latest release, and the head's
+  own R0 and R1 aren't required. The release notes say `built from main at SHA, N commits behind main's head HEAD`.
   The train sets `use_ab_ci`, so its plan, Windows product shards, product-complete and light jobs run on the dedicated
   release pool (`ab-ci-release`, docs/design/ci-runners.md) instead of queueing behind PR and main CI; packing, signing and
   publishing stay on fresh hosted runners.
