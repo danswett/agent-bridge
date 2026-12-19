@@ -384,6 +384,8 @@ public partial class App : Application
         Program.WindowClosing = windowSwitch is null ? null : cause => windowSwitch.Closing(cause, window?.IsOpen == true);
         // Usable: once the UI thread has run down what showing the window queued.
         void Usable() => window?.DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => windowSwitch?.Shown());
+        // An app started in the tray is usable when first opened: the tray, a second start's Show, a toast (Shown counts once).
+        window.Brought = Usable;
         if (!options.Background && !options.ToastActivated) { window.Activate(); Usable(); }
         // Asked for now, though it runs after the setup: a Stop pressed meanwhile cancels it (StartAsync(stopsSeen)).
         var stopsSeen = manager.Stops;
