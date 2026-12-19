@@ -1160,7 +1160,9 @@ export class LaunchPanel {
   // An edit or a clear is the person's: no redraw replaces it.
   #suggestName() {
     const e = this.els;
-    if (this.#nameEdited || !this.#options) { return; }
+    if (!this.#options) { return; }
+    // The text is kept, but whether it is still taken is drawn again.
+    if (this.#nameEdited) { this.#drawNameError(); return; }
     const listed = new Set(this.titles());
     e.fleetName.value = e.fields.fleetName.hidden ? ''
       : suggestFleetName(this.#agent(e.agent.value)?.label, e.workspace.value, (n) => listed.has(n) || this.#launchedNames.has(n));

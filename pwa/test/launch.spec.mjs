@@ -258,6 +258,13 @@ test.describe('on a phone', () => {
     await launchButton(page).tap();
     await expect(status(page)).toContainText('a live session is already named Codex agent-bridge');
 
+    // That session ends: once the choices are drawn again, the name is free, and the edit is kept.
+    await page.evaluate(() => window.agentBridgeDemo.remove('listed-1'));
+    await page.evaluate(() => window.agentBridgeDemo.launchPanel.refresh());
+    await expect(error).toBeHidden();
+    await expect(name).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(name).toHaveValue('Codex agent-bridge');
+
     await name.fill('');
     await expect(error).toBeHidden();
     await field(page, 'agent').selectOption('copilot');
