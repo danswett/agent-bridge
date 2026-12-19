@@ -87,14 +87,17 @@ static class RevertCulpritCommand
                 case Step.RevertPulls: evidence = evidence with { RevertPulls = List("pr", "revert-culprit", "all", "100", "body,author") }; break;
                 case Step.CulpritIssues: evidence = evidence with { CulpritIssues = List("issue", "revert-culprit", "all", "100", "number,body,author") }; break;
                 case Step.Commits:
-                    evidence = evidence with { CommitParentCounts = Read("api", $"repos/{repository}/compare/{verdict.Green!.Sha}...{sha}")
-                        .GetProperty("commits").EnumerateArray().Select(c => c.GetProperty("parents").GetArrayLength()).ToArray() };
+                    var compared = Read("api", $"repos/{repository}/compare/{verdict.Green!.Sha}...{sha}").GetProperty("commits").EnumerateArray().ToArray();
+                    evidence = evidence with { CommitParentCounts = compared.Select(c => c.GetProperty("parents").GetArrayLength()).ToArray(),
+                        CommitShas = compared.Select(c => c.GetProperty("sha").GetString() ?? "").ToArray() };
                     break;
                 case Step.Pulls:
-                    evidence = evidence with { Pulls = Read("api", $"repos/{repository}/commits/{sha}/pulls").EnumerateArray().Select(p =>
+                    // A queue batch reads every commit's pull requests, one read at a time.
+                    evidence = evidence with { Pulls = (verdict.Batch.Count > 0 ? verdict.Batch : [sha]).SelectMany(commit =>
+                        Read("api", $"repos/{repository}/commits/{commit}/pulls").EnumerateArray().Select(p =>
                         new Pull(p.GetProperty("number").GetInt32(), !string.IsNullOrEmpty(p.GetProperty("merged_at").GetString()),
                             p.GetProperty("base").GetProperty("ref").GetString()!, p.GetProperty("merge_commit_sha").GetString() ?? "",
-                            p.GetProperty("html_url").GetString()!)).ToArray() };
+                            p.GetProperty("html_url").GetString()!)).ToArray()).ToArray() };
                     break;
                 default: goto Effect;
             }

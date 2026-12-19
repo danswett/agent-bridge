@@ -202,11 +202,29 @@ public class RevertCulpritTests
 
     [Theory]
     [InlineData(new int[0])]
-    [InlineData(new[] { 1, 1 })]
+    [InlineData(new[] { 1, 2 })]
     [InlineData(new[] { 2 })]
     [InlineData(new[] { 0 })]
     public void Only_one_nonmerge_nonroot_commit_reaches_pull_evidence(int[] parents) =>
         Assert.Contains("commits (or a merge commit)", Eval(Complete with { CommitParentCounts = parents, Pulls = null }).Reason);
+
+    // #8282 slice 3: a merge-queue batch lands several squash commits at once. It is never reverted automatically: the issue
+    // names each batch pull request (oldest first) so a person reverts them one at a time.
+    [Fact]
+    public void A_queue_batch_names_each_pull_request_and_is_never_reverted()
+    {
+        string c = new('c', 40);
+        var batch = Complete with { CommitParentCounts = [1, 1], CommitShas = [c, Red], Pulls = null };
+        Is(Step.Commits, Eval(batch with { CommitShas = null }));
+        Is(Step.Pulls, Eval(batch));
+        Assert.Equal([c, Red], Eval(batch).Batch);
+        var named = Eval(batch with { Pulls = [Complete.Pulls![0], new(41, true, "main", c.ToUpperInvariant())] });
+        Is(Step.Issue, named, "a merge-queue batch of 2 commits (#41, #42) landed between the last green run and the first red run; none is reverted automatically: revert them one at a time");
+        Assert.Null(named.Culprit);
+        Assert.Contains("(commit cccccccccccc, #42)", Eval(batch with { Pulls = Complete.Pulls }).Reason);
+        Assert.Contains("(commit cccccccccccc, #42)", Eval(batch with { Pulls = [Complete.Pulls![0], new(41, false, "main", c)] }).Reason);
+        Assert.Contains("21 commits (or a merge commit)", Eval(Complete with { CommitParentCounts = Enumerable.Repeat(1, 21).ToArray(), Pulls = null }).Reason);
+    }
 
     [Fact]
     public void Only_one_matching_merged_main_pull_proves_the_culprit()

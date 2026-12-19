@@ -70,9 +70,29 @@ posts nothing; the next CI completion or GitHub's queue timeout retries. With th
 
 ## 3. Auto-arm (slice 3)
 
-With the queue on, arming is `enablePullRequestAutoMerge` (GitHub enqueues once the head is green) and disarming is
-`dequeuePullRequest`. `MERGE_STEP` must be off; merge-rule's merge job refuses to run while the ruleset has
-`merge_queue`. Stacks arm only their top.
+With the queue on, auto-arm acts on arm-check's verdict, pinned to the judged head. Nothing in it merges:
+
+- On a yes, a `CLEAN` or `UNSTABLE` head is enqueued (`enqueuePullRequest`). Any other head is armed
+  (`enablePullRequestAutoMerge`), and GitHub enqueues it once it is green. A head already queued is left alone.
+- On a no, the pull request is dequeued (`dequeuePullRequest`) and disarmed.
+- A refused mutation fails the step.
+
+`MERGE_STEP` must be off; merge-rule's merge job refuses to run while the ruleset has `merge_queue`.
+
+GitHub's queue takes a native stack whole: enqueueing the top adds every layer, and ejecting a layer ejects all above it.
+So auto-arm reads each pull request's stacks (`repos/{repo}/stacks?pull_request=N`) and hands them to arm-check
+(`--stacks-json`):
+
+- A whole stack's top is judged into its layer. merge-rule judged it with every layer.
+- A layer exits 3, and nothing is enqueued, dequeued or disarmed: its top acts for it.
+- A broken stack (a layer closed unmerged), one over 40 open layers, or an unreadable answer is refused.
+- Outside a stack, the base must be `main`.
+
+The sweep covers every base.
+
+`revert-culprit` never reverts a merge-queue batch. When 2 to 20 single-parent commits landed between the last green run
+and the first red run, it reads each commit's pull requests and opens one issue naming them all, oldest first (`#N`, or the
+commit when no single merged pull request matches). A person reverts them one at a time.
 
 ## 4. Batch size and the 5-minute target (slice 4)
 

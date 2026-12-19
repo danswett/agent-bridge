@@ -18,6 +18,7 @@ static class RevertCulprit
         public IReadOnlyList<Issue>? RevertPulls { get; init; }
         public IReadOnlyList<Issue>? CulpritIssues { get; init; }
         public IReadOnlyList<int>? CommitParentCounts { get; init; }
+        public IReadOnlyList<string>? CommitShas { get; init; }
         public IReadOnlyList<Pull>? Pulls { get; init; }
     }
     internal sealed record Result(Step Step, string? Reason = null)
@@ -28,7 +29,11 @@ static class RevertCulprit
         public double RedMinutes { get; init; }
         public IReadOnlyList<string> Tests { get; init; } = [];
         public Pull? Culprit { get; init; }
+        /// <summary>A merge-queue batch's commits, oldest first: Pulls then holds every one's pull requests.</summary>
+        public IReadOnlyList<string> Batch { get; init; } = [];
     }
+    // A queue batch is small; more commits than this are a push of their own, not a batch to name.
+    const int MaxBatch = 20;
     static readonly StringComparer Insensitive = StringComparer.InvariantCultureIgnoreCase;
     static readonly StringComparer Sensitive = StringComparer.InvariantCulture;
     static bool Bot(string author) => new[] { "github-actions[bot]", "app/github-actions", "github-actions" }.Contains(author, Insensitive);
@@ -99,6 +104,16 @@ static class RevertCulprit
         if (common.Length == 0) return Next(Step.Issue, "no failing test has failed in every red run since the first");
         if (evidence.CommitParentCounts is null) return Next(Step.Commits);
         var commits = evidence.CommitParentCounts;
+        if (commits.Count is > 1 and <= MaxBatch && commits.All(c => c == 1))
+        {
+            if (evidence.CommitShas?.Count != commits.Count) return Next(Step.Commits);
+            result = result with { Batch = evidence.CommitShas };
+            if (evidence.Pulls is null) return Next(Step.Pulls);
+            var named = evidence.CommitShas.Select(sha => evidence.Pulls.Where(p => p.Merged && Insensitive.Equals(p.Base, "main") &&
+                Insensitive.Equals(p.Sha, sha)).ToArray() is [var p] ? $"#{p.Number}" : $"commit {sha[..12]}");
+            return Next(Step.Issue, $"a merge-queue batch of {commits.Count} commits ({string.Join(", ", named)}) landed between " +
+                "the last green run and the first red run; none is reverted automatically: revert them one at a time");
+        }
         if (commits.Count != 1 || commits[0] != 1)
             return Next(Step.Issue, $"{commits.Count} commits (or a merge commit) landed between the last green run and the first red run");
         if (evidence.Pulls is null) return Next(Step.Pulls);

@@ -83,7 +83,9 @@ public class RevertCulpritCommandTests
                     answer = new { workflow_runs = runs };
                 }
                 else if (args[1] == $"repos/o/r/compare/{Green}...{Red}")
-                    answer = new { commits = Enumerable.Range(0, Commits).Select(_ => new { parents = new[] { new { sha = Green } } }) };
+                    answer = new { commits = Enumerable.Range(0, Commits).Select(n => new { sha = n == Commits - 1 ? Red : new string('c', 40), parents = new[] { new { sha = Green } } }) };
+                else if (args[1] == $"repos/o/r/commits/{new string('c', 40)}/pulls")
+                    answer = new[] { new { number = 41, merged_at = "2026-11-09", @base = new { @ref = "main" }, merge_commit_sha = new string('c', 40), html_url = "https://github.com/o/r/pull/41" } };
                 else if (args[1] == $"repos/o/r/commits/{Red}/pulls")
                     answer = Enumerable.Range(0, Pulls).Select(n => new { number = 42 + n, merged_at = "2026-11-09", @base = new { @ref = "main" }, merge_commit_sha = Red, html_url = "https://github.com/o/r/pull/42" });
                 else throw new InvalidOperationException("Unexpected API read.");
@@ -232,7 +234,7 @@ public class RevertCulpritCommandTests
     [InlineData("conflict", "the revert does not apply cleanly to main")]
     [InlineData("push", "the revert branch could not be pushed (masked ***)")]
     [InlineData("green", "no green main run precedes the red spell")]
-    [InlineData("commits", "2 commits (or a merge commit) landed between the last green run and the first red run")]
+    [InlineData("commits", "a merge-queue batch of 2 commits (#41, #42) landed between the last green run and the first red run; none is reverted automatically: revert them one at a time")]
     [InlineData("pulls", "the culprit commit has 0 merged pull requests")]
     public void Refusals_open_one_exact_issue_and_block_a_later_revert(string failure, string why)
     {
