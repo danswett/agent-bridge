@@ -236,6 +236,22 @@ public sealed class RoleSeatClientTests
         Assert.Equal(RoleSeatId.For(Role), client.HeldBy(Session));
     }
 
+    // #8256 read: renewals that never reached the relay keep the binding for cleanup but verify no lead once the last confirmed
+    // renewal is a whole lease old.
+    [Fact]
+    public async Task Unanswered_renewals_past_a_lease_since_the_last_confirmed_one_record_no_lead()
+    {
+        var (time, relay, client) = Fake();
+        using var _ = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        relay.RenewUnanswered = true;
+        time.Advance(RoleSeatClient.Lease - TimeSpan.FromSeconds(1));
+        await client.RenewAllAsync();
+        Assert.Equal(RoleSeatId.For(Role), client.HeldBy(Session));
+        time.Advance(TimeSpan.FromSeconds(2));
+        Assert.Null(client.HeldBy(Session));
+    }
+
     // Readers (#7046 at 174cca7e): a renewal refused not-allowed (the registry not yet republished after a reconnect) keeps the
     // binding and retries; only a whole lease without a renewal, or a final refusal, gives it up. The client's own 20 s timer
     // also renews as fake time advances.

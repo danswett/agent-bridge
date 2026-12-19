@@ -126,7 +126,13 @@ public sealed class SessionReaperService : IAsyncDisposable
                         .Select(row => row.Eligible ? row with { Eligible = false, Reason = "dry-run: eligible" } : row).ToArray(),
                 };
                 due = SessionReaperPolicy.NextDue(snapshot, clock.GetUtcNow());
-                if (config.StalePolicy) { (receipt, nextStale) = PlanStale(receipt, evidence.Health); receipt = await RouteNoticesAsync(receipt, token); }
+                if (config.StalePolicy)
+                {
+                    // Staged: a routing cycle that fails or times out publishes neither unaddressed intents nor carried state age.
+                    var (planned, staged) = PlanStale(receipt, evidence.Health);
+                    var routed = await RouteNoticesAsync(planned, token);
+                    (receipt, nextStale) = (routed, staged);
+                }
                 else { staleHealth.Clear(); }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested || stop.IsCancellationRequested) { throw; }

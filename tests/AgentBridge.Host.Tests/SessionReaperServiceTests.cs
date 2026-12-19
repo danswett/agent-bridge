@@ -743,6 +743,23 @@ public sealed class SessionReaperServiceTests : IAsyncLifetime
         Assert.Contains(log, line => line == $"session reaper stale dry-run: notice for {Target.Session} undeliverable: no recorded lead");
     }
 
+    // #8256 read: a cycle whose routing fails publishes no unaddressed notice and carries no state age past the failure.
+    [Fact]
+    public async Task A_failed_routing_cycle_publishes_no_stale_intents_and_restarts_state_age()
+    {
+        var fail = false;
+        await using var service = Service(_ => Task.FromResult(Unresponsive()), () => Settings with { StalePolicy = true });
+        service.RouteLead = (_, _) => fail ? throw new InvalidOperationException() : Task.FromResult<LeadNoticeRoute?>(null);
+        await service.CycleAsync();
+        clock.Advance(TimeSpan.FromMinutes(15));
+        fail = true;
+        var failed = Assert.IsType<SessionReaperReceipt>(await service.CycleAsync());
+        Assert.Equal((null, "evidence unavailable (InvalidOperationException); all sessions kept"), (failed.Stale, failed.Problem));
+        fail = false;
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.Empty((await service.CycleAsync())!.Stale!);
+    }
+
     [Fact]
     public async Task Health_visibility_records_state_age_and_next_action_but_clears_age_after_missing_evidence()
     {
