@@ -108,9 +108,11 @@ public sealed class LaunchScanTests : LaunchFlowFixture
     [Fact]
     public void Agency_is_asked_only_for_profiles_and_launch_probes()
     {
-        var asks = typeof(AgencyCatalog).GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly)
-            .Select(m => m.Name).Order(StringComparer.Ordinal);
-        Assert.Equal(["ProbeAsync", "ProfilesAsync"], asks);
+        const System.Reflection.BindingFlags Any = System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic
+            | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly;
+        // Internal and private helpers count too, so a scan cannot come back behind an internal name; compiler-made lambdas do not.
+        var asks = typeof(AgencyCatalog).GetMethods(Any).Select(m => m.Name).Where(n => !n.StartsWith('<')).Order(StringComparer.Ordinal);
+        Assert.Equal(["ParseProfiles", "ProbeAsync", "ProfilesAsync"], asks);
     }
 
     // Agency lists no session with no conversation, so none is offered under it; Copilot alone keeps offering them.
