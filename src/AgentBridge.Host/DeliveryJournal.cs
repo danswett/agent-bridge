@@ -502,9 +502,15 @@ public sealed partial class DeliveryJournal : IDisposable
         }
     }
 
-    internal bool Proves(DeliveryJournalRecord record, string dataSha256) =>
-        record.ReceiptDigest is { } held && CryptographicOperations.FixedTimeEquals(
-            Encoding.ASCII.GetBytes(held), Encoding.ASCII.GetBytes(Receipt(record.Header.Id, dataSha256)));
+    // Holds the gate as every use of the one HMAC must (#8780 Q16): a caller under its own lock (the scheduler's) still shares it.
+    internal bool Proves(DeliveryJournalRecord record, string dataSha256)
+    {
+        lock (gate)
+        {
+            return record.ReceiptDigest is { } held && CryptographicOperations.FixedTimeEquals(
+                Encoding.ASCII.GetBytes(held), Encoding.ASCII.GetBytes(Receipt(record.Header.Id, dataSha256)));
+        }
+    }
 
     byte[] Mac(DeliveryJournalRecord record, string body, bool scratch = false) =>
         hmac.ComputeHash(StrictUtf8.GetBytes((scratch ? ScratchDomain + "\0" : "") +
