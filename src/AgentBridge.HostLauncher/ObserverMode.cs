@@ -105,7 +105,7 @@ internal static class ObserverMode
         var recovery = new ObserverRecovery(root, profileFolder, profile, install, control: ControlOf(self, new UpdateObserver(root).Read)) { Log = log };
         try
         {
-            new UpdateObserverLoop(root, profileFolder, TimeProvider.System, log)
+            new UpdateObserverLoop(root, profileFolder, TimeProvider.System, log) { Self = self }
                 .RunAsync(adapters?.Invoke() ?? new(hosts.For, WriterIntent.Alive, recovery.Actions, install.LauncherPassesSwitch, WriterIntent.Alive), ct)
                 .GetAwaiter().GetResult();
         }
