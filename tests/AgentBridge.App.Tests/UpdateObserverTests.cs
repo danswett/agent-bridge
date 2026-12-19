@@ -76,13 +76,23 @@ public sealed class UpdateObserverTests : IDisposable
         var observers = new UpdateObserver(root);
         var taken = new ManualResetEventSlim();
         var end = new ManualResetEventSlim();
-        // The first observer's thread takes it and then ends without releasing it, as a crashed observer would.
-        var first = new Thread(() => { if (observers.Take(TimeSpan.FromSeconds(5)) is not null) { taken.Set(); } end.Wait(); });
+        // The first observer's thread takes it and then ends without releasing it, as a crashed observer would. It keeps its
+        // singleton until then: a crashed observer's handle closes only after its thread is gone (#8764).
+        var first = new Thread(() =>
+        {
+            var held = observers.Take(TimeSpan.FromSeconds(5));
+            if (held is not null) { taken.Set(); }
+            end.Wait();
+            GC.KeepAlive(held);
+        });
         first.Start();
         Assert.True(taken.Wait(TimeSpan.FromSeconds(5)));
 
         Assert.Null(RunOnThread(() => observers.Take(TimeSpan.FromMilliseconds(100))));
 
+        // A collection here, as a full run's load brings, must not end the first observer's hold early (#8764).
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
         end.Set();
         first.Join();
         var replacement = RunOnThread(() =>
