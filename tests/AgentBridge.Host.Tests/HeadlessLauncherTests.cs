@@ -454,6 +454,29 @@ public sealed class HeadlessLauncherTests : IDisposable
         return (key, session);
     }
 
+    // #8170 read: profiles share the Copilot home, so retention in one profile keeps another profile's suspended session too; a profile
+    // folder that cannot be listed decides nothing.
+    [Fact]
+    public async Task Retention_keeps_every_profiles_suspended_sessions_and_fails_closed_when_the_profiles_cannot_be_listed()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Suspended(Open());
+        store!.Dispose();
+        store = null;
+        var kept = Directory.GetDirectories(root).Single(d => AgentBridge.Inbox.Store.InboxStore.IsStoreFolder(Path.GetFileName(d)));
+        var profiles = Path.Combine(root, "profiles");
+        var mine = Directory.CreateDirectory(Path.Combine(profiles, "work", "inbox")).FullName;
+        Directory.Move(kept, Path.Combine(Directory.CreateDirectory(Path.Combine(profiles, "other", "inbox")).FullName, Path.GetFileName(kept)));
+        Directory.CreateDirectory(Path.Combine(profiles, "no-inbox-yet"));
+        HeadlessLauncher Over(string? all) => new(() => true, () => null, () => null, mine, () => null, (_, _) => Keeper) { Profiles = all };
+
+        Assert.Empty(Over(null).SuspendedSessions()!);
+        Assert.Equal([session], Over(profiles).SuspendedSessions());
+        var unlisted = Path.Combine(root, "not-a-folder");
+        File.WriteAllText(unlisted, "");
+        Assert.Null(Over(unlisted).SuspendedSessions());
+    }
+
     [Fact]
     public async Task A_suspended_launch_is_resumed_by_a_keeper_that_loads_its_session()
     {
