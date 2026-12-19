@@ -203,6 +203,7 @@ public sealed class HostControl
 
     public HostStatus Status(bool fresh = false)
     {
+        DropRefusal();
         lock (gate) { return StatusLocked(fresh); }
     }
 
@@ -255,8 +256,32 @@ public sealed class HostControl
             McpRegistration = options.AgentSetup?.McpRegistration,
             SignInDevices = options.SignInDevices?.Invoke(Volatile.Read(ref appDevice)),
             AgentVerifications = options.AgentVerification?.Snapshot,
+            StopRefused = Said(),
         };
     }
+
+    // Why a stop is being refused (PlannedStops, HeadlessLauncher), before the refusal is answered: the app that was refused reads it
+    // from the status on the same pipe, and an app following the status sees it change.
+    // It carries the request of the stop being answered (the reporters run in that stop's own flow), so one caller's reason is never
+    // another's. One slot: a later refusal replaces it. UNDER gate THIS IS FIELD WORK ONLY (recording, reading, ending): no I/O, no other
+    // lock. Asking the inbox store whether the turn had ended ran its writer path under this gate (review of #8389); time alone ends it.
+    public void StopRefused(StopRefusal why)
+    {
+        lock (gate) { stopRefused = why with { At = options.Time.GetUtcNow(), Request = stopRequest.Value }; }
+        Changed();
+    }
+
+    StopRefusal? Said() => stopRefused is { At: { } at } why && options.Time.GetUtcNow() - at < StopRefusal.SaidFor ? why : null;
+
+    // Run out, or its stop accepted: dropped, and the status moved on so those following it are told (silently, the app kept showing it).
+    void DropRefusal(string? accepted = null)
+    {
+        lock (gate) { if (stopRefused is null || (Said() is not null && (accepted is null || stopRefused.Request != accepted))) { return; } stopRefused = null; }
+        Changed();
+    }
+
+    readonly AsyncLocal<string?> stopRequest = new();
+    StopRefusal? stopRefused;
 
     HostSettingsView Configured()
     {
@@ -364,6 +389,8 @@ public sealed class HostControl
                 return RelayAccount();
             case HostOps.Stop:
                 log("stopping: asked by the app");
+                // A refusal of this stop is kept under its own request; another caller's stop neither clears nor takes it.
+                stopRequest.Value = Read<HostStopRequest>(data)?.Request;
                 var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
                 var replacement = Read<HostStopRequest>(data)?.PlannedReplacement == true;
                 IDisposable? prepared;
@@ -397,6 +424,7 @@ public sealed class HostControl
                 }
                 // Accepted: the host stops once this is answered, or even if the answer cannot be sent (RunsIfUnsent, #4134), so the stop lease taken above
                 // is never given back here: a Stop the client did not hear is still a Stop.
+                DropRefusal(stopRequest.Value);
                 return new ChannelReply(new { stopping = true }, _ =>
                 {
                     if (abandonProbes) { options.AbandonUsageProbes?.Invoke(); }

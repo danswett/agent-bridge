@@ -97,6 +97,7 @@ public sealed class LocalApiTests : IAsyncLifetime
                 new IntakeState.AgentHomes(roots.CopilotHome, roots.ClaudeHome, roots.CodexHome),
                 new SetupAgents(), () => { }, new AgentSignInTests.Starter(), new SignInCommands(), _ => { }),
             Updates = updates,
+            Time = skew,
             Profile = "test",
             Folder = profile,
             Version = "0.1.0",
@@ -1258,6 +1259,75 @@ public sealed class LocalApiTests : IAsyncLifetime
         using var next = gate.TryEnterDelivery();
         Assert.NotNull(next);
     }
+
+    // Dec 18: the app could say only the refusal's words. What was busy is in the status it reads next, and in the log in the same words.
+    [Theory]
+    [InlineData("delivery")]
+    [InlineData("workerUncertain")]
+    [InlineData("stopUnderWay")]
+    public async Task A_refused_stop_keeps_its_old_words_and_says_what_was_busy_in_the_status_and_the_log(string kind)
+    {
+        var gate = new DeliveryGate();
+        var planned = new PlannedStops(gate, TimeSpan.FromMilliseconds(50), m => { lock (logged) { logged.Add(m); } }) { Refused = why => control.StopRefused(why) };
+        prepareStop = () => planned.PrepareStopAsync();
+        var delivery = kind == "delivery" ? gate.TryEnterDelivery() : null;
+        if (kind == "workerUncertain") { gate.MarkWorkerUncertain(null); }
+        var held = kind == "stopUnderWay" ? await planned.PrepareStopAsync() : null;
+        var ch = await ConnectAsync();
+        Assert.Null((await ch.CallAsync<HostStatus>(HostOps.Status)).StopRefused);
+
+        var refused = await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop, new { request = "mine" }));
+
+        Assert.Equal(HostStopRequest.DeliveryBusy, refused.Message);
+        var raw = await ch.CallAsync(HostOps.Status);
+        Assert.Equal((kind, "mine"), (raw.GetProperty("stopRefused").GetProperty("kind").GetString(), raw.GetProperty("stopRefused").GetProperty("request").GetString()));
+        var said = raw.Deserialize<HostStatus>(ProtocolJson.Options)!.StopRefused!;
+        Assert.NotNull(said.At);
+        lock (logged) { Assert.Contains($"the host was not stopped: {said.Says()}", logged); }
+        Assert.Equal(0, Volatile.Read(ref stops));
+
+        // Review of #8389: another caller's stop cleared the reason. Accepted, it leaves it; refused, it replaces it under its own request.
+        delivery?.Dispose();
+        held?.Dispose();
+        if (kind == "workerUncertain") { return; }
+        var other = await ConnectAsync();
+        await other.CallAsync(HostOps.Stop, new { request = "theirs" });
+        Assert.Equal("mine", control.Status().StopRefused?.Request);
+        await Assert.ThrowsAsync<HostErrorException>(() => other.CallAsync(HostOps.Stop, new { request = "theirs" }));
+        Assert.Equal("theirs", control.Status().StopRefused?.Request);
+    }
+
+    // A reason is said for StopRefusal.SaidFor and no longer, and ends when a stop for its request is accepted. Review of #8389: a
+    // status read that found it run out dropped it without moving the status on, so the app following the status kept showing it.
+    [Fact]
+    public async Task A_reason_ends_with_its_time_or_its_stop_accepted_and_those_following_the_status_are_told()
+    {
+        var (ch, watching) = (await ConnectAsync(), await ConnectAsync());
+        await watching.CallAsync(HostOps.Subscribe);
+        // Waits until those following the status are told this request's reason (null: none).
+        async Task Told(string? request) { while ((await NextAsync(watching)).Data.Deserialize<HostStatus>(ProtocolJson.Options)!.StopRefused?.Request != request) { } }
+        async Task RefusedAsync()
+        {
+            prepareStop = () => { control.StopRefused(new StopRefusal(StopRefusalKind.Delivery)); return Task.FromResult<IDisposable?>(null); };
+            await Assert.ThrowsAsync<HostErrorException>(() => ch.CallAsync(HostOps.Stop, new { request = "mine" }));
+            await Told("mine");
+        }
+        await RefusedAsync();
+        skew.By = TimeSpan.FromSeconds(59);
+        Assert.NotNull((await ch.CallAsync<HostStatus>(HostOps.Status)).StopRefused);
+        skew.By = TimeSpan.FromSeconds(60); // StopRefusal.SaidFor, as the contract says it
+        Assert.Null((await ch.CallAsync<HostStatus>(HostOps.Status)).StopRefused);
+        await Told(null);
+        skew.By = default;
+        await RefusedAsync();
+        prepareStop = () => Task.FromResult<IDisposable?>(new CancellationTokenSource());
+        await ch.CallAsync(HostOps.Stop, new { request = "theirs" });
+        Assert.Equal("mine", control.Status().StopRefused?.Request);
+        await ch.CallAsync(HostOps.Stop, new { request = "mine" });
+        await Told(null);
+    }
+    sealed class Skew : TimeProvider { public TimeSpan By; public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + By; }
+    readonly Skew skew = new();
 
     [Fact]
     public async Task An_update_stop_holds_new_deliveries_and_waits_out_one_a_planned_stop_would_refuse_for()

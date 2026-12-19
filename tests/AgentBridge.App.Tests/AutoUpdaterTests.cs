@@ -5991,6 +5991,87 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.False(updater.Applied);
     }
 
+    static readonly StopRefusal InATurn = new(StopRefusalKind.HeadlessTurn, Make.T0, "8a9ba650-0000-4000-8000-000000000001", "Harbor");
+
+    // Dec 18: Restart to update waited on a headless session's turn and the app said "because of an unexpected error. Details: a delivery or
+    // typing is still in progress"; only host.log named the session. A host that says what was busy is quoted; an older one gets a wait's words.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [Trait("Category", "Network")]
+    public async Task A_local_restart_the_host_holds_says_what_it_waits_for_and_never_calls_it_an_unexpected_error(bool hostSays)
+    {
+        updaterUi = new Recording([]);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Working));
+        await auto.TickAsync();
+        // Said only as the stop is refused: what the app shows was read after the refusal, not from a status it already had.
+        host.On(HostOps.Stop, asked =>
+        {
+            if (hostSays) { host.Status = host.Status with { StopRefused = InATurn with { Request = asked.GetProperty("request").GetString() } }; }
+            throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+        });
+        var banner = AppUpdateViewModel.For(auto);
+        auto.StateChanged += banner.Changed;
+        var installing = banner.RestartAsync(_ => Task.FromResult(true));
+        await Wait.UntilAsync(() => auto.WaitingForDelivery, "the cancellable wait");
+
+        Assert.Equal(hostSays ? "Waiting for Harbor to finish its turn before updating. You can cancel this restart."
+            : "Waiting for delivery to finish before retrying the update. You can cancel this restart.", banner.Message);
+        Assert.Equal(hostSays ? "Waiting to update" : "Waiting for delivery", banner.ActionStatus);
+        Assert.Equal("Cancel restart", banner.ActionLabel);
+        // The app's log and the host's (StopRefusal.Says) name the same session in the same words.
+        Assert.Contains(log, l => l.Contains("waiting to install 0.2.0: " + (hostSays ? "headless session Harbor (8a9ba650) is in a turn" : AutoUpdater.DeliveryHold)));
+
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host");
+        time.Advance(TimeSpan.FromMinutes(5));
+        var why = await installing.WaitAsync(FakeHost.Patience);
+
+        Assert.Equal(hostSays ? AutoUpdater.StillBusy + InATurn.Says() : AutoUpdater.DeliveryHold, why);
+        Assert.Equal("The update didn't install because " + (hostSays ? "headless session Harbor (8a9ba650) is in a turn"
+            : "a delivery, typing or a headless session's turn was still in progress on this machine")
+            + ". Nothing was interrupted; try again once that has finished.", banner.Message);
+        Assert.DoesNotContain("unexpected", banner.Message);
+        Assert.Equal("Try again", banner.ActionLabel);
+        Assert.False(updater.Applied);
+        Assert.Equal(2, host.Sent(HostOps.Stop).Count);
+    }
+
+    // The automatic path and the account's devices read State.Waiting: it names what holds the install; the log says each reason once.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_install_held_between_turns_tells_the_devices_what_holds_it_and_logs_each_reason_once()
+    {
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        await StartAsync();
+        var said = InATurn;
+        host.On(HostOps.Stop, asked => { host.Status = host.Status with { StopRefused = said with { Request = asked.GetProperty("request").GetString() } }; throw new InvalidOperationException(HostStopRequest.DeliveryBusy); });
+
+        await TwoIdleTicksAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(InATurn.Says()) == true, "the install held by a turn");
+        Assert.Contains("; retrying at ", auto.State.Waiting);
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host still there");
+
+        time.Advance(TimeSpan.FromMinutes(1));
+        await auto.TickAsync();
+        await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count == 2 && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
+        Assert.Single(log, l => l.Contains($"waiting to install 0.2.0: {InATurn.Says()}"));
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host still there again");
+
+        said = new StopRefusal(StopRefusalKind.Delivery, Make.T0);
+        time.Advance(TimeSpan.FromMinutes(2));
+        await auto.TickAsync();
+        await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count == 3 && auto.State.Waiting?.Contains(said.Says()) == true, "the install held by a delivery");
+        Assert.Single(log, l => l.Contains($"waiting to install 0.2.0: {said.Says()}"));
+        Assert.DoesNotContain(InATurn.Says(), auto.State.Waiting);
+        Assert.False(updater.Applied);
+        // Review of #8389: the reason stayed on show through the back-off after it was over. A status poll without it ends it here.
+        host.Status = host.Status with { StopRefused = null };
+        await connection.RefreshStatusAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the reason gone once the host no longer says it");
+        Assert.DoesNotContain(said.Says() + ";", auto.State.Waiting);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_delivery_retry_saves_no_private_feed_location_in_preferences()

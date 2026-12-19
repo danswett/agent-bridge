@@ -1241,12 +1241,16 @@ public sealed partial class HostManager
             // stopping is not started again.
             if (installing) { restoreUpdateHost = true; }
             MarkStopped();
+            var asking = Guid.NewGuid().ToString("N");
             try
             {
-                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement), timeout: replacement ? HostStopRequest.ReplacementCall : TimeSpan.FromSeconds(25), ct: ct);
+                await ch.CallAsync(HostOps.Stop, new HostStopRequest(probeWait is null, replacement, asking), timeout: replacement ? HostStopRequest.ReplacementCall : TimeSpan.FromSeconds(25), ct: ct);
                 (stopPossiblyAccepted, stoppingHost) = (true, stopping);
             }
-            catch (HostErrorException e) { throw new HostRefusedException(e.Message); }
+            catch (HostErrorException e)
+            {
+                throw new HostRefusedException(e.Message) { Stop = e.Message == HostStopRequest.DeliveryBusy ? await StopRefusedAsync(ch, asking, StopReasonWait, ct) : null };
+            }
             catch (Exception e) when (e is IOException or TimeoutException)
             {
                 // The reply may have been lost after the host accepted and began stopping.
@@ -1283,6 +1287,19 @@ public sealed partial class HostManager
             throw new HostBusyException(RestartFailure($"the host (pid {stillRunning}) did not exit after stopping; it was not forcibly ended because a delivery may still be active", waitingSince, stillRunning));
         }
         return reached;
+    }
+
+    // What the host says was busy (HostStatus.StopRefused), read on the pipe whose stop it refused and taken only for that very stop. Null
+    // from an older host and when the read fails or is slow: the refusal stands, and the marker's clean-up after it must not wait on it.
+    public TimeSpan StopReasonWait { get; init; } = TimeSpan.FromSeconds(1);
+
+    // The bound is on the whole read, send included: a channel's own timeout starts only once the request is sent (review of #8389).
+    internal static async Task<StopRefusal?> StopRefusedAsync(IClientChannel ch, string asking, TimeSpan wait, CancellationToken ct)
+    {
+        using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        bound.CancelAfter(wait);
+        try { return (await ch.CallAsync<HostStatus>(HostOps.Status, timeout: wait, ct: bound.Token).WaitAsync(bound.Token)).StopRefused is { } why && why.Request == asking ? why : null; }
+        catch (Exception e) when (e is IOException or TimeoutException or HostErrorException or System.Text.Json.JsonException or OperationCanceledException) { return null; }
     }
 
     // The launcher (agent-bridge-hostw) outlives a host it is about to start again: between crash
@@ -1777,7 +1794,11 @@ public sealed class WindowsLogonTasks : ILogonTasks
 }
 
 // The host answered a stop or restart with no, and is still running.
-public sealed class HostRefusedException(string reason) : InvalidOperationException(reason);
+public sealed class HostRefusedException(string reason) : InvalidOperationException(reason)
+{
+    // What the host said was busy when it refused to stop with DeliveryBusy; null when it said nothing more (an older host).
+    public StopRefusal? Stop { get; init; }
+}
 
 // The host was not stopped: a usage probe tied to it is still finishing, or it could not say (#238).
 public sealed class HostBusyException(string reason, Exception? inner = null) : InvalidOperationException(reason, inner)
