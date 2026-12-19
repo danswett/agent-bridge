@@ -1,4 +1,5 @@
 using AgentBridge.Host;
+using AgentBridge.Protocol;
 using Xunit;
 
 public sealed partial class MailboxDeliveryTests
@@ -64,6 +65,22 @@ public sealed partial class MailboxDeliveryTests
         await Pump(rig, DeliveryLaneScheduler.Reprobe);
         Assert.Equal(2, composer.Typed.Count); Assert.Empty(typed); // probed again, never typed (owner HOLD)
         Assert.True(time.GetUtcNow() - start < TimeSpan.FromMinutes(14));
+    }
+
+    // #8543 review: Claude has no own-text clear, so a probe whose Enter it never took is entered once more on an exact read (bounded
+    // like a clear), and a recovery that keys nothing still spends one of its tries: it never retries every pass, shadowing fresh probes.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_Claude_probe_left_in_an_idle_box_is_entered_again_or_its_keyless_recovery_is_bounded(bool reenters)
+    {
+        agent = AgentKind.Claude;
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
+        (composer.Holding, composer.Reenters) = (true, reenters); // its Enter went, but Claude never took the line; Clears false
+        await Pump(rig, DeliveryLaneScheduler.Reprobe - TimeSpan.FromMinutes(1));
+        Assert.Equal((reenters ? 1 : 2, !reenters), (composer.Reentered, composer.Holding));
+        Assert.Empty(typed); Assert.Single(composer.Typed); Assert.Equal(0, composer.Entered);
     }
 
     // The dispatch pump's contract, without its timers: a pass while work is pending (retried on its backoff), else sleep until WakeAt.

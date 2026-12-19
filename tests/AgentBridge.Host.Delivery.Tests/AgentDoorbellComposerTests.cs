@@ -112,6 +112,22 @@ public sealed class AgentDoorbellComposerTests
         Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
     }
 
+    // #8543 review: words whose Enter went but which Claude left in its box (absorbed) are entered once more on a fresh exact read, as
+    // Copilot's are; Claude has no own-text clear, so without this a probe left there could never be recovered. Nothing else gets a key.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void Words_whose_Enter_was_absorbed_are_entered_again_only_on_an_exact_read(AgentKind agent)
+    {
+        var (composer, screen, _) = Open(agent);
+        Assert.False(composer.ReenterOwn(S, Ring, () => true)); // nothing entered yet
+        Assert.Equal(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
+        screen.Input = Ring; Assert.False(composer.ReenterOwn(S, "other", () => true)); Assert.False(composer.ReenterOwn(S, Ring, () => false));
+        Assert.Single(screen.Submitted);
+        Assert.True(composer.ReenterOwn(S, Ring, () => true));
+        Assert.Equal([Ring, Ring], screen.Submitted);
+        screen.Input = Ring + " and more"; Assert.False(composer.ReenterOwn(S, Ring, () => true));
+        Assert.Equal(2, screen.Submitted.Count);
+    }
+
     // The idle proof is held again at the paste's own fence: a turn starting between the look and the keys types nothing.
     [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
     public void A_turn_starting_right_before_the_paste_types_no_key(AgentKind agent)

@@ -85,6 +85,15 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             if (Clears == true) { Holding = false; }
             return Clears;
         }
+        public bool Reenters; // ReenterOwn: its own line whose Enter went is entered again
+        public int Reentered;
+        public bool? ReenterOwn(string session, string text, Func<bool> enter, (int Pid, long StartedAt)? recovered = null)
+        {
+            Reentered++;
+            if (!Reenters || !Holding || Foreign is not null || !enter()) { return false; }
+            Holding = false;
+            return true;
+        }
     }
 
     // #5968: parked locally as doorbell-parked, and on the fleet wire only as one of LaneErrors' closed reasons.
