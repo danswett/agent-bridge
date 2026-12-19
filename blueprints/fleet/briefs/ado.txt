@@ -1,0 +1,3 @@
+PROVIDER: Azure DevOps
+- Work items, pull requests, pipelines and reviews live in Azure DevOps; use the ADO tools for them.
+- Review status: vote and comment on the Azure DevOps pull request at its exact iteration.

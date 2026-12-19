@@ -277,6 +277,10 @@ sensitive_paths:
   - src/AgentBridge.Relay/**
   - src/AgentBridge.Local/**
   - src/AgentBridge.Injector/**
+  # The standing rules every fleet launch types into a session, and their composer
+  # (docs/design/shared-launch-brief.md).
+  - blueprints/fleet/briefs/**
+  - src/AgentBridge.Blueprint/Briefs/**
   # Who may call the host, and what it does for a remote device: typing, answering, launching.
   - src/AgentBridge.Host/CallerGuard.cs
   - src/AgentBridge.Host/LocalApi.cs
