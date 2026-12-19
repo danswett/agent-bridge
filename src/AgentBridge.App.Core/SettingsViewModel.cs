@@ -389,6 +389,8 @@ public sealed partial class SettingsViewModel : Observable
                 var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope, RegisterMcp: registerMcp));
                 if (saved.Settings.AgentMessagingScope != scope) { throw new InvalidOperationException("The host did not save the agent messaging scope."); }
                 await host.RefreshStatusAsync();
+                // Saved, with something to say about the MCP entry (#8397): shown where a failure would be, after the switch shows what was saved.
+                if (saved.McpProblem is { } problem) { throw new InvalidOperationException(problem); }
             });
         }
     }

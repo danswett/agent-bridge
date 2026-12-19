@@ -528,6 +528,7 @@ public sealed class HostControl
         }
         // MCP failure must not leave the live host using permissions already revoked in config.
         AgentMcpRegistrationNotice? mcp = null;
+        string? mcpProblem = null;
         if (request.AgentMessagingScope is not null || request.RegisterMcp)
         {
             try { mcp = options.AgentSetup?.MessagingMcp(Configured().AgentMessagingScope == "same-person", ownedOnly: !request.RegisterMcp); }
@@ -535,7 +536,11 @@ public sealed class HostControl
             {
                 Changed();
                 log($"agent messaging scope saved but MCP setup failed: {e.Message}");
-                throw new InvalidOperationException($"Messaging scope was saved, but MCP setup failed: {e.Message}", e);
+                // Only a registration the person asked for with this save fails it (#8397). Saving the scope and keeping
+                // an existing entry current are separate: before, an entry the host would not touch made every scope save
+                // an error, though the scope had been saved.
+                if (request.RegisterMcp) { throw new InvalidOperationException($"Messaging scope was saved, but MCP setup failed: {e.Message}", e); }
+                mcpProblem = $"Messaging scope was saved. The {Product.Name} MCP entry was left as it is: {e.Message}";
             }
         }
         log($"settings changed by the app{(request.RemoteApproval is { } r ? $": remote approval {(r ? "on" : "off")}" : "")}{(request.RemoteFolderTrust is { } t ? $"; folder trust from devices {(t ? "on" : "off")}" : "")}{(devices is not null ? $"; devices approved for folder trust: {(devices.Count == 0 ? "none" : string.Join(", ", devices.Select(d => d[..8])))}" : "")}{(request.DevBoxKeepAwake is { } k ? $"; Dev Box keep-awake {(k ? "on" : "off")}" : "")}{(request.PhoneSignIn is { } p ? $"; sign-in from devices {(p ? "on" : "off")} at the next start" : "")}{(request.Name is not null ? "; machine name changed" : "")}");
@@ -543,7 +548,7 @@ public sealed class HostControl
         if (request.AgentMessagingScope is { } messagingScope) { log($"agent messaging scope changed by the app: {messagingScope}"); }
         var now = Configured();
         Changed();
-        return new SettingsResult(now, NeedsRestart(now), McpRegistration: mcp);
+        return new SettingsResult(now, NeedsRestart(now), McpRegistration: mcp, McpProblem: mcpProblem);
     }
 
     // Only ever with the relay that issued the account, so the app never sends the token
