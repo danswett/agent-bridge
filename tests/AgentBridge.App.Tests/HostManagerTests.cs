@@ -485,14 +485,15 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         public Task StoppingAsync() => release;
     }
 
-    HostManager RecoveryManager(IProcesses old, FakeTimeProvider clock, Func<bool> pipeDown, Func<LocalEndpoint>? endpoint = null)
+    // An old host that outlasts its stop: these tests take the stop's window as the 10 s StopTimeout, not the 90 s replacement fence.
+    HostManager RecoveryManager(IProcesses old, FakeTimeProvider clock, Func<bool> pipeDown, Func<LocalEndpoint>? endpoint = null, TimeSpan? exitWait = null)
     {
         var m = new HostManager(manager.Layout, tasks, old, ct =>
         {
             if (pipeDown()) { throw new IOException("the old host's pipe is closed"); }
             return LocalClient.ConnectAsync(endpoint?.Invoke() ?? host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
         }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
-        { Time = clock, Poll = TimeSpan.FromMilliseconds(1), InstallHostImage = _ => manager.Layout.HostExe };
+        { Time = clock, Poll = TimeSpan.FromMilliseconds(1), InstallHostImage = _ => manager.Layout.HostExe, ReplacementExitWait = exitWait ?? TimeSpan.FromSeconds(10) };
         Hermetic(m);
         return m;
     }
@@ -781,6 +782,47 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(planned);
     }
 
+    // VM5, 0.1.15455 -> 0.1.15813: a host still starting accepted the update's stop, answered on its pipe while it finished starting,
+    // then exited 71 s later. The app waited its 10 s StopTimeout and failed the install. An accepted update stop is waited for up to
+    // the replacement fence; past it, the stop fails as before, and nothing is forcibly ended.
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(30, true)]
+    [InlineData(95, false)]
+    public async Task An_update_stop_the_host_accepted_waits_up_to_the_replacement_fence_for_it_to_exit(int exitsAfter, bool installs)
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        var slow = FakeHost.Patience * 3;
+        long accepted = 0;
+        int pipeDown = 0, replacements = 0;
+        var exiting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool Exited()
+        {
+            var at = Interlocked.Read(ref accepted);
+            if (at == 0 || clock.GetUtcNow().UtcTicks - at < TimeSpan.FromSeconds(exitsAfter).Ticks) { return false; }
+            exiting.TrySetResult();
+            return true;
+        }
+        var old = new DrainingProcesses(pid => pid == 4242 && !Exited(), clock, () => RestartFakeHost(ref replacements, ref pipeDown));
+        // The old run's pipe answers until it exits; each look at it is a second on the update's clock.
+        var m = RecoveryManager(old, clock, () => { clock.Advance(TimeSpan.FromSeconds(1)); _ = Exited(); return false; }, exitWait: HostStopRequest.ReplacementFence);
+        host.HoldStop = exiting;
+        host.StopsWhenAsked(data =>
+        {
+            Assert.True(data.GetProperty("plannedReplacement").GetBoolean());
+            Interlocked.Exchange(ref accepted, clock.GetUtcNow().UtcTicks);
+        });
+        host.Start();
+        var applied = false;
+
+        var error = await Record.ExceptionAsync(() => m.StopAndApplyAsync(() => { }, () => applied = true, waitForFiles: false, abandonUsageProbes: true)).WaitAsync(slow);
+
+        if (installs) { Assert.Null(error); }
+        else { Assert.Contains("did not exit after stopping", Assert.IsType<HostBusyException>(error).Message, StringComparison.Ordinal); }
+        Assert.Equal(installs, applied);
+        Assert.Single(host.Sent(HostOps.Stop));
+        Assert.Equal(0, old.Killed);
+    }
     [Fact]
     [Trait("Category", "Network")]
     public async Task Failed_update_recovery_leaves_an_answering_host_alone_when_it_refused_the_stop()

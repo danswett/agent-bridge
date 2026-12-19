@@ -231,6 +231,8 @@ public sealed partial class HostManager
 
     public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(20);
     public TimeSpan StopTimeout { get; init; } = TimeSpan.FromSeconds(10);
+    // How long a host that accepted an update's stop has to exit: the replacement fence it was told.
+    public TimeSpan ReplacementExitWait { get; init; } = HostStopRequest.ReplacementFence;
     public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(250);
     public TimeSpan RecoveryReportTimeout { get; init; } = TimeSpan.FromMinutes(10);
     // The clock every start and stop timeout is measured on; tests step or hold it. The stop's
@@ -1270,13 +1272,17 @@ public sealed partial class HostManager
             MarkStopped();
         }
         var waitingSince = Time.GetUtcNow();
-        try { await WaitAsync(running: false, StopTimeout, ct); }
+        // A host that accepted an update's stop may still be finishing its startup (VM5, 0.1.15813: it exited 71 s later), and
+        // exits within the replacement fence it was told; any other stop keeps StopTimeout.
+        var fenced = reached && replacement;
+        var exitWait = fenced ? ReplacementExitWait : StopTimeout;
+        try { await WaitAsync(running: false, exitWait, ct); }
         catch (TimeoutException) when (pid is { } p)
         {
             throw new HostBusyException(RestartFailure($"the host (pid {p}) did not exit after stopping; it was not forcibly ended because a delivery may still be active", waitingSince, p));
         }
         // Its pipe is gone; wait for the process too, so its files can be replaced (an update).
-        var deadline = Time.GetUtcNow() + StopTimeout;
+        var deadline = fenced ? waitingSince + exitWait : Time.GetUtcNow() + StopTimeout;
         while (pid is { } p && processes.IsRunning(p) && Time.GetUtcNow() < deadline) { await Task.Delay(Poll, ct); }
         if (pid is { } stillRunning && processes.IsRunning(stillRunning))
         {
