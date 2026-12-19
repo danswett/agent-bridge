@@ -24,7 +24,6 @@ public static class SendCommands
         string? token, Func<string, object?, Task<JsonElement>>? exchange, TextReader? input = null, Func<Stream>? standardInput = null,
         Func<TimeSpan, Task>? lookupRetryDelay = null, Func<TimeSpan, Task>? busyRetryDelay = null)
     {
-        var byId = args.Contains("--session-id") || args.Contains("--role") || args.Contains("--role-id") || args.Contains("--role-class") || args.Contains("--subject");
         try
         {
             var values = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -58,6 +57,7 @@ public static class SendCommands
             var roleId = values.GetValueOrDefault("--role-id");
             var roleClass = values.GetValueOrDefault("--role-class");
             var subject = values.GetValueOrDefault("--subject");
+            var byId = sessionId is not null || role is not null || roleId is not null || roleClass is not null || subject is not null;
             var text = values.GetValueOrDefault("--text");
             var textFile = values.GetValueOrDefault("--text-file");
             var reason = values.GetValueOrDefault("--reason");
