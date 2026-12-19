@@ -19,6 +19,10 @@ public sealed partial class ReplyService
     // Stopped handoffs per session since its last whole one, which bounds the stop, take out and offer again loop.
     readonly ConcurrentDictionary<string, int> withdrawals = new(StringComparer.Ordinal);
 
+    // The one injector site for the keys a lane resume types into a Claude or Codex box: the recovery Enter and taking a
+    // stopped handoff back out. Both are one fenced send held to the pinned box (#6337 ratchet: no new sites).
+    Task<InjectionResult> ResumeKeysAsync(int pid, KeyPlan plan) => injector.InjectAsync(pid, plan);
+
     // Takes the typed start of `owned` back out of the box with end-of-line then clear-to-start, read back before
     // every press and after it, under the fence and screen checks the handoff was typed under, until the box reads
     // empty. Null when it does; "foreign-draft" when the box holds anything that is not the start of these words;
@@ -40,7 +44,7 @@ public sealed partial class ReplyService
             if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor))) { return "composer-unverified"; }
             var plan = new KeyPlan([new KeySend("\u0005\u0015", false, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = fence };
             InjectionResult result;
-            try { result = await injector.InjectAsync(pid, plan); }
+            try { result = await ResumeKeysAsync(pid, plan); }
             catch (Exception e) { log($"the injector failed taking back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
             if (result.Status != InjectionStatus.Typed) { return "composer-unverified"; }
             await Task.Delay(options.PollInterval, options.Time);
