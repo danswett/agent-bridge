@@ -21,6 +21,7 @@ public partial class AgentLiteSenderTests
         public Exception? FetchFails;
         public int Puts;
         public int StallAt = -1;
+        public TaskCompletionSource? ForgetGate;
 
         public async Task<BlobRef> PutAsync(string to, string path, string sha256, CancellationToken ct)
         {
@@ -33,7 +34,7 @@ public partial class AgentLiteSenderTests
             return new BlobRef { Id = id, Key = Attachments.Base64Url(RandomNumberGenerator.GetBytes(32)) };
         }
 
-        public Task ForgetAsync(BlobRef blob) { lock (Forgotten) { Forgotten.Add(blob.Id); } return Task.CompletedTask; }
+        public Task ForgetAsync(BlobRef blob) { lock (Forgotten) { Forgotten.Add(blob.Id); } return ForgetGate?.Task ?? Task.CompletedTask; }
 
         public async Task FetchAsync(BlobRef blob, long size, Stream output, Action<long> progress, CancellationToken cancellationToken)
         {
@@ -67,9 +68,9 @@ public partial class AgentLiteSenderTests
         public void Dispose() { Store.Dispose(); try { Directory.Delete(Folder, true); } catch (IOException) { } }
     }
 
-    static AgentLiteSender Remote(Rig r, BlobRelay relay, Target target, TimeSpan? stageFor = null) =>
+    static AgentLiteSender Remote(Rig r, BlobRelay relay, Target target, TimeSpan? stageFor = null, TimeSpan? forgetFor = null) =>
         new(r.Mode, r.Link, _ => r.Live, () => { r.Signed++; return r.Signer; }, OwnStatic, null, TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20))
-        { Blobs = relay, Requests = target, StagePoll = TimeSpan.FromMilliseconds(10), StageFor = stageFor ?? TimeSpan.FromMinutes(20) };
+        { Blobs = relay, Requests = target, StagePoll = TimeSpan.FromMilliseconds(10), StageFor = stageFor ?? TimeSpan.FromMinutes(20), ForgetFor = forgetFor ?? TimeSpan.FromMinutes(1) };
 
     // The message reaches the target's receiver, judged on a channel from this host.
     static void ReceivingThere(Rig r, ILiteDeliver deliver)
@@ -208,6 +209,27 @@ public partial class AgentLiteSenderTests
         Assert.True(result.NothingSent);
         Assert.Equal(relay.Sealed.Keys, relay.Forgotten.Distinct());
         Assert.Equal((0, 0), (target.Asked, r.Link.Opened));
+    }
+
+    // #8433: forgetting is bounded too, so slow deletes after the deadline still answer within the caller's wait.
+    [Fact]
+    public async Task Slow_forgets_after_the_deadline_do_not_hold_the_answer_past_the_forget_budget()
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var relay = new BlobRelay { StallAt = 2, ForgetGate = new() };
+        using var target = new Target(relay);
+        var sender = Remote(r, relay, target, stageFor: TimeSpan.FromMilliseconds(300), forgetFor: TimeSpan.FromMilliseconds(200));
+        try
+        {
+            var result = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hi") { Files = [files.Put("a.txt", [1]), files.Put("b.txt", [2]), files.Put("c.txt", [3])] }, default)
+                .WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(LiteKind.Refused, result.Kind);
+            Assert.True(result.NothingSent);
+            Assert.Equal(relay.Sealed.Keys.Order(), relay.Forgotten.Distinct().Order());
+        }
+        finally { relay.ForgetGate.TrySetResult(); }
     }
 
     [Fact]

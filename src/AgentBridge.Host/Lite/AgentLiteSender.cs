@@ -75,6 +75,8 @@ public sealed class AgentLiteSender(
     // How often a send asks the target host how far its files have got, and for how long (a whole 100 MiB fetch is seconds on a desktop's link).
     internal TimeSpan StagePoll { get; init; } = TimeSpan.FromSeconds(1);
     internal TimeSpan StageFor { get; init; } = TimeSpan.FromMinutes(20);
+    // #8433: how long a send waits for its blobs to be forgotten. StageFor plus this stays inside SendCommands.AttachTimeout (22 min).
+    internal TimeSpan ForgetFor { get; init; } = TimeSpan.FromMinutes(1);
     // e-s: the target supervisor's availability answer (inbox-contract §7.2); null (production today) asks nothing.
     public ILiteAvailability? Availability { get; init; }
     // The contract's code for a send held while its target host updates; not acceptance (InboxHost.Updating).
@@ -271,10 +273,17 @@ public sealed class AgentLiteSender(
         static string Flat(string text) => new([.. text.Take(200).Select(c => char.IsControl(c) ? ' ' : c)]);
     }
 
-    // Best effort: a blob nobody fetches is deleted by the store within two days anyway.
+    // Best effort: a blob nobody fetches is deleted by the store within two days anyway. The deletes run together and the send waits
+    // for them at most ForgetFor (#8433); any still going finish on their own.
     async Task ForgetAsync(IReadOnlyList<BlobRef> blobsGone)
     {
-        foreach (var blob in blobsGone)
+        if (blobsGone.Count == 0) { return; }
+        var all = Task.WhenAll(blobsGone.Select(Forget));
+        using var stop = new CancellationTokenSource();
+        await Task.WhenAny(all, Task.Delay(ForgetFor, time, stop.Token)).ConfigureAwait(false);
+        stop.Cancel();
+
+        async Task Forget(BlobRef blob)
         {
             try { await Blobs!.ForgetAsync(blob).ConfigureAwait(false); }
             catch (Exception e) when (e is not OutOfMemoryException) { }
