@@ -148,6 +148,12 @@ public sealed class McpShimHostImageTests : IDisposable
         Assert.Equal(host, Started());
         Assert.Contains("host pointer names an invalid path", Assert.Single(said));
 
+        // #8713 review (Q17): a drive or volume root has no folder; that is a failed check too, not an error.
+        said.Clear();
+        PointWithRuntime(Path.GetPathRoot(SessionRuntime)!, Both());
+        Assert.Equal(host, Started());
+        Assert.Contains("host pointer names a root, not a file", Assert.Single(said));
+
         said.Clear();
         File.WriteAllText(pointer, JsonSerializer.Serialize(new Dictionary<string, object> { ["host"] = host, ["sha256"] = Both(), ["runtime"] = "not an object" }));
         Assert.Equal(host, Started());

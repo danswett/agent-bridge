@@ -46,7 +46,7 @@ internal static partial class HostImage
                 var (copy, copyHashes) = runtime.Value.Image ?? throw new HostImageException("host pointer is malformed");
                 if (!Path.IsPathFullyQualified(runtimeRoot) || !Path.IsPathFullyQualified(copy)) { throw new HostImageException("host pointer names a path that is not fully qualified"); }
                 var root = Path.TrimEndingDirectorySeparator(Full(runtimeRoot));
-                var folder = Path.GetDirectoryName(Full(copy))!;
+                var folder = Path.GetDirectoryName(Full(copy)) ?? throw new HostImageException("host pointer names a root, not a file");
                 if (Under(root, folder) && (!string.Equals(Path.GetDirectoryName(folder), root, Comparison) || !Hex().IsMatch(Path.GetFileName(folder))))
                 { throw new HostImageException("runtime copy is not a folder directly under the session runtime"); }
                 return Verify(copy, copyHashes, root, "the session runtime");
@@ -77,7 +77,7 @@ internal static partial class HostImage
         { throw new HostImageException($"host pointer names an image outside {where}"); }
         if (!string.Equals(Path.GetFileName(full), ExeName, comparison)) { throw new HostImageException("host pointer names something other than the host"); }
         if (!hashes.Keys.Any(k => string.Equals(k, ExeName, comparison))) { throw new HostImageException("host pointer records no hash for the host"); }
-        var folder = Path.GetDirectoryName(full)!;
+        var folder = Path.GetDirectoryName(full) ?? throw new HostImageException("host pointer names a root, not a file");
         var held = new List<FileStream>();
         try
         {
