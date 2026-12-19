@@ -275,6 +275,27 @@ public sealed class CardTests : IAsyncLifetime
         await Assert.ThrowsAsync<JsonException>(() => connection.SetSessionTitleAsync("s1", "New"));
     }
 
+    // #6853: as the phone (session-card.js), the figure is the host's word only while its rows are:
+    // not while the machine is back but not yet confirmed, when Away says nothing.
+    [Fact]
+    public void Queue_figure_shows_only_while_the_machines_rows_are_current()
+    {
+        var ctx = Context();
+        var current = true;
+        ctx.Current = () => current;
+        var queued = new QueueDeferral("busy", DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch, 1500, false) { PendingCount = 15 };
+        var card = new SessionCardViewModel(Make.Session() with { QueueDeferral = queued }, ctx);
+        try
+        {
+            Assert.Contains("15 waiting to be typed, oldest 25m", card.Line.Facts);
+            current = false;
+            Assert.DoesNotContain(card.Line.Facts, f => f.Contains("waiting to be typed"));
+            current = true;
+            Assert.Contains("15 waiting to be typed, oldest 25m", card.Line.Facts);
+        }
+        finally { card.Detach(); }
+    }
+
     [Fact]
     public async Task Queue_reads_opt_in_without_replacing_the_sessions_subscription_record()
     {

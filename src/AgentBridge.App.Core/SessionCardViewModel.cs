@@ -181,11 +181,13 @@ public sealed partial class SessionCardViewModel : Observable
     {
         get
         {
-            if (!ReferenceEquals(rulesFor, session)) { rules = StatusRules.For(session); rulesFor = session; }
+            var current = ctx.Current();
+            if (!ReferenceEquals(rulesFor, session) || rulesCurrent != current) { rules = StatusRules.For(session, current); rulesFor = session; rulesCurrent = current; }
             return rules!;
         }
     }
     Session? rulesFor;
+    bool rulesCurrent;
     StatusLine? rules;
 
     StatusLine? MovingLine => move is { IsMoving: true } m ? new StatusLine(StatusRules.Moving, StatusGlyph.Working, "working", [m.RowText], StatusTone.Plain, false) : null;
