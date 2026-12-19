@@ -937,8 +937,11 @@ async Task<int> ServeAsync(HostHandover handover)
         Path.Combine(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, "app"), log: Log);
     using var haltHttp = new HttpClient();
     var haltSource = new GitHubHaltListSource(haltHttp, haltDiscovery);
+    // #8418: a switch that didn't take is told to the person's other devices once.
+    using var switchNotice = push is null ? null : new UpdateSwitchNotice(identity.Folder, push, name, Log);
     var updates = new UpdateService(HostVersion(), Log)
     {
+        SwitchNotice = switchNotice,
         ReadHaltPolicy = haltSource.ReadSnapshotAsync,
         Stopping = stop.Token,
         ReadOnly = ServeReadOnly,

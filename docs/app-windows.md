@@ -1407,7 +1407,11 @@ controls consume that same contract; this extraction does not disable or remove 
   version reports `updated`, or `failed` if it did not take, and the devices see it; an
   install from the banner that fails is reported `failed` too, as is one from Settings (its
   download included), whose Restart to update, like the banner's, also answers a device's Install
-  not yet carried out. A
+  not yet carried out. A switch that did not take (`failed` at `restarting` or `host-start`) is
+  also told once to the person's other devices, as a quiet machine notice from the host (#8418):
+  at once for `host-start`, whose release is not tried again, and after 75 minutes for
+  `restarting`, unless the app's own retries bring the release up first. Each release is told at
+  most once per machine (`update-switch-notice.json` in the host's profile). A
   press the app comes to more than ten minutes after it was made has lapsed at the host and is
   refused, not carried out late. The presses being carried
   out are kept too (`updateInstallAsked`, `updateCheckAsked`): one left unfinished when the app
