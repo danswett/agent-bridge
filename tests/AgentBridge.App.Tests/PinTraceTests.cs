@@ -78,4 +78,33 @@ public sealed class PinTraceTests
         Assert.Equal([29980.0], back.Scroller.Targets);
         Assert.Empty(back.PinLines);
     }
+
+    // The clamp and the re-pin are written too, each saying whether the reader or the list did it.
+    [Fact]
+    public void A_notch_that_reaches_a_remeasured_end_is_written_as_the_reader_reaching_it_and_taking_the_end_again()
+    {
+        var view = AtEnd();
+        view.Scroller.Wheel(120); view.Moved(47900, final: false); view.Moved(47400);
+        view.PinLines.Clear();
+        view.Scroller.Wheel(-120); view.Moved(47700, final: false);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 47650;
+        view.Moved(47650);
+        Assert.Equal(["transcript pin: reader's notch reached an end the list remeasured, from 47700 of 48000 to 47650 of 47650",
+            "transcript pin: end taken again by the reader's own scroll at 47650 of 47650"], view.PinLines.Select(l => l.Split(';')[0]));
+    }
+
+    [Fact]
+    public void A_reader_the_list_clamps_onto_a_lower_end_is_written_as_not_followed_and_their_notch_there_as_taking_it_again()
+    {
+        var view = AtEnd();
+        view.Scroller.Wheel(120); view.Moved(47900, final: false); view.Moved(47800);
+        view.LapseWheelForProbe();
+        view.PinLines.Clear();
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 47500;
+        view.Moved(47500);
+        Assert.Equal("transcript pin: list clamped a reader back from the end onto a lower end, from 47800 of 48000 to 47500 of 47500; not followed",
+            string.Join(';', Assert.Single(view.PinLines).Split(';')[..2]));
+        view.Scroller.Wheel(-120);
+        Assert.Equal("transcript pin: end taken again by the reader: a notch down at an end the list clamped the view onto", view.PinLines[^1].Split(';')[0]);
+    }
 }

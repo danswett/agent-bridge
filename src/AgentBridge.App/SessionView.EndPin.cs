@@ -145,7 +145,11 @@ public sealed partial class SessionView
             // This input asked to stay at the end, not to release it as a UIA retreat would.
             if (pinEnd) { wheelAtEnd = true; StartWheelLapse(); }
             // At an end the layout put the view on (clampedToEnd), this is the reader asking for it.
-            else if (clampedToEnd && scrollbarPointers.Count == 0 && !panning && navigationPending is null) { SetEndPin(true); FollowPinnedEnd(); }
+            else if (clampedToEnd && scrollbarPointers.Count == 0 && !panning && navigationPending is null)
+            {
+                TracePin("end taken again by the reader: a notch down at an end the list clamped the view onto");
+                SetEndPin(true); FollowPinnedEnd();
+            }
             return;
         }
         if (delta > 0 && scroll.VerticalOffset <= 0.5) { return; }
@@ -218,6 +222,8 @@ public sealed partial class SessionView
     }
 
     (double Offset, double Extent)? seen;
+    // Reply corrections to the end queued by KeepPlace and not yet run.
+    int endKeepsQueued;
     double stationaryRemeasure;
     double stationaryChange;
     bool stationaryFromEnd;
@@ -264,32 +270,56 @@ public sealed partial class SessionView
             // A shrink above moves the view by at most the extent delta, and a real remeasure (seen before or
             // with this move) can shift the virtualised anchor to one viewport short of the end. A drop under a
             // text line is layout rounding. Anything else, such as a reader stepping or paging back, is the person's move.
+            // A remeasure while a reply's correction to the end is queued is the list landing the grown reply short of
+            // its new end, which that correction is about to put right (owner, Dec 18: a streaming reply or a new message
+            // left a pinned view a little short of the end, and never followed again).
             var layoutOnly = wheelAtEnd || gap <= 1.5 || drop <= 8 || shrink >= 0.5 && drop <= shrink + 1.5
-                || Math.Max(remeasure, was.Offset - was.Extent) > 8 && Math.Abs(gap - scroll.ViewportHeight) <= 8;
+                || Math.Max(remeasure, was.Offset - was.Extent) > 8 && Math.Abs(gap - scroll.ViewportHeight) <= 8
+                || endKeepsQueued > 0 && remeasure >= 0.5;
             if (!layoutOnly && (anchoring is not { } asked || Math.Abs(offset - asked) >= 0.5)) { ReleasePin(); }
         }
-        if (anchoring is { } target && Math.Abs(target - extent) <= ConversationFollow.EndFollowSlack && Math.Abs(offset - extent) <= ConversationFollow.EndFollowSlack) { SetEndPin(true); }
+        if (anchoring is { } target && Math.Abs(target - extent) <= ConversationFollow.EndFollowSlack && Math.Abs(offset - extent) <= ConversationFollow.EndFollowSlack)
+        {
+            if (!pinEnd) { TracePin($"end taken again by layout: our correction landed on the end at {offset:0.#} of {extent:0.#}"); }
+            SetEndPin(true);
+        }
         // A reader back from the end did not return to it when the conversation got shorter under them and the list
         // clamped the view onto its new end: a reply they were reading left the live list for a history row, the offset
         // fell with the extent, and "at the end" re-engaged following and took them to wherever the end went next
         // (owner, Dec 16; hosted measure on #7933: 200 back, not followed, moved 12,253 and left pinned). Only a view
-        // that moved up onto a lower end is this; any other move of the view ends it.
+        // that moved up onto a lower end is this; any other move of the view ends it. A reader's own notch toward the
+        // end (wheelEnd) from within a viewport of it, that the list clamps onto its remeasured end, is the reader
+        // reaching it, not this (#1756 on 15455: bounced back from the end and never followed again).
         if (seen is { } from && Math.Abs(offset - from.Offset) >= 0.5)
         {
-            clampedToEnd = !pinEnd && offset < from.Offset - 0.5 && offset >= extent - 0.5
+            var notchToEnd = wheelEnd is not null && from.Offset >= from.Extent - scroll.ViewportHeight;
+            var clamped = !pinEnd && offset < from.Offset - 0.5 && offset >= extent - 0.5
                 && from.Offset < from.Extent - ConversationFollow.EndFollowSlack;
+            if (clamped)
+            {
+                TracePin(notchToEnd
+                    ? $"reader's notch reached an end the list remeasured, from {from.Offset:0.#} of {from.Extent:0.#} to {offset:0.#} of {extent:0.#}"
+                    : $"list clamped a reader back from the end onto a lower end, from {from.Offset:0.#} of {from.Extent:0.#} to {offset:0.#} of {extent:0.#}; not followed");
+            }
+            clampedToEnd = clamped && !notchToEnd;
         }
         // The person's own scroll (wheel, arrow, key) landing on the very end re-engages the pin (#4243; #1756 case 5),
         // so the last rows realising as the end comes into view are followed, not left above it.
         // A reply that grew during the notch moved the end on; the reader still scrolled as far as there was (wheelEnd).
+        var repinned = false;
         if (final && !pinEnd && !clampedToEnd && conversationLayoutDepth == 0 && extent > 0 && offset >= Math.Min(extent, wheelEnd ?? extent) - 0.5
-            && scrollbarPointers.Count == 0 && !panning && navigationPending is null) { SetEndPin(true); }
+            && scrollbarPointers.Count == 0 && !panning && navigationPending is null)
+        {
+            TracePin($"end taken again by the reader's own scroll at {offset:0.#} of {extent:0.#}");
+            SetEndPin(true);
+            repinned = true;
+        }
         if (final) { wheelEnd = null; }
         // Still pinned after a move back: layout's, not the person's (they would have released it). Undone even
         // under the pointer, as the hover hold is for moving what is read, and this already moved it (#4243).
         if (pinEnd && seen is { } before && offset < before.Offset - 0.5)
         {
-            if (!pinCoerced) { TracePin($"followed view moved back {before.Offset - offset:0.#} with the extent going from {before.Extent:0.#} to {extent:0.#}"); }
+            if (!pinCoerced && !repinned) { TracePin($"followed view moved back {before.Offset - offset:0.#} with the extent going from {before.Extent:0.#} to {extent:0.#}"); }
             pinCoerced = true;
         }
         if (Math.Abs(offset - extent) <= 0.5) { pinCoerced = false; }
