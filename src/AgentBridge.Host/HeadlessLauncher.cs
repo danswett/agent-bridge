@@ -566,7 +566,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     void GiveBack(InboxStore current, IReadOnlyCollection<KeeperHold> holds)
     {
         var open = Channels.Connected();
-        var lost = holds.Where(h => !open.Contains(h.Request)).ToList();
+        var lost = holds.Where(h => !open.Contains(h.Request) || (alive is { } a && Process(h.Keeper) is { } p && !a(p))).ToList();
         foreach (var h in holds.Except(lost))
         {
             try { if (!current.Unsuspend(h)) { log($"headless session {h.Session[..Math.Min(8, h.Session.Length)]} changed while held for the update; it is resumed as after an update"); } }

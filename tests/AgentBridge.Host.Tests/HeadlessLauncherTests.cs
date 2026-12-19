@@ -645,7 +645,8 @@ public sealed class HeadlessLauncherTests : IDisposable
     public async Task A_held_keeper_whose_link_ended_stays_suspended_for_its_resume()
     {
         if (!OperatingSystem.IsWindows()) { return; }
-        var headless = Open();
+        var dead = false;
+        var headless = Open(alive: _ => !dead);
         var (gone, kept) = (await Named(headless), await Named(headless));
         IReadOnlyList<KeeperProcess>? lost = null;
         headless.LinkLost = ended => lost = ended;
@@ -654,6 +655,11 @@ public sealed class HeadlessLauncherTests : IDisposable
         held.Dispose();
         Assert.Equal((true, true), (Store()!.Launch(gone.Key)!.Suspended, Store()!.Launch(kept.Key)!.Registered));
         Assert.Equal([Keeper], lost);
+        // A keeper that died while held, its pipe not yet seen closed, is not given back either.
+        held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        dead = true;
+        held.Dispose();
+        Assert.True(Store()!.Launch(kept.Key)!.Suspended);
     }
 
     async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless)
