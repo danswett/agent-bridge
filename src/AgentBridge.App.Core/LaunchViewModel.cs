@@ -113,6 +113,7 @@ public sealed partial class LaunchViewModel : Observable
         this.ui = ui;
         main.MachinesUpdated += MachinesUpdated;
         main.OfflineMachines.CollectionChanged += (_, _) => MachinesUpdated();
+        main.RosterRead += () => ui.Post(FleetNamesRead);
         MachinesUpdated();
         WatchSummary();
     }
