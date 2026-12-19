@@ -52,14 +52,28 @@ public sealed class HostSwitcherCrashTests
 
         // The planner's answer, from that alone.
         var next = Reconcile.Next(machine.Seen(P, X, N, X));
-        Step expected = serves && after == "write:2" ? new Step.Nothing("up to date (0.1.5)") : new Step.Switch(P, X, host?.Seen);
-        Assert.Equal(expected, next);
+        if (counted > 0 && !serves)
+        {
+            // A counted failure is tried again after the backoff (#8403 C1).
+            Assert.Equal(Assert.Single(machine.Record.FailedProofs).LastAt + InstallState.FailedProofBackoff[0], Assert.IsType<Step.Nothing>(next).LookAgainAt);
+        }
+        else
+        {
+            Step expected = serves && after == "write:2" ? new Step.Nothing("up to date (0.1.5)") : new Step.Switch(P, X, host?.Seen);
+            Assert.Equal(expected, next);
+        }
 
         // And carrying the planner's steps out settles: on the release when it serves, and when it does not, on the
         // previous version with the release held after its third counted failure. The crash itself cost nothing.
         var steps = 0;
-        for (; next is Step.Switch go; next = Reconcile.Next(machine.Seen(P, X, N, X)))
+        for (; ; next = Reconcile.Next(machine.Seen(P, X, N, X)))
         {
+            if (next is Step.Nothing { LookAgainAt: { } at } && machine.Record.FailedProofsOf("0.1.5", machine.Time.GetUtcNow()) < InstallState.FailedProofLimit)
+            {
+                machine.Time.Advance(at - machine.Time.GetUtcNow());
+                continue;
+            }
+            if (next is not Step.Switch go) { break; }
             Assert.True(++steps <= InstallState.FailedProofLimit + 1, "the planner keeps asking for the same switch");
             machine.Pump(machine.Switcher().RunAsync(P, machine.Record, go.To, go.Old));
             Assert.Single(machine.AliveNow);
