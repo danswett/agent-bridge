@@ -107,24 +107,34 @@ static class MergeStepCommand
         // One pull request: its snapshot (a rename's previous path from REST), main's arm-check on it, then the act.
         bool One(string pr)
         {
+            if (Judge(pr) is not var (repositoryNode, pull, id, rc, said)) return false;
+            output.WriteLine($"#{pr} {said}");
+            var target = repositoryNode?["main"]?["target"];
+            return Act(pr, id, pull["autoMergeRequest"] is not null, Text(pull["mergeStateStatus"]), rc, said, Text(pull["headRefOid"]),
+                Text(target?["oid"]), Text(target?["status"]?["context"]?["description"])) && Refresh(pr, pull, said);
+        }
+
+        // The snapshot as read now and main's arm-check verdict on it, or null when either cannot be read.
+        (JsonNode? Repository, JsonNode Pull, string Id, int Rc, string Said)? Judge(string pr)
+        {
             var read = Gh(["api", "graphql", .. repo, "-F", "number=" + pr, "-F", "query=@" + Path.Combine(dir, "quality", "auto-arm-snapshot.graphql")]);
-            if (read.Exit != 0) return false;
+            if (read.Exit != 0) return null;
             JsonNode? snapshot;
             try { snapshot = JsonNode.Parse(read.Out); }
-            catch (JsonException) { return false; }
+            catch (JsonException) { return null; }
             var repositoryNode = snapshot?["data"]?["repository"];
             var pull = repositoryNode?["pullRequest"];
             if (pull?["files"]?["nodes"] is JsonArray files && files.Any(f => Text(f?["changeType"]) is "RENAMED" or "COPIED"))
             {
                 var previous = Gh("api", "--paginate", $"repos/{repository}/pulls/{pr}/files?per_page=100", "--jq", ".[] | select(.previous_filename) | {(.filename): .previous_filename}");
-                if (previous.Exit != 0) return false;
+                if (previous.Exit != 0) return null;
                 foreach (var line in previous.Out.Split('\n', StringSplitOptions.RemoveEmptyEntries))
                     foreach (var (path, old) in JsonNode.Parse(line)!.AsObject())
                         foreach (var file in files.Where(f => Text(f?["path"]) == path))
                             file!["previousPath"] = Text(old);
             }
             var id = Text(pull?["id"]);
-            if (id.Length == 0) return false;
+            if (id.Length == 0) return null;
             var snap = Path.GetTempFileName();
             using var verdict = new StringWriter();
             int rc;
@@ -134,27 +144,18 @@ static class MergeStepCommand
                 rc = ArmCheckCommand.Run(["--pr-json", snap, "--repo", dir], verdict, variable);
             }
             finally { File.Delete(snap); }
-            var said = verdict.ToString().ReplaceLineEndings("\n").TrimEnd('\n');
-            output.WriteLine($"#{pr} {said}");
-            var target = repositoryNode?["main"]?["target"];
-            return Act(pr, id, pull!["autoMergeRequest"] is not null, Text(pull["mergeStateStatus"]), rc, said, Text(pull["headRefOid"]),
-                Text(target?["oid"]), Text(target?["status"]?["context"]?["description"])) && Refresh(pr, pull, said);
+            return (repositoryNode, pull!, id, rc, verdict.ToString().ReplaceLineEndings("\n").TrimEnd('\n'));
         }
 
         // Only on arm-check's stale-only line. Failing to close is a failed run; closed and not reopened is an error naming it.
+        static Match StaleOnly(string said) => Regex.Match(said, @"^arm: no reason=stale head=([0-9a-f]{40}) base=\S+ age-hours=([0-9]+\.[0-9]) run=[0-9]+$", RegexOptions.Multiline);
+
         bool Refresh(string pr, JsonNode pull, string said)
         {
-            var stale = Regex.Match(said, @"^arm: no reason=stale head=([0-9a-f]{40}) base=\S+ age-hours=([0-9]+\.[0-9]) run=[0-9]+$", RegexOptions.Multiline);
+            var stale = StaleOnly(said);
             if (!stale.Success) return true;
             var head = stale.Groups[1].Value;
-            var why = Unsafe(pull, head) ?? (refreshed >= limit ? $"this run has refreshed its limit of {limit}" : null);
-            if (why is null)
-            {
-                var branch = Text(pull["headRefName"]);
-                var stack = branch.Length == 0 ? (Exit: 1, Out: "", Err: "") : Gh(["api", "graphql", .. repo, "-f", "head=" + branch, "-f", "query=" + StackBase, "--jq", ".data.repository.pullRequests.totalCount"]);
-                why = stack.Exit != 0 || !int.TryParse(stack.Out.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var above) ? "whether it is a stack base is unreadable"
-                    : above > 0 ? "it is the base of another open pull request" : null;
-            }
+            var why = Unsafe(pull, head) ?? (refreshed >= limit ? $"this run has refreshed its limit of {limit}" : null) ?? Stacked(pull);
             if (why is not null)
             {
                 output.WriteLine($"#{pr} not refreshed at {head}: {why}");
@@ -167,14 +168,16 @@ static class MergeStepCommand
                 output.WriteLine($"#{pr} would refresh at {head}: {reason} (FRESHNESS_REFRESH is off)");
                 return true;
             }
-            // Review, Dec 18 (Q2 P2): the guards above judged the snapshot read before arm-check. A push or a CI run since
-            // then must not be closed, so the pull request is read again just before the close and judged by the same guards.
-            // Residual: GitHub's close takes no expected head, so a push between this read and the close is still closed.
-            var again = Gh(["api", "graphql", .. repo, "-F", "number=" + pr, "-F", "query=@" + Path.Combine(dir, "quality", "auto-arm-snapshot.graphql")]);
-            JsonNode? now = null;
-            try { now = again.Exit == 0 ? JsonNode.Parse(again.Out)?["data"]?["repository"]?["pullRequest"] : null; }
-            catch (JsonException) { }
-            var moved = now is null ? "it could not be read again" : Text(now["state"]) != "OPEN" ? "it is no longer open" : Unsafe(now, head);
+            // Review, Dec 18 (Q2 P2, Q2 R4b P2): the guards above judged the snapshot read before arm-check. A push, a CI run,
+            // a hold or a failed receipt since then must not be closed, so the pull request is read and judged again just
+            // before the close: arm-check must still refuse it only as stale at the judged head, and the guards and the
+            // stack-base read must still pass. Residual: GitHub's close takes no expected head, so a change between this read
+            // and the close is still closed.
+            var again = Judge(pr);
+            var now = again?.Pull;
+            var moved = now is null ? "it could not be read again" : Text(now["state"]) != "OPEN" ? "it is no longer open"
+                : Unsafe(now, head) ?? (StaleOnly(again!.Value.Said) is { Success: true } still && still.Groups[1].Value == head ? null
+                    : $"arm-check no longer refuses it only as stale ({again.Value.Said.Split('\n').LastOrDefault(l => l.StartsWith("arm: ", StringComparison.Ordinal)) ?? again.Value.Said.Split('\n')[^1]})") ?? Stacked(now);
             if (moved is not null)
             {
                 output.WriteLine($"#{pr} not refreshed at {head}: {moved} (read again just before closing)");
@@ -197,6 +200,15 @@ static class MergeStepCommand
             if (Gh("api", $"repos/{repository}/issues/{pr}/comments", "-f", $"body=Closed and reopened by the merge step so CI runs again on today's main: {reason}. Nothing is needed from you.").Exit != 0)
                 output.WriteLine($"::warning::#{pr} refreshed, but its comment could not be posted");
             return true;
+        }
+
+        // Why the pull request as read may be a stack base, or null when no open pull request is based on its branch.
+        string? Stacked(JsonNode pull)
+        {
+            var branch = Text(pull["headRefName"]);
+            var stack = branch.Length == 0 ? (Exit: 1, Out: "", Err: "") : Gh(["api", "graphql", .. repo, "-f", "head=" + branch, "-f", "query=" + StackBase, "--jq", ".data.repository.pullRequests.totalCount"]);
+            return stack.Exit != 0 || !int.TryParse(stack.Out.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var above) ? "whether it is a stack base is unreadable"
+                : above > 0 ? "it is the base of another open pull request" : null;
         }
 
         // Why the pull request as read is no refresh at the judged head, or null: the guards, judged on a snapshot.

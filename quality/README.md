@@ -2042,7 +2042,8 @@ A green run says nothing about a main it never saw.
   another repository, one another open pull request is based on, one whose CI is queued or running, or one whose suites it can't
   all read; anything it can't read is no refresh, logged `#<n> not refreshed at <head>: <why>`. At most `FRESHNESS_REFRESH_MAX`
   (default 2; a value that isn't a count refreshes none) a run, oldest first. Just before the close it reads the pull request again and
-  judges it by the same guards, so a push or CI run since the snapshot is not closed; GitHub's close takes no expected head, so a push
+  judges it again: arm-check must still refuse it only as stale at the same head, and the guards and the stack-base read must
+  still pass, so a push, CI run, hold or failed receipt since the snapshot is not closed; GitHub's close takes no expected head, so a push
   in the moment between that read and the close is the residual. One closed and not reopened is an `::error::` and a
   summary line: reopen it by hand. Turn it on after `FRESHNESS_RULE=on` and `MERGE_STEP=on`; to stop, set it to `off`.
   By hand, as before: close and reopen it (never one another open pull request is based on), then re-arm with

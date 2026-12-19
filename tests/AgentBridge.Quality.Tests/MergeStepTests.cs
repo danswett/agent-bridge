@@ -47,7 +47,8 @@ public sealed class MergeStepTests : IDisposable
             made.Add(kind + " " + all);
             if (kind == "snapshot" && reread is not null && made.Count(m => m.StartsWith("snapshot ", StringComparison.Ordinal)) > 1) return (0, reread(JsonNode.Parse(snapshot)!), "");
             if (failing.Split(' ').Contains(kind)) return (1, "", error);
-            return (0, kind switch { "budget" => $"{points}\n", "list" => list, "snapshot" => snapshot, "main" => (mainRaw ?? MainNow(mainNow, poster)) + "\n", "merge" => Commit + "\n", "stack" => stack,
+            return (0, kind switch { "budget" => $"{points}\n", "list" => list, "snapshot" => snapshot, "main" => (mainRaw ?? MainNow(mainNow, poster)) + "\n", "merge" => Commit + "\n",
+                "stack" => stack.Split('|')[Math.Min(made.Count(m => m.StartsWith("stack ", StringComparison.Ordinal)), stack.Split('|').Length) - 1],
                 "files" => """{"src/AgentBridge.Fleet/Launch.cs":"src/AgentBridge.Fleet/Old.cs"}""" + "\n", _ => "" }, "");
         }
         made.Clear();
@@ -232,7 +233,7 @@ public sealed class MergeStepTests : IDisposable
     {
         var run = Run(Stale, vars: Fresh());
 
-        Assert.Equal((0, "stack close reopen comment"), (run.Exit, run.Calls));
+        Assert.Equal((0, "stack stack close reopen comment"), (run.Exit, run.Calls));
         Assert.Contains($"#7 refreshed at {Head}: {Reason}\n", run.Log, StringComparison.Ordinal);
         Assert.Equal($"- #7 refreshed at {Head}: {Reason}\n", run.Summary);
         Assert.Contains(made, m => m.StartsWith("close ", StringComparison.Ordinal) && m.Contains("-X PATCH repos/o/r/pulls/7 ", StringComparison.Ordinal));
@@ -298,10 +299,10 @@ public sealed class MergeStepTests : IDisposable
 
     // Not closed is a failed run; closed and not reopened is an error and a summary line naming it; an unposted comment is a warning.
     [Theory]
-    [InlineData("close", 1, "stack close", "::warning::#7 not refreshed at " + Head + ": GitHub refused to close it\n", "")]
-    [InlineData("reopen", 1, "stack close reopen", "::error::#7 was closed to refresh its CI and could not be reopened: reopen it by hand\n",
+    [InlineData("close", 1, "stack stack close", "::warning::#7 not refreshed at " + Head + ": GitHub refused to close it\n", "")]
+    [InlineData("reopen", 1, "stack stack close reopen", "::error::#7 was closed to refresh its CI and could not be reopened: reopen it by hand\n",
         "- #7 was closed to refresh its CI at " + Head + " and could NOT be reopened: reopen it by hand\n")]
-    [InlineData("comment", 0, "stack close reopen comment", "::warning::#7 refreshed, but its comment could not be posted\n", "- #7 refreshed at " + Head + ": " + Reason + "\n")]
+    [InlineData("comment", 0, "stack stack close reopen comment", "::warning::#7 refreshed, but its comment could not be posted\n", "- #7 refreshed at " + Head + ": " + Reason + "\n")]
     public void A_refresh_GitHub_refuses_is_named(string failing, int exit, string calls, string logged, string summarised)
     {
         var run = Run(Stale, failing: failing, vars: Fresh());
@@ -310,17 +311,21 @@ public sealed class MergeStepTests : IDisposable
         Assert.Contains(logged, run.Log, StringComparison.Ordinal);
     }
 
-    // Review, Dec 18 (Q2 P2): the pull request is read again just before the close; a push, a CI run or a close since the
-    // snapshot, or a read that fails, is no refresh. GitHub's close takes no expected head, so that read is the last guard.
+    // Review, Dec 18 (Q2 P2, Q2 R4b P2): the pull request is read and judged again just before the close; a push, a CI run,
+    // a close, a hold, a failed receipt or a new stack on it since the snapshot, or a read that fails, is no refresh.
+    // GitHub's close takes no expected head, so that read is the last guard.
     [Theory]
     [InlineData("pushed", "its head is not the one judged")]
     [InlineData("ci-again", "its CI is queued or running")]
     [InlineData("closed", "it is no longer open")]
     [InlineData("drafted", "it is a draft")]
     [InlineData("unreadable", "it could not be read again")]
+    [InlineData("held", "arm-check no longer refuses it only as stale (arm: no reason=")]
+    [InlineData("review-failed", "arm-check no longer refuses it only as stale (arm: no reason=")]
+    [InlineData("stacked", "it is the base of another open pull request")]
     public void A_pull_request_that_changed_since_the_snapshot_is_not_closed(string shape, string why)
     {
-        var run = Run(Stale, vars: Fresh(), reread: root =>
+        var run = Run(Stale, vars: Fresh(), stack: shape == "stacked" ? "0\n|1\n" : "0\n", reread: root =>
         {
             if (shape == "unreadable") return "x";
             var pr = root["data"]!["repository"]!["pullRequest"]!;
@@ -329,11 +334,16 @@ public sealed class MergeStepTests : IDisposable
             if (shape == "ci-again") suites["nodes"]![0]!["status"] = "IN_PROGRESS";
             if (shape == "closed") pr["state"] = "CLOSED";
             if (shape == "drafted") pr["isDraft"] = true;
+            if (shape == "held") pr["labels"] = JsonNode.Parse("""{"totalCount":1,"nodes":[{"name":"hold"}]}""");
+            if (shape == "review-failed")
+                pr["commits"]!["nodes"]![0]!["commit"]!["status"]!["contexts"]!.AsArray().First(s => (string?)s!["context"] != "merge-rule")!["state"] = "FAILURE";
             return root.ToJsonString();
         });
 
-        Assert.Equal((0, "stack", ""), (run.Exit, run.Calls, run.Summary));
+        Assert.Equal((0, shape == "stacked" ? "stack stack" : "stack", ""), (run.Exit, run.Calls, run.Summary));
         Assert.Equal(2, made.Count(m => m.StartsWith("snapshot ", StringComparison.Ordinal)));
-        Assert.Contains($"#7 not refreshed at {Head}: {why} (read again just before closing)\n", run.Log, StringComparison.Ordinal);
+        Assert.Contains($"#7 not refreshed at {Head}: {why}", run.Log, StringComparison.Ordinal);
+        Assert.Contains(" (read again just before closing)\n", run.Log, StringComparison.Ordinal);
+        Assert.DoesNotContain(made, m => m.StartsWith("close ", StringComparison.Ordinal));
     }
 }
