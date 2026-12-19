@@ -790,6 +790,7 @@ public static class ProtocolVectors
         f.Record<ToHeadlessResult>(Host)
             .Valid("converted", new ToHeadlessResult(ToHeadlessOutcome.Converted))
             .Valid("refused", new ToHeadlessResult(ToHeadlessOutcome.Refused, "in-turn"))
+            .Valid("refused-after-its-console-exited", new ToHeadlessResult(ToHeadlessOutcome.Refused, "its keeper could not be started", Exited: true))
             .Reads("an-unknown-outcome-reads-as-refused", """{"outcome":"future","reason":"later"}""")
             .Refused("not-an-object", "[]");
     }

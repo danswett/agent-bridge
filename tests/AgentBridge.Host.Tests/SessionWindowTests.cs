@@ -57,7 +57,7 @@ public sealed class SessionWindowTests
         string? asked = null;
         var service = new SessionService(source, new("machine", "Fixture", "windows", "0.1.0"))
         {
-            ToHeadless = offered ? id => { asked = id; return Task.FromResult(refusal); } : null,
+            ToHeadless = offered ? id => { asked = id; return Task.FromResult(refusal is null ? new ToHeadlessResult(ToHeadlessOutcome.Converted) : new(ToHeadlessOutcome.Refused, refusal, false)); } : null,
         };
         var hello = Assert.IsType<HelloResult>(await service.HandleAsync(new Channel(), Ops.Hello, default));
         Assert.Equal(offered, hello.Capabilities.Contains(SessionHeadless.Capability));
@@ -102,7 +102,7 @@ public sealed class SessionWindowTests
         var clock = new FakeTimeProvider(Fixture.T0);
         var machine = new MachineInfo("machine", "Fixture", "windows", "0.1.0");
         var service = new SessionService(source, machine) { Time = clock, ShowSessionWindow = _ => Task.FromResult(new ShowWindowResult(ShowWindowOutcome.Shown)),
-            ClearInput = _ => Task.FromResult(new ClearInputResult(ClearInputOutcome.Cleared)), ToHeadless = _ => Task.FromResult<string?>(null) };
+            ClearInput = _ => Task.FromResult(new ClearInputResult(ClearInputOutcome.Cleared)), ToHeadless = _ => Task.FromResult(new ToHeadlessResult(ToHeadlessOutcome.Converted)) };
         var control = new HostControl(new HostControlOptions
         {
             Profile = "fixture", Folder = fixture.Root, Version = "0.1.0", Machine = machine, Running = new(RemoteApproval: true),

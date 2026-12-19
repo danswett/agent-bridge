@@ -24,7 +24,7 @@ public sealed class HeadlessCommandsTests
         string? asked = null;
         var service = new SessionService(source, new("machine", "Fixture", "windows", "0.1.0"))
         {
-            ToHeadless = id => { asked = id; return Task.FromResult(refusal); },
+            ToHeadless = id => { asked = id; return Task.FromResult(refusal is null ? new ToHeadlessResult(ToHeadlessOutcome.Converted) : new(ToHeadlessOutcome.Refused, refusal, false)); },
         };
         await using var server = LocalServer.Start(LocalEndpoint.For(fixture.Root), LocalApi.Handler(service, null!, new FixedCallerGuard(new(caller, "fixture"))));
         var (code, output, error) = await RunAsync(fixture, ["fleet", "headless", Id, "--profile", Path.GetFileName(fixture.Root)]);
