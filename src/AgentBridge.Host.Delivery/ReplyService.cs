@@ -1189,7 +1189,13 @@ public sealed partial class ReplyService : ISessionReplier
                     // #8527: a send that typed nothing wrote no Enter either, whatever its submit fields leave unset.
                     var entered = send.Enter && result.Status != InjectionStatus.NothingTyped && (result.SubmitWritten ?? result.EnterWritten) != false;
                     if (handoff is not null && !entered && (sent || result.Status == InjectionStatus.Interrupted))
-                    { return await StoppedAsync(plan.Composed, $"injector {result.Status}: {result.Detail}", null, (send.After?.Length ?? 0) + send.Text.Length, box.Rows); }
+                    {
+                        // #8527 review: the box is read back only against what was provably written: none of a send that typed
+                        // nothing, an interrupted send's written count, and none when that count is unknown (left marked).
+                        var wrote = result.Status == InjectionStatus.Interrupted && result.TextWritten is int w && w >= 0 && w <= send.Text.Length ? w : 0;
+                        var bound = (send.After?.Length ?? 0) + wrote;
+                        return await StoppedAsync(plan.Composed, $"injector {result.Status}: {result.Detail}", result.Status == InjectionStatus.NothingTyped || result.TextWritten is not null ? bound : null, bound, box.Rows);
+                    }
                     if (handoff is not null && entered) { fragments[session.Id] = (pid, plan.Composed); }
                     break;
                 }
