@@ -39,10 +39,15 @@ On a channel through the relay only; never on the local pipe.
 ## Listing what can be brought
 
 There is no separate op. A client asks each other machine with `sessions.transfer.serve` for
-`launch.options` over a short channel of its own, and offers its `resumable` sessions, by
-machine, alongside the target's own. Those are exactly the sessions the source would resume
+`launch.options`, and offers its `resumable` sessions, by machine, alongside the target's own,
+newest first by `updatedAt`. Those are exactly the sessions the source would resume
 itself: ended, never live, in a folder approved at it ([v1-launch.md](v1-launch.md#launchoptions)).
-A machine that is asleep or does not answer is left out.
+The PWA reads a machine it shows over the link it already keeps to it, from what it holds for that
+link while it is fresh ([v1-launch.md](v1-launch.md), `launch.options.changed`, #7708); one it does
+not show, which it keeps no link to, over a short channel of its own, closed at the deadline. A
+machine whose link is not up yet, whose read fails, or that has not answered within 15 seconds is
+named as not listed, never left out unsaid. The key a command is signed for is the one that link's
+or channel's handshake proved for that machine.
 
 ## `session.launch` with a transfer
 

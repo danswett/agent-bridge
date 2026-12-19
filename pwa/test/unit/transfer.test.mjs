@@ -4,7 +4,7 @@ import { P256KeyPair } from '../../js/noise-p256.js';
 import { deviceIdOf } from '../../js/identity.js';
 import { fromBase64url, toBase64url } from '../../js/blobs.js';
 import { fromUtf8, utf8 } from '../../js/bytes.js';
-import { TRANSFER, channelSource, collectRemote, collectingRemote, commandKey, macOf, signTransfer, signTrust } from '../../js/transfer.js';
+import { TRANSFER, channelSource, collectRemote, collectingRemote, commandKey, macOf, signTransfer, signTrust, transferSourcesOf } from '../../js/transfer.js';
 import { checkLaunch, readLaunchResult } from '../../js/launch.js';
 import { HostClient } from '../../js/host-client.js';
 import { LaunchService } from '../../js/launch-service.js';
@@ -124,6 +124,45 @@ test('a machine this page has no link to is asked over a short channel, its key 
   assert.deepEqual(out.map((m) => [m.hostId, m.machineName, m.resumable.map((r) => r.id)]), [['den', 'Den PC', ['r']]]);
   assert.deepEqual(out[0].key, new Uint8Array(65).fill(7));
   assert.deepEqual(closed.sort(), ['den', 'older']);
+});
+
+test('a shown machine whose link is not open yet is named as not answering, never left out unsaid', async () => {
+  const key = new Uint8Array(65).fill(5);
+  const links = {
+    den: { phase: 'open', channel: { hs: { remoteStatic: key } }, capabilities: [TRANSFER.serve] },
+    laptop: { phase: 'connecting', channel: null, capabilities: [] },
+    plain: { phase: 'open', channel: { hs: { remoteStatic: key } }, capabilities: [] },
+  };
+  const presence = ['me', 'target', 'den', 'laptop', 'plain', 'hidden'].map((id) => ({ kind: 'host', id, name: `${id} name` }));
+  const sources = transferSourcesOf({
+    presence, skip: ['me', 'target'], linkOf: (id) => links[id], nameOf: (id) => (id === 'laptop' ? 'Laptop' : null),
+    read: async () => ({ resumable: [{ id: 'r', updatedAt: '2026-12-01T00:00:00Z' }] }), unlinked: (hostId) => ({ hostId, machineName: 'Hidden', read: async () => ({ resumable: [] }) }),
+  });
+  assert.deepEqual(sources.map((s) => s.hostId), ['den', 'laptop', 'hidden']);
+  const out = await collectRemote({ sources });
+  assert.deepEqual(out.map((m) => [m.hostId, m.machineName, m.failed === true]), [['den', 'den name', false], ['laptop', 'Laptop', true]]);
+});
+
+test("a machine asked over a short channel misses the same deadline as a linked one, is named the same way, and its channel is closed then", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const closed = [];
+  let opened;
+  const connection = { openChannel: (id) => new Promise((resolve) => { opened = () => resolve({ id, hs: { remoteStatic: new Uint8Array(65) }, close: () => closed.push(id) }); }) };
+  const makeClient = (ch) => ({ hello: () => new Promise(() => {}), launchOptions: () => new Promise(() => {}), close: () => closed.push(ch.id) });
+  const asking = collectRemote({ sources: [
+    channelSource({ connection, hostId: 'den', machineName: 'Den PC', makeClient }),
+    channelSource({ connection: { openChannel: async (id) => ({ id, hs: {}, close: () => closed.push(id) }) }, hostId: 'attic', machineName: 'Attic', makeClient }),
+  ] });
+  await new Promise((r) => setImmediate(r));
+  t.mock.timers.tick(14999);
+  await Promise.resolve();
+  assert.deepEqual(closed, [], 'nothing closed before the deadline');
+  t.mock.timers.tick(1);
+  assert.deepEqual((await asking).map((m) => [m.hostId, m.machineName, m.failed]), [['den', 'Den PC', true], ['attic', 'Attic', true]]);
+  assert.deepEqual(closed, ['attic'], 'an open channel is closed at the deadline');
+  opened();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(closed, ['attic', 'den'], 'one opened after the deadline is closed at once');
 });
 
 test('a launch that brings a session over waits for the transfer, not just for a start', async () => {

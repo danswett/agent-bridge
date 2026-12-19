@@ -119,7 +119,7 @@ async function collectEach({ sources, deadlineMs = SOURCES_DEADLINE_MS }) {
   const out = await Promise.all(sources.map(async (source) => {
     const { hostId, read } = source;
     let timer;
-    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('it did not answer')), deadlineMs); });
+    const late = new Promise((_, reject) => { timer = setTimeout(() => { source.abort?.(); reject(new Error('it did not answer')); }, deadlineMs); });
     try {
       const options = await Promise.race([Promise.resolve().then(read), late]);
       if (options.resumable.length === 0) { return null; }
@@ -131,14 +131,37 @@ async function collectEach({ sources, deadlineMs = SOURCES_DEADLINE_MS }) {
   return out.filter(Boolean);
 }
 
+// Which source each of the account's other machines is read through (presence entries, skip: this device and the target): a link
+// that is open and hands sessions on, through read(hostId), its kept answer; one with no link (host-session.js links only those shown)
+// through unlinked(hostId, name), a short channel. One whose link is not open yet is named as not answering (it may hold sessions), never
+// left out unsaid; an open link that does not hand sessions on offers none.
+export function transferSourcesOf({ presence, skip, linkOf, nameOf, read, unlinked }) {
+  return presence.flatMap((d) => {
+    if (d.kind !== 'host' || skip.includes(d.id)) { return []; }
+    const link = linkOf(d.id);
+    if (!link) { return [unlinked(d.id, d.name || 'another machine')]; }
+    const machineName = nameOf(d.id) ?? d.name ?? 'another machine';
+    if (link.phase !== 'open') { return [{ hostId: d.id, machineName, key: null, read: () => Promise.reject(new Error('not connected')) }]; }
+    const key = link.channel?.hs?.remoteStatic;
+    if (!key || !link.capabilities.includes(TRANSFER.serve)) { return []; }
+    return [{ hostId: d.id, machineName, key: new Uint8Array(key), read: () => read(d.id) }];
+  });
+}
+
 // A machine this page has no link to (host-session.js connects only to those shown) is asked as before #7708, over a short channel of
 // its own: its key and name are the channel's, set on the source as read() learns them. One that does not hand sessions on offers none.
+// The channel is closed at collectRemote's deadline (abort), or at once if it opens after it.
 export function channelSource({ connection, hostId, machineName, makeClient, timeoutMs = 10000 }) {
-  const source = { hostId, machineName, key: null, read: async () => {
+  let held = null;
+  let aborted = false;
+  const source = { hostId, machineName, key: null, abort: () => { aborted = true; held?.close(); held = null; }, read: async () => {
     const channel = await connection.openChannel(hostId, { timeoutMs });
+    if (aborted) { channel.close(); throw new Error('it did not answer'); }
+    held = channel;
     let client = null;
     try {
       client = makeClient(channel);
+      held = client;
       const hello = await client.hello();
       const key = channel.hs?.remoteStatic;
       if (!hello.capabilities.includes(TRANSFER.serve) || !key) { return { resumable: [] }; }
@@ -146,7 +169,7 @@ export function channelSource({ connection, hostId, machineName, makeClient, tim
       source.machineName = hello.machine?.name || machineName;
       return await client.launchOptions();
     } finally {
-      if (client) { client.close(); } else { channel.close(); }
+      if (!aborted) { held = null; if (client) { client.close(); } else { channel.close(); } }
     }
   } };
   return source;

@@ -23,7 +23,7 @@ import { LaunchOptionsCache } from '../launch-options-cache.js';
 import { VIEW_ONLY, launchWhy, machineChoices, rosterChoice } from '../launch-machines.js';
 import { awayWords } from '../details-rows.js';
 import { LAUNCH, TRUST, readLaunchOptionsChanged } from '../launch.js';
-import { TRANSFER } from '../transfer.js';
+import { TRANSFER, transferSourcesOf } from '../transfer.js';
 import { Capabilities } from '../protocol.js';
 import { AttachmentLimits } from '../attachments.js';
 import { maxPlain } from '../blobs.js';
@@ -1120,19 +1120,13 @@ export class SessionsPage {
     return launchWhy({ away, launches: this.#launches(l), viewOnly: this.#inspectOnly(l) });
   }
 
-  // The account's other machines that hand sessions on to targetId, read from what this page keeps for each one's own link
-  // (#7708): the kept answer while its host says it is current, else asked again on that link. One whose link is not up yet is left
-  // out; one not shown has no link, and is asked by unlinked(hostId, name) instead (transfer.js channelSource).
+  // The account's other machines that hand sessions on to targetId (#7708, transfer.js transferSourcesOf): a linked one from this
+  // page's kept answer while its host says it is current, else asked again on that link; one not shown by unlinked(hostId, name).
   transferSources(targetId, unlinked) {
     const { hosts, launchOptions: cache } = this;
-    return (this.connection.presence ?? []).flatMap((d) => {
-      if (d.kind !== 'host' || d.id === this.me || d.id === targetId) { return []; }
-      const link = hosts.link(d.id);
-      if (!link) { return [unlinked(d.id, d.name || 'another machine')]; }
-      const key = link?.channel?.hs?.remoteStatic;
-      if (link?.phase !== 'open' || !key || !link.capabilities.includes(TRANSFER.serve)) { return []; }
-      const read = () => (cache.current(d.id) ? cache.get(d.id).options : cache.ask(d.id, () => this.#askMachine(d.id)));
-      return [{ hostId: d.id, machineName: hosts.nameOf(d.id) ?? d.name ?? 'another machine', key: new Uint8Array(key), read }];
+    return transferSourcesOf({
+      presence: this.connection.presence ?? [], skip: [this.me, targetId], linkOf: (id) => hosts.link(id), nameOf: (id) => hosts.nameOf(id),
+      read: (id) => (cache.current(id) ? cache.get(id).options : cache.ask(id, () => this.#askMachine(id))), unlinked,
     });
   }
 
