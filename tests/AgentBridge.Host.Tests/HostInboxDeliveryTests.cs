@@ -55,6 +55,64 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Empty(logged);
     }
 
+    // #8568: a host at its store's metadata cap held every launch's first prompt and answered Started, and the keeper's append was refused
+    // forever. Hold now refuses (the launcher answers NotHeld) when a new session's first append would not fit, naming the component.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_first_prompt_is_not_held_when_the_store_has_no_room_for_a_new_sessions_append()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = OneSession };
+        using var delivery = Open(inbox);
+        Assert.Null(Admit(inbox.OrCreate()!, "s0").Refused);
+        var launch = Guid.NewGuid();
+        Assert.False(delivery.Hold(launch, "start", "phone"));
+        Assert.Contains(logged, l => l.Contains($"launch {launch:D}'s first prompt was not held: backpressure: metadata", StringComparison.Ordinal));
+    }
+
+    // #8568: the host sweeps its own store (it is the custodian of every append it admits, contract §4): settled rows are acknowledged and
+    // collected after retention, with no keeper drain, and a store still at its cap after GC is host attention until it frees.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void The_host_sweep_acks_and_collects_settled_mail_without_a_keeper_and_raises_attention_while_still_at_the_cap()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = OneSession };
+        var store = inbox.OrCreate()!;
+        var e = Mail("s0");
+        Assert.Null(store.Admit(e).Refused);
+        Assert.Null(store.Transition(e.Fields.OperationId, 1, new Receipt(ReceiptState.Queued).Move(ReceiptState.Processed)));
+
+        inbox.Sweep();
+        Assert.True(store.Outcome(e.Fields.OperationId)!.Value.Acked);
+        Assert.Contains("stuck at its cap", inbox.Attention, StringComparison.Ordinal);
+        Assert.False(inbox.Owns("s0")); // an ownership read's clear does not hide the stuck alarm
+        Assert.Contains("stuck at its cap", inbox.Attention, StringComparison.Ordinal);
+
+        now += TimeSpan.FromHours(25); // past the 24-hour retention (contract §4)
+        inbox.Sweep();
+        Assert.Null(store.Outcome(e.Fields.OperationId));
+        Assert.Null(inbox.Attention);
+    }
+
+    // Room for exactly one session's first append and the protected reserve it holds, as measured on a scratch store.
+    StoreLimits OneSession
+    {
+        get
+        {
+            using var scratch = new HostInbox(Path.Combine(root, "scratch"), () => account, () => now);
+            Assert.Null(Admit(scratch.OrCreate()!, "x").Refused);
+            var u = scratch.OrCreate()!.Usage();
+            return StoreLimits.Default with { Metadata = u.Metadata + u.ReservedMetadata };
+        }
+    }
+
+    Envelope Mail(string session)
+    {
+        var bytes = Encoding.UTF8.GetBytes("hi");
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, Guid.NewGuid()), Guid.NewGuid(), 1, 1,
+            Verb.Append, MessageClass.Normal, Schedule.NextEligibleBoundary, null, null, null, "text/plain", bytes.Length,
+            Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "corr", null, null), new(OriginKind.Person, "pc", null));
+    }
+
+    (Receipt? Receipt, string? Refused) Admit(InboxStore store, string session) => store.Admit(Mail(session));
+
     // #7218 verdict follow-up: an agent's headless launch keeps its authenticated agent origin on the first prompt (never a person's), as an
     // agent's later mail does; a person's launch stays a person's.
     [Theory]

@@ -38,7 +38,8 @@ public sealed partial class InboxStore
     const long RevisionRows = (Id + 4 * Int + MaxReasonBytes + Cell) + (Id + 2 * Int + Cell) + (Id + 4 * Int + Cell);
     internal const long MetaPerOp = OpRows + MaxRevisions * RevisionRows;
     const int Answers = 2, Cancels = 2, Gaps = 4;
-    const long ReservePayload = Answers * (MaxBody + Sealing), ReserveMetadata = (Answers + Cancels + Gaps) * MetaPerOp;
+    const long ReservePayload = Answers * (MaxBody + Sealing);
+    internal const long ReserveMetadata = (Answers + Cancels + Gaps) * MetaPerOp;
     // WAL frames are 4120 bytes; a worst-case admission measured 84 (65 body overflow pages, envelope overflow, index/table pages and
     // splits), so 448 KiB (111 frames) keeps margin; a worst-case transition or ack stays well under 64 KiB. Both are pinned by a test.
     internal const long AdmissionWal = 448 << 10, ProgressWal = 64 << 10;
@@ -176,6 +177,18 @@ public sealed partial class InboxStore
             : bytes + payload + MetaPerOp + (progress ? 0 : afterP + Math.Max(0, ReserveMetadata - liveProgressMeta)) > limits.SessionBytes ? "backpressure: session" : null;
     }
 
+    // §4 headroom for a new session's first append of promptBytes: the host-component checks Refusal makes for a session with no live mail,
+    // including the protected reserve it would start to hold. Null when it would be admitted on those components; otherwise the refusal.
+    public string? Headroom(long promptBytes)
+    {
+        lock (gate)
+        {
+            var u = Measure();
+            return u.Wal + AdmissionWal > limits.WalBackpressure ? "backpressure: wal"
+                : u.Payload + promptBytes + Sealing + u.ReservedPayload + ReservePayload > limits.Payload ? "backpressure: payload"
+                : u.Metadata + MetaPerOp + u.ReservedMetadata + ReserveMetadata > limits.Metadata ? "backpressure: metadata" : null;
+        }
+    }
     // Transitions and acks: wait, without writing, until the WAL plus this writer's worst case fits the cap; the checkpoint is retried each round.
     T Progress<T>(Func<T> write)
     {

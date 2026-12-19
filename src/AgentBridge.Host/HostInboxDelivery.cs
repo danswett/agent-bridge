@@ -242,7 +242,8 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
     const string AgentPeer = "agent:";
 
     // Before the keeper is spawned, for a non-empty prompt. A request already held keeps its first prompt. False: nothing is held for this
-    // launch, and the launcher refuses it (#7803) instead of starting a session whose instructions can never arrive.
+    // launch, and the launcher refuses it (#7803) instead of starting a session whose instructions can never arrive: no account, too many
+    // held, or no room in the store for the new session's first append (#8568).
     public bool Hold(Guid launch, string prompt, string peer)
     {
         var now = clock();
@@ -250,6 +251,12 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         if (held.ContainsKey(launch)) { return true; } // a repeat is not refused for a prompt that is held
         if (account() is not { Length: > 0 } owner) { log($"inbox: launch {launch:D}'s first prompt was not held: no account is signed in"); return false; }
         if (held.Count >= MaxHeld) { log($"inbox: launch {launch:D}'s first prompt was not held: {MaxHeld} launches are waiting for their keepers"); return false; }
+        // #8568: a store with no room for a new session's first append would refuse the keeper's append for good, so the launch is refused
+        // now (NotHeld) rather than answered Started. A store that cannot be read here is left to the append, as before.
+        string? full = null;
+        try { full = inbox.OrCreate()?.Headroom(System.Text.Encoding.UTF8.GetByteCount(prompt)); }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+        if (full is not null) { log($"inbox: launch {launch:D}'s first prompt was not held: {full}"); return false; }
         held.TryAdd(launch, (prompt, peer, owner, now, null));
         return true;
     }

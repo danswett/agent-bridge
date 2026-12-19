@@ -314,6 +314,20 @@ public sealed partial class InboxStore : IDisposable
         return settled.Count(s => AckOutcome(s.Id, s.Fingerprint, s.Revision));
     }
 
+    // §4 for a host whose every admitting sender is in its custody (the host routes deliver, answer and cancel on the sender's behalf and keep
+    // each final result here): every settled operation, of any session and verb, is acknowledged at its own fingerprint and final revision, so
+    // its session reserve is released and retention can collect it. Live operations are never touched.
+    public int AckAllSettled()
+    {
+        List<(Guid Id, string Fingerprint, long Revision)> settled;
+        lock (gate)
+        {
+            settled = Rows($"SELECT o.id, o.fingerprint, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE r.acked = 0 AND r.state NOT IN ({Live})",
+                r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)));
+        }
+        return settled.Count(s => AckOutcome(s.Id, s.Fingerprint, s.Revision));
+    }
+
     public (Receipt Receipt, long Revision, bool Acked)? Outcome(Guid operationId) => Rows<(Receipt, long, bool)?>("SELECT state, reconciling, reason," +
         " revision, acked FROM receipts WHERE op = $0", r => (new((ReceiptState)r.GetInt32(0), r.GetBoolean(1), r.IsDBNull(2) ? null : r.GetString(2)),
         r.GetInt64(3), r.GetBoolean(4)), operationId).SingleOrDefault();
