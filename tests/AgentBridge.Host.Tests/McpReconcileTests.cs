@@ -126,7 +126,8 @@ public sealed class McpReconcileTests : IDisposable
     {
         // The MCP shim is registered only on Windows.
         if (!OperatingSystem.IsWindows()) { return; }
-        var command = underShimFolder ? Path.Combine(Staged, "elsewhere", "server.exe") : @"C:\elsewhere\server.exe";
+        // A command line can carry a secret; the line names the agent, the file and why, never what the entry runs.
+        var command = (underShimFolder ? Path.Combine(Staged, "elsewhere", "server.exe") : @"C:\elsewhere\server.exe") + " --token sk-FAKE-SECRET-8553";
         var foreign = "{\"mcpServers\":{\"slipgates\":{\"command\":" + JsonSerializer.Serialize(command) + ",\"args\":[\"--pointer\",\"C:\\\\elsewhere\\\\host.json\"]}}}";
         File.WriteAllText(Claude, foreign);
         var host = Host();
@@ -134,7 +135,9 @@ public sealed class McpReconcileTests : IDisposable
         var line = Assert.Single(host.ReconcileMcp());
 
         Assert.Contains("foreign or edited", line);
-        Assert.Contains("elsewhere", line);
+        Assert.Contains($"Claude {AgentBridge.Protocol.Product.Name} MCP entry in {Claude} ", line);
+        Assert.DoesNotContain("FAKE-SECRET", line);
+        Assert.DoesNotContain("elsewhere", line);
         Assert.Empty(host.ReconcileMcp());
         Assert.Equal(foreign, File.ReadAllText(Claude));
         Assert.False(File.Exists(Path.Combine(root, "claude", "agent-bridge-mcp.json")));

@@ -134,8 +134,10 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
                 ? !(install && adoptable.Any(a => JsonElement.DeepEquals(current, a)))
                 : !JsonElement.DeepEquals(current, owner.Entry)
                 && !(owner.Previous is { } previous && JsonElement.DeepEquals(current, previous))))
-            throw new InvalidOperationException($"Copilot {Product.Name} MCP entry is foreign or edited; no changes made."
-                + $" It runs {(current.ValueKind == JsonValueKind.Object && current.TryGetProperty("command", out var runs) ? runs.GetRawText() : "nothing this host can read")}, which is not this profile's MCP server.");
+            // Names the agent, the file and why, never what the entry runs: its command line can carry a secret, and this
+            // message reaches the host log.
+            throw new InvalidOperationException($"{(configPath == null ? "Copilot" : "Claude")} {Product.Name} MCP entry in {path} is foreign"
+                + " or edited, so it is not this profile's MCP server; no changes made.");
         if (!install && existing == null && owner != null) owner = owner with { CreatedFile = false, CreatedMap = false };
         byte[]? after;
         byte[]? ownerAfter = null;
