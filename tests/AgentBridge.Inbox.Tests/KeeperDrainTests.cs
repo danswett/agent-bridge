@@ -330,14 +330,7 @@ public sealed class KeeperDrainTests : IDisposable
     {
         using var host = Store();
         var (a, b, c) = (Admit(host, P("a")), Admit(host, P("b")), Admit(host, P("c")));
-        var agent = new CopilotAcpAdapterTests.FakeAgent();
-        var adapter = new CopilotAcpAdapter(new AcpClient(agent), @"C:\work");
-        var store = Store();
-        var journal = new KeeperJournal(store, adapter);
-        var keeper = new InboxHost(store, "acct", journal, () => now, "ls");
-        var start = keeper.StartAsync();
-        await Ready(agent);
-        await start;
+        var (agent, adapter, journal, keeper) = await Acp();
         Assert.Equal(S.ProviderAdmitted, (await keeper.DispatchAsync(a)).Receipt!.State);
         var running = await agent.Next();
         if (died == "held")
@@ -376,6 +369,66 @@ public sealed class KeeperDrainTests : IDisposable
         if (died is "marked" or "written") { Assert.Equal(new Receipt(S.Queued, true, "unknown:written-unconfirmed"), was); }
         else { Assert.True(was is { Reconciling: false, State: S.ProviderAdmitted or S.Processed }, $"{was}"); }
         Assert.True(after is { Reconciling: false, State: S.ProviderAdmitted or S.Processed }, $"{after}");
+    }
+
+    // The mark is on disk before the write: another connection to the store already reads the row as written while the prompt's line is
+    // still on its way out. A keeper that cannot commit the mark (its store is gone) writes nothing, and the row stays held, unwritten.
+    [Fact]
+    public async Task The_written_mark_is_committed_before_a_prompts_first_byte_and_without_it_nothing_is_written()
+    {
+        using var host = Store();
+        var (a, b) = (Admit(host, P("a")), Admit(host, P("b")));
+        var (agent, adapter, _, keeper) = await Acp();
+        bool? atWrite = null;
+        agent.OnPrompt = () => atWrite = host.Submission(a)!.Written;
+        await keeper.DispatchAsync(a);
+        var running = await agent.Next();
+        Assert.Equal((true, KeeperState.Admitted), (atWrite, host.Submission(a)!.State));
+
+        var held = keeper.DispatchAsync(b);
+        await WaitUntil(() => adapter.Running?.Held == 1);
+        Assert.Equal(new KeeperSubmission(1, KeeperState.Submitting, null, Written: false), host.Submission(b));
+        keeper.Dispose();
+        agent.Reply(running, """{"stopReason":"end_turn"}""");
+        await Assert.ThrowsAnyAsync<ObjectDisposedException>(() => held.WaitAsync(CopilotAcpAdapterTests.HangGuard));
+        Assert.True(await agent.Silent());
+        Assert.Equal(new KeeperSubmission(1, KeeperState.Submitting, null, Written: false), host.Submission(b));
+    }
+
+    // Keepers that keep dying on the same held prompt cannot loop: it is put back twice, each time saying so on its receipt, and then held
+    // visibly, in custody and never sent, while the mail after it still goes. The no-effect tries are not spent on a keeper's death.
+    [Fact]
+    public async Task A_prompt_held_by_one_dying_keeper_after_another_is_put_back_twice_then_held_and_strands_nothing()
+    {
+        using var host = Store();
+        var (a, d) = (Admit(host, E()), Admit(host, E()));
+        foreach (var (attempt, reason) in new[] { (1, "resent:held-unwritten 1/2"), (2, "resent:held-unwritten 2/2"), (3, "held: resent-exhausted: held-unwritten") })
+        {
+            var o = host.Outcome(a)!.Value;
+            Assert.Null(host.Transition(a, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
+            Assert.Null(host.BeginSubmit(a, attempt, InboxHost.Dispatching, held: true)); // the keeper dies holding it
+            var store = Store();
+            using var successor = new InboxHost(store, "acct", new KeeperJournal(store, runtime), () => now, "ls");
+            await successor.StartAsync();
+            Assert.Equal((new Receipt(S.Queued, false, reason), KeeperState.NotSubmitted), (host.Outcome(a)!.Value.Receipt, host.Submission(a)!.State));
+        }
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        Assert.Equal([d], runtime.Order);
+    }
+
+    // A keeper's stack over the real ACP adapter and an in-memory agent, negotiated; its host does not dispatch at start.
+    async Task<(CopilotAcpAdapterTests.FakeAgent Agent, CopilotAcpAdapter Adapter, KeeperJournal Journal, InboxHost Keeper)> Acp()
+    {
+        var agent = new CopilotAcpAdapterTests.FakeAgent();
+        var adapter = new CopilotAcpAdapter(new AcpClient(agent), @"C:\work");
+        var store = Store();
+        var journal = new KeeperJournal(store, adapter);
+        var keeper = new InboxHost(store, "acct", journal, () => now, "ls");
+        var start = keeper.StartAsync();
+        await Ready(agent);
+        await start;
+        return (agent, adapter, journal, keeper);
     }
 
     // A prompt as ACP takes it (next turn), addressed to whichever runtime holds the session, as a resumed session's mail is.
