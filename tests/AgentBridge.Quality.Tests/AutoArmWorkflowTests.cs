@@ -203,15 +203,15 @@ public class AutoArmWorkflowTests
             }
 
             """;
-        var start = new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsWindows()
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true, WorkingDirectory = Root };
-        start.ArgumentList.Add("-c");
-        start.ArgumentList.Add((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
+        var start = Bash();
+        var input = ((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
             + $"act 7 PR_x {armed} {state} {(yes ? 0 : 1)} \"$VERDICT\" {Oid}").ReplaceLineEndings("\n"));
         foreach (var (key, value) in new Dictionary<string, string> { ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["ENABLE_ERR"] = enableError,
             ["MERGE_ERR"] = mergeError, ["VERDICT"] = yes ? $"arm: yes head={Oid}" : "arm: no reason=hold label 'hold'" })
             start.Environment[key] = value;
         using var process = System.Diagnostics.Process.Start(start)!;
+        process.StandardInput.Write(input);
+        process.StandardInput.Close();
         var output = process.StandardOutput.ReadToEnd();
         process.WaitForExit();
 
@@ -271,10 +271,8 @@ public class AutoArmWorkflowTests
             }
 
             """;
-        var start = new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsWindows()
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true, WorkingDirectory = Root };
-        start.ArgumentList.Add("-c");
-        start.ArgumentList.Add((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
+        var start = Bash();
+        var input = ((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
             + $"owner=danswett name=agent-bridge; act 7 PR_x {armed} {state} {(yes ? 0 : 1)} \"$VERDICT\" {Oid} \"$SNAPSHOT_MAIN\" \"$SNAPSHOT_GENERATION\"").ReplaceLineEndings("\n"));
         foreach (var (key, value) in new Dictionary<string, string> { ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["MERGE_STEP"] = "on",
             ["GITHUB_STEP_SUMMARY"] = "", ["MAIN_NOW"] = mainNow, ["SNAPSHOT_MAIN"] = snapshotMain == "none" ? "" : snapshotMain.Length > 0 ? snapshotMain : Main,
@@ -282,6 +280,8 @@ public class AutoArmWorkflowTests
             ["VERDICT"] = yes ? $"arm: yes head={Oid}" : "arm: no reason=merge-rule success on x was judged against generation a, not main's current b" })
             start.Environment[key] = value;
         using var process = System.Diagnostics.Process.Start(start)!;
+        process.StandardInput.Write(input);
+        process.StandardInput.Close();
         var output = process.StandardOutput.ReadToEnd();
         process.WaitForExit();
 
@@ -316,10 +316,15 @@ public class AutoArmWorkflowTests
         Assert.Contains($"SUMMARY - #7 is green by the merge rule but was not merged at {Oid}: main's merge-rule-generation checkpoint was not posted by {Poster}\n", output, StringComparison.Ordinal);
     }
 
+    // Bash reading the script on standard input: Git for Windows' bash.exe launcher cuts a -c script at about 8,000 characters.
+    static System.Diagnostics.ProcessStartInfo Bash() => new(OperatingSystem.IsWindows()
+        ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash", "-s")
+        { RedirectStandardOutput = true, RedirectStandardInput = true, WorkingDirectory = Root };
+
     // act() once, as arm_one calls it (the snapshot's main and generation included), against a gh that records each call
     // and fails the kinds named in failing. A null mergeStep leaves it unset. Its own job summary's lines follow the log, marked SUMMARY.
     static (string Calls, bool Succeeded, string Output) Act(string? mergeStep, string armed, string state, string verdict,
-        string mainNow = Judged, string failing = "", string error = "GraphQL: refused", string snapshotOid = Oid)
+        string mainNow = Judged, string failing = "", string error = "GraphQL: refused", string snapshotOid = Oid, string queue = "")
     {
         var step = Steps(Jobs).Single(s => s.Step.Children.ContainsKey("name") && Scalar(s.Step, "name").StartsWith("Merge, arm or disarm", StringComparison.Ordinal)).Step;
         var script = Scalar(step, "run").ReplaceLineEndings("\n");
@@ -327,18 +332,16 @@ public class AutoArmWorkflowTests
             exec 3>&1
             gh() {
               local m
-              case "$*" in *'mergePullRequest('*) m=merge ;; *enablePullRequestAutoMerge*) m=enable ;; *refs/heads/main*) m=ref ;; *) m=disable ;; esac
+              case "$*" in *'mergePullRequest('*) m=merge ;; *enqueuePullRequest*) m=enqueue ;; *dequeuePullRequest*) m=dequeue ;; *enablePullRequestAutoMerge*) m=enable ;; *refs/heads/main*) m=ref ;; *) m=disable ;; esac
               echo "CALL $m $(tr '\n' ' ' <<< "$*")" >&3
               case " $ACT_FAILING " in *" $m "*) echo "$ACT_ERROR" >&2; return 1 ;; esac
               [ "$m" != ref ] || echo "$MAIN_NOW"
             }
 
             """;
-        var start = new System.Diagnostics.ProcessStartInfo(OperatingSystem.IsWindows()
-            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Git", "bin", "bash.exe") : "bash") { RedirectStandardOutput = true, WorkingDirectory = Root };
-        start.ArgumentList.Add("-c");
-        start.ArgumentList.Add((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
-            + $"owner=danswett name=agent-bridge; act 7 PR_x {armed} {state} {(verdict.StartsWith("arm: yes", StringComparison.Ordinal) ? 0 : 1)} \"$VERDICT\" {snapshotOid} {Main} {Generation}").ReplaceLineEndings("\n"));
+        var start = Bash();
+        var input = ((Stub + script[..script.IndexOf("arm_one() {", StringComparison.Ordinal)]
+            + $"owner=danswett name=agent-bridge; act 7 PR_x {armed} {state} {(verdict.StartsWith("arm: yes", StringComparison.Ordinal) ? 0 : 1)} \"$VERDICT\" {snapshotOid} {Main} {Generation} {queue}").ReplaceLineEndings("\n"));
         var summary = Path.GetTempFileName();
         foreach (var (key, value) in new Dictionary<string, string> { ["GITHUB_REPOSITORY"] = "danswett/agent-bridge", ["MAIN_NOW"] = mainNow,
             ["ACT_FAILING"] = failing, ["ACT_ERROR"] = error, ["VERDICT"] = verdict, ["GITHUB_STEP_SUMMARY"] = summary.Replace('\\', '/') })
@@ -346,11 +349,52 @@ public class AutoArmWorkflowTests
         start.Environment.Remove("MERGE_STEP");
         if (mergeStep is not null) start.Environment["MERGE_STEP"] = mergeStep;
         using var process = System.Diagnostics.Process.Start(start)!;
+        process.StandardInput.Write(input);
+        process.StandardInput.Close();
         var output = process.StandardOutput.ReadToEnd();
         process.WaitForExit();
         output += string.Concat(File.ReadAllLines(summary).Select(l => $"SUMMARY {l}\n"));
         File.Delete(summary);
         return (string.Join(" ", output.Split('\n').Where(l => l.StartsWith("CALL ", StringComparison.Ordinal)).Select(l => l.Split(' ')[1])), process.ExitCode == 0, output);
+    }
+
+    // #8282 slice 3: with main's merge queue on, GitHub merges. A yes enqueues a head that meets every requirement or arms
+    // any other (GitHub enqueues it once green); a no takes the pull request out of the queue and disarms it. Never a merge.
+    [Theory]
+    [InlineData("false", "CLEAN", "arm: yes", "on", "enqueue")]
+    [InlineData("false", "UNSTABLE", "arm: yes", "on", "enqueue")]
+    [InlineData("false", "BLOCKED", "arm: yes", "on", "enable")]
+    [InlineData("true", "CLEAN", "arm: yes", "queued", "")]
+    [InlineData("true", "BLOCKED", "arm: no", "queued", "dequeue disable")]
+    [InlineData("false", "CLEAN", "arm: no", "queued", "dequeue")]
+    [InlineData("true", "CLEAN", "arm: no", "on", "disable")]
+    public void With_the_merge_queue_on_a_yes_enqueues_or_arms_a_no_dequeues_and_nothing_merges(string armed, string state, string verdict, string queue, string calls)
+    {
+        var (made, succeeded, output) = Act(null, armed, state, verdict == "arm: yes" ? $"arm: yes head={Oid}" : verdict, queue: queue);
+        Assert.True(succeeded, output);
+        Assert.Equal(calls, made);
+        if (made.Contains("enqueue", StringComparison.Ordinal)) Assert.Contains($"#7 enqueued at {Oid}", output, StringComparison.Ordinal);
+    }
+
+    // arm_one hands act the queue as the snapshot reads it: queued for a pull request in main's queue, on while main has one.
+    [Fact]
+    public void The_snapshot_reads_mains_merge_queue_and_the_entry_and_arm_one_hands_them_to_act()
+    {
+        var query = File.ReadAllText(Path.Combine(Root, "quality", "auto-arm-snapshot.graphql"));
+        Assert.Contains("mergeQueue(branch: \"main\") { id }", query, StringComparison.Ordinal);
+        Assert.Contains("mergeQueueEntry { state }", query, StringComparison.Ordinal);
+        Assert.Contains("""if .data.repository.pullRequest.mergeQueueEntry != null then "queued" elif .data.repository.mergeQueue != null then "on" else "" end""", Raw, StringComparison.Ordinal);
+    }
+
+    // With the queue on, a refused enqueue or dequeue fails the step (the next run judges again); it never falls back to a merge.
+    [Theory]
+    [InlineData("CLEAN", "arm: yes", "on", "enqueue", "enqueue")]
+    [InlineData("CLEAN", "arm: no", "queued", "dequeue", "dequeue")]
+    public void With_the_merge_queue_on_a_refused_enqueue_or_dequeue_fails_and_never_merges(string state, string verdict, string queue, string failing, string calls)
+    {
+        var (made, succeeded, _) = Act(null, "false", state, verdict == "arm: yes" ? $"arm: yes head={Oid}" : verdict, failing: failing, queue: queue);
+        Assert.False(succeeded);
+        Assert.Equal(calls, made);
     }
 
     // The step's merge is one attempt. GitHub refusing it (the head moved since arm-check judged it, a conflict, an outage)
