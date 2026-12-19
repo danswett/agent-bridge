@@ -182,6 +182,7 @@ review, Low). A client sends it only to a machine whose state says `canUpdateNow
 | `mode` | `restartToUpdate` `installBetweenTurns` `asSoonAsReady`? | Read-only configured mode; unknown values read as `restartToUpdate`. Defining a value does not enable its installation behavior |
 | `checksHeldUntil` | time? | End of the updater's background-check hold, a UTC instant, never a local time-of-day string |
 | `policy` | `UpdatePolicy`? | `{state: ok \| stale \| unreadable, at?}`: availability of authoritative bad-release protection. `at` is the last authoritative check, not a relay hint. Unknown state reads as `unreadable`; absence never means `ok` |
+| `status` | `UpdateStatusLine`? | The host's: the one line every device shows for this state ([below](#updatestatusline-8408)). Absent from older hosts |
 
 An unknown `phase` reads as `idle`. Text fields are cut to 64 bytes (versions), 512 (reasons)
 and 4 KiB (notes).
@@ -259,7 +260,10 @@ copy no updater can update, and otherwise always names the release running:
 The reason names the thing that stopped the switch: the process holding a file, the bridge profile and pid, the
 installer's error, the host that didn't answer. A reason no rule knows is quoted as "the updater said: <its first
 line>". "Unexpected error" is never a reason. An unknown `kind` reads as `current`, and its text is shown as is.
-The host sends it, and clients show it, in the later slices of #8408.
+The host words it in `UpdateState.status` on every `update.get`, `update.subscribe` and `update.state`, in its
+own time zone, and logs `[update-status] <text>` once each time the text changes. An app's report never sets it.
+The Windows app's bar quotes an unknown reason the same way. The PWA, the fleet list and Home Assistant show it in
+slice 3 of #8408; a client facing an older host, which sends no `status`, keeps its own words.
 
 ### `UpdateCommandResult`
 

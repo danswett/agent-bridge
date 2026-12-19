@@ -195,7 +195,7 @@ public sealed class AppUpdateViewModel : Observable
     {
         var reason = Reason(why);
         var said = $"The update didn't install because {reason}{(again ? "" : $"; {Product.Name} offers it again once it is downloaded")}."
-            + (reason == why ? "" : $" Details: {why}");
+            + (reason == why || reason.Contains(why, StringComparison.Ordinal) ? "" : $" Details: {why}");
         // Another process in the package stops only the legacy install, which replaces current; a slot install does not.
         return why.Contains(InPackage, StringComparison.Ordinal) ? $"{said.TrimEnd('.')}. {SlotInstallsHint}" : said;
     }
@@ -222,7 +222,8 @@ public sealed class AppUpdateViewModel : Observable
         _ when why.Contains(UpdateBlockedException.Prefix, StringComparison.Ordinal) => "another program is holding a file in the installation",
         _ when why.Contains(InstallationFiles.Unknown, StringComparison.Ordinal) => "Windows file holders could not be checked; no file holder was confirmed",
         _ when why.StartsWith("installing ", StringComparison.Ordinal) && why.Contains(" failed: ", StringComparison.Ordinal) => "the installer reported an error",
-        _ => "of an unexpected error",
+        // #8408: a reason no rule knows is quoted, as every device words it, never "an unexpected error".
+        _ => UpdateStatus.Reason(why),
     };
 
     // The bar's words changed (ready, restarting, failed): MainWindow raises the bar's polite live
