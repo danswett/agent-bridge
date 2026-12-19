@@ -641,6 +641,24 @@ public class AttentionTests
         Assert.Null((await Read(w, TimeSpan.Zero, Copilot.Event("model.model_call_started", new { kind = "model_call_started" }, Now + 601))).Attention);
     }
 
+    // Q2 GPT on #8643: a keeper's deaf check goes by the last event the agent wrote, not the last change a client is shown. A model call
+    // shows nothing new, yet the agent was heard; one that comes in a pass with no build still counts.
+    [Fact]
+    public async Task A_keepers_deaf_check_hears_events_that_change_nothing_shown()
+    {
+        var w = await Watched();
+        using var __ = w.F;
+        await using var _ = w.Source;
+        await Read(w, TimeSpan.Zero, Copilot.User("Carry on", Now), Copilot.TurnStart(Now));
+        Assert.Equal((Fixture.T0.AddSeconds(Now), false), w.Source.Heard(Id));
+
+        await Read(w, TimeSpan.FromMinutes(5), Copilot.Event("model.model_call_started", new { kind = "model_call_started" }, Now + 300));
+
+        Assert.Equal(Fixture.T0.AddSeconds(Now), w.Source.GetForStop(Id)!.UpdatedAt);
+        Assert.Equal((Fixture.T0.AddSeconds(Now + 300), false), w.Source.Heard(Id));
+        Assert.Null(w.Source.Heard("66666666-6666-4666-8666-666666666666"));
+    }
+
     // #634 review, H1: a hung session's transcript stops changing, which is what lets a pass skip
     // building it. The watchdog's deadline passing builds it once; before and after, nothing does.
     [Fact]

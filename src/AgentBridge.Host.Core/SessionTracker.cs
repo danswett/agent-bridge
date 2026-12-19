@@ -50,6 +50,10 @@ internal sealed class SessionTracker
     // What the last build asked Stalled, while the session could be called Not responding: null
     // when it could not (not working, or already showing another attention).
     (SessionStatus Effective, DateTimeOffset? LastEvent, bool Background, IReadOnlyList<Subagent>? Subagents, int? More)? _stall;
+    DateTimeOffset? _lastEvent;
+
+    // The last event the agent wrote (or its hook reported), visible or not, also when the pass built nothing (#8643).
+    public DateTimeOffset? LastEventAt => Later(_state.LastEventAt, _lastEvent);
 
     public SessionTracker(DiscoveredSession discovered, SessionSourceOptions options, TimeProvider time, string? hostId = null,
         MainTextReadIssuer? mainTextIssuer = null, AssistantMessageJournal? assistantJournal = null)
@@ -481,6 +485,7 @@ internal sealed class SessionTracker
         var own = ownResponse is null && ownReasoning is null ? null
             : new OwnActivity { Response = ownResponse, ResponseTruncated = ownCut ? true : null, Reasoning = ownReasoning, At = _state.OwnAt };
         var lastEvent = Later(_state.LastEventAt, hintAt);
+        _lastEvent = lastEvent;
         var background = agents + shells > 0;
         _stall = _state.Attention is null && effective == SessionStatus.Working ? (effective, lastEvent, background, subagents, more) : null;
 

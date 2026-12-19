@@ -119,6 +119,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // What the transcript says, before the ending override; what SetEndingAsync shows
         // again when a stop fails.
         public Session Full = null!;
+        // The tracker's last event, visible or not, as of the last commit: what a keeper's deaf check goes by.
+        public DateTimeOffset? LastEvent;
         public bool TranscriptRead;
         public bool TranscriptComplete;
         // When the ending override last changed, which a client sees, so UpdatedAt never
@@ -232,6 +234,12 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         lock (_gate) { full = _entries.TryGetValue(id, out var e) ? e.Full : null; }
         // Read the lane live, outside the source lock; clearing it must fence recovery immediately.
         return full is null ? null : full with { QueueDeferral = QueueDeferral?.Invoke(id) };
+    }
+
+    // What a keeper's deaf check goes by (#8439 part 5): when the agent was last heard and whether it is asking.
+    public (DateTimeOffset LastEvent, bool Asking)? Heard(string id)
+    {
+        lock (_gate) { return _entries.TryGetValue(id, out var e) ? (e.LastEvent ?? e.Full.UpdatedAt, e.Full.Question is not null) : null; }
     }
 
     public long? StopSafetyGeneration
@@ -1461,6 +1469,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var crashed = false;
         lock (_gate)
         {
+            entry.LastEvent = entry.Tracker.LastEventAt;
             endingSince = _ending.TryGetValue(full.Id, out var at) ? at : null;
             // Continue is for a session that went mid-turn and has not been given a turn since:
             // once a prompt arrives after the restore (Continue pressed, any reply, or typed at the

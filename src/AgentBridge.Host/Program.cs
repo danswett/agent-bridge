@@ -1495,8 +1495,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 {
                     await Task.Delay(TimeSpan.FromMinutes(1), stop.Token);
                     await headless.RefreshAsync(hostVersion, launcher.ResumeRefreshedAsync, stop.Token);
-                    // #8439 part 5: the tracker's own form, whose UpdatedAt the re-show below does not move.
-                    foreach (var id in headless.KeepersChanged(hostVersion, s => source.GetForStop(s) is { } seen ? (seen.UpdatedAt, seen.Question is not null) : null))
+                    // #8439 part 5: the agent's last event, visible or not (Q2 on #8643), never the re-shown UpdatedAt.
+                    foreach (var id in headless.KeepersChanged(hostVersion, source.Heard))
                     {
                         _ = source.DisplayTitleChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
                     }
