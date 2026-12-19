@@ -20,7 +20,8 @@ name: CI after review
 
 on:
   status:
-  workflow_run:
+  # Runs main's copy only; reads the pull request through the API and never checks out its code (header above).
+  workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [CI]
     types: [completed]
 
