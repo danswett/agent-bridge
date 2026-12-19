@@ -143,6 +143,9 @@ public sealed class RoleSeatClientTests
         public Task? HoldRenew;
         public bool RenewUnanswered;
         public int RenewsDone;
+        // A seat the relay has no row for: its own read is bad-request; the whole list (null: unreadable) leaves it out.
+        public string[]? Listed = ["other-role"];
+        public bool Absent;
 
         public async Task<JsonElement?> Send(Func<long, object> message, CancellationToken ct)
         {
@@ -160,6 +163,12 @@ public sealed class RoleSeatClientTests
             if (t == "seat-end" && EndReply is { } raw) { return JsonDocument.Parse(raw).RootElement; }
             if (t == "seat-claim" && ClaimError is { } refused) { return JsonSerializer.SerializeToElement(new { error = refused }); }
             var role = m.TryGetProperty("roleId", out var r) ? r.GetString()! : "";
+            if (t == "seat-read" && Absent && role.Length > 0) { return JsonSerializer.SerializeToElement(new { error = "bad-request" }); }
+            if (t == "seat-read" && Absent)
+            {
+                return Listed is { } listed ? JsonSerializer.SerializeToElement(new { error = (string?)null, seats = listed.Select(id => new { roleId = id }) })
+                    : JsonSerializer.SerializeToElement(new { error = "unavailable" });
+            }
             var epoch = Epochs.GetValueOrDefault(role);
             if (t == "seat-claim") { Epochs[role] = ++epoch; Holders[role] = (m.GetProperty("holderSessionId").GetString()!, m.GetProperty("activationId").GetString()!); }
             if (t == "seat-read" && Holders.TryGetValue(role, out var h))
@@ -263,6 +272,23 @@ public sealed class RoleSeatClientTests
         Assert.Null(await client.EndAsync(Role, Session));
         Assert.Equal(1, relay.EndEpochs.Single());
         Assert.Equal("stale", await client.EndAsync(Role, Session));
+    }
+
+    // #8224 read: an end for a seat the relay has no row for (never opened, or deleted) settles as stale once the whole list,
+    // read cleanly, confirms it absent; an unreadable list, or a list that still names it, keeps the refusal so the end is resent.
+    [Theory]
+    [InlineData("absent", "stale")]
+    [InlineData("unreadable", "bad-request")]
+    [InlineData("listed", "bad-request")]
+    public async Task An_end_for_a_seat_the_relay_has_no_row_for_settles_only_once_confirmed_absent(string list, string expected)
+    {
+        var (_, relay, client) = Fake();
+        using var _ = client;
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        relay.Absent = true;
+        relay.Listed = list switch { "absent" => ["other-role"], "listed" => [RoleSeatId.For(Role)], _ => null };
+        Assert.Equal(expected, await client.EndAsync(Role, Session, Activation));
+        Assert.Empty(relay.EndEpochs);
     }
 
     // #8224 read: an end bound to one activation leaves the same session's binding under another (a resume that claimed afresh)

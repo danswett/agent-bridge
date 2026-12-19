@@ -88,15 +88,16 @@ public sealed class RoleSeatLaunchHook
         SessionProcess? bound = null;
         try { bound = processOf?.Invoke(session); }
         catch (Exception e) when (e is not OutOfMemoryException) { log($"role seat: role={role} session={who} process lookup failed ({e.GetType().Name})"); }
-        // An unavailable claim (a lost reply) may have committed: it is retried with the same activation, which the client adopts if
-        // it did, and if it stays uncertain the exit is still watched, its end fenced to this activation.
+        // An unavailable or unknown claim (a lost reply, or a commit the store could not confirm) may have committed: it is retried
+        // with the same activation, which the client adopts if it did, and if it stays uncertain the exit is still watched, its end
+        // fenced to this activation.
         var uncertain = false;
         async Task<(string? Error, int Epoch)> Attempt()
         {
-            try { var c = await claim(role, kind, session, activation, CancellationToken.None); uncertain |= c.Error == "unavailable"; return c; }
+            try { var c = await claim(role, kind, session, activation, CancellationToken.None); uncertain |= c.Error is "unavailable" or "unknown"; return c; }
             catch (Exception e) when (e is not OutOfMemoryException) { uncertain = true; return ($"unavailable: {e.GetType().Name}", 0); }
         }
-        static bool Retried(string? e) => e is "not-allowed" or "unavailable" || e?.StartsWith("unavailable:", StringComparison.Ordinal) == true;
+        static bool Retried(string? e) => e is "not-allowed" or "unavailable" or "unknown" || e?.StartsWith("unavailable:", StringComparison.Ordinal) == true;
         var (error, epoch) = await Attempt();
         for (var attempt = 1; Retried(error) && attempt < Attempts; attempt++)
         {

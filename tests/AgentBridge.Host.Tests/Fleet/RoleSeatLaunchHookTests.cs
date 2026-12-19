@@ -131,13 +131,14 @@ public sealed class RoleSeatLaunchHookTests
     // A claim whose reply is lost ("unavailable") may have committed: it is retried with the same activation (the client adopts a
     // committed claim), and if it never settles the exact process is still watched, its end bound to that activation.
     [Theory]
-    [InlineData(2, "claimed epoch=1")]
-    [InlineData(99, "not claimed (unavailable)")]
-    public async Task A_claim_with_a_lost_reply_is_retried_and_its_exit_still_ends_the_seat(int lost, string logged)
+    [InlineData(2, "claimed epoch=1", "unavailable")]
+    [InlineData(99, "not claimed (unavailable)", "unavailable")]
+    [InlineData(99, "not claimed (unknown)", "unknown")]
+    public async Task A_claim_with_a_lost_reply_is_retried_and_its_exit_still_ends_the_seat(int lost, string logged, string refusal)
     {
         var (launcher, seats, log) = (new Launcher(), new Seats(), new List<string>());
         var answered = 0;
-        seats.Answer = () => ++answered <= lost ? ("unavailable", 0) : (null, 1);
+        seats.Answer = () => ++answered <= lost ? (refusal, 0) : (null, 1);
         var ended = new List<string>();
         var done = new TaskCompletionSource();
         var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));

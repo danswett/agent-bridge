@@ -157,7 +157,14 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
                 if (held.TryGetValue(roleId, out var b) && b.SessionId == sessionId) { Change(b, current => current with { Ending = true }); }
             }
             var read = await RequestAsync(id => new { t = "seat-read", id, roleId }, ct);
-            if (Error(read) is { } unread) { return unread; }
+            if (Error(read) is { } unread)
+            {
+                // A single-seat read of a seat that does not exist is bad-request; only the account's whole list, read cleanly
+                // and without it, confirms it absent: there is no binding to end, so the end is settled, not resent forever.
+                if (unread != "bad-request" || !await AbsentAsync(roleId, ct)) { return unread; }
+                if (!other) { Forget(roleId, sessionId); }
+                return "stale";
+            }
             var seat = read!.Value.GetProperty("seat");
             var binding = seat.GetProperty("binding");
             var state = binding.GetProperty("state").GetString();
@@ -172,6 +179,13 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
         }
         catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { return "unavailable"; }
         finally { gate.Release(); }
+    }
+
+    async Task<bool> AbsentAsync(string roleId, CancellationToken ct)
+    {
+        var all = await RequestAsync(id => new { t = "seat-read", id }, ct);
+        if (Error(all) is not null || all is not { } reply || !reply.TryGetProperty("seats", out var seats) || seats.ValueKind != JsonValueKind.Array) { return false; }
+        return seats.EnumerateArray().All(s => s.TryGetProperty("roleId", out var r) && r.ValueKind == JsonValueKind.String && r.GetString() != roleId);
     }
 
     void Forget(string roleId, string sessionId)
