@@ -441,7 +441,6 @@ public sealed partial class HaConnector : IAsyncDisposable
         if (pausedFor != why) { log($"Home Assistant connector paused: {why}"); }
         pausedFor = why;
         started = false;
-        updateCutoffTaken = false;
         // The daemon has the machine meanwhile: what it does to the sensor is its own, and its
         // rebuilds are not this connector's.
         ResetUpkeep();
@@ -474,7 +473,6 @@ public sealed partial class HaConnector : IAsyncDisposable
     // this host before a restart).
     async Task StartupAsync(DateTimeOffset now, CancellationToken ct)
     {
-        TakeUpdateCutoff(now);
         // The liveness sensor before its first beat: an unretained beat that reaches Home
         // Assistant before the config is processed is dropped, and the machine would read
         // offline for a whole interval from the moment it started.
@@ -1321,7 +1319,6 @@ public sealed partial class HaConnector : IAsyncDisposable
         passes.Dispose();
         updateCancel.Dispose();
         updatePublish.Dispose();
-        noticeSend.Dispose();
     }
 
     // agent-ha-bridge is running for this user: the message says how it was found.
