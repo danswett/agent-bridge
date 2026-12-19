@@ -147,6 +147,7 @@ public static class HaPayloads
         {
             a["keeper_release"] = keeper.Release ?? "unknown";
             if (keeper.WaitingForIdle) { a["keeper_refresh"] = "older release, waiting for idle"; }
+            if (keeper.Deaf) { a["keeper_deaf"] = "turn open, nothing heard from the agent for 7+ min"; }
         }
         return a;
     }

@@ -1495,7 +1495,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 {
                     await Task.Delay(TimeSpan.FromMinutes(1), stop.Token);
                     await headless.RefreshAsync(hostVersion, launcher.ResumeRefreshedAsync, stop.Token);
-                    foreach (var id in headless.KeepersChanged(hostVersion))
+                    // #8439 part 5: the tracker's own form, whose UpdatedAt the re-show below does not move.
+                    foreach (var id in headless.KeepersChanged(hostVersion, s => source.GetForStop(s) is { } seen ? (seen.UpdatedAt, seen.Question is not null) : null))
                     {
                         _ = source.DisplayTitleChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
                     }

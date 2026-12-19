@@ -681,6 +681,49 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Null(headless.KeeperOf(olderSession));
     }
 
+    // #8439 part 5: a keeper that reports a turn open while its runtime has written nothing, with no question open, for DeafAfter is reported
+    // (logged once, keeper_deaf on its row), one keeper a tick, and nothing is ended (Eng R7b: observe and report only until #8600). Heard
+    // again, or asking, it is cleared.
+    [Fact]
+    public async Task A_keeper_whose_turn_stays_open_while_its_runtime_is_silent_is_reported_one_a_tick_and_never_ended()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = DateTimeOffset.UtcNow;
+        var lines = new List<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now, log: lines.Add)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        Guid[] requests = [await Named(headless), await Named(headless)];
+        var sessions = requests.Select(r => Store()!.Launch(r)!.Session!).ToArray();
+        var channels = requests.Select(_ => new KeeperChannelsTests.Chan()).ToArray();
+        for (var i = 0; i < 2; i++) { headless.Channels.Registered(requests[i], channels[i], "1.0.1"); }
+        var (heard, asking) = (now, false);
+        IReadOnlyList<string> Tick()
+        {
+            for (var i = 0; i < 2; i++) { headless.Channels.Report(channels[i], KeeperChannelsTests.Turn(requests[i], "acp-turn-1"), now); }
+            return headless.KeepersChanged("1.0.1", _ => (heard, asking));
+        }
+
+        Assert.Equal(2, Tick().Count);
+        now += HeadlessLauncher.DeafAfter - TimeSpan.FromSeconds(1);
+        Assert.Empty(Tick());
+        now += TimeSpan.FromSeconds(2);
+        var first = Assert.Single(Tick());
+        Assert.True(headless.KeeperOf(first)!.Value.Deaf);
+        var second = Assert.Single(Tick());
+        Assert.NotEqual(first, second);
+        Assert.Empty(Tick());
+        Assert.Equal(2, lines.Count(l => l.Contains("[keeper-deaf]", StringComparison.Ordinal) && l.Contains("nothing is ended", StringComparison.Ordinal)));
+
+        asking = true;
+        Assert.Equal(2, Tick().Count);
+        Assert.All(sessions, s => Assert.False(headless.KeeperOf(s)!.Value.Deaf));
+        (heard, asking) = (now, false);
+        Assert.Empty(Tick());
+        Assert.All(channels, c => Assert.Empty(c.Sent));
+        Assert.All(requests, r => Assert.True(Store()!.Launch(r)!.Registered));
+    }
+
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
     // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
     [Fact]

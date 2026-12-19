@@ -46,6 +46,9 @@ public class ContractTests
         var unknown = HaPayloads.StatusAttributes(session with { Keeper = new(null, false) }, "Fixture", Machine, DateTimeOffset.UtcNow);
         Assert.Equal("unknown", unknown["keeper_release"]?.GetValue<string>());
         Assert.False(unknown.ContainsKey("keeper_refresh"));
+        Assert.False(unknown.ContainsKey("keeper_deaf"));
+        var deaf = HaPayloads.StatusAttributes(session with { Keeper = new("1.0.1", false, Deaf: true) }, "Fixture", Machine, DateTimeOffset.UtcNow);
+        Assert.Equal("turn open, nothing heard from the agent for 7+ min", deaf["keeper_deaf"]?.GetValue<string>());
     }
 
     [Fact]
