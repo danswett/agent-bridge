@@ -954,6 +954,69 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             (source.Get(id)!.Status, source.Get(id)!.Attention, source.Get(id)!.QueueDeferral?.LaneError));
         Assert.StartsWith("unconfirmed: typed-unconfirmed since ", scheduler.Query(queued, id, sender).Reason);
     }
+    // #8504: a handoff whose reserved text stops being proven part way takes its own words back out, says which check
+    // failed, and hands the lane a resume that offers it again; past MaxWithdrawals in a row the send just stays unconfirmed.
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task A_stopped_lane_handoff_takes_its_fragment_back_out_names_the_check_and_offers_the_send_again(string id)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        List<string> Shows(string typed) => id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed.Length == 0 ? null : typed);
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var service = Replier();
+        for (var attempt = 1; attempt <= ReplyService.MaxWithdrawals + 1; attempt++)
+        {
+            console.Rows = Shows("");
+            console.Plans.Clear();
+            var typed = "";
+            console.OnInject = plan =>
+            {
+                if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = Shows(""); return; }
+                // The box never draws the last words of the first part, so the reserved text is never proven.
+                typed += Typed(plan);
+                console.Rows = Shows(typed[..^10]);
+            };
+            var result = await service.ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = frame,
+                RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+            Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+            Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
+            Assert.Equal(2, console.Plans.Count);
+            Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
+            Assert.All(console.Plans.SelectMany(p => p.Plan.Sends), s => Assert.Equal(SubmitKey.None, s.Submit));
+            Assert.Equal("", typed);
+            Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("check=holds", StringComparison.Ordinal)
+                && l.Contains("withdraw cleared", StringComparison.Ordinal));
+            if (attempt <= ReplyService.MaxWithdrawals) { Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!()); }
+            else { Assert.Null(result.ResumeHandoff); }
+        }
+    }
+
+    // #8504: words in the box that are not the start of the handoff (the owner typed on) are never cleared, and
+    // they are marked: a later reply that would have gone on the end of them (#8328's m125 path) is refused.
+    [Fact]
+    public async Task A_stopped_lane_handoff_leaves_a_foreign_draft_alone_and_no_later_reply_joins_it()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        console.OnInject = plan => console.Rows = ClaudeIdle(Typed(plan) + " why aren't you working?");
+        var service = Replier();
+        var result = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Single(console.Plans);
+        Assert.Contains(logged, l => l.Contains("check=holds", StringComparison.Ordinal) && l.Contains("withdraw foreign-draft", StringComparison.Ordinal));
+        Assert.Equal("foreign-draft", await result.ResumeHandoff!());
+        Assert.Single(console.Plans);
+        var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(AnswerOutcome.Refused, next.Outcome);
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+        Assert.Single(console.Plans);
+    }
+
     // #6158 F1: a Claude or Codex lane handoff reads the box's geometry too, so the batch trims to it and a summary can ride.
     [Theory]
     [InlineData(ClaudeId)]
