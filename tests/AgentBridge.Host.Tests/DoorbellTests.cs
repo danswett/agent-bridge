@@ -134,9 +134,31 @@ public sealed class DoorbellTests : IDisposable
         }
         composer.WidthFits = true;
         Assert.Equal("rung", ringer.Ring(target, 5));
+        // Q12 P2 (#8814): a recorded ring is intent, not notification; only its sighting (ring-settled) closes unrung.
+        Assert.True(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        Assert.True(ringer.Sighted(target, composer.Typed[^1], 6));
         Assert.False(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
         using var reopened = Journal(lines);
         Assert.False(reopened.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+    }
+
+    // Q12 (#8822): a ring recorded before its keys that then fails (keys uncertain, or a crash before any key) never notified
+    // anyone, so the mail it covers stays unrung, in this process and after a restart that recovers the ring pending.
+    [Fact]
+    public void A_covering_ring_that_parks_or_is_recovered_pending_leaves_the_mail_unrung()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var first = Item(); store.Accept(first, "agent", "normal");
+        composer.WidthFits = false;
+        Assert.Equal("doorbell-width", ringer.Ring(target, 1));
+        composer.WidthFits = true; composer.Keys = DoorbellKeys.Uncertain;
+        Assert.Equal("doorbell-parked", ringer.Ring(target, 2));
+        Assert.True(Assert.Single(journal.Rings(S)).Pending);
+        Assert.True(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        using var recovered = Journal(lines);
+        Open(recovered);
+        Assert.True(Assert.Single(recovered.Rings(S)).Pending);
+        Assert.True(recovered.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
     }
 
     // Q12 P1 (#8822 at 657e22db): an older host replaying an unrung journal record took it as mailbox damage, and its dispatch then dropped
