@@ -213,6 +213,36 @@ public sealed class InboxHostTests : IDisposable
         Assert.Null(host.Store.Transition(idb, 9, new Receipt(S.Queued).Move(S.Withdrawn)));
     }
 
+    // Contract §5a: in a Working turn (t1) the keeper steers urgent mail, the owner's, and mail older than SteerAfter, naming the turn it read.
+    // A steer proven to have had no effect is sent instead; an unknown one is never sent again by either door.
+    [Theory]
+    [InlineData("urgent", "admitted", 1, 0, S.ProviderAdmitted)]
+    [InlineData("owner", "admitted", 1, 0, S.ProviderAdmitted)]
+    [InlineData("old", "admitted", 1, 0, S.ProviderAdmitted)]
+    [InlineData("normal", "admitted", 0, 1, S.ProviderAdmitted)]
+    [InlineData("urgent", "limited", 1, 1, S.ProviderAdmitted)]
+    [InlineData("owner", "stale", 1, 1, S.ProviderAdmitted)]
+    [InlineData("urgent", "unknown", 1, 0, S.Queued)]
+    public async Task The_keeper_steers_urgent_owner_and_old_mail_into_a_working_turn_and_sends_it_only_after_a_no_effect_steer(string kind, string steer, int steers, int sends, S final)
+    {
+        using var host = Host();
+        await host.StartAsync();
+        var e = E(1);
+        e = Envelope.Create(e.Fields with { Class = kind == "urgent" ? MessageClass.Urgent : MessageClass.Normal, CreatedAt = kind == "old" ? now - InboxHost.SteerAfter : now },
+            kind == "owner" ? new(OriginKind.Person, "pc", null) : e.Origin);
+        runtime.SteerNext = steer switch
+        {
+            "limited" => () => new(Outcome.Refused, Reason: "limited", ProvenNoEffect: true),
+            "stale" => () => new(Outcome.Stale, Reason: "stale:turn", ProvenNoEffect: true),
+            "unknown" => () => new(Outcome.Unknown, Reason: "outcome-unknown:steer"),
+            _ => runtime.SteerNext,
+        };
+        Assert.Equal(S.Queued, host.Admit(e).Receipt!.State);
+        var r = (await host.DispatchAsync(e.Fields.OperationId)).Receipt!;
+        Assert.Equal((final, final == S.Queued, steers, sends), (r.State, r.Reconciling, runtime.Steered.Count, runtime.Sends(e.Fields.OperationId)));
+        Assert.All(runtime.Steered, s => Assert.Equal((e.Fields.OperationId, "t1"), s));
+    }
+
     sealed class FakeRuntime : IInboxAdapter
     {
         readonly Dictionary<Guid, int> sends = [];
@@ -237,7 +267,13 @@ public sealed class InboxHostTests : IDisposable
             if (result.Outcome == Outcome.Admitted) { ingested.Add(id); }
             return result;
         }
-        public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct) => throw new NotSupportedException();
+        public readonly List<(Guid Id, string? Turn)> Steered = [];
+        public Func<AdapterResult> SteerNext = () => new(Outcome.Admitted, "t1", State: S.ProviderAdmitted);
+        public Task<AdapterResult> SteerAsync(Envelope e, CancellationToken ct)
+        {
+            Steered.Add((e.Fields.OperationId, e.Fields.ExpectedTurnId));
+            return Task.FromResult(SteerNext());
+        }
         public Task<AdapterResult> CancelAsync(Guid id, Guid epoch, string turn, long revision, CancelScope scope, CancellationToken ct) => throw new NotSupportedException();
         public Task<AdapterResult> AnswerAsync(Guid questionId, Envelope e, CancellationToken ct) => throw new NotSupportedException();
         public IAsyncEnumerable<RuntimeEvent> SubscribeAsync(long afterCursor, CancellationToken ct) => throw new NotSupportedException();
