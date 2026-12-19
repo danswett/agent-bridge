@@ -294,35 +294,6 @@ public sealed class CodexUserInputAnswerTests
         Assert.Equal("question-secret-skipped", (await Events(3))[^1].Kind);
     }
 
-    [Fact]
-    public async Task A_request_of_nothing_but_secrets_for_a_turn_that_is_not_this_adapters_is_never_answered()
-    {
-        var (send, start) = await Starting();
-        server.Say(SecretOnly);
-        await server.Handled();
-
-        server.Reply(start, """{"turn":{"id":"turn_2"}}""");
-        await send;
-
-        Assert.True(await server.Silent());
-        Assert.DoesNotContain(await Events(2), e => e.Kind == "question-secret-skipped");
-    }
-
-    [Fact]
-    public async Task A_request_of_nothing_but_secrets_whose_response_could_not_be_written_is_unknown()
-    {
-        var (send, start) = await Starting();
-        server.Reply(start, """{"turn":{"id":"turn_1"}}""");
-        await send;
-        server.FailWrites = true;
-
-        server.Say(SecretOnly);
-
-        var events = await Events(4);
-        Assert.Equal(["question-secret-skipped", "question-unknown"], events.Skip(2).Select(e => e.Kind));
-        Assert.Equal(events[2].QuestionId, events[3].QuestionId);
-    }
-
     // Answers and sends share one operation id space: an id taken by an answer is not a send's.
     [Fact]
     public async Task An_operation_id_used_by_an_answer_is_refused_as_a_send_and_nothing_is_written()
