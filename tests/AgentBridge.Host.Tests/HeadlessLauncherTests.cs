@@ -681,6 +681,32 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Null(headless.KeeperOf(olderSession));
     }
 
+    // Q2 GPT on #8626: an update's suspension taken while a refresh still waits for its keeper names that keeper among those to end, so its
+    // stop given back (complete, or abandoned because a keeper was not reached) resumes the refreshed session only once its keeper has exited.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_update_given_back_waits_for_a_pending_refreshs_keeper_before_resuming(bool abandoned)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var headless = Open(alive: _ => Volatile.Read(ref running));
+        var refreshing = await Named(headless);
+        headless.Channels.Registered(refreshing, new KeeperChannelsTests.Chan(), "1.0.0");
+        Assert.Null(await headless.RefreshAsync("1.0.1", (_, _) => Task.CompletedTask, CancellationToken.None));
+        Assert.True(Store()!.Launch(refreshing)!.Suspended);
+        if (abandoned) { headless.Channels.Registered(await Named(headless), new KeeperChannelsTests.Chan { Fails = new IOException("pipe broken") }, "1.0.1"); }
+
+        var suspension = (await headless.SuspendForUpdateAsync())!;
+        Assert.Equal(!abandoned, suspension.Complete);
+        Assert.Equal(abandoned ? 2 : 1, suspension.Ended.Count);
+        var given = headless.KeepersEndedAsync(suspension.Ended, CancellationToken.None);
+        await Task.Delay(100);
+        Assert.False(given.IsCompleted);
+        Volatile.Write(ref running, false);
+        await given;
+    }
+
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
     // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
     [Fact]
