@@ -714,6 +714,20 @@ suites:
     where: ci.yml product, stale-pwa.yml check
     status: exists
 
+  - id: merge-rule-freeze
+    validation_plan: native
+    kind: unit
+    ring: 0
+    select: affected
+    # The merge-rule freeze alarm (Dec 17, #8341/#8345): judge heartbeat, startup failure, zero jobs, stuck judge job; fake gh.
+    platforms: [win-x64, linux-x64]
+    runner: local
+    project: tests/AgentBridge.Quality.Tests
+    triggers: [tools/AgentBridge.Quality/MergeRuleFreezeCommand.cs, tests/AgentBridge.Quality.Tests/MergeRuleFreezeCommandTests.cs, .github/workflows/merge-rule-freeze.yml]
+    command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~MergeRuleFreeze"
+    where: ci.yml product, merge-rule-freeze.yml check
+    status: exists
+
   - id: host-shards
     validation_plan: native
     kind: unit
