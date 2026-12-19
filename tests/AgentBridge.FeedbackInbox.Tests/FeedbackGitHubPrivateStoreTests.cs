@@ -270,6 +270,24 @@ public sealed class FeedbackGitHubPrivateStoreTests
         Assert.Equal(3, api.Comments.Count);
     }
 
+    // #7765: a crash's frames reach the issue as our method names only; anything else in the list reads "[external]".
+    [Fact]
+    public void A_crash_issue_shows_its_frames_and_nothing_but_our_method_names()
+    {
+        var frames = new object?[] { "AgentBridge.App.Core.AutoUpdater.TickAsync", "[external]", @"C:\Users\alice\x.cs", "System.Threading.Tasks.Task.Run",
+            "[app]", "AgentBridge.App.MainWindow..ctor", "AgentBridge.App.X`1.Y", "AgentBridge.App.X Y", 7, null, "AgentBridge.App.Core.HostConnection.<ConnectAsync>d__4.MoveNext" };
+        var sent = JsonSerializer.Serialize(new { createdAt = "2026-12-15T05:09:12Z", recovery = new { Version = "0.1.1", Stage = "crash", Frames = frames } });
+        var (_, header) = FeedbackIssueSummary.Of(Record(sent));
+        Assert.Contains("**Frames** (the app's own methods, outermost first):\n\n```text\nat AgentBridge.App.Core.AutoUpdater.TickAsync\n[external]\n[app]\n"
+            + "at AgentBridge.App.MainWindow..ctor\n[external]\nat AgentBridge.App.Core.HostConnection.<ConnectAsync>d__4.MoveNext\n```\n", header);
+        foreach (var leak in new[] { "alice", "System.Threading", "`1", "X Y" }) { Assert.DoesNotContain(leak, header); }
+        Assert.Equal(20, FeedbackIssueSummary.Of(Record(JsonSerializer.Serialize(new { recovery = new { Stage = "crash",
+            Frames = Enumerable.Range(0, 30).Select(i => $"AgentBridge.App.M{i}").ToArray() } }))).Header.Split('\n').Count(l => l.StartsWith("at ")));
+        foreach (var none in new[] { """{"recovery":{"Stage":"crash","Frames":["[external]","[app]","Contoso.X.Y"]}}""", """{"recovery":{"Stage":"crash","Frames":"AgentBridge.A.B"}}""",
+            """{"recovery":{"Stage":"crash"}}""" })
+        { Assert.DoesNotContain("Frames", FeedbackIssueSummary.Of(Record(none)).Header); }
+    }
+
     [Fact]
     public async Task A_note_is_fenced_and_no_sender_text_reaches_the_title()
     {

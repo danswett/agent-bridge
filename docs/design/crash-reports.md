@@ -255,6 +255,8 @@ crash and again when the marker is read, so a frame is never why a report is not
 the entry still says the code was ours. `Frames` is optional when read, so reports stored before it
 stay valid, and it is written only for a crash, never a hang or an unclean exit. The row a
 person reads under "What's included", and the Settings line, say that method names are sent.
+The private inbox issue's summary shows `Frames` in a code block, each entry checked again
+by that grammar (anything else reads `[external]`), so triage sees the stack without opening the record.
 The [Observability](../design.md#510-observability-required-decided-2026-10-27) diagnostics
 tier is unchanged: its events still carry no exception text and no frames.
 The local incident key stays local; only the feedback bundle's random transport

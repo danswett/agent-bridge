@@ -64,6 +64,7 @@ internal static partial class FeedbackIssueSummary
         var reported = Time(root, "createdAt");
         var lines = new List<string>();
         string kind, version, detail = "";
+        string? frames = null;
         if (root.TryGetProperty("recovery", out var r) && r.ValueKind == JsonValueKind.Object)
         {
             kind = Text(r, "Stage") is "crash" or "hang" or "unclean-exit" or "clean-exit" ? Text(r, "Stage")! : "unknown";
@@ -80,6 +81,7 @@ internal static partial class FeedbackIssueSummary
             if (kind == "hang") { lines.Add($"**Hang seen:** {Show(Time(r, "HangAt"))}"); }
             if (r.TryGetProperty("UncleanExits", out var u) && u.ValueKind == JsonValueKind.Number && u.TryGetInt32(out var exits))
             { lines.Add($"**Unclean exits in a row:** {exits}"); }
+            frames = Frames(r);
             detail = exception is { } shown ? " · " + shown[(shown.LastIndexOf('.') + 1)..] + (hresult is { } hr2 ? $" 0x{hr2:X8}" : "")
                 : hresult is { } hr3 ? $" · 0x{hr3:X8}" : "";
         }
@@ -96,6 +98,7 @@ internal static partial class FeedbackIssueSummary
         }
         var note = Text(root, "note");
         var body = string.Join("\n", lines.Select(line => "- " + line)) + "\n\n"
+            + (frames is null ? "" : "**Frames** (the app's own methods, outermost first):\n\n" + frames + "\n\n")
             + (string.IsNullOrWhiteSpace(note) ? "**Note:** none" : "**Note** (paths, names, emails, addresses, ids and secrets masked):\n\n" + Fenced(Masked(note, users, machines)))
             + "\n\nThe full record is in the comments below.";
         var at = reported is { } when ? " · " + when.ToString("yyyy-MM-dd HH:mm'Z'", CultureInfo.InvariantCulture) : "";
@@ -118,6 +121,27 @@ internal static partial class FeedbackIssueSummary
         try { return v.TryGetDateTimeOffset(out var t) ? t.ToUniversalTime() : null; }
         catch (InvalidOperationException) { return null; }
     }
+
+    // #7765: the crash's frames, as the app's CrashFrames wrote them: each a name of ours, "[app]" (ours, name withheld) or
+    // "[external]". Checked again here by the same grammar, never trusted: any other entry reads "[external]", at most 20 are
+    // shown, and they sit in a code block, so no sender text renders. Null when no entry names one of our methods.
+    static string? Frames(JsonElement recovery)
+    {
+        if (!recovery.TryGetProperty("Frames", out var listed) || listed.ValueKind != JsonValueKind.Array) { return null; }
+        var shown = new List<string>();
+        foreach (var entry in listed.EnumerateArray().Take(MaxFrames))
+        {
+            string? text = null;
+            if (entry.ValueKind == JsonValueKind.String) { try { text = entry.GetString(); } catch (InvalidOperationException) { } }
+            var line = text is "[app]" ? text : text is { Length: <= MaxFrameChars } && FramePattern().IsMatch(text) ? "at " + text : "[external]";
+            if (line[0] == '[' && shown.Count > 0 && shown[^1] == line) { continue; }
+            shown.Add(line);
+        }
+        return shown.Any(line => line.StartsWith("at ", StringComparison.Ordinal)) ? $"```text\n{string.Join("\n", shown)}\n```" : null;
+    }
+
+    const int MaxFrames = 20;
+    const int MaxFrameChars = 257;
 
     static string Version(string? value) => value is not null && VersionPattern().IsMatch(value) ? value : "unknown";
 
@@ -156,6 +180,9 @@ internal static partial class FeedbackIssueSummary
     private static partial Regex VersionPattern();
     [GeneratedRegex(@"\A(System|Microsoft|AgentBridge)(\.[A-Za-z_][A-Za-z0-9_]{0,63}){1,8}\z", RegexOptions.CultureInvariant)]
     private static partial Regex TypePattern();
+    // CrashFrames.NamePattern: our namespace, the journal's identifier characters, dotted; no space, slash, colon, quote or backtick.
+    [GeneratedRegex(@"\AAgentBridge(\.[A-Za-z0-9_<>|$]+)+(\.\.c?ctor)?\z", RegexOptions.CultureInvariant)]
+    private static partial Regex FramePattern();
     [GeneratedRegex(@"\A[a-z0-9][a-z0-9-]{0,47}\z", RegexOptions.CultureInvariant)]
     private static partial Regex CodePattern();
     [GeneratedRegex(@"\A(Microsoft )?(Windows|macOS|Linux|iOS|Android)( [0-9][0-9.]{0,30})?( (x64|arm64|x86|arm))?\z", RegexOptions.CultureInvariant)]
