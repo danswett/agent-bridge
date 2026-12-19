@@ -21,8 +21,15 @@ namespace AgentBridge.Host;
 // the package (the app, whose update hook stops the host it manages), replaces the version, and
 // starts the app again in the background for this host's profile, which starts this host. So
 // handing the release over is followed by this host stopping, as serve does on Ctrl+C.
+//
+// U7c of #6367: an install goes through the host-only switch first: the installation's root launcher stages the
+// downloaded package in a slot and asks for the switch (--update-switch-v1, a person's press, so explicit). Published,
+// this host stays: the update observer restarts it into the new slot. With slot activation off (the trigger's exit 3) a
+// host run from legacy current goes on to the in-place install (C5 still refuses it once slots are in use); one run from
+// a slot refuses. Any other answer is a refusal.
 sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, Action<string> log, IVelopackLocator? locator = null, ReleaseDiscovery? discovery = null,
-    Func<CancellationToken, Task<string?>>? ready = null, Func<Task<IDisposable?>>? prepareStop = null, IFileDownloader? downloader = null) : IHostUpdates
+    Func<CancellationToken, Task<string?>>? ready = null, Func<Task<IDisposable?>>? prepareStop = null, IFileDownloader? downloader = null,
+    Func<string, string[], Task<int>>? runSwitch = null, string? image = null) : IHostUpdates
 {
     public const string Repository = "https://github.com/danswett/agent-bridge";
     readonly object gate = new();
@@ -58,6 +65,62 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
         && Path.GetDirectoryName(Path.GetFullPath(image)) is { } folder
         && !string.Equals(Path.GetFileName(folder), "current", StringComparison.OrdinalIgnoreCase)
         && string.Equals(Path.GetFileName(Path.GetDirectoryName(folder)), "slots", StringComparison.OrdinalIgnoreCase);
+
+    // The root launcher's answer when slot activation is off (ObserverMode.Off): nothing staged.
+    internal const int SwitchOff = 3;
+
+    // True once the switch published the release (this host stays; the observer restarts it); false when it may go on to
+    // the in-place install (no root launcher here, or slot activation off on a host run from legacy current). Throws why
+    // not otherwise. The package is the one downloaded into the installation's packages, named by its SHA-256 (the
+    // feed's, or the file's when the feed gave none: the download checked it).
+    internal static async Task<bool> SwitchedAsync(string? root, string? packages, VelopackAsset target, string profile, bool fromSlot,
+        Func<string, string[], Task<int>> run, Action<string> log)
+    {
+        var launcher = root is { Length: > 0 } ? Path.Combine(root, "agent-bridge-hostw.exe") : null;
+        if (launcher is null || !File.Exists(launcher))
+        {
+            return fromSlot ? throw new InvalidOperationException("this host runs from an update slot, but its installation has no launcher to switch with") : false;
+        }
+        if (packages is not { Length: > 0 } || target.FileName is not { Length: > 0 } name || Path.GetFileName(name) != name)
+        {
+            throw new InvalidOperationException($"{target.Version} has no downloaded package to switch to");
+        }
+        var package = Path.Combine(packages, name);
+        var sha = target.SHA256 is { Length: 64 } given && given.All(Uri.IsHexDigit) ? given.ToLowerInvariant() : await HashAsync(package);
+        var code = await run(launcher, ["--update-switch-v1", "--profile", profile, "--package", package, "--version", target.Version.ToString(), "--sha256", sha, "--trigger", "explicit"]);
+        if (code == 0)
+        {
+            log($"updating to {target.Version}: the host-only switch published it; the update observer restarts this host into it");
+            return true;
+        }
+        if (code == SwitchOff && !fromSlot)
+        {
+            log($"updating to {target.Version}: slot activation is off, so it goes to the in-place install");
+            return false;
+        }
+        throw new InvalidOperationException(code == SwitchOff
+            ? "this host runs from an update slot but slot activation is off; install from the app"
+            : $"the host-only switch to {target.Version} did not publish it (exit {code}); the launcher's log says why");
+    }
+
+    static async Task<string> HashAsync(string package)
+    {
+        await using var file = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(file)).ToLowerInvariant();
+    }
+
+    // The root launcher run once, no window; its whole run is bounded by the update's own budget, and a trigger still
+    // running past it is left to finish (it may be committing), the install said to have failed.
+    static async Task<int> RunSwitchAsync(string launcher, string[] arguments)
+    {
+        var info = new System.Diagnostics.ProcessStartInfo(launcher) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(launcher)! };
+        foreach (var a in arguments) { info.ArgumentList.Add(a); }
+        using var process = AgentBridge.Host.Core.Processes.ProcessLaunch.Start(info) ?? throw new InvalidOperationException("the update launcher did not start");
+        using var bound = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        try { await process.WaitForExitAsync(bound.Token); }
+        catch (OperationCanceledException) { throw new InvalidOperationException("the host-only switch did not finish in 3 minutes"); }
+        return process.ExitCode;
+    }
 
     // C5: a native install replaces root\current, so it is refused once slots are in use or the setting is on; the
     // app installs then (SlotLayout.RefusesNativeApply). Never keyed to the [slot-apply-v1] marker alone.
@@ -197,9 +260,17 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
 
     public async Task ApplyAndRestartAsync(UpdateRelease release)
     {
-        RefuseNativeApplyUnderSlots();
+        var located = Locator();
+        // Nothing to switch with: C5 answers first, as before the switch existed.
+        if (located.RootAppDir is not { Length: > 0 } at || !File.Exists(Path.Combine(at, "agent-bridge-hostw.exe"))) { RefuseNativeApplyUnderSlots(); }
         var found = Of(release);
         if (!found.Downloaded) { throw new InvalidOperationException($"{release.Version} has not been downloaded here"); }
+        if (await SwitchedAsync(located.RootAppDir, located.PackagesDir, found.Info.TargetFullRelease, profile,
+            RunsFromSlot(image ?? Environment.ProcessPath), runSwitch ?? RunSwitchAsync, log))
+        {
+            return;
+        }
+        RefuseNativeApplyUnderSlots();
         var prepared = prepareStop is not null ? await prepareStop() : null;
         if (prepareStop is not null && prepared is null)
         {
