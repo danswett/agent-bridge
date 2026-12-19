@@ -25,6 +25,17 @@ public sealed class CiClusterTests
     }
 
     [Fact]
+    public void A_summary_that_cannot_be_written_still_leaves_the_json()
+    {
+        var f = new CiClusterFixture { SummaryFails = true };
+        f.Prs(f.Failed(1, ["T.X"]), f.Failed(2, ["T.X"]));
+        var output = f.Run();
+        Assert.Contains("::warning::ci-cluster: couldn't write the summary (", output, StringComparison.Ordinal);
+        using var json = JsonDocument.Parse(f.Json);
+        Assert.Equal("T.X", json.RootElement.GetProperty("clusters")[0].GetProperty("test").GetString());
+    }
+
+    [Fact]
     public void Untrusted_test_names_cannot_break_the_table_mention_anyone_or_start_a_workflow_command()
     {
         const string evil = "Evil|`x`<b>@team\\\n::error::pwn [a](b) ##[error]x";

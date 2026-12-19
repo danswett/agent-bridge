@@ -68,14 +68,17 @@ static partial class CiCluster
         if (clusters.Count == 0) output.WriteLine($"ci-cluster: no test failed on two or more armed pull requests in the last {hours} h.");
         if (s.Incomplete.Count > 0) output.WriteLine($"ci-cluster: coverage incomplete: {CiClusterTrx.Plain(string.Join("; ", s.Incomplete))}.");
         foreach (var action in actions) output.WriteLine($"ci-cluster: {CiClusterTrx.Plain(action)}.");
-        try
-        {
-            if (env("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary) File.AppendAllText(summary, Summary(repository, hours, clusters, s.Incomplete, actions));
-            if (outFile.Length > 0) File.WriteAllText(outFile, Json(repository, hours, at, clusters, s));
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        { output.WriteLine($"::warning::ci-cluster: couldn't write the summary or --out ({CiClusterTrx.Plain(e.Message)})."); }
+        // Each output on its own, so one that can't be written never suppresses the other.
+        if (env("GITHUB_STEP_SUMMARY") is { Length: > 0 } summary) Write("the summary", () => File.AppendAllText(summary, Summary(repository, hours, clusters, s.Incomplete, actions)), output);
+        if (outFile.Length > 0) Write("--out", () => File.WriteAllText(outFile, Json(repository, hours, at, clusters, s)), output);
         return 0;
+    }
+
+    static void Write(string what, Action write, TextWriter output)
+    {
+        try { write(); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        { output.WriteLine($"::warning::ci-cluster: couldn't write {what} ({CiClusterTrx.Plain(e.Message)})."); }
     }
 
     static string Stamp(DateTimeOffset at) => at.UtcDateTime.ToString("yyyy-MM-dd HH:mm 'UTC'", CultureInfo.InvariantCulture);

@@ -132,13 +132,15 @@ static partial class CiClusterTrx
             }
             return bytes.ToArray();
         });
-        if (!Task.WhenAll(output, error).ContinueWith(_ => { }, TaskScheduler.Default).Wait(timeout))
+        // The child's exit is inside the bound too: gh can close both streams and still not exit.
+        var exited = Task.WhenAll(output, error).ContinueWith(_ => output.IsCompletedSuccessfully ? exit() : 0, TaskScheduler.Default);
+        if (!exited.ContinueWith(_ => { }, TaskScheduler.Default).Wait(timeout))
         {
             kill();
             throw new TimeoutException($"gh api {path} ran past {(int)timeout.TotalSeconds} s and was stopped");
         }
         var zip = output.GetAwaiter().GetResult();
-        var code = exit();
+        var code = exited.GetAwaiter().GetResult();
         var message = error.IsCompletedSuccessfully ? error.Result.Trim() : "";
         if (code != 0) throw new InvalidOperationException($"gh api {path} failed ({code}): {(message.Length > 200 ? message[..200] + "..." : message)}");
         return zip;

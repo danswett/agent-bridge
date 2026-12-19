@@ -112,6 +112,8 @@ sealed class CiClusterFixture
 
     public string Summary { get; private set; } = "";
     public string Json { get; private set; } = "";
+    /// <summary>Point GITHUB_STEP_SUMMARY at a directory, so appending to it fails.</summary>
+    public bool SummaryFails { get; set; }
 
     /// <summary>Runs the ci-cluster command against these stand-ins; it must exit 0.</summary>
     public string Run(params string[] extra)
@@ -120,7 +122,7 @@ sealed class CiClusterFixture
         var dir = Directory.CreateTempSubdirectory("ci-cluster-");
         try
         {
-            var summary = Path.Combine(dir.FullName, "summary.md");
+            var summary = SummaryFails ? dir.FullName : Path.Combine(dir.FullName, "summary.md");
             var json = Path.Combine(dir.FullName, "out.json");
             var output = new StringWriter();
             Assert.Equal(0, CiCluster.Run(["--repository", Repo, "--out", json, .. extra], output, Gh, Download,
