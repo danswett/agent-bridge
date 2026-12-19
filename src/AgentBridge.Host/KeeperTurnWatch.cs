@@ -50,6 +50,16 @@ public sealed class KeeperTurnWatch
     public static bool Stuck(Session s, DateTimeOffset since, DateTimeOffset now, TimeSpan after) =>
         DeafPolicy.Unsafe(s) is null && s.StatusSince > since && now - s.StatusSince >= after;
 
+    // Fable's read of #8458: the host's reading is current at the moment it acts only if the transcript holds nothing that reading has not seen:
+    // its size now is the size the host's last pass read (read). One that grew since, a size never read, or a transcript that cannot be read
+    // now, leaves the turn alone.
+    public static bool Current(long? read, string? transcript)
+    {
+        if (read is null || string.IsNullOrWhiteSpace(transcript)) { return false; }
+        try { return new FileInfo(transcript).Length == read; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return false; }
+    }
+
     // The fleet row's reading (FleetPublisher keeperStuck), on the publish path: the keeper's last reported open turn, if any, is stuck by the
     // same test. The turn is looked up only for a session already idle for After, and a lookup that fails reads as not stuck.
     public static bool Stuck(Session s, Func<DateTimeOffset?> openSince, DateTimeOffset now)

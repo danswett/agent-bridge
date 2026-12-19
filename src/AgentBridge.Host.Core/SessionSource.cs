@@ -309,6 +309,12 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
     }
 
+    // The transcript size the session's last pass read (KeeperTurnWatch.Current); null if unknown.
+    public long? TranscriptBytesRead(string id)
+    {
+        lock (_gate) { return _entries.TryGetValue(id, out var e) ? e.Tracker.TranscriptBytesRead : null; }
+    }
+
     public bool ServesHistory => true;
 
     // Reads of history at once: each is bounded (HistoryBudgets), and a client asks for the next

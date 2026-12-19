@@ -34,6 +34,27 @@ public sealed class KeeperTurnWatchTests
         Assert.False(KeeperTurnWatch.Stuck(Idle(T0) with { Activity = new Activity { CurrentTool = new ToolCall { Id = "t1", Name = "powershell", Status = ToolStatus.Running, StartedAt = T0 } } }, B, now, Ten));
     }
 
+    // Fable's read of #8458: the host's reading must be current when it acts. It is only if the transcript holds nothing the host has not read
+    // (its size now is the size the host's last pass saw); one that grew since, or a size the host never had, leaves the turn alone.
+    [Fact]
+    public void Only_a_reading_that_covers_the_whole_transcript_now_is_current()
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"keeper-turn-{Guid.NewGuid():N}.jsonl");
+        try
+        {
+            File.WriteAllText(path, "{\"type\":\"assistant.turn_end\"}\n");
+            long? read = new FileInfo(path).Length;
+            Assert.True(KeeperTurnWatch.Current(read, path));
+            Assert.False(KeeperTurnWatch.Current(null, path));
+            Assert.False(KeeperTurnWatch.Current(read, null));
+            File.AppendAllText(path, "{\"type\":\"assistant.turn_start\"}\n");
+            Assert.False(KeeperTurnWatch.Current(read, path));
+            File.Delete(path);
+            Assert.False(KeeperTurnWatch.Current(read, path));
+        }
+        finally { File.Delete(path); }
+    }
+
     [Fact]
     public async Task A_stuck_turn_is_recovered_once_and_a_new_turn_of_the_same_session_again()
     {

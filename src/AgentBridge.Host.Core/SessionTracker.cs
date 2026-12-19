@@ -15,6 +15,8 @@ internal sealed class SessionTracker
     readonly TimeProvider _time;
     readonly string? _hostId;
     (long? Bytes, string? Unavailable)? _transcriptSize;
+    // The transcript's size as this tracker's last pass read it (not the size last shown, which may lag): KeeperTurnWatch.Current.
+    internal long? TranscriptBytesRead => _transcriptSize?.Bytes;
     TranscriptObservation? _transcriptObservation;
     readonly SessionState _state = new();
     readonly TranscriptParser _parser;
