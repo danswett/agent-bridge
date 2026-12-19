@@ -158,7 +158,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 try { await acp.RequestAsync("session/load", new(resume, cwd, []), AcpJson.Default.AcpLoadSession, default); }
                 catch (Exception e) when (e is not OutOfMemoryException) { failure = $"acp:load-failed: {e.GetType().Name}: {e.Message}"; }
             }
-            lock (gate) { if (failure is null) { sessionId = resume; } else { resumeFailure = failure; } Emit("negotiated", null, null); }
+            // A failed load leaves no session, so the runtime is never reported up.
+            lock (gate) { if (failure is null) { sessionId = resume; Emit("negotiated", null, null); } else { resumeFailure = failure; } }
             return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
         }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
