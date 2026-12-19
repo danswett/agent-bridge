@@ -1,0 +1,47 @@
+name: CI cluster
+
+# The shared-failure detector, slice C1a (quality/README.md §5, "CI clusters"): a test failing on two or more
+# auto-merge-armed pull requests' product shards within 3 hours is a cluster, classified against main's newest CI push
+# runs as MAIN-RED, PR-LOCAL or UNKNOWN. This slice only reads and writes the job summary; issues, comments and the one
+# rerun come later. A pull request's CI failing wakes it; the schedule is the backstop for GitHub's dropped wakes.
+on:
+  # Only for a failed pull_request run (the job's if:); it checks out main and reads runs and artifacts through the API,
+  # never the triggering run's code.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CI]
+    types: [completed]
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cluster
+  cancel-in-progress: false
+
+jobs:
+  cluster:
+    if: github.repository == 'danswett/agent-bridge' && (github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'failure'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read # runs and their artifacts
+      pull-requests: read # the armed pull requests and their checks
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet build tools/AgentBridge.Quality -c Release -m:1
+      - name: Report tests failing on two or more armed pull requests
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll ci-cluster --repository "$REPOSITORY" --hours 3

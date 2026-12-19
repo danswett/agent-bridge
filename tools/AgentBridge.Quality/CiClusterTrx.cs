@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Xml;
 
@@ -82,28 +83,58 @@ static partial class CiClusterTrx
         protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
     }
 
-    /// <summary>gh's binary answer for an API path, stopped past <see cref="MaxArtifactBytes"/>.</summary>
+    internal const int MaxStderrBytes = 64 << 10;
+    internal static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(2);
+
+    /// <summary>gh's binary answer for an API path, through <see cref="Drain"/>'s byte, stderr and time bounds.</summary>
     internal static byte[] Download(string path)
     {
         var start = new ProcessStartInfo("gh") { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false };
         foreach (var arg in new[] { "api", path }) start.ArgumentList.Add(arg);
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Couldn't start gh.");
-        var error = process.StandardError.ReadToEndAsync();
-        using var bytes = new MemoryStream();
-        var buffer = new byte[81920];
-        try
+        void Kill() { try { if (!process.HasExited) process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { } }
+        try { return Drain(process.StandardOutput.BaseStream, process.StandardError.BaseStream, DownloadTimeout, Kill, () => { process.WaitForExit(); return process.ExitCode; }, path); }
+        finally { Kill(); }
+    }
+
+    /// <summary>
+    /// A child's stdout, up to <see cref="MaxArtifactBytes"/>, with its stderr drained at the same time and at most
+    /// <see cref="MaxStderrBytes"/> of it kept. Past the byte cap or <paramref name="timeout"/> the child is killed (its whole
+    /// tree) and the read throws; a nonzero exit throws with the start of its stderr.
+    /// </summary>
+    internal static byte[] Drain(Stream stdout, Stream stderr, TimeSpan timeout, Action kill, Func<int> exit, string path)
+    {
+        var error = Task.Run(() =>
         {
-            for (int n; (n = process.StandardOutput.BaseStream.Read(buffer)) > 0;)
+            using var kept = new MemoryStream();
+            var buffer = new byte[8192];
+            for (int n; (n = stderr.Read(buffer)) > 0;)
+                if (kept.Length < MaxStderrBytes) kept.Write(buffer, 0, (int)Math.Min(n, MaxStderrBytes - kept.Length));
+            return Encoding.UTF8.GetString(kept.ToArray());
+        });
+        var output = Task.Run(() =>
+        {
+            using var bytes = new MemoryStream();
+            var buffer = new byte[81920];
+            for (int n; (n = stdout.Read(buffer)) > 0;)
             {
                 bytes.Write(buffer, 0, n);
-                if (bytes.Length > MaxArtifactBytes) throw new InvalidDataException($"the download is over {MaxArtifactBytes} bytes");
+                if (bytes.Length > MaxArtifactBytes) { kill(); throw new InvalidDataException($"the download is over {MaxArtifactBytes} bytes"); }
             }
-            process.WaitForExit();
-            _ = error.GetAwaiter().GetResult();
+            return bytes.ToArray();
+        });
+        // The child's exit is inside the bound too: gh can close both streams and still not exit.
+        var exited = Task.WhenAll(output, error).ContinueWith(_ => output.IsCompletedSuccessfully ? exit() : 0, TaskScheduler.Default);
+        if (!exited.ContinueWith(_ => { }, TaskScheduler.Default).Wait(timeout))
+        {
+            kill();
+            throw new TimeoutException($"gh api {path} ran past {(int)timeout.TotalSeconds} s and was stopped");
         }
-        finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-        if (process.ExitCode != 0) throw new InvalidOperationException($"gh api {path} failed ({process.ExitCode}).");
-        return bytes.ToArray();
+        var zip = output.GetAwaiter().GetResult();
+        var code = exited.GetAwaiter().GetResult();
+        var message = error.IsCompletedSuccessfully ? error.Result.Trim() : "";
+        if (code != 0) throw new InvalidOperationException($"gh api {path} failed ({code}): {(message.Length > 200 ? message[..200] + "..." : message)}");
+        return zip;
     }
 
     /// <summary>Untrusted text on one console line: no control characters, so no line can start a workflow command, no "::", no "##[" or "##vso[".</summary>
