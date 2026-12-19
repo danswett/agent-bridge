@@ -654,6 +654,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // and a suffixed one there (#40).
         var labels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var unchecked_ = 0;
+        string? cause = null;
         foreach (var (e, workspace) in eligible)
         {
             if (offered.Count >= Config.ResumeCount) { break; }
@@ -664,11 +665,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (!labels.Add(title)) { continue; }
             }
             if (excluded.Contains(e.Id)) { continue; }
-            if (options.InputOwnership is not { } ownership || !ownership.InboxOwns(e.Id)) { offered.Add(new Offered(e, title, workspace!.Label)); }
-            else if (ownership.Unreadable is not null) { unchecked_++; }
+            var read = options.InputOwnership?.Read(e.Id) ?? default;
+            if (read.Unreadable is { } why) { unchecked_++; cause ??= why; }
+            else if (!read.Owned) { offered.Add(new Offered(e, title, workspace!.Label)); }
         }
         // Eng R5 (Dec 18): an unreadable ownership gate still leaves its sessions out (fail closed), and says so rather than show a short or empty list.
-        if (unchecked_ > 0 && options.InputOwnership?.Unreadable is { } cause)
+        if (unchecked_ > 0)
         {
             omitted = new Omission(unchecked_ + (omitted?.Count ?? 0), $"{UnreadablePrefix}{cause}");
         }
@@ -3293,9 +3295,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public const string CantCheckRunning = "Can't check running sessions: ";
     // resumableIncomplete.reason when sessions were left out because ownership could not be read; the cause follows.
     public const string UnreadablePrefix = "unreadable: ";
-    LaunchResult? Owned(string id) => options.InputOwnership is { } ownership && ownership.InboxOwns(id)
-        ? ownership.Unreadable is { } cause ? Refused($"{CantCheckRunning}{cause}") : StillHeadless(id)
-        : null;
+    LaunchResult? Owned(string id) => options.InputOwnership?.Read(id) switch
+    {
+        { Unreadable: { } cause } => Refused($"{CantCheckRunning}{cause}"),
+        { Owned: true } => StillHeadless(id),
+        _ => null,
+    };
     static LaunchResult QueueTimedOut => new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" };
     // The fixed codes of an unconfirmed launch that did start: its session registered but its window was not seen
     // ready, or its process started but no session appeared in time. A receipt carries them in place of the free text.
