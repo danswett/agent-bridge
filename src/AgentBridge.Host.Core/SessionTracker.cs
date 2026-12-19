@@ -15,8 +15,9 @@ internal sealed class SessionTracker
     readonly TimeProvider _time;
     readonly string? _hostId;
     (long? Bytes, string? Unavailable)? _transcriptSize;
-    // The transcript's size as this tracker's last pass read it (not the size last shown, which may lag): KeeperTurnWatch.Current.
-    internal long? TranscriptBytesRead => _transcriptSize?.Bytes;
+    // Q8's read of #8458 (P1-1): how far this tracker's last pass parsed the transcript, set only when that read succeeded and covered the
+    // whole file; null otherwise. A stat taken before a failed read is not a reading (KeeperTurnWatch.Current).
+    internal long? TranscriptConsumed { get; private set; }
     TranscriptObservation? _transcriptObservation;
     readonly SessionState _state = new();
     readonly TranscriptParser _parser;
@@ -156,6 +157,7 @@ internal sealed class SessionTracker
     {
         TranscriptRead = false;
         TranscriptComplete = false;
+        TranscriptConsumed = null;
         // What Build reads: the parsed transcript, its nested agents, discovery's view and the
         // workspace, and for a working session the clock and its delegates' transcripts. Every pass
         // rebuilt and re-serialised every session, changed or not: about 35 MB/min of the host's
@@ -192,6 +194,7 @@ internal sealed class SessionTracker
             _receiptSink?.Finish(outcome);
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
             TranscriptComplete = _tail.Complete;
+            TranscriptConsumed = TranscriptRead && TranscriptComplete ? _tail.Offset : null;
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
             // A nested Claude delegate's start and parent are written only beside the session's
             // transcript; one can exist only once a delegate of the session's does.

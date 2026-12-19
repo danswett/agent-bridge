@@ -527,6 +527,46 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(Store()!.Launch(key)!.ResumeFailed);
     }
 
+    // Q8's read of #8458 (P1-2): a real keeper registers before its ACP load, so a load that fails after it leaves the row registered at the
+    // resume's nonce. A retryable resume keeps it suspended all the same (turned over: that keeper is refused stale-nonce), its spawn settings
+    // kept and nothing given up, so the next try resumes it. A competing state (another nonce) is never overwritten.
+    [Fact]
+    public async Task A_retryable_resume_whose_keeper_registers_then_fails_to_load_stays_suspended_for_another_try()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var registered = false;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: _ => !Volatile.Read(ref registered))
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+
+        var resuming = headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.True(Store()!.Launch(key)!.Registered);
+        Volatile.Write(ref registered, true);
+
+        Assert.Equal(HeadlessStart.RetryPrefix + "its keeper ended without loading the session", await resuming);
+        Assert.Empty(failed);
+        var row = Store()!.Launch(key)!;
+        Assert.Equal((true, false), (row.Suspended, row.ResumeFailed));
+        Assert.NotEqual(nonce, row.Nonce);
+        Assert.Equal(key, Assert.Single(headless.Suspended()).Key);
+        Assert.Equal("stale-nonce", Store()!.Register(key, nonce, Keeper.Identity));
+        Assert.False(Store()!.Resuspend(key, nonce, Guid.NewGuid()));
+
+        Volatile.Write(ref registered, false);
+        var again = headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await again);
+        Assert.Equal((true, false), (Store()!.Launch(key)!.Registered, Store()!.Launch(key)!.Suspended));
+        Assert.Empty(failed);
+    }
+
     // Eng R5 (18:53): a retryable resume refused before any keeper is spawned (no store open, its launch already starting) is never a
     // remembered give-up either: the row stays suspended as it was, for the watch's next try.
     [Fact]

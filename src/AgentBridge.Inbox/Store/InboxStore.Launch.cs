@@ -268,6 +268,19 @@ public sealed partial class InboxStore
         return true;
     });
 
+    // Q8's read of #8458 (P1-2): a retryable resume whose keeper registered at that resume's nonce and then never loaded the session (its
+    // keeper.session not committed: the caller's give-up claim won) is suspended again at a fresh nonce, so the next try can resume it and that
+    // keeper can never register or name it again. From that nonce only, while registered; false when another state won.
+    public bool Resuspend(Guid requestId, Guid nonce, Guid fresh) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Launch(requestId) is not { Registered: true, Keeper: { } keeper, Session: { } session } row || row.Nonce != nonce) { return false; }
+        if (Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND nonce = $3 AND keeper = $4", requestId,
+            $"{LaunchRow.SuspendedMark} {session}", fresh, nonce, $"{keeper} {session}") != 1) { return false; }
+        Commit();
+        return true;
+    });
+
     // The resumed keeper could not load its session (or never registered): the row keeps the session, marked failed, so it is not loaded again.
     // From the resume's nonce only, suspended or registered by that resume's keeper; false when another state won.
     public bool FailResume(Guid requestId, Guid nonce) => Progress(() =>

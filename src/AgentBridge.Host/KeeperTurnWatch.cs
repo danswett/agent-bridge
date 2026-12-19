@@ -51,8 +51,8 @@ public sealed class KeeperTurnWatch
         DeafPolicy.Unsafe(s) is null && s.StatusSince > since && now - s.StatusSince >= after;
 
     // Fable's read of #8458: the host's reading is current at the moment it acts only if the transcript holds nothing that reading has not seen:
-    // its size now is the size the host's last pass read (read). One that grew since, a size never read, or a transcript that cannot be read
-    // now, leaves the turn alone.
+    // its size now is the position the host's last successful, complete pass consumed (read; Q8 P1-1: never a size taken before a read that
+    // then failed). One that grew since, a position never consumed, or a transcript that cannot be read now, leaves the turn alone.
     public static bool Current(long? read, string? transcript)
     {
         if (read is null || string.IsNullOrWhiteSpace(transcript)) { return false; }
