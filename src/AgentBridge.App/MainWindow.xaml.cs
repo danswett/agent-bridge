@@ -597,6 +597,7 @@ public sealed partial class MainWindow : Window
 
     internal void LayoutCycled()
     {
+        LayoutCycleCapture.Cycled();
         RelayoutAfterCycle();
         if (placedAfterCycle || placementFile is null) { return; }
         placedAfterCycle = true;
