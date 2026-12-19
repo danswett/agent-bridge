@@ -398,16 +398,28 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // (ResumableHold): ResumableRetention leaves them alone. A keeper holds its session the same way for as long as it runs it.
     readonly Dictionary<string, int> resuming = new(StringComparer.OrdinalIgnoreCase);
 
-    internal async Task<IDisposable?> ResumingHoldAsync(string? id, CancellationToken ct = default)
+    // How long a resume waits out a move before it is refused (tests shorten it).
+    internal TimeSpan ResumeHoldWait { get; set; } = TimeSpan.FromSeconds(5);
+
+    // Fails closed (#8678 review): a hold that cannot be taken refuses the resume, with why, rather than starting it unheld.
+    internal async Task<(IDisposable? Hold, string? Refused)> ResumingHoldAsync(string? id, CancellationToken ct = default)
     {
-        if (id is null) { return null; }
+        if (id is null) { return (null, null); }
         lock (pendingGate) { resuming[id] = resuming.GetValueOrDefault(id) + 1; }
         IDisposable? shared = null;
         var release = new Release(() => { shared?.Dispose(); lock (pendingGate) { if (--resuming[id] == 0) { resuming.Remove(id); } } });
-        try { shared = await ResumableHold.ShareAsync(options.CopilotHome, id, ct); }
+        try { shared = await ResumableHold.ShareAsync(options.CopilotHome, id, ct, ResumeHoldWait); }
         catch { release.Dispose(); throw; }
-        return release;
+        if (shared is null)
+        {
+            release.Dispose();
+            return (null, HoldRefused(id));
+        }
+        return (release, null);
     }
+
+    internal static string HoldRefused(string id) =>
+        $"session '{id}' could not be held against resumable retention (it may be being archived); nothing was started";
 
     sealed class Release(Action release) : IDisposable { public void Dispose() => release(); }
 
@@ -1172,7 +1184,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
             // Held from before the resume list is read until the start returns (#8170 read): retention must not move the folder while the
             // list is read or a folder approval waits, or the launch would resume an entry whose folder has gone.
-            using var resumeHold = await ResumingHoldAsync(request.Resume, ct);
+            var holding = await ResumingHoldAsync(request.Resume, ct);
+            using var resumeHold = holding.Hold;
+            if (holding.Refused is { } unheld) { return Refused(unheld); }
             // Settle reads the resume list for a resume only; a transfer brings its own session.
             var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null);
             // A resume not on the list while discovery is held may be of a session that is
@@ -1505,7 +1519,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     const string HeldPrefix = "held: ";
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
     {
-        using var hold = await ResumingHoldAsync(s.Session, ct);
+        var holding = await ResumingHoldAsync(s.Session, ct);
+        using var hold = holding.Hold;
+        if (holding.Refused is { } unheld) { headless.GiveUpResume(s.Key, s.Session, unheld); return unheld; }
         var account = await CheckAccount(s.Key, ct);
         if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
@@ -2006,7 +2022,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Pending? preparing = null;
         LaunchedWith launched;
         var queueLeft = new StrongBox<Func<TimeSpan>?>();
-        using var resumingHold = await ResumingHoldAsync(plan.Resume?.Id, ct);
+        var holding = await ResumingHoldAsync(plan.Resume?.Id, ct);
+        using var resumingHold = holding.Hold;
+        if (holding.Refused is { } unheld) { RequestNotStarted?.Invoke(key); return Refused(unheld); }
         var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, dispatch, ct, queueLeft);
         // queue-full, queue-timeout or refused while waiting: a proven no-start, which settles a role launch's reservation (FleetRoleLaunchAdapter).
         if (early is not null) { RequestNotStarted?.Invoke(key); return early; }

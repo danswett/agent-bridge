@@ -1568,6 +1568,24 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.DoesNotContain((await launcher.OptionsAsync()).Resumable, e => e.Id == Id);
     }
 
+    // #8678 review (fail closed): a resume of a session retention is archiving, whose hold cannot be taken, is refused with why and nothing starts.
+    [Fact]
+    public async Task A_resume_whose_hold_cannot_be_taken_is_refused_and_nothing_starts()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575761";
+        Resumable(Id, app, "Being archived");
+        var launcher = Launcher(Config());
+        launcher.ResumeHoldWait = TimeSpan.FromMilliseconds(100);
+
+        using (ResumableHold.Alone(f.CopilotHome, Id))
+        {
+            var refused = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" }, "phone");
+            Assert.Equal((LaunchOutcome.Refused, LaunchService.HoldRefused(Id)), (refused.Outcome, refused.Reason));
+        }
+        Assert.Empty(starter.Specs);
+        Assert.False(launcher.LaunchHolds(Id));
+    }
+
     // Self-review (Dec 15): an agent's resume still honours the person's agent workspace exclusions, for the workspace its folder is in.
     [Fact]
     public async Task An_agents_resume_into_a_workspace_excluded_for_agents_is_refused_scope()

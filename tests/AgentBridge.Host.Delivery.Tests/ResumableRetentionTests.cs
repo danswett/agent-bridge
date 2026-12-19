@@ -220,6 +220,7 @@ public sealed class ResumableRetentionTests : IDisposable
         public Func<RetentionResult?>? During;
         public RetentionResult? SeenDuring;
         public IDisposable? Keeper;
+        public readonly List<(string Session, string Reason)> GaveUp = [];
         public readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool Composed => true;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new NotSupportedException();
@@ -233,6 +234,7 @@ public sealed class ResumableRetentionTests : IDisposable
             SeenDuring = During?.Invoke();
             return null;
         }
+        public void GiveUpResume(Guid key, string session, string reason) => GaveUp.Add((session, reason));
     }
 
     sealed class Locator : IAgentLocator { public string? Find(Launcher launcher, AgentConfig config) => null; }
@@ -313,7 +315,7 @@ public sealed class ResumableRetentionTests : IDisposable
     {
         var (service, _, old, _) = Wired(new Source(), keep: 1);
 
-        using (await service.ResumingHoldAsync(old.ToUpperInvariant()))
+        using ((await service.ResumingHoldAsync(old.ToUpperInvariant())).Hold)
         {
             Assert.Equal(new RetentionResult(3, 0, 3, 0), service.RetainResumable());
             Assert.False(Archived(old));
@@ -371,7 +373,41 @@ public sealed class ResumableRetentionTests : IDisposable
         moving!.Dispose();
         using var held = await waiting;
         Assert.NotNull(held);
-        Assert.Null(await ResumableHold.ShareAsync(home, "not-a-session"));
+        Assert.NotNull(await ResumableHold.ShareAsync(home, "not-a-session"));
+    }
+
+    // #8678 review (fail closed): a hold that cannot be taken within its wait refuses the resume, says why, and keeps nothing counted.
+    [Fact]
+    public async Task A_resume_whose_hold_cannot_be_taken_is_refused_and_counts_nothing()
+    {
+        var (service, _, old, _) = Wired(new Source(), keep: 1);
+        service.ResumeHoldWait = TimeSpan.FromMilliseconds(100);
+
+        using (ResumableHold.Alone(home, old))
+        {
+            var (hold, refused) = await service.ResumingHoldAsync(old);
+            Assert.Null(hold);
+            Assert.Equal(LaunchService.HoldRefused(old), refused);
+            Assert.False(service.LaunchHolds(old));
+        }
+    }
+
+    // #8678 review (fail closed): a suspended headless session whose hold cannot be taken is given up with why, never resumed unheld.
+    [Fact]
+    public async Task A_suspended_resume_whose_hold_cannot_be_taken_is_given_up_not_resumed()
+    {
+        Resuming? resuming = null;
+        var (service, _, old, _) = Wired(new Source(), keep: 1, headless: plain => resuming = new Resuming(plain, home));
+        service.ResumeHoldWait = TimeSpan.FromMilliseconds(100);
+
+        using (ResumableHold.Alone(home, old))
+        {
+            service.ResumeSuspended(CancellationToken.None);
+            await resuming!.Done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        Assert.Null(resuming.Keeper);
+        Assert.Contains((old, LaunchService.HoldRefused(old)), resuming.GaveUp);
     }
 
     // #8616: each move forgets the cached resume list before the next is decided, so no launch meanwhile is offered the moved session.

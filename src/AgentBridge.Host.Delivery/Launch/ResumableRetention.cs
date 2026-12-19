@@ -61,16 +61,20 @@ public sealed class ResumableRetention(IResumableFolders folders, TimeProvider t
 
 // A session's reservation across host processes and profiles (#8616): <home>/agent-bridge-holds/<id>.hold. A resume, and the keeper that
 // runs a headless session for its whole life, open it shared; retention moves a folder only while it has the file alone, so nothing
-// another process is resuming or running is moved. Best effort: a hold that cannot be taken at all leaves things as they were before it.
+// another process is resuming or running is moved. A hold that cannot be taken fails closed: the resume or keeper start is refused.
 public static class ResumableHold
 {
     static string? PathOf(string copilotHome, string id) =>
         Guid.TryParseExact(id, "D", out var g) ? Path.Combine(copilotHome, "agent-bridge-holds", g.ToString("D") + ".hold") : null;
 
-    // Waits out a move in progress (one rename), then gives up and returns null.
-    public static async Task<IDisposable?> ShareAsync(string copilotHome, string id, CancellationToken ct = default)
+    static readonly TimeSpan Retry = TimeSpan.FromMilliseconds(50);
+
+    // Waits out a move in progress (one rename) for up to `within` (5 s), then gives up and returns null. An id no session folder can have
+    // (not a GUID) has nothing to hold and is answered with a hold that holds nothing.
+    public static async Task<IDisposable?> ShareAsync(string copilotHome, string id, CancellationToken ct = default, TimeSpan? within = null)
     {
-        if (PathOf(copilotHome, id) is not { } path) { return null; }
+        if (PathOf(copilotHome, id) is not { } path) { return Nothing.Instance; }
+        var limit = (within ?? TimeSpan.FromSeconds(5)) / Retry;
         for (var tries = 0; ; tries++)
         {
             try
@@ -79,10 +83,12 @@ public static class ResumableHold
                 return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
             }
             // A file the mover just deleted refuses an open until it is gone.
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException && tries < 100) { await Task.Delay(50, ct); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException && tries < limit) { await Task.Delay(Retry, ct); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
         }
     }
+
+    sealed class Nothing : IDisposable { public static readonly Nothing Instance = new(); public void Dispose() { } }
 
     // Null while anyone holds it; deleted once the move is done.
     public static IDisposable? Alone(string copilotHome, string id)
