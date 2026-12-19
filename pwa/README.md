@@ -725,7 +725,9 @@ and reply-box regression is in `test/closed-question.spec.mjs`.
 
 ### Typing latency baseline (#2736)
 
-`npx playwright test typing-perf.spec.mjs` runs in the existing Chromium/WebKit jobs,
+It runs only when asked for: `PWA_TYPING_PERF=1 npx playwright test typing-perf.spec.mjs`.
+Default runs, PR CI among them, leave it out, since it costs runner time. It never runs on a
+live machine. It runs in Chromium and WebKit,
 with desktop Windows and touch iPad viewport/platform profiles (emulation, not real devices).
 Local browser/server execution still follows root AGENTS permissions.
 Each case types 80 trusted native keystrokes: short history, 500 total turns with at least
