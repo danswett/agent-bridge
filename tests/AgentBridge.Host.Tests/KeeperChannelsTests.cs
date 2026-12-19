@@ -93,7 +93,8 @@ public sealed class KeeperChannelsTests
         Assert.Equal("bad-argument", Reason(channels.Report(keeper, Turn(request, "acp-turn-1", since: "yesterday"), now)));
         Assert.Equal("bad-argument", Reason(channels.Report(keeper, Turn(request, "acp-turn-1", epoch: "epoch-1"), now)));
         Assert.Equal("bad-argument", Reason(channels.Report(keeper, Turn(request, "acp-turn-1", epoch: Guid.Empty.ToString("D")), now)));
-        Assert.Empty(log);
+        Assert.Equal([$"[keeper-release] launch {request:D} registered on release unknown"], log);
+        log.Clear();
         var epoch = Guid.NewGuid();
         Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", epoch: epoch.ToString("D")), now)));
         Assert.Equal(epoch, channels.TurnOf(Session, now)?.Turn.Epoch);
@@ -157,5 +158,24 @@ public sealed class KeeperChannelsTests
         Assert.Empty(older);
         Assert.Equal(1, unknown);
         Assert.Null(channels.ReleaseOf(old));
+    }
+
+    // #8618 review P3s: a release that is not a version (a newline, too long) is kept and logged as unknown, and a registration without a
+    // release read is logged too.
+    [Fact]
+    public void A_release_that_is_not_a_version_is_unknown_and_every_registration_is_logged()
+    {
+        var log = new List<string>();
+        var channels = new KeeperChannels(_ => null) { Log = log.Add };
+        var (forged, overlong, plain) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        channels.Registered(forged, new Chan(), "1.0.0\r\n[keeper-release] forged");
+        channels.Registered(overlong, new Chan(), "1.0.0-" + new string('a', 80));
+        channels.Registered(plain, new Chan());
+
+        Assert.Null(channels.ReleaseOf(forged));
+        Assert.Null(channels.ReleaseOf(overlong));
+        Assert.Equal(3, channels.Releases("1.5.0").Unknown);
+        Assert.Equal([$"[keeper-release] launch {forged:D} registered on release unknown", $"[keeper-release] launch {overlong:D} registered on release unknown",
+            $"[keeper-release] launch {plain:D} registered on release unknown"], log);
     }
 }

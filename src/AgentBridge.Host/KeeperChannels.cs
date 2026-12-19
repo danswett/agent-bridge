@@ -20,11 +20,13 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
     readonly ConcurrentDictionary<Guid, string?> releases = new();
 
-    public void Registered(Guid request, IProtocolChannel channel) => Register(request, channel, null);
+    public void Registered(Guid request, IProtocolChannel channel) => Registered(request, channel, null);
 
-    // #8439: the registration the host composes, with the keeper's release, which the host's log says.
+    // #8439: the registration the host composes, with the keeper's release, which the host's log says. One that is not a version (a newline,
+    // past 64 characters) is kept and logged as unknown.
     public void Registered(Guid request, IProtocolChannel channel, string? release)
     {
+        if (release is not null && !AgentBridge.Protocol.MachineHealth.IsVersion(release)) { release = null; }
         Register(request, channel, release);
         Log($"[keeper-release] launch {request:D} registered on release {release ?? "unknown"}");
     }

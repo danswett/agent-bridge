@@ -70,8 +70,13 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
     internal static string? PipeRelease(PipePeer? peer)
     {
         if (peer is not { ProcessId: > 0 } || peer.Ancestry.Processes is not [{ Image: { } image } self, ..] || self.Id != peer.ProcessId) { return null; }
-        try { return File.Exists(image) && System.Diagnostics.FileVersionInfo.GetVersionInfo(image).ProductVersion is { Length: > 0 } v ? v.Split('+')[0] : null; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+        // Read once, with no existence check before it (the image can go between the two); any failure to read it is unknown.
+        try
+        {
+            return System.Diagnostics.FileVersionInfo.GetVersionInfo(image).ProductVersion is { Length: > 0 } v && v.Split('+')[0] is var release
+                && AgentBridge.Protocol.MachineHealth.IsVersion(release) ? release : null;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
     }
 
     static string Served => $"this host serves keeper versions {MinAccepted} to {Version}";
