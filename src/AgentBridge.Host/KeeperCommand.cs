@@ -75,8 +75,8 @@ public static class KeeperCommand
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime);
-                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume) { NegotiateWithin = NegotiateWithin };
-                    // Headless ask_user Q3: each form opened is reported to the host (keeper.question); forms are offered once the host answers them.
+                    // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
+                    var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
                     var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine);
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
@@ -99,10 +99,16 @@ public static class KeeperCommand
                             return null;
                         }, c),
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
-                        e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
+                        e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
+                        // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
+                        exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"));
                     if (code != KeeperServe.NoSession || adapter.ResumeFailure is not { } why) { return code; }
-                    error.WriteLine($"{KeeperServe.ResumeFailedCode} keeper: session {launch.Resume} was not loaded: {why}");
-                    return KeeperServe.ResumeFailed;
+                    return NotLoaded(why);
+                    int NotLoaded(string reason)
+                    {
+                        error.WriteLine($"{KeeperServe.ResumeFailedCode} keeper: session {launch.Resume} was not loaded: {Plain(reason)}");
+                        return KeeperServe.ResumeFailed;
+                    }
                 });
         }
         catch (Exception e) when (e is IOException or TimeoutException or JsonException or HostErrorException or LocalRefusedException or InvalidOperationException
@@ -121,6 +127,13 @@ public static class KeeperCommand
             try { if (linking is not null) { await linking; } else { await link.Current.DisposeAsync(); } }
             catch (Exception e) { error.WriteLine($"keeper: closing the host link failed: {e.GetType().Name}"); }
         }
+    }
+
+    // The agent's words on the one line the host keys on: no line breaks or control characters, at most 200 characters.
+    internal static string Plain(string reason)
+    {
+        var plain = new string([.. reason.Select(c => char.IsControl(c) ? ' ' : c)]);
+        return plain.Length <= 200 ? plain : plain[..200];
     }
 
     // The registration's answer: the host's details on registered, otherwise the refusal reason (null details).
