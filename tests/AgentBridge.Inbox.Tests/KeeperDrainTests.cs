@@ -247,11 +247,11 @@ public sealed class KeeperDrainTests : IDisposable
         var revision = host.Outcome(c)!.Value.Revision;
         Assert.Null(host.Transition(c, revision, host.Outcome(c)!.Value.Receipt with { Reason = InboxHost.Held + "no-effect-retries-exhausted: busy" }));
         Admit(host, E());
-        Assert.Equal(3, drain.Backlog);
+        Assert.Equal<(int, Guid?)>((3, a), (drain.Backlog.Count, drain.Backlog.Oldest)); // a, in flight, is the oldest waiting
         held.SetResult(new(Outcome.Admitted, "native"));
         await pass.WaitAsync(TimeSpan.FromSeconds(5));
         await drain.DrainAsync(); // mail admitted mid-pass goes on the next one
-        Assert.Equal(0, drain.Backlog);
+        Assert.Equal<(int, Guid?)>((0, null), (drain.Backlog.Count, drain.Backlog.Oldest));
         Assert.Equal(S.ProviderAdmitted, host.Outcome(b)!.Value.Receipt.State);
     }
 

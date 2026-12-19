@@ -87,14 +87,15 @@ public static class KeeperCommand
                     // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent. #8600:
                     // the count is the session's whole backlog, not only the one prompt ACP holds while the drain's pass waits on it.
                     KeeperDrain? opened = null;
-                    int Behind(int held)
+                    (int Count, Guid? Oldest, DateTimeOffset? Since)? Backlog()
                     {
                         // Read off the store; at keeper end the drain may be gone, and the runtime's own count still stands.
-                        try { return held > 0 && Volatile.Read(ref opened) is { } d ? Math.Max(held, d.Backlog) : held; }
-                        catch (Exception e) when (e is not OutOfMemoryException) { return held; }
+                        try { return Volatile.Read(ref opened)?.Backlog; }
+                        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
                     }
+                    int Behind(int held) => held > 0 && Backlog() is { } b ? Math.Max(held, b.Count) : held;
                     _ = KeeperWatch.RunAsync(() => adapter.Running is { } r ? r with { Held = Behind(r.Held) } : null, () => DateTimeOffset.UtcNow, error.WriteLine,
-                        KeeperWatch.Every, KeeperWatch.After, linked.Token);
+                        KeeperWatch.Every, KeeperWatch.After, linked.Token, () => Backlog() is { Oldest: { } o, Since: { } s } ? (o, s) : null);
                     // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1).
                     _ = KeeperTurnReport.RunAsync(() => adapter.TurnReport is { } t ? t with { Held = Behind(t.Held) } : null,
                         () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
