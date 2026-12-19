@@ -732,9 +732,10 @@ public sealed class CopilotAcpAdapterTests
 
     // #8353 keeper-turn-never-ends (CLI 1.0.129 probe): with background work left running, the CLI holds the prompt's response until session.idle,
     // which may never come; the prompt's own top-level assistant.idle ends its turn after IdleSettleAfter, and the late response is ignored.
-    async Task<(JsonElement Prompt, Guid Op)> Idled(string text)
+    async Task<(JsonElement Prompt, Guid Op)> Idled(string text, Action<Func<Task>>? settleRuns = null)
     {
         Clocked();
+        if (settleRuns is not null) { adapter.SettleRuns = settleRuns; }
         await Ready();
         var env = Env(text);
         await adapter.SendAsync(env, default);
@@ -781,6 +782,27 @@ public sealed class CopilotAcpAdapterTests
         agent.Reply(first, """{"stopReason":"end_turn"}""");
         await Prompted("second");
         Assert.True(later.Task.IsCanceled);
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
+    }
+
+    // Q17 #8442: an idle's generation is taken when the idle is read, under the gate, so a settle that starts only after a later model
+    // turn's start is not that turn's idle and does not end it.
+    [Fact]
+    public async Task A_settle_that_starts_after_a_later_model_turn_does_not_end_it()
+    {
+        var runs = new List<Func<Task>>();
+        var (first, _) = await Idled("first", run => { lock (runs) { runs.Add(run); } });
+        var held = adapter.SendAsync(Env("second"), default);
+        await Task.Run(async () => { while (!adapter.Ending) { await Task.Delay(5); } }).WaitAsync(HangGuard); // the idle is read
+        Runtime("assistant.turn_start", """{"turnId":"1"}""");
+        await Task.Run(async () => { while (adapter.Ending) { await Task.Delay(5); } }).WaitAsync(HangGuard); // then the new model turn
+        Func<Task> settle;
+        lock (runs) { settle = Assert.Single(runs); }
+        _ = Task.Run(settle);
+        (await clock.Pending(CopilotAcpAdapter.IdleSettleAfter)).SetResult();
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("second");
         Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
     }
 
