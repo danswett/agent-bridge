@@ -235,3 +235,13 @@ test('a role\'s pin is told to no machine while nobody holding it is shown', () 
   o.arrange([]);
   assert.deepEqual(o.pinnedKeys, []);
 });
+
+test('a vacant role keeps its place through the 300-row trim, for its successor', () => {
+  const o = new SessionOrder({ storage: new MemoryStorage() });
+  o.setHolders(holdersFrom([seat(PRED)], ACCT));
+  o.arrange([entry(PRED, 1)]);
+  const others = Array.from({ length: 300 }, (_, i) => entry(`s${i}`, 2));
+  o.arrange(others);
+  o.setHolders(holdersFrom([seat(SUCC)], ACCT));
+  assert.equal(ids(o.arrange([...others, entry(SUCC, 59)])).sessions.at(-1), SUCC);
+});
