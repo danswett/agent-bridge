@@ -496,6 +496,18 @@ test.describe('bringing a session from another machine', () => {
     await expect(field(page, 'resume').locator('option')).toHaveCount(4, { timeout: 10000 });
     await expect(field(page, 'resume')).toHaveValue(RESUMABLE);
   });
+
+  test('a machine that did not answer for its sessions is named, not left looking like it has none', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'resume').locator('option')).toHaveCount(4);
+    await expect(panel(page).locator('.launch-unlisted')).toBeHidden();
+    await page.evaluate(() => { window.agentBridgeDemo.host.remoteSilent = ['Den PC']; });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(panel(page).locator('.launch-unlisted')).toHaveText('Sessions on Den PC are not listed: it did not answer. Reload choices to try again.');
+    // The machines that did answer stay listed.
+    await expect(field(page, 'resume').locator('option')).toHaveCount(4);
+  });
   test('a resend after a lost response carries the same signed command', async ({ page }) => {
     await openDemo(page, '&timeout=1000&retry=200');
     await openPanel(page);

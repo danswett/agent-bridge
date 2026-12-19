@@ -36,7 +36,7 @@ import { ReturnGrace } from './return-grace.js';
 import { Reading } from './reading.js';
 import { HostClient } from './host-client.js';
 import { TRUST } from './launch.js';
-import { TRANSFER, PRESS_LIFETIME_S, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
+import { TRANSFER, PRESS_LIFETIME_S, channelSource, collectRemote, collectingRemote, signCommand, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
 import { pinnedIdsFor } from './push-filters.js';
 import { PushRegistrar, closeMachineNotices, closeNotices, closeReadNotices, closeStaleNotices, fetchVapidKey } from './push.js';
 import { Capabilities, PROTOCOL_VERSION } from './protocol.js';
@@ -893,7 +893,7 @@ function begin(account) {
     relayMax: () => connection.relay?.blobs?.max ?? 0,
     // The account's other machines' sessions, each signed for when picked.
     transfers: (targetId) => ({
-      remotes: () => collectRemote({ connection, targetId, me: identity.deviceId, makeClient: (ch) => new HostClient(ch) }),
+      remotes: () => collectRemote({ sources: page.transferSources(targetId, (hostId, machineName) => channelSource({ connection, hostId, machineName, makeClient: (ch) => new HostClient(ch) })) }),
       sign: (remote, session) => signTransfer({ key: identity.key, deviceId: identity.deviceId, machinePublic: remote.key, session, to: targetId }),
     }),    // Folder-trust questions answered from here, each with a command this device signs for the
     // machine on the other end of its channel, whose key the handshake proved, and sent there.

@@ -1120,6 +1120,22 @@ export class SessionsPage {
     return launchWhy({ away, launches: this.#launches(l), viewOnly: this.#inspectOnly(l) });
   }
 
+  // The account's other machines that hand sessions on to targetId, read from what this page keeps for each one's own link
+  // (#7708): the kept answer while its host says it is current, else asked again on that link. One whose link is not up yet is left
+  // out; one not shown has no link, and is asked by unlinked(hostId, name) instead (transfer.js channelSource).
+  transferSources(targetId, unlinked) {
+    const { hosts, launchOptions: cache } = this;
+    return (this.connection.presence ?? []).flatMap((d) => {
+      if (d.kind !== 'host' || d.id === this.me || d.id === targetId) { return []; }
+      const link = hosts.link(d.id);
+      if (!link) { return [unlinked(d.id, d.name || 'another machine')]; }
+      const key = link?.channel?.hs?.remoteStatic;
+      if (link?.phase !== 'open' || !key || !link.capabilities.includes(TRANSFER.serve)) { return []; }
+      const read = () => (cache.current(d.id) ? cache.get(d.id).options : cache.ask(d.id, () => this.#askMachine(d.id)));
+      return [{ hostId: d.id, machineName: hosts.nameOf(d.id) ?? d.name ?? 'another machine', key: new Uint8Array(key), read }];
+    });
+  }
+
   #askMachine(id) {
     const client = this.hosts.link(id)?.client;
     return client ? client.launchOptions() : Promise.reject(new Error('not connected'));

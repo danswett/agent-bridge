@@ -96,13 +96,16 @@ export function signUpdateNow({ release, accept = null, unchecked = false, reque
   return signCommand({ ...rest, action: UPDATE_NOW_ACTION, request, args: nowArgs({ release, accept, unchecked }), lifetimeS: PRESS_LIFETIME_S });
 }
 
-// The sessions the account's other machines offer for a transfer to target, each with its
-// machine's static key, which the command is signed for: [{ hostId, machineName, key,
-// resumable }]. One machine at a time, each over a short channel, as fleet.js looks at them; a
-// machine that does not answer, or does not hand its sessions on, contributes nothing.
-// Lookups under way, from the first channel's opening to the last one closed: the connection
-// doesn't rest under one (main.js busy), or Launch would show a list cut short that nothing asks
-// again for.
+// The sessions the account's other machines offer for a transfer, each with its machine's static
+// key, which the command is signed for (#7708, docs/protocol/v1-transfer.md). sources are those
+// machines whose link is up and hands sessions on, as the page keeps them: [{ hostId, machineName,
+// key, read }], where read() is that link's kept launch.options (asked again on that link only
+// when it may be out of date), never a channel opened to look. Out: [{ hostId, machineName, key,
+// resumable }] newest first, and [{ hostId, machineName, failed: true }] for one whose read failed
+// or did not answer within deadlineMs; one with nothing to hand on is left out.
+// Lookups under way: the connection doesn't rest under one (main.js busy), or Launch would show a
+// list cut short that nothing asks again for.
+export const SOURCES_DEADLINE_MS = 15000;
 let collecting = 0;
 export const collectingRemote = () => collecting > 0;
 
@@ -111,26 +114,40 @@ export async function collectRemote(args) {
   try { return await collectEach(args); } finally { collecting -= 1; }
 }
 
-async function collectEach({ connection, targetId, me, makeClient, timeoutMs = 10000 }) {
-  const out = [];
-  for (const d of connection.presence ?? []) {
-    if (d.kind !== 'host' || d.id === me || d.id === targetId) { continue; }
-    let channel = null;
+async function collectEach({ sources, deadlineMs = SOURCES_DEADLINE_MS }) {
+  const newest = (a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+  const out = await Promise.all(sources.map(async (source) => {
+    const { hostId, read } = source;
+    let timer;
+    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('it did not answer')), deadlineMs); });
+    try {
+      const options = await Promise.race([Promise.resolve().then(read), late]);
+      if (options.resumable.length === 0) { return null; }
+      return { hostId, machineName: source.machineName, key: source.key, resumable: [...options.resumable].sort(newest) };
+    } catch {
+      return { hostId, machineName: source.machineName, failed: true };
+    } finally { clearTimeout(timer); }
+  }));
+  return out.filter(Boolean);
+}
+
+// A machine this page has no link to (host-session.js connects only to those shown) is asked as before #7708, over a short channel of
+// its own: its key and name are the channel's, set on the source as read() learns them. One that does not hand sessions on offers none.
+export function channelSource({ connection, hostId, machineName, makeClient, timeoutMs = 10000 }) {
+  const source = { hostId, machineName, key: null, read: async () => {
+    const channel = await connection.openChannel(hostId, { timeoutMs });
     let client = null;
     try {
-      channel = await connection.openChannel(d.id, { timeoutMs });
       client = makeClient(channel);
       const hello = await client.hello();
-      if (!hello.capabilities.includes(TRANSFER.serve)) { continue; }
-      const options = await client.launchOptions();
       const key = channel.hs?.remoteStatic;
-      if (!key || options.resumable.length === 0) { continue; }
-      out.push({ hostId: d.id, machineName: hello.machine?.name || d.name || 'another machine', key: new Uint8Array(key), resumable: options.resumable });
-    } catch {
-      // Asleep, offline or older: nothing from it this time.
+      if (!hello.capabilities.includes(TRANSFER.serve) || !key) { return { resumable: [] }; }
+      source.key = new Uint8Array(key);
+      source.machineName = hello.machine?.name || machineName;
+      return await client.launchOptions();
     } finally {
-      if (client) { client.close(); } else { channel?.close(); }
+      if (client) { client.close(); } else { channel.close(); }
     }
-  }
-  return out;
+  } };
+  return source;
 }

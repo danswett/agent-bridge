@@ -1379,7 +1379,9 @@ export async function demoTransfers(host, targetId) {
   return {
     remotes: async () => {
       await new Promise((r) => { setTimeout(r, host.remoteDelayMs); });
-      return [{ hostId: host.remote.hostId, machineName: host.remote.machineName, key: studio.public, resumable: host.remote.resumable.map(({ bytes, ...r }) => r) }];
+      // Tests name machines in host.remoteSilent that did not answer, as collectRemote reports them.
+      return [{ hostId: host.remote.hostId, machineName: host.remote.machineName, key: studio.public, resumable: host.remote.resumable.map(({ bytes, ...r }) => r) },
+        ...(host.remoteSilent ?? []).map((machineName, i) => ({ hostId: `silent-${i}`, machineName, failed: true }))];
     },
     sign: (remote, session) => signTransfer({ key: me, deviceId, machinePublic: remote.key, session, to: targetId }),
   };

@@ -154,6 +154,8 @@ export class LaunchPanel {
   #optionsAt = 0;
   // Sessions the account's other machines offer: [{ hostId, machineName, key, resumable }].
   #remote = [];
+  // The other machines that did not answer for their sessions, by name: said so under Resume rather than left looking like none.
+  #unlisted = [];
   #asking = null;
   #loading = null;
   #error = null;
@@ -280,6 +282,7 @@ export class LaunchPanel {
     e.age = h('p', { class: 'note launch-age', hidden: true });
     e.trust = h('div', { class: 'launch-trust', hidden: true });
     e.incomplete = h('p', { class: 'note launch-incomplete', hidden: true }, RESUMABLE_INCOMPLETE_NOTE);
+    e.unlisted = h('p', { class: 'note launch-unlisted', hidden: true });
     // The short form (ui.md 6.15 rule 1): the rest is in More options, and what in it differs from the defaults is named beside it while
     // it is closed. Resume a session opens it at Resume.
     e.resumeLink = h('button', { type: 'button', class: 'launch-resume-link', onclick: () => this.#resumeASession() }, 'Resume a session');
@@ -289,7 +292,7 @@ export class LaunchPanel {
       h('summary', { 'aria-describedby': 'launch-more-description' }, h('span', { class: 'launch-more-title' }, 'More options'), e.moreSummary),
       e.moreDescription,
       h('div', { class: 'launch-more-body' },
-        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete] : [e.fields[name]])));
+        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete, e.unlisted] : [e.fields[name]])));
     e.more.open = this.#readMoreOpen();
     e.form = h('form', { class: 'launch-form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.#press(); } },
       e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
@@ -403,6 +406,7 @@ export class LaunchPanel {
     this.#options = cached?.options ?? null;
     this.#optionsAt = cached?.options ? cached.at : 0;
     this.#remote = [];
+    this.#unlisted = [];
     this.#asking = null;
     this.#error = cached?.error ?? null;
     this.#loading = null;
@@ -579,7 +583,8 @@ export class LaunchPanel {
       // Only a newer ask, or another machine picked, makes this one stale: a presence update
       // hands in a new target object for the same machine.
       if (this.#asking !== asking) { return; }
-      this.#remote = remote;
+      this.#remote = remote.filter((m) => !m.failed);
+      this.#unlisted = remote.filter((m) => m.failed).map((m) => m.machineName);
       this.#draw();
     });
   }
@@ -680,6 +685,11 @@ export class LaunchPanel {
     const e = this.els;
     const o = this.#options;
     e.incomplete.hidden = !o?.resumableIncomplete;
+    const names = this.#unlisted.length < 2 ? this.#unlisted.join('') : `${this.#unlisted.slice(0, -1).join(', ')} and ${this.#unlisted.at(-1)}`;
+    // As the app's (LaunchViewModel): one line for every machine whose read failed (#7708).
+    const unlisted = this.#unlisted.length === 0 ? '' : `Sessions on ${names} are not listed: ${this.#unlisted.length === 1 ? 'it' : 'they'} did not answer. Reload choices to try again.`;
+    if (e.unlisted.textContent !== unlisted) { e.unlisted.textContent = unlisted; }
+    e.unlisted.hidden = !unlisted;
     const name = this.#target?.machineName || 'this machine';
     if (this.#target?.inspectOnly) {
       const questions = this.#trustQuestions();
