@@ -194,8 +194,9 @@ public sealed class SwitchBaselineTests : IDisposable
         while (!File.Exists(Path.Combine(repo.FullName, "AgentBridge.slnx"))) { repo = repo.Parent ?? throw new IOException("repository root not found"); }
 
         Assert.Contains("""
-                    SwitchBaseline = (transaction, generation) => SwitchBaseline.Write(SwitchBaseline.InstallRoot(AppContext.BaseDirectory), transaction, generation,
-                        Wire.DeviceId(identity.Key.Public), source),
+                    SwitchBaseline = (transaction, generation) => SwitchHealthReport.MarkSuccessor(identity.Folder, transaction, generation)
+                        ?? SwitchBaseline.Write(SwitchBaseline.InstallRoot(AppContext.BaseDirectory), transaction, generation,
+                            Wire.DeviceId(identity.Key.Public), source),
             """.Replace("\r\n", "\n"), File.ReadAllText(Path.Combine(repo.FullName, "src", "AgentBridge.Host", "Program.cs")).Replace("\r\n", "\n"));
     }
 

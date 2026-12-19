@@ -633,7 +633,7 @@ async Task<int> ServeAsync(HostHandover handover)
     source.TranscriptWritten += writes.Written;
     // The boundaries of sessions restored by an earlier run, before the first pass publishes them
     // (#780): what an interrupted run left is never shown again as asked after a host restart.
-    RestoreRecorder.HoldBoundaries(Path.Combine(identity.Folder, RestoreFiles.FileName), source);
+    var heldProblem = RestoreRecorder.HoldBoundaries(Path.Combine(identity.Folder, RestoreFiles.FileName), source);
     await source.StartAsync(stop.Token);
     // Files over 256 KiB come from the relay's blob store, through whichever connection is up.
     using var relayBlobs = new RelayBlobs();
@@ -1279,8 +1279,10 @@ async Task<int> ServeAsync(HostHandover handover)
         PrepareReplacement = () => runningIntake?.PrepareForReplacement(),
         Restart = () => RestartHost(),
         RestartAsked = () => RestartHost(DiagnosticsRestartCause.App),
-        SwitchBaseline = (transaction, generation) => SwitchBaseline.Write(SwitchBaseline.InstallRoot(AppContext.BaseDirectory), transaction, generation,
-            Wire.DeviceId(identity.Key.Public), source),
+        // This profile's next host is the switch's successor, the one host that reports its health (SwitchHealthReport).
+        SwitchBaseline = (transaction, generation) => SwitchHealthReport.MarkSuccessor(identity.Folder, transaction, generation)
+            ?? SwitchBaseline.Write(SwitchBaseline.InstallRoot(AppContext.BaseDirectory), transaction, generation,
+                Wire.DeviceId(identity.Key.Public), source),
         HoldProbes = () => usageMonitor?.HoldProbes(TimeSpan.FromMinutes(15)) == true
             ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null,
     }, Log);
@@ -1447,6 +1449,13 @@ async Task<int> ServeAsync(HostHandover handover)
     // Only now: a host stopped while starting, whose pipe the app could not reach, must start no
     // usage probe it would cut short on its way out, past the app's probe hold (#238 review).
     usageMonitor?.Start();
+    // U4b: a switch's new host reports its health for the observer's gate once it serves (SwitchHealthReport).
+    using (var self = System.Diagnostics.Process.GetCurrentProcess())
+    {
+        _ = SwitchHealthReport.RunAsync(AppContext.BaseDirectory, identity.Folder, self.Id, self.StartTime.ToUniversalTime().Ticks, Wire.DeviceId(identity.Key.Public), source,
+            ct => SwitchHealthReport.PipeAnswersAsync(identity.Folder, TimeSpan.FromSeconds(5), ct), () => control.RelayNow.State,
+            () => heldProblem is { } held ? $"the restored boundaries were not held: {held}" : restore.Unsettled, TimeProvider.System, Log, TimeSpan.FromSeconds(20), stop.Token);
+    }
     await using var reaper = AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token,
         credentials: agentCredentials, profile: profile);
     reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);

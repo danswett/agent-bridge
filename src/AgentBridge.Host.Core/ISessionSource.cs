@@ -125,7 +125,11 @@ public interface ISessionSource : IAsyncDisposable
 
 public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt);
 
-public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete);
+// TranscriptDropped: a record of the transcript's parsed part was dropped, which an intentionally bounded cold read is not.
+public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete)
+{
+    public bool TranscriptDropped { get; init; }
+}
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);
 
 public enum SessionChangeKind { Upserted, Removed }
