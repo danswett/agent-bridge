@@ -32,12 +32,16 @@ public sealed class AccountsCommandsTests : IDisposable
         public bool Delete(string target) => Saved.Remove(target);
     }
 
+    // Runs while GitHub is being asked about a token, as another writer changing config.json then would.
+    Action? duringCheck;
+
     Task<int> Run(params string[] args) => Run(vault, args);
 
     Task<int> Run(ICredentialVault? store, params string[] args) => AccountsCommands.RunAsync(["accounts", .. args], folder, store, () => secret, () => userToken,
         (name, token, expected) =>
         {
             checks.Add((name, token, expected));
+            duringCheck?.Invoke();
             return Task.FromResult(expected is { } e && !string.Equals(e, login, StringComparison.OrdinalIgnoreCase)
                 ? LaunchAccount.Refuse($"token '{name}' belongs to {login}, not {e}") : LaunchAccount.Allowed(token));
         }, output, error);
@@ -232,6 +236,25 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.Contains("launch.agents.copilot.account", error.ToString());
         Assert.Empty(checks);
         Assert.Empty(vault.Saved);
+        NoValueShown();
+    }
+
+    // #8449 (#7203 CCR): the token's expectedLogin overrides launch.copilotAccount, so a pin changed while GitHub was asked is
+    // not saved over: the import stops and is run again.
+    [Fact]
+    public async Task Import_env_stops_when_launch_copilotAccount_changes_while_the_token_is_checked()
+    {
+        userToken = EnvValue;
+        var config = Path.Combine(folder, HostSettings.FileName);
+        File.WriteAllText(config, """{"version":1,"launch":{"copilotAccount":"octo-work"}}""");
+        duringCheck = () => File.WriteAllText(config, """{"version":1,"launch":{"copilotAccount":"octo-home"}}""");
+
+        Assert.Equal(1, await Run("import-env", "personal", "--use"));
+
+        Assert.Contains("launch.copilotAccount changed", error.ToString());
+        Assert.Empty(vault.Saved);
+        Assert.Empty(Launch().Tokens);
+        Assert.Null(Launch().Agent("copilot").Account);
         NoValueShown();
     }
 
