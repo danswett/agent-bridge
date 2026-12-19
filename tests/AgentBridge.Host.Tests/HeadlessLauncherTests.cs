@@ -128,6 +128,8 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(held);
         // A codex a keeper cannot run is never named to one.
         if (how is "missing" or "relative" or "cmd" or "bat") { Assert.Null(headless.Details()!.Codex); }
+        // launch.options asks Admits: what the host itself cannot serve is never offered; a request's own permissions are not the host's.
+        Assert.Equal(how == "ask" ? null : why, headless.Admits("codex"));
     }
 
     [Fact]
