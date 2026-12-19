@@ -410,7 +410,14 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         // A naming that throws something no store failure does (a bug): logged and given up, never left unobserved.
         public bool NameBug;
         public string? Prepare(string session, string launchId, int depth = 1) { Calls.Add("prepare (console)"); return "console-token"; }
-        public string? PrepareHeadless(string provisional, string launchId, int depth) { Calls.Add($"prepare {provisional} {launchId} {depth}"); return "issued-token"; }
+        // How a headless mint fails: "null" (refused, e.g. the credential limit) or "throws" (the store cannot be written).
+        public string? FailHeadless;
+        public string? PrepareHeadless(string provisional, string launchId, int depth)
+        {
+            Calls.Add($"prepare {provisional} {launchId} {depth}");
+            if (FailHeadless == "throws") { throw new IOException("credential store unavailable"); }
+            return FailHeadless == "null" ? null : "issued-token";
+        }
         public void Bind(string launchId, int processId, DateTimeOffset startedAt) => Calls.Add($"bind {launchId} {processId}");
         public void Abandon(string launchId) => Calls.Add("abandon");
         public bool NameLaunched(string provisional, string session)
@@ -443,6 +450,40 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.DoesNotContain("issued-token", start.Request.Prompt ?? "");
         Assert.DoesNotContain("issued-token", System.Text.Json.JsonSerializer.Serialize(result));
         Assert.DoesNotContain(logged, l => l.Contains("issued-token"));
+    }
+
+    // #3644 on the headless path (K3d review): an agent's Codex launch whose worker credential was not issued - the mint refused (its limit)
+    // or failed, or agents off - is refused before any keeper starts, and what it prepared is given up, as the console path refuses it.
+    [Theory]
+    [InlineData("issued")]
+    [InlineData("null")]
+    [InlineData("throws")]
+    [InlineData("agents-off")]
+    public async Task An_agents_headless_Codex_launch_with_no_worker_credential_is_refused_before_its_keeper_starts(string how)
+    {
+        locator.Installed["codex"] = @"C:\fake\codex.exe";
+        var playing = new Playing(f);
+        var issued = new Issued { FailHeadless = how is "null" or "throws" ? how : null };
+        var launcher = Launcher(Config(), headless: playing, credentials: issued, agentsOn: () => how != "agents-off", headlessCodexOn: () => true);
+        var gone = new List<string>();
+        launcher.RequestNotStarted += _ => gone.Add("not-started");
+        var request = CodexRequest();
+        var key = LaunchService.Provisional(Guid.Parse(request.Request));
+
+        var result = await launcher.LaunchWorkerAuditedAsync(request, "agent:worker", _ => _ => { }, () => null);
+
+        if (how == "issued")
+        {
+            Assert.Equal("issued-token", Assert.Single(playing.Seen).Environment[Launchers.TokenVariable]);
+            Assert.Empty(gone);
+            return;
+        }
+        Assert.Equal((LaunchOutcome.Refused, LaunchService.CredentialCode), (result.Outcome, result.Code));
+        Assert.Empty(playing.Seen);
+        Assert.Empty(starter.Specs);
+        Assert.Equal(["not-started"], gone);
+        Assert.Equal(how == "agents-off" ? [$"revoke {key}"] : [$"prepare {key} {key} 1", $"revoke {key}"], issued.Calls);
+        Assert.Empty(new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).UnfinishedHeadless());
     }
 
     // #7509 gpt P2: a naming whose save fails (NameLaunched throws, leaving the token unnamed and nameable) is retried, bounded by the token's

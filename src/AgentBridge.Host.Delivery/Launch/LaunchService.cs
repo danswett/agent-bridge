@@ -1309,6 +1309,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             NameCredential(key, session);
             _ = FollowHeadless(key, session, peer, launched, auditRegistered).ContinueWith(t => registered.TrySetResult(t.Result), TaskScheduler.Default);
         }
+        // #3644, as the console path refuses it: an agent's Codex launch never starts with no worker credential (agents off, or the mint
+        // refused or failed). Nothing has been spawned, so what was prepared is given up.
+        if (codex && agentPrincipal is not null && environment[Launchers.TokenVariable] is null)
+        {
+            GiveUp(failed: false);
+            return Refused("a Codex worker credential could not be issued", CredentialCode);
+        }
         log($"launch {Short(key)}: headless {plan.Launcher.Label}{(codex && request.Plan == true ? " (plan mode)" : "")} in {plan.Where}");
         LaunchResult result;
         try
