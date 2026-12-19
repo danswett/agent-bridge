@@ -80,7 +80,9 @@ public sealed partial class LaunchViewModel : Observable
     readonly Dictionary<string, Picks> picked = new(StringComparer.Ordinal);
     // Whether the page is on screen: its choices are fetched only then.
     bool shown;
-    sealed record Picks(Choice? Resume, Choice? Agent, Choice? Workspace, Choice? Profile, Choice? Model, Choice? Effort, Choice? Context, Choice? Permissions, bool PermissionsSet, string Scope);
+    // With what is still being checked and the notes shown (LaunchViewModel.Memory), so coming back changes neither.
+    sealed record Picks(Choice? Resume, Choice? Agent, Choice? Workspace, Choice? Profile, Choice? Model, Choice? Effort, Choice? Context, Choice? Permissions, bool PermissionsSet, string Scope,
+        Dictionary<string, Choice> Seeded, Dictionary<string, string> Gone);
     string prompt = "";
     string coordinatorRole = "";
     string fleetName = "";
@@ -424,7 +426,8 @@ public sealed partial class LaunchViewModel : Observable
         // Saved even after a failed reload, when the picks are still in place though not shown.
         if (machine is { } was && new[] { resume, agent, workspace, profile, model, effort, context, permissions }.Any(c => c is not null))
         {
-            picked[was.Key] = new Picks(resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope);
+            picked[was.Key] = new Picks(resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope,
+                new(seeded, StringComparer.Ordinal), new(gone, StringComparer.Ordinal));
         }
         machine = next;
         // B2 (#7697): what this machine answered last is drawn at once, never a blank form; RefreshAsync says whether to ask again.
@@ -446,6 +449,8 @@ public sealed partial class LaunchViewModel : Observable
         {
             seeded.Clear();
             gone.Clear();
+            foreach (var (k, v) in p.Seeded) { seeded[k] = v; }
+            foreach (var (k, v) in p.Gone) { gone[k] = v; }
             fresh = false;
             (resume, agent, workspace, profile, model, effort, context, permissions, permissionsSet, scope) =
                 (p.Resume, p.Agent, p.Workspace, p.Profile, p.Model, p.Effort, p.Context, p.Permissions, p.PermissionsSet, p.Scope);
@@ -695,9 +700,10 @@ public sealed partial class LaunchViewModel : Observable
                 (Models, model, ShowModel) = Axis(a?.Models, a?.Defaults?.Model, m0);
                 (Efforts, effort, effortOffered) = Axis(a?.Efforts, a?.Defaults?.Effort, e0);
                 (Contexts, context, contextOffered) = Axis(a?.Contexts, a?.Defaults?.Context, c0);
-                Checked(nameof(Model), model, ShowModel);
-                Checked(nameof(Effort), effort, effortOffered);
-                Checked(nameof(Context), context, contextOffered);
+                // Checked even when the agent stops offering the whole axis: its note says why the value isn't sent.
+                Checked(nameof(Model), model);
+                Checked(nameof(Effort), effort);
+                Checked(nameof(Context), context);
                 // Allow all unless Ask was picked (rule 4): the host's default no longer decides.
                 if (!permissionsSet || permissions is null)
                 {
