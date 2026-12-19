@@ -121,6 +121,61 @@ public sealed class KeeperChannelsTests
             $"[keeper-turn] launch {request:D} turn acp-turn-3 opened 18:00:00Z, 0 held (0 urgent)"], log);
     }
 
+    // #8458 (c): the fleet row asks for a session's turn on every publish; with no turn open on any keeper, the launch is not looked up.
+    [Fact]
+    public void With_no_turn_open_the_launch_is_not_looked_up()
+    {
+        var looked = 0;
+        var channels = new KeeperChannels(s => { looked++; return s == Session ? request : null; });
+        Assert.Null(channels.TurnOf(Session, DateTimeOffset.UtcNow));
+        Assert.Equal(0, looked);
+    }
+
+    // Fable's read of #8463 (P1): the fleet row reads an open turn from memory alone, never the store, even while turns are open. A turn's
+    // session is resolved once, when its keeper first reports it open, and forgotten when the turn ends or the connection closes.
+    [Fact]
+    public void The_rows_turn_reading_never_looks_up_the_store()
+    {
+        var looked = 0;
+        var resolved = 0;
+        var channels = new KeeperChannels(s => { looked++; return s == Session ? request : null; }, r => { resolved++; return r == request ? Session : null; });
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:01:00Z");
+        Assert.Null(channels.OpenTurnSince(Session, now));
+
+        channels.Report(keeper, Turn(request, "acp-turn-1"), now);
+        channels.Report(keeper, Turn(request, "acp-turn-1", held: 1), now);
+        for (var i = 0; i < 100; i++) { Assert.Null(channels.OpenTurnSince("0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d", now)); }
+        Assert.Equal(DateTimeOffset.Parse("2026-12-16T18:00:00Z"), channels.OpenTurnSince(Session, now));
+        Assert.Null(channels.OpenTurnSince(Session, now + KeeperTurnReport.Stale));
+        Assert.Equal((0, 1), (looked, resolved));
+
+        channels.Report(keeper, Turn(request, null), now);
+        Assert.Null(channels.OpenTurnSince(Session, now));
+        channels.Report(keeper, Turn(request, "acp-turn-2"), now);
+        Assert.NotNull(channels.OpenTurnSince(Session, now));
+        keeper.Closing.SetResult();
+        Assert.Null(channels.OpenTurnSince(Session, now));
+        Assert.Equal((0, 2), (looked, resolved));
+    }
+
+    // A session the store cannot name yet (or a store fault) is retried on the keeper's next report, and the report itself is still taken.
+    [Fact]
+    public void A_turn_whose_session_cannot_be_resolved_yet_is_resolved_on_a_later_report()
+    {
+        var fail = true;
+        var channels = new KeeperChannels(_ => null, r => fail ? throw new InvalidOperationException("store") : Session);
+        var keeper = new Chan();
+        channels.Registered(request, keeper);
+        var now = DateTimeOffset.Parse("2026-12-16T18:01:00Z");
+        Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1"), now)));
+        Assert.Null(channels.OpenTurnSince(Session, now));
+        fail = false;
+        channels.Report(keeper, Turn(request, "acp-turn-1"), now);
+        Assert.NotNull(channels.OpenTurnSince(Session, now));
+    }
+
     // A connection that broke between the open check and the send is the same as none: the stop then terminates the keeper.
     [Fact]
     public async Task A_send_on_a_broken_connection_is_answered_false()

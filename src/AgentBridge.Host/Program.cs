@@ -693,15 +693,17 @@ async Task<int> ServeAsync(HostHandover handover)
     {
         _ = push?.NotifyMachine("", machine.Name, $"The record of answers already typed could not be read and was kept as {Path.GetFileName(aside)}; a new one was started. Questions asked before now can be answered only at the machine.", silent: false);
     }
-    // A headless session an app update suspended and its keeper could not resume (its keeper and session are gone, so no row can show it):
+    // A headless session the host suspended (an app update or a stuck turn) and its keeper could not resume (its keeper and session are gone, so no row can show it):
     // the account's devices are told, in the host's words only; the log has its [keeper-resume-failed] line.
     var unresumed = 0;
     headless.ResumeFailed = (_, _) =>
     {
         var count = Interlocked.Increment(ref unresumed);
-        _ = push?.NotifyMachine("", machine.Name, count == 1 ? "A Copilot session could not be resumed after the app update. Resume it from Launch."
-            : $"{count} Copilot sessions could not be resumed after the app update. Resume them from Launch.", silent: false);
+        _ = push?.NotifyMachine("", machine.Name, count == 1 ? "A Copilot session could not be resumed. Resume it from Launch."
+            : $"{count} Copilot sessions could not be resumed. Resume them from Launch.", silent: false);
     };
+    // A stuck turn's recovery not going as it should (Eng R5): the host's own words for the cause; never words from the session.
+    headless.StuckNotice = (session, why) => _ = push?.NotifyMachine("", machine.Name, $"A Copilot session's turn never ended, and {why}. The host keeps trying.", silent: false);
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
         () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
         (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token);
@@ -978,6 +980,8 @@ async Task<int> ServeAsync(HostHandover handover)
         var (band, state) = AgentBridge.Host.Core.Load.LoadBand.Of(record);
         return new(band, state, state == "unavailable" ? null : record.SampledAt, now);
     }
+    // Keeper-turn-never-ends (b): a stuck session suspended for its recovery keeps the row's attention until it runs again.
+    var stuckRecoveries = new KeeperTurnWatch.Recoveries();
     var fleetPublication = new AgentBridge.Host.Fleet.FleetPublication(source, machine.Id, share: settings.FleetShare,
         name: fleetNames.Get, log: Log, sign: fleetTrust.Sign, sessionRole: launcher.SessionRoleOf, launchOffers: launcher.RegistryLaunchOffers, displayRole: launcher.DisplayRoleOf, replaces: launcher.ReplacesOf,
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
@@ -1002,7 +1006,9 @@ async Task<int> ServeAsync(HostHandover handover)
         activations: new AgentBridge.Host.Fleet.FleetActivations(identity.Folder, hostMeter.Time.For("FleetActivations"), Log),
         errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, hostMeter.Time.For("DurableSessionErrors"), Log),
         // Roster cut 7b (#6122): a Copilot execution's CLI version, used only with rosterExecutionIdentityV1 (off today).
-        cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of);
+        cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of,
+        // Keeper-turn-never-ends (b): a keeper's turn open over an idle runtime raises the row's attention, by KeeperTurnWatch's own test.
+        keeperStuck: s => stuckRecoveries.Holds(s) || KeeperTurnWatch.Stuck(s, () => headless.Channels.OpenTurnSince(s.Id, DateTimeOffset.UtcNow), DateTimeOffset.UtcNow));
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetPublication.Published = rosterStats.Published;
     fleetNames.Committed += fleetPublication.MetadataCommitted;
@@ -1468,6 +1474,33 @@ async Task<int> ServeAsync(HostHandover handover)
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+    // Keeper-turn-never-ends, host side: a keeper whose turn stays open over an idle runtime is ended and its session resumed by a new keeper.
+    if (local is not null)
+    {
+        var stuckTurns = new KeeperTurnWatch(() => source.Snapshot(),
+            (session, now) => headless.Channels.TurnOf(session, now) is { } open ? (headless.KeeperOf(session) ?? "", open.Turn.Turn, open.Turn.Since) : null,
+            async (session, turn, ct) =>
+            {
+                string? cause = null;
+                return await headless.SuspendStuckAsync(session, turn, ct,
+                    since => source.TurnReading(session) is { } r && KeeperTurnWatch.Stuck(r.Session, since, DateTimeOffset.UtcNow, KeeperTurnWatch.After)
+                        && KeeperTurnWatch.Current(r.Consumed, r.Transcript),
+                    why => cause = why) is { } suspended
+                    ? await Resumed(session, KeeperTurnWatch.ResumeWithBackoffAsync(session, (retry, c) => launcher.ResumeStuckAsync(suspended, retry, c), KeeperTurnWatch.Backoff, Log, ct,
+                        why => _ = push?.NotifyMachine("", machine.Name, "A Copilot session whose turn never ended has not resumed yet. The host keeps trying every 15 minutes.", silent: false)))
+                    : cause is not null ? HeadlessStart.RetryPrefix + cause
+                    : "its keeper no longer reports that turn, its runtime is no longer seen stuck, or it could not be suspended";
+            },
+            log: Log);
+        async Task<string?> Resumed(string session, Task<string?> resume)
+        {
+            stuckRecoveries.Suspended(session, DateTimeOffset.UtcNow);
+            var failed = await resume;
+            if (failed is null) { stuckRecoveries.Resumed(session); }
+            return failed;
+        }
+        _ = stuckTurns.RunAsync(TimeSpan.FromMinutes(1), stop.Token);
+    }
     suspendKeepers = async () =>
     {
         if (await headless.SuspendForUpdateAsync() is not { } suspension) { return null; }

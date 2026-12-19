@@ -15,6 +15,13 @@ internal sealed class SessionTracker
     readonly TimeProvider _time;
     readonly string? _hostId;
     (long? Bytes, string? Unavailable)? _transcriptSize;
+    // Q8's read of #8458 (P1-1): how far this tracker's last pass parsed the transcript, set only when that read succeeded and covered the
+    // whole file; null otherwise. A stat taken before a failed read is not a reading (KeeperTurnWatch.Current).
+    // Nor is one since the transcript was read anew (emptied or replaced: Q8 at dfb20a52) until its own events date the status (_undated).
+    // A new read epoch marks that reset even when the read then fails (Q17 at f04588e9), so a later unchanged pass stays undated.
+    internal long? TranscriptConsumed { get => _undated ? null : field; private set; }
+    bool _undated;
+    Guid _epoch;
     TranscriptObservation? _transcriptObservation;
     readonly SessionState _state = new();
     readonly TranscriptParser _parser;
@@ -154,6 +161,7 @@ internal sealed class SessionTracker
     {
         TranscriptRead = false;
         TranscriptComplete = false;
+        TranscriptConsumed = null;
         // What Build reads: the parsed transcript, its nested agents, discovery's view and the
         // workspace, and for a working session the clock and its delegates' transcripts. Every pass
         // rebuilt and re-serialised every session, changed or not: about 35 MB/min of the host's
@@ -190,6 +198,9 @@ internal sealed class SessionTracker
             _receiptSink?.Finish(outcome);
             TranscriptRead = outcome is not (TailOutcome.Missing or TailOutcome.Unreadable);
             TranscriptComplete = _tail.Complete;
+            TranscriptConsumed = TranscriptRead && TranscriptComplete ? _tail.Offset : null;
+            _undated |= _tail.Epoch != _epoch;
+            _epoch = _tail.Epoch;
             changed |= outcome is TailOutcome.Appended or TailOutcome.Restarted or TailOutcome.Unreadable;
             // A nested Claude delegate's start and parent are written only beside the session's
             // transcript; one can exist only once a delegate of the session's does.
@@ -458,6 +469,7 @@ internal sealed class SessionTracker
         }
         _lastStatus = effective;
         _lastSince = since;
+        if (_state.EffectiveSince >= since) { _undated = false; }
 
         var ws = _workspace;
         var title = d.Agent switch

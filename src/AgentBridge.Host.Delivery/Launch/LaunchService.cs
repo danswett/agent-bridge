@@ -1378,6 +1378,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: resuming suspended sessions stopped: {e.GetType().Name}"); }
     }
 
+    // Keeper-turn-never-ends, host side (KeeperTurnWatch): one launch suspended for a turn that never ended is resumed as after an update.
+    // Null once the keeper loaded the session; otherwise why not, and the launch was given up, or (retry) kept suspended: HeadlessStart.RetryPrefix.
+    public Task<string?> ResumeStuckAsync(HeadlessSuspended s, bool retry, CancellationToken ct) =>
+        options.Headless is { } headless ? ResumeOneAsync(headless, s, "after its turn never ended", ct, retry: retry) : Task.FromResult<string?>("headless-unavailable");
+
     // The HA reply address a launched agent is given, when that path is on.
     Uri? ReplyUrl() => options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null;
 
@@ -1393,10 +1398,17 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // runtime that resumed it since is left alone and the launch given up rather than loaded beside it. The keeper's own spawn and ACP
     // initialize still come after it.
     const string HeldPrefix = "held: ";
-    async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
+    async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null,
+        bool retry = false)
     {
         var account = await CheckAccount(s.Key, ct);
-        if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
+        if (account.Refusal is { } refused)
+        {
+            // A stuck turn's resume is tried again (an account out of interactions or a token not yet set comes back); never a give-up (Eng R5).
+            if (retry) { log($"launch {Short(s.Key)}: not resumed yet, {refused}"); return HeadlessStart.RetryPrefix + refused; }
+            headless.GiveUpResume(s.Key, s.Session, refused);
+            return refused;
+        }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
@@ -1412,7 +1424,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var start = new HeadlessStart(new() { Request = s.Key.ToString("D") }, s.Key, "", s.Directory, "", s.Model, s.AllowAll, environment)
         {
             Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
-            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth,
+            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth, Retry = retry,
         };
         if (held?.Invoke() is { } holder)
         {

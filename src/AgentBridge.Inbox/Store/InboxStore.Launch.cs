@@ -166,6 +166,18 @@ public sealed partial class InboxStore
         return true;
     });
 
+    // A stuck turn's suspension undone because its keeper could not be asked to end (Eng R5): registered again to the same keeper at the nonce
+    // it was registered with, so it goes on as before. False when the row is no longer that session's suspension (a resume, a give-up).
+    public bool Unsuspend(Guid requestId, string keeper, Guid nonce) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Launch(requestId) is not { Suspended: true, Session: { } session }) { return false; }
+        if (Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", requestId, $"{keeper} {session}", nonce,
+            $"{LaunchRow.SuspendedMark} {session}") != 1) { return false; }
+        Commit();
+        return true;
+    });
+
     // An app update's stop: every given keeper still registered to its named session is suspended in one transaction, or none is. Busy: the
     // first of those sessions with a turn in flight (a live dispatch claim, or an operation admitted to its runtime and not yet processed);
     // the update then waits. Once suspended no claim is made for the session (Transition), so no turn starts before its keeper ends.
@@ -224,6 +236,19 @@ public sealed partial class InboxStore
         if (Exec($"UPDATE launches SET nonce = $1 WHERE request = $0 AND keeper LIKE '{LaunchRow.SuspendedMark} %'", requestId, fresh) != 1) { return false; }
         Commit();
         lock (resumes) { resumes.Add((requestId, fresh)); }
+        return true;
+    });
+
+    // Q8's read of #8458 (P1-2): a retryable resume whose keeper registered at that resume's nonce and then never loaded the session (its
+    // keeper.session not committed: the caller's give-up claim won) is suspended again at a fresh nonce, so the next try can resume it and that
+    // keeper can never register or name it again. From that nonce only, while registered; false when another state won.
+    public bool Resuspend(Guid requestId, Guid nonce, Guid fresh) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Launch(requestId) is not { Registered: true, Keeper: { } keeper, Session: { } session } row || row.Nonce != nonce) { return false; }
+        if (Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND nonce = $3 AND keeper = $4", requestId,
+            $"{LaunchRow.SuspendedMark} {session}", fresh, nonce, $"{keeper} {session}") != 1) { return false; }
+        Commit();
         return true;
     });
 

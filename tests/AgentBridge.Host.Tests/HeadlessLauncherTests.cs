@@ -501,6 +501,89 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
     }
 
+    // A stuck turn's resume (Retry) whose keeper ends is not given up: the launch stays suspended with its spawn settings, for the watch's next
+    // try, its nonce turned over so that keeper never registers; no error is raised. A try that is not retryable then gives it up.
+    [Fact]
+    public async Task A_retryable_resume_whose_keeper_ends_stays_suspended_for_another_try()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var lines = new List<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add, alive: _ => false)
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+
+        var why = await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
+        Assert.Equal(HeadlessStart.RetryPrefix + "its keeper ended without loading the session", why);
+        Assert.Empty(failed);
+        Assert.Equal((true, false), (Store()!.Launch(key)!.Suspended, Store()!.Launch(key)!.ResumeFailed));
+        Assert.DoesNotContain(lines, l => l.StartsWith(AgentBridge.Inbox.Keeper.KeeperServe.ResumeFailedCode, StringComparison.Ordinal));
+        Assert.Equal(key, Assert.Single(headless.Suspended()).Key);
+
+        Assert.Equal("its keeper ended without loading the session", await headless.ResumeAsync(Start(key), session, CancellationToken.None));
+        Assert.Equal(session, Assert.Single(failed));
+        Assert.True(Store()!.Launch(key)!.ResumeFailed);
+    }
+
+    // Q8's read of #8458 (P1-2): a real keeper registers before its ACP load, so a load that fails after it leaves the row registered at the
+    // resume's nonce. A retryable resume keeps it suspended all the same (turned over: that keeper is refused stale-nonce), its spawn settings
+    // kept and nothing given up, so the next try resumes it. A competing state (another nonce) is never overwritten.
+    [Fact]
+    public async Task A_retryable_resume_whose_keeper_registers_then_fails_to_load_stays_suspended_for_another_try()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var registered = false;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: _ => !Volatile.Read(ref registered))
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+
+        var resuming = headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.True(Store()!.Launch(key)!.Registered);
+        Volatile.Write(ref registered, true);
+
+        Assert.Equal(HeadlessStart.RetryPrefix + "its keeper ended without loading the session", await resuming);
+        Assert.Empty(failed);
+        var row = Store()!.Launch(key)!;
+        Assert.Equal((true, false), (row.Suspended, row.ResumeFailed));
+        Assert.NotEqual(nonce, row.Nonce);
+        Assert.Equal(key, Assert.Single(headless.Suspended()).Key);
+        Assert.Equal("stale-nonce", Store()!.Register(key, nonce, Keeper.Identity));
+        Assert.False(Store()!.Resuspend(key, nonce, Guid.NewGuid()));
+
+        Volatile.Write(ref registered, false);
+        var again = headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None);
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await again);
+        Assert.Equal((true, false), (Store()!.Launch(key)!.Registered, Store()!.Launch(key)!.Suspended));
+        Assert.Empty(failed);
+    }
+
+    // Eng R5 (18:53): a retryable resume refused before any keeper is spawned (no store open, its launch already starting) is never a
+    // remembered give-up either: the row stays suspended as it was, for the watch's next try.
+    [Fact]
+    public async Task A_retryable_resume_refused_before_its_keeper_starts_stays_suspended()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, () => null, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: _ => false));
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+
+        Assert.Equal(HeadlessStart.RetryPrefix + "no inbox store is open", await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None));
+        Assert.Empty(failed);
+        Assert.Equal((true, false), (Store()!.Launch(key)!.Suspended, Store()!.Launch(key)!.ResumeFailed));
+    }
+
     // An app update suspends the keepers connected now and asks each to end; a launch whose keeper is not connected stays as it is (it is not
     // resumed after the update, and the app waits for it). A keeper the end does not reach stays suspended and the stop is refused.
     [Fact]
@@ -533,6 +616,158 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(closed.Sent);
         Assert.Equal((true, true), (Store()!.Launch(connected)!.Suspended, Store()!.Launch(gone)!.Registered));
         Assert.Equal(new[] { connected, broken }.Order(), headless.Suspended().Select(s => s.Key).Order());
+    }
+
+    // Keeper-turn-never-ends, host side: a session whose keeper still reports the stuck turn is suspended alone, its keeper asked to end,
+    // and its spawn settings handed back for a resume. A turn that is not the one reported (it ended, or a later one) changes nothing.
+    [Fact]
+    public async Task A_stuck_turn_suspends_only_its_own_launch_and_asks_its_keeper_to_end()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open(alive: _ => false);
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel);
+        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
+
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-6", CancellationToken.None));
+        Assert.Null(await headless.SuspendStuckAsync(Guid.NewGuid().ToString("D"), "acp-turn-7", CancellationToken.None));
+        Assert.True(Store()!.Launch(key)!.Registered);
+        Assert.Empty(channel.Sent);
+
+        var suspended = await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None);
+        Assert.Equal(new HeadlessSuspended(key, session, @"C:\work", "gpt-6.1-sol", true, 0), suspended);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.Equal(["keeper.end"], channel.Sent);
+    }
+
+    // Eng R5 (18:53): a stuck turn whose end does not reach its keeper is not left suspended. The suspension is cleared (the same keeper
+    // registered at its own nonce again), the real cause is said, and failed tells the watch to try again; nothing is closed. A launch
+    // whose spawn settings were not kept is never suspended at all.
+    [Fact]
+    public async Task A_stuck_turn_whose_end_fails_is_registered_again_and_said()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open(alive: _ => false);
+        var notices = new List<(string, string)>();
+        headless.StuckNotice = (s, why) => notices.Add((s, why));
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var nonce = Store()!.Launch(key)!.Nonce;
+        var channel = new KeeperChannelsTests.Chan { Fails = new IOException("pipe") };
+        headless.Channels.Registered(key, channel);
+        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
+
+        var failed = new List<string>();
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, failed: failed.Add));
+        var row = Store()!.Launch(key)!;
+        Assert.Equal((true, false, Keeper.Identity, nonce), (row.Registered, row.Suspended, row.Keeper, row.Nonce));
+        Assert.Equal(["its keeper could not be reached to end it"], failed);
+        Assert.Equal([(session, "its keeper could not be reached to end it")], notices);
+
+        channel.Fails = null;
+        File.Delete(Path.Combine(root, "launches", key.ToString("N") + ".json"));
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, failed: failed.Add));
+        Assert.Equal((true, false), (Store()!.Launch(key)!.Registered, Store()!.Launch(key)!.ResumeFailed));
+        Assert.Empty(channel.Sent);
+        Assert.Equal("its spawn settings were not kept", failed[^1]);
+    }
+
+    // A keeper asked to end for a stuck turn is never ended by its pid, however long it takes: a hard end would leave what it held behind
+    // the turn keeper:submitting, never sent again. Past StuckExit it is only reported; the resume waits for it to exit.
+    [Fact]
+    public async Task A_keeper_slow_to_exit_after_its_stuck_turn_is_waited_for_and_never_ended_by_its_pid()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var terminated = new System.Collections.Concurrent.ConcurrentQueue<KeeperProcess>();
+        var lines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Enqueue, alive: _ => Volatile.Read(ref running),
+            terminate: k => { terminated.Enqueue(k); return true; })
+        { CommitWait = TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10), StuckExit = TimeSpan.FromMilliseconds(50) });
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel);
+        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
+
+        var notices = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        headless.StuckNotice = (_, why) => notices.Enqueue(why);
+        var suspending = headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => lines.Any(l => l.Contains("has not exited")), TimeSpan.FromSeconds(10)));
+        await Task.Delay(100);
+        Assert.False(suspending.IsCompleted);
+        Assert.Empty(terminated);
+        Assert.Equal(["its keeper has not exited after being asked to end it"], notices);
+
+        Volatile.Write(ref running, false);
+        Assert.NotNull(await suspending.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Empty(terminated);
+    }
+
+    // A stuck turn is re-read at action time and left alone unless still stuck; once ended, what its runtime ingested keeps its state, never
+    // sent again (settling it, so it no longer holds an update, follows in its own PR: Fable, Dec 18).
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_stuck_turn_the_host_ended_leaves_what_it_ingested_as_it_was(bool idle)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var lines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var running = true;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Enqueue, alive: _ => Volatile.Read(ref running))
+        { CommitWait = TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        Volatile.Write(ref running, false); // its keeper exits once asked to end
+        var bytes = System.Text.Encoding.UTF8.GetBytes("mail the stuck turn took");
+        var envelope = AgentBridge.Inbox.Contract.Envelope.Create(new(1, Guid.NewGuid(), "acct",
+            new(session, AgentBridge.Inbox.Contract.AddressMode.Exact, null), Guid.NewGuid(), 1, 1, AgentBridge.Inbox.Contract.Verb.Append,
+            AgentBridge.Inbox.Contract.MessageClass.Normal, AgentBridge.Inbox.Contract.Schedule.NextTurn, null, null, null, "text/plain", bytes.Length,
+            Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "c", null, null),
+            new(AgentBridge.Inbox.Contract.OriginKind.Agent, "local", "peer"));
+        var op = envelope.Fields.OperationId;
+        Assert.Equal(AgentBridge.Inbox.Contract.ReceiptState.Queued, Store()!.Admit(envelope).Receipt!.State);
+        var o = Store()!.Outcome(op)!.Value;
+        Assert.Null(Store()!.Transition(op, o.Revision, o.Receipt.Move(AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested)));
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel);
+        var began = DateTimeOffset.UtcNow.AddHours(-1);
+        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", began.ToString("O")), DateTimeOffset.UtcNow);
+
+        // Fable's read: the host's reading is taken again, given when the turn began, before anything changes; no longer stuck, nothing does.
+        var given = new List<DateTimeOffset>();
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, since => { given.Add(since); return false; }));
+        Assert.Equal([began], given);
+        Assert.Equal(new(AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested, false, null), Store()!.Outcome(op)!.Value.Receipt);
+        Assert.False(Store()!.Launch(key)!.Suspended);
+
+        Assert.NotNull(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, idle ? _ => true : null));
+        // Fable (Dec 18): settling what the stuck turn's runtime ingested follows in its own PR; until then it keeps its state and is never sent again.
+        Assert.Equal(new(AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested, false, null), Store()!.Outcome(op)!.Value.Receipt);
+
+        Volatile.Write(ref running, true);
+        var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await resuming);
+        Assert.Equal(new(AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested, false, null), Store()!.Outcome(op)!.Value.Receipt);
     }
 
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
