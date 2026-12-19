@@ -1237,7 +1237,8 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task A_stopped_lane_handoff_is_not_offered_again_once_the_transcript_moved(bool afterPress)
+    [InlineData(false, true)]
+    public async Task A_stopped_lane_handoff_is_not_offered_again_once_the_transcript_moved(bool afterPress, bool whileAttaching = false)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
@@ -1249,7 +1250,9 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = ClaudeIdle(); if (afterPress) { Fixture.Append(claude, ClaudePrompt(frame[..20])); } return; }
             typed += Typed(plan);
             console.Rows = ClaudeIdle(typed[..^10]);
-            if (!afterPress) { Fixture.Append(claude, ClaudePrompt("something else")); }
+            // #8624: the transcript moves while the take-back press's worker attaches, after its Proceed and before its keys.
+            if (whileAttaching) { console.Attached = () => { console.Attached = null; Fixture.Append(claude, ClaudePrompt("something else")); }; }
+            else if (!afterPress) { Fixture.Append(claude, ClaudePrompt("something else")); }
         };
         var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
             RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
