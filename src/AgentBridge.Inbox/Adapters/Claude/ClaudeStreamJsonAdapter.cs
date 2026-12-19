@@ -62,6 +62,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
         // two doors compare, since a steer envelope and an append envelope for one message never share a fingerprint.
         public string? Into { get; init; }
         public required string Digest { get; init; }
+        public bool Urgent { get; init; }
     }
     readonly Lock gate = new();
     readonly Dictionary<Guid, Op> ops = [];
@@ -107,6 +108,17 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
     long cursor;
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public string SessionId => sessionId;
+    DateTimeOffset since; // when the open turn's first message started
+    public Func<DateTimeOffset> Clock { get; init; } = () => DateTimeOffset.UtcNow;
+    // R3 (F2): the open turn, as CopilotAcpAdapter's Running and TurnReport, so the keeper watches it (KeeperWatch) and reports it to its
+    // host (KeeperTurnReport), which is what lets turn.cancel reach it (CancelAsync, fenced on this epoch and this turn id). Since: when
+    // the message that opened it started. Held: our sends not yet started, written or not: the runtime queues each "later" and starts it
+    // only after this turn, so they wait on it as Copilot's held prompts do; a steer is meant for this turn and is not counted. Null
+    // between turns and once the adapter is down (no turn of it can then be watched or cancelled).
+    public (string Turn, DateTimeOffset Since, int Held)? Running { get { lock (gate) { return open is { } o && down is null ? (o.Uuid, since, Waiting().Count()) : null; } } }
+    public AgentBridge.Inbox.Keeper.KeeperTurn? TurnReport { get { lock (gate) { return open is { } o && down is null
+        ? new(o.Uuid, since, Waiting().Count(), Waiting().Count(w => w.Urgent), RuntimeEpoch) : null; } } }
+    IEnumerable<Op> Waiting() => ops.Values.Where(o => !o.Now.Settled && o.Now.Turn is null && o.Into is null);
     // The handshake must be answered within this, or negotiation fails with a TimeoutException (as CopilotAcpAdapter). Null: no bound.
     // The handshake is the initialize request answered with success and nothing more: the capability the receipts depend on
     // (msg_lifecycle_v1) is not in that answer. The runtime declares it on system/init, written only once a turn starts (OnTurnInit).
@@ -186,7 +198,8 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
             if (steer && (string.IsNullOrEmpty(f.ExpectedTurnId) || open?.Uuid != f.ExpectedTurnId)) { return Stale; }
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
-            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload) { Into = steer ? f.ExpectedTurnId : null, Digest = f.PayloadDigest });
+            held.Add(ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, f.Payload)
+                { Into = steer ? f.ExpectedTurnId : null, Digest = f.PayloadDigest, Urgent = f.Class == MessageClass.Urgent });
         }
         if (ct.CanBeCanceled) { ct.Register(() => Withdraw(op, "withdrawn-before-write")); }
         _ = PumpAsync();
@@ -464,7 +477,7 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                 if (op.Now.State >= RuntimeIngested) { return; }
                 // With no turn open this message opens one; otherwise it was read into the open turn and shares its id.
                 var opens = open is null;
-                if (opens) { turnEnd = new(TaskCreationOptions.RunContinuationsAsynchronously); }
+                if (opens) { (turnEnd, since) = (new(TaskCreationOptions.RunContinuationsAsynchronously), Clock()); }
                 op.Now = op.Now with { State = RuntimeIngested, Reconciling = false, Turn = (open ??= op).Uuid };
                 if (opens) { Emit("turn-start", op, null); }
                 Emit("ingested", op, RuntimeIngested);
