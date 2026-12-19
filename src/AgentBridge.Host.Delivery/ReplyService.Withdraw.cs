@@ -13,6 +13,9 @@ public sealed partial class ReplyService
     // How many stopped handoffs in a row may each be offered again per session before the send stays unconfirmed.
     internal const int MaxWithdrawals = 2;
     const int WithdrawRounds = 16;
+    // P1: the box read empty before the host pressed anything, so its words may have been sent (a person's Enter, or the
+    // agent taking the prompt): nothing was taken out, so the send is never offered again.
+    internal const string EmptiedUnpressed = "emptied-unpressed";
     // Sessions whose box may still hold words of a stopped handoff that could not be taken out, with the process they
     // were typed into: every later send to that process is refused as occupied until its box reads empty.
     readonly ConcurrentDictionary<string, (int Pid, string Words)> fragments = new(StringComparer.Ordinal);
@@ -25,28 +28,32 @@ public sealed partial class ReplyService
 
     // Takes the typed start of `owned` back out of the box with end-of-line then clear-to-start, read back before
     // every press and after it, under the fence and screen checks the handoff was typed under, until the box reads
-    // empty. Null when it does; "foreign-draft" when the box holds anything that is not the start of these words;
-    // "composer-unverified" when it cannot be shown either way.
+    // empty. Null when it does after a press of its own; EmptiedUnpressed when it was empty before any; "foreign-draft" when
+    // the box holds anything that is not the start of these words; "composer-unverified" when it cannot be shown either way.
+    // Codex is never pressed: it ignores control characters sent as characters (only real key events edit its box), so its
+    // words are left marked instead.
     async Task<string?> WithdrawAsync(AgentKind agent, int pid, string owned, Func<string?> fence, bool requireIdle, IReadOnlyList<ScreenRow> was)
     {
+        var pressed = false;
         for (var round = 0; round < WithdrawRounds; round++)
         {
             ConsoleScreen screen;
             try { screen = await injector.ReadScreenAsync(pid); }
             catch (Exception e) { log($"could not read the screen to take back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
             if (screen.Rows is not { } rows || Find(agent, rows, rows.Count, owned, screen.Cursor) is not { } box) { return "composer-unverified"; }
-            if (box.Empty) { return null; }
+            if (box.Empty) { return pressed ? null : EmptiedUnpressed; }
             if (!box.Holds(owned) && !box.Begins(owned)) { return "foreign-draft"; }
             // Codex draws no rules round its box, so one that moved may have taken in rows above it: it is left alone.
             if (agent == AgentKind.Codex && was.Count > 0 && box.Rows[0].Row != was[0].Row) { return "composer-unverified"; }
-            if (fence() is not null) { return "composer-unverified"; }
+            if (agent == AgentKind.Codex || fence() is not null) { return "composer-unverified"; }
             var pinned = box.ForHandoff(agent, rows, requireIdle);
             if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor))) { return "composer-unverified"; }
-            var plan = new KeyPlan([new KeySend("\u0005\u0015", false, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = fence };
+            var plan = new KeyPlan([new KeySend("\u0005\u0015", false, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = fence, Final = fence };
             InjectionResult result;
             try { result = await ResumeKeysAsync(pid, plan); }
             catch (Exception e) { log($"the injector failed taking back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
             if (result.Status != InjectionStatus.Typed) { return "composer-unverified"; }
+            pressed = true;
             await Task.Delay(options.PollInterval, options.Time);
         }
         return "composer-unverified";
@@ -69,7 +76,15 @@ public sealed partial class ReplyService
                 try
                 {
                     if (gate.HasUncertainWorker) { return "composer-unverified"; }
-                    if (await WithdrawAsync(session.Agent, pid, owned, fence, requireIdle, was) is { } left) { return left; }
+                    var left = await WithdrawAsync(session.Agent, pid, owned, fence, requireIdle, was);
+                    // P1: emptied without a press, its words may have been sent: the lane goes on unconfirmed, nothing offered again.
+                    if (left == EmptiedUnpressed)
+                    {
+                        fragments.TryRemove(session.Id, out _);
+                        log($"a stopped lane handoff {requestId} left {Short(session.Id)}'s box without the host taking it out; not offered again");
+                        return null;
+                    }
+                    if (left is not null) { return left; }
                     cleared = true;
                     fragments.TryRemove(session.Id, out _);
                     log($"took back a stopped lane handoff {requestId} from {Short(session.Id)}");

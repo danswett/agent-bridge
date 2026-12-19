@@ -1018,6 +1018,12 @@ public sealed partial class ReplyService : ISessionReplier
         {
             var left = await WithdrawAsync(agent, pid, words, Fence, requireIdle, was);
             log($"stopped typing a lane handoff into {name} {Short(session.Id)}: check={check}; {(typed is { } count ? $"{count} characters typed" : "typed part way")}; withdraw {left ?? "cleared"}");
+            // P1: the box emptied without a press from the host, so its words may have been sent: never offered again.
+            if (left == EmptiedUnpressed)
+            {
+                fragments.TryRemove(session.Id, out _);
+                return new Attempt(Unconfirmed("the input box no longer proves the reserved text, and it emptied without the host taking anything out, so what was typed may have been sent; it is not offered again"), null, KeysWent: true);
+            }
             if (left is null) { fragments.TryRemove(session.Id, out _); } else { fragments[session.Id] = (pid, words); }
             var stopped = Unconfirmed(left is null
                 ? "the input box no longer proves the reserved text; what was typed was taken back out"
@@ -1141,7 +1147,8 @@ public sealed partial class ReplyService : ISessionReplier
                     try { (shown, check) = await AwaitBoxAsync(agent, pid, after, handoff is not null, requireIdle, box.Rows); }
                     catch (Exception e)
                     {
-                        // Keys have gone: the staged files must stay for the agent.
+                        // Keys have gone: the staged files must stay for the agent; a handoff's words may be in the box, so nothing joins them.
+                        if (handoff is not null) { fragments[session.Id] = (pid, plan.Composed); }
                         return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"could not read the screen of {name} {Short(session.Id)} part way through a reply", e), null, KeysWent: true);
                     }
                     if (shown is null)
@@ -1170,7 +1177,10 @@ public sealed partial class ReplyService : ISessionReplier
                 if (result.Status != InjectionStatus.Typed)
                 {
                     // #8504: a handoff stopped part way takes its own words back out while the typing slot is still held.
-                    if (handoff is not null && (sent || result.Status == InjectionStatus.Interrupted)) { return await StoppedAsync(plan.Composed, $"injector {result.Status}: {result.Detail}", null, box.Rows); }
+                    // P1: once its Enter may have been written, an empty box means the agent took the prompt, so nothing is taken out or offered again.
+                    var entered = send.Enter && (result.SubmitWritten ?? result.EnterWritten) != false;
+                    if (handoff is not null && !entered && (sent || result.Status == InjectionStatus.Interrupted)) { return await StoppedAsync(plan.Composed, $"injector {result.Status}: {result.Detail}", null, box.Rows); }
+                    if (handoff is not null && entered) { fragments[session.Id] = (pid, plan.Composed); }
                     break;
                 }
                 sent = true;
