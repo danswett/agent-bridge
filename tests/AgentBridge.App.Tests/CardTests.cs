@@ -2254,6 +2254,29 @@ public sealed class CardTests : IAsyncLifetime
         Assert.DoesNotContain("Not responding since", card.Details.Select(d => d.Label));
     }
 
+    // #2311: a sweep that leaves every relative time's words as they were redraws nothing; one that
+    // moves them redraws what moved, once.
+    [Fact]
+    public void Relative_time_text_is_redrawn_only_when_it_changes()
+    {
+        var card = new SessionCardViewModel(Make.Session(updated: clock.GetUtcNow()), Context());
+        try
+        {
+            card.RefreshTimes();
+            var raised = new List<string?>();
+            card.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+            clock.Advance(TimeSpan.FromSeconds(5));
+            card.RefreshTimes();
+            Assert.Empty(raised);
+
+            clock.Advance(TimeSpan.FromMinutes(5));
+            card.RefreshTimes();
+            Assert.Contains(nameof(SessionCardViewModel.UpdatedText), raised);
+            Assert.Equal(raised.Distinct().Count(), raised.Count);
+        }
+        finally { card.Detach(); }
+    }
+
     [Theory]
     [InlineData("a", "Synthesizing")]
     [InlineData("b", "Deliberating")]
