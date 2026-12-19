@@ -1,5 +1,4 @@
 using AgentBridge.FeedbackInbox;
-using Azure;
 using Azure.Identity;
 using Azure.Security.KeyVault.Secrets;
 using Azure.Storage.Blobs;
@@ -39,8 +38,7 @@ return await FeedbackInboxRunOnce.RunAsync(settings, new AzureFeedbackBlobReader
             var secret = (await secrets.GetSecretAsync(name, version, ct)).Value;
             return new(secret.Value, secret.Properties.ContentType);
         }
-        catch (RequestFailedException e) when (e.Status == 404) { return null; }
-        catch (RequestFailedException e) { throw new FeedbackInboxTransientException("The feedback recipient key could not be read.", e); }
+        // Key Vault failures (RequestFailedException) are classified by FeedbackInboxRunOnce.
         catch (AuthenticationFailedException e) { throw new FeedbackInboxTransientException("Azure sign-in is unavailable.", e); }
     }, store, Console.Out);
 
