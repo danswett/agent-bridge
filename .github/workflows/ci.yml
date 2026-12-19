@@ -56,6 +56,7 @@ permissions:
 # Main's lanes (AB_CI_MAIN_LANES 2 or 3; docs/design/ci-runners.md, "Main's lanes"): a first-attempt main push then shares one of that many groups, by the last digit
 # of its run number, so GitHub keeps one run going and the newest waiting in each and replaces a superseded waiting run with no runner needed
 # (Dec 17-18: 36 main runs open at once while the coalesce job waited in the hosted queue). One lane isn't offered: Dec 12, above.
+# A lane's run waiting 10 min on a hosted pickup while a later commit waits behind it: main-lane-yield.yml cancels it (AB_CI_LANE_YIELD; "Lane yield").
 # A pull request's re-run (AB_CI_PR_RERUN_WAITS true): only a first attempt cancels what is running in its pull request's group. A re-run joins
 # the same group, so re-running an OLDER head's run used to cancel the newest head's run in progress; it now waits behind it instead, and a
 # later push still cancels it.
