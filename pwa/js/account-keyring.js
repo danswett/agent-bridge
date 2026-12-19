@@ -106,6 +106,7 @@ export class Keyring {
     if (!kept) { return null; }
     if (kept.epoch === m.epoch && kept.epochKey instanceof Uint8Array && kept.epochKey.length === 32
       && base64Url(await keyCommitment(kept.epochKey, { account: this.account, generation: P1.generation, epoch: m.epoch })) === m.commitment) {
+      if (kept.staged) { await this.store.put({ epoch: m.epoch, epochKey: kept.epochKey }); }
       return { epochKey: new Uint8Array(kept.epochKey), epoch: m.epoch };
     }
     await this.store.delete();
@@ -125,17 +126,25 @@ export class Keyring {
   }
 
   async #create() {
-    const epochKey = crypto.getRandomValues(new Uint8Array(32));
-    const epoch = hex(crypto.getRandomValues(new Uint8Array(16)));
+    // A candidate staged by an earlier attempt is reused: that attempt's write may still commit
+    // after this one found no manifest, and a fresh candidate would then replace the only copy of
+    // the committed key. The same key and epoch make the same manifest, so whichever write lands,
+    // the key kept is the one it commits.
+    const staged = await this.store.get();
+    const reuse = staged?.staged === true && typeof staged.epoch === 'string' && /^[0-9a-f]{32}$/.test(staged.epoch)
+      && staged.epochKey instanceof Uint8Array && staged.epochKey.length === 32;
+    const epochKey = reuse ? new Uint8Array(staged.epochKey) : crypto.getRandomValues(new Uint8Array(32));
+    const epoch = reuse ? staged.epoch : hex(crypto.getRandomValues(new Uint8Array(16)));
     const commitment = base64Url(await keyCommitment(epochKey, { account: this.account, generation: P1.generation, epoch }));
     const m = { account: this.account, epoch, commitment, holders: [this.identity.deviceId], pending: [] };
     // Staged before it is published: if the relay commits but the reply is lost, the next pull
     // keeps it because it matches the manifest's commitment, and discards it if another won.
-    await this.store.put({ epoch, epochKey });
+    if (!reuse) { await this.store.put({ epoch, epochKey, staged: true }); }
     const put = await this.records.put('manifest', P1.id, 0, encodeManifest(m));
     // Another device created it first: its key is the account's, so this candidate goes unused.
     if (put.error === 'conflict') { return this.#pull(); }
     if (put.error) { return { state: 'unavailable', reason: put.error }; }
+    await this.store.put({ epoch, epochKey });
     // Its own wrap (§4), so it can recover the key if this browser's storage is cleared.
     m.hash = await manifestHash(m);
     this.#selfWrapped = await this.#wrapTo(m, epochKey, { id: this.identity.deviceId, point: this.identity.key.public }).catch(() => false);

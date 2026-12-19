@@ -121,6 +121,32 @@ test('a creator whose manifest write committed but lost its reply still holds an
   assert.deepEqual((await a.ring.pull()).key.epochKey, again.key.epochKey);
 });
 
+test('a creator whose manifest write commits only after a retry found none reuses its staged key, so the committed one is kept', async () => {
+  const records = relayRecords();
+  const put = records.put;
+  let held = null;
+  records.put = async (kind, id, expected, body) => {
+    // The first manifest write is still on its way when the client gives up on it.
+    if (kind === 'manifest' && !held) { held = () => put(kind, id, expected, body); return { error: 'disconnected', version: 0, body: null }; }
+    return put(kind, id, expected, body);
+  };
+  const a = await device(records);
+  assert.deepEqual(await a.ring.pull(), { state: 'unavailable', reason: 'disconnected' });
+  const putNow = records.put;
+  records.put = async (kind, id, expected, body) => {
+    // The retry finds no manifest; the first write commits just before the retry's.
+    if (kind === 'manifest' && held) { const late = held; held = () => {}; await late(); }
+    return putNow(kind, id, expected, body);
+  };
+  const again = await a.ring.pull();
+  assert.equal(again.state, 'ready');
+  const m = await manifestOf(records);
+  assert.equal(again.key.epoch, m.epoch, 'the key held is the committed one');
+  assert.ok(records.rows.has(`keywrap/${a.deviceId}`), 'and it wraps to itself');
+  await a.store.delete();
+  assert.deepEqual((await a.ring.pull()).key.epochKey, again.key.epochKey);
+});
+
 test('two first pulls sharing one store, whose winning manifest write lost its reply, keep the winning key', async () => {
   const records = relayRecords();
   const put = records.put;
