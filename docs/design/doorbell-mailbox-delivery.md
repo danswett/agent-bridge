@@ -388,7 +388,10 @@ incarnation, that the blob's owner flag matches the journal class under admissio
 `owner` carries it), the account and current delivery authority; the owner flag is checked before
 authority. A changed binding's unread message that no page holds and whose recorded incarnation is known and not newer
 than the reader's is dropped once, under the session lock, as `account-changed` (another account) or
-`target-ended`, logged by id; one bound to a newer or unknown pid or start is held. Revoked bindings stay
+`target-ended`, logged by id; one bound to a newer or unknown pid or start is held. A reliable message (no TTL) bound
+to an older incarnation of the same session and account is instead the newer incarnation's to read, once no page of the
+old binding holds it, so an authenticated resume keeps its unread reliable mail (#6760); a page of such messages is not
+rebuilt after a host restart, so its replay is refused. Revoked bindings stay
 held for now; anything unverifiable is held, logged by id, and not shown. A page counts the held messages
 it examined by closed reason (`unloadable`, `mismatch`, `incarnation`, `authority`) in one host line,
 `[ab:held=<n>|<reason>=<k>...] Unread messages the host could not verify: not shown, still unread.`,

@@ -102,8 +102,9 @@ internal sealed class MailboxReader
         var entries = journal.Mailbox(bound.Id);
         // A changed binding's message no page holds, whose incarnation is known and not newer than the reader's, is dropped once
         // and never shown to the new one: account-changed, else target-ended. An unknown pid or start stays held; nothing to drop writes nothing.
+        // #6760: the same account's reliable message is the newer incarnation's own (Inherits), so a resume never drops it.
         var flight = InFlight(bound.Id);
-        var moved = entries.Where(e => e.State == "mailboxed" && !e.Parts && !Owns(bound, e.Accepted.Mailbox!) && !flight.Contains(e.Id) &&
+        var moved = entries.Where(e => e.State == "mailboxed" && !e.Parts && !Owns(bound, e.Accepted.Mailbox!) && !Inherits(bound, e) && !flight.Contains(e.Id) &&
                 !store.Held(bound.Id, e.Id) && e.Accepted.Mailbox!.Pid is not null && e.Accepted.Mailbox.StartedAt <= bound.Process.StartedAt?.UtcTicks)
             .Select(e => (Entry: e, Reason: e.Accepted.Mailbox!.Account != bound.Account ? "account-changed" : "target-ended")).ToArray();
         if (moved.Length > 0)
@@ -287,7 +288,7 @@ internal sealed class MailboxReader
         // `authorized`: the sender's delivery authority is current, as the lane scheduler fences it; revoked or unverifiable is held.
         var reason = item is null || item.Request != e.Id ? 0
             : journal.SameOffer(item, e.Class) != true || !MailboxStore.OwnerMatches(e.Class, item.Sender) ? 1
-            : !Owns(bound, f) ? 2 : !authorized(item) ? 3 : -1;
+            : !Owns(bound, f) && (!Inherits(bound, e) || Elsewhere(bound, e.Id)) ? 2 : !authorized(item) ? 3 : -1;
         if (item is null || reason >= 0)
         {
             log($"inbox message held: session={bound.Id} seq=m{e.M} id={e.Id:D}");
@@ -334,6 +335,13 @@ internal sealed class MailboxReader
 
     // The journal record's authenticated account, pid and exact start: a message or expiry is only its own binding's.
     static bool Owns(InboxSession b, MailboxFields f) => f.Account == b.Account && f.Pid == b.Process.Id && f.StartedAt == b.Process.StartedAt?.UtcTicks;
+    // #6760: a reliable message bound to a known, not newer incarnation of the same session and account is also a newer
+    // incarnation's to read (the binding proved the session and account); a notice is not, and Durable rebuilds only Owns.
+    static bool Inherits(InboxSession b, MailboxEntry e) => e.Accepted.Mailbox is { } f && f.Account == b.Account && f.Pid is not null &&
+        f.StartedAt <= b.Process.StartedAt?.UtcTicks && MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null;
+    // Held by another binding's unacked page: it stays that binding's until its grace ends.
+    bool Elsewhere(InboxSession b, Guid id) => pages.Any(p => p.Bound.Id == b.Id && p.Bound != b && !p.Committed && p.Ids.Contains(id)) ||
+        held.Any(h => h.Bound.Id == b.Id && h.Bound != b && h.Id == id);
     // Counted per class and complete sender id (clipped only as a label), largest first; reported once, on commit.
     static string Summary(MailboxEntry[] expired)
     {

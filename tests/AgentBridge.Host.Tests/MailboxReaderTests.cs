@@ -491,15 +491,18 @@ public sealed class MailboxReaderTests : IDisposable
     }
 
     [Fact]
-    public void A_changed_binding_drops_its_unread_messages_once_with_a_closed_reason_after_its_pages_grace_and_a_retry_writes_nothing()
+    public void A_changed_binding_drops_another_accounts_or_an_expiring_message_once_and_a_newer_incarnation_of_the_same_account_reads_reliable_ones()
     {
         var good = Offer("agent", "good words"); var account = Offer("owner", "account words", account: "other");
         var incarnation = Offer("system", "incarnation words", at: started.AddTicks(-1)); var pid = Offer("agent", "pid words", pid: 41);
+        var notice = Offer("agent", "notice words", pid: 41, priority: "fyi");
         var newer = Offer("agent", "newer words", at: started.AddTicks(5));
         var newerOther = Offer("agent", "newer other words", account: "other", at: started.AddTicks(5));
         var reply = reader.Read("s1", InS1);
         Assert.Contains("good words", reply.Text); Assert.DoesNotContain("newer words", reply.Text);
-        foreach (var (item, reason) in new[] { (account, "account-changed"), (incarnation, "target-ended"), (pid, "target-ended") })
+        // #6760: an older incarnation of the same session and account hands on its unread reliable messages, never a notice.
+        Assert.Contains("incarnation words", reply.Text); Assert.Contains("pid words", reply.Text);
+        foreach (var (item, reason) in new[] { (account, "account-changed"), (notice, "target-ended") })
         {
             var e = journal.Mailbox("s1").Single(x => x.Id == item.Request);
             Assert.Equal(("dropped", reason), (e.State, e.Reason));
@@ -507,19 +510,27 @@ public sealed class MailboxReaderTests : IDisposable
             Assert.Contains($"inbox message dropped: session=s1 seq=m{e.M} id={item.Request:D} reason={reason}", logs);
         }
         (string, string)? Outcome(DeliveryQueueItem i) => journal.MailboxOutcome(i.Request, "s1", i.Sender) is { } o ? (o.Outcome, o.Older) : null;
-        Assert.Equal((("accountChanged", "deliveryDropped"), ("targetEnded", "targetEnded")), (Outcome(account), Outcome(pid)));
+        Assert.Equal((("accountChanged", "deliveryDropped"), ("targetEnded", "targetEnded")), (Outcome(account), Outcome(notice)));
         var count = lines.Count;
         reader.Read("s1", InS1);
         Assert.Equal((count, false), (lines.Count, journal.Uncertain));
-        // A new incarnation: the old one's served page keeps its message in flight until that binding's grace ends.
+        // A new incarnation: the old one's served page keeps its messages from the new one until that binding's grace ends.
         live[0] = live[0] with { Process = new(42, started.AddTicks(1)) };
-        Assert.DoesNotContain("good words", reader.Read("s1", InS1).Text);
-        Assert.Equal([good.Request], reader.InFlight("s1"));
+        var during = reader.Read("s1", InS1).Text!;
+        Assert.All(["good words", "incarnation words", "pid words"], w => Assert.DoesNotContain(w, during));
+        Assert.True(reader.InFlight("s1").SetEquals([good.Request, incarnation.Request, pid.Request]));
         Assert.Equal(count, lines.Count);
-        time.Advance(TimeSpan.FromSeconds(31)); reader.Read("s1", InS1);
-        Assert.Equal(("dropped", "target-ended"), journal.Mailbox("s1").Where(e => e.Id == good.Request).Select(e => (e.State, e.Reason)).Single());
+        time.Advance(TimeSpan.FromSeconds(31));
+        var after = reader.Read("s1", InS1);
+        Assert.All(["good words", "incarnation words", "pid words"], w => Assert.Contains(w, after.Text));
+        Assert.Null(reader.Commit("s1", InS1, after.Page!).Refused);
+        Assert.All([good, incarnation, pid], i => Assert.Equal("read", journal.Mailbox("s1").Single(e => e.Id == i.Request).State));
+        // Durable rebuilds only the binding's own messages, so this page's replay after a host restart is refused, never changed.
+        Assert.Equal("page", Restart().Replay("s1", InS1, after.Page!).Refused);
         // A message bound to an incarnation newer than the reader's is held, never dropped, whatever its account.
         Assert.All([newer, newerOther], i => Assert.Equal("mailboxed", journal.Mailbox("s1").Single(e => e.Id == i.Request).State));
+        // A different session of the same account never inherits them.
+        Assert.DoesNotContain("newer", reader.Read("s2", Caller(new PeerProcess(43, started, "node.exe"))).Text);
     }
 
     [Fact]
