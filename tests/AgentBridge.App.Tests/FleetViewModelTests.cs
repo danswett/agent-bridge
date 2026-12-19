@@ -1,5 +1,6 @@
 using System.Text.Json;
 using AgentBridge.App.Core.FleetView;
+using AgentBridge.Protocol;
 using Xunit;
 
 // Fleet F1 (#7650): the Windows Fleet page's view model, from the roster only (ui.md §6.6, §6.6.1).
@@ -150,5 +151,35 @@ public sealed class FleetViewModelTests
         Assert.Null(Card("current").LaunchWhy);
         var offline = Card("pending", online: false);
         Assert.Equal(((string?)null, false, "Offline: it can't start sessions now."), (offline.Updates, offline.UpdatePending, offline.LaunchWhy));
+    }
+
+    [Fact]
+    public void Update_all_machines_words_its_summary_and_follows_each_press_to_the_machines_own_result()
+    {
+        Assert.Null(UpdateAll.Summary([]));
+        Assert.Equal("Update all machines: 2 updated, 1 not sent, 1 waiting to go.",
+            UpdateAll.Summary([UpdateAll.Waiting, UpdateAll.Updated, UpdateAll.NotSent, UpdateAll.Updated]));
+
+        UpdateResult Last(string request, UpdateOutcome outcome) => new() { Outcome = outcome, Request = request, At = Now };
+        UpdateAllTurn Turn(string phase = UpdateAll.UnderWay) => new("desk") { Phase = phase, Request = "r1" };
+        var turn = Turn();
+        UpdateAll.Follow(turn, new UpdateState { Last = Last("r0", UpdateOutcome.Updated) });
+        Assert.Equal(UpdateAll.UnderWay, turn.Phase);
+        UpdateAll.Follow(turn, new UpdateState { Last = Last("r1", UpdateOutcome.Updated) });
+        Assert.Equal(UpdateAll.Updated, turn.Phase);
+        turn = Turn(UpdateAll.NoAnswer);
+        UpdateAll.Follow(turn, new UpdateState { Last = Last("r1", UpdateOutcome.Failed) });
+        Assert.Equal(UpdateAll.NotUpdated, turn.Phase);
+
+        // A newer Update now replaces it only once this machine was seen carrying ours out; a refusal already ended is kept.
+        turn = Turn();
+        UpdateAll.Follow(turn, new UpdateState { RequestNow = true, Request = "r2" });
+        Assert.Equal(UpdateAll.UnderWay, turn.Phase);
+        UpdateAll.Follow(turn, new UpdateState { RequestNow = true, Request = "r1" });
+        UpdateAll.Follow(turn, new UpdateState { RequestNow = true, Request = "r2" });
+        Assert.Equal(UpdateAll.NotUpdated, turn.Phase);
+        turn = Turn(UpdateAll.NotSent);
+        UpdateAll.Follow(turn, new UpdateState { Last = Last("r1", UpdateOutcome.Updated) });
+        Assert.Equal(UpdateAll.NotSent, turn.Phase);
     }
 }

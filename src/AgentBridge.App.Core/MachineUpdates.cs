@@ -114,6 +114,12 @@ public sealed class MachineUpdateViewModel : Observable
     (MachineUpdateNowChoice Choice, long Connection)? nowTaken;
     bool retired;
     public bool CanUpdateNow => !nowInFlight && NowAvailable;
+    // For Update all machines: the last press's request once sent and the machine's answer to it (null: none heard), the state as
+    // shown, and whether a check is under way there (its turn waits for it).
+    internal string? NowRequest => nowRequest;
+    internal UpdateCommandResult? NowResult { get; private set; }
+    internal UpdateState? Shown => State;
+    internal bool Checking => busy || State?.Phase == UpdatePhase.Checking;
     bool NowAvailable => !retired && !busy && !machine.IsLocal && !machine.Offline
         && machine.Host.State == LinkState.Connected && machine.Host.Can(UpdateProtocol.Capability)
         && State is { CanUpdateNow: true, Available: not null };
@@ -183,6 +189,7 @@ public sealed class MachineUpdateViewModel : Observable
         if (busy || nowInFlight) { return; }
         nowInFlight = true;
         (nowStarted, nowRequest) = (true, null);
+        NowResult = null;
         using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(55), time);
         requestNote = false;
         note = null;
@@ -204,6 +211,7 @@ public sealed class MachineUpdateViewModel : Observable
                 { note = UpdateNowWords.NotSent; return; }
                 nowRequest = request;
                 var result = await SendAsync(UpdateProtocol.Install, new UpdateCommand { Now = signed }, budget.Token);
+                NowResult = result;
                 if (result is not { Outcome: UpdateAck.Confirm }) { return; }
                 prompt = PrepareNow(result, choice);
             }
