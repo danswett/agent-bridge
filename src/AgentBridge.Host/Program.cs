@@ -702,8 +702,8 @@ async Task<int> ServeAsync(HostHandover handover)
     headless.ResumeFailed = (_, _) =>
     {
         var count = Interlocked.Increment(ref unresumed);
-        _ = push?.NotifyMachine("", machine.Name, count == 1 ? "A Copilot session could not be resumed after the app update. Resume it from Launch."
-            : $"{count} Copilot sessions could not be resumed after the app update. Resume them from Launch.", silent: false);
+        _ = push?.NotifyMachine("", machine.Name, count == 1 ? "A headless session could not be resumed after the app update. Resume it from Launch."
+            : $"{count} headless sessions could not be resumed after the app update. Resume them from Launch.", silent: false);
     };
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
         () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
