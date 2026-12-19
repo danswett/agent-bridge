@@ -52,15 +52,21 @@ repository, the judge step runs `agent-bridge-quality merge-group --sha <group> 
 commits from the queue's base to the group commit, each named by the `(#N)` GitHub puts at the end of a queued
 squash's title; the last one must be the ref's `pr-<N>`. It is **success** only when:
 
-1. every PR in the group is open into `main`, not a draft, carries no hold label, and the merge-rule App's latest
-   `merge-rule` status on its current head is success. That verdict carries the Copilot review, CodeQL, every other check
-   and the sensitive-path receipts, so receipts are never asked again on the group commit. A head that moved has no
-   such success until it is judged again;
-2. the group commit's own `quality-gate` check (latest, from GitHub Actions) completed with success.
+1. every commit from the base to the group commit was made and signed by GitHub (`web-flow`, verified), so nobody
+   else's commit can pose as a queued squash;
+2. every PR in the group is open into `main`, not a draft, carries no hold label, and is in the merge queue now with
+   the head the group read, and the group's squash of it is no older than its queue entry. A push dequeues a PR and a
+   re-enqueue makes a newer entry, so a group built from an obsolete head fails instead of passing on a later green
+   head. This relies on GitHub's queue metadata and fails closed when it doesn't match;
+3. every PR passes merge-rule **now**: the same evaluator merge-rule runs (Copilot review, CodeQL, every check, the
+   sensitive-path receipts, sensitivity and family, and main) judges each member at its current head. A cached
+   `merge-rule` success is never trusted, and a head that moves while it is judged fails the group;
+4. the group commit's own `quality-gate` check (latest, from GitHub Actions) completed with success.
 
-main_green is not required on a group commit. A failure names the first failing PR, so the queue ejects the group.
-If GitHub can't be read the command exits 1 and posts nothing; the next CI completion or GitHub's queue timeout
-retries. `MergeGroupCommandTests` pins each rule against a fake GitHub.
+A failure names the first failing PR, so the queue ejects the group. If GitHub can't be read the command exits 1 and
+posts nothing; the next CI completion or GitHub's queue timeout retries. With the merge-rule kill switch off
+(`FLEET_MERGERULE=off`) a run sweeps every pull request as before and judges no group, so the group waits unjudged.
+`MergeGroupCommandTests` pins each rule against a fake GitHub, and the workflow gate against `merge-rule.yml`.
 
 ## 3. Auto-arm (slice 3)
 

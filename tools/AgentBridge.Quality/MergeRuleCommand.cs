@@ -505,20 +505,7 @@ static partial class MergeRuleCommand
         if (options.ContainsKey("force-sweep") && !coalesce)
             throw new ArgumentException("--force-sweep requires --coalesce.");
         var now = (utcNow ?? (() => DateTimeOffset.UtcNow))();
-        var session = new Session(github, config, slug, config.Arm64Waiver?.Active() == true)
-        {
-            Now = utcNow ?? (() => DateTimeOffset.UtcNow),
-            StartRead = startRead ?? OnOwnThread,
-            CodexWaiver = config.CodexWaiver is { } codexWaiver && codexWaiver.Switch == "CODEX_WAIVER" && (variable ?? Environment.GetEnvironmentVariable)(codexWaiver.Switch) == "on",
-            PostMerge = PostMergeJobs(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, "catalog.yml"), output),
-            // Case-insensitive, as ci.yml's vars.AB_CI_RELEASE_TRAIN == 'true' compares.
-            ReleaseTrain = string.Equals((variable ?? Environment.GetEnvironmentVariable)("AB_CI_RELEASE_TRAIN"), "true", StringComparison.OrdinalIgnoreCase),
-            FreshnessMaxAgeHours = FreshnessMaxAge((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_MAX_AGE_HOURS")),
-            FreshnessShadow = FreshnessOn((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_RULE")),
-            FreshnessEnforce = FreshnessEnforced((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_RULE")),
-            StackTops = (variable ?? Environment.GetEnvironmentVariable)("MERGE_RULE_STACK_TOPS")?.Trim().ToLowerInvariant() == "on",
-            HeadLock = headLock,
-        };
+        var session = NewSession(github, config, slug, configPath, variable ?? Environment.GetEnvironmentVariable, output, utcNow, startRead, headLock);
         var problems = 0;
 
         session.Main = ReadMain(session, out var mainLog);
@@ -1000,6 +987,50 @@ static partial class MergeRuleCommand
         {
             return (light, verdict.State is "failure" or "error" ? verdict : MergeRule.ReadError(light, e.Message));
         }
+    }
+
+    static Session NewSession(IGitHub github, MergeRuleConfig config, string slug, string configPath, Func<string, string?> variable, TextWriter output,
+        Func<DateTimeOffset>? utcNow = null, Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead = null, bool headLock = false) =>
+        new(github, config, slug, config.Arm64Waiver?.Active() == true)
+        {
+            Now = utcNow ?? (() => DateTimeOffset.UtcNow),
+            StartRead = startRead ?? OnOwnThread,
+            CodexWaiver = config.CodexWaiver is { } codexWaiver && codexWaiver.Switch == "CODEX_WAIVER" && variable(codexWaiver.Switch) == "on",
+            PostMerge = PostMergeJobs(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, "catalog.yml"), output),
+            // Case-insensitive, as ci.yml's vars.AB_CI_RELEASE_TRAIN == 'true' compares.
+            ReleaseTrain = string.Equals(variable("AB_CI_RELEASE_TRAIN"), "true", StringComparison.OrdinalIgnoreCase),
+            FreshnessMaxAgeHours = FreshnessMaxAge(variable("FRESHNESS_MAX_AGE_HOURS")),
+            FreshnessShadow = FreshnessOn(variable("FRESHNESS_RULE")),
+            FreshnessEnforce = FreshnessEnforced(variable("FRESHNESS_RULE")),
+            StackTops = variable("MERGE_RULE_STACK_TOPS")?.Trim().ToLowerInvariant() == "on",
+            HeadLock = headLock,
+        };
+
+    /// <summary>
+    /// merge-group's verdict on each member of a merge queue's group (#8282 slice 2): judged now, from main's evidence read now and
+    /// the rules in <paramref name="configPath"/>, exactly as a scoped run judges a pull request (receipts, families, size,
+    /// sensitivity, checks), never a status posted earlier. A member that can't be read is an error, never a success.
+    /// </summary>
+    internal static Dictionary<int, (string Head, string State, string Description)> JudgeNow(IGitHub github, MergeRuleConfig config, string slug,
+        string configPath, IReadOnlyList<int> numbers, TextWriter output)
+    {
+        var session = NewSession(github, config, slug, configPath, Environment.GetEnvironmentVariable, output);
+        session.Main = ReadMain(session, out var mainLog);
+        output.WriteLine(mainLog);
+        var verdicts = new Dictionary<int, (string Head, string State, string Description)>();
+        foreach (var number in numbers)
+        {
+            try
+            {
+                var (pr, verdict) = Assess(session, FetchOne(session, number, checks: false, history: false));
+                verdicts[number] = (pr.HeadSha, verdict?.State ?? "pending", verdict?.Description ?? "not judged");
+            }
+            catch (Exception e) when (IsReadFailure(e))
+            {
+                verdicts[number] = ("", "error", $"unreadable: {e.Message}");
+            }
+        }
+        return verdicts;
     }
 
     static (PullRequestFacts Pr, MergeVerdict? Verdict) Reread(Session session, PullRequestFacts known)
