@@ -6,14 +6,30 @@ using Xunit;
 public sealed partial class AutoUpdaterTests
 {
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, true)]
     [Trait("Category", "Network")]
-    public async Task An_accepted_install_reconciles_a_closed_status_pipe_and_rechecks_read_only(bool updateNow, bool readOnly)
+    public async Task An_accepted_install_reconciles_a_closed_status_pipe_and_rechecks_read_only(bool updateNow, bool readOnly, bool linkBackFirst)
     {
         await StartAsync();
         Departs(Committed);
+        var before = connection.ConnectionNumber;
+        // #8318: the main link can be back before the fresh pipe's read has answered, and the install
+        // then goes on in the press's own tick and stops the host, which nothing here starts again.
+        if (linkBackFirst)
+        {
+            managerConnect = async ct =>
+            {
+                if (host.Sent(HostOps.Status).Count > 0)
+                {
+                    await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.ConnectionNumber > before, "the main link back first");
+                }
+                return await LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+            };
+        }
         var reads = 0;
         host.OnAsync(HostOps.Status, async _ =>
         {
@@ -27,9 +43,16 @@ public sealed partial class AutoUpdaterTests
             return host.Status with { ReadOnly = readOnly ? "read-only now" : null };
         });
 
+        // Seen as it happens: once the install goes on, the host it stops never comes back, so a look
+        // at the link afterwards can miss the reconnect (#8318).
+        var back = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        connection.Changed += () => { if (connection.State == LinkState.Connected && connection.ConnectionNumber > before) { back.TrySetResult(); } };
+        var stoppedOn = 0L;
+        host.StopsWhenAsked(_ => Interlocked.Exchange(ref stoppedOn, connection.ConnectionNumber));
+
         if (updateNow) { await NowAsync(); }
         else { await PressAsync(); }
-        await Wait.UntilAsync(() => connection.State == LinkState.Connected, "the reconnected fake host");
+        await Wait.UntilAsync(() => back.Task.IsCompleted, "the reconnected fake host");
         await TwoIdleTicksAsync();
 
         Assert.Null(prefs.UpdateRetryAt);
@@ -45,6 +68,8 @@ public sealed partial class AutoUpdaterTests
             Assert.True(updater.Applied);
             Assert.Equal(Press, prefs.UpdateRequest);
             Assert.Single(host.Sent(HostOps.Stop));
+            // Never on the link whose read failed: only once it had been replaced.
+            Assert.True(Interlocked.Read(ref stoppedOn) > before, $"stopped on connection {stoppedOn}, the lost one was {before}");
             Assert.Equal(updateNow ? [Press] : [], Departed());
         }
     }
