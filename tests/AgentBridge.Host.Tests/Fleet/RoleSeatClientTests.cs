@@ -86,6 +86,11 @@ public sealed class RoleSeatClientTests
         Assert.Equal(("custody-result", JsonValueKind.Null), (assigned.GetProperty("t").GetString(), assigned.GetProperty("error").ValueKind));
         var held = await client.ResolveCustodyAsync("builder", JsonSerializer.SerializeToElement(pr));
         Assert.Equal(((string?)null, "assigned", claim.RoleId, (string?)Session, 1, 1L), (held.Error, held.Outcome, held.RoleId, held.HolderSessionId, held.Epoch, held.Revision));
+        // #6866: the class's seats with their load, as the least-loaded fallback reads them; queuedMessages is not counted yet.
+        var inClass = await client.ReadClassAsync("builder");
+        Assert.Null(inClass.Error);
+        Assert.Equal(new ClassSeat(claim.RoleId!, true, Session, 1, 1, null), Assert.Single(inClass.Seats));
+        using (var detached = new RoleSeatClient()) { Assert.Equal("unavailable", (await detached.ReadClassAsync("builder")).Error); }
 
         Assert.Equal(JsonValueKind.Null, (await host.Relay.SeatRequestAsync(id => new { t = "custody-release", id, roleClass = "builder", subject = pr, roleId = claim.RoleId, epoch = claim.Epoch, holderSessionId = Session, activationId = Activation, revision = 1L })).GetProperty("error").ValueKind);
         var released = await client.ResolveCustodyAsync("builder", JsonSerializer.SerializeToElement(pr));
@@ -121,7 +126,7 @@ public sealed class RoleSeatClientTests
 
         Assert.Equal(account is null ? ("unavailable", "unknown", (string?)null, (string?)null) : (null, outcome, outcome == "assigned" ? Session : null, account),
             (held.Error, held.Outcome, held.HolderSessionId, held.Account));
-        if (outcome == "assigned" && account is not null)
+        if (account is not null)
         {
             // Still the connection it was read on, until another (even for the same account) is attached.
             Assert.True(held.Current!());
