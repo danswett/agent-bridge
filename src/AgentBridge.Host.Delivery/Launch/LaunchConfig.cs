@@ -31,9 +31,10 @@ public sealed record LaunchConfig
     public string? DefaultProfile { get; init; }
     public int ResumeCount { get; init; } = 12;
     // launch.resumableKeep and resumableMinAgeDays (#6230, ResumableRetention): the newest Copilot sessions kept resumable,
-    // and how long one past them must be quiet before it would be archived. 0 is off. A pass only counts, for now (#8170 read).
+    // and how long one past them must be quiet before it is archived. 0 is off. Until launch.resumableArchive, a pass only counts.
     public int ResumableKeep { get; init; }
     public double ResumableMinAgeDays { get; init; } = 14;
+    public bool ResumableArchive { get; init; }
     // A retention value that was wrong, and so left as it was. Said (logged and shown), never one of Read's Problems: those
     // stop launching and resuming, and retention is not worth that.
     public IReadOnlyList<string> RetentionWarnings { get; init; } = [];
@@ -118,7 +119,11 @@ public sealed record LaunchConfig
                 try { config = config with { ResumableMinAgeDays = Number(ra, "launch.resumableMinAgeDays", 1, 36_500) }; }
                 catch (FormatException e) { retention.Add(e.Message + "; ignored"); }
             }
-
+            if (Get(l, "resumableArchive") is { } rar)
+            {
+                try { config = config with { ResumableArchive = Bool(rar, "launch.resumableArchive") }; }
+                catch (FormatException e) { retention.Add(e.Message + "; ignored"); }
+            }
             if (Get(l, "transfer") is { } tr) { config = config with { Transfer = ReadTransfer(tr) }; }
             if (Get(l, "copilotAccount") is { } ca) { config = config with { CopilotAccount = Text(ca, "launch.copilotAccount") }; }
             if (Get(l, "sessionCaps") is { } caps)

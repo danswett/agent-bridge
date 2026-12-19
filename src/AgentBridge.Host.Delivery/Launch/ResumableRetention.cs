@@ -59,6 +59,44 @@ public sealed class ResumableRetention(IResumableFolders folders, TimeProvider t
     }
 }
 
+// A session's reservation across host processes and profiles (#8616): <home>/agent-bridge-holds/<id>.hold. A resume, and the keeper that
+// runs a headless session for its whole life, open it shared; retention moves a folder only while it has the file alone, so nothing
+// another process is resuming or running is moved. Best effort: a hold that cannot be taken at all leaves things as they were before it.
+public static class ResumableHold
+{
+    static string? PathOf(string copilotHome, string id) =>
+        Guid.TryParseExact(id, "D", out var g) ? Path.Combine(copilotHome, "agent-bridge-holds", g.ToString("D") + ".hold") : null;
+
+    // Waits out a move in progress (one rename), then gives up and returns null.
+    public static async Task<IDisposable?> ShareAsync(string copilotHome, string id, CancellationToken ct = default)
+    {
+        if (PathOf(copilotHome, id) is not { } path) { return null; }
+        for (var tries = 0; ; tries++)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite);
+            }
+            // A file the mover just deleted refuses an open until it is gone.
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException && tries < 100) { await Task.Delay(50, ct); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        }
+    }
+
+    // Null while anyone holds it; deleted once the move is done.
+    public static IDisposable? Alone(string copilotHome, string id)
+    {
+        if (PathOf(copilotHome, id) is not { } path) { return null; }
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+}
+
 // Copilot's own store: <home>/session-state/<id>/, archived to <home>/session-state-archive/<id>/.
 // A folder is in use while an inuse.<pid>.lock in it names a running process; an unreadable
 // folder or lock counts as in use.

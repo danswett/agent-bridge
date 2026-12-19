@@ -1549,6 +1549,25 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Single(starter.Specs);
     }
 
+    // #8616: a session another profile's host archived after this one listed it is refused, never started on a folder that has gone, and the
+    // stale list is forgotten.
+    [Fact]
+    public async Task A_resume_of_a_session_archived_since_it_was_listed_is_refused_and_forgotten()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575760";
+        Resumable(Id, app, "Moved meanwhile");
+        var launcher = Launcher(Config());
+        Assert.Contains((await launcher.OptionsAsync()).Resumable, e => e.Id == Id);
+        var archive = Directory.CreateDirectory(Path.Combine(f.CopilotHome, "session-state-archive")).FullName;
+        Directory.Move(Path.Combine(f.CopilotHome, "session-state", Id), Path.Combine(archive, Id));
+
+        var refused = await launcher.LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Resume = Id, Permissions = "ask" }, "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, refused.Outcome);
+        Assert.Empty(starter.Specs);
+        Assert.DoesNotContain((await launcher.OptionsAsync()).Resumable, e => e.Id == Id);
+    }
+
     // Self-review (Dec 15): an agent's resume still honours the person's agent workspace exclusions, for the workspace its folder is in.
     [Fact]
     public async Task An_agents_resume_into_a_workspace_excluded_for_agents_is_refused_scope()

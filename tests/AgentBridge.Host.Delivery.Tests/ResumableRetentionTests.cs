@@ -213,6 +213,28 @@ public sealed class ResumableRetentionTests : IDisposable
         public IReadOnlySet<string>? SuspendedSessions() => session is null ? null : new HashSet<string> { session };
     }
 
+    // Resumes the session (its suspended marker already cleared, as Register clears it) and holds it as its keeper does, then fails a
+    // second one: that call means the first resume has been fully handled.
+    sealed class Resuming(string session, string home) : IHeadlessLauncher
+    {
+        public Func<RetentionResult?>? During;
+        public RetentionResult? SeenDuring;
+        public IDisposable? Keeper;
+        public readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Composed => true;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new NotSupportedException();
+        public IReadOnlyList<HeadlessSuspended> Suspended() =>
+            [new(Guid.NewGuid(), session, "", null, false, 0), new(Guid.NewGuid(), Guid.NewGuid().ToString("D"), "", null, false, 0)];
+        public IReadOnlySet<string>? SuspendedSessions() => new HashSet<string>();
+        public async Task<string?> ResumeAsync(HeadlessStart start, string resumed, CancellationToken ct)
+        {
+            if (resumed != session) { Done.TrySetResult(); return "not this one"; }
+            Keeper = await ResumableHold.ShareAsync(home, session, ct);
+            SeenDuring = During?.Invoke();
+            return null;
+        }
+    }
+
     sealed class Locator : IAgentLocator { public string? Find(Launcher launcher, AgentConfig config) => null; }
 
     sealed class Accepting : ILaunchAccount
@@ -220,8 +242,8 @@ public sealed class ResumableRetentionTests : IDisposable
         public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken ct) => Task.FromResult(LaunchAccount.Allowed("t"));
     }
 
-    (LaunchService Service, string Newest, string Old, string Waiting) Wired(Source source, int keep, bool suspendOld = false,
-        bool unreadable = false)
+    (LaunchService Service, string Newest, string Old, string Waiting) Wired(Source source, int keep, bool archive = true, bool suspendOld = false,
+        bool unreadable = false, Func<string, IHeadlessLauncher>? headless = null)
     {
         var old = T0.UtcDateTime.AddDays(-30);
         string newest = Guid.NewGuid().ToString("D"), plain = Guid.NewGuid().ToString("D"), waiting = Guid.NewGuid().ToString("D");
@@ -232,11 +254,13 @@ public sealed class ResumableRetentionTests : IDisposable
         var service = new LaunchService(new DeliveryGate(), source, null!, null!, null!, new Locator(), null!, new LaunchServiceOptions
         {
             CopilotHome = home, ClaudeHome = home, CodexHome = home, Time = time,
-            Config = keep == 0 ? LaunchConfig.Default : LaunchConfig.Default with { ResumableKeep = keep },
-            Headless = unreadable ? new Suspending(null) : suspendOld ? new Suspending(plain) : null,
-        }, log.Add, account: new Accepting());
+            Config = keep == 0 ? LaunchConfig.Default : LaunchConfig.Default with { ResumableKeep = keep, ResumableArchive = archive },
+            Headless = headless?.Invoke(plain) ?? (unreadable ? new Suspending(null) : suspendOld ? new Suspending(plain) : null),
+        }, l => { log.Add(l); OnLog?.Invoke(l); }, account: new Accepting());
         return (service, newest, plain, waiting);
     }
+
+    Action<string>? OnLog;
 
     bool Archived(string id) => Directory.Exists(Path.Combine(home, "session-state-archive", id));
 
@@ -257,13 +281,15 @@ public sealed class ResumableRetentionTests : IDisposable
         Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
     }
 
-    [Fact]
-    public void Turned_on_the_host_counts_an_old_session_past_the_cap_but_never_a_live_one_and_moves_nothing()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Turned_on_the_host_counts_an_old_session_past_the_cap_but_never_a_live_one_and_archives_only_with_resumableArchive(bool archive)
     {
-        var (service, newest, old, waiting) = Wired(new Source(), keep: 1);
+        var (service, newest, old, waiting) = Wired(new Source(), keep: 1, archive: archive);
 
         Assert.Equal(new RetentionResult(3, 1, 2, 0), service.RetainResumable());
-        Assert.False(Archived(old));
+        Assert.Equal(archive, Archived(old));
         Assert.False(Archived(newest) || Archived(waiting));
     }
 
@@ -280,5 +306,88 @@ public sealed class ResumableRetentionTests : IDisposable
 
         Assert.Equal(new RetentionResult(3, 0, 3, 0), service.RetainResumable());
         Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
+    }
+
+    [Fact]
+    public async Task A_session_being_resumed_here_is_kept_and_released_after()
+    {
+        var (service, _, old, _) = Wired(new Source(), keep: 1);
+
+        using (await service.ResumingHoldAsync(old.ToUpperInvariant()))
+        {
+            Assert.Equal(new RetentionResult(3, 0, 3, 0), service.RetainResumable());
+            Assert.False(Archived(old));
+        }
+        Assert.Equal(new RetentionResult(3, 1, 2, 0), service.RetainResumable());
+        Assert.True(Archived(old));
+    }
+
+    // #8616: the keeper holds its session for as long as it runs it, not a grace period, and retention moves it the moment it lets go.
+    [Fact]
+    public async Task A_resumed_suspended_session_is_kept_while_resuming_and_while_its_keeper_holds_it()
+    {
+        Resuming? resuming = null;
+        var (service, _, old, _) = Wired(new Source(), keep: 1, headless: plain => resuming = new Resuming(plain, home));
+        resuming!.During = service.RetainResumable;
+
+        service.ResumeSuspended(CancellationToken.None);
+        await resuming.Done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(new RetentionResult(3, 0, 3, 0), resuming.SeenDuring);
+        Assert.Equal(new RetentionResult(3, 0, 3, 1), service.RetainResumable());
+        Assert.False(Archived(old));
+        resuming.Keeper!.Dispose();
+        Assert.Equal(new RetentionResult(3, 1, 2, 0), service.RetainResumable());
+        Assert.True(Archived(old));
+    }
+
+    // #8616: a resume or keeper in another host process, of this profile or another, holds the session by file.
+    [Fact]
+    public async Task A_session_another_process_holds_is_kept_until_its_hold_ends()
+    {
+        var (service, _, old, _) = Wired(new Source(), keep: 1);
+
+        using (await ResumableHold.ShareAsync(home, old))
+        {
+            Assert.Equal(new RetentionResult(3, 0, 3, 1), service.RetainResumable());
+            Assert.False(Archived(old));
+        }
+        Assert.Equal(new RetentionResult(3, 1, 2, 0), service.RetainResumable());
+        Assert.False(File.Exists(Path.Combine(home, "agent-bridge-holds", old + ".hold")));
+    }
+
+    [Fact]
+    public async Task A_hold_is_shared_by_resumers_and_a_resumer_waits_out_a_move()
+    {
+        var id = Guid.NewGuid().ToString("D");
+        var (a, b) = (await ResumableHold.ShareAsync(home, id), await ResumableHold.ShareAsync(home, id));
+        Assert.True(a is not null && b is not null && ResumableHold.Alone(home, id) is null);
+        a!.Dispose();
+        b!.Dispose();
+        var moving = ResumableHold.Alone(home, id);
+        var waiting = ResumableHold.ShareAsync(home, id);
+        await Task.Delay(200);
+        Assert.False(waiting.IsCompleted);
+        moving!.Dispose();
+        using var held = await waiting;
+        Assert.NotNull(held);
+        Assert.Null(await ResumableHold.ShareAsync(home, "not-a-session"));
+    }
+
+    // #8616: each move forgets the cached resume list before the next is decided, so no launch meanwhile is offered the moved session.
+    [Fact]
+    public void Each_move_forgets_the_cached_resume_list_at_once()
+    {
+        var (service, _, old, _) = Wired(new Source(), keep: 1);
+        var dir = Path.Combine(home, "session-state", old);
+        File.WriteAllText(Path.Combine(dir, "workspace.yaml"), "summary: Old work\n");
+        File.SetLastWriteTimeUtc(Path.Combine(dir, "workspace.yaml"), T0.UtcDateTime.AddDays(-30));
+        Directory.SetLastWriteTimeUtc(dir, T0.UtcDateTime.AddDays(-30));
+        Assert.Contains(service.Resumable.Read(["copilot"]), e => e.Id == old);
+        bool? listed = null;
+        OnLog = l => { if (l.Contains($"archived {old}", StringComparison.Ordinal)) { listed = service.Resumable.Read(["copilot"]).Any(e => e.Id == old); } };
+
+        Assert.Equal(1, service.RetainResumable()!.Archived);
+        Assert.False(listed);
     }
 }

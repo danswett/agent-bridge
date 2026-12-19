@@ -5,6 +5,8 @@ using AgentBridge.Inbox.Adapters.Copilot;
 using AgentBridge.Inbox.Keeper;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
+using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Local;
 using AgentBridge.Transport;
 
@@ -61,6 +63,9 @@ public static class KeeperCommand
         KeeperHostDetails? host = null;
         AcpRuntime? runtime = null;
         Task? linking = null;
+        // #8616: held for as long as this keeper runs its session, so no host's resumable retention archives it from under the runtime.
+        var home = SessionSourceOptions.ForCurrentUser().CopilotHome;
+        IDisposable? keep = null;
         try
         {
             return await KeeperMain.RunAsync(launch, Environment.ProcessId.ToString(CultureInfo.InvariantCulture), Job.EnterSelf,
@@ -72,6 +77,7 @@ public static class KeeperCommand
                 },
                 async (info, ct) =>
                 {
+                    if (launch.Resume is { } resume) { keep = await ResumableHold.ShareAsync(home, resume, ct); }
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime);
@@ -92,12 +98,12 @@ public static class KeeperCommand
                         () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
                         // Each connection the session is named on (reconnects too) is told the forms still open.
-                        (session, c) => link.NameAsync(async (over, c2) =>
+                        async (session, c) => { keep ??= await ResumableHold.ShareAsync(home, session, c); return await link.NameAsync(async (over, c2) =>
                         {
                             if (Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed") is { } refused) { return refused; }
                             await forms.ReportAllAsync(over, c2);
                             return null;
-                        }, c),
+                        }, c); },
                         session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
                         // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
@@ -124,6 +130,7 @@ public static class KeeperCommand
             catch (Exception e) { error.WriteLine($"keeper: closing the runtime failed: {e.GetType().Name}"); }
             // The link's last connection goes with it.
             linked.Cancel();
+            keep?.Dispose();
             try { if (linking is not null) { await linking; } else { await link.Current.DisposeAsync(); } }
             catch (Exception e) { error.WriteLine($"keeper: closing the host link failed: {e.GetType().Name}"); }
         }
