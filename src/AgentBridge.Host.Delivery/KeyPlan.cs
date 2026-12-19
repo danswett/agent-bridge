@@ -170,7 +170,7 @@ public sealed record KeyPlan(IReadOnlyList<KeySend> Sends)
                 s.Text.EndsWith(' ') ? "space" : null,
             }.Where(k => k is not null))
             : $"{s.Text.Length} chars";
-        var submit = s.Submit switch { SubmitKey.Enter => " enter", SubmitKey.Queue => " queue", SubmitKey.Tab => " tab", _ => "" };
+        var submit = s.Submit switch { SubmitKey.Enter => " enter", SubmitKey.Queue => " queue", SubmitKey.Tab => " tab", SubmitKey.Clear => " clear", _ => "" };
         return $"{keys}{submit}{(s.Expect is { Count: > 0 } || s.Checks is { Count: > 0 } ? " (if the screen still shows it)" : "")}".Trim();
     }));
 

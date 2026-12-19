@@ -956,14 +956,18 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
     }
     // #8504: a handoff whose reserved text stops being proven part way takes its own words back out, says which check
     // failed, and hands the lane a resume that offers it again; past MaxWithdrawals in a row the send just stays unconfirmed.
-    // Codex is never pressed (it ignores control characters sent as characters), so only Claude's are taken out.
-    [Fact]
-    public async Task A_stopped_lane_handoff_takes_its_fragment_back_out_names_the_check_and_offers_the_send_again()
+    // Claude takes Ctrl+E/Ctrl+U typed as characters; Codex ignores those, so its words come out with the real keys (Clear).
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task A_stopped_lane_handoff_takes_its_fragment_back_out_names_the_check_and_offers_the_send_again(string id)
     {
-        const string id = ClaudeId;
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
         List<string> Shows(string typed) => id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed.Length == 0 ? null : typed);
+        bool Clears(KeyPlan plan) => id == ClaudeId
+            ? Typed(plan) == "\u0005\u0015" && plan.Sends.All(s => s.Submit == SubmitKey.None)
+            : plan.Sends is [{ Text: "", Submit: SubmitKey.Clear }];
         var frame = "journal envelope q1 " + new string('x', 110);
         var service = Replier();
         for (var attempt = 1; attempt <= ReplyService.MaxWithdrawals + 1; attempt++)
@@ -973,7 +977,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             var typed = "";
             console.OnInject = plan =>
             {
-                if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = Shows(""); return; }
+                if (Clears(plan)) { typed = ""; console.Rows = Shows(""); return; }
                 // The box never draws the last words of the first part, so the reserved text is never proven.
                 typed += Typed(plan);
                 console.Rows = Shows(typed[..^10]);
@@ -983,8 +987,8 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
             Assert.Equal(ReplyKeyDisposition.MayHaveBeenSent, result.KeyDisposition);
             Assert.Equal(2, console.Plans.Count);
-            Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
-            Assert.All(console.Plans.SelectMany(p => p.Plan.Sends), s => Assert.Equal(SubmitKey.None, s.Submit));
+            Assert.True(Clears(console.Plans[^1].Plan));
+            Assert.All(console.Plans.SelectMany(p => p.Plan.Sends), s => Assert.DoesNotContain(s.Submit, new[] { SubmitKey.Enter, SubmitKey.Queue, SubmitKey.Tab }));
             Assert.Equal("", typed);
             Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("check=holds", StringComparison.Ordinal)
                 && l.Contains("withdraw cleared", StringComparison.Ordinal));
@@ -993,10 +997,10 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         }
     }
 
-    // #8504 P1: Codex ignores Ctrl+E/Ctrl+U sent as characters, so a stopped Codex handoff presses nothing: its words are
-    // marked, the send is not offered again, and nothing is typed on the end of them.
+    // #8504: a Codex box that ignores the Clear keys (they never take its words out) is pressed at most a bounded number of
+    // times, never with text or Enter, and its words stay marked: the send is not offered again and nothing joins them.
     [Fact]
-    public async Task A_stopped_Codex_lane_handoff_presses_nothing_and_marks_its_fragment()
+    public async Task A_stopped_Codex_lane_handoff_whose_box_ignores_the_clear_keys_is_marked_and_never_offered_again()
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
@@ -1008,14 +1012,15 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var result = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = frame,
             RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.Single(console.Plans);
         Assert.Contains(logged, l => l.Contains("stopped typing a lane handoff", StringComparison.Ordinal) && l.Contains("withdraw composer-unverified", StringComparison.Ordinal));
+        Assert.True(console.Plans.Count > 1);
+        Assert.All(console.Plans.Skip(1), p => Assert.True(p.Plan.Sends is [{ Text: "", Submit: SubmitKey.Clear }]));
         Assert.NotEqual(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+        var pressed = console.Plans.Count;
         var next = await service.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
-        Assert.Single(console.Plans);
+        Assert.Equal(pressed, console.Plans.Count);
     }
-
     // #8504: words in the box that are not the start of the handoff (the owner typed on) are never cleared, and
     // they are marked: a later reply that would have gone on the end of them (#8328's m125 path) is refused.
     [Fact]
