@@ -35,6 +35,12 @@ public sealed record LiteDelivery(bool Typed, string? Code)
     public DateTimeOffset? At { get; init; }
     // Set only by the lane's queued, which follows its protected payload and journal flush; Claude's own queue is memory only.
     public bool Durable { get; init; }
+    // #8536: the canonical session the typed or lane path used (a node id resolved, a replay's bound target). Inbox mail leaves it unset: it has no doorbell to report.
+    // Where the delivery went, not what it came to, so it stays out of equality.
+    public string? Target { get; init; }
+    public bool Equals(LiteDelivery? other) => other is not null && Typed == other.Typed && Code == other.Code && Outcome == other.Outcome
+        && MayHaveTyped == other.MayHaveTyped && At == other.At && Durable == other.Durable;
+    public override int GetHashCode() => HashCode.Combine(Typed, Code, Outcome, MayHaveTyped, At, Durable);
 }
 internal interface ILiteReplayQuery
 {

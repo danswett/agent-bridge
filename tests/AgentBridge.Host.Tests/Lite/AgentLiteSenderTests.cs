@@ -260,21 +260,24 @@ public partial class AgentLiteSenderTests
         public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) => Task.FromResult(result);
     }
 
-    // #8536: the receipt says why the target got no doorbell, as the receiver's fixed code; a refused send never carries one.
+    // #8536: the receipt says why the target got no doorbell, as the receiver's fixed code; a refused send never carries one. The receiver asks
+    // about the canonical session the deliverer used, never the wire address (a node id); a delivery naming none (inbox mail) has no doorbell.
     [Theory]
-    [InlineData(true, LiteKind.Delivered)]
-    [InlineData(false, LiteKind.Refused)]
-    public async Task A_receivers_doorbell_off_reason_reaches_the_outcome_of_an_accepted_send_only(bool accepted, LiteKind expected)
+    [InlineData(true, true, LiteKind.Delivered)]
+    [InlineData(true, false, LiteKind.Delivered)]
+    [InlineData(false, true, LiteKind.Refused)]
+    public async Task A_receivers_doorbell_off_reason_for_the_used_session_reaches_the_outcome_of_an_accepted_send_only(bool accepted, bool named, LiteKind expected)
     {
         using var r = new Rig();
-        var deliver = new NoBell(LiteDoorbell.Unread, accepted ? new LiteDelivery(true, null) : new LiteDelivery(false, "busy"));
+        const string Used = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+        var deliver = new NoBell(LiteDoorbell.Unread, (accepted ? new LiteDelivery(true, null) : new LiteDelivery(false, "busy")) with { Target = named ? Used : null });
         var receiver = new LiteReceiver(new Mode(), deliver);
         var channel = new LiteChannel(Self, "host", OwnStatic, Other, Account, true);
         r.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, System.Text.Json.JsonSerializer.SerializeToElement(req), ct);
         var outcome = await r.Send();
         Assert.Equal(expected, outcome.Kind);
-        Assert.Equal(accepted ? LiteDoorbell.Unread : null, outcome.Doorbell);
-        if (accepted) { Assert.Equal("agent-b2", deliver.Asked); }
+        Assert.Equal(accepted && named ? LiteDoorbell.Unread : null, outcome.Doorbell);
+        if (accepted) { Assert.Equal(named ? Used : null, deliver.Asked); }
     }
 
     // A peer's doorbell member is a fixed code or nothing: free text never reaches the sender's receipt.
