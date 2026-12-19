@@ -2,7 +2,9 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 internal sealed partial class DeliveryLaneScheduler
 {
-    sealed record Parked(Func<Task<string?>> Resume, (DeliveryHeader Header, string Body)[] Sent, QueueDeferral Deferral);
+    // Pending: the ids whose senders were told recovery is pending, so are told again however the park lets go (#8537 review).
+    // Why: the dispatch's own reason, kept so a send taken back out and offered again still says what stopped it (#8504).
+    sealed record Parked(Func<Task<string?>> Resume, (DeliveryHeader Header, string Body)[] Sent, QueueDeferral Deferral) { public string? Why { get; init; } public string[] Pending { get; init; } = []; }
     readonly Dictionary<string, Parked> parked = new(StringComparer.Ordinal);
     // #6110: released parks whose words the agent may still record, observed at each later pass with no key and no hold on the lane,
     // for as long as the host's own late watch (Program's LateWatch): an idle session is not kept in the pump's work set for good.
@@ -20,6 +22,8 @@ internal sealed partial class DeliveryLaneScheduler
     const string TypedUnconfirmed = "typed-unconfirmed";
     // #7798: the journal reason of a reserved send whose handoff typed nothing and that the lane offered again under a fresh id.
     const string NothingTyped = "nothing-typed-offered-again";
+    // #8504: the journal reason of a typed send (cut off, or typed whole but never submitted) whose words the host took back out, offered again under the fresh id it names.
+    const string TakenBackAgain = "taken-back-offered-again";
     // Audit item 3: a typed send with no resume of its own waits for a positive empty composer read that began after the
     // park. Get answers only snapshots at most MaxAge old, so once more than MaxAge has passed since the park any answer was
     // read after it (Program wires the scheduler and LaneScreens to the same clock). It never types.
@@ -96,7 +100,30 @@ internal sealed partial class DeliveryLaneScheduler
                 }
                 parked.Remove(session);
             }
-            Reoffer(session, redeliver);
+            var offered = Reoffer(session, redeliver);
+            // #8504: the original's journal reason and notice still said "not retried"; each now names the fresh id it went out
+            // under, so its sender neither resends it nor reads it as lost.
+            List<LaneNotice> told = [];
+            lock (sync)
+            {
+                foreach (var (_, header, body, _) in redeliver)
+                {
+                    if (!offered.TryGetValue(header.Id, out var fresh) || journal.Uncertain) { continue; }
+                    var why = entry.Why is { Length: > 0 } w ? $"{TakenBackAgain} as {fresh:D}; {w}" : $"{TakenBackAgain} as {fresh:D}";
+                    try { journal.Write(session, header, body, DeliveryState.Unconfirmed, reason: why); }
+                    catch (InvalidOperationException) { continue; }
+                    told.Add(new(session, header, $"Target {session}: never submitted; taken back out of the box; offered again as {fresh:D}.",
+                        DeliveryNoticeCause.Reoffered) { Again = fresh });
+                }
+                if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
+            }
+            // Let go without being offered again: a sender told recovery was pending now hears it stays unconfirmed.
+            if (!delivered)
+            {
+                foreach (var (header, _) in entry.Sent.Where(s => entry.Pending.Contains(s.Header.Id) && !told.Any(n => n.Item.Id == s.Header.Id)))
+                { told.Add(new(session, header, $"Target {session}: handoff unconfirmed; no retry.", DeliveryNoticeCause.Unconfirmed)); }
+            }
+            foreach (var n in told) { notice(n); }
             return LaneResult.HandedOff;
         }
         finally { lock (sync) { dispatching.Remove(session); } }
@@ -132,10 +159,10 @@ internal sealed partial class DeliveryLaneScheduler
     // Outside the lock: Offer takes it, and refuses (and records) a send whose authority has lapsed meanwhile. Its durable
     // payload is rebound to the fresh id, so the replacement survives a restart and takes the normal mailbox route. An FYI
     // stays FYI; a topic is not carried, so a late replacement never supersedes (drops) a newer update, and a granted urgent
-    // goes normal (a fresh id would spend another grant). Returns the original ids offered again.
-    HashSet<string> Reoffer(string session, List<(Authority Authority, DeliveryHeader Header, string Body, bool Durable)> redeliver, int generation = 0)
+    // goes normal (a fresh id would spend another grant). Returns each original id offered again, with the fresh id it went out under.
+    Dictionary<string, Guid> Reoffer(string session, List<(Authority Authority, DeliveryHeader Header, string Body, bool Durable)> redeliver, int generation = 0)
     {
-        HashSet<string> offered = new(StringComparer.Ordinal);
+        Dictionary<string, Guid> offered = new(StringComparer.Ordinal);
         foreach (var (authority, header, body, durable) in redeliver)
         {
             var fresh = Guid.NewGuid();
@@ -150,7 +177,7 @@ internal sealed partial class DeliveryLaneScheduler
                 {
                     var status = Offer(fresh, session, authority.Sender, body, authority.Current, authority.Revoked, priority,
                         durable: saved is null ? null : saved with { Request = fresh }, dispatch: authority.Dispatch, verifiedPrincipal: authority.Principal);
-                    if (status.State != DeliveryOfferState.Refused) { offered.Add(header.Id); }
+                    if (status.State != DeliveryOfferState.Refused) { offered[header.Id] = fresh; }
                     else if (generation > 0) { lock (sync) { reoffers.Remove(fresh); } }
                 }
                 finally { if (generation > 0) { lock (sync) { offering.Remove(fresh); } } }

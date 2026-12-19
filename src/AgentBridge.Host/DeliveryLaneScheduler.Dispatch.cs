@@ -588,18 +588,26 @@ internal sealed partial class DeliveryLaneScheduler
             if (redeliver.Count > 0)
             {
                 var offered = Reoffer(session, redeliver, generation + 1);
-                unconfirmed.RemoveAll(header => offered.Contains(header.Id));
+                unconfirmed.RemoveAll(header => offered.ContainsKey(header.Id));
                 if (unconfirmed.Count == 0) { return LaneResult.HandedOff; }
             }
+            var pending = false;
             if ((result.ResumeHandoff ?? (typedUnconfirmed ? Settled(session, time.GetTimestamp(), result.Recorded) : null)) is { } resume && !journal.Uncertain)
                 lock (sync)
                 {
                     var since = time.GetUtcNow();
                     // The fleet wire admits only LaneErrors' closed reasons; the local Reason keeps the precise cause.
                     parked[session] = new(resume, handedOff.Select(member => (member.Header, member.Item.Body)).ToArray(),
-                        new(result.ResumeHandoff is null ? TypedUnconfirmed : "composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" });
+                        new(result.ResumeHandoff is null ? TypedUnconfirmed : "composer-unverified", since, since, 0, false) { LaneError = "composer-unverified" })
+                    { Why = result.Reason, Pending = result.ResumeHandoff is null ? [] : unconfirmed.Select(h => h.Id).ToArray() };
+                    pending = result.ResumeHandoff is not null;
                 }
-            foreach (var header in unconfirmed) { Unconfirmed(header); }
+            // #8537 review: a send the host may still take back out and offer again is not "not retried" yet.
+            foreach (var header in unconfirmed)
+            {
+                if (pending) { notice(new(session, header, $"Target {session}: cut off; recovery pending.", DeliveryNoticeCause.RecoveryPending)); }
+                else { Unconfirmed(header); }
+            }
             return LaneResult.Unconfirmed;
         }
         catch (Exception x) when (x is TargetRateHeldException or MailboxDamagedException && handedOff.Count == 0) { return LaneResult.Waiting; }
