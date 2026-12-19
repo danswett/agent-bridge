@@ -238,6 +238,25 @@ does not establish skew. Release identity ignores surrounding whitespace, an opt
 This detects false success; it does not itself restart either process, apply a package
 or prove self-repair.
 
+### `UpdateStatusLine` (#8408)
+
+One sentence for an `UpdateState`, the same in the app, on the phone, in the fleet list and in the log:
+`{ "kind": "current" | "downloading" | "preparing" | "ready" | "updated" | "couldNotSwitch", "text": "…" }`.
+`UpdateStatus.From(state, now, zone)` in AgentBridge.Protocol is the only place it is worded. It is null for a
+copy no updater can update, and otherwise always names the release running:
+
+- `Up to date (0.1.5).` · `Running 0.1.5; 0.1.6 is available.`
+- `Downloading 0.1.6 (40%). Still on 0.1.5.` · `Preparing 0.1.6. Still on 0.1.5.`
+- `Ready: switching to 0.1.6 now.` (leaving) · `… at 18:30.` (`updateNowAt`) · `… once <waiting>.`
+- `Updated to 0.1.6, host was away 2.1 s.` (`back.at − leaving.at`, when both are known)
+- `Could not switch to 0.1.6: <reason>. Still on 0.1.5, which works. <next>`. Next is "Try again after HH:MM"
+  (`updateNowAt`), "It tries again at the next update check" (automatic), or "Update again to retry".
+
+The reason names the thing that stopped the switch: the process holding a file, the bridge profile and pid, the
+installer's error, the host that didn't answer. A reason no rule knows is quoted as "the updater said: <its first
+line>". "Unexpected error" is never a reason. An unknown `kind` reads as `current`, and its text is shown as is.
+The host sends it, and clients show it, in the later slices of #8408.
+
 ### `UpdateCommandResult`
 
 | Field | Type | |

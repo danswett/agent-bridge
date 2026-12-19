@@ -453,6 +453,37 @@
       ],
       "refused": []
     },
+    "UpdateStatusLine": {
+      "direction": "host",
+      "valid": [
+        {
+          "name": "downloading",
+          "json": {
+            "kind": "downloading",
+            "text": "Downloading 0.1.201 (40%). Still on 0.1.200."
+          }
+        },
+        {
+          "name": "could-not-switch",
+          "json": {
+            "kind": "couldNotSwitch",
+            "text": "Could not switch to 0.1.201: Code.exe (pid 42) holds files in the installation. Still on 0.1.200, which works. It tries again at the next update check."
+          }
+        },
+        {
+          "name": "wrong-type-text",
+          "json": {
+            "kind": "downloading",
+            "text": 42
+          },
+          "reads": {
+            "kind": "downloading",
+            "text": ""
+          }
+        }
+      ],
+      "refused": []
+    },
     "UpdateState": {
       "direction": "host",
       "valid": [

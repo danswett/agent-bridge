@@ -498,6 +498,7 @@ const NOT_REPLAYED = {
   UpdateLeaving: 'optional update fact; the PWA progress slice of #2225 will read it',
   UpdateBack: 'optional update fact; the PWA progress slice of #2225 will read it',
   UpdatePolicy: 'optional update fact; the PWA batch slice of #2225 will read it',
+  UpdateStatusLine: 'the shared update status (#8408); the host sends it in slice 2 and the PWA shows it in slice 3',
   // #801 slice A is the host's half; the PWA's controls wait for ui.md's spec.
   ManageCommand: 'the PWA does not manage machines yet (#801)',
   ManageRepairArgs: 'the PWA does not manage machines yet (#801)',

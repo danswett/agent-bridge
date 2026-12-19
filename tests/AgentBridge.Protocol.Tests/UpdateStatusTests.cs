@@ -1,0 +1,82 @@
+using AgentBridge.Protocol;
+using Xunit;
+
+// #8408: one status line for an UpdateState, the same in the app, on the phone, in the fleet list and in the log.
+public sealed class UpdateStatusTests
+{
+    static readonly DateTimeOffset Now = new(2026, 12, 19, 18, 0, 0, TimeSpan.Zero);
+    static readonly TimeZoneInfo Zone = TimeZoneInfo.Utc;
+
+    static UpdateStatusLine? Of(UpdateState s) => UpdateStatus.From(s, Now, Zone);
+
+    [Fact]
+    public void Up_to_date_names_the_running_release() =>
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Current, "Up to date (0.1.5)."), Of(new() { Current = "0.1.5", Installer = true }));
+
+    [Fact]
+    public void Downloading_and_preparing_name_the_release_and_progress()
+    {
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Downloading, "Downloading 0.1.6 (40%). Still on 0.1.5."),
+            Of(new() { Current = "0.1.5", Available = "0.1.6", Phase = UpdatePhase.Downloading, Progress = 40 }));
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Preparing, "Preparing 0.1.6. Still on 0.1.5."),
+            Of(new() { Current = "0.1.5", Available = "0.1.6", Phase = UpdatePhase.Installing }));
+    }
+
+    [Fact]
+    public void Ready_says_when_it_switches()
+    {
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Ready, "Ready: switching to 0.1.6 now."),
+            Of(new() { Current = "0.1.5", Available = "0.1.6", Leaving = new("0.1.6", Now, Now.AddMinutes(3)) }));
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Ready, "Ready: switching to 0.1.6 at 18:30. Still on 0.1.5."),
+            Of(new() { Current = "0.1.5", Available = "0.1.6", Phase = UpdatePhase.Waiting, UpdateNowAt = Now.AddMinutes(30) }));
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Ready, "Ready: switching to 0.1.6 once a session is busy no longer. Still on 0.1.5."),
+            Of(new() { Current = "0.1.5", Available = "0.1.6", Phase = UpdatePhase.Waiting, Waiting = "a session is busy no longer" }));
+    }
+
+    [Fact]
+    public void Updated_says_how_long_the_host_was_away()
+    {
+        var s = new UpdateState
+        {
+            Current = "0.1.6",
+            Last = new() { Outcome = UpdateOutcome.Updated, From = "0.1.5", To = "0.1.6", At = Now },
+            Leaving = new("0.1.6", Now.AddSeconds(-2.1), Now.AddMinutes(3)),
+            Back = new("0.1.5", "0.1.6", null, Now),
+        };
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Updated, "Updated to 0.1.6, host was away 2.1 s."), Of(s));
+        Assert.Equal("Updated to 0.1.6.", Of(s with { Leaving = null })!.Text);
+    }
+
+    [Theory]
+    [InlineData("files in the installation are held by Code.exe (pid 42, DOM\\dan); the old install is intact; try again after Windows releases these files",
+        "Code.exe (pid 42, DOM\\dan) holds files in the installation")]
+    [InlineData("bridge profile 'work' host (pid 7) runs from this installation", "bridge profile 'work' host (pid 7) runs from this installation")]
+    [InlineData("installing 0.1.6 failed: exit code 1603", "the installer for 0.1.6 failed: exit code 1603")]
+    [InlineData("the host's status could not be read: pipe closed", "the host on this machine didn't answer (pipe closed)")]
+    [InlineData("Access to the path 'C:\\x\\a.dll' is denied.\nat Foo()", "the updater said: Access to the path 'C:\\x\\a.dll' is denied")]
+    [InlineData(null, "the updater gave no reason")]
+    public void A_failed_switch_names_the_thing_and_what_happens_next(string? why, string reason)
+    {
+        var s = new UpdateState
+        {
+            Current = "0.1.5", Available = "0.1.6", Automatic = true,
+            Last = new() { Outcome = UpdateOutcome.Failed, From = "0.1.5", To = "0.1.6", Reason = why, At = Now },
+        };
+        var line = Of(s)!;
+        Assert.Equal(UpdateStatusKind.CouldNotSwitch, line.Kind);
+        Assert.Equal($"Could not switch to 0.1.6: {reason}. Still on 0.1.5, which works. It tries again at the next update check.", line.Text);
+        Assert.DoesNotContain("unexpected", line.Text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void A_refused_switch_without_automatic_updates_says_how_to_try_again() =>
+        Assert.Equal("Could not switch to 0.1.6: another update is already being installed. Still on 0.1.5, which works. Update again to retry.",
+            Of(new()
+            {
+                Current = "0.1.5", Available = "0.1.6",
+                Last = new() { Outcome = UpdateOutcome.Refused, To = "0.1.6", Reason = "0.1.6 is already being installed", At = Now },
+            })!.Text);
+
+    [Fact]
+    public void A_copy_no_updater_can_update_has_no_status() => Assert.Null(Of(new() { Unavailable = "no app" }));
+}

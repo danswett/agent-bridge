@@ -1130,6 +1130,10 @@ public static class ProtocolVectors
         f.Record<UpdateLeaving>(Host).Valid("leaving", leaving);
         f.Record<UpdateBack>(Host).Valid("back", back);
         f.Record<UpdatePolicy>(Host).Valid("checked", policy);
+        f.Record<UpdateStatusLine>(Host)
+            .Valid("downloading", UpdateStatus.From(state, T0, TimeZoneInfo.Utc)!)
+            .Valid("could-not-switch", new UpdateStatusLine(UpdateStatusKind.CouldNotSwitch,
+                "Could not switch to 0.1.201: Code.exe (pid 42) holds files in the installation. Still on 0.1.200, which works. It tries again at the next update check."));
         f.Record<UpdateState>(Host)
             .Valid("downloading", state)
             .Valid("fleet-facts", new UpdateState
