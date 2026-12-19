@@ -1,5 +1,7 @@
 using System.Text.Json;
+using AgentBridge.Host;
 using AgentBridge.Host.Fleet;
+using AgentBridge.Relay;
 using Xunit;
 
 // Owner S54: with followSuccessor an exact id proven ended is answered by the one session that declares it replaced it.
@@ -41,5 +43,33 @@ public sealed partial class FleetFindTests
         Assert.Equal("notFound", Text(await Follow(Op(On(Row(X, "ended")), untrusted), X), "result"));
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(On()), new { role = "chief", followSuccessor = true }));
         Assert.StartsWith("refused: fleet.find followSuccessor", refusal.Message);
+    }
+
+    // Pins today's documented limit (Eng R7b ruling on #8236): each row carries one replaces id and a removed session leaves the
+    // published snapshot, so once Y in X->Y->Z is gone X no longer reaches Z. Slice D (replacesChain) lifts it; flip this then.
+    [Fact]
+    public async Task Removing_the_middle_of_a_chain_leaves_the_first_id_not_found_until_slice_D()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var source = new FleetPublisherTests.Source
+        { Sessions = [FleetPublisherTests.NewSession(1) with { Id = Y }, FleetPublisherTests.NewSession(2) with { Id = Z }] };
+        var registry = new SessionRegistry(TimeProvider.System);
+        var publisher = new FleetPublisher(source, "fixture", replaces: (id, _) => id == Y ? X : id == Z ? Y : null);
+        async Task Publish() => Assert.True(await publisher.PublishAsync((record, _) =>
+        {
+            Assert.Null(registry.Put("account-a", "fixture", record));
+            return Task.CompletedTask;
+        }, force: true, relaySupportsSessionId: true, relaySupportsReplaces: true));
+        var op = new FleetList(store, new RegistryRoster(registry, "account-a"), audit: new AgentAuditLog(root))
+        { LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = _ => { } };
+
+        await Publish();
+        Assert.Equal(Y, Text((await Follow(op, X)).GetProperty("session"), "sessionId"));
+
+        source.Sessions = [FleetPublisherTests.NewSession(2) with { Id = Z }];
+        await Publish();
+        Assert.Equal("notFound", Text(await Follow(op, X), "result"));
+        var fromY = await Follow(op, Y);
+        Assert.Equal((Z, Y), (Text(fromY.GetProperty("session"), "sessionId"), Text(fromY, "redirectedFrom")));
     }
 }
