@@ -258,6 +258,13 @@ test.describe('on a phone', () => {
     await launchButton(page).tap();
     await expect(status(page)).toContainText('a live session is already named Codex agent-bridge');
 
+    // That session ends: once the choices are drawn again, the name is free, and the edit is kept.
+    await page.evaluate(() => window.agentBridgeDemo.remove('listed-1'));
+    await page.evaluate(() => window.agentBridgeDemo.launchPanel.refresh());
+    await expect(error).toBeHidden();
+    await expect(name).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(name).toHaveValue('Codex agent-bridge');
+
     await name.fill('');
     await expect(error).toBeHidden();
     await field(page, 'agent').selectOption('copilot');
@@ -559,6 +566,21 @@ test.describe('on a phone', () => {
     await launchButton(page).tap();
     await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer gpt-x.");
     await expect(field(page, 'model')).toBeFocused();
+  });
+
+  test('a refusal naming an effort the refreshed choices no longer list leaves focus on Launch, not on a hidden picker (#7712)', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      h.launchOptions = { ...h.launchOptions, agents: h.launchOptions.agents.map((a) => ({ ...a, efforts: [] })) };
+      window.agentBridgeDemo.scriptLaunches({ outcome: 'refused', reason: "Unknown effort 'high' for Copilot; it offers nothing" });
+    });
+    await expect(field(page, 'effort')).toBeVisible();
+    await launchButton(page).tap();
+    await expect(status(page)).toHaveText("Not launched: Demo machine doesn't offer high.");
+    await expect(field(page, 'effort')).toBeHidden();
+    await expect(launchButton(page)).toBeFocused();
   });
 
   test('a ticked launch the machine refuses leaves Headless unticked, so the next press is a console session', async ({ page }) => {

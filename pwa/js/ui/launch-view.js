@@ -60,7 +60,7 @@ export const launchPending = (entry) => !!entry && (entry.state === 'sending' ||
 // What a launch's progress or outcome says. tone: progress | ok | warn | bad. session: the id of
 // the session it started, when known; a start without one has no card to open, so it says where
 // to find it.
-export function describeLaunch(entry, { machineName, session = entry?.detail?.session, agentLabel } = {}) {
+export function describeLaunch(entry, { machineName, session = entry?.detail?.session, agentLabel, os } = {}) {
   const on = machineName ? ` on ${machineName}` : '';
   const name = machineName || 'The machine';
   switch (entry.state) {
@@ -92,7 +92,8 @@ export function describeLaunch(entry, { machineName, session = entry?.detail?.se
     }
     case 'refused': {
       const r = classifyRefusal(entry.reason, d.code);
-      const text = r.kind === 'noFolder' ? `Not launched: no approved folder on ${machineName || 'this machine'}.`
+      // With the next step, as the form gives it: a refresh that fails after it leaves the old list up.
+      const text = r.kind === 'noFolder' ? `Not launched: no approved folder on ${machineName || 'this machine'}. ${sentence(approveRoute(machineName || 'this machine', os).replace(/^./, (c) => c.toUpperCase()))}`
         : r.kind === 'notOffered' ? `Not launched: ${name} doesn't offer ${r.value ?? `that ${r.control}`}.`
         : r.kind === 'off' ? `${name} isn't taking launches: ${sentence(entry.reason || 'launching is off there')}`
         : entry.reason ? `Not launched: ${sentence(entry.reason)}` : `Not launched: ${name} gave no reason. Nothing was started.`;
@@ -1181,7 +1182,9 @@ export class LaunchPanel {
   // An edit or a clear is the person's: no redraw replaces it.
   #suggestName() {
     const e = this.els;
-    if (this.#nameEdited || !this.#options) { return; }
+    if (!this.#options) { return; }
+    // The text is kept, but whether it is still taken is drawn again.
+    if (this.#nameEdited) { this.#drawNameError(); return; }
     const listed = new Set(this.titles());
     e.fleetName.value = e.fields.fleetName.hidden ? ''
       : suggestFleetName(this.#agent(e.agent.value)?.label, e.workspace.value, (n) => listed.has(n) || this.#launchedNames.has(n));
@@ -1249,14 +1252,22 @@ export class LaunchPanel {
     // busy that names a folder-trust question may name one that can be answered now, which the
     // choices shown from before may still list as not.
     // A refusal or failure may be the host saying the form shown, perhaps from the cache, is out of date.
-    if (['started', 'unconfirmed', 'refused', 'failed'].includes(entry.outcome) || (entry.outcome === 'busy' && entry.detail?.trust)) { this.refresh(); }
-    // A value no longer offered: its picker takes focus, More options opened for it.
+    const refreshed = ['started', 'unconfirmed', 'refused', 'failed'].includes(entry.outcome) || (entry.outcome === 'busy' && entry.detail?.trust) ? this.refresh() : null;
+    // A value no longer offered: its picker takes focus, More options opened for it, once the
+    // refreshed choices are drawn (they may hide that picker, and focus is then on Launch).
     const refusal = entry.outcome === 'refused' ? classifyRefusal(entry.reason, entry.detail?.code) : null;
-    if (refusal?.kind === 'notOffered' && this.#open && hostId === this.#target?.hostId) { this.#focusPicker(refusal.control); }
+    if (refusal?.kind === 'notOffered') {
+      (refreshed ?? Promise.resolve()).then(() => {
+        if (this.#open && hostId === this.#target?.hostId && this.service.get(hostId)?.request === entry.request) { this.#focusPicker(refusal.control); }
+      });
+    }
   }
 
   #focusPicker(control) {
     const e = this.els;
+    const field = e.fields[control];
+    if (e.form.hidden) { return; }
+    if (!e[control] || !field || field.hidden) { e.launch.focus(); return; }
     if (['profile', 'model', 'effort', 'context'].includes(control) && !e.more.open) { e.more.open = true; this.#moreToggled(); }
     e[control]?.focus();
     e[control]?.scrollIntoView?.({ block: 'nearest' });
@@ -1317,7 +1328,7 @@ export class LaunchPanel {
       entry = { ...entry, outcome: 'started', reason: null };
     }
     const gone = entry?.state === 'done' && entry.request === this.#busyEnded;
-    let shown = entry && !gone ? describeLaunch(entry, { machineName: this.#target?.machineName, session, agentLabel: this.#agent(entry.answer?.agent)?.label }) : { text: '', tone: '' };
+    let shown = entry && !gone ? describeLaunch(entry, { machineName: this.#target?.machineName, os: this.#target?.os, session, agentLabel: this.#agent(entry.answer?.agent)?.label }) : { text: '', tone: '' };
     // "Try again in a moment" is over once the moment is (LAUNCH_BUSY_PAUSE_MS); a resume held back
     // while discovery runs is the waiting form (progress), which the machine's own list ends.
     if (entry?.state === 'done' && entry.outcome === 'busy' && shown.tone === 'warn' && this.#busyFor !== entry.request) {
