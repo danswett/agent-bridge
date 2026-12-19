@@ -141,6 +141,11 @@ and Codex reviews are optional extras and never required; the independent-review
 receipts are the gate. This page does not
 maintain a second merge checklist. A ready packet is not a merge grant.
 
+PR bodies opened from Dec 18, 2026 (00:00 PT) carry a `Design:` line: the governing
+`docs/design/` or `docs/protocol/` doc (changed in the diff, or followed by
+`no change, <reason>`), an issue, or `no change, <reason>`; merge-rule checks it
+([quality/README.md](../quality/README.md), design line).
+
 Every head change needs fresh head-specific evidence under those requirements;
 neither old CI nor a commit status is automatically inherited. Quality may bind
 eligible CI/review evidence under the [guarded rules](../quality/README.md#independent-review-depth),

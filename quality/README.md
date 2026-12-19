@@ -886,6 +886,13 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Lite lanes, replies, submit guard) unless it also changes a test under
      `tests/AgentBridge.Host.Tests/TypedDelivery/` or its description says `no outcome change`.
      An incomplete file list fails closed. Those files are also in `sensitive_paths` and CODEOWNERS.
+   - **Design line (owner order, Dec 17):** `design_line` in [`merge-rule.yml`](merge-rule.yml)
+     fails a fully read pull request created at or after `enforced_from` (Dec 18, 2026, 00:00 PT)
+     unless its description has a `Design:` line naming the governing doc (a `docs/design/` or
+     `docs/protocol/` path or blob URL), an issue (`#123` or its URL), or `no change, <reason>`.
+     A named doc must be at the head (a typo fails) and changed in the diff, unless the line also says
+     `no change, <reason>`, as in `Design: docs/design/x.md - no change, <reason>`. Older pull
+     requests aren't judged, so the open backlog isn't blocked; editing the description re-judges.
    - `merge-rule` is a commit status that main's copy of `.github/workflows/merge-rule.yml` posts
      on each open pull request's head, from `agent-bridge-quality merge-rule` (`MergeRule.cs`) and
      the rules in [`merge-rule.yml`](merge-rule.yml): main green, that is its newest completed

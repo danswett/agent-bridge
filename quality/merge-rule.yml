@@ -410,3 +410,10 @@ outcome_guard:
   tests:
     - tests/AgentBridge.Host.Tests/TypedDelivery/**
   statement: no outcome change
+
+# Owner order, Dec 17 (design-first): the description has a "Design:" line naming the governing doc under docs/design/ or
+# docs/protocol/ (a path or a blob URL), an issue (#N or its URL), or "no change, <reason>". A named doc that exists is changed in
+# the diff unless the line also says "no change, <reason>"; a named doc that isn't at the head fails. Read only with the head's
+# checks and files. Pull requests created before enforced_from are not judged, so the open backlog in landing mode isn't blocked.
+design_line:
+  enforced_from: "2026-12-18T08:00:00Z"
