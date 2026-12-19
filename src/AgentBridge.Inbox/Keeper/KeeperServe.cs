@@ -141,6 +141,7 @@ public static class KeeperServe
                     "turn-end:error" => "acp-prompt-error: the turn ended on an error",
                     "fault:prompt-failed" => "acp-prompt-failed: prompts keep failing",
                     "fault:prompt-stalled" => "acp-prompt-stalled: a prompt has shown no progress",
+                    "fault:turn-silent" => "acp-turn-silent: the turn has shown no runtime activity",
                     "recovered" => "acp-recovered",
                     _ => null,
                 };

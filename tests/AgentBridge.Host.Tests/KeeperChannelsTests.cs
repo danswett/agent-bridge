@@ -130,4 +130,31 @@ public sealed class KeeperChannelsTests
         Assert.False(await channels.EndAsync(Session, default));
         Assert.False(await channels.WakeAsync(Session, default));
     }
+    // #8353 part 2: a keeper's turn report carries its fault (turn-silent), only on an open turn, said in the log when it is raised or cleared.
+    [Fact]
+    public void A_turn_report_carries_the_turns_fault_and_the_log_says_when_it_changes()
+    {
+        var log = new List<string>();
+        var channels = new KeeperChannels(s => s == Session ? request : null) { Log = log.Add };
+        var keeper = new Chan();
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        channels.Registered(request, keeper);
+        JsonElement Faulted(string? turn, object? fault) => JsonSerializer.SerializeToElement(new { request = request.ToString("D"), turn,
+            since = turn is null ? null : "2026-12-16T18:00:00.0000000+00:00", held = 1, urgent = 0, fault });
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted(null, "turn-silent"), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted("acp-turn-1", ""), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted("acp-turn-1", 7), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted("acp-turn-1", new string('x', 65)), now)));
+        Assert.Equal("reported", Result(channels.Report(keeper, Faulted("acp-turn-1", null), now)));
+        Assert.Equal("reported", Result(channels.Report(keeper, Faulted("acp-turn-1", "turn-silent"), now)));
+        Assert.Equal("turn-silent", channels.TurnOf(Session, now)?.Turn.Fault);
+        Assert.Equal("reported", Result(channels.Report(keeper, Faulted("acp-turn-1", "turn-silent"), now)));
+        Assert.Equal("reported", Result(channels.Report(keeper, Turn(request, "acp-turn-1", held: 1), now)));
+        Assert.Null(channels.TurnOf(Session, now)?.Turn.Fault);
+        Assert.Equal([
+            $"[keeper-turn] launch {request:D} turn acp-turn-1 opened 18:00:00Z, 1 held (0 urgent)",
+            $"[keeper-turn] launch {request:D} turn acp-turn-1: fault turn-silent",
+            $"[keeper-turn] launch {request:D} turn acp-turn-1: recovered",
+        ], log);
+    }
 }

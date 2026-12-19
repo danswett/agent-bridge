@@ -794,6 +794,61 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal<string>(["negotiated", "turn-start", "ingested", "turn-end:end_turn", "turn-start"], await Events(5));
     }
 
+    // A malformed answer to our prompt proves nothing (the op reconciles) but leaves the turn to its idle, which still settles it (#8353).
+    [Fact]
+    public async Task A_malformed_answer_leaves_the_turn_to_its_idle_which_settles_it()
+    {
+        var (first, op) = await Idled("first");
+        var held = adapter.SendAsync(Env("second"), default);
+        var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
+        agent.Say($$$"""{"jsonrpc":"2.0","id":{{{first.GetProperty("id").GetInt64()}}}}""");
+        Assert.Equal("unknown", (await Events(4))[^1]);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        settle.SetResult();
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "unknown", "turn-end:idle-unanswered", "turn-start"], await Events(6));
+    }
+
+    // #8353 part 2, the silent bound: a turn with no runtime activity for SilentAfter, or SilentHeld with prompts held behind it, faults
+    // turn-silent, logged and carried in the keeper's turn report; nothing is ended or sent. Its next activity recovers it.
+    [Fact]
+    public async Task A_silent_turn_faults_turn_silent_in_its_report_and_its_next_activity_recovers_it()
+    {
+        Clocked();
+        await Ready();
+        var log = Channel.CreateUnbounded<string>();
+        using var stop = new CancellationTokenSource();
+        var logging = AgentBridge.Inbox.Keeper.KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, stop.Token), line => log.Writer.TryWrite(line), stop.Token);
+        await adapter.SendAsync(Env("first"), default);
+        var prompt = await Prompted("first");
+        agent.Update("agent_message_chunk");
+        Assert.Equal("ingested", (await Events(3))[^1]);
+        async Task Check(TimeSpan by) { now += by; (await clock.Pending(CopilotAcpAdapter.SilentCheck)).SetResult(); await clock.Pending(CopilotAcpAdapter.SilentCheck); }
+        await Check(CopilotAcpAdapter.SilentHeld);
+        Assert.Null(adapter.Fault); // nothing held: SilentAfter applies
+        var held = adapter.SendAsync(Env("second"), default);
+        await Check(TimeSpan.Zero);
+        Assert.Equal(("turn-silent", "turn-silent"), (adapter.Fault, adapter.TurnReport?.Fault));
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        agent.Update("agent_message_chunk");
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "fault:turn-silent", "recovered"], await Events(5));
+        Assert.Equal((null, null), (adapter.Fault, adapter.TurnReport?.Fault));
+        now += CopilotAcpAdapter.SilentHeld - TimeSpan.FromSeconds(1);
+        await Check(TimeSpan.Zero);
+        Assert.Null(adapter.Fault);
+        await Check(TimeSpan.FromSeconds(1));
+        Assert.Equal("turn-silent", adapter.Fault);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        await Prompted("second");
+        Assert.Equal<string>(["fault:turn-silent", "turn-end:end_turn", "recovered", "turn-start"], (await Events(9))[^4..]);
+        Assert.Null(adapter.Fault);
+        var lines = await log.Reader.ReadAllAsync().Take(4).ToListAsync().AsTask().WaitAsync(HangGuard);
+        Assert.Equal<string>(["keeper: acp-turn-silent: the turn has shown no runtime activity (acp-turn-1)", "keeper: acp-recovered (-)",
+            "keeper: acp-turn-silent: the turn has shown no runtime activity (acp-turn-1)", "keeper: acp-recovered (-)"], lines);
+        stop.Cancel();
+        await logging.WaitAsync(HangGuard);
+    }
     [Fact]
     public async Task A_question_asked_in_a_runtime_turn_is_answerable_in_it_and_closed_when_it_settles()
     {
@@ -836,7 +891,8 @@ public sealed class CopilotAcpAdapterTests
         }
     }
     readonly Clock clock = new();
-    void Clocked(bool forms = false) => adapter = new(new AcpClient(agent), @"C:\work", forms: forms, wait: clock.Wait);
+    DateTimeOffset now = DateTimeOffset.UnixEpoch;
+    void Clocked(bool forms = false) => adapter = new(new AcpClient(agent), @"C:\work", forms: forms, wait: clock.Wait) { Clock = () => now };
     // The CLI's own words for a managed policy it could not apply (1.0.126), never to be logged.
     void Fail(JsonElement prompt, int code = -32603) => agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}},"error":{"code":{{{code}}},"message":"Execution failed: GenericFailure, Managed MCP policy could not be applied"}}""");
 

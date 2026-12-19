@@ -25,6 +25,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public static readonly TimeSpan IdleSettleAfter = TimeSpan.FromSeconds(60);
     // A turn its own idle settled without the prompt response (#8353): settled, never proof the input was processed.
     const string IdleUnanswered = "idle-unanswered";
+    // A turn with no runtime activity this long with prompts held behind it (SilentHeld), or at all (SilentAfter), faults turn-silent (#8353
+    // part 2): the keeper raises it in its turn report so the host can act; nothing is ended or sent here. Checked every SilentCheck.
+    public static readonly TimeSpan SilentHeld = TimeSpan.FromMinutes(10), SilentAfter = TimeSpan.FromMinutes(30), SilentCheck = TimeSpan.FromSeconds(30);
+    const string TurnSilent = "turn-silent";
     // 2 s, doubling, at most 5 min between attempts.
     internal static TimeSpan Backoff(int failures) => TimeSpan.FromSeconds(Math.Min(300, 2 << Math.Min(failures - 1, 8)));
     readonly Func<TimeSpan, CancellationToken, Task> after = wait ?? Task.Delay;
@@ -55,7 +59,14 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
     }
     // Claimed: its end is being taken, by the prompt response or by its idle (SettleAsync), never both. Idles: its idles and model-turn starts seen.
-    sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End) { public readonly CancellationTokenSource Stall = new(); public bool Acted, Claimed; public int Idles; }
+    // Done: cancelled at its end. Heard: its last runtime activity (any session/update or session event for our session).
+    sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End)
+    {
+        public readonly CancellationTokenSource Stall = new(), Done = new();
+        public bool Acted, Claimed;
+        public int Idles;
+        public DateTimeOffset Heard;
+    }
     // An open session/request_permission or elicitation/create: the agent's request id, to answer it, its tool call (for resolution
     // evidence), the turn it was asked in (closed at that turn's end) and what is shown. A form's Question has Fields; a permission's has Options.
     sealed record Asked(JsonElement NativeId, string? ToolCall, string Turn, AcpQuestion Question);
@@ -108,7 +119,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public (string Turn, DateTimeOffset Since, int Held)? Running { get { lock (gate) { return current is { } t ? (t.Id, since, held.Count)
         : runtime is { } r ? (r.Id, r.Since, held.Count) : null; } } }
     // The same, with how many held prompts are urgent: what the keeper reports to its host (KeeperTurnReport).
-    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent), RuntimeEpoch)
+    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent), RuntimeEpoch, fault is TurnSilent ? fault : null)
         : runtime is { } r ? new(r.Id, r.Since, held.Count, held.Count(o => o.Urgent), RuntimeEpoch) : null; } } }
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
     public bool CanLoadSession { get; private set; }
@@ -329,17 +340,22 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             (current, writing, turn.Op.Now.State, since) = (turn, null, early ? RuntimeIngested : ProviderAdmitted, Clock());
+            turn.Heard = since;
             Emit("turn-start", turn, ProviderAdmitted); if (early) { Emit("ingested", turn, RuntimeIngested); Recovered(); }
         }
         turn.Op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
         _ = Watch(turn);
+        _ = SilentAsync(turn);
         string stop;
         // A response to a turn its idle already settled (the CLI answers it once the background work is done, or "cancelled" when the next
         // prompt goes) is ignored.
         try { stop = (await response).GetProperty("stopReason").GetString() ?? throw new KeyNotFoundException(); }
         catch (AcpException e) when (e.Message != AcpClient.MalformedResponse) { if (Claim(turn)) { await Failed(turn, body, e.Code); } return; }
         // No definitive turn end: the op reconciles and `current` stays set, so one-prompt-per-turn keeps dispatch blocked until exit or close.
-        catch (Exception e) when (e is IOException or AcpException or KeyNotFoundException or InvalidOperationException) { if (Claim(turn)) { Lose(turn); turn.End.TrySetResult(null); } return; }
+        catch (IOException) { if (Claim(turn)) { Lose(turn); turn.End.TrySetResult(null); } return; }
+        // A malformed answer (#8353): it came, so the agent is done with the prompt, but it proves nothing. The op reconciles and the turn is
+        // left unclaimed, for its idle to settle (SettleAsync) or the silent bound to raise.
+        catch (Exception e) when (e is AcpException or KeyNotFoundException or InvalidOperationException) { lock (gate) { if (!turn.Claimed) { Lose(turn); } } return; }
         if (!Claim(turn)) { return; }
         await End(turn, stop);
         _ = PumpAsync();
@@ -403,9 +419,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (stop is not null) { ended[turn.Id] = stop; }
             current = null;
             turn.Stall.Cancel();
+            turn.Done.Cancel();
             orphaned = EndUnderGate(turn.Id);
             Emit(stop is null ? "prompt-error" : "turn-end:" + stop, turn, stop is null or "cancelled" or "error" or IdleUnanswered ? null : Processed);
-            if (stop is not (null or "error")) { Recovered(); }
+            if (stop is not (null or "error") || fault is TurnSilent) { Recovered(); }
         }
         await CloseOrphansAsync(orphaned);
         turn.End.TrySetResult(stop);
@@ -527,6 +544,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             var update = p.ValueKind == JsonValueKind.Object && p.TryGetProperty("update", out var up) ? up : default;
+            if (method == "session/update" && Text(p, "sessionId") == sessionId && current is { } heard) { Heard(heard); }
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") is "tool_call" or "tool_call_update"
                 && Text(update, "toolCallId") is { } tool && Live is { } toolTurn)
             {
@@ -549,13 +567,16 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // starts while our prompt write is in flight is read as ours.
     void OnSessionEvent(JsonElement p)
     {
-        if (p.ValueKind != JsonValueKind.Object || p.TryGetProperty("agentId", out _)) { return; }
+        if (p.ValueKind != JsonValueKind.Object) { return; }
+        // A subagent's events are activity for our turn (Heard), never its end.
+        var sub = p.TryGetProperty("agentId", out _);
         var data = p.TryGetProperty("data", out var d) ? d : default;
         Asked[] orphaned;
         lock (gate)
         {
             if (sessionId is null || Text(p, "sessionId") != sessionId || lost || writing is not null) { return; }
-            if (current is { } mine) { Settling(mine, Text(p, "type"), data); return; }
+            if (current is { } mine) { Heard(mine); if (!sub) { Settling(mine, Text(p, "type"), data); } return; }
+            if (sub) { return; }
             switch (Text(p, "type"))
             {
                 case "assistant.turn_start" when runtime is null:
@@ -587,10 +608,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     async Task SettleAsync(Turn turn, int idle, bool aborted)
     {
-        try { await after(IdleSettleAfter, turn.Stall.Token); } catch (OperationCanceledException) { return; }
+        try { await after(IdleSettleAfter, turn.Done.Token); } catch (OperationCanceledException) { return; }
         lock (gate)
         {
-            if (current != turn || turn.Idles != idle || turn.Claimed) { return; }
+            if (current != turn || turn.Idles != idle || turn.Claimed || lost) { return; }
             turn.Claimed = true;
         }
         await End(turn, aborted ? "cancelled" : IdleUnanswered);
@@ -598,6 +619,22 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     // Takes the turn's end for its prompt response, unless its idle already settled it.
     bool Claim(Turn turn) { lock (gate) { return !turn.Claimed && (turn.Claimed = true); } }
+    // Under gate: runtime activity for our session while our turn runs; it clears a turn-silent fault.
+    void Heard(Turn turn) { turn.Heard = Clock(); if (fault is TurnSilent) { Recovered(); } }
+    // The silent bound: until the turn ends, a turn with no runtime activity for SilentHeld with prompts held, or SilentAfter at all, faults
+    // turn-silent once (it takes over a prompt-stalled fault; any other is kept). The keeper logs it and reports it with the turn (KeeperTurn.Fault).
+    async Task SilentAsync(Turn turn)
+    {
+        while (true)
+        {
+            try { await after(SilentCheck, turn.Done.Token); } catch (OperationCanceledException) { return; }
+            lock (gate)
+            {
+                if (current != turn || lost) { return; }
+                if (fault is null or "prompt-stalled" && Clock() - turn.Heard >= (held.Count > 0 ? SilentHeld : SilentAfter)) { Faulted(TurnSilent, turn); }
+            }
+        }
+    }
     // session/request_permission for our session becomes one open question, bound to the turn it was asked in. Its id is derived from this
     // incarnation and the agent's request id, so a duplicate keeps its mapping, a replay after it was answered or closed never reopens it,
     // and the same native id in another session or incarnation never collides (§6). The request's toolCall may carry only its id

@@ -2,8 +2,9 @@ namespace AgentBridge.Inbox.Keeper;
 
 // The turn a keeper's session is in, as the keeper reports it to its host: the turn's id, when its prompt was written, how many prompts are
 // held behind it and how many of those are urgent, and the runtime epoch the turn belongs to (what a host-admitted cancel is fenced on; null
-// from a keeper that does not say it). None between turns.
-public sealed record KeeperTurn(string Turn, DateTimeOffset Since, int Held, int Urgent, Guid? Epoch = null);
+// from a keeper that does not say it), and the fault the keeper's adapter raised for it, if any (turn-silent: no runtime activity for too long;
+// sent only when set, so an older host still takes the report). None between turns.
+public sealed record KeeperTurn(string Turn, DateTimeOffset Since, int Held, int Urgent, Guid? Epoch = null, string? Fault = null);
 
 // FABLE-TURNS-REVIEW step 1 (inbox-contract §6): the keeper tells its host when a turn opens, while it stays open (held and urgent counts), and
 // when it ends, so the host can show mail held behind a turn instead of a silent "queued". Sent on each change, again over each new connection
