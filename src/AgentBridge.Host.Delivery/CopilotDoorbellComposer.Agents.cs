@@ -45,7 +45,7 @@ internal sealed partial class CopilotDoorbellComposer
 
     DoorbellKeys AgentType(string session, string text, Func<bool> paste, Func<bool> enter)
     {
-        owned.TryRemove(session, out _);
+        owned.TryRemove(session, out _); entered.TryRemove(session, out _);
         if (AgentReady(session, text) is not ({ } p, { } box) || AgentBound(session) is not (_, var agent)) { return DoorbellKeys.NotTyped; }
         var typed = Inject(p.Id, new KeySend(text, SubmitKey.None, 0, 0, box.Rows, box.Checks), AgentHeld(session, p, paste, paste: true));
         bool Whole(InjectionResult r) => r.TextWritten == text.Length && r.TextFingerprint == InjectionResult.Fingerprint(text);
@@ -55,6 +55,7 @@ internal sealed partial class CopilotDoorbellComposer
             return typed?.Status switch { InjectionStatus.NothingTyped => DoorbellKeys.NotTyped, InjectionStatus.Interrupted => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
         }
         var sent = AgentSubmit(session, p, agent, text, enter, recovery: false);
+        if (sent?.Status == InjectionStatus.Typed && Whole(typed)) { entered[session] = (p, text); }
         if (sent is { Status: not InjectionStatus.Typed } && !ReferenceEquals(sent, Lost) && (sent.Status == InjectionStatus.NothingTyped || (sent.SubmitWritten ?? sent.EnterWritten) == false)
             && Whole(typed)) { owned[session] = (p, text); }
         return sent?.Status switch { InjectionStatus.Typed => DoorbellKeys.Submitted, InjectionStatus.NothingTyped => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
@@ -65,6 +66,17 @@ internal sealed partial class CopilotDoorbellComposer
         if (AgentBound(session) is not ({ } p, var agent) || !owned.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
         var sent = AgentSubmit(session, p, agent, text, enter, recovery: true);
         if (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost)) { owned.TryRemove(session, out _); }
+        if (sent?.Status == InjectionStatus.Typed) { entered[session] = (p, text); }
+        return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
+    }
+
+    // #8543 review: Claude and Codex have no own-text clear, so words whose Enter went but which the agent left in its box are entered
+    // once more, as Copilot's are, on the same exact one-row idle read. Only this host's `entered` evidence counts, never a journal ring.
+    bool? AgentReenterOwn(string session, string text, Func<bool> enter)
+    {
+        if (AgentBound(session) is not ({ } p, var agent) || !entered.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
+        var sent = AgentSubmit(session, p, agent, text, enter, recovery: true);
+        if (sent?.Status != InjectionStatus.Typed && (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost))) { entered.TryRemove(session, out _); }
         return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
     }
 

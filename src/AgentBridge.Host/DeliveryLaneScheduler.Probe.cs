@@ -181,7 +181,9 @@ internal sealed partial class DeliveryLaneScheduler
                 // A leftover whose words have left an idle box (the person cleared it) is no longer one: an owed probe goes fresh next pass.
                 else if (!fresh && !landed && keys == MailboxDelivery.ProbeKeys.None && screen(session) is { Idle: true, Empty: true }) { leftover.Remove(target); }
                 foreach (var old in swept.Keys.Where(k => k.Session == session && k != target).ToArray()) { swept.Remove(old); }
-                if (landed && keys != MailboxDelivery.ProbeKeys.None) { swept[target] = swept.GetValueOrDefault(target) + 1; }
+                // #8543 review: every recovery spends a try, keyed or not, so one that keys nothing never retries each pass, shadowing
+                // fresh probes; past MaxSweeps the mail waits for Reprobe.
+                if (landed) { swept[target] = swept.GetValueOrDefault(target) + 1; }
                 // A probe that does not fit this console, or one a recovery cleared, is tried again at the next Reprobe (the console may
                 // widen); its mail stays held, never typed.
                 if (keys is MailboxDelivery.ProbeKeys.Landed or MailboxDelivery.ProbeKeys.Cleared || fresh && keys == MailboxDelivery.ProbeKeys.Unfit)
