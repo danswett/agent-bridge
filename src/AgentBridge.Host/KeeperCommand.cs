@@ -84,10 +84,20 @@ public static class KeeperCommand
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
                     _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token);
                     _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token);
-                    // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
-                    _ = KeeperWatch.RunAsync(() => adapter.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
+                    // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent. #8600:
+                    // the count is the session's whole backlog, not only the one prompt ACP holds while the drain's pass waits on it.
+                    KeeperDrain? opened = null;
+                    int Behind(int held)
+                    {
+                        // Read off the store; at keeper end the drain may be gone, and the runtime's own count still stands.
+                        try { return held > 0 && Volatile.Read(ref opened) is { } d ? Math.Max(held, d.Backlog) : held; }
+                        catch (Exception e) when (e is not OutOfMemoryException) { return held; }
+                    }
+                    _ = KeeperWatch.RunAsync(() => adapter.Running is { } r ? r with { Held = Behind(r.Held) } : null, () => DateTimeOffset.UtcNow, error.WriteLine,
+                        KeeperWatch.Every, KeeperWatch.After, linked.Token);
                     // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1).
-                    _ = KeeperTurnReport.RunAsync(() => adapter.TurnReport, () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
+                    _ = KeeperTurnReport.RunAsync(() => adapter.TurnReport is { } t ? t with { Held = Behind(t.Held) } : null,
+                        () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
                         async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, Turn(t), ct: c), "reported"),
                         () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
@@ -98,7 +108,7 @@ public static class KeeperCommand
                             await forms.ReportAllAsync(over, c2);
                             return null;
                         }, c),
-                        session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
+                        session => Drain(host!, session, adapter, error, d => Volatile.Write(ref opened, d)), link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
                         // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
                         exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"));
@@ -158,11 +168,12 @@ public static class KeeperCommand
     static string? Text(JsonElement reply, string name) =>
         reply.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error)
+    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error, Action<KeeperDrain> opened)
     {
         var store = InboxStore.Open(host.Store, host.Account, () => DateTimeOffset.UtcNow);
         var drain = KeeperDrain.TryOpen(Path.Combine(host.Store, "drain-locks"), store, host.Account, session, adapter, () => DateTimeOffset.UtcNow);
         if (drain is null) { store.Dispose(); return null; }
+        opened(drain);
         return KeeperDrainHandle.Of(drain, DrainEvery, e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
     }
 
