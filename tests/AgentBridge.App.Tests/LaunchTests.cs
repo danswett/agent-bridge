@@ -307,8 +307,26 @@ public sealed class LaunchTests : IAsyncLifetime
         await launch.RefreshAsync();
         Assert.Equal("Copilot bridge 2", TestUi.Read(() => launch.FleetName));
 
+        // A title may be the conversation's own, not a name the session holds: the host decides that one.
         ui.Post(() => launch.FleetName = "Copilot bridge");
+        Assert.Equal("", TestUi.Read(() => launch.FleetNameError));
+
+        // A name the Fleet roster publishes for a live session is said under the box once read, and freed once read gone.
+        var told = 0;
+        launch.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(LaunchViewModel.FleetNameError)) { Interlocked.Increment(ref told); } };
+        object[] rows = [new { machine = "host-id", node = "agent_bridge_0000000000000001", state = "idle", name = "Copilot bridge" }];
+        host.On("fleet.list", _ => new { machines = new object[] { new { machine = "host-id", state = "online", machineName = "Test PC", complete = true } }, sessions = rows });
+        await main.ReadRosterAsync();
+        await Wait.UntilAsync(() => Volatile.Read(ref told) == 1, "the error told");
         Assert.Equal("A live session is already named Copilot bridge.", TestUi.Read(() => launch.FleetNameError));
+        rows = [];
+        await main.ReadRosterAsync();
+        await Wait.UntilAsync(() => Volatile.Read(ref told) == 2, "the error told again");
+        Assert.Equal("", TestUi.Read(() => launch.FleetNameError));
+        rows = [new { machine = "host-id", node = "agent_bridge_0000000000000001", state = "idle", name = "Copilot bridge" }];
+        await main.ReadRosterAsync();
+        await Wait.UntilAsync(() => Volatile.Read(ref told) == 3, "the error told once more");
+
         ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
         Assert.Equal("Not launched: a live session is already named Copilot bridge.", TestUi.Read(() => launch.Problem));
         Assert.Empty(Sent());
@@ -321,6 +339,21 @@ public sealed class LaunchTests : IAsyncLifetime
         await launch.RefreshAsync();
         Assert.Equal("Mine", TestUi.Read(() => launch.FleetName));
         Assert.True(launch.HasDraft);
+    }
+
+    // A machine with named launches off refuses any fleet name: none is suggested there, and one typed still goes for the host to answer.
+    [Fact]
+    public async Task No_fleet_name_is_suggested_where_named_launches_are_off_and_a_typed_one_is_kept()
+    {
+        Assert.Equal("Copilot bridge", launch.FleetName);
+        host.Status = FakeHost.StatusOf() with { Settings = new HostSettingsView(true, FleetLaunchRule: "off") };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => connection.Status?.Settings.FleetLaunchRule == "off", "the rule taken in");
+        await launch.RefreshAsync();
+        Assert.Equal("", TestUi.Read(() => launch.FleetName));
+        ui.Post(() => launch.FleetName = "Mine");
+        await launch.RefreshAsync();
+        Assert.Equal("Mine", TestUi.Read(() => launch.FleetName));
     }
 
     // ui.md 6.15 rule 1 (#7719): More options is closed the first time; while closed, what in it differs from the machine's defaults

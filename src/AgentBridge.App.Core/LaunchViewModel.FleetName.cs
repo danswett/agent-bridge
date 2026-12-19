@@ -3,8 +3,9 @@ using System.Text;
 namespace AgentBridge.App.Core;
 
 // ui.md 6.15 rule 5 (#7713): the Fleet name box holds a suggestion from the agent and workspace ("Copilot Bridge", " 2" when that name
-// is taken) until the person edits or clears it; no redraw replaces what they did. Taken: a live session listed on a machine this app
-// holds with that title (a session launched with a fleet name is listed under it), never asked of the network. The host stays the authority.
+// is taken) until the person edits or clears it; no redraw replaces what they did. Taken: a name the cached Fleet roster publishes, a
+// session title on a machine this app holds, or a name it launched with; only the roster's names are refused. No read of its own: the
+// host stays the authority. Nothing is suggested for a machine with named launches off.
 public sealed partial class LaunchViewModel
 {
     string fleetName = "";
@@ -34,12 +35,24 @@ public sealed partial class LaunchViewModel
         !ValidFleetName(name) ? "A fleet name is 1 to 64 letters, digits, spaces or _.+()- characters."
         : Listed(name) ? $"A live session is already named {name}." : null;
 
-    bool Listed(string name) => main.AllMachines.Any(m => m.Host.Sessions.All.Any(s => s.Title == name));
+    // A name is refused under the box only when positively held: published for a current session by the Fleet roster this app last
+    // read (a title may be the conversation's own). Session titles and names this app launched with only steer the suggestion.
+    bool Listed(string name) => main.RosterNames.Contains(name);
+
+    // A roster read: what is said under the box follows it, whatever the person typed.
+    void FleetNamesRead()
+    {
+        SuggestFleetName();
+        Raise(nameof(FleetNameError));
+    }
+
+    // A machine with named launches off (fleetNames.launchRule) refuses any fleet name: nothing is suggested for it.
+    bool NamesOff => machine?.Host.Status?.Settings.FleetLaunchRule == "off";
 
     void SuggestFleetName()
     {
         if (fleetNameEdited || options is null) { return; }
-        var suggested = ShowFleetName && AgentOf(agent?.Value)?.Label is { } label ? Unique(Clean($"{label} {workspace?.Value}")) : "";
+        var suggested = ShowFleetName && !NamesOff && AgentOf(agent?.Value)?.Label is { } label ? Unique(Clean($"{label} {workspace?.Value}")) : "";
         if (suggested == fleetName) { return; }
         fleetName = suggested;
         Raise(nameof(FleetName));
@@ -69,7 +82,7 @@ public sealed partial class LaunchViewModel
     string Unique(string name)
     {
         if (name.Length == 0) { return ""; }
-        bool Taken(string n) => launchedNames.Contains(n) || Listed(n);
+        bool Taken(string n) => launchedNames.Contains(n) || Listed(n) || main.AllMachines.Any(m => m.Host.Sessions.All.Any(s => s.Title == n));
         if (!Taken(name)) { return name; }
         for (var i = 2; i < 100; i++) { if ($"{name} {i}" is var next && !Taken(next)) { return next; } }
         return "";
