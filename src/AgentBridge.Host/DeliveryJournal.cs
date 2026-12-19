@@ -498,11 +498,13 @@ public sealed partial class DeliveryJournal : IDisposable
         lock (gate)
         {
             var id = request.ToString("D");
-            var r = Find(request) ?? (mailbox.TryGetValue(id, out var e) ? e.Accepted : null);
-            return r?.ReceiptDigest is { } held && CryptographicOperations.FixedTimeEquals(
-                Encoding.ASCII.GetBytes(held), Encoding.ASCII.GetBytes(Receipt(id, dataSha256)));
+            return (Find(request) ?? (mailbox.TryGetValue(id, out var e) ? e.Accepted : null)) is { } r && Proves(r, dataSha256);
         }
     }
+
+    internal bool Proves(DeliveryJournalRecord record, string dataSha256) =>
+        record.ReceiptDigest is { } held && CryptographicOperations.FixedTimeEquals(
+            Encoding.ASCII.GetBytes(held), Encoding.ASCII.GetBytes(Receipt(record.Header.Id, dataSha256)));
 
     byte[] Mac(DeliveryJournalRecord record, string body, bool scratch = false) =>
         hmac.ComputeHash(StrictUtf8.GetBytes((scratch ? ScratchDomain + "\0" : "") +

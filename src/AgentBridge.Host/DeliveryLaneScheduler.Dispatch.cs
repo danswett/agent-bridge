@@ -192,8 +192,15 @@ internal sealed partial class DeliveryLaneScheduler
         return low == 0 ? 0 : cuts[low - 1];
     }
 
-    // #8018: whether the request's record was admitted for this signed text (its keyed receipt digest).
-    internal bool Proves(Guid request, string dataSha256) => journal.Proves(request, dataSha256);
+    // #8018, #8763: whether this sender's record of the request to this target was admitted for this signed text; bound as Query is.
+    internal bool Proves(Guid request, string target, DeliverySender sender, string dataSha256)
+    {
+        lock (sync)
+        {
+            return (journal.Find(request, target) ?? journal.Mailbox().FirstOrDefault(e => e.Id == request)?.Accepted) is { } r
+                && SameSender(r, target, sender) && journal.Proves(r, dataSha256);
+        }
+    }
 
     public string? BoundTarget(Guid request, DeliverySender sender)
     {
