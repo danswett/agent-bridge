@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using AgentBridge.Host.Delivery.AgentReplies;
 using AgentBridge.Protocol;
 
@@ -38,16 +39,15 @@ public sealed partial class ReplyService
     // before a press or before an empty box could be credited to one; "composer-unverified" when it cannot be shown either way.
     // Codex is never pressed: it ignores control characters sent as characters (only real key events edit its box), so its
     // words are left marked instead.
-    async Task<string?> WithdrawAsync(AgentKind agent, int pid, string owned, int typed, Func<string?> fence, Func<bool> unchanged, bool revoked, bool requireIdle, IReadOnlyList<ScreenRow> was)
+    async Task<string?> WithdrawAsync(AgentKind agent, int pid, string owned, int typed, Func<string?> fence, Func<bool> unchanged, bool revoked, bool requireIdle, IReadOnlyList<ScreenRow> was, StrongBox<bool> pressed)
     {
-        var pressed = false;
         for (var round = 0; round < WithdrawRounds; round++)
         {
             ConsoleScreen screen;
             try { screen = await injector.ReadScreenAsync(pid); }
             catch (Exception e) { log($"could not read the screen to take back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
             if (screen.Rows is not { } rows || Find(agent, rows, rows.Count, owned, screen.Cursor) is not { } box) { return "composer-unverified"; }
-            if (box.Empty) { return !pressed ? EmptiedUnpressed : unchanged() ? null : TranscriptAdvanced; }
+            if (box.Empty) { return !pressed.Value ? EmptiedUnpressed : unchanged() ? null : TranscriptAdvanced; }
             // #8527: once the box held someone else's words it is never pressed on again, whatever it shows later.
             if (revoked) { return ForeignDraft; }
             // #8527 review (r4987542642): a box showing every planned word still claims only what was provably written.
@@ -63,7 +63,7 @@ public sealed partial class ReplyService
             try { result = await ResumeKeysAsync(pid, plan); }
             catch (Exception e) { log($"the injector failed taking back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
             if (result.Status != InjectionStatus.Typed) { return "composer-unverified"; }
-            pressed = true;
+            pressed.Value = true;
             await Task.Delay(options.PollInterval, options.Time);
         }
         return "composer-unverified";
@@ -71,7 +71,7 @@ public sealed partial class ReplyService
 
     // The lane's resume for a stopped handoff: "cleared" once its words are out of the box, so Parked offers the send
     // again under a fresh id; otherwise the reason it stays parked, retried under the delivery gate and typing slot.
-    Func<Task<string?>> AgentWithdraw(Session session, string requestId, int pid, string owned, int typed, bool cleared, bool revoked, Func<string?> fence, Func<bool> unchanged, bool requireIdle, IReadOnlyList<ScreenRow> was)
+    Func<Task<string?>> AgentWithdraw(Session session, string requestId, int pid, string owned, int typed, bool cleared, bool revoked, Func<string?> fence, Func<bool> unchanged, bool requireIdle, IReadOnlyList<ScreenRow> was, StrongBox<bool> pressed)
     {
         return async () =>
         {
@@ -86,7 +86,7 @@ public sealed partial class ReplyService
                 try
                 {
                     if (gate.HasUncertainWorker) { return "composer-unverified"; }
-                    var left = await WithdrawAsync(session.Agent, pid, owned, typed, fence, unchanged, revoked, requireIdle, was);
+                    var left = await WithdrawAsync(session.Agent, pid, owned, typed, fence, unchanged, revoked, requireIdle, was, pressed);
                     revoked |= left == ForeignDraft;
                     // P1: emptied without a press, its words may have been sent: the lane goes on unconfirmed, nothing offered again.
                     if (left == EmptiedUnpressed)

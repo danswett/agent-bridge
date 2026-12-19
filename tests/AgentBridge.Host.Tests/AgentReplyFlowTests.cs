@@ -1122,6 +1122,32 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
     }
 
+    // #8504 (c), CCR r4987534345: the host's own press emptied the box but the read after it failed; the resume that then
+    // finds the box empty credits that press, so the send is taken back and offered again, not let go unconfirmed.
+    [Fact]
+    public async Task A_lane_handoff_the_host_pressed_out_before_a_failed_read_is_offered_again()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var typed = "";
+        console.OnInject = plan =>
+        {
+            if (Typed(plan) == "\u0005\u0015") { typed = ""; console.Rows = ClaudeIdle(); console.FailReads = true; return; }
+            typed += Typed(plan);
+            console.Rows = ClaudeIdle(typed);
+        };
+        console.Result = plan => plan.Sends.Any(s => s.Submit != SubmitKey.None) ? new InjectionResult(InjectionStatus.NothingTyped, "stopped before typing") : null;
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains(logged, l => l.Contains("withdraw composer-unverified", StringComparison.Ordinal));
+        console.FailReads = false;
+        Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+        Assert.Single(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+    }
+
     // #8527 review (CCR r4987168378): the bound the box is read back against counts only what the stopped send provably wrote.
     // A send that typed nothing adds none of its text, an interrupted one only its written count, an unknown count none: a
     // person's matching characters past that bound are not the host's, so the box is never pressed on and stays marked.

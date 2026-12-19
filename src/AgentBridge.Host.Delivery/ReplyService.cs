@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Core.Processes;
@@ -1021,7 +1022,10 @@ public sealed partial class ReplyService : ISessionReplier
         async Task<Attempt> StoppedAsync(string words, string check, int? typed, int bound, IReadOnlyList<ScreenRow> was)
         {
             bool Moved() => Unchanged(hook: false);
-            var left = await WithdrawAsync(agent, pid, words, bound, Fence, Moved, revoked: false, requireIdle, was);
+            // #8504 (c): the host's own press is remembered across the stop and every resume, so a read that fails after
+            // it does not leave a later empty box looking emptied by someone else.
+            var pressed = new StrongBox<bool>();
+            var left = await WithdrawAsync(agent, pid, words, bound, Fence, Moved, revoked: false, requireIdle, was, pressed);
             log($"stopped typing a lane handoff into {name} {Short(session.Id)}: check={check}; {(typed is { } count ? $"{count} characters typed" : "typed part way")}; withdraw {left ?? "cleared"}");
             // P1: the box emptied without a press from the host, so its words may have been sent: never offered again.
             if (left == EmptiedUnpressed)
@@ -1039,7 +1043,7 @@ public sealed partial class ReplyService : ISessionReplier
                 ? "the input box no longer proves the reserved text; what was typed was taken back out"
                 : "the input box no longer proves the reserved text; no further keys will be sent, and what was typed may still be in the box");
             var again = withdrawals.AddOrUpdate(session.Id, 1, (_, c) => c + 1) <= MaxWithdrawals;
-            if (requestId is not null && again) { stopped = stopped with { ResumeHandoff = AgentWithdraw(session, requestId, pid, words, bound, left is null, left == ForeignDraft, Fence, Moved, requireIdle, was) }; }
+            if (requestId is not null && again) { stopped = stopped with { ResumeHandoff = AgentWithdraw(session, requestId, pid, words, bound, left is null, left == ForeignDraft, Fence, Moved, requireIdle, was, pressed) }; }
             return new Attempt(stopped, null, KeysWent: true);
         }
 
