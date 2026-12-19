@@ -11,6 +11,12 @@
 # harness or runner failed before the candidate was judged) is reported as "lab not run" and never
 # blocks. Nothing reads this workflow's result yet: ci.yml's publish gate is not wired to it.
 #
+# An invalid run is run once more, on a fresh runner: the `retry` job has the same steps and runs
+# them only when the first attempt left no pass and no fail (invalid, or a job that died before it
+# could say). The retry's verdict is the final one. Invalid twice is "lab not run twice": a warning
+# on the run that never fails the job, under record and under gate, because a lab that cannot run
+# must not hold every release, and the candidate was not judged, so it is not called a pass.
+#
 # By hand only, never on a pull request, so it never runs a pull request's own code by itself. No
 # secrets, no environment, contents: read; the job's tokens are cleared before the candidate is
 # built or the product runs, and the job neither restores nor saves an Actions cache.
@@ -39,9 +45,9 @@ jobs:
     runs-on: ${{ matrix.runner }}
     # A pack (about ten minutes), two waits of at most twenty, and the install either side of them.
     timeout-minutes: 120
-    permissions:
+    permissions: &read-only
       contents: read
-    strategy:
+    strategy: &architectures
       # Arm64 never holds x64 back (#8397 D6): each architecture is judged on its own.
       fail-fast: false
       matrix:
@@ -50,26 +56,45 @@ jobs:
           - { arch: arm64, runner: windows-11-arm }
     env:
       LAB_MODE: ${{ vars.AB_UPDATE_LAB }}
-    steps:
-      # The lab that judges is this workflow's own ref; the candidate is checked out beside it.
+      LAB_ATTEMPT: 1
+    # One list of steps for both attempts: after `decide`, every step runs only if it said go.
+    # The lab that judges is this workflow's own ref; the candidate is checked out beside it.
+    # (No comment between the anchor and its first step: zizmor 1.32's template-injection audit fails on one.)
+    steps: &attempt
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: The first attempt's verdict, if it left one
+        if: env.LAB_ATTEMPT == '2'
+        # No artifact is an attempt that judged nothing: the retry runs.
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: update-lab-${{ matrix.arch }}-attempt1
+          path: ${{ runner.temp }}/update-lab-first
+      - name: Whether this attempt runs
+        id: decide
+        shell: pwsh
+        run: ./quality/lab/update-lab.ps1 -Stage decide -Arch ${{ matrix.arch }} -Out "$env:RUNNER_TEMP/update-lab" -Attempt $env:LAB_ATTEMPT -First "$env:RUNNER_TEMP/update-lab-first"
       - name: The candidate
+        if: steps.decide.outputs.go == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ inputs.ref }}
           path: candidate
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        if: steps.decide.outputs.go == 'true'
         with:
           dotnet-version: '10.0.x'
       - name: Build the lab's probe, judge and loopback relay
+        if: steps.decide.outputs.go == 'true'
         shell: pwsh
         run: |
           dotnet build tools/AgentBridge.Quality -c Release; if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet build tools/AgentBridge.AcceptRelay -c Release; if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: vpk, in a folder of this job's own
+        if: steps.decide.outputs.go == 'true'
         shell: pwsh
         run: |
           $tools = Join-Path $env:RUNNER_TEMP 'vpk'
@@ -77,22 +102,25 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $tools | Add-Content $env:GITHUB_PATH
       - name: The newest published release, verified, as N-1
+        if: steps.decide.outputs.go == 'true'
         shell: pwsh
         env:
           # Read-only, and for this step alone: it only lists and downloads public release files.
           GH_TOKEN: ${{ github.token }}
         run: ./quality/lab/update-lab.ps1 -Stage download -Arch ${{ matrix.arch }} -Out "$env:RUNNER_TEMP/update-lab" -Repo ${{ github.repository }}
       - name: Pack the candidate as N and again as N+1
+        if: steps.decide.outputs.go == 'true'
         shell: pwsh
         run: ./quality/lab/update-lab.ps1 -Stage pack -Arch ${{ matrix.arch }} -Out "$env:RUNNER_TEMP/update-lab" -Candidate candidate
       - name: Install N-1, offer N then N+1, watch, uninstall and judge
+        if: steps.decide.outputs.go == 'true'
         shell: pwsh
-        run: ./quality/lab/update-lab.ps1 -Stage run -Arch ${{ matrix.arch }} -Out "$env:RUNNER_TEMP/update-lab" -Mode $env:LAB_MODE
+        run: ./quality/lab/update-lab.ps1 -Stage run -Arch ${{ matrix.arch }} -Out "$env:RUNNER_TEMP/update-lab" -Attempt $env:LAB_ATTEMPT -Mode $env:LAB_MODE
       - name: Upload the verdict, the run record and the probe's readings
-        if: always()
+        if: always() && steps.decide.outputs.go == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: update-lab-${{ matrix.arch }}
+          name: update-lab-${{ matrix.arch }}-attempt${{ env.LAB_ATTEMPT }}
           # Versions, fixed codes, times, numbers and the one line the updater last said, with the user's
           # folder taken out: no log of the product's is uploaded.
           path: |
@@ -101,3 +129,18 @@ jobs:
             ${{ runner.temp }}/update-lab/samples.jsonl
           if-no-files-found: warn
           retention-days: 14
+
+  retry:
+    name: retry (${{ matrix.arch }})
+    needs: lab
+    # Also after a first attempt that failed its job (a fail under gate on one architecture, a
+    # runner that died): each leg's own `decide` step says whether there is anything to run again.
+    if: ${{ !cancelled() && (vars.AB_UPDATE_LAB == 'record' || vars.AB_UPDATE_LAB == 'gate') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions: *read-only
+    strategy: *architectures
+    env:
+      LAB_MODE: ${{ vars.AB_UPDATE_LAB }}
+      LAB_ATTEMPT: 2
+    steps: *attempt

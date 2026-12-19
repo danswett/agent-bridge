@@ -75,7 +75,8 @@ internal static class UpdateLabVerdict
     }
 
     // Whether the job fails (#8399): never while recording; under gate only a fail blocks, and
-    // only this candidate. An invalid run did not judge the candidate, so it blocks nothing.
+    // only this candidate. An invalid run did not judge the candidate, so it blocks nothing,
+    // on the first attempt or the second.
     public static int ExitCode(string verdict, string mode) => mode switch
     {
         "record" => 0,
@@ -83,11 +84,22 @@ internal static class UpdateLabVerdict
         _ => throw new ArgumentException($"mode must be record or gate, not '{mode}'."),
     };
 
-    public static string Headline(string verdict, string mode) => verdict switch
+    // An invalid run is run once more on a fresh runner (the workflow's retry job), and that run's
+    // verdict is the final one. Invalid twice: the lab could not judge this candidate at all. The
+    // lab's design (#8399, "How a failing lab blocks") has that candidate ship marked "lab not
+    // run": an unusable lab must not hold every release, and it is not a pass either, so it is
+    // said in its own words and as a warning on the run, under record and under gate alike.
+    public const int Attempts = 2;
+
+    public static bool Final(string verdict, int attempt) => verdict != Invalid || attempt >= Attempts;
+
+    public static string Headline(string verdict, string mode, int attempt = 1) => verdict switch
     {
         Pass => "pass",
         Fail => mode == "gate" ? "fail: this candidate is blocked" : "fail (recorded only: the lab is not gating)",
-        _ => "lab not run (invalid: the candidate was not judged)",
+        _ when attempt < Attempts => "lab not run (invalid: the candidate was not judged)",
+        _ => mode == "gate" ? "lab not run twice (invalid again on a fresh runner): not judged, so not blocked, and not a pass"
+            : "lab not run twice (invalid again on a fresh runner: the candidate was not judged)",
     };
 
     static string Said(UpdateLabPhase phase) => phase.Detail.Length == 0 ? phase.Outcome : $"{phase.Outcome} ({phase.Detail})";

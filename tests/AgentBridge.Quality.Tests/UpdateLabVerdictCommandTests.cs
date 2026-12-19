@@ -17,6 +17,9 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
     [InlineData("mode must be record or gate, not 'off'.", "--run", "r", "--samples", "s", "--mode", "off", "--out", "o")]
     [InlineData("--limit-ms must be a whole number above zero.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--limit-ms", "0")]
     [InlineData("--limit-ms must be a whole number above zero.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--limit-ms", "-5")]
+    [InlineData("--attempt must be 1 or 2.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--attempt", "0")]
+    [InlineData("--attempt must be 1 or 2.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--attempt", "3")]
+    [InlineData("--attempt must be 1 or 2.", "--run", "r", "--samples", "s", "--mode", "gate", "--out", "o", "--attempt", "12")]
     public void Arguments_are_refused_before_anything_is_read_or_written(string expected, params string[] args)
     {
         // Were a bad value ever let through, whatever it wrote would land in the scratch folder.
@@ -36,9 +39,12 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         var summaryFile = Path.Combine(scratch, "summary.md");
         File.WriteAllText(summaryFile, "before\n");
         var exit = Program.Run(["update-lab-verdict", "--run", runFile, "--samples", samplesFile, "--mode", mode, "--out", resultFile, "--summary", summaryFile, .. more], output);
-        Assert.Equal("before\n" + output, File.ReadAllText(summaryFile));
+        // The job log gets what the summary gets, and after it only a warning for the run's page.
+        var (said, summary) = (output.ToString(), File.ReadAllText(summaryFile)["before\n".Length..]);
+        Assert.StartsWith(summary, said, StringComparison.Ordinal);
+        Assert.True(said.Length == summary.Length || said[summary.Length..].StartsWith("::warning title=Update lab not run twice::", StringComparison.Ordinal), said);
         using var document = JsonDocument.Parse(File.ReadAllText(resultFile));
-        return (exit, output.ToString(), document.RootElement.Clone());
+        return (exit, said, document.RootElement.Clone());
     }
 
     // Host away for 300 ms after the offer at 200 ms, as the harness and the probe would write it.
@@ -100,5 +106,36 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         Assert.Equal(reason, Assert.Single(result.GetProperty("reasons").EnumerateArray()).GetString());
         Assert.Contains(": lab not run (invalid: the candidate was not judged)\n", summary, StringComparison.Ordinal);
         Assert.DoesNotContain(scratch, File.ReadAllText(Path.Combine(scratch, "result.json")), StringComparison.OrdinalIgnoreCase);
+        // A first attempt that judged nothing is not the last word, and is not yet a warning.
+        Assert.Equal((1, false), (result.GetProperty("attempt").GetInt32(), result.GetProperty("final").GetBoolean()));
+        Assert.EndsWith("\nNot final: the lab is run once more on a fresh runner, and that run's verdict is the final one.\n", summary, StringComparison.Ordinal);
+        Assert.DoesNotContain("::warning", summary, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("gate", "lab not run twice (invalid again on a fresh runner): not judged, so not blocked, and not a pass")]
+    [InlineData("record", "lab not run twice (invalid again on a fresh runner: the candidate was not judged)")]
+    public void Invalid_again_on_the_retry_is_final_never_fails_the_job_and_warns_on_the_run(string mode, string headline)
+    {
+        var (exit, said, result) = Verdict(mode, Run, null, "--attempt", "2");
+        Assert.Equal((0, "invalid", headline, 2, true), (exit, result.GetProperty("verdict").GetString(), result.GetProperty("headline").GetString(),
+            result.GetProperty("attempt").GetInt32(), result.GetProperty("final").GetBoolean()));
+        Assert.StartsWith($"### Update lab, x64: {headline}\n", said, StringComparison.Ordinal);
+        Assert.EndsWith("\nThis is the retry on a fresh runner: its verdict is the final one.\n"
+            + "::warning title=Update lab not run twice::The update lab was invalid on two fresh runners, so this candidate was not judged. It is not blocked and it has not passed."
+            + Environment.NewLine, said, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_retrys_verdict_is_the_final_one_and_a_fail_on_it_still_blocks_under_gate()
+    {
+        var (pass, said, passed) = Verdict("gate", Run, Readings("...hh....."), "--attempt", "2");
+        Assert.Equal((0, "pass", 2, true), (pass, passed.GetProperty("verdict").GetString(), passed.GetProperty("attempt").GetInt32(), passed.GetProperty("final").GetBoolean()));
+        Assert.EndsWith("\nThis is the retry on a fresh runner: its verdict is the final one.\n", said, StringComparison.Ordinal);
+        var (fail, _, failed) = Verdict("gate", Run, Readings("...hh....."), "--attempt", "2", "--limit-ms", "299");
+        Assert.Equal((1, "fail", "fail: this candidate is blocked"), (fail, failed.GetProperty("verdict").GetString(), failed.GetProperty("headline").GetString()));
+        var (first, firstSaid, firstResult) = Verdict("gate", Run, Readings("...hh....."));
+        Assert.Equal((0, 1, true), (first, firstResult.GetProperty("attempt").GetInt32(), firstResult.GetProperty("final").GetBoolean()));
+        Assert.DoesNotContain("retry", firstSaid, StringComparison.Ordinal);
     }
 }

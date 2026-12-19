@@ -9,6 +9,8 @@
 #   download  the only stage with a token: finds and verifies the published Setup (as beta-acceptance.ps1 step 1).
 #   pack      builds the candidate as N with its own build/pack-app.ps1 and repacks it as N+1.
 #   run       installs, starts, offers, waits, uninstalls and judges.
+#   decide    whether this attempt runs at all: the first always does; the second (the workflow's
+#             retry job, on a fresh runner) only when the first left no pass and no fail.
 # A stage never throws: it records its phases in run.json, and the run stage always ends in a
 # verdict. Every wait is bounded; a product that never updates is a fail with what was last read.
 # Sessions are not started yet: a launch needs a host that is not elevated and, for a headless
@@ -16,13 +18,16 @@
 #Requires -Version 7
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][ValidateSet('download', 'pack', 'run')][string]$Stage,
+    [Parameter(Mandatory)][ValidateSet('decide', 'download', 'pack', 'run')][string]$Stage,
     [Parameter(Mandatory)][ValidateSet('x64', 'arm64')][string]$Arch,
     [Parameter(Mandatory)][string]$Out,
     [string]$Repo = 'danswett/agent-bridge',
     # The candidate's checkout, whose own scripts build it (pack).
     [string]$Candidate,
     [ValidateSet('record', 'gate')][string]$Mode = 'record',
+    # 2 is the one retry of an invalid run; -First is the folder the first attempt's result.json was downloaded to.
+    [ValidateSet(1, 2)][int]$Attempt = 1,
+    [string]$First,
     # How long each offered update is watched before it counts as never having happened.
     [ValidateRange(1, 60)][int]$WaitMinutes = 20)
 $ErrorActionPreference = 'Stop'
@@ -54,6 +59,17 @@ function Phase([string]$List, [string]$Name, [scriptblock]$Body) {
     }
     $run[$List] = @($run[$List]) + $entry
     Save-Run
+}
+
+if ($Stage -eq 'decide') {
+    # Only a verdict the first attempt itself wrote spares the retry: a job that died, timed out or
+    # uploaded nothing judged nothing, exactly as an invalid one did.
+    $verdict = ''
+    try { $read = (Get-Content (Join-Path $First 'result.json') -Raw | ConvertFrom-Json).verdict; if ($read -is [string]) { $verdict = $read } } catch { $verdict = '' }
+    $go = $Attempt -eq 1 -or $verdict -cnotin 'pass', 'fail'
+    Write-Host "attempt $Attempt$(if ($Attempt -gt 1) { ": the first attempt's verdict was '$($verdict -creplace '[^a-z]', '?')'" }): $(if ($go) { 'the lab runs' } else { 'nothing to run again' })"
+    if ($env:GITHUB_OUTPUT) { "go=$("$go".ToLowerInvariant())" | Add-Content $env:GITHUB_OUTPUT }
+    return
 }
 
 if ($Stage -eq 'download') {
@@ -309,5 +325,5 @@ finally {
     Save-Run
 }
 $summary = if ($env:GITHUB_STEP_SUMMARY) { @('--summary', $env:GITHUB_STEP_SUMMARY) } else { @() }
-dotnet $quality update-lab-verdict --run $runFile --samples $samples --mode $Mode.ToLowerInvariant() --out (Join-Path $Out 'result.json') @summary
+dotnet $quality update-lab-verdict --run $runFile --samples $samples --mode $Mode.ToLowerInvariant() --attempt $Attempt --out (Join-Path $Out 'result.json') @summary
 exit $LASTEXITCODE
