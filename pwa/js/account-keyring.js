@@ -48,6 +48,17 @@ export async function readManifest(bytes, account) {
   return { account, epoch: v.epoch, commitment: v.commitment, holders, pending: valid, dropped: pending.length - valid.length };
 }
 
+// Web Locks span tabs; without them, a per-name chain still orders the keyrings in this realm.
+const chains = new Map();
+const serial = (name, task) => {
+  if (globalThis.navigator?.locks?.request) { return navigator.locks.request(name, task); }
+  const run = (chains.get(name) ?? Promise.resolve()).then(task, task);
+  const tail = run.catch(() => {});
+  chains.set(name, tail);
+  tail.then(() => { if (chains.get(name) === tail) { chains.delete(name); } });
+  return run;
+};
+
 // records: { get(kind, id), put(kind, id, expectedVersion, bytes) } resolving to relay.js's
 // { error, version, body }. identity: { deviceId, key: { privateKey, public } } (identity.js).
 // store: { get(), put(value), delete() } for this account's kept key, in IndexedDB.
@@ -62,7 +73,11 @@ export class Keyring {
 
   // One pass: { state: 'ready', key } with key { epochKey, epoch }, or { state: 'waiting' } for a
   // device no holder has wrapped to yet, or { state: 'unavailable', reason }.
-  async pull() {
+  // Serialized per account across keyrings and tabs: two first pulls sharing a kept-key slot would
+  // otherwise each stage a candidate there, and the loser could discard the committed winner.
+  pull() { return serial(`account-key-p1:${this.account}`, () => this.#pull()); }
+
+  async #pull() {
     const got = await this.records.get('manifest', P1.id);
     if (got.error === 'not-found') { return this.#create(); }
     if (got.error) { return { state: 'unavailable', reason: got.error }; }
@@ -119,7 +134,7 @@ export class Keyring {
     await this.store.put({ epoch, epochKey });
     const put = await this.records.put('manifest', P1.id, 0, encodeManifest(m));
     // Another device created it first: its key is the account's, so this candidate goes unused.
-    if (put.error === 'conflict') { return this.pull(); }
+    if (put.error === 'conflict') { return this.#pull(); }
     if (put.error) { return { state: 'unavailable', reason: put.error }; }
     // Its own wrap (§4), so it can recover the key if this browser's storage is cleared.
     m.hash = await manifestHash(m);
