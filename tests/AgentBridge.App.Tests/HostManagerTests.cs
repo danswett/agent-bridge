@@ -332,6 +332,7 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.False(m.CutOver());
         var cut = tasks.Xml(m.TaskName)!;
         Assert.DoesNotContain("LogonTrigger", cut);
+        Assert.Contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>", cut);
         Assert.Equal(XDocument.Parse(signIn).Descendants().Single(e => e.Name.LocalName == "Actions").ToString(),
             XDocument.Parse(cut).Descendants().Single(e => e.Name.LocalName == "Actions").ToString());
 
