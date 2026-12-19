@@ -611,7 +611,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             foreach (var request in Channels.Connected())
             {
                 if (store.Launch(request) is not { Registered: true, Session: { } session }) { continue; }
-                var silent = Channels.TurnOf(session, at) is not null && observed?.Invoke(session) is { Asking: false } seen && at - seen.LastEvent >= DeafAfter;
+                var silent = Channels.TurnOf(session, at) is not null && observed?.Invoke(session) is { Asking: false, Tool: false } seen && at - seen.LastEvent >= DeafAfter;
                 var wasDeaf = shownKeepers.TryGetValue(session, out var was) && was.Deaf;
                 var deaf = silent && (wasDeaf || !newlyDeaf);
                 if (deaf && !wasDeaf)

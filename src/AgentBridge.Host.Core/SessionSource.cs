@@ -240,7 +240,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // called is still running, which writes nothing until it ends.
     public (DateTimeOffset LastEvent, bool Asking, bool Tool)? Heard(string id)
     {
-        lock (_gate) { return _entries.TryGetValue(id, out var e) ? (e.LastEvent ?? e.Full.UpdatedAt, e.Full.Question is not null, false) : null; }
+        lock (_gate) { return _entries.TryGetValue(id, out var e) ? (e.LastEvent ?? e.Full.UpdatedAt, e.Full.Question is not null, e.Full.Activity.CurrentTool is { Status: ToolStatus.Running }) : null; }
     }
 
     public long? StopSafetyGeneration
