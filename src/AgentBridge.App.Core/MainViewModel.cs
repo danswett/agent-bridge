@@ -710,7 +710,8 @@ public sealed partial class MainViewModel : Observable
     public event Action? DueChanged;
 
     // How long until Tick next has work: a second on screen; off screen, until the next toast is
-    // due, or null when none is.
+    // due, never more than LongestSleep (a wall clock set back, or a timer that missed, is put right
+    // by the next wake), or null when none is pending at all.
     public TimeSpan? NextDue
     {
         get
@@ -723,9 +724,11 @@ public sealed partial class MainViewModel : Observable
             }
             if (next is not { } due) { return null; }
             var wait = due - Time.GetUtcNow();
-            return wait > TimeSpan.Zero ? wait : TimeSpan.Zero;
+            return wait <= TimeSpan.Zero ? TimeSpan.Zero : wait > LongestSleep ? LongestSleep : wait;
         }
     }
+
+    public static readonly TimeSpan LongestSleep = TimeSpan.FromSeconds(30);
 
     void Due() { if (!onScreen) { DueChanged?.Invoke(); } }
 

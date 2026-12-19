@@ -23,6 +23,7 @@ public partial class App : Application
     TrayIcon? tray;
     DispatcherTimer? timer;
     static readonly TimeSpan MinDueWait = TimeSpan.FromMilliseconds(50);
+    ResumeNotifier? dueResume;
     DispatcherTimer? updateTimer;
     AutoUpdater? autoUpdater;
     UpdateReporter? updateReporter;
@@ -389,6 +390,8 @@ public partial class App : Application
             Arm();
         });
         main.DueChanged += Arm;
+        // Back from sleep the timer's wait has not counted the time away: what fell due meanwhile goes now.
+        dueResume = new ResumeNotifier(() => queue.TryEnqueueGuarded(Arm));
         window.OnScreenChanged += shown => main.OnScreen = shown;
         main.OnScreen = window.IsOpen;
         Arm();
@@ -658,6 +661,7 @@ public partial class App : Application
         if (quitting) { return; }
         quitting = true;
         timer?.Stop();
+        dueResume?.Dispose();
         updateTimer?.Stop();
         // What was seen since the last tick's flush (SessionOrder.MarkSeen).
         main?.Order.Flush();
