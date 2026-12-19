@@ -302,7 +302,8 @@ export class SessionOrder {
     if (s.order.length + s.pinned.length > MAX_KEYS) {
       const live = new Set(all.map((e) => this.#keyOf(e)));
       for (let i = s.order.length - 1; i >= 0 && s.order.length + s.pinned.length > MAX_KEYS; i--) {
-        if (!live.has(s.order[i])) { delete s.seenTurns[s.order[i]]; s.order.splice(i, 1); }
+        // A role's row is never trimmed: it outlasts a vacancy for its successor (session-order-roaming.md §13).
+        if (!live.has(s.order[i]) && !s.order[i].startsWith(`${ROLE_HOST}\n`)) { delete s.seenTurns[s.order[i]]; s.order.splice(i, 1); }
       }
     }
     if (changed) { this.#save(); }
