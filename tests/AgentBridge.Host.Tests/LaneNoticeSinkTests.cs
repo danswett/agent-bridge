@@ -63,6 +63,15 @@ public sealed class LaneNoticeSinkTests
     }
 
     [Fact]
+    public void A_cut_off_send_awaiting_its_take_back_is_told_recovery_pending()
+    {
+        using var sink = new LaneNoticeSink(null);
+        var id = Guid.NewGuid();
+        sink.Accept(Event(id, DeliveryNoticeCause.RecoveryPending, "SECRET"));
+        Assert.Equal($"cut off id={id:D}: recovery pending", sink.Describe(id));
+    }
+
+    [Fact]
     public void The_same_id_and_cause_is_kept_once()
     {
         using var sink = new LaneNoticeSink(null);

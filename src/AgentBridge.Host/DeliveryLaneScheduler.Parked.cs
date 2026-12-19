@@ -2,8 +2,9 @@ using AgentBridge.Protocol;
 namespace AgentBridge.Host;
 internal sealed partial class DeliveryLaneScheduler
 {
+    // Pending: the ids whose senders were told recovery is pending, so are told again however the park lets go (#8537 review).
     // Why: the dispatch's own reason, kept so a send taken back out and offered again still says what stopped it (#8504).
-    sealed record Parked(Func<Task<string?>> Resume, (DeliveryHeader Header, string Body)[] Sent, QueueDeferral Deferral) { public string? Why { get; init; } }
+    sealed record Parked(Func<Task<string?>> Resume, (DeliveryHeader Header, string Body)[] Sent, QueueDeferral Deferral) { public string? Why { get; init; } public string[] Pending { get; init; } = []; }
     readonly Dictionary<string, Parked> parked = new(StringComparer.Ordinal);
     // #6110: released parks whose words the agent may still record, observed at each later pass with no key and no hold on the lane,
     // for as long as the host's own late watch (Program's LateWatch): an idle session is not kept in the pump's work set for good.
@@ -115,6 +116,12 @@ internal sealed partial class DeliveryLaneScheduler
                         DeliveryNoticeCause.Reoffered) { Again = fresh });
                 }
                 if (journal.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
+            }
+            // Let go without being offered again: a sender told recovery was pending now hears it stays unconfirmed.
+            if (!delivered)
+            {
+                foreach (var (header, _) in entry.Sent.Where(s => entry.Pending.Contains(s.Header.Id) && !told.Any(n => n.Item.Id == s.Header.Id)))
+                { told.Add(new(session, header, $"Target {session}: handoff unconfirmed; no retry.", DeliveryNoticeCause.Unconfirmed)); }
             }
             foreach (var n in told) { notice(n); }
             return LaneResult.HandedOff;

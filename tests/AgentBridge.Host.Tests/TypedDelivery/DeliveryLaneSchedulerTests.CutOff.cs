@@ -35,4 +35,29 @@ public sealed partial class DeliveryLaneSchedulerTests
         Assert.Contains((first.ToString("D"), DeliveryNoticeCause.Reoffered), f.Causes);
         Assert.Contains(f.Notices, n => n.Id == first.ToString("D") && n.Reason.Contains($"offered again as {fresh:D}"));
     }
+
+    // #8537 review (CCR r4987201973): while the host may still take a cut-off send back out and offer it again, its sender is
+    // told recovery is pending, not "not retried"; once the park lets go without offering it again, it is told unconfirmed.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_cut_off_send_awaiting_its_take_back_is_told_recovery_pending_until_the_park_lets_go(bool letGo)
+    {
+        string? next = "composer-unverified";
+        using var f = new Fake(dispatch: true)
+        {
+            DispatchResult = new(AnswerOutcome.Unconfirmed, "the input box no longer proves the reserved text")
+            { ResumeHandoff = () => Task.FromResult<string?>(next) },
+        };
+        var agent = new DeliverySender("agent"); var first = Guid.NewGuid();
+        f.Scheduler.Offer(first, "target", agent, "first words", () => true);
+        Assert.Equal(LaneResult.Unconfirmed, await f.Next());
+        Assert.Equal((first.ToString("D"), DeliveryNoticeCause.RecoveryPending), Assert.Single(f.Causes));
+        Assert.Equal(LaneResult.Waiting, await f.Next());
+        Assert.Single(f.Causes);
+        if (!letGo) { return; }
+        next = null;
+        Assert.Equal(LaneResult.HandedOff, await f.Next());
+        Assert.Equal((first.ToString("D"), DeliveryNoticeCause.Unconfirmed), f.Causes[^1]);
+    }
 }
