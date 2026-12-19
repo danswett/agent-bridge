@@ -136,6 +136,36 @@ public class TranscriptFileSizeTests
         Assert.True(partial.Value.Consumed < new FileInfo(path).Length);
     }
 
+    // Q8's read of #8458 at dfb20a52 (P1): a transcript emptied or replaced resets the parser, which dates nothing, while the status keeps its
+    // old idle time. That complete read of nothing is no reading until the new transcript itself dates the status.
+    [Fact]
+    public async Task A_reset_transcript_gives_no_turn_reading_until_it_dates_the_status_itself()
+    {
+        using var f = new Fixture();
+        const string id = "66666666-6666-4666-8666-666666666666";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1));
+        Fixture.Append(path, Copilot.TurnStart(2));
+        Fixture.Append(path, Copilot.TurnEnd(3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = new SessionSource(f.Options(), f.Processes, f.Time, hostId: "host-one");
+        await source.RefreshAsync();
+        Assert.NotNull(source.TurnReading(id));
+        File.WriteAllText(path, "");
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await source.RefreshAsync();
+        Assert.Null(source.TurnReading(id));
+        await source.RefreshAsync();
+        Assert.Null(source.TurnReading(id));
+        Fixture.Append(path, Copilot.TurnStart(5));
+        Fixture.Append(path, Copilot.TurnEnd(6));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await source.RefreshAsync();
+        var dated = source.TurnReading(id);
+        Assert.NotNull(dated);
+        Assert.Equal((SessionStatus.Idle, new FileInfo(path).Length), (dated.Value.Session.Status, dated.Value.Consumed));
+    }
+
     [Fact]
     public async Task Published_transcript_sizes_stay_bound_to_the_right_sessions_and_host()
     {
