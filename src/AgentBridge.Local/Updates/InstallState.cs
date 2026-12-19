@@ -14,15 +14,26 @@ namespace AgentBridge.Local.Updates;
 // One version folder of the installation: slots\<version>-<sha256 of its package>, relative to the root, '/' between.
 public sealed record VersionRef(string Version, string Folder, string PackageSha256)
 {
-    static readonly Regex VersionShape = new(@"\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?\z", RegexOptions.CultureInvariant);
+    // SemVer 2.0.0: three numbers with no leading zero, then dot-separated pre-release identifiers, then build metadata.
+    const string Identifier = @"(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)";
+    static readonly Regex SemVer = new(@"\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(" + Identifier + @"(?:\." + Identifier
+        + @")*))?(\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z", RegexOptions.CultureInvariant);
     static readonly Regex Sha256Shape = new(@"\A[0-9a-fA-F]{64}\z", RegexOptions.CultureInvariant);
 
     // A folder is exactly slots/<version>-<sha256>, the name preparation gives it, and nothing else: "current/x", a
     // sibling of slots or a second segment would otherwise become a folder the host's caller check trusts (#8405).
     // Version and digest hold no separator and no dot-only name, so neither can the folder.
-    public bool Valid => Version is not null && Folder is not null && PackageSha256 is not null && Folder.Length <= 200
-        && VersionShape.IsMatch(Version) && Sha256Shape.IsMatch(PackageSha256) && Folder.StartsWith("slots/", StringComparison.Ordinal)
-        && string.Equals(Folder["slots/".Length..], $"{Version}-{PackageSha256}", StringComparison.OrdinalIgnoreCase);
+    public bool Valid => Invalid is null;
+
+    // Why this cannot be used; null when it can. A version that is not a SemVer version has no place in the order, so it
+    // is never named and never switched to: it is not read as 0.0.0.
+    public string? Invalid => Version is null || Folder is null || PackageSha256 is null ? "a member is missing"
+        : SemVer.Match(Version) is not { Success: true } version ? $"'{Version}' is not a version (three numbers, then an optional pre-release)"
+        : version.Groups[5].Success ? $"'{Version}' carries build metadata, which names no release"
+        : !Sha256Shape.IsMatch(PackageSha256) ? "the package's SHA-256 is not 64 hex digits"
+        : Folder.Length > 200 || !Folder.StartsWith("slots/", StringComparison.Ordinal)
+            || !string.Equals(Folder["slots/".Length..], $"{Version}-{PackageSha256}", StringComparison.OrdinalIgnoreCase)
+            ? $"the folder is not slots/{Version}-<the package's SHA-256>" : null;
 
     // slots\<version>-<sha256> names both; null for any other folder name.
     public static VersionRef? FromFolderName(string name)
@@ -33,21 +44,30 @@ public sealed record VersionRef(string Version, string Folder, string PackageSha
         return named.Valid ? named : null;
     }
 
-    // Release order: numbers by value, and a release above its own pre-releases.
-    public static int Order(string a, string b)
+    // SemVer 2.0.0 precedence: the three numbers by value; a release above its own pre-releases; pre-release
+    // identifiers left to right, numbers by value and below words, words in ASCII order, and the longer list above its
+    // own beginning; build metadata ignored. Numbers are compared as digits, so none is too large. Null when either is
+    // not a version: there is then no order, and every caller treats that as "not newer".
+    public static int? Order(string? a, string? b)
     {
-        var (coreA, preA) = Parts(a);
-        var (coreB, preB) = Parts(b);
-        var core = coreA.CompareTo(coreB);
-        if (core != 0) { return core; }
-        return preA.Length == 0 || preB.Length == 0 ? (preA.Length == 0 ? 1 : 0) - (preB.Length == 0 ? 1 : 0) : Math.Sign(string.CompareOrdinal(preA, preB));
+        if (a is null || b is null || SemVer.Match(a) is not { Success: true } x || SemVer.Match(b) is not { Success: true } y) { return null; }
+        for (var part = 1; part <= 3; part++)
+        {
+            if (Number(x.Groups[part].Value, y.Groups[part].Value) is not 0 and var core) { return core; }
+        }
+        if (!x.Groups[4].Success || !y.Groups[4].Success) { return (x.Groups[4].Success ? 0 : 1) - (y.Groups[4].Success ? 0 : 1); }
+        var (left, right) = (x.Groups[4].Value.Split('.'), y.Groups[4].Value.Split('.'));
+        for (var i = 0; i < Math.Min(left.Length, right.Length); i++)
+        {
+            var (number, other) = (left[i].All(char.IsAsciiDigit), right[i].All(char.IsAsciiDigit));
+            var order = number && other ? Number(left[i], right[i]) : number != other ? (number ? -1 : 1) : Math.Sign(string.CompareOrdinal(left[i], right[i]));
+            if (order != 0) { return order; }
+        }
+        return left.Length.CompareTo(right.Length);
     }
 
-    static (Version Core, string Pre) Parts(string version)
-    {
-        var dash = version.IndexOf('-');
-        return (System.Version.TryParse(dash < 0 ? version : version[..dash], out var core) ? core : new Version(0, 0), dash < 0 ? "" : version[(dash + 1)..]);
-    }
+    // Two numbers written without leading zeros: the longer is the larger.
+    static int Number(string a, string b) => a.Length != b.Length ? a.Length.CompareTo(b.Length) : Math.Sign(string.CompareOrdinal(a, b));
 }
 
 // How often a release failed its proof on this machine, and when it last did. The time is what lets the fact expire.
@@ -117,9 +137,9 @@ public static partial class InstallStateFile
             using var document = JsonDocument.Parse(bytes, new() { MaxDepth = 16 });
             var json = document.RootElement;
             if (json.ValueKind != JsonValueKind.Object) { return Damaged("the record is not an object"); }
-            if (!Reference(json, "Current", out var current) || current is null) { return Damaged("the record names no usable current version"); }
-            if (!Reference(json, "Previous", out var previous)) { return Damaged("the record's previous version cannot be used"); }
-            if (!Reference(json, "Pending", out var pending)) { return Damaged("the record's pending version cannot be used"); }
+            if (!Reference(json, "Current", out var current, out var bad) || current is null) { return Damaged($"the record names no usable current version: {bad ?? "none is named"}"); }
+            if (!Reference(json, "Previous", out var previous, out bad)) { return Damaged($"the record's previous version cannot be used: {bad}"); }
+            if (!Reference(json, "Pending", out var pending, out bad)) { return Damaged($"the record's pending version cannot be used: {bad}"); }
             if (Number(json, "Generation") is not { } generation || generation <= 0) { return Damaged("the record has no generation"); }
             return new(StateRead.Ok, new(current, previous, pending, generation, FailedProofs(json)), null);
         }
@@ -136,13 +156,13 @@ public static partial class InstallStateFile
     static bool SlotsLinked(string root) => Linked(Path.Combine(root, "slots"));
 
     // False only when the member is there and unusable; absent or null is "none".
-    static bool Reference(JsonElement json, string name, out VersionRef? reference)
+    static bool Reference(JsonElement json, string name, out VersionRef? reference, out string? why)
     {
-        reference = null;
+        (reference, why) = (null, null);
         if (!json.TryGetProperty(name, out var member) || member.ValueKind == JsonValueKind.Null) { return true; }
-        if (member.ValueKind != JsonValueKind.Object) { return false; }
+        if (member.ValueKind != JsonValueKind.Object) { why = "it is not an object"; return false; }
         var read = new VersionRef(Text(member, "Version")!, Text(member, "Folder")!, Text(member, "PackageSha256")!);
-        if (!read.Valid) { return false; }
+        if ((why = read.Invalid) is not null) { return false; }
         reference = read;
         return true;
     }
@@ -208,7 +228,7 @@ public static partial class InstallStateFile
         var staging = Path.Combine(root, $".state-{Guid.NewGuid():N}.tmp");
         try
         {
-            if (!next.Current.Valid || next.Previous is { Valid: false } || next.Pending is { Valid: false }) { return (null, "the next record names a version that cannot be used"); }
+            if ((next.Current.Invalid ?? next.Previous?.Invalid ?? next.Pending?.Invalid) is { } bad) { return (null, $"the next record names a version that cannot be used: {bad}"); }
             if (Linked(path)) { return (null, "a link is in the record's path"); }
             using var writer = Lock(root);
             if (writer is null) { return (null, "another writer holds the record"); }
