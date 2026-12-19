@@ -294,10 +294,16 @@ public sealed class CrashFramesTests : IDisposable
                 .OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>())
             .ToLookup(m => m.Identifier.ValueText);
         var reached = new HashSet<string>();
+        var invoked = new HashSet<string>();
         var pending = new Stack<string>(["LayoutCycled"]);
         while (pending.TryPop(out var name))
         {
             if (!reached.Add(name)) { continue; }
+            // Called, not merely named: a nameof() or a log line naming the relayout must not satisfy the check below.
+            foreach (var call in methods[name].SelectMany(m => m.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.InvocationExpressionSyntax>()))
+            {
+                if (call.Expression is Microsoft.CodeAnalysis.CSharp.Syntax.IdentifierNameSyntax { Identifier.ValueText: var target } && target != "nameof") { invoked.Add(target); }
+            }
             // Every name, not just invocations: a method group handed to the dispatcher and `presenter?.Restore()` count too.
             foreach (var used in methods[name].SelectMany(m => m.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.SimpleNameSyntax>()))
             {
@@ -305,7 +311,7 @@ public sealed class CrashFramesTests : IDisposable
                 if (methods.Contains(called) || called is "MoveAndResize" or "Move" or "Resize" or "Restore" or "Maximize") { pending.Push(called); }
             }
         }
-        Assert.Contains("RelayoutAfterCycle", reached);
+        Assert.Contains("RelayoutAfterCycle", invoked);
         Assert.DoesNotContain(reached, n => n is "Place" or "MoveAndResize" or "Move" or "Resize" or "Restore" or "Maximize");
     }
 }

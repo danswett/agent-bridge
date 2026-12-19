@@ -594,7 +594,11 @@ public sealed partial class MainWindow : Window
     // here restored a maximised window and resized it from a queued callback, which re-laid out a long conversation inside
     // that callback, where a second cycle fail-fasts past every guard (HOME, Dec 12-18: each reset followed one survived
     // cycle and this move). A saved place that cycles at every start is LayoutReset's, at the next start.
-    internal void LayoutCycled() => RelayoutAfterCycle();
+    internal void LayoutCycled()
+    {
+        LayoutCycleCapture.Cycled();
+        RelayoutAfterCycle();
+    }
 
     void Place() => Place(WindowPlacement.Load(placementFile));
 
