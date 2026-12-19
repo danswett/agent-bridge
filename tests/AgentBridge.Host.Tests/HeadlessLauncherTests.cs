@@ -594,6 +594,53 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(terminated);
     }
 
+    // Eng R5's ruling: a stuck turn's keeper ended gracefully over a runtime the host saw idle settles what that runtime ingested as closed by
+    // the host, so the session no longer holds an update once resumed; a runtime not idle as its keeper was asked to end leaves it in flight.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_stuck_turn_ended_gracefully_over_an_idle_runtime_settles_what_it_ingested(bool idle)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var lines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var running = true;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Enqueue, alive: _ => Volatile.Read(ref running))
+        { CommitWait = TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        Volatile.Write(ref running, false); // its keeper exits once asked to end
+        var bytes = System.Text.Encoding.UTF8.GetBytes("mail the stuck turn took");
+        var envelope = AgentBridge.Inbox.Contract.Envelope.Create(new(1, Guid.NewGuid(), "acct",
+            new(session, AgentBridge.Inbox.Contract.AddressMode.Exact, null), Guid.NewGuid(), 1, 1, AgentBridge.Inbox.Contract.Verb.Append,
+            AgentBridge.Inbox.Contract.MessageClass.Normal, AgentBridge.Inbox.Contract.Schedule.NextTurn, null, null, null, "text/plain", bytes.Length,
+            Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes)), bytes, DateTimeOffset.UtcNow, null, "c", null, null),
+            new(AgentBridge.Inbox.Contract.OriginKind.Agent, "local", "peer"));
+        var op = envelope.Fields.OperationId;
+        Assert.Equal(AgentBridge.Inbox.Contract.ReceiptState.Queued, Store()!.Admit(envelope).Receipt!.State);
+        var o = Store()!.Outcome(op)!.Value;
+        Assert.Null(Store()!.Transition(op, o.Revision, o.Receipt.Move(AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested)));
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel);
+        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
+
+        Assert.NotNull(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, () => idle));
+        Assert.Equal(idle ? new(AgentBridge.Inbox.Contract.ReceiptState.Processed, false, InboxStore.TurnClosedByHost) : o.Receipt.Move(AgentBridge.Inbox.Contract.ReceiptState.RuntimeIngested),
+            Store()!.Outcome(op)!.Value.Receipt);
+        Assert.Equal(idle, lines.Any(l => l.Contains("settled as closed by the host")));
+
+        Volatile.Write(ref running, true);
+        var resuming = headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await resuming);
+        Assert.Equal(idle ? null : session, Store()!.SuspendAll([(key, Keeper.Identity)]).Busy);
+    }
+
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
     // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
     [Fact]

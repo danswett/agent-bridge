@@ -177,6 +177,36 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal((S.Queued, false), (store.Outcome(waiting)!.Value.Receipt.State, store.Outcome(waiting)!.Value.Receipt.Reconciling));
     }
 
+    // Keeper-turn-never-ends (Eng R5 ruling): once the host ended a stuck turn's keeper gracefully over an idle runtime, what that runtime
+    // ingested was delivered and only its turn's close was lost, so it is settled processed with its own reason (never a no-effect state,
+    // which would invite a redispatch) and the session no longer holds an update. Neither what was only admitted nor another session's moves.
+    [Fact]
+    public void A_turn_closed_by_the_host_settles_what_its_runtime_ingested_and_no_longer_holds_an_update()
+    {
+        using var store = Store();
+        var (request, nonce, session) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        Assert.Null(store.BeginLaunch(request, nonce));
+        Assert.Null(store.Register(request, nonce, "keeper-a"));
+        Assert.Null(store.NameSession(request, "keeper-a", session));
+        Guid Moved(string s, S state)
+        {
+            var op = Admit(store, E(s));
+            var o = store.Outcome(op)!.Value;
+            Assert.Null(store.Transition(op, o.Revision, o.Receipt.Move(state)));
+            return op;
+        }
+        var (ingested, admitted, other) = (Moved(session, S.RuntimeIngested), Moved(session, S.ProviderAdmitted), Moved("other", S.RuntimeIngested));
+        Assert.Equal(session, store.SuspendAll([(request, "keeper-a")]).Busy);
+
+        Assert.Equal(1, store.CloseTurnByHost(session, InboxStore.TurnClosedByHost));
+        Assert.Equal(new Receipt(S.Processed, false, InboxStore.TurnClosedByHost), store.Outcome(ingested)!.Value.Receipt);
+        Assert.Equal((S.ProviderAdmitted, S.RuntimeIngested), (store.Outcome(admitted)!.Value.Receipt.State, store.Outcome(other)!.Value.Receipt.State));
+        Assert.Equal(0, store.CloseTurnByHost(session, InboxStore.TurnClosedByHost));
+        Assert.Equal(session, store.SuspendAll([(request, "keeper-a")]).Busy); // what was only admitted: recovery decides
+        Assert.Null(store.Transition(admitted, store.Outcome(admitted)!.Value.Revision, store.Outcome(admitted)!.Value.Receipt.Move(S.TargetEnded)));
+        Assert.Null(store.SuspendAll([(request, "keeper-a")]).Busy);
+    }
+
     [Fact]
     public async Task One_drainer_per_session_until_it_ends()
     {

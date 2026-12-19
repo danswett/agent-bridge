@@ -504,22 +504,28 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // Keeper-turn-never-ends, host side (KeeperTurnWatch): the keeper still reporting this turn open is suspended (its launch alone), asked to
     // end and waited out, so a new keeper resumes the session as after an update. Ending gracefully, the keeper withdraws what it held behind
     // the turn as proven no-effect and the new keeper's reconcile dispatches it again. Null, and nothing changed, unless that keeper still
-    // reports that turn; a suspended row whose spawn settings were not kept is given up.
-    public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct)
+    // reports that turn; a suspended row whose spawn settings were not kept is given up. idle: the host's own reading of the session's runtime,
+    // re-checked as the keeper is asked to end (idle, nothing running or asked). Only when it was, and the keeper, asked, was seen to exit, is
+    // what that runtime ingested settled as closed by the host (Eng R5): it was delivered, and only its turn's close was lost. Else it stays in
+    // flight and recovery decides.
+    public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct, Func<bool>? idle = null)
     {
         if (Existing() is not { } current || current.LaunchOf(session) is not { } request
             || Channels.TurnOf(session, clock())?.Turn.Turn != turn
             || current.Launch(request) is not { Registered: true, Keeper: { } keeper, Session: { } named } || named != session
             || !current.Suspend(request, keeper)) { return null; }
         var tag = request.ToString("D")[..8];
+        var idleAtEnd = idle?.Invoke() == true;
+        bool asked;
         using (var bound = CancellationTokenSource.CreateLinkedTokenSource(ct))
         {
             bound.CancelAfter(EndSend);
-            var asked = await Channels.EndAsync(request, bound.Token).ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default);
+            asked = await Channels.EndAsync(request, bound.Token).ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default);
             log($"launch {tag}: suspended for its stuck turn {turn}; its keeper was {(asked ? "asked to end" : "not reached")}");
         }
         // Never ended by its pid: only its own graceful end withdraws what it held behind the turn as proven no-effect; a hard end would
         // leave those keeper:submitting, never sent again. Like an update's KeepersEndedAsync, it is waited for however long that takes.
+        var exited = false;
         if (Process(keeper) is { } process && alive is not null)
         {
             var waited = System.Diagnostics.Stopwatch.StartNew();
@@ -529,6 +535,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 if (!told && waited.Elapsed >= StuckExit) { told = true; log($"launch {tag}: its keeper has not exited since its stuck turn was suspended; the session resumes once it does"); }
                 await Task.Delay(KeeperCheck, ct);
             }
+            exited = true;
+        }
+        if (asked && exited && idleAtEnd && current.CloseTurnByHost(session, InboxStore.TurnClosedByHost) is > 0 and var closed)
+        {
+            log($"launch {tag}: {closed} message(s) its runtime ingested in stuck turn {turn} settled as closed by the host (idle-unanswered)");
         }
         if (ReadSpawn(request, session) is { } kept) { return kept; }
         GiveUpResume(request, session, "its spawn settings were not kept");

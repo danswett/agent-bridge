@@ -188,6 +188,30 @@ public sealed partial class InboxStore
         " (r.state IN ($1, $2, $3) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))", session, (int)Contract.ReceiptState.ProviderAdmitted,
         (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching) > 0;
 
+    // The reason a receipt is settled with when the host itself closed the turn (CloseTurnByHost).
+    public const string TurnClosedByHost = "turn-closed-by-host:idle-unanswered";
+
+    // Keeper-turn-never-ends (Eng R5 ruling, Dec 18): the host saw the session's runtime idle with nothing asked and its keeper then ended
+    // gracefully, so what that runtime ingested (or applied) was delivered and only its turn's close was lost. Each such receipt is settled
+    // processed with this reason, in the receipt history like any move, so the session stops holding an update (SuspendAll). Never a no-effect
+    // state, which would invite a redispatch and a duplicate. What was only admitted, or is held, stays as it is: recovery decides. The count settled.
+    public int CloseTurnByHost(string session, string reason) => Progress(() =>
+    {
+        using var t = Begin();
+        var open = Rows("SELECT r.op, r.state, r.reconciling, r.reason, r.revision FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0" +
+            " AND r.state IN ($1, $2)", r => (Op: r.GetGuid(0), Receipt: new Contract.Receipt((Contract.ReceiptState)r.GetInt32(1), r.GetBoolean(2),
+            r.IsDBNull(3) ? null : r.GetString(3)), Revision: r.GetInt64(4)), session, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied);
+        var closed = 0;
+        foreach (var (op, receipt, revision) in open.Where(o => o.Revision < MaxRevisions))
+        {
+            Record(op, receipt.Move(Contract.ReceiptState.Processed, reason), revision + 1);
+            Exec("DELETE FROM bodies WHERE op = $0; UPDATE operations SET payload_bytes = 0 WHERE id = $0", op);
+            closed++;
+        }
+        Commit();
+        return closed;
+    });
+
     // Transition: a dispatch claim (queued, made reconciling) on a session whose launch is suspended or failed to resume.
     bool ClaimHeld(Guid operationId) => Scalar<long>("SELECT count(*) FROM operations o JOIN launches l ON l.keeper IN ($1 || ' ' || o.session, $2 || ' ' || o.session)" +
         " WHERE o.id = $0", operationId, LaunchRow.SuspendedMark, LaunchRow.FailedMark) > 0;

@@ -1475,7 +1475,8 @@ async Task<int> ServeAsync(HostHandover handover)
     {
         var stuckTurns = new KeeperTurnWatch(() => source.Snapshot(),
             (session, now) => headless.Channels.TurnOf(session, now) is { } open ? (open.Turn.Turn, open.Turn.Since) : null,
-            async (session, turn, ct) => await headless.SuspendStuckAsync(session, turn, ct) is { } suspended
+            async (session, turn, ct) => await headless.SuspendStuckAsync(session, turn, ct,
+                () => source.Snapshot().FirstOrDefault(s => s.Id == session) is { } s && DeafPolicy.Unsafe(s) is null) is { } suspended
                 ? await launcher.ResumeStuckAsync(suspended, ct) : "its keeper no longer reports that turn, or could not be suspended",
             log: Log);
         _ = stuckTurns.RunAsync(TimeSpan.FromMinutes(1), stop.Token);
