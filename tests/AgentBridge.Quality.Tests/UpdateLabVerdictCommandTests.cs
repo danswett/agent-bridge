@@ -43,7 +43,7 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         var summaryFile = Path.Combine(scratch, "summary.md");
         File.WriteAllText(summaryFile, "before\n");
         // These short fixtures have two readings before their offer and end 200 ms after the arrival: the coverage a real run needs is asked for by name.
-        string[] watched = more.Contains("--settle-ms") ? [] : ["--baseline-readings", "2", "--settle-ms", "1"];
+        string[] watched = more.Contains("--settle-ms") || more.Contains("--baseline-readings") ? [] : ["--baseline-readings", "2", "--settle-ms", "1"];
         var exit = Program.Run(["update-lab-verdict", "--run", runFile, "--samples", samplesFile, "--mode", mode, "--out", resultFile, "--summary", summaryFile, .. watched, .. more], output);
         // The job log gets what the summary gets, and after it only a warning for the run's page.
         var (said, summary) = (output.ToString(), File.ReadAllText(summaryFile)["before\n".Length..]);
@@ -195,6 +195,8 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         Assert.Equal(["the lab did not watch the whole update: 2 readings before the first offer (at least 20)",
             "the lab did not watch the whole update: the readings stopped 200 ms after n arrived (at least 30000 ms)"], result.GetProperty("reasons").EnumerateArray().Select(r => r.GetString()));
         Assert.Contains("\n- the lab did not watch the whole update: 2 readings before the first offer (at least 20)\n", summary, StringComparison.Ordinal);
+        Assert.Equal("the lab did not watch the whole update: the readings stopped 200 ms after n arrived (at least 30000 ms)",
+            Assert.Single(Verdict("gate", Run, Readings("...hh....."), "--baseline-readings", "2").Result.GetProperty("reasons").EnumerateArray()).GetString());
         // The probe not seen alive at the end leaves the same run unwatched; a null list of the lab's phases is no record.
         var dead = Run.Replace("\"lab\":[{\"name\":\"probe-alive\",\"outcome\":\"pass\",\"detail\":\"\"}]", "\"lab\":[]", StringComparison.Ordinal);
         Assert.Equal("the lab did not watch the whole update: the probe was not seen alive at the end", Assert.Single(Verdict("gate", dead, Readings("...hh.....")).Result.GetProperty("reasons").EnumerateArray()).GetString());

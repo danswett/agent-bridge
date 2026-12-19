@@ -190,6 +190,9 @@ public sealed class UpdateLabVerdictTests
         // Watched to its end, a host still away is the product's, whatever the lab did after.
         var away = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 200, 300)) with { Lab = [new("harness", "fail")] }, Readings("....hh"));
         Assert.Equal((UpdateLabVerdict.Fail, "n:still-away", "lab: harness fail"), (away.Verdict, away.Kinds.Single(), away.Beside.Single()));
+        // So is a copy that settled on another version than the one offered.
+        var split = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 200, 400, host: "0.1.1")) with { Lab = [new("harness", "fail")] }, Readings("......"));
+        Assert.Equal((UpdateLabVerdict.Fail, "n:settled-elsewhere", "lab: harness fail"), (split.Verdict, split.Kinds.Single(), split.Beside.Single()));
         // A lab that broke after the offer cannot pass a run in which nothing is proved either way.
         var unproved = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 200, 400)) with { Lab = [Alive, new("harness", "fail")] }, Readings("......"));
         Assert.Equal((UpdateLabVerdict.Invalid, "lab: harness fail"), (unproved.Verdict, unproved.Reasons.Single()));
