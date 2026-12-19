@@ -11,6 +11,7 @@ public sealed class KeeperTurnWatchTests
     const string Id = "11111111-2222-3333-4444-555555555555";
     static readonly DateTimeOffset T0 = new(2026, 12, 18, 20, 0, 0, TimeSpan.Zero);
     static readonly TimeSpan Ten = TimeSpan.FromMinutes(10);
+    const string K = "keeper-1";
 
     static Session Idle(DateTimeOffset since) => new() { Id = Id, Agent = AgentKind.Copilot, Status = SessionStatus.Idle, StatusSince = since, UpdatedAt = since, Activity = new Activity() };
 
@@ -37,7 +38,7 @@ public sealed class KeeperTurnWatchTests
     public async Task A_stuck_turn_is_recovered_once_and_a_new_turn_of_the_same_session_again()
     {
         var now = T0 + Ten;
-        (string, DateTimeOffset)? open = ("acp-turn-1", B);
+        (string, string, DateTimeOffset)? open = (K, "acp-turn-1", B);
         var recovered = new List<(string, string)>();
         var lines = new List<string>();
         var watch = new KeeperTurnWatch(() => [Idle(T0)], (_, _) => open, (s, t, _) => { recovered.Add((s, t)); return Task.FromResult<string?>(null); }, () => now, lines.Add);
@@ -47,11 +48,11 @@ public sealed class KeeperTurnWatchTests
         Assert.Equal([(Id, "acp-turn-1")], recovered);
         Assert.Contains(lines, l => l.Contains("resumed after its turn never ended"));
 
-        open = ("acp-turn-2", B);
+        open = (K, "acp-turn-2", B);
         await watch.SweepAsync(CancellationToken.None);
         open = null;
         await watch.SweepAsync(CancellationToken.None);
-        open = ("acp-turn-1", B);
+        open = (K, "acp-turn-1", B);
         await watch.SweepAsync(CancellationToken.None);
         Assert.Equal([(Id, "acp-turn-1"), (Id, "acp-turn-2"), (Id, "acp-turn-1")], recovered);
     }
@@ -61,11 +62,11 @@ public sealed class KeeperTurnWatchTests
     public async Task A_new_keepers_turn_with_the_same_id_is_its_own_turn()
     {
         var (idle, now) = (T0, T0 + Ten);
-        (string, DateTimeOffset)? open = ("acp-turn-1", B);
+        (string, string, DateTimeOffset)? open = (K, "acp-turn-1", B);
         var recovered = new List<DateTimeOffset>();
-        var watch = new KeeperTurnWatch(() => [Idle(idle)], (_, _) => open, (_, _, _) => { recovered.Add(open!.Value.Item2); return Task.FromResult<string?>(null); }, () => now);
+        var watch = new KeeperTurnWatch(() => [Idle(idle)], (_, _) => open, (_, _, _) => { recovered.Add(open!.Value.Item3); return Task.FromResult<string?>(null); }, () => now);
         await watch.SweepAsync(CancellationToken.None);
-        (open, idle, now) = (("acp-turn-1", T0 + Ten), T0 + Ten + TimeSpan.FromMinutes(1), T0 + Ten + Ten + TimeSpan.FromMinutes(1));
+        (open, idle, now) = ((K, "acp-turn-1", T0 + Ten), T0 + Ten + TimeSpan.FromMinutes(1), T0 + Ten + Ten + TimeSpan.FromMinutes(1));
         await watch.SweepAsync(CancellationToken.None);
         Assert.Equal([B, T0 + Ten], recovered);
     }
@@ -77,7 +78,7 @@ public sealed class KeeperTurnWatchTests
         var lines = new List<string>();
         var (turn, now) = (0, T0 + Ten);
         var recovered = 0;
-        var watch = new KeeperTurnWatch(() => [Idle(now - Ten)], (_, _) => ($"acp-turn-{turn}", now - Ten - TimeSpan.FromMinutes(1)),
+        var watch = new KeeperTurnWatch(() => [Idle(now - Ten)], (_, _) => (K, $"acp-turn-{turn}", now - Ten - TimeSpan.FromMinutes(1)),
             (_, _, _) => { recovered++; return Task.FromResult<string?>(null); }, () => now, lines.Add);
         for (; turn < KeeperTurnWatch.Cap + 2; turn++) { await watch.SweepAsync(CancellationToken.None); now += TimeSpan.FromMinutes(1); }
         Assert.Equal(KeeperTurnWatch.Cap, recovered);
@@ -87,16 +88,50 @@ public sealed class KeeperTurnWatchTests
         Assert.Equal(KeeperTurnWatch.Cap + 1, recovered);
     }
 
+    // Eng R5 (18:53): once per turn means once per keeper instance and turn id. The same id and start reported by a new keeper is its own turn.
+    [Fact]
+    public async Task A_turn_is_its_keepers_own()
+    {
+        (string, string, DateTimeOffset)? open = (K, "acp-turn-1", B);
+        var recovered = new List<string>();
+        var watch = new KeeperTurnWatch(() => [Idle(T0)], (_, _) => open, (_, _, _) => { recovered.Add(open!.Value.Item1); return Task.FromResult<string?>(null); }, () => T0 + Ten);
+        await watch.SweepAsync(CancellationToken.None);
+        await watch.SweepAsync(CancellationToken.None);
+        open = ("keeper-2", "acp-turn-1", B);
+        await watch.SweepAsync(CancellationToken.None);
+        Assert.Equal([K, "keeper-2"], recovered);
+    }
+
     [Fact]
     public async Task A_recovery_still_waiting_on_its_keeper_does_not_hold_up_another_sessions()
     {
         const string Other = "99999999-2222-3333-4444-555555555555";
         var never = new TaskCompletionSource<string?>();
         var recovered = new List<string>();
-        var watch = new KeeperTurnWatch(() => [Idle(T0), Idle(T0) with { Id = Other }], (_, _) => ("acp-turn-1", B),
+        var watch = new KeeperTurnWatch(() => [Idle(T0), Idle(T0) with { Id = Other }], (_, _) => (K, "acp-turn-1", B),
             (s, _, _) => { recovered.Add(s); return s == Id ? never.Task : Task.FromResult<string?>(null); }, () => T0 + Ten);
         await watch.SweepAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal([Id, Other], recovered);
+    }
+
+    // Eng R5 (18:53): a recovery that could not end its turn (RetryPrefix: the suspension was cleared) is tried again after its backoff, for
+    // the same turn, without using up the session's cap.
+    [Fact]
+    public async Task A_recovery_that_could_not_end_its_turn_is_tried_again_after_its_backoff()
+    {
+        var lines = new List<string>();
+        var calls = 0;
+        var watch = new KeeperTurnWatch(() => [Idle(T0)], (_, _) => (K, "acp-turn-1", B),
+            (_, _, _) => Task.FromResult<string?>(++calls <= KeeperTurnWatch.Cap ? AgentBridge.Host.Delivery.Launch.HeadlessStart.RetryPrefix + "its keeper could not be reached to end it" : null),
+            () => T0 + Ten, lines.Add) { EndBackoff = [TimeSpan.Zero] };
+        for (var i = 0; i < KeeperTurnWatch.Cap + 2; i++)
+        {
+            await watch.SweepAsync(CancellationToken.None);
+            await Task.Delay(50);
+        }
+        Assert.Equal(KeeperTurnWatch.Cap + 1, calls);
+        Assert.Equal(KeeperTurnWatch.Cap, lines.Count(l => l.Contains("could not be reached to end it; trying again in")));
+        Assert.DoesNotContain(lines, l => l.Contains("left alone"));
     }
 
     [Fact]
@@ -104,7 +139,7 @@ public sealed class KeeperTurnWatchTests
     {
         var lines = new List<string>();
         var calls = 0;
-        var watch = new KeeperTurnWatch(() => [Idle(T0)], (_, _) => ("acp-turn-1", B),
+        var watch = new KeeperTurnWatch(() => [Idle(T0)], (_, _) => (K, "acp-turn-1", B),
             (_, _, _) => { calls++; throw new IOException("pipe"); }, () => T0 + Ten, lines.Add);
         await watch.SweepAsync(CancellationToken.None);
         await watch.SweepAsync(CancellationToken.None);

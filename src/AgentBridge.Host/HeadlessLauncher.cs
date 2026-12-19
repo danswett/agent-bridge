@@ -174,6 +174,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public string? Named(Guid key) => Existing()?.Launch(key) is { Session: { } named } ? named : null;
 
+    // The identity of the keeper registered for a session's launch now: a new one after every resume, so a turn is known by its keeper too.
+    public string? KeeperOf(string session) =>
+        Existing() is { } current && current.LaunchOf(session) is { } key ? current.Launch(key)?.Keeper : null;
+
     // What LaunchAsync would refuse a new launch for before spawning anything, read without starting or persisting.
     // A store that cannot be opened or measured is a fixed reason, never a throw: the caller then launches typed.
     public string? Admits()
@@ -464,8 +468,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         string Failed(string why, Guid? at = null)
         {
             // Retry: still suspended at this resume's nonce, it is turned over (that keeper can never register) and kept for the next try.
-            if (start.Retry && at is not null && Existing() is { } kept && kept.Launch(start.Key) is { Suspended: true, Nonce: var n } && n == at
-                && kept.Resume(start.Key, Guid.NewGuid()))
+            // Refused before any keeper was spawned (no store, a resume already starting), nothing was changed: it is kept as it is (Eng R5).
+            if (start.Retry && (at is null || Existing() is { } kept && kept.Launch(start.Key) is { Suspended: true, Nonce: var n } && n == at
+                && kept.Resume(start.Key, Guid.NewGuid())))
             {
                 log($"launch {start.Key.ToString("D")[..8]}: its resume failed ({why}); kept suspended for another try");
                 return HeadlessStart.RetryPrefix + why;
@@ -509,6 +514,17 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
     }
 
+    // A stuck turn's recovery that is not going as it should, with its real cause (Eng R5): its keeper could not be asked to end (the turn is
+    // tried again), or has not exited past StuckExit (it is still waited for: unsuspended, the session would be registered to a keeper that
+    // was told to end and may exit at any moment). Raised to the person; never words from the session.
+    public Action<string, string>? StuckNotice { get; set; }
+
+    void Notice(string session, string why)
+    {
+        try { StuckNotice?.Invoke(session, why); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"headless session {session[..Math.Min(8, session.Length)]}: its stuck-turn notice could not be raised: {e.GetType().Name}"); }
+    }
+
     // How long a keeper asked to end for a stuck turn may take to exit before that is logged (KeeperTurnWatch); it is never ended by its pid.
     public TimeSpan StuckExit { get; init; } = TimeSpan.FromSeconds(60);
 
@@ -518,14 +534,22 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // reports that turn; a suspended row whose spawn settings were not kept is given up. idle: the host's own fresh reading of the session's
     // runtime, re-checked before anything changes, given when the turn began: unless it is still stuck (KeeperTurnWatch.Stuck), null. Once the keeper is gone, what that runtime ingested
     // is marked closed by the host (Eng R5, Fable): it keeps its state, outcome unknown, is never sent again and no longer holds an update.
-    public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct, Func<DateTimeOffset, bool>? idle = null)
+    public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct, Func<DateTimeOffset, bool>? idle = null,
+        Action<string>? failed = null)
     {
         if (Existing() is not { } current || current.LaunchOf(session) is not { } request
             || Channels.TurnOf(session, clock())?.Turn is not { } open || open.Turn != turn
             || idle?.Invoke(open.Since) == false
-            || current.Launch(request) is not { Registered: true, Keeper: { } keeper, Session: { } named } || named != session
-            || !current.Suspend(request, keeper)) { return null; }
+            || current.Launch(request) is not { Registered: true, Keeper: { } keeper, Session: { } named, Nonce: var was } || named != session) { return null; }
         var (tag, since) = (request.ToString("D")[..8], open.Since);
+        // Eng R5 (18:53): a launch that could not be resumed is never suspended, so nothing is left for a give-up.
+        if (ReadSpawn(request, session) is null)
+        {
+            log($"launch {tag}: its stuck turn {turn} was left alone: its spawn settings were not kept");
+            failed?.Invoke("its spawn settings were not kept");
+            return null;
+        }
+        if (!current.Suspend(request, keeper)) { return null; }
         var idleAtEnd = idle is not null;
         bool asked;
         using (var bound = CancellationTokenSource.CreateLinkedTokenSource(ct))
@@ -533,6 +557,17 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             bound.CancelAfter(EndSend);
             asked = await Channels.EndAsync(request, bound.Token).ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default);
             log($"launch {tag}: suspended for its stuck turn {turn}; its keeper was {(asked ? "asked to end" : "not reached")}");
+        }
+        // Eng R5 (18:53): not reached, it is registered again as it was (a keeper whose link broke is refused stale-nonce otherwise, and its
+        // session would wait for a resume nobody starts); the cause is said, and the watch tries again after its backoff.
+        if (!asked)
+        {
+            const string Unreached = "its keeper could not be reached to end it";
+            var undone = current.Unsuspend(request, keeper, was);
+            log($"launch {tag}: {(undone ? "registered to its keeper again" : "its suspension had already changed")}; its stuck turn {turn} is tried again later");
+            Notice(session, Unreached);
+            failed?.Invoke(Unreached);
+            return null;
         }
         // Never ended by its pid: only its own graceful end withdraws what it held behind the turn as proven no-effect; a hard end would
         // leave those keeper:submitting, never sent again. Like an update's KeepersEndedAsync, it is waited for however long that takes.
@@ -542,7 +577,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             var told = false;
             while (alive(process))
             {
-                if (!told && waited.Elapsed >= StuckExit) { told = true; log($"launch {tag}: its keeper has not exited since its stuck turn was suspended; the session resumes once it does"); }
+                if (!told && waited.Elapsed >= StuckExit)
+                {
+                    told = true;
+                    log($"launch {tag}: its keeper has not exited since its stuck turn was suspended; the session resumes once it does");
+                    Notice(session, "its keeper has not exited after being asked to end it");
+                }
                 await Task.Delay(KeeperCheck, ct);
             }
         }
