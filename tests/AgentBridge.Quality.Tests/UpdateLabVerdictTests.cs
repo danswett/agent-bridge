@@ -160,7 +160,7 @@ public sealed class UpdateLabVerdictTests
         var broke = Run(Update("n", "0.1.2", 200, null)) with { After = [new("harness", "invalid", "probe-exited"), new("uninstall", "pass")] };
         var result = UpdateLabVerdict.Judge(broke, Readings("......"));
         Assert.Equal(UpdateLabVerdict.Fail, result.Verdict);
-        Assert.Equal(["n: never reached 0.1.2 within 1200 s (last read: app 0.1.2, host 0.1.2)", "after: harness invalid (probe-exited)"], result.Reasons);
+        Assert.Equal(["n: never reached 0.1.2 within 1200 s (last read: app 0.1.2, host 0.1.2)", "after: harness not checked: lab fault (probe-exited)"], result.Reasons);
     }
 
     // #8454 P2a: the lab's own machinery failing after the first offer (its relay, the harness) is not the candidate's failure.
@@ -170,11 +170,11 @@ public sealed class UpdateLabVerdictTests
         var relay = Run(Update("n", "0.1.2", 200, 400)) with { After = [new("relay-return", "invalid", "relay-down"), new("uninstall", "pass")] };
         var result = UpdateLabVerdict.Judge(relay, Readings("......"));
         Assert.Equal((UpdateLabVerdict.Invalid, 1), (result.Verdict, result.Updates.Count));
-        Assert.Equal(["after: relay-return invalid (relay-down)"], result.Reasons);
+        Assert.Equal(["after: relay-return not checked: lab relay (relay-down)"], result.Reasons);
         var both = relay with { After = [.. relay.After, new("leftovers", "fail", "left-folder")] };
         var failed = UpdateLabVerdict.Judge(both, Readings("......"));
         Assert.Equal(UpdateLabVerdict.Fail, failed.Verdict);
-        Assert.Equal(["after: leftovers fail (left-folder)", "after: relay-return invalid (relay-down)"], failed.Reasons);
+        Assert.Equal(["after: leftovers fail (left-folder)", "after: relay-return not checked: lab relay (relay-down)"], failed.Reasons);
     }
 
     // #8454 P2b: a pass needs the probe to have watched the whole of every update, from a baseline before the first offer.

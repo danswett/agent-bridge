@@ -93,7 +93,7 @@ internal static class UpdateLabVerdict
         // A probe that stalled measured too little to judge the rest by: what it did see is still reported, as numbers.
         if (stalled) invalid.Add($"the outside probe went {spacing} ms without a reading (at most {stallMs} ms)");
         failed.AddRange(run.After.Where(p => p.Outcome is not ("pass" or "invalid")).Select(p => $"after: {p.Name} {Said(p)}"));
-        invalid.AddRange(run.After.Where(p => p.Outcome == "invalid").Select(p => $"after: {p.Name} {Said(p)}"));
+        invalid.AddRange(run.After.Where(p => p.Outcome == "invalid").Select(p => $"after: {p.Name} {NotChecked(p)}"));
         return new(failed.Count > 0 ? Fail : invalid.Count > 0 ? Invalid : Pass, [.. failed, .. invalid], updates, samples.Count, spacing);
     }
 
@@ -112,6 +112,13 @@ internal static class UpdateLabVerdict
         Fail => mode == "gate" ? "fail: this candidate is blocked" : "fail (recorded only: the lab is not gating)",
         _ => "lab not run (invalid: the candidate was not judged)",
     };
+
+    // A lab fault is said as what it is, so a run the lab could not check is never read as a product result.
+    static string NotChecked(UpdateLabPhase phase)
+    {
+        var what = phase.Name.Contains("relay", StringComparison.Ordinal) ? "lab relay" : "lab fault";
+        return phase.Detail.Length == 0 ? $"not checked: {what}" : $"not checked: {what} ({phase.Detail})";
+    }
 
     static string Said(UpdateLabPhase phase) => phase.Detail.Length == 0 ? phase.Outcome : $"{phase.Outcome} ({phase.Detail})";
     static string Or(string version) => version.Length == 0 ? "unread" : version;
