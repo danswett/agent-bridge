@@ -220,6 +220,24 @@ already running, stays; `product-complete` takes the release pool instead while 
 the kill switch. A failed or malformed runs-page read writes nothing, which keeps the run on the pool. The Linux list and pull
 requests are unchanged.
 
+**Main borrows idle PR runners (`AB_CI_MAIN_BORROW_PR`, owner ruling Dec 18).** With the repository variable
+`AB_CI_MAIN_BORROW_PR` set to `true`, a main push with static lists runs `runner-pool` again, for one output: `borrow`.
+Only when the inventory shows no idle `ab-ci-main` runner (this run's `plan` holds one busy) does it list the push's
+static Windows shards, in the order 5, 6, 8, 9, 3, 4, 2, 1, up to the idle `ab-ci-pr` runners the per-VM cap admits.
+Those shards queue for `ab-ci-pr` instead of `ab-ci-main` or, under `main-spill`, hosted. It admits nothing else (`shards`
+and `ubuntu-product` stay empty on such a push). SRE's conditions (notes `ci-vms/SRE-CI-PR-LIGHT.txt`) map as follows:
+- **C1:** shard 7, main's self-hosted NuGet cache writer, is never borrowed. Product's save step also skips a borrowed
+  self-hosted shard.
+- **C2:** borrowing happens only behind the variable, and only while every `ab-ci-main` runner is busy or offline.
+- **C3:** only product test shards borrow. They carry no secret, no `id-token` and only the workflow's read-only token.
+  A release dispatch skips `runner-pool` and keeps `ab-ci-release`, and pack, sign, release and write-token jobs never
+  read the list.
+- **C4:** the run summary names the borrowed shards ("Borrowed PR runners: …").
+
+A failed inventory read borrows nothing. Borrowing has a cost: each main push waits for a hosted `runner-pool` pickup
+before product, which on Dec 14 took up to 17 minutes. That cost lasts only while the variable is on. Unset is the kill
+switch.
+
 **Burst coalescing (`AB_CI_COALESCE`, Dec 15).** Spilling still runs every burst commit's shards, though the newest
 run's diff covers them all. With the repository variable `AB_CI_COALESCE` set to `true`, two things change on a main
 push. First, `plan`'s whole-ring step relies on the first parent's run only once one of that run's product shards has
@@ -349,6 +367,7 @@ claimed here.
    Windows shards to the PR pool (the admitted ones, or 8-9 with this switch off). Forks, draft PRs and the other hosted jobs stay
    hosted. A missing prerequisite stops activation pending owner/SRE action.
    `AB_CI_BUILD_ONCE` is separate and touches no pool: only `true` lets a pull request's hosted shards share one solution build per system (quality/README.md); unset is the rollback.
+   `AB_CI_MAIN_BORROW_PR` is separate too: only `true` lets main's test shards borrow idle `ab-ci-pr` runners (above); unset is the rollback.
 
 5. **Verify routing on ordinary qualifying runs.** The CI owner checks a new
    main product push and, if PR shards are enabled, a same-repository,
