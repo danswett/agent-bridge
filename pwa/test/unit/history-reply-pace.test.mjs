@@ -68,7 +68,7 @@ test('after cancel, a draw still waiting is dropped and nothing is drawn again',
   assert.equal(c.timers.length + c.frames.length, 0);
 });
 
-test('a reply no longer shown is let go, with its waiting draw', () => {
+test('a reply let go draws its waiting words at once, since its turn may stay drawn, and is not paced again', () => {
   const c = clock();
   const { paced, drawn } = replies(c);
   paced.reply('r1', 'a');
@@ -78,7 +78,8 @@ test('a reply no longer shown is let go, with its waiting draw', () => {
   paced.keep(new Set(['r2']));
   c.advance(500);
   c.paint();
-  assert.deepEqual(drawn, [[0, 1, 'a'], [0, 2, 'x']]);
+  assert.equal(c.timers.length + c.frames.length, 0);
+  assert.deepEqual(drawn, [[0, 1, 'a'], [0, 2, 'x'], [10, 1, 'a b']]);
   paced.reply('r1', 'a b');
-  assert.deepEqual(drawn.at(-1), [500, 3, 'a b'], 'shown again, it is drawn afresh');
+  assert.deepEqual(drawn.at(-1), [510, 3, 'a b'], 'shown again, it is drawn afresh');
 });
