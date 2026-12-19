@@ -52,6 +52,16 @@ public sealed class MachineTileTests
         }
     }
 
+    // Fleet F6b (#7657): the page lists only the roster's cards, never machine rows from this machine's host.
+    [Fact]
+    public void The_fleet_page_lists_only_the_rosters_cards()
+    {
+        var machines = MainWindow().Descendants().Single(e => (string?)e.Attribute("AutomationProperties.AutomationId") == "MachinesPane");
+        var list = machines.Descendants().Single(e => (string?)e.Attribute("AutomationProperties.AutomationId") == "MachineList");
+        Assert.Equal("{x:Bind ViewModel.FleetCards}", (string?)list.Attribute("ItemsSource"));
+        Assert.DoesNotContain(machines.DescendantsAndSelf().SelectMany(e => e.Attributes()), a => a.Value.Contains("MachineRows", StringComparison.Ordinal));
+    }
+
     [Fact]
     public void Health_not_reported_says_so_in_words_and_never_shows_zero()
     {
