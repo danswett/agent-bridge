@@ -13,7 +13,17 @@ public class CriticalReleaseTests
     const string Override = "!(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train')";
     static readonly string Sha = new('a', 40);
 
-    static string Root => ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+    // Walked up, not `git rev-parse`: the untagged YAML facts run in Category!=Process rings and must start no process (#8662).
+    static string Root
+    {
+        get
+        {
+            var root = AppContext.BaseDirectory;
+            while (!File.Exists(Path.Combine(root, "AgentBridge.slnx")))
+                root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output.");
+            return root;
+        }
+    }
 
     static YamlMappingNode Ci()
     {
