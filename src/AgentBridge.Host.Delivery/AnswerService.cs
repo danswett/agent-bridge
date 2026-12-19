@@ -1572,10 +1572,13 @@ public sealed class AnswerService : ISessionAnswerer
             : result;
 
     // The session's screen, or null when it cannot be read.
-    async Task<IReadOnlyList<string>?> ReadRowsAsync(int pid)
+    async Task<IReadOnlyList<string>?> ReadRowsAsync(int pid) => (await ReadShownAsync(pid))?.Rows;
+
+    // The same read whole, with what came with the rows (the console's code page); null when it threw.
+    async Task<ConsoleScreen?> ReadShownAsync(int pid)
     {
         CopilotAnswerTrace.Current.Value?.Read();
-        try { return (await injector.ReadScreenAsync(pid)).Rows; }
+        try { return await injector.ReadScreenAsync(pid); }
         catch (Exception e)
         {
             log($"could not read the screen of pid {pid}: {e.GetType().Name}: {e.Message}");
@@ -1884,10 +1887,10 @@ public sealed class AnswerService : ISessionAnswerer
             {
                 // Words of the person's own (#7947) go only into the prompt as it is read on screen now, in this typing turn:
                 // each of their sends is held to those rows, so nothing is typed into a prompt that cannot be recognised.
-                if (await ReadRowsAsync(pid) is not { } rows) { return Refused("the session's screen could not be read, so an answer of your own cannot be typed; answer at the machine"); }
+                if (await ReadShownAsync(pid) is not { Rows: { } rows } shown) { return Refused("the session's screen could not be read, so an answer of your own cannot be typed; answer at the machine"); }
                 var (screen, unseen) = ClaudeOther.Read(rows, form.Fields[0]);
                 if (screen is null) { return Refused(unseen!); }
-                (planned, problem) = ClaudeOther.Plan(form, request, screen);
+                (planned, problem) = ClaudeOther.Plan(form, request, screen with { CodePage = shown.CodePage });
             }
             else { (planned, problem) = ClaudePlanner.Plan(form, request); }
             if (planned is null) { return Refused(problem!); }

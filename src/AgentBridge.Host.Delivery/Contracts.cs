@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace AgentBridge.Host.Delivery;
 
 public enum InjectionStatus
@@ -63,6 +65,23 @@ public sealed record ConsoleScreen(IReadOnlyList<string>? Rows, string? Problem)
     // Where the console's cursor was in the same read, as a cell of those rows; null when it was outside the window, or the
     // injector gave none (one from before it did, or one that cannot). Nothing may be concluded from its absence.
     public ScreenCell? Cursor { get; init; }
+
+    // The console's output code page in the same read; null when the injector gave none (one from before it did, or a read that
+    // failed), which is taken as East Asian (#8063).
+    public ConsoleCodePage? CodePage { get; init; }
+}
+
+// A console's output code page and the most bytes one character takes in it, as the injector read them while attached.
+public sealed record ConsoleCodePage(int Page, int MaxCharSize)
+{
+    // Whether the console may draw an East Asian Ambiguous character two cells wide: a CJK code page, or any double-byte one.
+    public bool EastAsian => Page is 932 or 936 or 949 or 950 || MaxCharSize == 2;
+
+    // The worker's "codepage <page> <max char size>" line, exactly that, both positive; anything else is none.
+    public static ConsoleCodePage? Parse(string line) =>
+        line.Split(' ') is ["codepage", var page, var max]
+        && int.TryParse(page, NumberStyles.None, CultureInfo.InvariantCulture, out var p) && p > 0
+        && int.TryParse(max, NumberStyles.None, CultureInfo.InvariantCulture, out var m) && m > 0 ? new(p, m) : null;
 }
 
 // Whether agent-ha-bridge's daemon is active for this user: the reason when it is, null

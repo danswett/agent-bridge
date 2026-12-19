@@ -686,6 +686,8 @@ public sealed class InjectorIntegrationTests(ITestOutputHelper output) : IDispos
         // The echo leaves the cursor after the last character it showed: column 27 of that row, where a caret stands after those
         // words typed, and not column 2, where it stands in an empty box that only shows them as a hint.
         Assert.Equal(new ScreenCell(shown[^1].Length, shown.Length - 1), screen.Cursor);
+        // #8063: and the console's output code page, read while attached, for whether an answer's words may be drawn wider.
+        Assert.True(screen.CodePage is { Page: > 0, MaxCharSize: > 0 }, $"{screen.CodePage}");
 
         var at = new ScreenCell(screen.Cursor!.Value.Column + columnOff, screen.Cursor.Value.Row + rowOff);
         var result = await injector.InjectAsync(echo.Pid, new KeyPlan([new KeySend("x", false, 0, 0, null, [ScreenRowCheck.Cursor(at)])]));

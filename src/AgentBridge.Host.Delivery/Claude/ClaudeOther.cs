@@ -27,7 +27,11 @@ namespace AgentBridge.Host.Delivery.Claude;
 //
 // The form as the screen shows it, for one question whose answer is a single choice: its rows from the question's text
 // to the footer exactly as read (Rows), and which of them is the free-text row and which the footer.
-public sealed record ClaudeOtherScreen(IReadOnlyList<ScreenRow> Rows, int OtherRow, int FooterRow, string Marked);
+public sealed record ClaudeOtherScreen(IReadOnlyList<ScreenRow> Rows, int OtherRow, int FooterRow, string Marked)
+{
+    // The console's output code page from the same read; null when it is not known, which is taken as East Asian (#8063).
+    public ConsoleCodePage? CodePage { get; init; }
+}
 
 public static partial class ClaudeOther
 {
@@ -90,6 +94,11 @@ public static partial class ClaudeOther
     {
         var (field, words, problem) = Words(form, answer);
         if (field is null || words is null) { return (null, problem); }
+        // A console in an East Asian code page may draw an East Asian Ambiguous character two cells wide, and much of what
+        // OneCell admits is Ambiguous; there, and where the code page is not known, only printable ASCII is one cell for
+        // certain. Proved by the code page, never by a table of which characters are Ambiguous (#8063).
+        if (screen.CodePage is not { EastAsian: false } && !words.All(c => c is >= ' ' and <= '~'))
+        { return (null, $"\"{field.Name}\": Claude's console is East Asian or its code page is not known, so only plain ASCII can be checked on its screen; answer at the machine"); }
         var row = $"{screen.Marked}{(field.Options.Count + 1).ToString(CultureInfo.InvariantCulture)}. ";
         // Either case of the footer (above). There is no "contains, ignoring case" check, so the two spellings seen are named.
         ScreenRowCheck[] submits = [new(screen.FooterRow, ScreenCheck.WithAny, ["Enter to submit", "enter to submit"]), new(screen.FooterRow, ScreenCheck.WithNoneIgnoreCase, ["enter to select"])];
@@ -141,7 +150,7 @@ public static partial class ClaudeOther
     // space other than the plain one, a control or an unassigned code. Everything else is refused whatever its width:
     // other scripts, arrows, dingbats, emoji, fullwidth and halfwidth forms, surrogates, private use.
     // (Some of what is admitted is East Asian "Ambiguous", which a console in an East Asian code page may draw two cells
-    // wide. That is not refused here; the read-back, which every send is held to, is what stops it there.)
+    // wide. Plan refuses all but printable ASCII there, by the console's code page (#8063).)
     static bool OneCell(char c)
     {
         if (c is >= ' ' and <= '~') { return true; }

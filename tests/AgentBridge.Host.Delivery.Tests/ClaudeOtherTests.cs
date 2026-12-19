@@ -146,7 +146,7 @@ public class ClaudeOtherTests
     [Fact]
     public void Only_one_question_of_one_choice_takes_words_and_only_words_that_can_be_read_back()
     {
-        var (screen, _) = ClaudeOther.Read(Opened(), Colour);
+        var screen = ClaudeOther.Read(Opened(), Colour).Screen! with { CodePage = new(437, 1) };
         Assert.Contains("several choices", ClaudeOther.Read(Opened(), Colour with { Multi = true }).Problem);
         Assert.Contains("by itself", ClaudeOther.Plan(new([Colour, new("Which size?", false, ["Small", "Large"])]), Own("violet"), screen!).Problem);
         Assert.Contains("by itself", ClaudeOther.Plan(new([Colour with { Multi = true }]), Own("violet"), screen!).Problem);
@@ -196,4 +196,50 @@ public class ClaudeOtherTests
         // An option's own text given as words is still typed as words: the record is the same either way.
         Assert.Equal("Red", ClaudeOther.Plan(new([Colour]), Own("Red"), screen!).Plan!.Fields[0].Answer);
     }
+    // #8063: a console in an East Asian code page may draw an East Asian Ambiguous character (much of the Latin, Greek and
+    // Cyrillic admitted above, and the dashes and quotes) two cells wide. There, and wherever the code page is not known, only
+    // printable ASCII is admitted, refused before any key; in a Western or UTF-8 console the words are admitted as before.
+    [Theory]
+    [InlineData(932, 2)]
+    [InlineData(936, 2)]
+    [InlineData(949, 2)]
+    [InlineData(950, 2)]
+    [InlineData(1361, 2)]
+    [InlineData(932, 1)]
+    public void In_an_East_Asian_code_page_only_printable_ASCII_is_typed_and_the_rest_is_refused_before_any_key(int page, int maxCharSize)
+    {
+        var read = ClaudeOther.Read(Opened(), Colour).Screen!;
+        ClaudeOtherScreen?[] eastAsian = [read with { CodePage = new(page, maxCharSize) }, read with { CodePage = null }, read];
+        foreach (var screen in eastAsian)
+        {
+            foreach (var ambiguous in new[] { "café", "Ω", "синий", "it’s", "a – b", "5 €", "°", "×" })
+            {
+                var (plan, problem) = ClaudeOther.Plan(new([Colour]), Own(ambiguous), screen!);
+                Assert.Null(plan);
+                Assert.Contains("East Asian", problem);
+                Assert.Contains("answer at the machine", problem);
+            }
+            Assert.Equal("navy blue, #2 (dark)", ClaudeOther.Plan(new([Colour]), Own("navy blue, #2 (dark)"), screen!).Plan!.Fields[0].Answer);
+        }
+        foreach (var western in new ConsoleCodePage[] { new(437, 1), new(1252, 1), new(65001, 4) })
+        {
+            Assert.Null(ClaudeOther.Plan(new([Colour]), Own("café Ω синий it’s – 5 €"), read with { CodePage = western }).Problem);
+        }
+    }
+
+    // The worker's line, after the rows: taken only when it is exactly "codepage <page> <max char size>"; anything else is no
+    // code page, and so East Asian.
+    [Theory]
+    [InlineData("codepage 437 1", 437, 1)]
+    [InlineData("codepage 65001 4", 65001, 4)]
+    [InlineData("codepage 932 2", 932, 2)]
+    [InlineData("codepage 437", null, null)]
+    [InlineData("codepage 437 1 x", null, null)]
+    [InlineData("codepage -437 1", null, null)]
+    [InlineData("codepage 0 1", null, null)]
+    [InlineData("codepage 437 0", null, null)]
+    [InlineData("codepage x 1", null, null)]
+    [InlineData("codepage  437 1", null, null)]
+    public void The_workers_code_page_line_is_taken_only_when_it_is_well_formed(string line, int? page, int? maxCharSize) =>
+        Assert.Equal(page is null ? null : new ConsoleCodePage(page.Value, maxCharSize!.Value), ConsoleCodePage.Parse(line));
 }

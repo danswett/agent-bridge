@@ -278,7 +278,8 @@ internal static unsafe partial class Program
         List<string>? rows;
         string? failure;
         Cell? cursor;
-        try { (rows, failure, cursor) = Window(); }
+        (uint Page, uint MaxCharSize)? page;
+        try { ((rows, failure, cursor), page) = (Window(), CodePage()); }
         finally { FreeConsole(); }
         if (rows is null)
         {
@@ -288,6 +289,8 @@ internal static unsafe partial class Program
         foreach (var row in rows) { Say("row " + Convert.ToBase64String(Encoding.UTF8.GetBytes(row))); }
         // After the rows, so a host from before it (which reads only "row" and the last line) is unchanged.
         if (cursor is { } at) { Say(string.Create(CultureInfo.InvariantCulture, $"cursor {at.Column} {at.Row}")); }
+        // The same way: a host from before reads no code page, and a host without one takes the console for East Asian (#8063).
+        if (page is { } cp) { Say(string.Create(CultureInfo.InvariantCulture, $"codepage {cp.Page} {cp.MaxCharSize}")); }
         Say("ok");
         return 0;
     }
@@ -558,6 +561,23 @@ internal static unsafe partial class Program
 
     [LibraryImport("kernel32.dll")]
     private static partial nint GetConsoleWindow();
+
+    // The attached console's output code page and the most bytes a character takes in it, or null when either cannot be read.
+    static (uint Page, uint MaxCharSize)? CodePage()
+    {
+        var page = GetConsoleOutputCP();
+        return page != 0 && GetCPInfo(page, out var info) && info.MaxCharSize > 0 ? (page, info.MaxCharSize) : null;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct CodePageInfo { public uint MaxCharSize; public fixed byte DefaultChar[2]; public fixed byte LeadByte[12]; }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial uint GetConsoleOutputCP();
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool GetCPInfo(uint codePage, out CodePageInfo info);
 
     [LibraryImport("user32.dll")]
     private static partial uint GetWindowThreadProcessId(nint window, out uint processId);
