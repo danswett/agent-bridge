@@ -422,6 +422,7 @@ public sealed partial class LaunchViewModel : Observable
         }
         Raise(nameof(SelectedMachine));
         Raise(nameof(Title));
+        Raise(nameof(HeadlessNote));
         Show();
         Rediscover();
     }

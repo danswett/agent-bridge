@@ -1348,6 +1348,28 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.Empty(localHost.Sent(LaunchProtocol.Launch));
     }
 
+    // #7972: a machine renamed while shown names itself afresh in the Headless line, as in the title.
+    [Fact]
+    public async Task A_machine_renamed_while_shown_is_named_afresh_in_the_headless_line()
+    {
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
+        Assert.Equal("Headless isn't available on Build server.", launch.HeadlessNote);
+        var told = 0;
+        launch.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(LaunchViewModel.HeadlessNote)) { Interlocked.Increment(ref told); } };
+
+        // Renamed there: the new name comes with its next hello, once its link is back.
+        remoteHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo("remote-id", "Lab", "linux", "0.1.0"),
+            [Capabilities.SessionsRead, Capabilities.SessionsAnswer, UsageProtocol.Capability, LaunchProtocol.Capability, TransferProtocol.Capability]));
+        link.Set(FleetState.Connected);
+        link.Set(FleetState.Connected, ("remote-id", "Lab"));
+        await Wait.UntilAsync(() => launch.Title == "Start a session on Lab", "the new name in the title");
+        Assert.True(Volatile.Read(ref told) > 0);
+        Assert.Equal("Headless isn't available on Lab.", launch.HeadlessNote);
+    }
+
     [Fact]
     public async Task The_machines_are_this_one_first_then_those_that_can_launch_then_the_rest_by_name_each_saying_why()
     {
