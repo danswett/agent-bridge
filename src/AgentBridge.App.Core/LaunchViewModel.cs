@@ -87,9 +87,9 @@ public sealed partial class LaunchViewModel : Observable
     // they have been asked yet, since a session picked from one before is kept until they answer.
     IReadOnlyList<TransferSource> sources = [];
     bool sourcesKnown;
-    // The machines not heard from in the last answer, by host id (a session picked on one stays picked), and the names of those whose
-    // read failed (said on the page). Turned over by each notice from another machine's catalog, which asks again.
-    IReadOnlyList<(string HostId, string Name, bool Failed)> sourcesMissing = [];
+    // The machines not heard from in the last answer, by host id (a session picked on one stays picked), named on
+    // the page. Turned over by each notice from another machine's catalog, which asks again.
+    IReadOnlyList<(string HostId, string Name)> sourcesMissing = [];
     int sourceNotices;
     // Discovery's bookkeeping: each run is numbered and only the latest one's answer is taken (an
     // answer from before an account switch never is); what it asked with (SourcesKey); and whether
@@ -187,11 +187,11 @@ public sealed partial class LaunchViewModel : Observable
     void OnSourceNotice() => ui.Post(() => { sourceNotices++; Rediscover(); });
 
     // The machines a session may be brought to m from (#7708): every other machine of the account online, and this one, through its
-    // loopback (as a transfer to this one goes), when m is another.
+    // loopback (as a transfer to this one goes), when m is another and the relay lists this one's host.
     List<(string HostId, Machine Machine)> SourcesFor(Fleet f, Machine m)
     {
         List<(string, Machine)> list = [.. main.AllMachines.Where(o => !o.IsLocal && o != m && !o.Offline).Select(o => (o.Key, o))];
-        if (!m.IsLocal && main.LocalMachineId is { } id && f.Loopback() is { } lb) { list.Add((id, lb)); }
+        if (!m.IsLocal && main.LocalMachineId is { } id && f.Presence.Split(',').Contains(id) && f.Loopback() is { } lb) { list.Add((id, lb)); }
         return list;
     }
 
@@ -311,9 +311,9 @@ public sealed partial class LaunchViewModel : Observable
     public bool ShowResume { get; private set; }
     public bool ShowResumeIncomplete => ShowForm && options?.ResumableIncomplete is not null;
     public string ResumeIncompleteText => ResumeIncompleteNotice;
-    // The machines whose read failed: their sessions are not listed (#7708). One still being asked is not said.
-    public bool ShowSourcesIncomplete => ShowForm && sourcesMissing.Any(s => s.Failed);
-    public string SourcesIncompleteText => sourcesMissing.Where(s => s.Failed).Select(s => s.Name).ToList() is { Count: > 0 } names
+    // The machines that did not answer: their sessions are not listed (#7708). One still being asked is not said.
+    public bool ShowSourcesIncomplete => ShowForm && sourcesMissing.Count > 0;
+    public string SourcesIncompleteText => sourcesMissing.Select(s => s.Name).ToList() is { Count: > 0 } names
         ? $"Sessions on {(names.Count == 1 ? names[0] : $"{string.Join(", ", names[..^1])} and {names[^1]}")} are not listed: {(names.Count == 1 ? "it" : "they")} did not answer. Reload choices to try again."
         : "";
     public bool ShowWorkspace { get; private set; }
@@ -570,7 +570,7 @@ public sealed partial class LaunchViewModel : Observable
                 from = SourcesFor(f, m);
                 takes.SetResult(TakesTransfers(m));
             });
-            if (await takes.Task) { got = await Transfers.FromCachesAsync(from, SourcesDeadline, main.Time); }
+            if (await takes.Task) { got = await Transfers.FromCachesAsync(f, from, SourcesDeadline, main.Time); }
         }
         ui.Post(() =>
         {

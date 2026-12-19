@@ -15,9 +15,8 @@ namespace AgentBridge.App.Core;
 // static key from the channel's handshake, which a command for it is signed for.
 public sealed record TransferSource(string HostId, string MachineName, byte[] Key, IReadOnlyList<ResumableSession> Resumable);
 
-// What the account's other machines hand on (Found), and those not heard from (Missing): one whose link is not up yet, or whose read
-// failed (Failed, named on the page as not listed).
-public sealed record TransferSources(IReadOnlyList<TransferSource> Found, IReadOnlyList<(string HostId, string Name, bool Failed)> Missing);
+// What the account's other machines hand on (Found), and those not heard from (Missing: named on the page as not listed).
+public sealed record TransferSources(IReadOnlyList<TransferSource> Found, IReadOnlyList<(string HostId, string Name)> Missing);
 
 public static class Transfers
 {
@@ -85,20 +84,26 @@ public static class Transfers
     }
 
     // What each machine (by its host id) hands on, from the launch.options its own connection holds (LaunchOptionsCache, #7708): read
-    // over that connection only when what it holds is not fresh, all at once, never over a channel of its own; one not answering by the deadline (on that clock) counts as failed. One that does not serve
-    // (no sessions.transfer.serve) offers nothing; its key is the one its link's handshake proved, which signing checks (SignTransfer).
-    public static async Task<TransferSources> FromCachesAsync(IReadOnlyList<(string HostId, Machine Machine)> machines, TimeSpan deadline, TimeProvider time)
+    // over that connection only when what it holds is not fresh, all at once; one not answering by the deadline (on that clock) counts as failed. Its key is the one its
+    // link's handshake proved, which signing checks (SignTransfer). One whose link is not up, proved no key or does not say it serves is asked over a
+    // short channel of its own under the same deadline (Fleet.AskTransferAsync), as the PWA does (transferSourcesOf); one that cannot answer there counts as failed too.
+    public static async Task<TransferSources> FromCachesAsync(Fleet fleet, IReadOnlyList<(string HostId, Machine Machine)> machines, TimeSpan deadline, TimeProvider time)
     {
-        var missing = new List<(string, string, bool)>();
+        var missing = new List<(string, string)>();
         var found = await Task.WhenAll(machines.Select(async p =>
         {
             var h = p.Machine.Host;
-            if (h.State != LinkState.Connected || h.Hello is null)
+            if (h.State != LinkState.Connected || h.Hello is null || !h.Can(TransferProtocol.ServeCapability) || fleet.TransferKey(p.HostId, h.PeerKey) is not { } key)
             {
-                lock (missing) { missing.Add((p.HostId, p.Machine.Name, false)); }
-                return null;
+                using var cts = new CancellationTokenSource();
+                try { return await fleet.AskTransferAsync(p.HostId, p.Machine.Name, deadline, cts.Token).WaitAsync(deadline, time); }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    cts.Cancel();
+                    lock (missing) { missing.Add((p.HostId, p.Machine.Name)); }
+                    return null;
+                }
             }
-            if (!h.Can(TransferProtocol.ServeCapability)) { return null; }
             var cache = h.LaunchOptionsCache;
             var options = cache.Fresh(h.Can(LaunchProtocol.Notice)) ? cache.Options : null;
             if (options is null)
@@ -112,13 +117,25 @@ public static class Transfers
                 catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException)
                 {
                     cache.Failed();
-                    lock (missing) { missing.Add((p.HostId, p.Machine.Name, true)); }
+                    lock (missing) { missing.Add((p.HostId, p.Machine.Name)); }
                     return null;
                 }
             }
             List<ResumableSession> resumable = [.. options.Resumable.Where(r => LaunchProtocol.Agents.Contains(r.Launcher))];
-            return resumable.Count == 0 ? null : new TransferSource(p.HostId, p.Machine.Name, h.PeerKey ?? [], resumable);
+            return resumable.Count == 0 ? null : new TransferSource(p.HostId, p.Machine.Name, key, resumable);
         }));
         return new TransferSources([.. found.OfType<TransferSource>()], missing);
+    }
+
+    // One machine asked over a short channel: null when it does not serve or has nothing resumable this app can launch. One whose
+    // channel proved no key cannot be signed for, so counts as not answering.
+    public static async Task<TransferSource?> AskAsync(IClientChannel ch, byte[]? key, string hostId, string name, TimeSpan timeout, CancellationToken ct)
+    {
+        var hello = await ch.HelloAsync(ct);
+        if (!hello.Capabilities.Contains(TransferProtocol.ServeCapability)) { return null; }
+        if (key is null) { throw new IOException("its key was not proved"); }
+        var options = await ch.ReadAsync<LaunchOptions>(LaunchProtocol.Options, null, timeout, ct);
+        List<ResumableSession> resumable = [.. options.Resumable.Where(r => LaunchProtocol.Agents.Contains(r.Launcher))];
+        return resumable.Count == 0 ? null : new TransferSource(hostId, name, key, resumable);
     }
 }

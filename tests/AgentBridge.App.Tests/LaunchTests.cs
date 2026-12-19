@@ -1311,6 +1311,52 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         hold.SetResult();
     }
 
+    // QL Q16, #7708: a link with no key to sign for, or one without TRANSFER.serve, is asked over a short channel under the same
+    // deadline, as the PWA does (transferSourcesOf); one that cannot answer there is named, never left out quietly.
+    [Fact]
+    public async Task A_machine_whose_link_has_no_key_is_asked_over_a_short_channel_and_named_when_that_cannot_answer()
+    {
+        await LaptopOnlineAsync();
+        link.Keyless.Add(LaptopId);
+        var opened = link.OpenedTo(LaptopId);
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+
+        await Wait.UntilAsync(() => launch.ShowSourcesIncomplete, "the laptop named as missing");
+        Assert.Equal("Sessions on Laptop are not listed: it did not answer. Reload choices to try again.", launch.SourcesIncompleteText);
+        Assert.DoesNotContain(launch.Resumes, r => r.Value.StartsWith('@'));
+        Assert.True(link.OpenedTo(LaptopId) > opened);
+    }
+
+    [Fact]
+    public async Task A_machine_whose_link_does_not_say_it_serves_is_asked_over_a_short_channel()
+    {
+        var serves = false;
+        laptopHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"),
+            serves ? [Capabilities.SessionsRead, TransferProtocol.ServeCapability] : [Capabilities.SessionsRead]));
+        await LaptopOnlineAsync();
+        serves = true;
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
+        Assert.False(launch.ShowSourcesIncomplete);
+    }
+
+    // One that does not serve offers nothing, whatever its key: it answered, so it is not named as one that failed.
+    [Fact]
+    public async Task A_machine_asked_over_a_short_channel_that_does_not_serve_offers_nothing_even_with_no_key()
+    {
+        laptopHost.On(Ops.Hello, _ => new HelloResult(1, new MachineInfo(LaptopId, "Laptop", "windows", "0.1.0"), [Capabilities.SessionsRead]));
+        await using var ch = await LocalClient.ConnectAsync(laptopHost.Endpoint, TimeSpan.FromSeconds(5), CancellationToken.None);
+
+        Assert.Null(await Transfers.AskAsync(ch, null, LaptopId, "Laptop", TimeSpan.FromSeconds(5), CancellationToken.None));
+    }
+
     [Fact]
     public async Task A_session_from_a_third_machine_is_brought_to_another_with_a_command_signed_for_the_machine_it_is_on()
     {

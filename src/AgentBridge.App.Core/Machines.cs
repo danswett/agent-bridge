@@ -148,6 +148,8 @@ public interface IFleetLink : IAsyncDisposable
     IBlobStore? Blobs => null;
     // Session transfer (Transfers): a command this app signs for the machine a session is on. None in a stand-in.
     SignedCommand? SignTransfer(TransferSource from, string session, string to) => null;
+    // The key a transfer is signed for: the one a channel's handshake proved for that machine, null when none was.
+    byte[]? TransferKey(string hostId, byte[]? proved) => proved;
     // The account's machines that are offline, as the relay's roster remembers them; null while
     // the relay keeps none (an older relay), so none can be forgotten either.
     IReadOnlyList<KnownMachine>? Offline => null;
@@ -264,6 +266,15 @@ public sealed class Fleet : IAsyncDisposable
 
     public Task<string?> ForgetAsync(string machineId, CancellationToken ct) => link.ForgetAsync(machineId, ct);
     public SignedCommand? SignTransfer(TransferSource from, string session, string to) => link.SignTransfer(from, session, to);
+    public byte[]? TransferKey(string hostId, byte[]? proved) => link.TransferKey(hostId, proved);
+
+    // A machine asked over a short channel of its own what it hands on (Transfers.FromCachesAsync).
+    public async Task<TransferSource?> AskTransferAsync(string hostId, string name, TimeSpan timeout, CancellationToken ct)
+    {
+        await using var ch = await link.OpenAsync(hostId, ct);
+        var key = link.TransferKey(hostId, ch is RelayClientChannel { Channel.PeerStatic: { } k } ? [.. k] : null);
+        return await Transfers.AskAsync(ch, key, hostId, name, timeout, ct);
+    }
     public SignedCommand? SignTrust(byte[]? machinePublic, string machine, string question, string choice, string request) => link.SignTrust(machinePublic, machine, question, choice, request);
     public SignedCommand? SignUpdateNow(byte[]? machinePublic, string machine, string release, UpdateBusy? accept, string request, bool uncheckedPolicy = false)
     {

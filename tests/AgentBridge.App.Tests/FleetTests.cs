@@ -2046,6 +2046,10 @@ public sealed class FleetTests : IAsyncLifetime
             }
         }
 
+        // The machines whose key cannot be proved; any other's is, whether or not the channel here holds one.
+        public HashSet<string> Keyless { get; } = [];
+        public byte[]? TransferKey(string hostId, byte[]? proved) => Keyless.Contains(hostId) ? null : proved ?? [1];
+
         // This app's device id, the people's devices the relay lists, and the folder-trust answers
         // signed: (machine, question, choice, request).
         public string? DeviceId { get; set; } = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
