@@ -17,8 +17,14 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // Each message filed this run keeps its offer's authority.
     readonly ConcurrentDictionary<Guid, (Func<bool> Current, Func<bool> Revoked)> authority = new();
     internal event Action<string>? ReaderChanged { add => readers.Changed += value; remove => readers.Changed -= value; }
-    internal void Remember(Guid id, Func<bool> current, Func<bool> revoked) => authority[id] = (current, revoked);
-    internal void Forget(Guid id) => authority.TryRemove(id, out _);
+    // #8824 Q17: the offer's own sender trust without its incarnation (the exact key a relay envelope verified, a live credential).
+    readonly ConcurrentDictionary<Guid, Func<bool>> trust = new();
+    internal void Remember(Guid id, Func<bool> current, Func<bool> revoked, Func<bool>? sender = null)
+    {
+        if (sender is null) { trust.TryRemove(id, out _); } else { trust[id] = sender; }
+        authority[id] = (current, revoked);
+    }
+    internal void Forget(Guid id) { authority.TryRemove(id, out _); trust.TryRemove(id, out _); }
     // #6192: a read consults the retained offer fence, not a reconstruction; `unknown` judges mail with none (a restart's recovery).
     internal bool Readable(Guid id, Func<bool> unknown) => authority.TryGetValue(id, out var a) ? !a.Revoked() && a.Current() : unknown(); // revocation first: it latches
     // #6760: the same, but a reliable message a newer incarnation of its session inherits is judged on that incarnation (Inherited).
@@ -27,7 +33,9 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // #6760 (QL R11b): every offer's and restart's fence pins the incarnation that filed the message, so a resume revoked its unread
     // reliable mail. Inherit is its authority rebuilt on the session's live, newer incarnation (null when there is none); mail with a TTL keeps its own.
     internal Func<MailboxEntry, (Func<bool> Current, Func<bool> Revoked)?>? Inherit { get; init; }
-    (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e) => MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null ? Inherit?.Invoke(e) : null;
+    // #8824 Q17: recovery pins only the sender's host, so mail filed this run is inherited only while its offer's own sender trust holds too.
+    (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e) => MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null && Inherit?.Invoke(e) is { } r
+        ? trust.TryGetValue(e.Id, out var held) ? (() => held() && r.Current(), r.Revoked) : r : null;
 
     internal readonly record struct Choice(MessageRoute Route, DoorbellTarget Incarnation, string? Code = null); // Code: the shared store's typed refusal (#5865 section 5)
 
@@ -190,12 +198,12 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     }
 
     internal MessageRoute Route(DeliveryQueueItem item, Choice choice, DeliveryClass sender, string priority, Func<bool> current, Func<bool> revoked, out string? code,
-        Func<bool>? admissionCurrent = null)
+        Func<bool>? admissionCurrent = null, Func<bool>? trusted = null)
     {
         code = null;
         if (choice.Route == MessageRoute.Refused) { code = "mailboxUnavailable"; return MessageRoute.Refused; }
         if (choice.Route == MessageRoute.Typed) { return MessageRoute.Typed; }
-        Remember(item.Request, current, revoked); // before filing, so live mail never looks recovered
+        Remember(item.Request, current, revoked, trusted); // before filing, so live mail never looks recovered
         try { code = store.Accept(item, MailboxSenderClass.Name(sender), priority, () => !revoked() && (admissionCurrent ?? current)()) switch
             { MailboxAdmission.StoreFull => "storeFull", MailboxAdmission.LowDisk => "lowDisk", MailboxAdmission.AuthorityChanged => "authorityChanged", _ => null }; }
         catch when (!journal.Uncertain && !journal.MailboxOwns(item.Request))
@@ -257,9 +265,10 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
 
     // The incarnation owed a doorbell, from the newest unread record (so it survives a restart): still proven, no ring pending
     // or parked (but `rung` allows the caller's own pending ring, for the fence at paste and Enter).
+    // #8824 Q17 P2: mail a newer incarnation inherits is owed to that one, not to the incarnation that filed it.
     internal DoorbellTarget? Owed(string session, bool rung = false) =>
-        journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed")?.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } m && new DoorbellTarget(session, pid,
-            start) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
+        journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed") is { Accepted.Mailbox: { Pid: { } pid, StartedAt: { } start } } last && new DoorbellTarget(session, pid,
+            start) is var filed && (Current?.Invoke(session) is { } now && now.StartedAt > start && Inherited(last) is not null ? now : filed) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
     // #5984: sessions with a due look (a proof window or reminder), so a replaced pump re-arms it.
     internal IEnumerable<string> Waking() =>

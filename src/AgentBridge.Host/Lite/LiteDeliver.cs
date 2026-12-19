@@ -128,9 +128,9 @@ public sealed class LiteDeliver(
         // Through the composition, an accepted offer raises Offered, which wakes the pump; the switches ride every later fence.
         var priority = new DeliveryPriorityRequest(envelope.RequestedPriority, envelope.PriorityReason, envelope.Topic);
         var receiver = Receiver;
-        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null, Func<string, bool>? fit = null) =>
-            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit) :
-                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit);
+        DeliveryOfferStatus Offer(Guid offered, string to, DeliverySender from, string text, Func<bool> current, Func<bool>? revoked = null, DeliveryQueueItem? durable = null, Func<string, bool>? fit = null, Func<bool>? trust = null) =>
+            Lane is null && Composition is { } host ? host.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit, trust: trust) :
+                lane!.Offer(offered, to, from, text, current, revoked, priority, receiver, preview: preview, durable: durable, dispatch: Dispatch, verifiedPrincipal: body.Principal, composerFit: fit, trust: trust);
         Task<ReplyResult> Dispatch(ReplyRequest request, CancellationToken cancellation) => ReplyAsAgentAsync(request, envelope, cancellation);
         try
         {
@@ -210,7 +210,7 @@ public sealed class LiteDeliver(
             // Owner P0, messages never time out: mail the mailbox files skips the read (Offer never sizes filed mail). It waited on the
             // injector's One behind typing and screen reads, gate allowed to queued up to 21 s (Dec 14), past the sender's ack timeout.
             var fit = lane.Files(durable, sender, priority) ? null : await ComposerFitAsync(pid, ct);
-            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit));
+            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit, () => Signed() && stillAllowed() && (!byNode || FromNodeId(target) == id)));
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         var strict = EmptyOnly(id);

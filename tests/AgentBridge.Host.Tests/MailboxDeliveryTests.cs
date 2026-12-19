@@ -32,6 +32,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     readonly HashSet<Guid> stale = []; // recovered mail whose own authority is not current (its sender's address or account)
     Func<string, DoorbellTarget?>? bound; // the session's live incarnation; unset, no probe runs (mailbox-default PR2)
     Func<string, bool>? fit; // the visible composer's fit for a typed handoff; unset, everything fits
+    Func<MailboxEntry, (Func<bool> Current, Func<bool> Revoked)?>? inherit; // a newer incarnation's rebuilt authority (#6760)
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -115,7 +116,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         var ringer = new DoorbellRinger(store, journal, composer, time, _ => { }, gate, readers.Version);
         var mail = withMailbox ? new MailboxDelivery(() => { onMode?.Invoke(); return mode; }, _ => agent, _ => false, readers, store, ringer, journal,
             _ => { onRing?.Invoke(); return ++position; }, e => recoverable && !unknown.Contains(e.Id) ? (() => current && !stale.Contains(e.Id), () => revoked || gone.Contains(e.Id)) : null,
-            _ => new HashSet<Guid>()) { Current = bound, Log = logged.Add } : null;
+            _ => new HashSet<Guid>()) { Current = bound, Log = logged.Add, Inherit = inherit } : null;
         var lane = new DeliveryLaneScheduler(journal, gate, _ => { unfenced += fenced == 0 ? 1 : 0; return composer.Holding ? (true, false) : box; },
             (_, _, _) => throw new InvalidOperationException("legacy dispatch"), _ => { }, time)
         {
@@ -142,6 +143,26 @@ public sealed partial class MailboxDeliveryTests : IDisposable
             new(pid, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow()) { Owner = queued ? new OwnerReplyAuthority("me") : null };
         return rig.Lane.Offer(request, S, sender, body, () => current, durable: keep ? item : null, composerFit: budget,
             priority: priority is null ? null : new(priority));
+    }
+
+    // #8824 Q17 (QL R11b): a resumed session inherits its unread mail on its new incarnation, but the offer's own sender trust
+    // (the exact key a relay envelope verified, a live credential) still binds it; recovery alone pins only the sender's host.
+    [Fact]
+    public void Mail_a_resumed_session_inherits_stays_bound_to_the_sender_trust_it_was_filed_under_and_is_owed_to_the_new_incarnation()
+    {
+        var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1);
+        var now = target;
+        inherit = _ => (() => true, () => false); bound = _ => now;
+        var rig = Open();
+        var pinned = true;
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account",
+            new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item, trust: () => pinned).State);
+        current = false; doors.Close(target); doors.Advertise(resumed); now = resumed; // the resume: the filing fence is gone
+        Assert.True(rig.Mail!.Readable(item, () => false));
+        Assert.Equal(resumed, rig.Mail.Owed(S));
+        pinned = false; // the sender is repinned to another key
+        Assert.False(rig.Mail.Readable(item, () => false));
     }
 
     [Fact]

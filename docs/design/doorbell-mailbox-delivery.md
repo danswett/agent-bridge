@@ -391,7 +391,9 @@ than the reader's is dropped once, under the session lock, as `account-changed` 
 `target-ended`, logged by id; one bound to a newer or unknown pid or start is held. A reliable message (no TTL) bound
 to an older incarnation of the same session and account is instead the newer incarnation's to read, once no page of the
 old binding holds it, so an authenticated resume keeps its unread reliable mail (#6760). The production fences judge such
-mail on the live incarnation rather than the filing one, so the ring and the reader neither drop nor hold it as revoked; a page of such messages is not
+mail on the live incarnation rather than the filing one, so the ring and the reader neither drop nor hold it as revoked, and its doorbell is owed to
+the live incarnation. Mail filed this run also keeps its offer's own sender trust (the exact key a relay envelope verified, a
+live sender credential), since recovery pins only the sender's host (#8824). A page of such messages is not
 rebuilt after a host restart, so its replay is refused. Revoked bindings stay
 held for now; anything unverifiable is held, logged by id, and not shown. A page counts the held messages
 it examined by closed reason (`unloadable`, `mismatch`, `incarnation`, `authority`) in one host line,
