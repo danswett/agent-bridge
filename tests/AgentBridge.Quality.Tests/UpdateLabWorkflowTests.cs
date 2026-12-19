@@ -78,6 +78,7 @@ public sealed class UpdateLabWorkflowTests
     // The job's if: compares without case, so a branch named Main would pass it. Its first step stops the job
     // unless the ref is main exactly, before anything is built, run or judged.
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData(Main, true)]
     [InlineData("refs/heads/Main", false)]
     [InlineData("refs/heads/MAIN", false)]
