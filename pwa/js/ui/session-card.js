@@ -766,7 +766,7 @@ export class SessionCard {
       if (!this.#s || !ctx?.capabilities?.includes('sessions.input.clear')) { throw new Error('clearing the input box is no longer available'); }
       return ctx.clearInput(this.#s.id, confirm);
     } });
-    this.#headless = new ToHeadless({ machineName: this.machineName, confirm: (signal) => confirmHeadless(this.machineName ?? 'the machine', signal), convert: () => {
+    this.#headless = new ToHeadless({ machineName: this.machineName, key: () => (this.#s ? `${this.hostId ?? ''}\n${this.#s.id}` : null), confirm: (signal) => confirmHeadless(this.machineName ?? 'the machine', signal), convert: () => {
       const ctx = this.answering();
       if (!this.#s || !ctx?.capabilities?.includes('sessions.to-headless')) { throw new Error('converting to headless is no longer available'); }
       return ctx.toHeadless(this.#s.id);
