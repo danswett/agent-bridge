@@ -806,4 +806,22 @@ public sealed class AttachmentStoreTests : IDisposable
         small.Start(Phone, Start(Png(100), "c.png"), direct: true);
         Assert.Equal(2, small.Count);
     }
+
+    // #8435: agents' large files have their own share of the bytes on disk, so they can never fill it ahead of a person's upload.
+    [Fact]
+    public void Agents_hold_at_most_their_share_of_the_bytes_on_disk_so_a_persons_large_upload_still_fits()
+    {
+        var bytes = Png(AttachmentLimits.Bytes + 1);
+        using var s = new AttachmentStore(new AttachmentOptions
+        {
+            StagingRoot = Staging, Time = time, MaxHeldBlobBytes = 3L * bytes.Length, MaxHeldBlobBytesByAgents = 2L * bytes.Length - 1,
+        }, sweep: false);
+        s.Start("agent:aaaa/s1", Start(bytes, "a.png"), direct: true);
+        Assert.StartsWith("the host is already holding 0 MiB of large attachments from agents",
+            Assert.Throws<InvalidOperationException>(() => s.Start("agent:bbbb/s2", Start(bytes, "b.png"), direct: true)).Message);
+        // The person's device is not counted against agents and takes the rest.
+        s.Start(Phone, Start(bytes, "c.png"), direct: true);
+        s.Start(Phone, Start(bytes, "d.png"), direct: true);
+        Assert.Equal(3, s.Count);
+    }
 }

@@ -185,12 +185,15 @@ public sealed class AgentLiteSender(
     async Task<(IReadOnlyList<LiteFile>? Files, LiteOutcome? Refused)> StageAsync(AgentCredential caller, LiteSendInput input, string request, string peerId,
         string account, Func<bool> open, CancellationToken ct)
     {
-        LiteOutcome Refuse(LiteKind kind, string code) => new(kind, code, request) { NothingSent = true };
-        var blobs = Blobs!;
         var sealedNow = new List<(LiteFile File, BlobRef Blob)>();
+        // Once read, every refusal names the files with their sizes and sha256 for the audit (#8435), though none was sent.
+        IReadOnlyList<LiteFile>? read = null;
+        LiteOutcome Refuse(LiteKind kind, string code) => new(kind, code, request) { NothingSent = true, Files = read };
+        var blobs = Blobs!;
         try
         {
             var hashed = await LiteAttachments.HashAsync(LiteAttachments.Peer(link.Self, caller.Session), input.Files, blobs.MaxBytes, ct, request, fileKey).ConfigureAwait(false);
+            read = [.. hashed.Select(h => h.Item1)];
             foreach (var (file, path) in hashed) { sealedNow.Add((file, await blobs.PutAsync(peerId, path, file.Sha256, ct).ConfigureAwait(false))); }
         }
         catch (ArgumentException e) { await ForgetAll().ConfigureAwait(false); return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Unsupported}: {e.Message}")); }

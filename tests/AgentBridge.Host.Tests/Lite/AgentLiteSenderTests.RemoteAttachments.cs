@@ -130,6 +130,9 @@ public partial class AgentLiteSenderTests
         Assert.True(result.NothingSent);
         Assert.Equal(relay.Sealed.Keys, relay.Forgotten.Distinct());
         Assert.Equal(0, r.Link.Opened);
+        // #8435: the files were read before the refusal, so the audit row keeps each one's size and sha256.
+        Assert.Equal([("a.txt", 2L)], result.Files!.Select(f => (f.Name, f.Size)));
+        Assert.Equal(Attachments.Base64Url(SHA256.HashData(new byte[] { 1, 2 })), result.Files![0].Sha256);
     }
 
     [Fact]
@@ -146,6 +149,7 @@ public partial class AgentLiteSenderTests
         Assert.True(result.NothingSent);
         Assert.Equal(2, relay.Sealed.Count);
         Assert.Equal(relay.Sealed.Keys.Order(), relay.Forgotten.Distinct().Order());
+        Assert.Equal(["a.txt", "b.txt"], result.Files!.Select(f => f.Name));
     }
 
     [Fact]
@@ -195,6 +199,7 @@ public partial class AgentLiteSenderTests
         Assert.Equal(LiteKind.Refused, noStore.Kind);
         Assert.StartsWith(LiteAttachments.Unsupported, noStore.Code);
         Assert.Equal((0, 0, 0, 0), (relay.Puts, target.Asked, r.Link.Opened, r.Signed));
+        Assert.Null(noStore.Files);
     }
 
     // gpt review of D2: a retry seals every file afresh and the target matches what it holds by content, not blob. One it still holds is

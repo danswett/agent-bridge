@@ -33,6 +33,10 @@ public sealed class AttachmentOptions
     // fetched from the blob store, or arriving in chunks over a direct channel.
     public long MaxHeldBlobBytes { get; init; } = 1024L * 1024 * 1024;
 
+    // Of those, how many bytes agents' files may hold, so agents can never fill the disk budget
+    // ahead of a person's upload (#8435).
+    public long MaxHeldBlobBytesByAgents { get; init; } = 512L * 1024 * 1024;
+
     // Blob-store fetches running at once; the rest wait their turn.
     public int ConcurrentFetches { get; init; } = 2;
 
@@ -229,6 +233,14 @@ public sealed partial class AttachmentStore : IDisposable
         if (holding + h.Start.Size > options.MaxHeldBlobBytes)
         {
             throw new InvalidOperationException($"the host is already holding {holding / (1024 * 1024)} MiB of large attachments; send or remove some first");
+        }
+        if (h.Peer.StartsWith(AgentPeer, StringComparison.Ordinal))
+        {
+            var agents = held.Values.Where(x => Held.OnDisk(x.Start) && x.Peer.StartsWith(AgentPeer, StringComparison.Ordinal)).Sum(x => x.Start.Size);
+            if (agents + h.Start.Size > options.MaxHeldBlobBytesByAgents)
+            {
+                throw new InvalidOperationException($"the host is already holding {agents / (1024 * 1024)} MiB of large attachments from agents; send or remove some first");
+            }
         }
         try { return PrivateFolder.Ensure(IncomingRoot); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
