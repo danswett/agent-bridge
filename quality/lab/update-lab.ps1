@@ -445,7 +445,8 @@ try {
                         $pointer = Join-Path $installDir 'active-slot.json'
                         $kept = (Join-Path $installDir (Get-Content $pointer -Raw | ConvertFrom-Json).Current.Slot.RelativePath) + '.verified.json'
                         if (-not (Test-Path $kept)) { throw 'lab:kept-file-not-rewritten' }
-                        if ($Case -eq 'kept-file-corrupt') { try { $null = Get-Content $kept -Raw | ConvertFrom-Json } catch { throw 'lab:kept-file-not-rewritten' } }
+                        # What the launcher's full verification writes (SlotPointer.Remember): the '{}' the case left is not it.
+                        if ($Case -eq 'kept-file-corrupt') { try { $k = Get-Content $kept -Raw | ConvertFrom-Json } catch { $k = $null }; if (-not ($k.Target -and @($k.Files).Count)) { throw 'lab:kept-file-not-rewritten' } }
                     }
                     'pointer-truncated' {
                         if (& $count 'no app is trusted') { throw 'lab:slot-refused' }
