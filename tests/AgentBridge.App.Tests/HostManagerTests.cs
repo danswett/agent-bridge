@@ -289,6 +289,27 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(await manager.IsRunningAsync());
     }
 
+    // #8401 S3b: once the supervisor owns the root, sign-in runs this profile's logon task and the supervisor's bring-up
+    // starts the host through that same task. Whichever comes second runs nothing more and waits for the one host.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_supervisors_start_during_sign_in_runs_no_second_host()
+    {
+        manager.SetStartAtSignIn(true);
+        tasks.StillRunningWhile = () => true;
+        tasks.OnRun = () => host.Start();
+        var signIn = Task.Run(async () => { await Task.Delay(1500); host.Start(); });
+
+        await manager.StartUnlessStoppedAsync();
+        await signIn;
+        await manager.StartUnlessStoppedAsync();
+
+        Assert.Empty(tasks.Ran);
+        Assert.Empty(tasks.Ignored);
+        Assert.Empty(processes.Started);
+        Assert.True(await manager.IsRunningAsync());
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task Without_a_task_starting_runs_the_launcher_with_the_profile()

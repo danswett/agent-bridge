@@ -64,7 +64,10 @@ also runs it when the supervisor's mutex isn't held. Task Scheduler starts the s
 any host's job, so stopping a host doesn't end it. As it starts, the supervisor starts each
 profile's host that isn't running, isn't stopped by the person, and is set to start at sign-in.
 `serve` does not hand off to the supervisor: the supervisor starts a host through that host's own
-logon task, which runs `serve`. The per-profile logon tasks stay, and the kill-on-close job stays,
+logon task, which runs `serve`. That is also why a host never starts twice: sign-in and the
+supervisor run the same task, which is registered IgnoreNew, and the supervisor runs it only when no
+instance is running, otherwise waiting for that instance's host to answer. The per-profile logon
+tasks stay, and the kill-on-close job stays,
 until a later slice. Before the owner names the supervisor, nothing registers or runs. No `hostw`
 path calls a control op, so `SupervisorCallers` stays the app and the CLI.
 
