@@ -33,6 +33,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // 2 s, doubling, at most 5 min between attempts.
     internal static TimeSpan Backoff(int failures) => TimeSpan.FromSeconds(Math.Min(300, 2 << Math.Min(failures - 1, 8)));
     readonly Func<TimeSpan, CancellationToken, Task> after = wait ?? Task.Delay;
+    // Where an idle's settle runs (a test holds it to start only after a later model turn's start).
+    internal Action<Func<Task>> SettleRuns { get; set; } = run => _ = Task.Run(run);
     const string OnePrompt = "acp:one-prompt-per-turn";
     static readonly Capabilities Declared = new(new Dictionary<Cap, Capability>
     {
@@ -635,7 +637,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         if (type != "assistant.idle" || turn.Op.Now.State < RuntimeIngested && !turn.Answered) { return; }
         turn.Ending = true;
         var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
-        _ = Task.Run(() => SettleAsync(turn, ++turn.Idles, aborted));
+        // Its generation is taken now, under the gate: a later model turn's start may be read before the settle runs, and must supersede it.
+        var idle = ++turn.Idles;
+        SettleRuns(() => SettleAsync(turn, idle, aborted));
     }
     async Task SettleAsync(Turn turn, int idle, bool aborted)
     {
