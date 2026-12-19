@@ -86,8 +86,13 @@ public sealed class McpShimHostImageTests : IDisposable
         var folder = Path.Combine(root, "local", "AgentBridge", under, name);
         Directory.CreateDirectory(folder);
         foreach (var file in Directory.GetFiles(Path.Combine(install, "current"))) { File.Copy(file, Path.Combine(folder, Path.GetFileName(file))); }
+        File.WriteAllText(Path.Combine(folder, "agent-bridge-host.deps.json"), "{}");
         return Path.Combine(folder, HostImage.ExeName);
     }
+
+    // #8717: a serving host holds every file of the copy it verified (SessionConsoleImage), shared only for reading.
+    static FileStream Serving(string copy) =>
+        new(Path.Combine(Path.GetDirectoryName(copy)!, "agent-bridge-host.deps.json"), FileMode.Open, FileAccess.Read, FileShare.Read);
 
     string SessionRuntime => Path.Combine(root, "local", "AgentBridge", "session-console");
 
@@ -102,6 +107,7 @@ public sealed class McpShimHostImageTests : IDisposable
     public void The_hosts_runtime_copy_is_started_in_place_of_the_installed_host_and_held_unchanged_until_then()
     {
         var copy = Copy();
+        using var serving = Serving(copy);
         PointWithRuntime(copy, Both());
         var said = new List<string>();
 
@@ -126,6 +132,7 @@ public sealed class McpShimHostImageTests : IDisposable
         string Started() { using var verified = HostImage.Open(pointer, install, SessionRuntime, said.Add); return verified.Path; }
 
         var copy = Copy();
+        using var serving = Serving(copy);
         PointWithRuntime(copy, new() { [HostImage.ExeName] = Hash(copy), ["agent-bridge-host.dll"] = Hash(host) });
         Assert.Equal(host, Started());
         Assert.Equal("MCP host runtime copy not used (host image does not match its recorded hash); starting the installed host", Assert.Single(said));
@@ -148,6 +155,21 @@ public sealed class McpShimHostImageTests : IDisposable
         Assert.Contains("host pointer is malformed", Assert.Single(said));
     }
 
+    [Fact]
+    public void A_runtime_copy_no_serving_host_holds_is_passed_over_for_the_installed_host_on_windows()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var said = new List<string>();
+        var copy = Copy();
+        PointWithRuntime(copy, Both());
+
+        using (var verified = HostImage.Open(pointer, install, SessionRuntime, said.Add)) { Assert.Equal(host, verified.Path); }
+        Assert.Equal("MCP host runtime copy not used (runtime copy is not held by a host that verified it); starting the installed host", Assert.Single(said));
+
+        using var serving = Serving(copy);
+        using (var verified = HostImage.Open(pointer, install, SessionRuntime, said.Add)) { Assert.Equal(copy, verified.Path); }
+        Assert.Single(said);
+    }
     [Fact]
     public void A_pointer_that_is_missing_malformed_or_does_not_hash_the_host_starts_nothing()
     {

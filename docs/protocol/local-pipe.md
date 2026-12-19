@@ -1230,8 +1230,11 @@ unowned entry that runs the host directly, as before. The shim relays
 stdio to `agent-bridge-host mcp`, started only from the host its pointer names inside `--install`, with every
 recorded SHA-256 matching and the files held open until the start. The pointer also names, under `runtime`
 (#8417), the serving host's runtime copy in `%LOCALAPPDATA%\AgentBridge\session-console\<hash>` (the copy keepers
-start from), with the INSTALLED host's hashes for its executable, dll, `.deps.json` and `.runtimeconfig.json` (never the copy's own, so a copy altered before staging cannot vouch for itself; its other runtime files are not checked, as for keepers); the shim starts that copy instead, checked the same way but only directly
+start from), with the INSTALLED host's hashes for its executable, dll, `.deps.json` and `.runtimeconfig.json` (never the copy's own, so a copy altered before staging cannot vouch for itself); the shim starts that copy instead, checked the same way but only directly
 under the session-console folder it derives itself, so an update neither waits for that MCP server nor ends it.
+On Windows it does so only while a host holds the copy after hashing every file of it (#8717): its `.deps.json` must refuse
+opening for writing, which a running image alone does not do; otherwise, as while serve is down or after its package changed, the
+installed host starts and an update waits for that server again.
 A copy missing, malformed or failing a check is passed over, with the reason on stderr, for the installed host;
 a pointer without `runtime` (an older host, or a copy that could not be prepared) starts the installed host. When an update ends that server, its
 unanswered calls get an error saying they may have taken effect, as does a call whose write to it failed, which is

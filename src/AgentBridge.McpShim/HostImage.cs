@@ -22,7 +22,8 @@ internal sealed class VerifiedHost(string path, IReadOnlyList<FileStream> held) 
 // The host pointer (#7455): {"host": "<install>\...\agent-bridge-host.exe", "sha256": {"agent-bridge-host.exe": "<hex>", ...}}, written by the
 // host that last started serving. The shim starts only that image, only from inside the installation it was registered with, and only when
 // every named file beside it (the executable always) has the recorded SHA-256. Each one is held open without write or delete sharing from
-// its check until the child has started. An optional "runtime": {"host", "sha256"} names the host's copy of itself (#8417), checked the same way.
+// its check until the child has started. An optional "runtime": {"host", "sha256"} names the host's copy of itself (#8417), checked the same way,
+// and on Windows used only while a host holds it verified (#8717).
 internal static partial class HostImage
 {
     public static string ExeName => OperatingSystem.IsWindows() ? "agent-bridge-host.exe" : "agent-bridge-host";
@@ -49,11 +50,27 @@ internal static partial class HostImage
                 var folder = Path.GetDirectoryName(Path.GetFullPath(copy))!;
                 if (Under(root, folder) && (!string.Equals(Path.GetDirectoryName(folder), root, Comparison) || !Hex().IsMatch(Path.GetFileName(folder))))
                 { throw new HostImageException("runtime copy is not a folder directly under the session runtime"); }
+                if (OperatingSystem.IsWindows() && Under(root, folder) && !Held(Path.Combine(folder, "agent-bridge-host.deps.json")))
+                { throw new HostImageException("runtime copy is not held by a host that verified it"); }
                 return Verify(copy, copyHashes, root, "the session runtime");
             }
             catch (HostImageException e) { log?.Invoke($"MCP host runtime copy not used ({e.Message}); starting the installed host"); }
         }
         return Verify(host, hashes, install, "the installation");
+    }
+
+    // #8717: the pointer hashes only a few files of the copy; the rest are trusted because a serving host hashed them all and holds every
+    // one shared only for reading until its package changes. A running image does not hold its deps.json, so only that hold refuses
+    // this writer; a file anyone can open for writing is not held, and the copy is not used. Nothing is written.
+    static bool Held(string file)
+    {
+        try
+        {
+            using (new FileStream(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) { }
+            return false;
+        }
+        catch (IOException e) when (e is not FileNotFoundException and not DirectoryNotFoundException && (e.HResult & 0xFFFF) == 32) { return true; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
     }
 
     static StringComparison Comparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
