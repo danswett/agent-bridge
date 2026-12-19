@@ -12,7 +12,7 @@ internal sealed record InboxSession(string Id, SessionProcess Process, string Ac
 
 // One host-pipe reply: a page, or only a closed refusal reason.
 internal sealed record InboxReply(string? Text = null, string? Page = null, string? Through = null, bool? More = null,
-    string? Refused = null);
+    string? Refused = null, string? Session = null);
 
 // docs/design/doorbell-mailbox-delivery.md section 3, host core: bindings, fences, sections, page budget, parts, replay
 // and the commit ack; committed whole-message pages replay after a restart from their journal evidence. Part pages
@@ -59,6 +59,8 @@ internal sealed class MailboxReader
 
     // Whether a message with no retained offer fence (a restart's recovery) may be read: what the composition wired.
     internal bool Authorized(DeliveryQueueItem item) => authorized(item);
+
+    internal Func<PeerProcess?> Self { get; init; } = () => null;
 
     // Unread messages only, up to `through`; nothing is committed until the reader sends the page token back.
     internal InboxReply Read(string? session, ProcessAncestry caller, string? through = null, Action<InboxSession>? served = null) => Locked(session, caller, (bound, alive) =>

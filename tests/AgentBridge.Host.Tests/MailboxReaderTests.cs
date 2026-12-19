@@ -63,7 +63,7 @@ public sealed class MailboxReaderTests : IDisposable
         (string? Session, ProcessAncestry Caller, string Reason)[] cases =
         [
             ("s2", InS1, "session-mismatch"),
-            (null, InS1, "session-mismatch"),
+            (null, InS1, "ancestry-unreadable"),
             ("s1", Caller(new PeerProcess(42, started.AddMinutes(5), "node.exe")), "session-mismatch"),
             ("s1", Caller(new PeerProcess(42, null, "node.exe")), "ancestry-unreadable"),
             ("s1", Caller(new PeerProcess(42, started, "a"), new PeerProcess(43, null, "b")), "ancestry-unreadable"),
@@ -90,6 +90,34 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Equal(count, lines.Count);
         Assert.Equal(["mailboxed"], States());
         Assert.All(logs, l => Assert.DoesNotContain("secret", l));
+    }
+
+    // #6669 slice 2: a read without an id resolves the one session in the caller's ancestry, and only when every process from the
+    // peer up to that session runs as the host's user at the host's integrity level. It never falls through to another session.
+    [Fact]
+    public void An_id_less_read_resolves_its_own_session_only_through_a_chain_of_the_hosts_user_and_level()
+    {
+        Offer("agent", "secret words");
+        PeerProcess Own(int pid, string image, string user = "S-1-5-21-1", long level = 8192) => new(pid, started, image) { User = user, Level = level };
+        var self = new MailboxReader(store, journal, id => blobs.GetValueOrDefault(id), _ => true, () => live, logs.Add, time) { Self = () => Own(7, "host") };
+        ProcessAncestry Chain(params PeerProcess[] steps) => new(steps, true);
+        (ProcessAncestry Caller, string Reason)[] refused =
+        [
+            (Chain(Own(900, "pwsh.exe", level: 12288), Own(42, "node.exe")), "ancestry-foreign"),
+            (Chain(Own(900, "pwsh.exe"), Own(901, "runas", user: "S-1-5-21-2"), Own(42, "node.exe")), "ancestry-foreign"),
+            (Chain(Own(900, "pwsh.exe"), new PeerProcess(42, started, "node.exe") { User = "S-1-5-21-1" }), "ancestry-unreadable"),
+            (Chain(Own(900, "pwsh.exe"), Own(42, "a"), Own(43, "b")), "ancestry-ambiguous"),
+            (Chain(Own(900, "pwsh.exe")), "ancestry-unreadable"),
+        ];
+        foreach (var (caller, reason) in refused) { Assert.Equal(new InboxReply(Refused: reason), self.Read(null, caller)); }
+        Assert.Equal(["mailboxed"], States());
+        // A host that cannot read its own user or level cannot compare, so it refuses.
+        Assert.Equal("ancestry-unreadable", reader.Read(null, Chain(Own(900, "pwsh.exe"), Own(42, "node.exe"))).Refused);
+        // A step above the session (its launcher, another user's service) is not the caller's to vouch for.
+        var page = self.Read(null, Chain(Own(900, "pwsh.exe"), Own(42, "node.exe"), Own(4, "services.exe", user: "S-1-5-18", level: 16384)));
+        Assert.Contains("secret words", page.Text);
+        Assert.Equal("s1", page.Session);
+        Assert.Null(reader.Read("s1", InS1).Session);
     }
 
     [Fact]

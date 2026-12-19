@@ -24,7 +24,7 @@ public static class InboxReadCommand
     {
         public const int Ok = 0, Usage = 2, Empty = 10, Expired = 11, Held = 12, Unavailable = 20, Request = 21, SessionMismatch = 22,
             AncestryUnreadable = 23, AncestryAmbiguous = 24, Through = 25, StoreDamaged = 26, PageBudget = 27, Page = 28,
-            Refused = 29, Uncommitted = 30, PrintFailed = 31;
+            Refused = 29, Uncommitted = 30, PrintFailed = 31, AncestryForeign = 32;
     }
 
     static readonly Dictionary<string, int> Refusals = new(StringComparer.Ordinal)

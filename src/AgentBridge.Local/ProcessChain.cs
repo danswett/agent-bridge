@@ -8,7 +8,11 @@ namespace AgentBridge.Local;
 // One process in a chain of ancestors: its id, when it started (which tells it from a later
 // process given the same id), and the full path of its executable, each null when the OS would
 // not say.
-public sealed record PeerProcess(int Id, DateTimeOffset? StartedAt, string? Image);
+public sealed record PeerProcess(int Id, DateTimeOffset? StartedAt, string? Image)
+{
+    public string? User { get; init; }
+    public long? Level { get; init; }
+}
 
 // A process and its ancestors as far as they could be read. Complete is false when the walk
 // stopped at a process it could not read, rather than at the top of the tree, a parent that
