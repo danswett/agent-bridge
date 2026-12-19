@@ -506,3 +506,13 @@ Only that redacted record is kept, under §9. It never includes:
 - the owner's environment or accounts;
 - credentials;
 - anything recorded from a microphone.
+
+## The update lab's stated limits
+
+`update-lab.ps1` and `update-lab.yml` (#8399) are written and have never run. What they do not protect against, said plainly:
+
+- **The candidate is trusted code on the runner.** It is built and run as the runner's own account, the same one the harness, the probe and the judge run as. It can read and change anything they can, including the files they write. The lab judges a candidate that is not trying to cheat it.
+- **Clearing the token variables is not credential isolation.** The harness clears the job's token variables before candidate or product code runs, which keeps them out of child processes by default and nothing more. The protection is that the job has `contents: read` only, no secrets, no environment and no cache: there is nothing on the runner worth taking.
+- **Uploads are limited by file name and size, not by content.** Only `result.json`, `run.json` and `samples.jsonl` are uploaded. After the verdict the harness replaces any of them that is not a plain file or is over its cap (2 MiB, 2 MiB, 64 MiB). Within those caps a candidate could have written anything into them; whoever reads an artifact reads it as data.
+- **The probe has never met a real host.** It keeps one end of the host's named pipe open between readings and was never run on Windows against a real host, so "the probe cannot keep a restarted host from claiming its pipe" is uncertified until the first hosted run. That run checks it: every update restarts the host, which must claim the pipe again with the probe connected.
+- **A pass needs the whole update watched**: at least two readings by the first offer and one at or after each arrival, no silence over two seconds, readings until thirty seconds after the last arrival, and the probe alive at the end. Otherwise the run is invalid, unless a fail is already proved.
