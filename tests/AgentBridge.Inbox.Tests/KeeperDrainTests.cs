@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using AgentBridge.Inbox.Adapters.Copilot;
 using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Host;
 using AgentBridge.Inbox.Keeper;
@@ -314,6 +315,83 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(1, runtime.Sends(id));
         Assert.True(host.Outcome(id)!.Value.Receipt.Reconciling);
         _ = start.ContinueWith(_ => { }, TaskScheduler.Default);
+    }
+
+    // #8397: ACP holds a prompt behind the open turn without writing it, and its journal row is `submitting` all that time. A keeper killed
+    // then (hard kill, crash, power cut) left the prompt reconciling for ever although no byte of it had left. Its successor now sends it
+    // once, ahead of what was queued after it; one whose write had begun (the transport failed under it, or it was written and the keeper
+    // died before recording that) may have reached the agent and is never sent again, nor is the turn the dead keeper was running.
+    [Theory]
+    [InlineData("held", "b c")]
+    [InlineData("marked", "c")]
+    [InlineData("written", "c")]
+    [InlineData("admitted", "c")]
+    public async Task A_killed_keepers_successor_sends_only_the_prompt_it_held_unwritten_once_and_in_order(string died, string expected)
+    {
+        using var host = Store();
+        var (a, b, c) = (Admit(host, P("a")), Admit(host, P("b")), Admit(host, P("c")));
+        var agent = new CopilotAcpAdapterTests.FakeAgent();
+        var adapter = new CopilotAcpAdapter(new AcpClient(agent), @"C:\work");
+        var store = Store();
+        var journal = new KeeperJournal(store, adapter);
+        var keeper = new InboxHost(store, "acct", journal, () => now, "ls");
+        var start = keeper.StartAsync();
+        await Ready(agent);
+        await start;
+        Assert.Equal(S.ProviderAdmitted, (await keeper.DispatchAsync(a)).Receipt!.State);
+        var running = await agent.Next();
+        if (died == "held")
+        {
+            _ = keeper.DispatchAsync(b); // held behind a's open turn: claimed and journaled, never written
+            await WaitUntil(() => adapter.Running?.Held == 1);
+        }
+        else
+        {
+            agent.Reply(running, """{"stopReason":"end_turn"}""");
+            await WaitUntil(() => adapter.Running is null);
+            Action<string> crash = point => { if (point == "after-call") { throw new IOException("crash"); } };
+            if (died == "marked") { agent.OnPrompt = () => throw new IOException("the keeper died before the prompt's bytes left"); }
+            if (died != "admitted") { (journal.Fault, keeper.Fault) = (crash, crash); await Assert.ThrowsAsync<IOException>(() => keeper.DispatchAsync(b)); }
+            else { Assert.Equal(S.ProviderAdmitted, (await keeper.DispatchAsync(b)).Receipt!.State); }
+        }
+        keeper.Dispose(); // the keeper dies: nothing more of it reaches the store
+
+        var next = new CopilotAcpAdapterTests.FakeAgent();
+        using var successor = Drain(Store(), runtime: new CopilotAcpAdapter(new AcpClient(next), @"C:\work"))!;
+        var resumed = successor.StartAsync();
+        await Ready(next);
+        var sent = new List<string>();
+        foreach (var _ in expected.Split(' '))
+        {
+            var prompt = await next.Next();
+            sent.Add(prompt.GetProperty("params").GetProperty("prompt")[0].GetProperty("text").GetString()!);
+            next.Reply(prompt, """{"stopReason":"end_turn"}""");
+        }
+        Assert.Equal(expected, string.Join(' ', sent));
+        await resumed.WaitAsync(CopilotAcpAdapterTests.HangGuard);
+        await successor.DrainAsync();
+        Assert.True(await next.Silent()); // nothing twice, and never the turn the dead keeper was running
+        var (was, after) = (host.Outcome(b)!.Value.Receipt, host.Outcome(c)!.Value.Receipt);
+        // One that may have been written says so, for good; the others went through (admitted, or processed once the turn's end is persisted).
+        if (died is "marked" or "written") { Assert.Equal(new Receipt(S.Queued, true, "unknown:written-unconfirmed"), was); }
+        else { Assert.True(was is { Reconciling: false, State: S.ProviderAdmitted or S.Processed }, $"{was}"); }
+        Assert.True(after is { Reconciling: false, State: S.ProviderAdmitted or S.Processed }, $"{after}");
+    }
+
+    // A prompt as ACP takes it (next turn), addressed to whichever runtime holds the session, as a resumed session's mail is.
+    Envelope P(string text)
+    {
+        var bytes = Encoding.UTF8.GetBytes(text);
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new("ls", AddressMode.SuccessorAllowed, null), stream, 1, ++seq, Verb.Append, MessageClass.Normal,
+            Schedule.NextTurn, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
+            new(OriginKind.Agent, "pc", "s1"));
+    }
+
+    // The agent's side of the adapter's negotiation: initialize, then session/new.
+    static async Task Ready(CopilotAcpAdapterTests.FakeAgent agent)
+    {
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
     }
 
     // A keeper whose start could not negotiate reconciles its retained claims on a later pass, without being recreated and without a resend:
