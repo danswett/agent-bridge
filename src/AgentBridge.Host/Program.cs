@@ -336,7 +336,7 @@ switch (command)
             {
                 await foreach (var ev in subscription.Events.ReadAllAsync(stop.Token))
                 {
-                    Console.WriteLine(json ? JsonSerializer.Serialize(new { ev = ev.Name, data = ev.Data }, ProtocolJson.Options) : SessionCommands.Describe(ev));
+                    Console.WriteLine(json ? SessionCommands.OfflineWatchJson(ev) : SessionCommands.Describe(ev));
                 }
             }
             catch (OperationCanceledException) { }
