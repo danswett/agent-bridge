@@ -28,10 +28,13 @@ public sealed class UpdateSwitchNotice : IDisposable
     readonly object gate = new();
     Journal journal = Empty;
     ITimer? timer;
+    // False until the app's first report: a notice already due when this host starts waits for it (#8806).
+    bool reconciled;
 
     // Pending: the notice held or due. Told: each release already said on this machine (newest last,
     // ToldMax of them), kept apart from Pending so a later release never makes it forget an earlier one.
-    sealed record Pending(string Release, string Reason, DateTimeOffset Due);
+    // HostStart: the release's own host failed, so the app running that release does not settle it.
+    sealed record Pending(string Release, string Reason, DateTimeOffset Due, bool HostStart = false);
     sealed record Journal(Pending? Pending, string[] Told);
     static readonly Journal Empty = new(null, []);
     const int ToldMax = 50;
@@ -59,25 +62,35 @@ public sealed class UpdateSwitchNotice : IDisposable
     {
         lock (gate)
         {
-            if (journal.Pending is { } held && (state.Last?.Outcome == UpdateOutcome.Updated || Same(state.Current, held.Release)))
-            {
-                log($"update: {held.Release} came up; nothing to tell the other devices");
-                Save(journal with { Pending = null });
-                Schedule();
-                return;
-            }
-            if (state.Last is not { Outcome: UpdateOutcome.Failed, Step: "restarting" or "host-start" } last) { return; }
-            // The app sends its last result with every report: one from long ago (before this host
-            // knew to say it) is old news.
-            if (last.At < time.GetUtcNow() - Stale) { return; }
-            var release = last.To is { Length: > 0 } to && !Same(to, state.Current) ? to : state.Available ?? "a new release";
-            if (journal.Told.Any(t => Same(t, release)) || journal.Pending is { } known && Same(known.Release, release)) { return; }
-            var reason = last.Reason is { Length: > 0 } r ? r : "no reason given";
-            if (reason.Length > ReasonMax) { reason = reason[..ReasonMax] + "…"; }
-            var due = last.Step == "host-start" ? time.GetUtcNow() : last.At + RetryGrace;
-            Save(journal with { Pending = new Pending(release, reason, due) });
-            Schedule();
+            var first = !reconciled;
+            reconciled = true;
+            Reconcile(state);
+            if (first) { Schedule(); }
         }
+    }
+
+    // Under gate.
+    void Reconcile(UpdateState state)
+    {
+        if (journal.Pending is { } held && (state.Last?.Outcome == UpdateOutcome.Updated || !held.HostStart && Same(state.Current, held.Release)))
+        {
+            log($"update: {held.Release} came up; nothing to tell the other devices");
+            Save(journal with { Pending = null });
+            Schedule();
+            return;
+        }
+        if (state.Last is not { Outcome: UpdateOutcome.Failed, Step: "restarting" or "host-start" } last) { return; }
+        // The app sends its last result with every report: one from long ago (before this host
+        // knew to say it) is old news.
+        if (last.At < time.GetUtcNow() - Stale) { return; }
+        // A release's host failing at start names it even when the app already runs it (#8806).
+        var release = last.To is { Length: > 0 } to && (last.Step == "host-start" || !Same(to, state.Current)) ? to : state.Available ?? "a new release";
+        if (journal.Told.Any(t => Same(t, release)) || journal.Pending is { } known && Same(known.Release, release)) { return; }
+        var reason = last.Reason is { Length: > 0 } r ? r : "no reason given";
+        if (reason.Length > ReasonMax) { reason = reason[..ReasonMax] + "…"; }
+        var due = last.Step == "host-start" ? time.GetUtcNow() : last.At + RetryGrace;
+        Save(journal with { Pending = new Pending(release, reason, due, last.Step == "host-start") });
+        Schedule();
     }
 
     static bool Same(string? a, string? b) => a is not null && b is not null
@@ -89,8 +102,14 @@ public sealed class UpdateSwitchNotice : IDisposable
         timer?.Dispose();
         timer = null;
         if (journal.Pending is not { } held) { return; }
+        if (held.Due < time.GetUtcNow() - Stale)
+        {
+            log($"update: the switch notice for {held.Release} is over a day old; dropped");
+            Save(journal with { Pending = null });
+            return;
+        }
         var wait = held.Due - time.GetUtcNow();
-        if (wait <= TimeSpan.Zero) { Send(); return; }
+        if (wait <= TimeSpan.Zero) { if (reconciled) { Send(); } return; }
         timer = time.CreateTimer(_ => { lock (gate) { if (journal.Pending is { } p && p.Due <= time.GetUtcNow()) { Send(); } } },
             null, wait, Timeout.InfiniteTimeSpan);
     }

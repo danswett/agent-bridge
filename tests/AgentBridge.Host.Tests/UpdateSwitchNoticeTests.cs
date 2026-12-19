@@ -155,6 +155,59 @@ public sealed class UpdateSwitchNoticeTests : IDisposable
         Assert.Empty(notices.Sent);
     }
 
+    // #8806: the host of the release the app already runs failing at start names that release, and a later one is still said.
+    [Fact]
+    public void A_host_start_failure_on_the_current_release_names_it_and_a_later_release_is_still_said()
+    {
+        using var notice = Notice();
+        var updates = Updates(notice);
+        using var app = new AppChannel();
+
+        updates.Report(app, OnCurrent("0.3.0"));
+        updates.Report(app, OnCurrent("0.3.0"));
+        updates.Report(app, OnCurrent("0.4.0"));
+
+        Assert.Equal(["0.3.0", "0.4.0"], notices.Sent.Select(s => s.Body.Split(' ')[5].TrimEnd('.')));
+    }
+
+    // #8806: a held notice already due at start waits for the app's fresh report, and one held for over a day is dropped.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_overdue_held_notice_waits_for_the_fresh_report_at_start(bool old)
+    {
+        using (var notice = Notice())
+        {
+            using var app = new AppChannel();
+            Updates(notice).Report(app, Failed("restarting", "the update did not take: still 0.2.0"));
+        }
+        time.Advance(old ? TimeSpan.FromDays(2) : UpdateSwitchNotice.RetryGrace + TimeSpan.FromMinutes(5));
+
+        using var again = Notice();
+        Assert.Empty(notices.Sent);
+        using var app2 = new AppChannel();
+        Updates(again).Report(app2, old ? new UpdateReport(new UpdateState { Current = "0.2.0", Installer = false }, null)
+            : new UpdateReport(new UpdateState
+            {
+                Current = "0.3.0", Installer = false,
+                Last = new UpdateResult { Outcome = UpdateOutcome.Updated, From = "0.2.0", To = "0.3.0", At = time.GetUtcNow() },
+            }, null));
+        time.Advance(TimeSpan.FromHours(3));
+
+        Assert.Empty(notices.Sent);
+        Assert.False(File.Exists(Path.Combine(folder, UpdateSwitchNotice.FileName)));
+    }
+
+    UpdateReport OnCurrent(string release) => new(new UpdateState
+    {
+        Current = release,
+        Installer = false,
+        Last = new UpdateResult
+        {
+            Outcome = UpdateOutcome.Failed, From = "0.2.0", To = release, Reason = "the host exited at start", Step = "host-start", At = time.GetUtcNow(),
+        },
+    }, null);
+
     [Theory]
     [InlineData("downloading")]
     [InlineData("installing")]
