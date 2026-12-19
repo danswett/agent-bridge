@@ -1,4 +1,6 @@
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text.Json;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
@@ -15,6 +17,7 @@ using Xunit;
 
 public sealed class SendCommandsTests
 {
+    static readonly string[] Files = [LiteAgentSend.AttachmentsCapability];
     static readonly string[] Normal = ["send", "--machine", new string('3', 32), "--session", "agent_bridge_0123456789abcdef", "--text", "hello"];
     static readonly string[] ById = ["send", "--session-id", "0123456789abcdef", "--text-file", "-"];
 
@@ -709,6 +712,7 @@ public sealed class SendCommandsTests
         using var error = new StringWriter();
         Assert.Equal(0, await SendCommands.RunAsync([.. Normal, "--attach", "notes.txt", "--attach", Path.Combine(Path.GetTempPath(), "b.png")], "unused", output, error, "fixture-only", (op, data) =>
         {
+            if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { capabilities = Files })); }
             if (op == LiteAgentSend.Op) { body = JsonSerializer.SerializeToElement(data); }
             return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
         }));
@@ -720,6 +724,29 @@ public sealed class SendCommandsTests
         Assert.Equal(1, await SendCommands.RunAsync([.. Normal, .. eleven], "unused", tooMany, error, "fixture-only",
             (_, _) => throw new Xunit.Sdk.XunitException("must not send")));
         Assert.Equal("invalidArgument", SingleReply(tooMany).GetProperty("code").GetString());
+    }
+
+    // #7679: an older host's agent.send drops files (and message.md), delivering only the note, so both are refused without its capability.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Files_or_long_text_to_a_host_whose_agent_send_does_not_take_files_are_refused_without_sending(bool longText)
+    {
+        var calls = new List<string>();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        string[] args = longText ? [.. Normal[..^1], new string('x', 5000)] : [.. Normal, "--attach", "notes.txt"];
+        Assert.Equal(1, await SendCommands.RunAsync(args, "unused", output, error, "fixture-only", (op, _) =>
+        {
+            calls.Add(op);
+            return op == LiteAgentSend.Op ? throw new Xunit.Sdk.XunitException("must not send")
+                : Task.FromResult(JsonSerializer.SerializeToElement(new { machine = new { id = new string('4', 32) }, capabilities = new[] { "sessions.read" } }));
+        }));
+        Assert.Equal(Ops.Hello, calls[0]);
+        Assert.DoesNotContain(LiteAgentSend.Op, calls);
+        var reply = SingleReply(output);
+        Assert.Equal("unsupported", reply.GetProperty("code").GetString());
+        Assert.True(reply.GetProperty("nothingSent").GetBoolean());
     }
 
     static JsonElement SingleReply(StringWriter output)
@@ -1276,8 +1303,8 @@ public sealed class SendCommandsTests
         Assert.Equal(expected == 2 ? "unconfirmed" : "refused", SingleReply(output).GetProperty("outcome").GetString());
     }
 
-    // u69: over 4096 characters, the text is saved whole and a note naming the file is sent, only to a session on this host;
-    // to another machine, or a host that names no device id, it is refused with nothing sent and no file left.
+    // u69: over 4096 characters, the CLI saves the text whole and sends a note naming the file to a session on this host;
+    // to another machine (owner rule, no length limit) it goes whole as an attached message.md instead, and no file is saved.
     [Theory]
     [InlineData("inline", true, true)]
     [InlineData("stdin", true, true)]
@@ -1285,7 +1312,7 @@ public sealed class SendCommandsTests
     [InlineData("inline", true, false)]
     [InlineData("stdin", false, false)]
     [InlineData("file", true, false)]
-    public async Task Long_text_goes_whole_as_a_saved_file_to_this_host_and_is_refused_for_another(string source, bool byId, bool local)
+    public async Task Long_text_goes_whole_as_a_saved_file_to_this_host_and_as_an_attached_message_md_to_another(string source, bool byId, bool local)
     {
         var text = string.Concat(Enumerable.Repeat("line of a long message\n", 400)) + "the end";
         var self = new string('3', 32);
@@ -1298,42 +1325,159 @@ public sealed class SendCommandsTests
             var selector = byId ? new[] { "send", "--session-id", "0123456789abcdef" } : Normal[..^2];
             var args = selector.Concat(source == "inline" ? ["--text=" + text] : new[] { "--text-file", source == "stdin" ? "-" : path }).ToArray();
             string? sentText = null;
+            string[]? files = null;
+            string? spilled = null;
             using var input = new StringReader(text);
             using var output = new StringWriter();
             using var error = new StringWriter();
             var exit = await SendCommands.RunAsync(args, root, output, error, "fixture-only", (op, data) =>
             {
-                if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { protocol = 1, machine = new { id = local ? self : new string('4', 32) } })); }
+                if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { protocol = 1, machine = new { id = local ? self : new string('4', 32) }, capabilities = Files })); }
                 if (op == FleetList.FindOp) { return Task.FromResult(Found()); }
                 if (op == LiteAgentSend.Op)
                 {
-                    sentText = JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("text").GetString();
+                    var body = JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+                    sentText = body.GetProperty("text").GetString();
+                    files = body.TryGetProperty("attachments", out var list) && list.ValueKind == JsonValueKind.Array ? list.EnumerateArray().Select(f => f.GetString()!).ToArray() : null;
+                    if (files is [var one]) { spilled = File.ReadAllText(one); }
                     return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
                 }
                 return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
             }, input);
             var saved = Path.Combine(root, LongMessages.Folder);
+            Assert.Equal(0, exit);
+            Assert.True(sentText!.Length <= LiteAgentSend.MaxText);
             if (local)
             {
-                Assert.Equal(0, exit);
                 var file = Assert.Single(Directory.GetFiles(saved));
                 Assert.Equal(LongMessages.Header(self + "/agent_bridge_0123456789abcdef") + text, await File.ReadAllTextAsync(file));
-                Assert.True(sentText!.Length <= LiteAgentSend.MaxText);
                 Assert.Equal(LongMessages.Note(file, text.Length), sentText);
+                Assert.Null(files);
             }
             else
             {
-                Assert.Equal(1, exit);
-                Assert.Null(sentText);
                 Assert.False(Directory.Exists(saved));
-                var reply = SingleReply(output);
-                Assert.Equal("textTooLong", reply.GetProperty("code").GetString());
-                Assert.True(reply.GetProperty("nothingSent").GetBoolean());
-                Assert.StartsWith("send: refused; textTooLong: text over 4096 characters goes only to a session on this machine", error.ToString());
+                var md = Assert.Single(files!);
+                Assert.Equal(SendCommands.LongMessage.Name, Path.GetFileName(md));
+                Assert.Equal(text, spilled);
+                Assert.Equal(SendCommands.LongMessage.Note(text.Length), sentText);
+                Assert.False(Directory.Exists(Path.GetDirectoryName(md)));
             }
             Assert.DoesNotContain(text, output + error.ToString());
         }
         finally { Directory.Delete(root, true); }
+    }
+
+    // Owner rule, no length limit: over the host's text cap, the whole text goes as an attached message.md and the text is a note naming it.
+    [Theory]
+    [InlineData("stdin", false)]
+    [InlineData("file", true)]
+    public async Task Long_text_goes_whole_as_an_attached_message_md_with_a_note_and_the_file_is_removed_after(string source, bool byId)
+    {
+        var text = "\u00e9 " + new string('x', 70_000) + "\r\nend \ud83d\ude80";
+        var path = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".txt");
+        var other = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".log");
+        string? spilled = null;
+        try
+        {
+            if (source == "file") { await File.WriteAllTextAsync(path, text); }
+            await File.WriteAllTextAsync(other, "log");
+            var selector = byId ? new[] { "send", "--session-id", "0123456789abcdef" } : Normal[..^2];
+            var args = selector.Concat(source == "inline" ? ["--text=" + text] : new[] { "--text-file", source == "stdin" ? "-" : path })
+                .Concat(["--attach", other]).ToArray();
+            using var input = new StringReader(text);
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            Assert.Equal(0, await SendCommands.RunAsync(args, "unused", output, error, "fixture-only", (op, data) =>
+            {
+                if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { capabilities = Files })); }
+                if (op == "fleet.find") { return Task.FromResult(Found()); }
+                if (op == LiteAgentSend.Op)
+                {
+                    var body = JsonSerializer.SerializeToElement(data);
+                    var files = body.GetProperty("attachments").EnumerateArray().Select(f => f.GetString()!).ToArray();
+                    Assert.Equal(other, files[0]);
+                    spilled = Assert.Single(files[1..]);
+                    Assert.Equal(SendCommands.LongMessage.Name, Path.GetFileName(spilled));
+                    Assert.Equal(text, File.ReadAllText(spilled, new System.Text.UTF8Encoding(false, true)));
+                    Assert.Equal(SendCommands.LongMessage.Note(System.Text.Encoding.UTF8.GetByteCount(text)), body.GetProperty("text").GetString());
+                }
+                return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+            }, input));
+            Assert.Equal("acknowledged", SingleReply(output).GetProperty("outcome").GetString());
+            Assert.NotNull(spilled);
+            Assert.False(Directory.Exists(Path.GetDirectoryName(spilled)));
+        }
+        finally { File.Delete(path); File.Delete(other); }
+    }
+
+    // To another machine, a long text with ten attachments already has no room for message.md: refused, nothing sent or echoed.
+    [Fact]
+    public async Task Long_text_with_ten_attachments_already_to_another_machine_is_refused_textTooLong_without_sending_or_echoing_content()
+    {
+        var text = new string('x', 4097);
+        var args = new[] { "send", "--session-id", "0123456789abcdef", "--text=" + text }
+            .Concat(Enumerable.Range(0, 10).SelectMany(i => new[] { "--attach", Path.Combine(Path.GetTempPath(), $"f{i}.txt") })).ToArray();
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(args, "unused", output, error, "fixture-only", (op, _) =>
+            op == LiteAgentSend.Op ? throw new Xunit.Sdk.XunitException("must not send")
+            : Task.FromResult(op == Ops.Hello ? JsonSerializer.SerializeToElement(new { machine = new { id = new string('4', 32) }, capabilities = Files })
+                : op == FleetList.FindOp ? Found() : JsonSerializer.SerializeToElement(new { }))));
+        var reply = SingleReply(output);
+        Assert.Equal("refused", reply.GetProperty("outcome").GetString());
+        Assert.Equal("textTooLong", reply.GetProperty("code").GetString());
+        Assert.True(reply.GetProperty("nothingSent").GetBoolean());
+        Assert.StartsWith("send: refused; textTooLong: text is over 4096 characters and the message already carries 10 attachments", error.ToString());
+        Assert.DoesNotContain(text, output + error.ToString());
+    }
+
+    // Q8 P1: under a shared parent whose DACL lets Everyone read, message.md's folder is made private (protected, owner-only) before
+    // the text is written, so no other account can read it during the send; both are gone after.
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public async Task Long_text_staged_as_message_md_under_an_everyone_readable_parent_is_readable_only_by_this_user()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var parent = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"));
+        var everyone = new SecurityIdentifier(WellKnownSidType.WorldSid, null);
+        var shared = new DirectorySecurity();
+        shared.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        const InheritanceFlags both = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        shared.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.FullControl, both, PropagationFlags.None, AccessControlType.Allow));
+        shared.AddAccessRule(new FileSystemAccessRule(everyone, FileSystemRights.ReadAndExecute, both, PropagationFlags.None, AccessControlType.Allow));
+        Directory.CreateDirectory(parent);
+        new DirectoryInfo(parent).SetAccessControl(shared);
+        var text = new string('y', 5000);
+        string? md = null, seen = null;
+        var protectedFolder = false;
+        var grantees = new List<IdentityReference>();
+        try
+        {
+            using var error = new StringWriter();
+            var (_, exit) = await SendCommands.ExecuteAsync(new(null, null, "0123456789abcdef", text), "unused", "default", null, (op, data) =>
+            {
+                if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { capabilities = Files })); }
+                if (op == FleetList.FindOp) { return Task.FromResult(Found()); }
+                md = JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("attachments")[0].GetString()!;
+                var folder = new DirectoryInfo(Path.GetDirectoryName(md)!).GetAccessControl();
+                protectedFolder = folder.AreAccessRulesProtected;
+                foreach (var acl in new FileSystemSecurity[] { folder, new FileInfo(md).GetAccessControl() })
+                {
+                    foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier))) { grantees.Add(rule.IdentityReference); }
+                }
+                seen = File.ReadAllText(md);
+                return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options));
+            }, error, spillParent: parent);
+            Assert.Equal(0, exit);
+            Assert.Equal(parent, Path.GetDirectoryName(Path.GetDirectoryName(md)));
+            Assert.Equal(text, seen);
+            Assert.True(protectedFolder);
+            Assert.NotEmpty(grantees);
+            Assert.All(grantees, g => Assert.Equal(WindowsIdentity.GetCurrent().User, g));
+            Assert.Empty(Directory.GetFileSystemEntries(parent));
+        }
+        finally { Directory.Delete(parent, true); }
     }
 
     [Fact]
@@ -1350,7 +1494,7 @@ public sealed class SendCommandsTests
             using var output = new StringWriter();
             using var error = new StringWriter();
             Assert.Equal(1, await SendCommands.RunAsync(Normal[..^2].Concat(["--text=" + new string('x', 5000)]).ToArray(), root, output, error, "fixture-only", (op, _) =>
-                Task.FromResult(op == Ops.Hello ? JsonSerializer.SerializeToElement(new { machine = new { id = new string('3', 32) } })
+                Task.FromResult(op == Ops.Hello ? JsonSerializer.SerializeToElement(new { machine = new { id = new string('3', 32) }, capabilities = Files })
                     : op == LiteAgentSend.Op ? JsonSerializer.SerializeToElement(new LiteSendReply("undeliverable", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options)
                     : JsonSerializer.SerializeToElement(new { }))));
             Assert.False(File.Exists(old));
@@ -1373,7 +1517,7 @@ public sealed class SendCommandsTests
                 using var error = new StringWriter();
                 Assert.Equal(0, await SendCommands.RunAsync(Normal[..^2].Concat(["--request-id", request, "--text=" + new string('x', 5000)]).ToArray(), root, output, error, "fixture-only", (op, data) =>
                 {
-                    if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { machine = new { id = new string('3', 32) } })); }
+                    if (op == Ops.Hello) { return Task.FromResult(JsonSerializer.SerializeToElement(new { machine = new { id = new string('3', 32) }, capabilities = Files })); }
                     if (op != LiteAgentSend.Op) { return Task.FromResult(JsonSerializer.SerializeToElement(new { })); }
                     notes.Add(JsonSerializer.SerializeToElement(data, ProtocolJson.Options).GetProperty("text").GetString()!);
                     return Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, request), ProtocolJson.Options));
@@ -1409,7 +1553,7 @@ public sealed class SendCommandsTests
     [InlineData(' ', 4096, "fixture-only", "invalidArgument")]
     [InlineData('\0', 4096, "fixture-only", "invalidArgument")]
     [InlineData('x', 4096, null, "credentialMissing")]
-    public async Task Text_length_has_named_precedence_without_weakening_blank_control_or_credential_checks(char fill, int length, string? token, string code)
+    public async Task Text_length_never_weakens_blank_control_or_credential_checks(char fill, int length, string? token, string code)
     {
         using var output = new StringWriter();
         using var error = new StringWriter();

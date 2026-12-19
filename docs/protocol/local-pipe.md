@@ -104,7 +104,7 @@ The first request must be `hello`. Every v1 op and event works as on a relay cha
 served by the same `SessionService` and `UsageService`, except `push.*`: Web Push is for
 devices that reach the host through the relay (`push` is not in hello's capabilities
 here). Hello's capabilities on the pipe add `host.manage` for the app, and are cut to
-reading for a process inside an agent session ([below](#who-may-manage-the-host)).
+reading for a process inside an agent session ([below](#who-may-manage-the-host)); every caller's also lists `agent.send.attachments` (#7679).
 
 `load.get` `{}` answers only what launch admission reads (#2982): `state`, `ageMs`, `runQueueAvg` and `staleAfterMs` ([MachineLoadFigures](v1-machine-load.md#the-local-pipes-load)). No session list, nothing per session, no CPU or memory totals and no sample time: the full [MachineLoad](v1-machine-load.md#machineload) stays on the relay, where the owner cleared it (#1150). A stale or unavailable sample has no `runQueueAvg`, never a 0. It is read-only, like `sessions.list`, and is served only when `load.enabled` is on. Every caller the pipe admits gets exactly these figures (the app, the host's command line, a process inside an agent session, and anything else of the user's); a script credential is refused it, as it is every op but `fleet.list`, `fleet.find`, `agent.send` and the fleet launch. `load.subscribe`,
 `load.unsubscribe`, `load.update` and the `load` capability remain relay-only.
@@ -646,7 +646,7 @@ code in the message:
 | `machine` | exact present host device ID: 32 hex digits, canonical publishers lowercase, ordinal comparison; never a display name or fragment | `badMachine` |
 | `session` | the receiver's roster node id: `agent_bridge_` and exactly 16 lowercase hex digits | `badSession` |
 | `text` | not empty, not blank, no control characters except tab, CR and LF | `badText` |
-| `text` | at most 4096 characters (UTF-16 code units, not bytes) | `textTooLong` |
+| `text` | at most 4096 characters (UTF-16 code units, not bytes); CLI `send` and MCP `send_to_agent_session` send longer text whole as an attached `message.md` instead (below) | `textTooLong` |
 | `roleId`, `epoch` | optional, together (send `--role`, R2b): a lowercase role seat id and an epoch from 1, from `fleet.find`'s `seat`, with `sessionId` the holder's full session id for `session`; not authority, only what the relay route asks the relay to admit the put by | `badRoleSeat` |
 
 A body that isn't an object is refused with `badRequest`. Unknown or offline device IDs return
@@ -948,12 +948,16 @@ This discovery changes neither plain `hello` nor the host's per-operation author
 Both servers list none when no host answers, so an agent falls back to whatever else it has. A reply or launch the host refuses is
 returned as `outcome: "refused"` with the host's reason. Without an `agent.hello` principal (no
 token) it offers and dispatches the read tools only. Every request has a 15 s timeout; arguments
-are checked (types, 16 KiB text) before any pipe call. This machine only: `machine` arguments
+are checked (types, 16 KiB text; 100 MiB for `send_to_agent_session`) before any pipe call. This machine only: `machine` arguments
 are ignored, except by the .NET server's `send_to_agent_session` (#5882). With an `agent.hello`
 principal (no capability is needed) it takes `machine`, `session_id` and `text` and asks this host
 for [`agent.send`](#agentsend-ap5-lite) with them, so the host signs, judges (same person) and
-audits the send. Text over 4096 characters is refused as `refused: textTooLong: ...` before any
-pipe call. It returns the host's `outcome`, `code` and `request` unchanged, including the lane's
+audits the send. Text has no length limit (owner rule): over 4096 characters, the shared send
+(CLI `send` too, except that to a session on this host it goes as a saved file: agent-lite.md) writes it whole to a private `message.md`, adds it to `attachments` and sends
+the note "This message is N KiB, too long to send as text, so it is attached whole as message.md.
+Read it in full." as the text; the file is deleted once the host has read it. It then goes only where
+attachments go, and with ten attachments already it is refused `textTooLong` before any
+pipe call; to a host whose hello lacks `agent.send.attachments` (#7679) it is refused `unsupported`, nothing sent. It returns the host's `outcome`, `code` and `request` unchanged, including the lane's
 `queued` and `pending` (accepted, may still arrive: never resent). A host error starting
 `refused:` is `refused`, with its code when the words carry one; the terminal `auditUnwritable`
 ("may have been sent"), any other host error, a timeout (45 s here) or a closed pipe is

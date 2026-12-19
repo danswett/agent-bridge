@@ -362,19 +362,60 @@ public sealed class McpServerTests
         Assert.Empty(conn.Ops);
     }
 
-    // #5875/#5876: an oversize message is refused when it is sent, with the host verb's own code, never queued to wait.
+    // Owner rule, no length limit: a send over the host verb's text cap goes to agent.send whole, as an attached message.md with a note.
     [Fact]
-    public async Task A_send_over_the_host_verbs_text_cap_is_refused_as_textTooLong_at_send_time_and_one_at_the_cap_goes_to_agent_send()
+    public async Task A_send_over_the_host_verbs_text_cap_goes_to_agent_send_as_an_attached_message_md_with_a_note()
     {
-        var conn = new Conn("agent:m/s", "sessions.read");
+        // #7679: a host whose agent.send doesn't take files refuses the long send rather than delivering only the note.
+        var old = new Conn("agent:m/s", "sessions.read");
+        var refused = await RunAsync(With(old), Call(9, "send_to_agent_session",
+            $$"""{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":"{{new string('x', 5000)}}"}"""));
+        Assert.Equal(1, (int?)refused[0]["result"]!["structuredContent"]!["exit_code"]);
+        Assert.Empty(old.Ops);
+        var conn = new Conn("agent:m/s", "sessions.read", AgentBridge.Host.Lite.LiteAgentSend.AttachmentsCapability);
+        var request = Guid.NewGuid().ToString("D");
+        var correlation = Guid.NewGuid().ToString("D");
+        string? staged = null;
+        // The host reads the staged file during agent.send: the mock reads it then, and answers with its own correlated receipt.
+        conn.Answer = op =>
+        {
+            if (conn.Data.Last()!["attachments"] is JsonArray files) { staged = File.ReadAllText(files.Single()!.GetValue<string>(), new UTF8Encoding(false, true)); }
+            return new JsonObject { ["outcome"] = "delivered", ["request"] = request, ["correlation"] = correlation };
+        };
         string Send(int id, int length) => Call(id, "send_to_agent_session", $$"""{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":"{{new string('x', length)}}"}""");
-        var over = await RunAsync(With(conn), Send(1, 4097));
-        Assert.True((bool?)over[0]["result"]!["isError"]);
-        Assert.StartsWith("refused: textTooLong:", (string?)over[0]["result"]!["content"]![0]!["text"]);
-        Assert.Empty(conn.Ops);
+        var over = await RunAsync(With(conn), Send(1, 20_000));
+        Assert.Null(over[0]["result"]!["isError"]);
+        Assert.Equal(["agent.send"], conn.Ops);
+        Assert.Equal(new string('x', 20_000), staged);
+        var receipt = over[0]["result"]!["structuredContent"]!;
+        Assert.Equal("delivered", (string?)receipt["outcome"]);
+        Assert.Equal(0, (int?)receipt["exit_code"]);
+        Assert.Equal(request, (string?)receipt["request"]);
+        Assert.Equal(correlation, (string?)receipt["correlation"]);
+        var body = conn.Data.Single()!;
+        Assert.Equal(SendCommands.LongMessage.Note(20_000), (string?)body["text"]);
+        var file = (string)body["attachments"]!.AsArray().Single()!;
+        Assert.Equal(SendCommands.LongMessage.Name, Path.GetFileName(file));
+        Assert.False(File.Exists(file));
+        Assert.Equal(SendCommands.AttachTimeout, conn.Timeouts.Single());
         var at = await RunAsync(With(conn), Send(2, 4096));
         Assert.Null(at[0]["result"]!["isError"]);
-        Assert.Equal(["agent.send"], conn.Ops);
+        Assert.Equal(new string('x', 4096), (string?)conn.Data.Last()!["text"]);
+        Assert.Null(conn.Data.Last()!["attachments"]);
+        Assert.Equal(TimeSpan.FromSeconds(45), conn.Timeouts.Last());
+    }
+
+    // Ten files plus message.md would be eleven: refused before the connection is even opened.
+    [Fact]
+    public async Task A_long_send_with_ten_attachments_is_refused_textTooLong_before_connecting()
+    {
+        var connected = false;
+        var files = string.Join(",", Enumerable.Range(0, 10).Select(i => JsonSerializer.Serialize(Path.Combine(Path.GetTempPath(), $"f{i}.txt"))));
+        var replies = await RunAsync(() => { connected = true; return Task.FromResult<IMcpConnection?>(new Conn("agent:m/s")); }, Call(1, "send_to_agent_session",
+            $$"""{"session_id":"agent_bridge_0123456789abcdef","text":"{{new string('x', 4097)}}","attachments":[{{files}}]}"""));
+        Assert.True((bool?)replies[0]["result"]!["isError"]);
+        Assert.StartsWith("refused: textTooLong: text is over 4096 characters", (string?)replies[0]["result"]!["content"]![0]!["text"]);
+        Assert.False(connected);
     }
 
     // The CLI caps an urgent reason at 256 characters, not bytes; 256 CJK characters are 768 UTF-8 bytes and must reach the host.
