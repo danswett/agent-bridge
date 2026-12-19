@@ -287,7 +287,13 @@ public sealed partial class LaunchViewModel : Observable
     public bool ShowForm => options is not null && !InspectOnly;
     public bool ShowResume { get; private set; }
     public bool ShowResumeIncomplete => ShowForm && options?.ResumableIncomplete is not null;
-    public string ResumeIncompleteText => ResumeIncompleteNotice;
+    public string ResumeIncompleteText => ResumeIncomplete(options?.ResumableIncomplete?.Reason);
+
+    // Eng R5 (Dec 18): a host that could not read which sessions are running says so; any other reason reads as the deadline notice.
+    public static string ResumeIncomplete(string? reason) =>
+        reason is not null && reason.StartsWith("unreadable: ", StringComparison.Ordinal) && reason.Length > "unreadable: ".Length
+            ? $"Can't check running sessions: {reason["unreadable: ".Length..]}. Reload choices to try again."
+            : ResumeIncompleteNotice;
     public bool ShowWorkspace { get; private set; }
     public bool ShowProfile { get; private set; }
     public bool ShowModel { get; private set; }
@@ -676,7 +682,7 @@ public sealed partial class LaunchViewModel : Observable
         finally { filling = false; }
         foreach (var p in new[] { nameof(Resumes), nameof(Resume), nameof(Agents), nameof(Agent), nameof(Workspaces), nameof(Workspace), nameof(Profiles), nameof(Profile),
             nameof(Models), nameof(Model), nameof(Efforts), nameof(Effort), nameof(Contexts), nameof(Context), nameof(Permissions),
-            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
+            nameof(ShowForm), nameof(ShowResume), nameof(ShowResumeIncomplete), nameof(ResumeIncompleteText), nameof(ShowWorkspace), nameof(ShowCoordinatorRole), nameof(ShowFleetName), nameof(ShowMayStartAgents), nameof(ShowHeadless), nameof(ShowProfile), nameof(ShowModel), nameof(ShowEffort), nameof(ShowContext),
             nameof(ShowReload), nameof(ReloadText), nameof(CanReload), nameof(Note), nameof(NoteWarns), nameof(Busy), nameof(PromptPlaceholder), nameof(Title) })
         {
             Raise(p);

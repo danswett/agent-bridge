@@ -567,6 +567,16 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task An_unreadable_ownership_store_says_running_sessions_could_not_be_checked()
+    {
+        options = options with { Resumable = [], ResumableIncomplete = new(2, "unreadable: IOException") };
+        await launch.RefreshAsync();
+
+        Assert.True(launch.ShowResumeIncomplete);
+        Assert.Equal("Can't check running sessions: IOException. Reload choices to try again.", launch.ResumeIncompleteText);
+    }
+
+    [Fact]
     public async Task A_clean_reload_clears_the_incomplete_resume_notice_and_notifies_the_view()
     {
         options = options with { ResumableIncomplete = new(1, "deadline") };

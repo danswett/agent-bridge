@@ -9,7 +9,7 @@ import { LINGER_READ_MS } from '../../js/ui/receipt.js';
 import { LaunchService } from '../../js/launch-service.js';
 import { HostClient, HostError } from '../../js/host-client.js';
 import { checkLaunch, flattenPrompt, readLaunchOptions, readLaunchResult, readTrustResult, MAX_PROMPT } from '../../js/launch.js';
-import { describeLaunch, describeTrust, launchPending, RESUMABLE_INCOMPLETE_NOTE } from '../../js/ui/launch-view.js';
+import { describeLaunch, describeTrust, launchPending, RESUMABLE_INCOMPLETE_NOTE, resumableIncompleteNote } from '../../js/ui/launch-view.js';
 
 const flush = () => new Promise((r) => setImmediate(r));
 const REQUEST = '2b6e1f0a-7c3d-4e5f-8a9b-0c1d2e3f4a5b';
@@ -143,6 +143,13 @@ test('launch options keep well-formed resumable omissions without requiring a kn
 
 test('the incomplete resumable notice matches the shared client wording', () => {
   assert.equal(RESUMABLE_INCOMPLETE_NOTE, "Some sessions weren't checked in time. Reload choices to try again.");
+});
+
+test('an unreadable ownership store says running sessions could not be checked', () => {
+  assert.equal(resumableIncompleteNote('unreadable: IOException'), "Can't check running sessions: IOException. Reload choices to try again.");
+  for (const other of ['deadline', 'unreadable: ', null, undefined, 'x unreadable: y']) {
+    assert.equal(resumableIncompleteNote(other), RESUMABLE_INCOMPLETE_NOTE);
+  }
 });
 
 test('launch options drop absent or malformed resumable omissions', () => {

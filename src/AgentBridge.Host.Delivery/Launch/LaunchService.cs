@@ -509,7 +509,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (omitted is not null)
         {
             // Off the caller's path: a slow log writer must not hold the reply the budget exists to bound.
-            var line = $"launch.options: left out {omitted.Count} resumable sessions whose folders were not checked within {options.OptionsBudget.TotalSeconds:0.#} s (reason: {omitted.Reason})";
+            var line = omitted.Reason.StartsWith(UnreadablePrefix, StringComparison.Ordinal)
+                ? $"launch.options: left out {omitted.Count} resumable sessions; input ownership could not be read ({omitted.Reason})"
+                : $"launch.options: left out {omitted.Count} resumable sessions whose folders were not checked within {options.OptionsBudget.TotalSeconds:0.#} s (reason: {omitted.Reason})";
             _ = Task.Run(() => { try { log(line); } catch (Exception e) when (e is not OutOfMemoryException) { } });
         }
         var resumableMs = Lap();
@@ -651,6 +653,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // after the live ones, an older namesake of a running session kept a plain label here
         // and a suffixed one there (#40).
         var labels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var unchecked_ = 0;
         foreach (var (e, workspace) in eligible)
         {
             if (offered.Count >= Config.ResumeCount) { break; }
@@ -660,7 +663,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 title = Repeated(title, e.Id);
                 if (!labels.Add(title)) { continue; }
             }
-            if (!excluded.Contains(e.Id) && options.InputOwnership?.InboxOwns(e.Id) != true) { offered.Add(new Offered(e, title, workspace!.Label)); }
+            if (excluded.Contains(e.Id)) { continue; }
+            if (options.InputOwnership is not { } ownership || !ownership.InboxOwns(e.Id)) { offered.Add(new Offered(e, title, workspace!.Label)); }
+            else if (ownership.Unreadable is not null) { unchecked_++; }
+        }
+        // Eng R5 (Dec 18): an unreadable ownership gate still leaves its sessions out (fail closed), and says so rather than show a short or empty list.
+        if (unchecked_ > 0 && options.InputOwnership?.Unreadable is { } cause)
+        {
+            omitted = new Omission(unchecked_ + (omitted?.Count ?? 0), $"{UnreadablePrefix}{cause}");
         }
         return (offered, omitted);
     }
@@ -1066,7 +1076,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // Settle reads the resume list for a resume only; a transfer brings its own session.
             var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null);
             // A session its keeper still holds is said so first, held discovery or not: it is running, only headless.
-            if (request.Resume is { } ownedId && options.InputOwnership?.InboxOwns(ownedId) == true) { return StillHeadless(ownedId); }
+            if (request.Resume is { } ownedId && Owned(ownedId) is { } heldRefusal) { return heldRefusal; }
             // A resume not on the list while discovery is held may be of a session that is
             // running unseen; that cannot be told until a complete pass, so it waits.
             if (request.Resume is { } resumeId && source.Held is { } held
@@ -1911,7 +1921,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 return Refused("that session is already running; two agents on one session would corrupt it");
             }
-            if (plan.Resume is { } owned && options.InputOwnership?.InboxOwns(owned.Id) == true) { return StillHeadless(owned.Id); }
+            if (plan.Resume is { } owned && Owned(owned.Id) is { } ownedRefusal) { return ownedRefusal; }
             // Or whose agent's discovery became held meanwhile. And a new Codex session, which is
             // bound to its launch as the first new Codex session to appear: with Codex's
             // discovery held, one that was running unseen could appear first and be taken for it.
@@ -3279,6 +3289,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // Chief S54 (Dec 18, owner P1): a resume of a session its keeper still holds, in words a person reads, naming it so the form can open it.
     public const string StillHeadlessReason = "This session is still running headless. Open it instead.";
     static LaunchResult StillHeadless(string id) => new(LaunchOutcome.Refused, StillHeadlessReason) { Code = IInputOwnership.ConsoleRetired, Session = id };
+    // Eng R5 (Dec 18): an ownership gate that cannot be read still refuses (fail closed), but says it could not check, not that the session runs headless.
+    public const string CantCheckRunning = "Can't check running sessions: ";
+    // resumableIncomplete.reason when sessions were left out because ownership could not be read; the cause follows.
+    public const string UnreadablePrefix = "unreadable: ";
+    LaunchResult? Owned(string id) => options.InputOwnership is { } ownership && ownership.InboxOwns(id)
+        ? ownership.Unreadable is { } cause ? Refused($"{CantCheckRunning}{cause}") : StillHeadless(id)
+        : null;
     static LaunchResult QueueTimedOut => new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" };
     // The fixed codes of an unconfirmed launch that did start: its session registered but its window was not seen
     // ready, or its process started but no session appeared in time. A receipt carries them in place of the free text.

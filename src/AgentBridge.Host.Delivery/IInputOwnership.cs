@@ -8,4 +8,8 @@ public interface IInputOwnership
     const string ConsoleRetired = "unsupported:console-retired";
 
     bool InboxOwns(string sessionId);
+
+    // Why the gate cannot be read now (a short cause such as an exception type, never a path), or null when it reads. While it is set
+    // InboxOwns fails closed, so a caller says it could not check rather than that a session is owned (Eng R5, Dec 18).
+    string? Unreadable => null;
 }

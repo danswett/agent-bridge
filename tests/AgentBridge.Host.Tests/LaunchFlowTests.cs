@@ -1633,6 +1633,31 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         public bool InboxOwns(string sessionId) => sessionId == id;
     }
 
+    // Eng R5 (Dec 18): an unreadable ownership store fails closed and says so, instead of a quietly short Resume list.
+    [Fact]
+    public async Task An_unreadable_ownership_store_says_running_sessions_could_not_be_checked()
+    {
+        const string Id = "57575757-5757-4575-8575-575757575757";
+        Resumable(Id, app, "Ship the release");
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
+            launcher: Launcher(Config(), inputOwnership: new UnreadableStore())).HandleAsync;
+        var ch = await OpenAsync();
+
+        var options = await RequestAsync(ch, LaunchProtocol.Options, new { });
+        Assert.Empty(options.GetProperty("resumable").EnumerateArray());
+        var incomplete = options.GetProperty("resumableIncomplete");
+        Assert.Equal((1, "unreadable: IOException"), (incomplete.GetProperty("omitted").GetInt32(), incomplete.GetProperty("reason").GetString()));
+        var refused = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+        Assert.Equal(("refused", "Can't check running sessions: IOException", (string?)null, (string?)null), (refused.Outcome_, refused.Reason, refused.Code, refused.Session));
+        Assert.Empty(starter.Specs);
+    }
+
+    sealed class UnreadableStore : IInputOwnership
+    {
+        public bool InboxOwns(string sessionId) => true;
+        public string? Unreadable => "IOException";
+    }
+
     [Fact]
     [Trait("Category", "Process")]
     public async Task An_isolated_workspace_starts_each_session_in_a_worktree_of_its_own_and_unlocks_it_once_it_registers()

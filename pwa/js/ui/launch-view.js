@@ -29,6 +29,13 @@ import { LINGER_READ_MS } from './receipt.js';
 
 export const APPROVE_HINT = 'agent-bridge-host workspace add <folder>';
 export const RESUMABLE_INCOMPLETE_NOTE = "Some sessions weren't checked in time. Reload choices to try again.";
+// Eng R5 (Dec 18): a host that could not read which sessions are running says so; any other reason reads as the deadline note.
+export function resumableIncompleteNote(reason) {
+  const prefix = 'unreadable: ';
+  return typeof reason === 'string' && reason.startsWith(prefix) && reason.length > prefix.length
+    ? `Can't check running sessions: ${reason.slice(prefix.length)}. Reload choices to try again.`
+    : RESUMABLE_INCOMPLETE_NOTE;
+}
 const AGENT_DEFAULT = '';
 
 // Whether More options is open: this device's, for every machine (ui.md 6.15 rule 1). Closed the first time.
@@ -686,6 +693,7 @@ export class LaunchPanel {
     const e = this.els;
     const o = this.#options;
     e.incomplete.hidden = !o?.resumableIncomplete;
+    e.incomplete.textContent = resumableIncompleteNote(o?.resumableIncomplete?.reason);
     const name = this.#target?.machineName || 'this machine';
     if (this.#target?.inspectOnly) {
       const questions = this.#trustQuestions();
