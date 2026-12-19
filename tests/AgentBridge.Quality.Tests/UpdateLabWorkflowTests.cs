@@ -78,7 +78,7 @@ public sealed class UpdateLabWorkflowTests
         var first = Steps[1];
         Assert.Matches(@"\Aactions/download-artifact@[0-9a-f]{40}\z", first["uses"].ToString());
         Assert.Equal(("env.LAB_ATTEMPT == '2'", "true"), (first["if"].ToString(), first["continue-on-error"].ToString()));
-        Assert.Equal(["name: update-lab-${{ matrix.arch }}-attempt1", "path: ${{ runner.temp }}/update-lab-first"], ((YamlMappingNode)first["with"]).Children.Select(p => $"{p.Key}: {p.Value}"));
+        Assert.Equal(["name: update-lab-${{ matrix.arch }}-${{ matrix.case }}-attempt1", "path: ${{ runner.temp }}/update-lab-first"], ((YamlMappingNode)first["with"]).Children.Select(p => $"{p.Key}: {p.Value}"));
         // What the harness does with it: go on the first attempt, and on the second unless the first said pass or fail.
         Assert.Contains("$go = $Attempt -eq 1 -or $verdict -cnotin 'pass', 'fail'\n", Harness, StringComparison.Ordinal);
         Assert.Contains("--attempt $Attempt ", Harness, StringComparison.Ordinal);
@@ -106,14 +106,36 @@ public sealed class UpdateLabWorkflowTests
     {
         var on = (YamlMappingNode)Workflow()["on"];
         Assert.Equal(["workflow_dispatch"], on.Children.Keys.Select(k => k.ToString()));
-        Assert.Equal(["ref"], ((YamlMappingNode)((YamlMappingNode)on["workflow_dispatch"])["inputs"]).Children.Keys.Select(k => k.ToString()));
+        Assert.Equal(["ref", "case"], ((YamlMappingNode)((YamlMappingNode)on["workflow_dispatch"])["inputs"]).Children.Keys.Select(k => k.ToString()));
         foreach (var run in Steps.Select(Run))
             Assert.All(Regex.Matches(run, @"\$\{\{\s*([^}]+?)\s*\}\}").Select(m => m.Groups[1].Value), used => Assert.Contains(used, new[] { "matrix.arch", "github.repository" }));
-        // The candidate's ref goes to checkout alone, which treats it as a ref, never to a shell.
-        Assert.Single(Regex.Matches(Text, @"\binputs\."));
+        // The candidate's ref goes to checkout alone, which treats it as a ref, never to a shell; the case only picks the matrix.
+        Assert.Equal(["inputs.case", "inputs.case", "inputs.ref"], Regex.Matches(Text, @"\binputs\.\w+").Select(m => m.Value));
         var candidate = Assert.Single(Steps, s => s.Children.TryGetValue("with", out var with) && ((YamlMappingNode)with).Children.ContainsKey("ref"));
         Assert.Equal(("${{ inputs.ref }}", "candidate"), (((YamlMappingNode)candidate["with"])["ref"].ToString(), ((YamlMappingNode)candidate["with"])["path"].ToString()));
-        Assert.EndsWith(" -Candidate candidate", Run(Stage("pack")), StringComparison.Ordinal);
+        Assert.EndsWith(" -Candidate candidate -Case $env:LAB_CASE", Run(Stage("pack")), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void The_case_input_is_a_choice_of_the_judges_cases_and_reaches_the_harness_only_as_a_checked_variable()
+    {
+        var cases = UpdateLabCases.All.Select(c => c.Name).ToArray();
+        var input = (YamlMappingNode)((YamlMappingNode)((YamlMappingNode)((YamlMappingNode)Workflow()["on"])["workflow_dispatch"])["inputs"])["case"];
+        Assert.Equal(("choice", "main"), (input["type"].ToString(), input["default"].ToString()));
+        Assert.Equal(["main", "all", .. cases.Skip(1)], ((YamlSequenceNode)input["options"]).Children.Select(o => o.ToString()));
+        // One leg for the case asked for, or one for every case the judge has: the list is the judge's, in its order.
+        var all = "[" + string.Join(",", cases.Select(c => $"\"{c}\"")) + "]";
+        var matrix = (YamlMappingNode)((YamlMappingNode)Job["strategy"])["matrix"];
+        Assert.Equal("${{ fromJSON(inputs.case == 'all' && '" + all + "' || format('[\"{0}\"]', inputs.case)) }}", matrix["case"].ToString());
+        // Neither job hands the case to a script as text of the workflow: only as a variable the harness's ValidateSet checks.
+        Assert.All(new[] { Job, Named("retry") }, job => Assert.Equal("${{ matrix.case }}", ((YamlMappingNode)job["env"])["LAB_CASE"].ToString()));
+        Assert.All(Steps.Select(Run), run => Assert.DoesNotContain("matrix.case", run, StringComparison.Ordinal));
+        Assert.Contains(" -Case $env:LAB_CASE ", Run(Stage("run")), StringComparison.Ordinal);
+        Assert.All(new[] { "decide", "download" }, stage => Assert.DoesNotContain("-Case", Run(Stage(stage)), StringComparison.Ordinal));
+        Assert.Contains("[ValidateSet(" + string.Join(", ", cases.Select(c => $"'{c}'")) + ")][string]$Case = 'main',", Harness, StringComparison.Ordinal);
+        // Each case's verdict is its own artifact, and the retry reads the one of its own architecture and case.
+        Assert.Equal("update-lab-${{ matrix.arch }}-${{ matrix.case }}-attempt1", ((YamlMappingNode)Steps[1]["with"])["name"].ToString());
+        Assert.Equal("update-lab-${{ matrix.arch }}-${{ matrix.case }}-attempt${{ env.LAB_ATTEMPT }}", ((YamlMappingNode)Steps[^1]["with"])["name"].ToString());
     }
 
     [Fact]
@@ -158,15 +180,18 @@ public sealed class UpdateLabWorkflowTests
     {
         var strategy = (YamlMappingNode)Job["strategy"];
         Assert.Equal("false", strategy["fail-fast"].ToString());
+        Assert.Equal(["x64", "arm64"], ((YamlSequenceNode)((YamlMappingNode)strategy["matrix"])["arch"]).Children.Select(a => a.ToString()));
+        Assert.Equal(["arch", "case", "include"], ((YamlMappingNode)strategy["matrix"]).Children.Keys.Select(k => k.ToString()));
+        // Each include names an architecture of the matrix, so it only adds that architecture's runner.
         Assert.Equal(["x64 windows-latest", "arm64 windows-11-arm"], ((YamlSequenceNode)((YamlMappingNode)strategy["matrix"])["include"]).Children.Cast<YamlMappingNode>()
-            .Select(leg => $"{leg["arch"]} {leg["runner"]}"));
+            .Select(leg => { Assert.Equal(2, leg.Children.Count); return $"{leg["arch"]} {leg["runner"]}"; }));
         Assert.Equal("${{ matrix.runner }}", Job["runs-on"].ToString());
         Assert.InRange(int.Parse(Job["timeout-minutes"].ToString(), System.Globalization.CultureInfo.InvariantCulture), 60, 180);
         Assert.All(Steps.Where(s => s.Children.ContainsKey("run")), step => Assert.Equal("pwsh", step["shell"].ToString()));
         var upload = Assert.Single(Steps, s => s.Children.TryGetValue("uses", out var action) && action.ToString().StartsWith("actions/upload-artifact@", StringComparison.Ordinal));
         Assert.Same(Steps[^1], upload);
         Assert.Equal($"always() && {Go}", upload["if"].ToString());
-        Assert.Equal("update-lab-${{ matrix.arch }}-attempt${{ env.LAB_ATTEMPT }}", ((YamlMappingNode)upload["with"])["name"].ToString());
+        Assert.Equal("update-lab-${{ matrix.arch }}-${{ matrix.case }}-attempt${{ env.LAB_ATTEMPT }}", ((YamlMappingNode)upload["with"])["name"].ToString());
         Assert.Equal(["result.json", "run.json", "samples.jsonl"], ((YamlMappingNode)upload["with"])["path"].ToString().Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(path => { Assert.StartsWith("${{ runner.temp }}/update-lab/", path, StringComparison.Ordinal); return path[30..]; }));
     }
