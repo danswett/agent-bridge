@@ -84,11 +84,13 @@ public static class KeeperCommand
                     Func<KeeperTurn?>? turns = null;
                     if (launch.Agent == KeeperArguments.Claude)
                     {
-                        // CK R1: `claude -p` over stream-json, under the session id this keeper chose. Its questions are not reported to
-                        // the host yet and it has no turn report or watch: a permission it asks waits for a person, unseen, until those
-                        // land (R3, R5), and no launch path starts a Claude keeper before then (R6).
+                        // CK R1: `claude -p` over stream-json, under the session id this keeper chose. Its turn is watched and reported
+                        // like Copilot's, but its questions are not reported to the host yet: a permission it asks waits for a person,
+                        // unseen, until R3 lands, and no launch path starts a Claude keeper before then (R6).
                         var claude = ClaudeAdapter(claudeSession, runtime);
                         (adapter, sessionId) = (claude, () => claude.SessionId);
+                        _ = KeeperWatch.RunAsync(() => claude.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
+                        turns = () => claude.TurnReport;
                     }
                     else
                     {
@@ -106,7 +108,7 @@ public static class KeeperCommand
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
                     _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token);
                     if (forms is not null) { _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token); }
-                    // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1). Copilot only, like the watch.
+                    // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1).
                     if (turns is not null)
                     {
                         _ = KeeperTurnReport.RunAsync(turns, () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
