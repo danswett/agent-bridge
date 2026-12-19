@@ -176,6 +176,9 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
         return r.TryGetProperty("deleted", out var d) && d.ValueKind == JsonValueKind.True;
     }
 
+    // How long a blob request waits for the relay's answer. Test use: shorter.
+    internal TimeSpan BlobRequestFor { get; set; } = TimeSpan.FromSeconds(30);
+
     async Task<JsonElement> BlobRequestAsync(Func<long, object> message, CancellationToken ct)
     {
         var id = Interlocked.Increment(ref nextPush);
@@ -184,7 +187,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
         try
         {
             await SendTextAsync(message(id), ct);
-            var r = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            var r = await tcs.Task.WaitAsync(BlobRequestFor, ct);
             if (r.TryGetProperty("error", out var e) && e.GetString() is { } why) { throw new BlobRefusedException(why); }
             return r;
         }
