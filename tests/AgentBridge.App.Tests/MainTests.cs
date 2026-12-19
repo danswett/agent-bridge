@@ -531,6 +531,39 @@ public sealed class MainTests : IAsyncLifetime
         Assert.Equal(["asking", "old"], Order());
     }
 
+    // #7700: off screen the app has no clock of its own; it wakes for a toast when one is due, and for nothing else.
+    [Fact]
+    public async Task Off_screen_the_app_wakes_only_when_a_toast_is_due()
+    {
+        await SnapshotAsync();
+        var told = 0;
+        TestUi.Read(() => { main.OnScreen = false; main.DueChanged += () => told++; return 0; });
+        Assert.Equal(TimeSpan.FromSeconds(2), TestUi.Read(() => main.NextDue));
+
+        clock.Advance(TimeSpan.FromSeconds(2));
+        TestUi.Read(() => { main.Tick(); return 0; });
+        lock (shown) { Assert.Single(shown); }
+        Assert.Null(TestUi.Read(() => main.NextDue));
+
+        await host.SendAsync(Events.SessionUpsert, Make.Session("old", question: Make.Choice(), updated: Make.T0.AddMinutes(2)));
+        await Wait.UntilAsync(() => main.Sessions.Single(c => c.Id == "old").Question is not null, "the new question");
+        Assert.True(TestUi.Read(() => told) > 0);
+        Assert.Equal(TimeSpan.FromSeconds(2), TestUi.Read(() => main.NextDue));
+    }
+
+    // Back on screen, what moved with the clock while it was away is drawn at once, not at the next tick.
+    [Fact]
+    public async Task Back_on_screen_the_cards_times_are_current_at_once()
+    {
+        await SnapshotAsync();
+        TestUi.Read(() => { main.OnScreen = false; return 0; });
+        clock.Advance(TimeSpan.FromMinutes(30));
+
+        TestUi.Read(() => { main.OnScreen = true; return 0; });
+        Assert.Equal($"updated {Words.Ago(Make.T0, clock.GetUtcNow())}", TestUi.Read(() => main.Sessions.Single(c => c.Id == "old").UpdatedText));
+        Assert.Equal(TimeSpan.FromSeconds(1), TestUi.Read(() => main.NextDue));
+    }
+
     [Fact]
     public async Task A_question_pending_when_the_app_connects_is_toasted_but_a_turn_finished_before_is_not()
     {

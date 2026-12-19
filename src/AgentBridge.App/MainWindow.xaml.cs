@@ -469,7 +469,9 @@ public sealed partial class MainWindow : Window
     void SyncSessionsOnScreen()
     {
         var shown = AppWindow.IsVisible && AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+        var was = open;
         open = shown;
+        if (was != shown) { OnScreenChanged?.Invoke(shown); }
         if (SessionsView.Layout is { } layout)
         {
             layout.OnScreen = SessionsView.Visibility == Visibility.Visible && shown;
@@ -481,6 +483,8 @@ public sealed partial class MainWindow : Window
     // only for a window someone could be looking at.
     volatile bool open;
     public bool IsOpen => open;
+    // Shown, or hidden or minimised (#7700): the app ticks only while it is shown.
+    public event Action<bool>? OnScreenChanged;
     // A toast, the tray or the search box asked for a session: it is MainViewModel.Selected
     // already, so the Sessions page shows it, its row scrolled into view.
     void Reveal(SessionCardViewModel card) => Nav.SelectedItem = SessionsItem;

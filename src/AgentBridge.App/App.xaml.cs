@@ -22,6 +22,7 @@ public partial class App : Application
     MainWindow? window;
     TrayIcon? tray;
     DispatcherTimer? timer;
+    static readonly TimeSpan MinDueWait = TimeSpan.FromMilliseconds(50);
     DispatcherTimer? updateTimer;
     AutoUpdater? autoUpdater;
     UpdateReporter? updateReporter;
@@ -369,13 +370,28 @@ public partial class App : Application
             async session => tray?.ShowInfo(await session.PressAsync()));
         tray.SetTip(MainViewModel.TrayTip(main.Waiting));
         main.TrayTipChanged += tip => tray?.SetTip(tip);
-        timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        timer.Tick += UiCallbacks.TimerTicks((_, _) =>
+        // Due-time, not a fixed tick (#7700): every second while the window is on screen; off
+        // screen only when a toast is due, and not at all while none is.
+        var tick = timer = new DispatcherTimer();
+        void Arm()
         {
+            tick.Stop();
+            if (main.NextDue is not { } wait) { return; }
+            // A timer that fires a moment early finds nothing due yet, and waits a little, not a busy loop.
+            tick.Interval = wait < MinDueWait ? MinDueWait : wait;
+            tick.Start();
+        }
+        tick.Tick += UiCallbacks.TimerTicks((_, _) =>
+        {
+            tick.Stop();
             main.Tick();
             window.TryShowRecovery();
+            Arm();
         });
-        timer.Start();
+        main.DueChanged += Arm;
+        window.OnScreenChanged += shown => main.OnScreen = shown;
+        main.OnScreen = window.IsOpen;
+        Arm();
 
         // A toast click: open its session, or answer it without opening anything.
         ToastActivator.Attach((arguments, inputs) => queue.TryEnqueueGuarded(() => _ = responder.HandleAsync(arguments, inputs)));

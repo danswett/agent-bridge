@@ -357,6 +357,8 @@ public sealed partial class MainViewModel : Observable
         if (currency.TryGetValue(m, out var was) && was == now) { return; }
         currency[m] = now;
         if (!now.Current && (now.Offline || !now.Connected)) { m.Toasts?.Away(); }
+        // Its toasts held while it was away may be due now.
+        else if (now.Current) { Due(); }
         foreach (var (c, _) in owner.Where(p => p.Value == m)) { c.CurrentChanged(); }
         SyncNeedsYou();
         RefreshLabels();
@@ -621,6 +623,7 @@ public sealed partial class MainViewModel : Observable
                 // The first list after connecting is a baseline, not news.
                 if (!baselined.Contains(m)) { toasts.Baseline([s]); }
                 else { toasts.Upsert(s); }
+                Due();
             }
             SyncNeedsYou();
         }
@@ -685,9 +688,55 @@ public sealed partial class MainViewModel : Observable
         Rearrange();
     }
 
-    // Every second, on the UI thread.
+    // The window is shown and not minimized (#7700). Off screen nothing it draws needs the clock,
+    // so Tick raises only toasts, and NextDue says when one is due; back on screen everything the
+    // clock moved is drawn at once, before the next tick.
+    public bool OnScreen
+    {
+        get => onScreen;
+        set
+        {
+            if (onScreen == value) { return; }
+            onScreen = value;
+            if (value) { CatchUp(); }
+            else { Order.Flush(); }
+            DueChanged?.Invoke();
+        }
+    }
+
+    bool onScreen = true;
+
+    // NextDue may have moved earlier: the app re-arms its timer.
+    public event Action? DueChanged;
+
+    // How long until Tick next has work: a second on screen; off screen, until the next toast is
+    // due, or null when none is.
+    public TimeSpan? NextDue
+    {
+        get
+        {
+            if (onScreen) { return TimeSpan.FromSeconds(1); }
+            DateTimeOffset? next = null;
+            foreach (var m in machines)
+            {
+                if (m.Toasts?.NextDue() is { } at && (next is not { } n || at < n)) { next = at; }
+            }
+            if (next is not { } due) { return null; }
+            var wait = due - Time.GetUtcNow();
+            return wait > TimeSpan.Zero ? wait : TimeSpan.Zero;
+        }
+    }
+
+    void Due() { if (!onScreen) { DueChanged?.Invoke(); } }
+
+    // On the UI thread when NextDue is up: every second on screen.
     public void Tick()
     {
+        if (!onScreen)
+        {
+            foreach (var m in machines) { m.Toasts?.Tick(); }
+            return;
+        }
         ReleaseRecent();
         foreach (var m in machines) { m.Toasts?.Tick(); }
         foreach (var o in OfflineMachines) { o.Tick(); }
@@ -695,26 +744,43 @@ public sealed partial class MainViewModel : Observable
         if (restarting.Count > 0) { SyncMachineRows(); }
         // The Fleet page reads the roster while it is shown (F2, #7651).
         if (fleetShown && ticks % RosterEvery == RosterEvery - 1) { _ = ReadRosterAsync(); }
-        if (++ticks % 5 == 0)
-        {
-            foreach (var c in byId.Values) { c.RefreshTimes(); }
-            RefreshEnded();
-            RefreshNeedsYou();
-            // A code runs out, and "signed in" goes, with nothing from the machine (#800).
-            SyncSignIns();
-            // A machine kept offline says when it was last seen, which moves on; a hold waiting for
-            // its two minutes is drawn when they are up (#1064).
-            if (machines.Any(m => m.Offline) || machines.Any(m => m.Host.Sessions.Held is not null)) { SyncMachineRows(); }
-            Order.Flush();
-            // A flush that failed turned the list to Most recent: arrange it so, and tell the picker.
-            if (Order.Sort != toldSort) { Rearrange(); }
-        }
+        if (++ticks % 5 == 0) { Sweep(); }
         // A signed-in hold ends on its second, not at the next sweep (#902).
         else if (signInFlows.Values.Any(f => f.Held)) { SyncSignIns(); }
-        if (ticks % 30 == 0)
-        {
-            Usage.Refresh();
-            foreach (var u in MachineUpdates) { u.Changed(); }
-        }
+        if (ticks % 30 == 0) { Slow(); }
+    }
+
+    // Back on screen: every tick's work at once, so nothing drawn is older than it would have been.
+    void CatchUp()
+    {
+        ReleaseRecent();
+        foreach (var m in machines) { m.Toasts?.Tick(); }
+        foreach (var o in OfflineMachines) { o.Tick(); }
+        SyncBanner();
+        SyncMachineRows();
+        if (fleetShown) { _ = ReadRosterAsync(); }
+        Sweep();
+        Slow();
+    }
+
+    void Sweep()
+    {
+        foreach (var c in byId.Values) { c.RefreshTimes(); }
+        RefreshEnded();
+        RefreshNeedsYou();
+        // A code runs out, and "signed in" goes, with nothing from the machine (#800).
+        SyncSignIns();
+        // A machine kept offline says when it was last seen, which moves on; a hold waiting for
+        // its two minutes is drawn when they are up (#1064).
+        if (machines.Any(m => m.Offline) || machines.Any(m => m.Host.Sessions.Held is not null)) { SyncMachineRows(); }
+        Order.Flush();
+        // A flush that failed turned the list to Most recent: arrange it so, and tell the picker.
+        if (Order.Sort != toldSort) { Rearrange(); }
+    }
+
+    void Slow()
+    {
+        Usage.Refresh();
+        foreach (var u in MachineUpdates) { u.Changed(); }
     }
 }
