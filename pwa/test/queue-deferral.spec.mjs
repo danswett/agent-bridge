@@ -44,6 +44,35 @@ for (const fixture of laneFixtures) {
   });
 }
 
+// #6851: at phone width, a long title and a long last fact (the machine, or here the repository
+// standing in its place) give up their ends; the parked badge and the status never do.
+test('a parked lane stays readable on a phone-width row whatever else the row holds', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const id = 'demo-lane-long';
+  await page.evaluate(async (id) => {
+    const { readSession } = await import('./js/protocol.js');
+    const now = new Date().toISOString();
+    window.agentBridgeDemo.upsert(readSession({
+      id, title: 'SG Builder Opus LANE-MESSAGING R14 on DSWETT-DEV-VM1', agent: 'copilot', driver: 'agent', activity: {}, updatedAt: now, statusSince: now,
+      status: 'waiting', question: { id: 'q', kind: 'free', message: 'Continue?', fields: [] }, repository: 'danswett/agent-bridge-with-a-very-long-repository-name',
+      queueDeferral: { reason: 'composer-unverified', laneError: 'composer-unverified', pendingCount: 2 },
+    }));
+  }, id);
+  const listed = row(page, id);
+  await expect(listed.locator('.badge')).toHaveText('Lane parked');
+  const whole = (el) => {
+    const line = el.parentElement.getBoundingClientRect();
+    const box = el.getBoundingClientRect();
+    return box.width > 0 && box.left >= line.left - 0.5 && box.right <= line.right + 0.5 && el.scrollWidth <= el.clientWidth;
+  };
+  expect(await listed.locator('.badge').evaluate(whole)).toBe(true);
+  expect(await listed.locator('.row-status').evaluate(whole)).toBe(true);
+  expect(await listed.locator('.row-queue').evaluate(whole)).toBe(true);
+  expect(await listed.locator('.repo').evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+});
+
 test('queue-only changes redraw the list and stale rows do not claim live lane state', async ({ page }) => {
   await page.goto('?demo=1&static=1');
   await page.waitForSelector('html[data-demo-ready]');

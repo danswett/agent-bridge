@@ -1041,6 +1041,15 @@ html[data-touch-only-keys]:not([data-keyboard-seen]) .row-menu-key { display: no
   min-width: 0; color: var(--ab-text2); font-size: var(--type-meta); line-height: var(--type-meta-line);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+/* Lines 2 and 3 give way from the end (#6851): the machine or repository first, then the status
+   or queue; a badge ("Lane parked", "Errored") never. */
+.row-facts, .row-lane { display: flex; align-items: baseline; }
+.row-lane { min-width: 0; overflow: hidden; white-space: nowrap; font-size: var(--type-meta); line-height: var(--type-meta-line); }
+.row-lane[hidden] { display: none; }
+:is(.row-facts, .row-lane) > * { flex: none; }
+:is(.row-facts, .row-lane) > .sep { white-space: pre; }
+:is(.row-facts, .row-lane) > :not(.badge, .sep) { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:is(.row-facts, .row-lane) > :last-child:not(.badge, .sep) { flex-shrink: 1000; }
 .row-status[data-tone="needs"] { color: var(--ab-needs-text); }
 .row-status[data-tone="agent"] { color: var(--ab-agent-text); }
 .row-age {
