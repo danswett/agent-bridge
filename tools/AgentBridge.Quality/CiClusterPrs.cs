@@ -69,16 +69,18 @@ internal sealed class CiClusterSession(string repository, Func<IReadOnlyList<str
 
 /// <summary>
 /// The CI cluster detector's pull request side (quality/README.md §5, "CI clusters"). GraphQL pages of the open pull
-/// requests, most recently updated first, give the non-draft, auto-merge-armed ones and their head's failed
+/// requests, most recently updated first, give the non-draft ones armed for auto-merge or disarmed by the merge step, and their head's failed
 /// <c>product (OS, K/N)</c> checks; each failed shard's <c>test-hang-OS-K</c> artifact names its failed tests (a missing or
 /// expired one names none). A test failing on two or more armed PRs inside the window is a cluster.
 /// </summary>
 static partial class CiClusterPrs
 {
     internal const int MaxPrPages = 5, MaxContextPages = 5;
+    internal const string MergeStepActor = "slipgates-automation";
     const string Checks = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name conclusion completedAt detailsUrl}}";
     const string PrQuery = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){"
-        + "pageInfo{hasNextPage endCursor} nodes{number isDraft autoMergeRequest{enabledAt} headRefOid commits(last:1){nodes{commit{oid "
+        + "pageInfo{hasNextPage endCursor} nodes{number isDraft autoMergeRequest{enabledAt} headRefOid "
+        + "timelineItems(last:1,itemTypes:[AUTO_MERGE_ENABLED_EVENT,AUTO_MERGE_DISABLED_EVENT]){nodes{__typename ... on AutoMergeDisabledEvent{actor{__typename login}}}} commits(last:1){nodes{commit{oid "
         + "statusCheckRollup{id contexts(first:100){" + Checks + "}}}}}}}}}";
     const string ContextQuery = "query($id:ID!,$after:String){node(id:$id){... on StatusCheckRollup{contexts(first:100,after:$after){" + Checks + "}}}}";
 
@@ -96,6 +98,21 @@ static partial class CiClusterPrs
         return page.GetProperty("hasNextPage").GetBoolean() && after.Length > 0;
     }
 
+    /// <summary>
+    /// A non-draft PR that is armed, or whose latest auto-merge event is the merge step's disarm (#8443): the merge step
+    /// (MergeStepCommand, auto-arm.yml with MERGE_STEP on) disarms a PR with failed shards as the automation App, so a
+    /// shared failure would otherwise leave the set. A human disarm, or a re-arm after the disarm, does not count.
+    /// </summary>
+    static bool Candidate(JsonElement pr)
+    {
+        if (pr.GetProperty("isDraft").GetBoolean()) return false;
+        if (pr.GetProperty("autoMergeRequest").ValueKind != JsonValueKind.Null) return true;
+        var last = pr.GetProperty("timelineItems").GetProperty("nodes").EnumerateArray().LastOrDefault();
+        return last.ValueKind == JsonValueKind.Object && last.GetProperty("__typename").GetString() == "AutoMergeDisabledEvent"
+            && last.TryGetProperty("actor", out var actor) && actor.ValueKind == JsonValueKind.Object
+            && actor.GetProperty("__typename").GetString() == "Bot" && actor.GetProperty("login").GetString() == MergeStepActor;
+    }
+
     static List<CiClusterFailure> Failures(CiClusterSession s, DateTimeOffset since)
     {
         var list = new List<CiClusterFailure>();
@@ -107,7 +124,7 @@ static partial class CiClusterPrs
                 .GetProperty("repository").GetProperty("pullRequests");
             foreach (var pr in prs.GetProperty("nodes").EnumerateArray())
             {
-                if (pr.GetProperty("isDraft").GetBoolean() || pr.GetProperty("autoMergeRequest").ValueKind == JsonValueKind.Null) continue;
+                if (!Candidate(pr)) continue;
                 var (number, head) = (pr.GetProperty("number").GetInt32(), pr.GetProperty("headRefOid").GetString() ?? "");
                 foreach (var commit in pr.GetProperty("commits").GetProperty("nodes").EnumerateArray().Select(n => n.GetProperty("commit")))
                 {

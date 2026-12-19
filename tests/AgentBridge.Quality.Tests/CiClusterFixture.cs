@@ -17,9 +17,14 @@ sealed class CiClusterFixture
     internal static object Contexts(object[] checks, string? next = null) =>
         new { pageInfo = new { hasNextPage = next is not null, endCursor = next }, nodes = checks };
 
-    internal static object Pr(int number, object[] checks, bool draft = false, bool armed = true, string? contextsNext = null) => new
+    /// <summary>A pull request's latest auto-merge event: disarmed (or, with <paramref name="armed"/>, armed) by <paramref name="login"/>.</summary>
+    internal static object AutoMerge(string login, string actor = "Bot", bool armed = false) =>
+        new { __typename = armed ? "AutoMergeEnabledEvent" : "AutoMergeDisabledEvent", actor = new { __typename = actor, login } };
+
+    internal static object Pr(int number, object[] checks, bool draft = false, bool armed = true, string? contextsNext = null, object? lastAutoMerge = null) => new
     {
         number, isDraft = draft, autoMergeRequest = armed ? new { enabledAt = "2026-12-15T00:00:00Z" } : null, headRefOid = $"h{number}",
+        timelineItems = new { nodes = lastAutoMerge is null ? [] : new[] { lastAutoMerge } },
         commits = new { nodes = new[] { new { commit = new { oid = $"h{number}", statusCheckRollup = new { id = $"r{number}", contexts = Contexts(checks, contextsNext) } } } } },
     };
 
