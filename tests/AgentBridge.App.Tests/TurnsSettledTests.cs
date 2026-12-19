@@ -1,5 +1,8 @@
 using AgentBridge.App.Core;
+using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
+using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -61,8 +64,35 @@ public sealed class TurnsSettledTests : IAsyncLifetime
     sealed class FakeTimingsLink : ITimingsLink
     {
         public List<TurnTiming> Sent { get; } = [];
-        public TimeSpan TimingsDueIn { get; set; }
+        public TimeSpan? TimingsDueIn { get; set; }
+        public event Action? Changed { add { } remove { } }
         public Task ReportTimingsAsync(Func<IReadOnlyList<TurnTiming>> drain) { Sent.AddRange(drain()); return Task.CompletedTask; }
+    }
+
+    // The app's own order (App.StartFleetAsync): the link is made, and reported to, before it has connected to the relay.
+    // A turn waiting then is kept, not drained into nothing, and goes once the relay connection is up.
+    [Fact]
+    public async Task A_turn_waiting_when_the_link_is_made_before_the_relay_connects_goes_once_it_connects()
+    {
+        await using var relay = await TestRelay.StartAsync();
+        var token = relay.TokenFor(7, "octo");
+        var gate = new object();
+        List<TurnTiming> waiting = [new(1200, 1)];
+        var drained = 0;
+        var armed = new List<TimeSpan?>();
+        IReadOnlyList<TurnTiming> Drain() { lock (gate) { var d = waiting.ToArray(); waiting.Clear(); drained += d.Length; return d; } }
+        bool Pending() { lock (gate) { return waiting.Count > 0; } }
+        var reports = new TimingReports(Drain, Pending, d => { lock (gate) { armed.Add(d); } }, post: a => a());
+        await using var link = new RelayFleetLink(_ => Task.FromResult<RelayAccount?>(new RelayAccount(relay.Url.ToString(), token, "7", "octo")), P256KeyPair.Generate(), "Test PC");
+
+        reports.LinkMade(link);
+        Assert.True(Pending());
+        lock (gate) { Assert.All(armed, d => Assert.Null(d)); }
+
+        link.Start();
+        await Wait.UntilAsync(() => !Pending(), "the waiting turn reported once the relay is up", TimeSpan.FromSeconds(15));
+        Assert.Equal(FleetState.Connected, link.State);
+        Assert.Equal(1, Volatile.Read(ref drained));
     }
 
     // A turn that settles while the app is still loading its device key (no relay link yet) is reported when the link is made,

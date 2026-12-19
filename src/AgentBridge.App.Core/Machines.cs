@@ -582,11 +582,10 @@ public sealed class RelayFleetLink : IFleetLink, ITimingsLink
 
     public Task ReportTimingsAsync(Func<IReadOnlyList<TurnTiming>> drain)
     {
-        var c = current;
-        return timings.PostAsync(c?.Relay.Relay, c?.Token, drain, stop.Token);
+        return current is { } c ? timings.PostAsync(c.Relay.Relay, c.Token, drain, stop.Token) : Task.CompletedTask;
     }
 
-    public TimeSpan TimingsDueIn => timings.DueIn;
+    public TimeSpan? TimingsDueIn => current is null ? null : timings.DueIn;
 
     public IReadOnlyList<FleetHost> Hosts => current is { } c ? HostsOf(c, c.Relay.Presence) : [];
 

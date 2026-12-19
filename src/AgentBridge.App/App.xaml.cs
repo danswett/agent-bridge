@@ -231,11 +231,11 @@ public partial class App : Application
         IFleetLink? link = null;
         DemoFleetLink? demoFleet = null;
         // Timing reports go as turns settle; one held by the relay's once-a-minute gate wakes the app when it opens, and one
-        // settled before the relay link is made goes when it is.
+        // settled before the relay link is made, or while it is not connected, goes once it connects.
         var timingsDue = new DispatcherTimer();
         var timings = new TimingReports(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray(),
             () => main.AllCards.Any(c => c.Reply?.Turns.Pending == true),
-            due => { timingsDue.Stop(); if (due is { } d) { timingsDue.Interval = d + TimeSpan.FromMilliseconds(50); timingsDue.Start(); } });
+            due => { timingsDue.Stop(); if (due is { } d) { timingsDue.Interval = d + TimeSpan.FromMilliseconds(50); timingsDue.Start(); } }, ui.Post);
         timingsDue.Tick += UiCallbacks.TimerTicks((_, _) => timings.Report());
         main.TurnsSettled += timings.Report;
         Machine Remote(FleetHost h) =>
