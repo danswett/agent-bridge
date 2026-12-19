@@ -96,6 +96,13 @@ public static class Reconcile
             // The record moves with the first host that proves the release; the rest are then hosts not on current.
             if (held is null && seen.Profiles.Count > 0) { return new Step.Switch(seen.Profiles[0], wanted, Host(seen, seen.Profiles[0])); }
         }
+        // A halted current is not stayed on while the newer release waits out its failed proofs: it is left for the
+        // previous one, and with none it is still what runs, said as halted.
+        if (stop is not null && wanted is not null && held is { } wait)
+        {
+            return previous is not null ? new Step.ReturnToPrevious($"{current.Version} is halted ({stop.Why}) and {wanted.Version} is not tried again before {wait:u}")
+                : new Step.Nothing($"{current.Version} is halted ({stop.Why}) and is the only version here that runs; {wanted.Version} failed its proof and is tried again after {wait:u}", wait);
+        }
 
         Step.Nothing? left = null;
         foreach (var profile in seen.Profiles)

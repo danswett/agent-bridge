@@ -221,4 +221,19 @@ public sealed class ReconcileTests
         Assert.Equal(new Step.Prepare(X), Reconcile.Next(See(State(X, N), broken: [X]) with { Halted = haltN }));
         Assert.IsNotType<Step.ReturnToPrevious>(Reconcile.Next(See(Failed(State(X, N), X, 3), hosts: [HostOnN]) with { Halted = haltN }));
     }
+
+    // #8403 C4 (Q16 delta): a halted current is not kept because the newer release waits out its failed proofs. It is
+    // left for the previous one, and with none it is said to be halted, not to be a version that works.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void A_halted_current_is_left_while_the_newer_release_waits_out_its_failed_proofs(int failures)
+    {
+        var waiting = See(Failed(State(N, Old), X, failures, Now.AddSeconds(-10)), offered: X) with { Halted = [new("0.1.4", "pulled", null)] };
+        Assert.IsType<Step.ReturnToPrevious>(Reconcile.Next(waiting));
+        var only = Assert.IsType<Step.Nothing>(Reconcile.Next(waiting with { State = waiting.State! with { Previous = null } }));
+        Assert.Contains("0.1.4 is halted (pulled)", only.Why);
+        Assert.DoesNotContain("which works", only.Why);
+        Assert.NotNull(only.LookAgainAt);
+    }
 }
