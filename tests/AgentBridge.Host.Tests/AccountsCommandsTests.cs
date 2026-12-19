@@ -12,7 +12,8 @@ public sealed class AccountsCommandsTests : IDisposable
 {
     const string Value = "fake-named-pat-not-a-secret";
     const string EnvValue = "fake-env-pat-not-a-secret";
-    readonly string folder = Directory.CreateTempSubdirectory("ab-accounts-").FullName;
+    // A profile folder under a root of its own: a token is the user's, so remove reads the other profiles beside it.
+    readonly string folder = Directory.CreateDirectory(Path.Combine(Directory.CreateTempSubdirectory("ab-accounts-").FullName, "default")).FullName;
     readonly FakeVault vault = new();
     readonly StringWriter output = new();
     readonly StringWriter error = new();
@@ -21,7 +22,7 @@ public sealed class AccountsCommandsTests : IDisposable
     string? userToken;
     string login = "octo-work";
 
-    public void Dispose() => Directory.Delete(folder, true);
+    public void Dispose() => Directory.Delete(Path.GetDirectoryName(folder)!, true);
 
     sealed class FakeVault : ICredentialVault
     {
@@ -179,6 +180,35 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.Empty(vault.Saved);
         Assert.Empty(Launch().Tokens);
         Assert.Equal(1, await Run("remove", "work"));
+    }
+
+    // #8449 (#7203 CCR): AgentBridge/agent-token/<name> is one credential for every profile of the user, so a token another
+    // profile's agent launches with is not removed from this one.
+    [Fact]
+    public async Task Remove_refuses_a_token_another_profile_uses()
+    {
+        Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+        var other = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(folder)!, "fleet")).FullName;
+        File.WriteAllText(Path.Combine(other, HostSettings.FileName), """{"launch":{"agents":{"agency":{"account":{"source":"token","name":"Work"}}}}}""");
+
+        Assert.Equal(1, await Run("remove", "work"));
+
+        Assert.Contains("in use by agency in profile 'fleet'", error.ToString());
+        Assert.True(vault.Exists("AgentBridge/agent-token/work"));
+        Assert.Single(Launch().Tokens);
+    }
+
+    [Fact]
+    public async Task Remove_refuses_while_another_profiles_settings_cannot_be_read()
+    {
+        Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+        var other = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(folder)!, "fleet")).FullName;
+        File.WriteAllText(Path.Combine(other, HostSettings.FileName), "{ not json");
+
+        Assert.Equal(1, await Run("remove", "work"));
+
+        Assert.Contains("profile 'fleet', whose settings could not be read", error.ToString());
+        Assert.True(vault.Exists("AgentBridge/agent-token/work"));
     }
 
     [Fact]

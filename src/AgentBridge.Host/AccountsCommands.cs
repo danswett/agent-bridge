@@ -195,6 +195,12 @@ public static class AccountsCommands
                 error.WriteLine($"Token '{name}' is in use by {string.Join(", ", users)}; first run agent-bridge-host accounts use <agent> login|default. Nothing changed.");
                 return 1;
             }
+            // The credential is the user's, not this profile's: an agent in another profile launching with it keeps it.
+            if (OtherProfileUser(path, name, Same) is { } other)
+            {
+                error.WriteLine($"Token '{name}' {other}. Nothing changed.");
+                return 1;
+            }
             var listed = 0;
             if (launch?["tokens"] is JsonArray tokens)
             {
@@ -215,6 +221,30 @@ public static class AccountsCommands
         }
         output.WriteLine($"Removed token '{name}'. Restart agent-bridge-host serve to apply it.");
         return 0;
+    }
+
+    static string? OtherProfileUser(string path, string name, Func<string?, string, bool> same)
+    {
+        var folder = Path.GetDirectoryName(Path.GetFullPath(path))!;
+        if (Path.GetDirectoryName(folder) is not { } root) { return null; }
+        foreach (var other in Directory.EnumerateDirectories(root).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            var profile = Path.GetFileName(other);
+            var config = Path.Combine(other, HostSettings.FileName);
+            if (!AgentBridge.Transport.ProfileFolders.IsValidProfile(profile) || string.Equals(Path.GetFullPath(other), folder, StringComparison.OrdinalIgnoreCase) || !File.Exists(config)) { continue; }
+            JsonObject read;
+            try { read = ConfigCommands.Read(config); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                return $"may be in use in profile '{profile}', whose settings could not be read ({e.Message})";
+            }
+            var users = ((read["launch"] as JsonObject)?["agents"] as JsonObject)?.Where(a => same(Text((a.Value as JsonObject)?["account"], "name"), name)).Select(a => a.Key).ToList() ?? [];
+            if (users.Count > 0)
+            {
+                return $"is in use by {string.Join(", ", users)} in profile '{profile}'; first run agent-bridge-host accounts use <agent> login|default --profile {profile}";
+            }
+        }
+        return null;
     }
 
     static int Use(string path, ICredentialVault? vault, string agent, string choice, TextWriter output, TextWriter error)

@@ -1005,7 +1005,8 @@ this user's Windows Credential Manager as `AgentBridge/agent-token/<name>`, kept
 the name, agent, expected login and note. Only `copilot` and `agency` take a token in this release, and `login` and
 `default` are not token names. A name differing only in case from a listed one is refused, as Credential Manager would
 treat it as the same credential. `use <agent> login|default|<name>` picks the source (`default` removes it; `config
-set launch.agents.<id>.account` does the same with JSON). `remove` refuses a token an agent still uses. `list` shows
+set launch.agents.<id>.account` does the same with JSON). `remove` refuses a token an agent still uses, in this profile or any other beside it (the credential is the user's, not the
+profile's), and one whose use another profile's unreadable config.json leaves unknown. `list` shows
 names, which are saved, and each agent's source; when `COPILOT_GITHUB_TOKEN` is set in your user environment and
 Copilot still reads it, `list` offers `import-env`, which saves that value as a named token (checked against
 `launch.copilotAccount`) and, with `--use`, makes Copilot launch with it. The variable itself is left as it is.
