@@ -34,6 +34,26 @@ public sealed class KeeperTurnWatchTests
         Assert.False(KeeperTurnWatch.Stuck(Idle(T0) with { Activity = new Activity { CurrentTool = new ToolCall { Id = "t1", Name = "powershell", Status = ToolStatus.Running, StartedAt = T0 } } }, B, now, Ten));
     }
 
+    // Fable's read of #8463 (P2): once its launch is suspended the old keeper's report is gone, so the row's attention is held by the recovery
+    // itself until the session runs again under a new keeper: through every failed resume, and after one refused for good, until it is seen
+    // working after the mark.
+    [Fact]
+    public void A_suspended_stuck_session_keeps_the_rows_attention_until_it_runs_again()
+    {
+        var recoveries = new KeeperTurnWatch.Recoveries();
+        Assert.False(recoveries.Holds(Idle(T0)));
+        recoveries.Suspended(Id, T0 + Ten);
+        Assert.True(recoveries.Holds(Idle(T0)));
+        Assert.True(recoveries.Holds(Idle(T0 + Ten) with { Status = SessionStatus.Working }));
+        Assert.True(recoveries.Holds(Idle(T0 + Ten + Ten)));
+        Assert.False(recoveries.Holds(Idle(T0 + Ten + Ten) with { Id = "other" }));
+        Assert.False(recoveries.Holds(Idle(T0 + Ten + Ten) with { Status = SessionStatus.Working }));
+        Assert.False(recoveries.Holds(Idle(T0 + Ten + Ten)));
+        recoveries.Suspended(Id, T0 + Ten);
+        recoveries.Resumed(Id);
+        Assert.False(recoveries.Holds(Idle(T0)));
+    }
+
     // Fable's read of #8458: the host's reading must be current when it acts. It is only if the transcript holds nothing the host has not read
     // (its size now is the size the host's last pass saw); one that grew since, or a size the host never had, leaves the turn alone.
     [Fact]
