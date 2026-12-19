@@ -23,6 +23,18 @@ public sealed record HostProof(string Version, string? Folder, string Profile, i
     public Proof ToProof() => new(PipeAnswered, StoresOpen, Reattached, Relay == RelayState.Connected, Unresolved);
 }
 
+// A process's start as HostProof.Started and HostSeen.Started hold it, defined here once: the UTC DateTime ticks of
+// Process.StartTime. Two readings of one start can differ by clock rounding, so they are the same within Slack.
+public static class HostStart
+{
+    public static readonly TimeSpan Slack = TimeSpan.FromSeconds(1);
+
+    public static long Of(DateTime start) => start.ToUniversalTime().Ticks;
+
+    // Zero or less is no start at all (a host that has not read its own yet), and never matches.
+    public static bool Same(long a, long b) => a > 0 && b > 0 && Math.Abs(a - b) <= Slack.Ticks;
+}
+
 public static partial class InstallStateFile
 {
     // A running payload folder as a record names one: "current", or "<folder>/<name>". Only the path is read.
@@ -44,21 +56,31 @@ public static partial class InstallStateFile
             if (Linked(path)) { return false; }
             var bytes = JsonSerializer.SerializeToUtf8Bytes(proof, ProtocolJson.Options);
             if (bytes.Length > Limit) { return false; }
-            File.WriteAllBytes(path + ".tmp", bytes);
-            File.Move(path + ".tmp", path, overwrite: true);
+            var staging = path + ".tmp";
+            // A link left where the staging file goes would have the write land somewhere else: it is removed, not written through.
+            if (Linked(staging))
+            {
+                if (Directory.Exists(staging)) { Directory.Delete(staging); }
+                else { File.Delete(staging); }
+            }
+            File.WriteAllBytes(staging, bytes);
+            File.Move(staging, path, overwrite: true);
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException) { return false; }
     }
 
-    // The supervisor's read: what the profile's host last said, or null when that cannot be read. Never throws. Members
-    // this release does not know are ignored, and one that is missing reads as "not yet", never as serving.
-    public static HostProof? ReadProof(string root, string profile)
+    // The supervisor's read: what the host it names last said, or null when that cannot be read. Never throws. A file
+    // another process wrote (an earlier host of the profile, which may well have been serving) is not this host's proof
+    // and reads as null, as does one that names no process. Members this release does not know are ignored, and one
+    // that is missing reads as "not yet", never as serving.
+    public static HostProof? ReadProof(string root, HostSeen host)
     {
         try
         {
-            if (ProofPath(root, profile) is not { } path || Bytes(path, Limit, out _) is not { } bytes
-                || JsonSerializer.Deserialize<HostProof>(bytes, ProtocolJson.Options) is not { } read) { return null; }
+            if (ProofPath(root, host.Profile) is not { } path || Bytes(path, Limit, out _) is not { } bytes
+                || JsonSerializer.Deserialize<HostProof>(bytes, ProtocolJson.Options) is not { } read
+                || read.Pid <= 0 || read.Pid != host.Pid || !HostStart.Same(read.Started, host.Started)) { return null; }
             return read with
             {
                 Unresolved = [.. (read.Unresolved ?? []).OfType<string>().Take(HostProof.MostUnresolved)],

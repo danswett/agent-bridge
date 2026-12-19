@@ -11,7 +11,8 @@ namespace AgentBridge.Local.Updates;
 // A version folder under the root and whether it passes verification now.
 public sealed record FolderSeen(VersionRef Version, bool Verifies);
 
-// A running host. Folder is where it runs from, in a VersionRef's form (slots/<name>) when it is under the root.
+// A running host. Folder is where it runs from, in a VersionRef's form (slots/<name>) when it is under the root. Pid and
+// Started name the process; Started is in HostStart's unit (the UTC DateTime ticks of its start).
 public sealed record HostSeen(string Profile, int Pid, long Started, string? Version, string? Folder);
 
 // Profiles are those whose host is meant to be running: one a person stopped is not listed, and stays stopped.
