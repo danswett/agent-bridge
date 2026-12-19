@@ -91,6 +91,51 @@ public class TranscriptFileSizeTests
         Assert.Equal(10 + 2 * SessionTracker.TranscriptStep - 1, tracker.Update(discovered with { ProcessId = 101 }).TranscriptBytes);
     }
 
+    // Q8's read of #8458 (P1-1): the stuck-turn watch's reading is how far a successful pass parsed, served with that pass's session. A pass
+    // whose stat sees an appended working event but whose content read fails is no reading at all, so an old idle is never acted on; a
+    // trailing line not yet finished is not consumed, so the transcript reads as grown.
+    [Fact]
+    public async Task A_turn_reading_is_the_consumed_position_of_a_successful_pass_never_a_stat_taken_before_a_failed_read()
+    {
+        using var f = new Fixture();
+        const string id = "77777777-7777-4777-8777-777777777777";
+        var path = f.CopilotSession(id, 100);
+        Fixture.Append(path, Copilot.User("go", 1));
+        Fixture.Append(path, Copilot.TurnStart(2));
+        Fixture.Append(path, Copilot.TurnEnd(3));
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = new SessionSource(f.Options(), f.Processes, f.Time, hostId: "host-one");
+        await source.RefreshAsync();
+
+        var idle = source.TurnReading(id);
+        Assert.NotNull(idle);
+        Assert.Equal(SessionStatus.Idle, idle.Value.Session.Status);
+        Assert.Equal(new FileInfo(path).Length, idle.Value.Consumed);
+        Assert.Equal(path, idle.Value.Transcript);
+
+        Fixture.Append(path, Copilot.TurnStart(4));
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            f.Time.Advance(TimeSpan.FromSeconds(1));
+            await source.RefreshAsync();
+            Assert.Null(source.TurnReading(id));
+        }
+
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await source.RefreshAsync();
+        var working = source.TurnReading(id);
+        Assert.NotNull(working);
+        Assert.Equal(SessionStatus.Working, working.Value.Session.Status);
+        Assert.Equal(new FileInfo(path).Length, working.Value.Consumed);
+
+        File.AppendAllText(path, "{\"type\":\"assistant.turn_end\"");
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        await source.RefreshAsync();
+        var partial = source.TurnReading(id);
+        Assert.NotNull(partial);
+        Assert.True(partial.Value.Consumed < new FileInfo(path).Length);
+    }
+
     [Fact]
     public async Task Published_transcript_sizes_stay_bound_to_the_right_sessions_and_host()
     {

@@ -118,6 +118,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public Session Full = null!;
         public bool TranscriptRead;
         public bool TranscriptComplete;
+        public long? TranscriptConsumed;
         // When the ending override last changed, which a client sees, so UpdatedAt never
         // goes back behind it.
         public DateTimeOffset? Touched;
@@ -309,10 +310,17 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
     }
 
-    // The transcript size the session's last pass read (KeeperTurnWatch.Current); null if unknown.
-    public long? TranscriptBytesRead(string id)
+    // Q8's read of #8458 (P1-1): the session as listed together with how far the same committed pass parsed its transcript
+    // (KeeperTurnWatch.Current), taken under the stop-safety fence so both come from one pass. Null while a pass is running, or when that
+    // pass did not read the whole transcript successfully.
+    public (Session Session, long Consumed, string? Transcript)? TurnReading(string id)
     {
-        lock (_gate) { return _entries.TryGetValue(id, out var e) ? e.Tracker.TranscriptBytesRead : null; }
+        lock (_gate)
+        {
+            if (!_stopSafetyReady || _stopSafetyGeneration % 2 != 0 || !_entries.TryGetValue(id, out var e)) { return null; }
+            if (!e.TranscriptRead || !e.TranscriptComplete || e.TranscriptConsumed is not { } consumed) { return null; }
+            return (e.ListForm, consumed, e.Tracker.Discovered.TranscriptPath);
+        }
     }
 
     public bool ServesHistory => true;
@@ -639,6 +647,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             entry ??= new Entry(tracker);
             entry.TranscriptRead = tracker.TranscriptRead;
             entry.TranscriptComplete = tracker.TranscriptComplete;
+            entry.TranscriptConsumed = tracker.TranscriptConsumed;
             Commit(entry, full);
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }

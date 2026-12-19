@@ -469,8 +469,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         {
             // Retry: still suspended at this resume's nonce, it is turned over (that keeper can never register) and kept for the next try.
             // Refused before any keeper was spawned (no store, a resume already starting), nothing was changed: it is kept as it is (Eng R5).
-            if (start.Retry && (at is null || Existing() is { } kept && kept.Launch(start.Key) is { Suspended: true, Nonce: var n } && n == at
-                && kept.Resume(start.Key, Guid.NewGuid())))
+            // Q8's read of #8458 (P1-2): a keeper registers before its load, so a load that then fails finds the row registered at this nonce;
+            // its session never committed (the give-up's claim won), it is suspended again at a fresh nonce. Any other nonce or state is not ours.
+            if (start.Retry && (at is null || Existing() is { } kept && kept.Launch(start.Key) is { Nonce: var n } row && n == at
+                && (row.Suspended ? kept.Resume(start.Key, Guid.NewGuid()) : row.Registered && kept.Resuspend(start.Key, n, Guid.NewGuid()))))
             {
                 log($"launch {start.Key.ToString("D")[..8]}: its resume failed ({why}); kept suspended for another try");
                 return HeadlessStart.RetryPrefix + why;
