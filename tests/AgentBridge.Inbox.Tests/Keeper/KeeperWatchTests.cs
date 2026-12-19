@@ -44,20 +44,35 @@ public sealed class KeeperWatchTests
     [Fact]
     public void An_op_queued_past_the_bound_is_warned_of_once_whatever_the_turn()
     {
-        Guid? warned = null;
+        var warned = new List<Guid>();
         var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
         string? At(int minutes, Guid? op, int since = 0) =>
-            KeeperWatch.CheckOldest(op is { } o ? (o, T0.AddMinutes(since)) : null, T0.AddMinutes(minutes), After, ref warned);
+            KeeperWatch.CheckOldest(op is { } o ? (o, T0.AddMinutes(since)) : null, T0.AddMinutes(minutes), After, warned);
 
         Assert.Null(At(29, a));
         Assert.Null(At(40, null));
         Assert.Equal($"{KeeperWatch.OldCode} op {a:D} has been queued 30 min without delivery. "
             + "End or restart the session if it is stuck.", At(30, a));
-        Assert.Equal(a, warned);
+        Assert.Equal([a], warned);
         Assert.Null(At(90, a));
         // Once a is delivered, the next oldest gets its own warning at its own bound.
         Assert.Null(At(100, b, since: 80));
         Assert.Contains($"op {b:D} has been queued 31 min", At(111, b, since: 80));
         Assert.Null(At(200, b, since: 80));
+    }
+
+    // Q17 on #8657: an op that stops being the oldest and becomes it again (unsupported, then retried) is not warned of twice.
+    [Fact]
+    public void An_op_that_is_oldest_again_is_not_warned_of_twice()
+    {
+        var warned = new List<Guid>();
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        Assert.NotNull(KeeperWatch.CheckOldest((a, T0), T0.AddMinutes(31), After, warned));
+        Assert.NotNull(KeeperWatch.CheckOldest((b, T0.AddMinutes(1)), T0.AddMinutes(32), After, warned));
+        Assert.Null(KeeperWatch.CheckOldest((a, T0), T0.AddMinutes(33), After, warned));
+        // Bounded: the earliest warned are forgotten first.
+        for (var i = 0; i < KeeperWatch.Remembered; i++) { KeeperWatch.CheckOldest((Guid.NewGuid(), T0), T0.AddMinutes(40), After, warned); }
+        Assert.Equal(KeeperWatch.Remembered, warned.Count);
+        Assert.DoesNotContain(a, warned);
     }
 }

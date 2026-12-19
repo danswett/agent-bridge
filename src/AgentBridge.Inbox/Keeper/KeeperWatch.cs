@@ -25,11 +25,16 @@ public static class KeeperWatch
     }
 
     // #8600 (Eng R7b): the line to log when the oldest queued op has waited after, once per op, whether or not a turn is running. warned is the
-    // op last warned of; report-only, like Check.
-    public static string? CheckOldest((Guid Op, DateTimeOffset Since)? oldest, DateTimeOffset now, TimeSpan after, ref Guid? warned)
+    // ops warned of, kept in order: an op can stop being the oldest and become it again (unsupported, then retried; Q17 on #8657), so the last
+    // alone is not enough. The watch sees only the oldest, never when an op leaves the backlog, so the memory is bounded instead: past
+    // Remembered, the earliest warned is forgotten. Report-only, like Check.
+    public const int Remembered = 256;
+
+    public static string? CheckOldest((Guid Op, DateTimeOffset Since)? oldest, DateTimeOffset now, TimeSpan after, List<Guid> warned)
     {
-        if (oldest is not { } o || o.Op == warned || now - o.Since < after) { return null; }
-        warned = o.Op;
+        if (oldest is not { } o || now - o.Since < after || warned.Contains(o.Op)) { return null; }
+        warned.Add(o.Op);
+        if (warned.Count > Remembered) { warned.RemoveAt(0); }
         return $"{OldCode} op {o.Op:D} has been queued {(int)(now - o.Since).TotalMinutes} min without delivery. End or restart the session if it is stuck.";
     }
 
@@ -37,7 +42,7 @@ public static class KeeperWatch
         TimeSpan every, TimeSpan after, CancellationToken ct, Func<(Guid Op, DateTimeOffset Since)?>? oldest = null)
     {
         (string? Turn, TimeSpan Age) reported = (null, TimeSpan.Zero);
-        Guid? warned = null;
+        var warned = new List<Guid>();
         try
         {
             while (true)
@@ -45,7 +50,7 @@ public static class KeeperWatch
                 await Task.Delay(every, ct);
                 var (r, first, now) = (running(), oldest?.Invoke(), clock());
                 if (Check(r, now, after, ref reported, r is { Held: > 0 } ? first : null) is { } line) { log(line); }
-                if (CheckOldest(first, now, after, ref warned) is { } old) { log(old); }
+                if (CheckOldest(first, now, after, warned) is { } old) { log(old); }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
