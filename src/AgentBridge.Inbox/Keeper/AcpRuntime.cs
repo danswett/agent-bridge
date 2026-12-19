@@ -17,6 +17,8 @@ public sealed class AcpRuntime : IAcpLines, IAsyncDisposable
     public int Id => process.Id;
     // Completes with the exit code once the child has exited.
     public Task<int> Exited => exited.Task;
+    // Its stderr lines and its exit, for the keeper's log when a turn goes wrong (AcpTrace); share it with the AcpClient over this runtime.
+    public AcpTrace Trace { get; } = new();
 
     // `copilot --acp`, optionally with the launch's model. The working directory is the session's.
     public static ProcessStartInfo Copilot(string executable, string workingDirectory, string? model = null)
@@ -35,14 +37,16 @@ public sealed class AcpRuntime : IAcpLines, IAsyncDisposable
         (info.StandardInputEncoding, info.StandardOutputEncoding, info.StandardErrorEncoding) = (Utf8, Utf8, Utf8);
         var process = new Process { StartInfo = info, EnableRaisingEvents = true };
         var runtime = new AcpRuntime(process);
-        process.Exited += (_, _) => runtime.exited.TrySetResult(process.ExitCode);
-        // Diagnostics only; drained so a chatty child can never block on a full stderr pipe.
-        process.ErrorDataReceived += (_, _) => { };
+        process.Exited += (_, _) => runtime.Exit(process.ExitCode);
+        // Diagnostics only, kept in the bounded trace; drained so a chatty child can never block on a full stderr pipe.
+        process.ErrorDataReceived += (_, e) => { if (!string.IsNullOrWhiteSpace(e.Data)) { runtime.Trace.Add("stderr: " + e.Data); } };
         if (!process.Start()) { process.Dispose(); throw new InvalidOperationException("acp:runtime-not-started"); }
         process.BeginErrorReadLine();
-        if (process.HasExited) { runtime.exited.TrySetResult(process.ExitCode); }
+        if (process.HasExited) { runtime.Exit(process.ExitCode); }
         return runtime;
     }
+
+    void Exit(int code) { if (exited.TrySetResult(code)) { Trace.Add($"runtime exited {code}"); } }
 
     public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await process.StandardOutput.ReadLineAsync(ct);
 

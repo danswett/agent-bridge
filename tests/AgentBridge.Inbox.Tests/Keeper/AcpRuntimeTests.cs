@@ -67,6 +67,17 @@ public sealed class AcpRuntimeTests
         Assert.Equal(ReceiptState.Processed, (await adapter.QueryOutcomeAsync(env.Fields.OperationId, default)).State);
     }
 
+    // A runtime's stderr is no longer thrown away: its last lines and its exit land in the trace the keeper dumps on a fault.
+    [Fact]
+    public async Task A_runtime_traces_its_stderr_and_its_exit()
+    {
+        await using var runtime = AcpRuntime.Start(Pwsh("[Console]::Error.WriteLine('policy could not load'); exit 3"));
+        Assert.Equal(3, await runtime.Exited.WaitAsync(TimeSpan.FromSeconds(60)));
+        var deadline = DateTime.UtcNow.AddSeconds(30);
+        while (runtime.Trace.Since(0).Count < 2 && DateTime.UtcNow < deadline) { await Task.Delay(50); }
+        Assert.Equal<string>(["runtime exited 3", "stderr: policy could not load"], [.. runtime.Trace.Since(0).Select(l => l.Line[13..]).Order()]);
+    }
+
     [Fact]
     public async Task Exit_comes_from_the_process_and_its_stream_then_ends()
     {
