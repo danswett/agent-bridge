@@ -1402,7 +1402,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         bool retry = false)
     {
         var account = await CheckAccount(s.Key, ct);
-        if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
+        if (account.Refusal is { } refused)
+        {
+            // A stuck turn's resume is tried again (an account out of interactions or a token not yet set comes back); never a give-up (Eng R5).
+            if (retry) { log($"launch {Short(s.Key)}: not resumed yet, {refused}"); return HeadlessStart.RetryPrefix + refused; }
+            headless.GiveUpResume(s.Key, s.Session, refused);
+            return refused;
+        }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";

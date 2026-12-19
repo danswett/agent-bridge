@@ -14,15 +14,15 @@ public sealed class KeeperTurnWatch
     public static readonly TimeSpan After = TimeSpan.FromMinutes(10);
 
     readonly Func<IEnumerable<Session>> sessions;
-    readonly Func<string, DateTimeOffset, (string Turn, DateTimeOffset Since)?> turnOf;
+    readonly Func<string, DateTimeOffset, (string Keeper, string Turn, DateTimeOffset Since)?> turnOf;
     readonly Func<string, string, CancellationToken, Task<string?>> recover;
     readonly Func<DateTimeOffset> clock;
     readonly Action<string> log;
     readonly TimeSpan after;
     readonly Lock gate = new();
-    // The turns a recovery was started for, by session: tried once each, never again. A turn is its id and when it began, since ids restart
-    // in every keeper. recent: when each session was recovered, for the cap.
-    readonly Dictionary<string, (string Turn, DateTimeOffset Since)> tried = new(StringComparer.Ordinal);
+    // The turns a recovery was started for, by session: tried once each, never again. A turn is its keeper instance, its id and when it
+    // began, since ids restart in every keeper (Eng R5). recent: when each session was recovered, for the cap.
+    readonly Dictionary<string, (string Keeper, string Turn, DateTimeOffset Since)> tried = new(StringComparer.Ordinal);
     readonly Dictionary<string, List<DateTimeOffset>> recent = new(StringComparer.Ordinal);
     readonly HashSet<string> capped = new(StringComparer.Ordinal);
 
@@ -32,7 +32,7 @@ public sealed class KeeperTurnWatch
 
     // turnOf: the keeper's open turn as last reported (KeeperChannels.TurnOf); recover: suspends that turn's keeper and resumes the session,
     // null once resumed, else why not.
-    public KeeperTurnWatch(Func<IEnumerable<Session>> sessions, Func<string, DateTimeOffset, (string Turn, DateTimeOffset Since)?> turnOf,
+    public KeeperTurnWatch(Func<IEnumerable<Session>> sessions, Func<string, DateTimeOffset, (string Keeper, string Turn, DateTimeOffset Since)?> turnOf,
         Func<string, string, CancellationToken, Task<string?>> recover, Func<DateTimeOffset>? clock = null, Action<string>? log = null, TimeSpan? after = null)
     {
         this.sessions = sessions;
@@ -86,17 +86,38 @@ public sealed class KeeperTurnWatch
                 tried[s.Id] = turn;
             }
             log($"[keeper-turn] {Short(s.Id)} turn {turn.Turn} stuck: open since {turn.Since.UtcDateTime:HH:mm:ss}Z, runtime idle since {s.StatusSince.UtcDateTime:HH:mm:ss}Z; resuming it under a new keeper");
-            _ = RecoverAsync(s.Id, turn.Turn, ct);
+            _ = RecoverAsync(s.Id, turn, now, ct);
         }
         return Task.CompletedTask;
     }
 
-    async Task RecoverAsync(string session, string turn, CancellationToken ct)
+    // Eng R5 (18:53): a recovery that could not end its turn (RetryPrefix: nothing was left suspended) is tried again for that same turn after
+    // EndBackoff, the last wait repeated, and does not count against the cap; a recovery that ran resets it.
+    public IReadOnlyList<TimeSpan> EndBackoff { get; init; } = Backoff;
+    readonly Dictionary<string, int> endFailures = new(StringComparer.Ordinal);
+
+    async Task RecoverAsync(string session, (string Keeper, string Turn, DateTimeOffset Since) turn, DateTimeOffset at, CancellationToken ct)
     {
         string? failed;
-        try { failed = await recover(session, turn, ct); }
+        try { failed = await recover(session, turn.Turn, ct); }
         catch (OperationCanceledException) { return; }
         catch (Exception e) when (e is not OutOfMemoryException) { failed = e.GetType().Name; }
+        if (failed is not null && failed.StartsWith(HeadlessStart.RetryPrefix, StringComparison.Ordinal))
+        {
+            int n;
+            lock (gate) { n = endFailures[session] = endFailures.GetValueOrDefault(session) + 1; }
+            var wait = EndBackoff[Math.Min(n - 1, EndBackoff.Count - 1)];
+            log($"[keeper-turn] {Short(session)} turn {turn.Turn} not ended: {failed[HeadlessStart.RetryPrefix.Length..]}; trying again in {wait.TotalMinutes:0.#} min");
+            try { await Task.Delay(wait, ct); }
+            catch (OperationCanceledException) { return; }
+            lock (gate)
+            {
+                if (tried.TryGetValue(session, out var was) && was == turn) { tried.Remove(session); }
+                if (recent.TryGetValue(session, out var times)) { times.Remove(at); }
+            }
+            return;
+        }
+        lock (gate) { endFailures.Remove(session); }
         log(failed is null ? $"[keeper-turn] {Short(session)} resumed after its turn never ended" : $"[keeper-turn] {Short(session)} not resumed: {failed}");
     }
 

@@ -702,6 +702,8 @@ async Task<int> ServeAsync(HostHandover handover)
         _ = push?.NotifyMachine("", machine.Name, count == 1 ? "A Copilot session could not be resumed. Resume it from Launch."
             : $"{count} Copilot sessions could not be resumed. Resume them from Launch.", silent: false);
     };
+    // A stuck turn's recovery not going as it should (Eng R5): the host's own words for the cause; never words from the session.
+    headless.StuckNotice = (session, why) => _ = push?.NotifyMachine("", machine.Name, $"A Copilot session's turn never ended, and {why}. The host keeps trying.", silent: false);
     _ = SessionWatchLoop.StartIfEnabled(settings.SessionWatch, push is not null, () => source.Snapshot(),
         () => source.Held is not null, new WatchSettings { Rules = new HashSet<WatchRule> { WatchRule.Prompt } },
         (title, body, notices) => push!.NotifyWatch(title, body, notices), Log, stop.Token);
@@ -1474,12 +1476,18 @@ async Task<int> ServeAsync(HostHandover handover)
     if (local is not null)
     {
         var stuckTurns = new KeeperTurnWatch(() => source.Snapshot(),
-            (session, now) => headless.Channels.TurnOf(session, now) is { } open ? (open.Turn.Turn, open.Turn.Since) : null,
-            async (session, turn, ct) => await headless.SuspendStuckAsync(session, turn, ct,
-                since => source.Snapshot().FirstOrDefault(s => s.Id == session) is { } s && KeeperTurnWatch.Stuck(s, since, DateTimeOffset.UtcNow, KeeperTurnWatch.After)) is { } suspended
-                ? await KeeperTurnWatch.ResumeWithBackoffAsync(session, (retry, c) => launcher.ResumeStuckAsync(suspended, retry, c), KeeperTurnWatch.Backoff, Log, ct,
-                    why => _ = push?.NotifyMachine("", machine.Name, "A Copilot session whose turn never ended has not resumed yet. The host keeps trying every 15 minutes.", silent: false))
-                : "its keeper no longer reports that turn, its runtime is no longer seen stuck, or it could not be suspended",
+            (session, now) => headless.Channels.TurnOf(session, now) is { } open ? (headless.KeeperOf(session) ?? "", open.Turn.Turn, open.Turn.Since) : null,
+            async (session, turn, ct) =>
+            {
+                string? cause = null;
+                return await headless.SuspendStuckAsync(session, turn, ct,
+                    since => source.Snapshot().FirstOrDefault(s => s.Id == session) is { } s && KeeperTurnWatch.Stuck(s, since, DateTimeOffset.UtcNow, KeeperTurnWatch.After),
+                    why => cause = why) is { } suspended
+                    ? await KeeperTurnWatch.ResumeWithBackoffAsync(session, (retry, c) => launcher.ResumeStuckAsync(suspended, retry, c), KeeperTurnWatch.Backoff, Log, ct,
+                        why => _ = push?.NotifyMachine("", machine.Name, "A Copilot session whose turn never ended has not resumed yet. The host keeps trying every 15 minutes.", silent: false))
+                    : cause is not null ? HeadlessStart.RetryPrefix + cause
+                    : "its keeper no longer reports that turn, its runtime is no longer seen stuck, or it could not be suspended";
+            },
             log: Log);
         _ = stuckTurns.RunAsync(TimeSpan.FromMinutes(1), stop.Token);
     }

@@ -527,6 +527,23 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(Store()!.Launch(key)!.ResumeFailed);
     }
 
+    // Eng R5 (18:53): a retryable resume refused before any keeper is spawned (no store open, its launch already starting) is never a
+    // remembered give-up either: the row stays suspended as it was, for the watch's next try.
+    [Fact]
+    public async Task A_retryable_resume_refused_before_its_keeper_starts_stays_suspended()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, () => null, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, alive: _ => false));
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+
+        Assert.Equal(HeadlessStart.RetryPrefix + "no inbox store is open", await headless.ResumeAsync(Start(key) with { Retry = true }, session, CancellationToken.None));
+        Assert.Empty(failed);
+        Assert.Equal((true, false), (Store()!.Launch(key)!.Suspended, Store()!.Launch(key)!.ResumeFailed));
+    }
+
     // An app update suspends the keepers connected now and asks each to end; a launch whose keeper is not connected stays as it is (it is not
     // resumed after the update, and the app waits for it). A keeper the end does not reach stays suspended and the stop is refused.
     [Fact]
@@ -588,6 +605,41 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(["keeper.end"], channel.Sent);
     }
 
+    // Eng R5 (18:53): a stuck turn whose end does not reach its keeper is not left suspended. The suspension is cleared (the same keeper
+    // registered at its own nonce again), the real cause is said, and failed tells the watch to try again; nothing is closed. A launch
+    // whose spawn settings were not kept is never suspended at all.
+    [Fact]
+    public async Task A_stuck_turn_whose_end_fails_is_registered_again_and_said()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open(alive: _ => false);
+        var notices = new List<(string, string)>();
+        headless.StuckNotice = (s, why) => notices.Add((s, why));
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var nonce = Store()!.Launch(key)!.Nonce;
+        var channel = new KeeperChannelsTests.Chan { Fails = new IOException("pipe") };
+        headless.Channels.Registered(key, channel);
+        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
+
+        var failed = new List<string>();
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, failed: failed.Add));
+        var row = Store()!.Launch(key)!;
+        Assert.Equal((true, false, Keeper.Identity, nonce), (row.Registered, row.Suspended, row.Keeper, row.Nonce));
+        Assert.Equal(["its keeper could not be reached to end it"], failed);
+        Assert.Equal([(session, "its keeper could not be reached to end it")], notices);
+
+        channel.Fails = null;
+        File.Delete(Path.Combine(root, "launches", key.ToString("N") + ".json"));
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, failed: failed.Add));
+        Assert.Equal((true, false), (Store()!.Launch(key)!.Registered, Store()!.Launch(key)!.ResumeFailed));
+        Assert.Empty(channel.Sent);
+        Assert.Equal("its spawn settings were not kept", failed[^1]);
+    }
+
     // A keeper asked to end for a stuck turn is never ended by its pid, however long it takes: a hard end would leave what it held behind
     // the turn keeper:submitting, never sent again. Past StuckExit it is only reported; the resume waits for it to exit.
     [Fact]
@@ -610,10 +662,14 @@ public sealed class HeadlessLauncherTests : IDisposable
         headless.Channels.Registered(key, channel);
         headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
 
+        var notices = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        headless.StuckNotice = (_, why) => notices.Enqueue(why);
         var suspending = headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None);
         Assert.True(SpinWait.SpinUntil(() => lines.Any(l => l.Contains("has not exited")), TimeSpan.FromSeconds(10)));
+        await Task.Delay(100);
         Assert.False(suspending.IsCompleted);
         Assert.Empty(terminated);
+        Assert.Equal(["its keeper has not exited after being asked to end it"], notices);
 
         Volatile.Write(ref running, false);
         Assert.NotNull(await suspending.WaitAsync(TimeSpan.FromSeconds(10)));
