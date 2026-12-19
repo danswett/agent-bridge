@@ -67,7 +67,7 @@ public sealed record ConsoleScreen(IReadOnlyList<string>? Rows, string? Problem)
     public ScreenCell? Cursor { get; init; }
 
     // The console's output code page in the same read; null when the injector gave none (one from before it did, or a read that
-    // failed), which is taken as East Asian (#8063).
+    // failed). Nothing may be concluded from its absence (#8063).
     public ConsoleCodePage? CodePage { get; init; }
 }
 

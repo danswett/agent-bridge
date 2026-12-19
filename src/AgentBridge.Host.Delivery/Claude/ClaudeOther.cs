@@ -29,7 +29,7 @@ namespace AgentBridge.Host.Delivery.Claude;
 // to the footer exactly as read (Rows), and which of them is the free-text row and which the footer.
 public sealed record ClaudeOtherScreen(IReadOnlyList<ScreenRow> Rows, int OtherRow, int FooterRow, string Marked)
 {
-    // The console's output code page from the same read; null when it is not known, which is taken as East Asian (#8063).
+    // The console's output code page from the same read; null when it is not known (#8063).
     public ConsoleCodePage? CodePage { get; init; }
 }
 
@@ -95,10 +95,12 @@ public static partial class ClaudeOther
         var (field, words, problem) = Words(form, answer);
         if (field is null || words is null) { return (null, problem); }
         // A console in an East Asian code page may draw an East Asian Ambiguous character two cells wide, and much of what
-        // OneCell admits is Ambiguous; there, and where the code page is not known, only printable ASCII is one cell for
-        // certain. Proved by the code page, never by a table of which characters are Ambiguous (#8063).
-        if (screen.CodePage is not { EastAsian: false } && !words.All(c => c is >= ' ' and <= '~'))
-        { return (null, $"\"{field.Name}\": Claude's console is East Asian or its code page is not known, so only plain ASCII can be checked on its screen; answer at the machine"); }
+        // OneCell admits is Ambiguous; there only printable ASCII is one cell for certain. Proved by the code page, never by a
+        // table of which characters are Ambiguous (#8063). A code page not known keeps OneCell alone: the read-back, which
+        // every send is held to, still stops a wrong submit there, and refusing every accent after a failed read would cost
+        // the common case for a rare one.
+        if (screen.CodePage is { EastAsian: true } && !words.All(c => c is >= ' ' and <= '~'))
+        { return (null, $"\"{field.Name}\": Claude's console is in an East Asian code page, so only plain ASCII can be checked on its screen; answer at the machine"); }
         var row = $"{screen.Marked}{(field.Options.Count + 1).ToString(CultureInfo.InvariantCulture)}. ";
         // Either case of the footer (above). There is no "contains, ignoring case" check, so the two spellings seen are named.
         ScreenRowCheck[] submits = [new(screen.FooterRow, ScreenCheck.WithAny, ["Enter to submit", "enter to submit"]), new(screen.FooterRow, ScreenCheck.WithNoneIgnoreCase, ["enter to select"])];

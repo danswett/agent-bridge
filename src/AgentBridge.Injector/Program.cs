@@ -289,7 +289,7 @@ internal static unsafe partial class Program
         foreach (var row in rows) { Say("row " + Convert.ToBase64String(Encoding.UTF8.GetBytes(row))); }
         // After the rows, so a host from before it (which reads only "row" and the last line) is unchanged.
         if (cursor is { } at) { Say(string.Create(CultureInfo.InvariantCulture, $"cursor {at.Column} {at.Row}")); }
-        // The same way: a host from before reads no code page, and a host without one takes the console for East Asian (#8063).
+        // The same way: a host from before reads no code page (#8063).
         if (page is { } cp) { Say(string.Create(CultureInfo.InvariantCulture, $"codepage {cp.Page} {cp.MaxCharSize}")); }
         Say("ok");
         return 0;

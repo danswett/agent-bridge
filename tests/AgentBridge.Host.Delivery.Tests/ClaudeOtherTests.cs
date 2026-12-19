@@ -197,8 +197,9 @@ public class ClaudeOtherTests
         Assert.Equal("Red", ClaudeOther.Plan(new([Colour]), Own("Red"), screen!).Plan!.Fields[0].Answer);
     }
     // #8063: a console in an East Asian code page may draw an East Asian Ambiguous character (much of the Latin, Greek and
-    // Cyrillic admitted above, and the dashes and quotes) two cells wide. There, and wherever the code page is not known, only
-    // printable ASCII is admitted, refused before any key; in a Western or UTF-8 console the words are admitted as before.
+    // Cyrillic admitted above, and the dashes and quotes) two cells wide. There only printable ASCII is admitted, the rest
+    // refused before any key; in a Western or UTF-8 console, or one whose code page is not known, the words are admitted as
+    // before (an unknown page is not refused: the read-back still stops a wrong submit there, Eng R7b on the design).
     [Theory]
     [InlineData(932, 2)]
     [InlineData(936, 2)]
@@ -209,8 +210,7 @@ public class ClaudeOtherTests
     public void In_an_East_Asian_code_page_only_printable_ASCII_is_typed_and_the_rest_is_refused_before_any_key(int page, int maxCharSize)
     {
         var read = ClaudeOther.Read(Opened(), Colour).Screen!;
-        ClaudeOtherScreen?[] eastAsian = [read with { CodePage = new(page, maxCharSize) }, read with { CodePage = null }, read];
-        foreach (var screen in eastAsian)
+        var screen = read with { CodePage = new(page, maxCharSize) };
         {
             foreach (var ambiguous in new[] { "café", "Ω", "синий", "it’s", "a – b", "5 €", "°", "×" })
             {
@@ -221,14 +221,14 @@ public class ClaudeOtherTests
             }
             Assert.Equal("navy blue, #2 (dark)", ClaudeOther.Plan(new([Colour]), Own("navy blue, #2 (dark)"), screen!).Plan!.Fields[0].Answer);
         }
-        foreach (var western in new ConsoleCodePage[] { new(437, 1), new(1252, 1), new(65001, 4) })
+        foreach (var western in new ConsoleCodePage?[] { new(437, 1), new(1252, 1), new(65001, 4), null })
         {
             Assert.Null(ClaudeOther.Plan(new([Colour]), Own("café Ω синий it’s – 5 €"), read with { CodePage = western }).Problem);
         }
     }
 
     // The worker's line, after the rows: taken only when it is exactly "codepage <page> <max char size>"; anything else is no
-    // code page, and so East Asian.
+    // code page, and so not known.
     [Theory]
     [InlineData("codepage 437 1", 437, 1)]
     [InlineData("codepage 65001 4", 65001, 4)]

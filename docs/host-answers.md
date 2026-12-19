@@ -795,8 +795,9 @@ order, committed with its own Enter:
   accented letters pass. A console in an East Asian code page may draw some of the admitted
   characters (East Asian Ambiguous) two cells wide, so the screen read also reports the
   console's output code page, read while attached. In 932, 936, 949, 950 or any double-byte
-  code page, or when the code page is not known, only printable ASCII is admitted and
-  anything else is refused before any key (#8063). The Enter that finishes a review screen (next) is never sent for words of your own:
+  code page, only printable ASCII is admitted and anything else is refused before any key
+  (#8063). When the code page is not known (a failed read), the rule above holds alone and
+  the read-back stops an answer drawn wider than typed. The Enter that finishes a review screen (next) is never sent for words of your own:
   this prompt submits directly, so that Enter, bound to no screen, would have nothing of the
   answer to finish; words not recorded in time are unconfirmed.
 * **The review screen.** Claude can end on a screen that needs one more Enter. If nothing
