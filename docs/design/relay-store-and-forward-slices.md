@@ -136,7 +136,9 @@ S8's bounded crash/reoffer proof for [5673](https://github.com/danswett/agent-br
 protects an orphan payload before any refusal can journal a conflicting binding.
 The offered sender, target and normalized body must match its durable record as
 well as the saved payload; an inconsistent offer refuses without recording it.
-The original still queues and types once. This does not complete F1's real
+The original still queues and types once, also across a restart: the restart keeps a
+payload the journal never routed for 7 days ([doorbell-mailbox-delivery](doorbell-mailbox-delivery.md)).
+This does not complete F1's real
 multi-adapter recovery-fence proof or historical potential-handoff nonreplay.
 
 S1's existing `message-result` projection is implemented in `RelayMessages`:
