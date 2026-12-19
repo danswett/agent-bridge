@@ -1685,7 +1685,7 @@ async Task<int> ServeAsync(HostHandover handover)
 // of its own on this desktop, so the host must run here, as the user, unelevated.
 LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, AttachmentStore? attachments, SessionTransfers transfers, DeliveryGate deliveryGate, IRestorePending restore, ILaunchCredentials? credentials, IDiagnosticsJournal journal, string machineName, AgentAuditLog audit, Func<string, bool> hooksNotSetUp, Func<IConsoleInjector, IConsoleInjector> fenced, IInputOwnership owners, HeadlessLauncher headless)
 {
-    foreach (var problem in settings.LaunchProblems) { Log($"config.json: {problem}"); }
+    foreach (var problem in settings.LaunchProblems.Concat(settings.Launch.RetentionWarnings)) { Log($"config.json: {problem}"); }
     IAgentStarter starter = OperatingSystem.IsWindows()
         ? new WindowsAgentStarter(settings.Launch.HiddenConsole, settings.Launch.SessionCaps, Log)
         : new UnsupportedPlatformStarter();

@@ -1629,20 +1629,20 @@ public sealed class LaunchPieceTests : IDisposable
     [InlineData("""{"resumableKeep":-1}""", 0, 14, true)]
     [InlineData("""{"resumableKeep":60.5}""", 0, 14, true)]
     [InlineData("""{"resumableMinAgeDays":0}""", 0, 14, true)]
-    public void Resumable_retention_is_off_unless_set_and_a_bad_value_is_left_out(string json, int keep, double days, bool problem)
+    public void Resumable_retention_is_off_unless_set_and_a_bad_value_is_left_out(string json, int keep, double days, bool warned)
     {
         var (config, problems) = Config(json);
-        Assert.Equal((keep, days, problem, true), (config.ResumableKeep, config.ResumableMinAgeDays, problems.Count > 0, config.Enabled));
+        Assert.Equal((keep, days, warned, 0, true), (config.ResumableKeep, config.ResumableMinAgeDays, config.RetentionWarnings.Count > 0, problems.Count, config.Enabled));
     }
 
     [Theory]
     [InlineData("""{}""", false, false)]
     [InlineData("""{"resumableArchive":true}""", true, false)]
     [InlineData("""{"resumableArchive":"yes"}""", false, true)]
-    public void Resumable_retention_only_counts_until_resumableArchive_is_true(string json, bool archive, bool problem)
+    public void Resumable_retention_only_counts_until_resumableArchive_is_true(string json, bool archive, bool warned)
     {
         var (config, problems) = Config(json);
-        Assert.Equal((archive, problem, true), (config.ResumableArchive, problems.Count > 0, config.Enabled));
+        Assert.Equal((archive, warned, 0, true), (config.ResumableArchive, config.RetentionWarnings.Count > 0, problems.Count, config.Enabled));
     }
 
     [Fact]

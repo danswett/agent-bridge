@@ -359,19 +359,31 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
 
     // ResumableRetention, when launch.resumableKeep turns it on; a dry run, counting only, until launch.resumableArchive. Null,
-    // deciding nothing, while discovery is held: a session missing from it may still be live. Protected: every live session, every
-    // one a launch here started or is starting, and every headless one suspended for a keeper to resume.
+    // deciding nothing, while discovery is held (a session missing from it may still be live) or suspended sessions cannot be read.
+    // Protected: every live session, every one a launch here started or is starting (resumes still waiting their turn included),
+    // and every headless one suspended for a keeper to resume, on any account. Launches and discovery are checked again as each
+    // folder is decided and, under pendingGate, as it moves: a pass is minutes long, and either may change meanwhile.
     public RetentionResult? RetainResumable()
     {
         if (Config.ResumableKeep == 0 || source.Held is not null) { return null; }
-        var kept = new HashSet<string>(source.Snapshot().Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
-        lock (pendingGate) { kept.UnionWith(launchedOn.Keys); kept.UnionWith(pending.Select(p => p.SessionId).Where(id => id.Length > 0)); }
-        if (options.Headless is { } headless) { kept.UnionWith(headless.Suspended().Select(s => s.Session)); }
+        var live = new HashSet<string>(source.Snapshot().Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
+        IReadOnlySet<string> suspended = new HashSet<string>();
+        if (options.Headless is { } headless)
+        {
+            if (headless.SuspendedSessions() is not { } read)
+            {
+                log("resumable retention: suspended sessions could not be read; nothing archived");
+                return null;
+            }
+            suspended = read;
+        }
         var dryRun = !Config.ResumableArchive;
         try
         {
-            var result = new ResumableRetention(new CopilotResumableFolders(options.CopilotHome), options.Time, log)
-                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays), dryRun), kept.Contains);
+            var folders = new GuardedFolders(new CopilotResumableFolders(options.CopilotHome), this);
+            var result = new ResumableRetention(folders, options.Time, log)
+                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays), dryRun),
+                    id => live.Contains(id) || suspended.Contains(id) || RetentionProtects(id));
             if (!dryRun && result.Archived > 0) { resumable.Forget(); }
             return result;
         }
@@ -379,6 +391,43 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             log($"resumable retention: could not list sessions ({e.GetType().Name})");
             return null;
+        }
+    }
+
+    // Resumes between their request and their launch's end, counted per session: ResumableRetention leaves them alone.
+    readonly Dictionary<string, int> resuming = new(StringComparer.OrdinalIgnoreCase);
+
+    internal IDisposable? ResumingHold(string? id)
+    {
+        if (id is null) { return null; }
+        lock (pendingGate) { resuming[id] = resuming.GetValueOrDefault(id) + 1; }
+        return new Release(() => { lock (pendingGate) { if (--resuming[id] == 0) { resuming.Remove(id); } } });
+    }
+
+    sealed class Release(Action release) : IDisposable { public void Dispose() => release(); }
+
+    // Discovery's Held is read outside pendingGate: SessionSource takes its own lock for it.
+    bool RetentionProtects(string id) => source.Held is not null || LaunchHolds(id);
+
+    bool LaunchHolds(string id)
+    {
+        lock (pendingGate)
+        {
+            return launchedOn.ContainsKey(id) || resuming.ContainsKey(id)
+                || string.Equals(creatingConsole?.SessionId, id, StringComparison.OrdinalIgnoreCase)
+                || pending.Any(p => string.Equals(p.SessionId, id, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    // Moves a folder only while no launch here holds it, under the lock a launch takes to claim one.
+    sealed class GuardedFolders(IResumableFolders inner, LaunchService service) : IResumableFolders
+    {
+        public IReadOnlyList<ResumableFolder> List() => inner.List();
+        public bool Restore(string id) => inner.Restore(id);
+        public bool Archive(ResumableFolder seen)
+        {
+            if (service.source.Held is not null) { return false; }
+            lock (service.pendingGate) { return !service.LaunchHolds(seen.Id) && inner.Archive(seen); }
         }
     }
 
@@ -1944,6 +1993,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Pending? preparing = null;
         LaunchedWith launched;
         var queueLeft = new StrongBox<Func<TimeSpan>?>();
+        using var resumingHold = ResumingHold(plan.Resume?.Id);
         var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, dispatch, ct, queueLeft);
         // queue-full, queue-timeout or refused while waiting: a proven no-start, which settles a role launch's reservation (FleetRoleLaunchAdapter).
         if (early is not null) { RequestNotStarted?.Invoke(key); return early; }

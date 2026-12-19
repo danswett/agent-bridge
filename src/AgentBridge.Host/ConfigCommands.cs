@@ -117,7 +117,7 @@ public static class ConfigCommands
         output.WriteLine(File.Exists(path) ? File.ReadAllText(path) : "(no file: every setting is its default, and no workspace is approved)");
         var (settings, problem) = HostSettings.Load(Path.GetDirectoryName(path)!);
         if (problem is not null) { output.WriteLine(problem); }
-        foreach (var p in settings.SectionProblems) { output.WriteLine(p); }
+        foreach (var p in settings.SectionProblems.Concat(settings.Launch.RetentionWarnings)) { output.WriteLine(p); }
         output.WriteLine(settings.LoadStatus);
         return 0;
     }
