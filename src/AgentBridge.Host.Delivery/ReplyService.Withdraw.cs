@@ -58,11 +58,13 @@ public sealed partial class ReplyService
             if (!unchanged()) { return TranscriptAdvanced; }
             var pinned = box.ForHandoff(agent, rows, requireIdle);
             if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor))) { return "composer-unverified"; }
-            var plan = new KeyPlan([new KeySend("\u0005\u0015", false, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = fence, Final = fence };
+            // #8624: the press is refused, like the fence, once the transcript moves while the worker attaches.
+            Func<string?> held = () => fence() ?? (unchanged() ? null : TranscriptAdvanced);
+            var plan = new KeyPlan([new KeySend("\u0005\u0015", false, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = held, Final = held };
             InjectionResult result;
             try { result = await ResumeKeysAsync(pid, plan); }
             catch (Exception e) { log($"the injector failed taking back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
-            if (result.Status != InjectionStatus.Typed) { return "composer-unverified"; }
+            if (result.Status != InjectionStatus.Typed) { return unchanged() ? "composer-unverified" : TranscriptAdvanced; }
             pressed = true;
             await Task.Delay(options.PollInterval, options.Time);
         }
