@@ -44,7 +44,7 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             || data.TryGetProperty("epoch", out e) && e.ValueKind is not JsonValueKind.Null
                 && (e.ValueKind != JsonValueKind.String || !Guid.TryParseExact(e.GetString(), "D", out epoch) || epoch == Guid.Empty))
         {
-            return Refused("bad-argument", "keeper.turn takes only a request, a turn and its start (both null or absent between turns), held and urgent counts and a runtime epoch");
+            return Refused("bad-argument", "keeper.turn needs a request, a turn and its start (both null or absent between turns), held and urgent counts, and an optional runtime epoch");
         }
         if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
         { return Refused("not-registered", "no keeper is registered for that request on this connection"); }
