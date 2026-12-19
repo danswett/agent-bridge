@@ -32,8 +32,10 @@ public sealed class ConversationResponseTests
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (root is not null && !File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent; }
         Assert.NotNull(root);
-        var method = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.Conversation.cs")))
-            .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "ShowResponse");
+        var conversation = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.Conversation.cs")))
+            .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().ToList();
+        var method = conversation.Single(m => m.Identifier.ValueText == "ShowResponse");
+        var readReplies = conversation.Single(m => m.Identifier.ValueText == "ReadReplies");
         var correction = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "SessionView.Recovery.cs")))
             .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "CorrectAfterLayout");
         var preserve = run == "QueuedUpdate"
@@ -57,7 +59,8 @@ public sealed class ConversationResponseTests
             public sealed class Block : FrameworkElement { }
             public sealed class TurnData { public string? ResponseTurn, Turn; }
             public sealed class SessionData { public TurnData Activity = new(); }
-            public sealed class CardData { public bool HasVoice => true; public string Response = "First response."; public SessionData Session = new(); }
+            public sealed class CardData { public bool HasVoice => true; public string Response = "First response."; public SessionData Session = new();
+                public IReadOnlyList<(string Text, DateTimeOffset? At)> Replies => [(Response, null)]; }
             public sealed class Queue {
                 readonly Queue<Action> pending = new();
                 public bool TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority priority, Action action) { pending.Enqueue(action); return true; }
@@ -72,6 +75,7 @@ public sealed class ConversationResponseTests
             public sealed class Probe {
                 ConversationItems blocks = [];
                 readonly MarkdownModel.Growing reply = new();
+                readonly Dictionary<string, IReadOnlyList<MdBlock>> earlier = [];
                 CardData? blocksOf;
                 string? blocksFrom;
                 string? replyTurn;
@@ -116,6 +120,7 @@ public sealed class ConversationResponseTests
                 }
                 int kept;
                 {{preserve}}
+                {{readReplies}}
                 {{method}}
                 {{correction}}
                 public static void WidthPending() {

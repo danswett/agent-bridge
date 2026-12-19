@@ -61,6 +61,8 @@ public static class ConversationKeyboard
         MdQuote q => q.Blocks.Any(Focusable),
         MdList l => l.Items.Any(item => item.Any(Focusable)),
         MdTable => true,
+        // Its time is a button (ui.md 6.4 Time on messages 3).
+        MdReplyEnd => true,
         _ => false,
     };
 

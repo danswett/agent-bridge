@@ -58,16 +58,35 @@ public sealed partial class SessionView
 
     // The reply as it streams: each update reads only what it added past the blocks already closed.
     readonly MarkdownModel.Growing reply = new();
+    // The turn's earlier replies as read, which no longer grow (#4581).
+    readonly Dictionary<string, IReadOnlyList<MdBlock>> earlier = [];
+
+    // The turn's replies as one list of blocks, each earlier reply ended by its time (#4581): only the last still grows.
+    IReadOnlyList<MdBlock> ReadReplies(IReadOnlyList<(string Text, DateTimeOffset? At)> replies)
+    {
+        if (replies.Count == 1) { earlier.Clear(); return reply.Read(replies[0].Text); }
+        var was = new Dictionary<string, IReadOnlyList<MdBlock>>(earlier);
+        earlier.Clear();
+        var read = new List<IReadOnlyList<MdBlock>>(replies.Count);
+        foreach (var (text, _) in replies.Take(replies.Count - 1))
+        {
+            if (!earlier.TryGetValue(text, out var blocks)) { earlier[text] = blocks = was.TryGetValue(text, out var e) ? e : MarkdownModel.Parse(text); }
+            read.Add(blocks);
+        }
+        read.Add(reply.Read(replies[^1].Text));
+        return ConversationBlocks.Replies(read, [.. replies.Select(r => r.At)], MessageClock.Local);
+    }
 
     void ShowResponse(bool reset)
     {
         var card = Card;
-        var from = card is { HasVoice: true } ? card.Response : null;
+        var replies = card is { HasVoice: true } ? card.Replies : null;
+        var from = replies is null ? null : $"{replies.Count}\n{card!.Response}";
         if (!reset && card == blocksOf && from == blocksFrom) { return; }
         var sameCard = card == blocksOf;
         blocksOf = card;
         blocksFrom = from;
-        IReadOnlyList<MdBlock> next = from is null ? [] : reply.Read(from);
+        IReadOnlyList<MdBlock> next = replies is null ? [] : ReadReplies(replies);
         var atEnd = !reset && HistoryAtEnd();
         var offset = ConversationScroll?.VerticalOffset ?? 0;
         var reading = reset || atEnd ? null : ReadingHistory();
