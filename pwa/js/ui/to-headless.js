@@ -36,33 +36,72 @@ export function confirmHeadless(machineName, signal) {
   });
 }
 
+// A conversion outlives its card: ending the console can drop the session from discovery, disposing the card before the machine
+// answers. Its pending state and last outcome are kept per machine and session (key), and shown by whichever card holds that key now.
+const MAX_KEPT = 50;
+const outcomes = new Map(); // key -> { text, tone }
+const converting = new Set(); // keys with a conversion awaiting the machine
+const shown = new Map(); // key -> the live ToHeadless showing it
+
 export class ToHeadless {
   #pending = false;
   #offered = false;
   #held = null;
+  #key = null;
   #gone = new AbortController();
-  // convert(): the machine's ToHeadlessResult. confirm(signal): whether the person said yes.
-  constructor({ convert, confirm, machineName }) {
+  // convert(): the machine's ToHeadlessResult. confirm(signal): whether the person said yes. key(): the machine and session, or null.
+  constructor({ convert, confirm, machineName, key = () => null }) {
     this.convert = convert;
     this.confirm = confirm;
+    this.key = key;
     this.machineName = machineName ?? 'the machine';
     this.button = h('button', { type: 'button', class: 'button secondary', onclick: () => this.press() }, 'Convert to headless');
     this.status = h('p', { class: 'answer-status', role: 'status', 'aria-live': 'polite' });
     this.element = h('div', { hidden: true }, this.button, this.status);
   }
   update({ offered, held }) {
+    this.#bind();
     this.#offered = !!offered;
     this.#held = holdOf(held);
     this.element.hidden = !offered;
     this.#draw();
   }
-  get pressable() { return this.#offered && !this.#gone.signal.aborted && !this.#pending && !this.#held?.text && !this.#held?.updating && !this.#held?.offline; }
-  destroy() { this.#gone.abort(); this.#draw(); }
+  get pressable() {
+    return this.#offered && !this.#gone.signal.aborted && !this.#pending && !(this.#key !== null && converting.has(this.#key))
+      && !this.#held?.text && !this.#held?.updating && !this.#held?.offline;
+  }
+  destroy() {
+    this.#gone.abort();
+    if (this.#key !== null && shown.get(this.#key) === this) { shown.delete(this.#key); }
+    this.#draw();
+  }
+  #bind() {
+    const key = this.key() ?? null;
+    if (key === null || key === this.#key || this.#gone.signal.aborted) { return; }
+    if (this.#key !== null && shown.get(this.#key) === this) { shown.delete(this.#key); }
+    this.#key = key;
+    shown.set(key, this);
+    const kept = outcomes.get(key);
+    if (kept) { this.#show(kept.text, kept.tone); }
+  }
   #draw() { this.button.disabled = !this.pressable; }
-  #say(text, tone) { this.status.dataset.tone = tone; this.status.textContent = text; }
+  #show(text, tone) { this.status.dataset.tone = tone; this.status.textContent = text; }
+  #say(text, tone) {
+    const key = this.#key;
+    if (key === null) { this.#show(text, tone); return; }
+    outcomes.delete(key);
+    outcomes.set(key, { text, tone });
+    if (outcomes.size > MAX_KEPT) { outcomes.delete(outcomes.keys().next().value); }
+    const view = shown.get(key);
+    (view ?? this).#show(text, tone);
+    if (view && view !== this) { view.#draw(); }
+  }
   async press() {
+    this.#bind();
     if (!this.pressable) { return; }
+    const key = this.#key;
     this.#pending = true;
+    if (key !== null) { converting.add(key); }
     this.#draw();
     try {
       if (!await this.confirm(this.#gone.signal) || this.#gone.signal.aborted) { this.#say('Not converted.', 'ok'); return; }
@@ -75,6 +114,10 @@ export class ToHeadless {
       const why = error?.reason ?? error?.message ?? 'the connection failed';
       const lost = error?.fromHost === false; // no answer came back, so the console may have gone
       this.#say(lost ? `Not confirmed: ${why}; look at the session on ${this.machineName}.` : `Not converted: ${why}.`, lost ? 'warn' : 'bad');
-    } finally { this.#pending = false; this.#draw(); }
+    } finally {
+      this.#pending = false;
+      if (key !== null) { converting.delete(key); shown.get(key)?.#draw(); }
+      this.#draw();
+    }
   }
 }
