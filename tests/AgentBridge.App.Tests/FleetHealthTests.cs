@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.App.Core.FleetView;
 using AgentBridge.Local;
@@ -46,6 +47,44 @@ public sealed class FleetHealthTests
         // The record's own age past its own limit is stale, as the host would call it next.
         Assert.Equal("Last measured 20s ago", Lines(Load(age: 20_000)).Note);
         Assert.Equal(new(null, "Can't be measured on this machine", false), Lines(Load(MachineLoadState.Unavailable)));
+        // An age the wire allows (2^53 ms) reaching back before year 1 has no wording: unknown, not a throw.
+        Assert.Equal(new("CPU 38% · 9.1 GB free of 32 GB", "Not measured recently", true), Lines(Load(age: 9_007_199_254_740_991)));
+    }
+
+    [Fact]
+    public void The_figures_are_in_the_culture_asked_for_not_the_threads()
+    {
+        var was = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
+            Assert.Equal("CPU 38% · 9.1 GB free of 32 GB", Lines(Load()).Figures);
+            Assert.Equal("CPU 38% · 9,1 GB free of 32 GB", FleetHealth.Lines(Load(), Now, TimeZoneInfo.Utc).Figures);
+        }
+        finally { CultureInfo.CurrentCulture = was; }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_gap_on_the_connection_drops_the_held_figures_and_asks_for_the_record_again()
+    {
+        var asked = 0;
+        await using var other = new FakeHost { Instance = "run-1" };
+        other.Capabilities.Add(Capabilities.SessionsPatch);
+        other.Capabilities.Add(Capabilities.Load);
+        other.Sessions.Add(Make.Session("a"));
+        other.On(FleetLoadWatch.Subscribe, _ => Interlocked.Increment(ref asked) == 1 ? DemoHost.DemoLoad() : DemoHost.DemoLoad() with { Cpu = new(50, 16) });
+        other.Start();
+        await using var host = other.Connect();
+        await Wait.UntilAsync(() => host.Sessions.Complete, "the snapshot");
+        var watch = new FleetLoadWatch(host);
+        await Wait.UntilAsync(() => watch.Load?.Cpu?.Percent == 38, "the subscribe's record");
+
+        // A patch on a base the app does not hold: a gap, as a dropped load.update would be.
+        await other.SendAsync(Events.SessionPatch, new SessionPatch { Id = "a", Base = 9999, Set = JsonSerializer.SerializeToElement(new { status = "working" }) });
+        await Wait.UntilAsync(() => watch.Load?.Cpu?.Percent == 50, "the record asked for again");
+        Assert.Equal(2, Volatile.Read(ref asked));
+        watch.Dispose();
     }
 
     [Fact]
