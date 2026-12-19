@@ -28,10 +28,11 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     // registered on. Opening, ending and a change in what is held behind the turn are said in the host's log.
     public object Report(IProtocolChannel channel, JsonElement data, DateTimeOffset now)
     {
-        // A null turn and since may be written or left out (the writer may omit nulls); nothing else is taken.
+        // A null turn and since may be written or left out (the writer may omit nulls); nothing else is taken. Other fields, which a newer keeper
+        // may add, are ignored, not refused (#8600), so this host still takes a newer keeper's turn.
         JsonElement t = default, s = default, e = default;
         Guid epoch = default;
-        if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => p.Name is not ("request" or "turn" or "since" or "held" or "urgent" or "epoch"))
+        if (data.ValueKind != JsonValueKind.Object
             || !data.TryGetProperty("request", out var r) || r.ValueKind != JsonValueKind.String || !Guid.TryParseExact(r.GetString(), "D", out var request)
             || data.TryGetProperty("turn", out t) && t.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)
             || data.TryGetProperty("since", out s) && s.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)
