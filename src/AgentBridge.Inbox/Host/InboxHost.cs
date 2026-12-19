@@ -234,7 +234,7 @@ public sealed class InboxHost : IDisposable
         catch (Exception error) when (error is not OutOfMemoryException) { return false; }
         var next = q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
             : q.ProvenNoEffect && r.State is Queued or CancelRequested ? q.Reason == Resent ? Again(id, r) : new Receipt(r.State)
-            : q is { Outcome: Outcome.Unknown, Reason: Unconfirmed } && r.Reason == PossibleEffect ? r with { Reason = Unconfirmed } : null;
+            : q is { Outcome: Outcome.Unknown, Reason: Unconfirmed } && r is { Reconciling: true } && r.Reason != Unconfirmed ? r with { Reason = Unconfirmed } : null;
         if (next is not null) { store.Transition(id, revision, next, q.ProvenNoEffect); }
         return true;
     }
