@@ -25,6 +25,8 @@ public sealed class RoleSeatLaunchHook
 
     // The relay refuses a claim "not-allowed" until this host's published registry carries the session, so that is retried.
     public static readonly TimeSpan RetryEvery = TimeSpan.FromSeconds(5);
+    // The longest wait between retries of a claim that has not settled after Attempts (SettleAsync).
+    public static readonly TimeSpan SettleMax = TimeSpan.FromMinutes(5);
     const int Attempts = 12;
     readonly Func<TimeSpan, Task> delay;
     // How often a seated session's exact process (pid and start time) is checked for its end.
@@ -106,12 +108,12 @@ public sealed class RoleSeatLaunchHook
                 var exited = processEnded(process);
                 log($"role seat: role={r.Role} session={Who(r.Session)} restored after restart ({(exited ? "process ended" : "running")})");
                 await (exited ? EndWhenExitedAsync(r.Role, r.Session, r.Activation, Who(r.Session), process)
-                    : ClaimAsync(r.Role, r.Class, r.Session, r.Activation, process));
+                    : ClaimAsync(r.Role, r.Class, r.Session, r.Activation, process, restored: true));
             }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"role seat: role={r.Role} session={Who(r.Session)} not restored ({e.GetType().Name})"); }
         }));
 
-    async Task ClaimAsync(string role, string kind, string session, string activation, SessionProcess? bound)
+    async Task ClaimAsync(string role, string kind, string session, string activation, SessionProcess? bound, bool restored = false)
     {
         var who = Who(session);
         // An unavailable or unknown claim (a lost reply, or a commit the store could not confirm) may have committed: it is retried
@@ -125,9 +127,9 @@ public sealed class RoleSeatLaunchHook
         }
         static bool Retried(string? e) => e is "not-allowed" or "unavailable" or "unknown" || e?.StartsWith("unavailable:", StringComparison.Ordinal) == true;
         // Recorded before the first attempt: a claim the relay commits whose reply is lost, with the host stopping mid-retry, is still
-        // restored and its exit watched. Epoch 0 until the claim's own epoch is known.
+        // restored and its exit watched. Epoch 0 until the claim's own epoch is known. A restored record is already there as it was.
         void Record(int at) { if (records is not null && device is not null && bound is { StartedAt: { } started }) { records.Put(new(role, kind, session, activation, device, at, bound.Id, started)); } }
-        Record(0);
+        if (!restored) { Record(0); }
         var (error, epoch) = await Attempt();
         for (var attempt = 1; Retried(error) && attempt < Attempts; attempt++)
         {
@@ -136,10 +138,35 @@ public sealed class RoleSeatLaunchHook
         }
         log(error is null ? $"role seat: role={role} session={who} claimed epoch={epoch}"
             : $"role seat: role={role} session={who} not claimed ({error}); the session runs unseated");
+        // #8634: a claim still uncertain (the relay down at startup), or a restored seat refused only until the restarted host publishes
+        // the session, keeps its record and is retried with backoff while its exact process runs; then its exit is watched as before.
+        var settling = error is not null && (uncertain || restored && error == "not-allowed");
         // Refused for good: this binding is not held (or no longer), so nothing is restored or ended for it.
-        if (error is not null && !uncertain) { records?.Remove(role, session, activation); return; }
+        if (error is not null && !settling) { records?.Remove(role, session, activation); return; }
+        if (settling) { (error, epoch) = await SettleAsync(Attempt, Retried, error, role, who, bound); }
         if (error is null) { Record(epoch); }
         await EndWhenExitedAsync(role, session, activation, who, bound);
+    }
+
+    // Retried with backoff (RetryEvery doubled, at most SettleMax) until the claim settles, it is refused for good, or the exact
+    // process ends; never once that process has ended, so a late claim cannot outlive its session's end.
+    async Task<(string? Error, int Epoch)> SettleAsync(Func<Task<(string? Error, int Epoch)>> attempt, Func<string?, bool> retried, string? error,
+        string role, string who, SessionProcess? bound)
+    {
+        var epoch = 0;
+        if (processEnded is null || bound is not { StartedAt: not null } process) { return (error, epoch); }
+        try
+        {
+            for (var wait = RetryEvery * 2; retried(error) && !processEnded(process); wait = wait * 2 < SettleMax ? wait * 2 : SettleMax)
+            {
+                await delay(wait);
+                if (processEnded(process)) { break; }
+                (error, epoch) = await attempt();
+                if (error is null) { log($"role seat: role={role} session={who} claimed epoch={epoch} (settled late)"); }
+            }
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"role seat: role={role} session={who} claim retry stopped ({e.GetType().Name})"); }
+        return (error, epoch);
     }
 
     async Task EndWhenExitedAsync(string role, string session, string activation, string who, SessionProcess? process)

@@ -23,20 +23,25 @@ public sealed class RoleSeatRecords(string folder, Action<string> log)
     public void Put(RoleSeatRecord record) => Change(list =>
     {
         list.RemoveAll(r => Same(r, record.Role, record.Session, record.Activation));
-        if (list.Count >= Max) { list.RemoveAt(0); }   // the oldest
+        if (list.Count >= Max)
+        {
+            log($"role seat: {FileName} full ({Max}); the oldest record (role={list[0].Role}) is dropped and will not be restored");
+            list.RemoveAt(0);
+        }
         list.Add(record);
+        return true;
     });
 
-    public void Remove(string role, string session, string activation) => Change(list => list.RemoveAll(r => Same(r, role, session, activation)));
+    public void Remove(string role, string session, string activation) => Change(list => list.RemoveAll(r => Same(r, role, session, activation)) > 0);
 
     static bool Same(RoleSeatRecord r, string role, string session, string activation) => r.Role == role && r.Session == session && r.Activation == activation;
 
-    void Change(Action<List<RoleSeatRecord>> change)
+    // change answers whether it changed the list; an unchanged list is not written.
+    void Change(Func<List<RoleSeatRecord>, bool> change)
     {
         lock (gate)
         {
-            if (Load() is not { } list) { return; }
-            change(list);
+            if (Load() is not { } list || !change(list)) { return; }
             try
             {
                 Directory.CreateDirectory(folder);

@@ -236,6 +236,78 @@ public sealed class RoleSeatLaunchHookTests
         }
         finally { Directory.Delete(folder, recursive: true); }
     }
+
+    // #8634: a restored seat the relay refuses not-allowed (the restarted host has not published the session yet), or whose claim stays
+    // unavailable (the relay down at startup), keeps its record and is retried with backoff while its exact process runs, then its exit
+    // ends it as before; retries stop once that process ends, and the end is still sent.
+    [Theory]
+    [InlineData("not-allowed", 14)]
+    [InlineData("unavailable", 14)]
+    [InlineData("not-allowed", 99)]
+    public async Task A_restored_seat_not_yet_claimable_is_retried_with_backoff_while_its_process_runs(string refusal, int refusals)
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
+            const string Activation = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+            new RoleSeatRecords(folder, _ => { }).Put(new("engineering", "engineering", Session, Activation, "dev-a", 3, 4242, bound.StartedAt!.Value));
+            var seats = new Seats();
+            var (settled, answered) = (false, 0);
+            seats.Answer = () =>
+            {
+                if (++answered <= refusals) { return (refusal, 0); }
+                settled = true;
+                return (null, 4);
+            };
+            var (ended, waits, log) = (new List<string>(), new List<TimeSpan>(), new List<string>());
+            var hook = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, l => { lock (log) { log.Add(l); } },
+                wait => { lock (waits) { waits.Add(wait); } return Task.CompletedTask; },
+                end: (_, _, activation, _) => { lock (ended) { ended.Add(activation); } return Task.FromResult<string?>(null); },
+                processOf: _ => null,
+                // Runs until claimed; never claimed, it ends after the 15th claim.
+                processEnded: p => p != bound || settled || seats.Claims.Count >= 15,
+                records: new RoleSeatRecords(folder, l => { lock (log) { log.Add(l); } }), device: "dev-a");
+
+            await hook.RestoreAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+            Assert.Equal(15, seats.Claims.Count);
+            Assert.All(seats.Claims, c => Assert.Equal(Activation, c.Activation));
+            Assert.Equal([Activation], ended);
+            Assert.Empty(new RoleSeatRecords(folder, _ => { }).All());
+            lock (waits)
+            {
+                TimeSpan[] expected = [.. Enumerable.Repeat(RoleSeatLaunchHook.RetryEvery, 11), RoleSeatLaunchHook.RetryEvery * 2, RoleSeatLaunchHook.RetryEvery * 4, RoleSeatLaunchHook.RetryEvery * 8];
+                Assert.Equal(expected, waits);
+            }
+            lock (log) { Assert.Contains(log, l => l.Contains(refusals == 14 ? "claimed epoch=4 (settled late)" : "seat ended (confirmed)", StringComparison.Ordinal)); }
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    // #8634: removing a record that is not there leaves the file untouched, and a full file logs the oldest record it drops.
+    [Fact]
+    public void Records_skip_a_write_that_changes_nothing_and_log_a_dropped_record()
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var log = new List<string>();
+            var records = new RoleSeatRecords(folder, log.Add);
+            RoleSeatRecord Row(int i) => new($"role-{i}", "lead", Session, Guid.NewGuid().ToString("D"), "dev-a", 1, 4242, DateTimeOffset.UnixEpoch.AddDays(1));
+            records.Put(Row(0));
+            var file = Path.Combine(folder, RoleSeatRecords.FileName);
+            var old = DateTime.UtcNow.AddDays(-1);
+            File.SetLastWriteTimeUtc(file, old);
+            records.Remove("role-0", Session, Guid.NewGuid().ToString("D"));
+            Assert.Equal(old, File.GetLastWriteTimeUtc(file));
+
+            for (var i = 1; i <= 64; i++) { records.Put(Row(i)); }
+            Assert.Equal(64, records.All().Count);
+            Assert.Single(log, l => l.Contains("oldest record (role=role-0) is dropped", StringComparison.Ordinal));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
     // The wire: seatRole is a role name and needs its catalog kind (displayRole); absent, the input binds exactly as before.
     [Theory]
     [InlineData(null, null, true)]
