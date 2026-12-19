@@ -656,6 +656,10 @@ public class AttentionTests
 
         Assert.Equal(Fixture.T0.AddSeconds(Now), w.Source.GetForStop(Id)!.UpdatedAt);
         Assert.Equal((Fixture.T0.AddSeconds(Now + 300), false), w.Source.Heard(Id));
+        // Only hidden events for over DeafAfter (7 min): still heard within it.
+        await Read(w, TimeSpan.FromMinutes(4), Copilot.Event("model.model_call_started", new { kind = "model_call_started" }, Now + 540));
+        Assert.Equal(Fixture.T0.AddSeconds(Now), w.Source.GetForStop(Id)!.UpdatedAt);
+        Assert.Equal((Fixture.T0.AddSeconds(Now + 540), false), w.Source.Heard(Id));
         Assert.Null(w.Source.Heard("66666666-6666-4666-8666-666666666666"));
     }
 
