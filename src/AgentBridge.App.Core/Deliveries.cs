@@ -183,14 +183,16 @@ public sealed class Deliveries
     // no answer changes nothing.
     public static readonly TimeSpan QueuedRecheckFor = TimeSpan.FromHours(1);
 
-    public async Task<bool> RecheckAsync(string key, string op, Func<string, object> data)
+    // inbox: an entry an inbox queued is asked after too. A reply's is final (typed once taken); an answer's is not, and its host
+    // returns the retained outcome for the same request (#8467).
+    public async Task<bool> RecheckAsync(string key, string op, Func<string, object> data, bool inbox = false)
     {
         Delivery? entry;
         lock (gate)
         {
             entry = entries.GetValueOrDefault(key);
             if (entry is not { State: DeliveryState.Done, Outcome: "queued", SentTo: not null, FirstSentAt: { } f }
-                || entry.Reason?.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) == true
+                || (!inbox && entry.Reason?.StartsWith(ReplyResult.InboxQueued, StringComparison.Ordinal) == true)
                 || Hold?.Invoke(op) is not null
                 || time.GetElapsedTime(f) >= QueuedRecheckFor || !rechecking.Add(key)) { return false; }
         }

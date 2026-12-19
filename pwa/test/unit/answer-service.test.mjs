@@ -473,3 +473,36 @@ test('an answer is on its way while it is sent and while a resend waits, and not
   assert.equal(service.get('h1', 's1', 'q2').state, 'waiting');
   assert.equal(service.busy, false);
 });
+// #8467: a headless session's inbox queues an answer, and its host sends no word when the session takes it. Each move of the
+// session (its status, or its question) asks again with the same request, which the host answers from the outcome it kept and
+// never types twice, until it is delivered; for an hour from the first send, as a queued reply is (#8066).
+test('an answer an inbox queued is asked after when its session moves, until it is delivered, and only within the hour', async () => {
+  let now = 1_000_000;
+  const { conn, service, submit } = setup({ now: () => now });
+  submit();
+  conn.client.last().resolve({ outcome: 'queued', reason: 'inbox:queued' });
+  await flush();
+  const seen = (status, question = 'q1') => service.sessionSeen('h1', { id: 's1', status, question: question && { id: question } });
+  seen('waiting');
+  assert.equal(conn.client.calls.length, 2, 'its first update since asks');
+  assert.equal(conn.client.last().data.request, 'r1', 'with the same request');
+  conn.client.last().resolve({ outcome: 'queued', reason: 'inbox:queued' });
+  await flush();
+  seen('waiting');
+  assert.equal(conn.client.calls.length, 2, 'an update that moved nothing asks nothing');
+  seen('working', null);
+  assert.equal(conn.client.calls.length, 3);
+  conn.client.last().resolve({ outcome: 'delivered', reason: null });
+  await flush();
+  assert.equal(service.get('h1', 's1', 'q1').outcome, 'delivered');
+  seen('idle', null);
+  assert.equal(conn.client.calls.length, 3, 'once delivered nothing more is asked');
+
+  const late = setup({ now: () => now });
+  late.submit();
+  late.conn.client.last().resolve({ outcome: 'queued', reason: 'inbox:provider-admitted' });
+  await flush();
+  now += 60 * 60 * 1000 + 1;
+  late.service.sessionSeen('h1', { id: 's1', status: 'working' });
+  assert.equal(late.conn.client.calls.length, 1, 'after the hour it is not asked after');
+});

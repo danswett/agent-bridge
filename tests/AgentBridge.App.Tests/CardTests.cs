@@ -457,6 +457,66 @@ public sealed class CardTests : IAsyncLifetime
         card.Detach();
     }
 
+    // #8467: a headless session's inbox queues an answer (inbox:queued, inbox:provider-admitted): plain words in progress tone, never
+    // "Sent, but not confirmed" with the raw reason.
+    [Theory, InlineData("inbox:queued"), InlineData("inbox:provider-admitted")]
+    public async Task An_answer_queued_in_a_headless_sessions_inbox_says_so_in_plain_words(string reason)
+    {
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Queued, reason));
+        var q = Question(Make.Choice());
+
+        q.Choose(q.Fields[0].Options.Single(o => o.Value == "sqlite"));
+
+        await Wait.UntilAsync(() => q.StatusText.Length > 0 && !q.StatusText.StartsWith("Your answer", StringComparison.Ordinal), "queued");
+        Assert.Equal(QuestionViewModel.QueuedText, q.StatusText);
+        Assert.Equal(Tone.Progress, q.StatusTone);
+        Assert.DoesNotContain("inbox:", q.StatusText, StringComparison.Ordinal);
+        Assert.False(q.CanAnswer);
+        q.Detach();
+    }
+
+    // #8467: the host never says when a queued answer is taken, so each move of the session asks again (the same request: the host
+    // returns its retained outcome and types nothing), until it is delivered; then nothing more is asked.
+    [Fact]
+    public async Task An_inbox_queued_answer_is_asked_after_when_the_session_moves_until_it_is_delivered()
+    {
+        var calls = 0;
+        host.On(Ops.SessionAnswer, _ => ++calls <= 2 ? new AnswerResult(AnswerOutcome.Queued, "inbox:queued") : new AnswerResult(AnswerOutcome.Delivered));
+        var asked = Make.Choice();
+        var waiting = Make.Session(question: asked) with { Status = SessionStatus.Waiting };
+        var card = new SessionCardViewModel(waiting, Context());
+        try
+        {
+            card.Question!.Choose(card.Question.Fields[0].Options.Single(o => o.Value == "sqlite"));
+            await Wait.UntilAsync(() => card.Question?.StatusText == QuestionViewModel.QueuedText, "queued");
+
+            // Unchanged, nothing is asked.
+            card.Update(waiting);
+            await Task.Delay(50);
+            Assert.Single(host.Sent(Ops.SessionAnswer));
+
+            // The session moves on (its form closed): asked again, still queued.
+            var working = Make.Session() with { Status = SessionStatus.Working };
+            card.Update(working);
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 2, "the first re-ask");
+            await Task.Delay(50);
+            Assert.Equal(QuestionViewModel.QueuedText, card.ReceiptText.Replace("Your answer: ", "", StringComparison.Ordinal));
+
+            card.Update(working with { Status = SessionStatus.Idle });
+            await Wait.UntilAsync(() => card.ReceiptText == "You answered · \u2068sqlite\u2069", "delivered");
+
+            var sent = host.Sent(Ops.SessionAnswer).Select(d => d.Deserialize<AnswerRequest>(ProtocolJson.Options)!).ToList();
+            Assert.Equal(3, sent.Count);
+            Assert.Single(sent.Select(s => s.Request).Distinct());
+
+            // Once delivered, nothing more is asked.
+            card.Update(working);
+            await Task.Delay(50);
+            Assert.Equal(3, host.Sent(Ops.SessionAnswer).Count);
+        }
+        finally { card.Detach(); }
+    }
+
     [Fact]
     public async Task Other_text_is_sent_as_other_and_a_refusal_lets_the_person_answer_again()
     {

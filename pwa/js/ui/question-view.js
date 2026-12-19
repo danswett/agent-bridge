@@ -224,6 +224,8 @@ const OUTCOME_TEXT = {
   stale: () => 'Already answered or gone: the session is no longer asking this.',
   busy: () => 'Another answer to this session is being delivered. Try again in a moment.',
   refused: () => 'The machine refused this answer.',
+  // A headless session's inbox holds it until the session takes it (#8467): on its way, not in doubt. The service asks after it.
+  queued: () => 'Queued: the session takes your answer at its next step.',
 };
 
 // What the host says of a stale answer for a form it left part answered and cancelled (code
@@ -299,7 +301,7 @@ export function describeAnswer(entry, machineName, { question = null, stalled = 
       // How far the host knows it got (#467): typed into the prompt, or recorded differently.
       if (outcome === 'unconfirmed' && UNCONFIRMED_STAGE_TEXT[entry.detail?.stage]) { text = UNCONFIRMED_STAGE_TEXT[entry.detail.stage](); }
       if (outcome === 'unconfirmed' && entry.reason) { text += ` (${entry.reason})`; }
-      return { key: outcome, text, more: null, tone: outcome === 'refused' ? 'bad' : 'warn', line: true, speech: `Answer: ${text}` };
+      return { key: outcome, text, more: null, tone: outcome === 'refused' ? 'bad' : outcome === 'queued' ? 'progress' : 'warn', line: true, speech: `Answer: ${text}` };
     }
   }
 }

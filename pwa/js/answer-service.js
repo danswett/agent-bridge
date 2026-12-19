@@ -44,6 +44,9 @@ import { finished, marked, tapped } from './timing.js';
 const NO_OUTCOME = 'no outcome came back from the machine in time';
 const MAX_BUSY_RESENDS = 5;
 const STAGE_ORDER = { received: 1, typed: 2, queued: 2 };
+// How long a queued answer is asked after as its session moves (#8467), as a queued reply is (reply-service.js, #8066).
+export const QUEUED_ANSWER_RECHECK_MS = 60 * 60 * 1000;
+const inboxQueued = (e) => e?.state === 'done' && e.outcome === 'queued' && String(e.reason ?? '').startsWith('inbox:');
 
 // Marks 'sent' for a request once the transport has taken it (HostClient's onSent): not as the call
 // returns, which counted a send the transport then refused, and the time it queued as the host's.
@@ -55,6 +58,7 @@ export class AnswerService {
   #entries = new Map();
   #listeners = new Map();
   #any = new Set();
+  #moved = new Map();
 
   // send(client, data, entry, progress, stage): the op, which may call progress(anything) as it
   // goes, and passes stage to the client as its onProgress for the host's progress frames. It
@@ -209,10 +213,33 @@ export class AnswerService {
     return true;
   }
 
+  // A listed session changed (#8467). An answer a headless session's inbox queued (its host sends no word when the session takes
+  // it) is asked about again at the session's first update since, then whenever its status or question moved: the same request,
+  // which the host answers from the outcome it kept and never types twice. For an hour from the first send; queued again, busy,
+  // an error or no answer change nothing. Only an inbox's queued: a reply's or a launch's queued is final. ReplyService has its own.
+  sessionSeen(hostId, session) {
+    if (!session?.id) { return; }
+    const sign = JSON.stringify([session.status ?? null, session.question?.id ?? null]);
+    for (const entry of [...this.#entries.values()]) {
+      if (entry.hostId !== hostId || entry.sessionId !== session.id) { continue; }
+      if (!inboxQueued(entry)) { this.#moved.delete(entry.key); continue; }
+      const was = this.#moved.get(entry.key);
+      this.#moved.set(entry.key, sign);
+      if (was === sign) { continue; }
+      void this.askAgain(hostId, session.id, entry.questionId, {
+        withinMs: QUEUED_ANSWER_RECHECK_MS,
+        holds: inboxQueued,
+        takes: (r) => !!r?.outcome && r.outcome !== 'queued' && r.outcome !== 'busy',
+        ask: (client, data) => client.answer(data),
+      });
+    }
+  }
+
   // Everything tied to the signed-in account goes with it.
   clear() {
     for (const entry of this.#entries.values()) { clearTimeout(entry.timer); entry.token++; }
     this.#entries.clear();
+    this.#moved.clear();
   }
 
   #snapshot(entry) {
