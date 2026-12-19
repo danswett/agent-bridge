@@ -17,6 +17,7 @@ public sealed class CodexUserInputAnswerTests
         readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
         int said, asked;
         public bool FailWrites;
+        public TaskCompletionSource? Hold; // a write waits on it: the response is still being written
         public async ValueTask<string?> ReadLineAsync(CancellationToken ct)
         {
             Interlocked.Increment(ref asked);
@@ -34,6 +35,7 @@ public sealed class CodexUserInputAnswerTests
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
             if (FailWrites) { throw new IOException("write failed"); }
+            if (Hold is { } hold) { await hold.Task; }
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); }
             await fromClient.Writer.WriteAsync(line, ct);
         }
@@ -292,6 +294,60 @@ public sealed class CodexUserInputAnswerTests
 
         Assert.Equal("""{"id":7,"result":{"answers":{"key":{"answers":[]}}}}""", await server.NextLine());
         Assert.Equal("question-secret-skipped", (await Events(3))[^1].Kind);
+    }
+    // Settled by the server, or its turn over, before turn/start names the turn: there is nothing left to settle, so nothing is written.
+    [Theory]
+    [InlineData("""{"method":"serverRequest/resolved","params":{"threadId":"thr_1","requestId":7}}""")]
+    [InlineData("""{"method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"turn_1","status":"interrupted"}}}""")]
+    public async Task A_request_of_nothing_but_secrets_settled_or_ended_before_its_turn_is_confirmed_is_never_written(string between)
+    {
+        var (send, start) = await Starting();
+        server.Say(SecretOnly); server.Say(between);
+        server.Reply(start, """{"turn":{"id":"turn_1"}}""");
+        await send;
+        Assert.True(await server.Silent());
+    }
+    // Resolved while its response is still being written, and its turn over before the write returns: still resolved by that notice.
+    [Fact]
+    public async Task An_answer_resolved_before_its_write_returns_is_resolved_even_if_its_turn_ends_first()
+    {
+        var question = await Asked();
+        var envelope = Answer(question, """{"size":"Small"}""");
+        server.Hold = new();
+        var answered = adapter.AnswerAsync(question, envelope, default);
+        Resolved(); server.Say("""{"method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"turn_1","status":"completed"}}}""");
+        await server.Handled(); server.Hold.SetResult();
+        Assert.Equal(Outcome.Answered, (await answered).Outcome);
+        Assert.Equal(S.AnswerResolved, (await adapter.QueryOutcomeAsync(envelope.Fields.OperationId, default)).State);
+    }
+
+    [Fact]
+    public async Task A_request_of_nothing_but_secrets_for_a_turn_that_is_not_this_adapters_is_never_answered()
+    {
+        var (send, start) = await Starting();
+        server.Say(SecretOnly);
+        await server.Handled();
+
+        server.Reply(start, """{"turn":{"id":"turn_2"}}""");
+        await send;
+
+        Assert.True(await server.Silent());
+        Assert.DoesNotContain(await Events(2), e => e.Kind == "question-secret-skipped");
+    }
+
+    [Fact]
+    public async Task A_request_of_nothing_but_secrets_whose_response_could_not_be_written_is_unknown()
+    {
+        var (send, start) = await Starting();
+        server.Reply(start, """{"turn":{"id":"turn_1"}}""");
+        await send;
+        server.FailWrites = true;
+
+        server.Say(SecretOnly);
+
+        var events = await Events(4);
+        Assert.Equal(["question-secret-skipped", "question-unknown"], events.Skip(2).Select(e => e.Kind));
+        Assert.Equal(events[2].QuestionId, events[3].QuestionId);
     }
 
     // Answers and sends share one operation id space: an id taken by an answer is not a send's.
