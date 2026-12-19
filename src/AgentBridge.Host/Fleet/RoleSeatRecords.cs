@@ -53,7 +53,10 @@ public sealed class RoleSeatRecords(string folder, Action<string> log)
         try
         {
             var list = JsonSerializer.Deserialize<List<RoleSeatRecord?>>(File.ReadAllText(Path), Json);
-            if (list is null || list.Any(r => r is not { Role.Length: > 0, Class.Length: > 0, Session.Length: > 0, Activation.Length: > 0, Device.Length: > 0, Pid: > 0 }))
+            // Every field is required, the process's exact start time included: a record without it (JSON's default, year 0001) would
+            // name no process, so a live one would read as ended and its seat be falsely ended.
+            if (list is null || list.Any(r => r is not { Role.Length: > 0, Class.Length: > 0, Session.Length: > 0, Activation.Length: > 0, Device.Length: > 0, Pid: > 0 }
+                || r.StartedAt == default))
             { log($"role seat: {FileName} holds an incomplete record; kept as found, nothing restored"); return null; }
             return list!;
         }

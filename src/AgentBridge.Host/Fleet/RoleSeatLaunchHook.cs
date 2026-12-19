@@ -124,6 +124,10 @@ public sealed class RoleSeatLaunchHook
             catch (Exception e) when (e is not OutOfMemoryException) { uncertain = true; return ($"unavailable: {e.GetType().Name}", 0); }
         }
         static bool Retried(string? e) => e is "not-allowed" or "unavailable" or "unknown" || e?.StartsWith("unavailable:", StringComparison.Ordinal) == true;
+        // Recorded before the first attempt: a claim the relay commits whose reply is lost, with the host stopping mid-retry, is still
+        // restored and its exit watched. Epoch 0 until the claim's own epoch is known.
+        void Record(int at) { if (records is not null && device is not null && bound is { StartedAt: { } started }) { records.Put(new(role, kind, session, activation, device, at, bound.Id, started)); } }
+        Record(0);
         var (error, epoch) = await Attempt();
         for (var attempt = 1; Retried(error) && attempt < Attempts; attempt++)
         {
@@ -134,8 +138,7 @@ public sealed class RoleSeatLaunchHook
             : $"role seat: role={role} session={who} not claimed ({error}); the session runs unseated");
         // Refused for good: this binding is not held (or no longer), so nothing is restored or ended for it.
         if (error is not null && !uncertain) { records?.Remove(role, session, activation); return; }
-        if (records is not null && device is not null && bound is { StartedAt: { } at })
-        { records.Put(new(role, kind, session, activation, device, epoch, bound.Id, at)); }
+        if (error is null) { Record(epoch); }
         await EndWhenExitedAsync(role, session, activation, who, bound);
     }
 

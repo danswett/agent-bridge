@@ -170,8 +170,12 @@ public sealed class RoleSeatLaunchHookTests
     // running is claimed again under its own activation (the client renews it, or retakes a merely lapsed binding) and its exit is
     // watched; one whose exact process ended while the host was down is ended, never claimed. Never a record of another host or a
     // damaged file, and never an end inferred from absence (the restarted host has not discovered the session yet). A claim the
-    // relay refuses for good (another activation holds the seat) drops the record and ends nothing.
+    // relay refuses for good (another activation holds the seat) drops the record and ends nothing. A record without its process's exact
+    // start time is never trusted (the file is kept, nothing restored or ended), and a claim whose reply was lost when the host stopped is
+    // already recorded, so the restart claims it again and watches its exit.
     [Theory]
+    [InlineData("no-start-time")]
+    [InlineData("lost-reply")]
     [InlineData("running")]
     [InlineData("exited")]
     [InlineData("other-host")]
@@ -186,6 +190,7 @@ public sealed class RoleSeatLaunchHookTests
             var ended = new List<string>();
             var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
             var exited = false;
+            if (mode == "lost-reply") { seats.Answer = () => ("unavailable", 0); }
             RoleSeatLaunchHook.End end = (_, _, activation, _) => { lock (ended) { ended.Add(activation); } return Task.FromResult<string?>(null); };
             var before = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, _ => { }, _ => new TaskCompletionSource().Task,
                 end: end, processOf: _ => bound, processEnded: _ => exited, records: new RoleSeatRecords(folder, _ => { }), device: "dev-a");
@@ -193,10 +198,16 @@ public sealed class RoleSeatLaunchHookTests
                 new LaunchRequest { Request = Guid.NewGuid().ToString("D"), FleetName = "w", SeatRole = "engineering", SeatClass = "engineering" }, "agent:x",
                 () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
             var activation = Assert.Single(seats.Claims).Activation;
-            Assert.Equal(new RoleSeatRecord("engineering", "engineering", Session, activation, "dev-a", 1, 4242, bound.StartedAt!.Value),
+            Assert.Equal(new RoleSeatRecord("engineering", "engineering", Session, activation, "dev-a", mode == "lost-reply" ? 0 : 1, 4242, bound.StartedAt!.Value),
                 Assert.Single(new RoleSeatRecords(folder, _ => { }).All()));
             var file = Path.Combine(folder, RoleSeatRecords.FileName);
             if (mode == "damaged") { File.WriteAllText(file, "[{\"role\":"); }
+            if (mode == "no-start-time")
+            {
+                var rows = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsArray();
+                rows[0]!.AsObject().Remove("startedAt");
+                File.WriteAllText(file, rows.ToJsonString());
+            }
             var kept = File.ReadAllText(file);
 
             // The host restarts: a new hook over the same folder; the old one's watch is gone with its process.
@@ -204,20 +215,21 @@ public sealed class RoleSeatLaunchHookTests
             seats.Answer = mode == "other-activation" ? () => ("held", 0) : () => (null, 2);
             var log = new List<string>();
             var after = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, l => { lock (log) { log.Add(l); } }, _ => { exited = true; return Task.CompletedTask; },
-                end: end, processOf: _ => null, processEnded: p => { Assert.Equal(bound, p); return exited; },
+                // A different start time is another process: the one recorded has ended, as ProcessEnded answers.
+                end: end, processOf: _ => null, processEnded: p => p == bound ? exited : true,
                 records: new RoleSeatRecords(folder, l => { lock (log) { log.Add(l); } }), device: mode == "other-host" ? "dev-b" : "dev-a");
             await after.RestoreAsync().WaitAsync(TimeSpan.FromSeconds(10));
 
-            Assert.Equal(mode is "running" or "other-activation" ? 2 : 1, seats.Claims.Count);
+            Assert.Equal(mode is "running" or "other-activation" or "lost-reply" ? 2 : 1, seats.Claims.Count);
             Assert.All(seats.Claims, c => Assert.Equal(activation, c.Activation));
-            Assert.Equal(mode is "running" or "exited" ? [activation] : [], ended);
-            if (mode is "other-host" or "damaged") { Assert.Equal(kept, File.ReadAllText(file)); }
+            Assert.Equal(mode is "running" or "exited" or "lost-reply" ? [activation] : [], ended);
+            if (mode is "other-host" or "damaged" or "no-start-time") { Assert.Equal(kept, File.ReadAllText(file)); }
             else { Assert.Empty(new RoleSeatRecords(folder, _ => { }).All()); }
             lock (log)
             {
                 Assert.Contains(log, l => l.Contains(mode switch
                 {
-                    "running" => "seat ended (confirmed)", "exited" => "seat ended (confirmed)", "other-host" => "another host",
+                    "running" or "lost-reply" => "seat ended (confirmed)", "exited" => "seat ended (confirmed)", "other-host" => "another host",
                     "other-activation" => "not claimed (held)", _ => "kept as found",
                 }, StringComparison.Ordinal));
             }
