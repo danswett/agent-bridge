@@ -112,11 +112,18 @@ public sealed class CopilotUsageCollector(UsageOptions options, IUsageHttp http,
     // signed in to when there are several. Not every login the cache remembers: a token from
     // the environment leaves an entry behind, and reporting an account nobody is spending
     // from beside the one that is would be wrong.
-    internal (string Login, string Host)? Account() => SignedIn(options.CopilotHome, options.MaxStateBytes);
-
-    public static (string Login, string Host)? SignedIn(string copilotHome, long maxBytes)
+    // #6893: the login `copilot` itself last signed in as (config.json lastLoggedInUser), read with no token in hand. A
+    // launch on the CLI's own sign-in is pinned by this alone.
+    public static string? LastLoggedIn(string copilotHome, long maxBytes = 8L * 1024 * 1024)
     {
         using var config = UsageRead.Json(Path.Combine(copilotHome, "config.json"), maxBytes);
+        return config is not null && UsageRead.Property(config.RootElement, "lastLoggedInUser") is { ValueKind: JsonValueKind.Object } last
+            && UsageRead.String(last, "login") is { Length: > 0 } login ? login : null;
+    }
+
+    internal (string Login, string Host)? Account()
+    {
+        using var config = UsageRead.Json(Path.Combine(options.CopilotHome, "config.json"), options.MaxStateBytes);
         if (config is null || UsageRead.Property(config.RootElement, "loggedInUsers") is not { ValueKind: JsonValueKind.Array } users) { return null; }
         var logins = new List<(string, string)>();
         foreach (var user in users.EnumerateArray())

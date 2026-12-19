@@ -79,23 +79,6 @@ public sealed class CopilotCredentials(UsageOptions options, ICommandRunner comm
     // prompt holds it whoever it is asked for.
     DateTimeOffset? heldSince;
 
-    public static string StoredTarget(string hostUrl, string login) => $"{hostUrl.TrimEnd('/')}:{login}.copilot-cli";
-
-    // The account `copilot` itself is signed in to here (its /login), and that sign-in's own stored token: never
-    // GH_TOKEN, GITHUB_TOKEN or gh's. Token is null when the store holds none this host can read, or the sign-in is
-    // not to github.com, whose api.github.com is the only place it may be checked.
-    public static (string Login, string? Token)? StoredSignIn(string copilotHome, ICredentialStore? store, long maxBytes = 8L * 1024 * 1024)
-    {
-        if (CopilotUsageCollector.SignedIn(copilotHome, maxBytes) is not var (login, host)) { return null; }
-        if (store is null || !IsGitHub(host)) { return (login, null); }
-        try
-        {
-            var token = store.Read(StoredTarget(host, login))?.Trim();
-            return (login, LooksLikeToken(token) ? token : null);
-        }
-        catch (Exception e) when (e is ExternalException or DllNotFoundException or EntryPointNotFoundException or InvalidOperationException) { return (login, null); }
-    }
-
     public static bool LooksLikeToken(string? text) =>
         !string.IsNullOrEmpty(text) && text.Length <= 4096 && text.All(c => c is >= '\x21' and <= '\x7e');
 
@@ -115,7 +98,7 @@ public sealed class CopilotCredentials(UsageOptions options, ICommandRunner comm
             // hands back this one's. A store that cannot be read leaves gh to try.
             try
             {
-                var stored = store.Read(StoredTarget(hostUrl, login))?.Trim();
+                var stored = store.Read($"{hostUrl.TrimEnd('/')}:{login}.copilot-cli")?.Trim();
                 if (LooksLikeToken(stored)) { return stored; }
             }
             catch (Exception e) when (e is ExternalException or DllNotFoundException or EntryPointNotFoundException or InvalidOperationException) { }

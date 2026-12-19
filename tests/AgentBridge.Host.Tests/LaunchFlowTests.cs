@@ -316,6 +316,20 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Equal([CopilotAuth.Cli], account.Auths);
     }
 
+    // #6893: on the Copilot CLI's own sign-in no token is handed over, and every token variable the CLI would spend first is
+    // removed from the child, so it cannot pick up a login (the stored danswett one) from the host's environment.
+    [Fact]
+    public async Task A_Copilot_launch_on_the_CLI_sign_in_removes_every_token_variable_from_the_child()
+    {
+        await Launcher(Config(), account: new FakeAccount(LaunchAccount.SignedIn())).LaunchAsync(new LaunchRequest { Request = Guid.NewGuid().ToString(), Agent = "copilot", Workspace = "App" }, "phone");
+
+        var environment = Assert.Single(starter.Specs).Environment!;
+        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" })
+        {
+            Assert.True(environment.TryGetValue(name, out var value) && value is null, name);
+        }
+    }
+
     [Fact]
     public async Task A_Copilot_launch_the_account_check_refuses_starts_nothing_and_says_why()
     {
