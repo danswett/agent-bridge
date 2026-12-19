@@ -1181,6 +1181,7 @@ export class SessionsPage {
       facts: this.facts,
       sessions: (id) => cards.get(id)?.sessions ?? [],
       health: (id) => cards.get(id)?.health ?? null,
+      complete: (id) => cards.get(id)?.complete === true,
       known: connection.known ?? null,
       forget: this.forget,
       updates: this.updates,

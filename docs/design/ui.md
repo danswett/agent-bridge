@@ -2410,7 +2410,10 @@ machine, online ones first, then the account's offline machines (#213):
        effort · context"), the first five, then "Show all N" in place. Not reported: the count from
        line 2 only. "Needs you" rows open the session as in the lane (§6.1).
        The PWA (#7658) draws these rows and counts from each machine's live roster record
-       (`sessions[]`: id, name, state, model, effort, context tier), in a stable order; its rows do
+       (`sessions[]`: id, name, state, model, effort, context tier), in the Windows app's order (needs
+       you, working, idle, ending, error, not confirmed, then title ignoring case, then id); its counts
+       go working, idle, needs you, ending, error, not confirmed, a state it does not know reading
+       "not confirmed" (count) and "Not confirmed yet" (row); its rows do
        not open a session yet. Every machine has names, chosen or not, with no new link or request.
        Empty or missing data, or no live record, produces no list. **View sessions** and **Show sessions**
        keep the existing machine callback. Can run stays absent when unreported.

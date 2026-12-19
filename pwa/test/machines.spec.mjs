@@ -174,6 +174,7 @@ test.describe('Fleet running sessions', () => {
       host.changed();
     }, LAPTOP);
     await expect(laptop.locator('.tile-health-word')).toHaveText('Tight');
+    await expect(page.locator('#machine-summary')).toHaveText('3 machines · 3 online · 1 tight');
     await expect(laptop.getByText(/^Updated \d+ s ago$/)).toBeVisible();
     await expect(page.locator('.machine-health-announce')).toHaveText(/: Health is Tight$/);
     await expect(laptop.getByRole('meter')).toHaveCount(0);
