@@ -26,28 +26,36 @@ presses Enter for text that does not fit.
 
 A sender must be able to tell accepted-but-never-rung mail from mail that was rung.
 
-1. **Record.** When `RingHeld` returns `doorbell-width`, the host journals one `unrung` record for
-   the session: reason `width`, the pointer's `m` range, and the time. It is written only when the
-   reason or range changes, as the log line is now, so a waiting narrow session adds one record per
-   new message, not one per pass. A recorded ring for a covering range closes it (`rung`), as does
-   any read that commits the range.
-2. **Mailbox state.** `inbox show` and the reader page summary report an open `unrung` as
-   `accepted, not rung (console too narrow)`, with the count. No body, sender or path is added.
-3. **Expiry.** A message dropped by the TTL while its `unrung` is open closes with reason
-   `ttl-unrung` instead of `ttl`. Expiry counts, the summary and logs keep both under "expired",
-   and name the `unrung` share.
-4. **Relay receipt.** In the [receipt map](reply-receipt-lookup.md) (section 6.4), an open
-   `unrung` keeps `delivered-to-host` and adds `detail=accepted-not-rung`. A `ttl-unrung` drop maps
-   to `failed`, `reason=expired-unrung`, beside `expired-unread`.
-5. **Replies.** A person's reply filed as mail (v1-sessions, stage `mailboxed`) carries
-   `unrung=width` while the record is open.
+1. **Record.** When `RingHeld` returns `doorbell-width`, the host keeps the pointer's `m` range and
+   the time as unrung. It is kept once per new range, as the log line is now, so a waiting narrow
+   session adds one entry per new message, not one per pass.
+2. **Where it is kept: a sidecar, never the journal.** The ranges live in `mailbox\unrung.txt`,
+   MACed with the journal's HMAC key. The journal gains no record type and no drop reason, so an
+   older host replaying this journal parses only what it already knows. A new journal record
+   would read as mailbox damage there, and its dispatch would then drop other sessions' restored
+   typed payloads; the sidecar avoids that by construction. An unreadable or altered sidecar names
+   no mail unrung (status only), and ranges older than eight days are forgotten.
+3. **What closes it.** Only notification closes it: a later ring covering the range that was
+   sighted (`ring-settled`, the agent took the pointer). A ring record is intent, written before
+   any key, so a ring that parks, is recovered pending after a crash, or retires unsighted leaves
+   the range open. A committed read needs no closure: read mail is no longer queued or
+   TTL-dropped, which is all the status describes.
+4. **Status.** While open, the sender's status reads `Mailbox: queued; not rung, console too
+   narrow.` (`expired; ...` after the TTL), except while a ring is still in flight; a parked ring
+   says `doorbell parked` as now. `inbox show` adds `unrung=width`, and the expiry log adds
+   `unrung=<count>`. No body, sender or path is added. TTL expiry keeps reason `ttl`.
 
-Size: the journal record and its replay, the expiry reason, three readers of it, the receipt
-mapping, and tests. Estimate 200 to 260 WHOLE.
+The relay receipt map and replies filed as mail are unchanged here; adding `accepted-not-rung`
+to them is a follow-up, with its own reader-compatibility check.
 
-Tests (fakes only, no live inbox.db): a 100-column console journals one `unrung` per new range and
-none per pass; a later wide console rings and closes it; a read closes it; TTL expiry while open
-drops with `ttl-unrung` and the receipt says `expired-unrung`; a 120-column console journals none.
+Size: the sidecar and its MAC, the closure rule, three readers of it, and tests. Estimate 200 to
+260 WHOLE.
+
+Tests (fakes only, no live inbox.db): a narrow console keeps one range per new range and none per
+pass, across a restart, with no journal line; an altered sidecar names nothing; a later ring
+closes it only once sighted, and a parked or recovered-pending ring leaves it open; a reader
+without the sidecar (a downgrade) sees no damage and another session's typed enqueue still
+delivers; the sender's status says `not rung` while open.
 
 ## Slice 2: a compact pointer (wake-up)
 
@@ -62,8 +70,10 @@ against the bound target (doorbell design, section 3), and the id "grants nothin
    default, so wide consoles and older readers see no change.
 3. **Reader.** `inbox read` without `--session-id` resolves the one bound target whose process is
    in the caller's ancestry. None, or more than one, refuses with the existing closed reasons
-   (`ancestry-unreadable`, `ancestry-ambiguous`) and reads nothing. Every other check is the same
-   as an id-named read; the id was never the authorization.
+   (`ancestry-unreadable`, `ancestry-ambiguous`) and reads nothing. The id-less request only
+   resolves: it serves and pins no page. The CLI then takes that session's ingest lock and reads
+   by id, so every page is served under the lock. Every other check is the same as an id-named
+   read; the id was never the authorization.
 4. **Parsing and sightings.** The ring tag, range and ring record are the same, so a sighting of
    the compact text settles its ring as the full one does. `Parse` accepts both forms. Body text
    still cannot form either, because of the existing `[` escape.
@@ -99,7 +109,7 @@ it refuses and reads nothing, and it never falls through to another session's in
   another) put two bound processes in one chain. `Bind` refuses that as `ancestry-ambiguous` today
   even when an id is named, and slice 2 keeps the refusal. **New:** the host never rings the
   compact form to a session whose own chain holds another bound session's process. That session
-  gets the full form, or slice 1's `unrung` record when the full form does not fit. A compact
+  gets the full form, or slice 1's unrung status when the full form does not fit. A compact
   pointer therefore only reaches a session where the id-less read resolves. A read without
   `--session-id` that still meets ambiguity refuses, and its message names the full command with
   `--session-id`, which resolves no wider.
