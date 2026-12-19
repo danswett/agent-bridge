@@ -34,7 +34,7 @@ public sealed class ReleaseNotesWorkflowTests
         var env = (YamlMappingNode)notes.Children[new YamlScalarNode("env")];
         Assert.Equal("${{ github.token }}", Field(env, "GH_TOKEN"));
         Assert.Equal("${{ github.repository }}", Field(env, "REPOSITORY"));
-        Assert.Equal(workflow == "app-full.yml" ? "${{ needs.verify.outputs.tested }}" : "${{ github.sha }}", Field(env, "TESTED"));
+        Assert.Equal(workflow == "app-full.yml" ? "${{ needs.verify.outputs.tested }}" : "${{ inputs.release == 'train' && inputs.commit || github.sha }}", Field(env, "TESTED"));
         var pack = steps.FindIndex(s => Field(s, "run")?.Contains(" -ReleaseNotes out/app/notes.md", StringComparison.Ordinal) == true);
         Assert.True(pack >= steps.IndexOf(notes));
         if (pack == steps.IndexOf(notes))
@@ -57,6 +57,39 @@ public sealed class ReleaseNotesWorkflowTests
         Assert.Null(Field(steps[build], "continue-on-error"));
         if (job == "sign")
             Assert.True(notes < steps.FindIndex(s => Field(s, "uses")?.StartsWith("azure/login@", StringComparison.Ordinal) == true));
+    }
+
+    [Fact]
+    public void Every_train_publishes_with_main_heads_halts_even_without_a_commit()
+    {
+        var publish = Assert.Single(Steps("ci.yml", "publish"), s => Field(s, "run")?.Contains("publish-prerelease.ps1", StringComparison.Ordinal) == true);
+        var env = (YamlMappingNode)publish.Children[new YamlScalarNode("env")];
+        Assert.Equal("${{ inputs.release == 'train' }}", Field(env, "RELEASE_TRAIN"));
+        Assert.Contains("if ($env:RELEASE_TRAIN -eq 'true') { Copy-Item main-head/ops/halts.json ops/halts.json -Force }", Field(publish, "run"));
+    }
+
+    [Fact]
+    public void A_train_commits_provenance_names_that_commit_as_its_source_and_keeps_the_workflows_revision()
+    {
+        var steps = Steps("ci.yml", "attest");
+        var provenance = steps.Where(s => Field(s, "name")?.Contains("provenance", StringComparison.Ordinal) == true && Field(s, "uses") is not null).ToList();
+        Assert.Equal(2, provenance.Count);
+        const string train = "inputs.release == 'train' && inputs.commit";
+        Assert.Equal("${{ !(" + train + ") }}", Field(provenance[0], "if"));
+        Assert.Equal(train, Field(provenance[1], "if"));
+        var with = (YamlMappingNode)provenance[1].Children[new YamlScalarNode("with")];
+        Assert.Equal("https://slsa.dev/provenance/v1", Field(with, "predicate-type"));
+        Assert.Equal("${{ runner.temp }}/provenance.json", Field(with, "predicate-path"));
+        var build = Assert.Single(steps, s => Field(s, "run")?.Contains("provenance.json", StringComparison.Ordinal) == true);
+        Assert.Equal(train, Field(build, "if"));
+        Assert.True(steps.IndexOf(build) < steps.IndexOf(provenance[1]));
+        var env = (YamlMappingNode)build.Children[new YamlScalarNode("env")];
+        Assert.Equal("${{ inputs.commit }}", Field(env, "COMMIT"));
+        Assert.Equal("${{ github.workflow_sha }}", Field(env, "WORKFLOW_SHA"));
+        var run = Field(build, "run")!;
+        Assert.DoesNotContain("${{", run);
+        Assert.Contains("digest: {gitCommit: $commit}", run);
+        Assert.Contains("digest: {gitCommit: $workflow_sha}, name: \"workflow\"", run);
     }
 
     static List<YamlMappingNode> Steps(string workflow, string job)
