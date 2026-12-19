@@ -200,6 +200,8 @@ The keeper also tells its host which turn it is in, with the `keeper.turn` op ov
 
 The person's app, or a lead (a person-launched lead session, on its own live credential), cancels another session's open turn with the local `turn.cancel` op: `{request, session}`, where `request` is a UUID the caller retries under. The host admits one metadata-only `cancel-turn` addressed exactly to the runtime epoch and turn the keeper last reported, with the caller as its origin, and wakes the keeper, which dispatches it through the adapter's cancel (FABLE-TURNS-REVIEW step 7). A turn that already ended, or a relaunched runtime, rejects it as stale rather than cancelling something newer. With no fresh report of an open turn that carries an epoch, the answer is stale `no-open-turn`; a session cannot cancel its own turn this way; workers, scripts and the command line are refused.
 
+An agent session may ask its own host `inbox.waiting` (offered in its hello when the host takes turn reports; answered only for the caller's own attributed session): `{held, urgent, minutes}` from that live report, all zero between turns or once stale. Until the keeper can steer urgent mail into a running turn, the MCP server asks after each tool call and, when `urgent` is above zero, adds a second text item to the result saying that many urgent messages are held behind the open turn, that `read_inbox` cannot show them, and that ending the turn delivers them (FABLE-TURNS-REVIEW step 5, interim).
+
 | State | Copilot | Claude | Codex |
 |---|---|---|---|
 | busy / turn start | Turn/assistant events (Q exact names) [R2] | Streaming messages after send [R7] | `turn/started` [R9] |

@@ -306,6 +306,13 @@ public static class LocalApi
                 if (keeperTurns is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: keeper.turn isn't available on this host"); }
                 return keeperTurns.Report(channel, data, DateTimeOffset.UtcNow);
             }
+            if (op == AgentBridge.Inbox.Keeper.KeeperTurnReport.WaitingOp)
+            {
+                if (keeperTurns is null || !OperatingSystem.IsWindows()) { throw new InvalidOperationException("refused: inbox.waiting isn't available on this host"); }
+                if (callers.Classify(channel) is not { Kind: CallerKind.Agent } || credentials?.Of(channel) is not { Kind: "session" } waiting)
+                { throw new InvalidOperationException("refused: inbox.waiting answers an attributed agent session about its own turn"); }
+                return keeperTurns.Waiting(waiting.Session, DateTimeOffset.UtcNow);
+            }
             // The person's app, or a live lead session's own credential; never a worker, a script or the CLI.
             if (op == TurnCancelOp.Op)
             {
@@ -533,7 +540,8 @@ public static class LocalApi
                 .. control.HasAgentVerification ? new[] { HostOps.AgentVerificationCapability } : [],
                 .. control.HasAgentSignIn ? new[] { HostOps.AgentSignInCapability } : []] },
             CallerKind.Agent => hello with { Capabilities = [.. hello.Capabilities.Where(AgentCapabilities.Contains),
-                .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : []] },
+                .. credentials is not null && OperatingSystem.IsWindows() ? new[] { AgentProtocol.AncestryHelloCapability } : [],
+                .. keeperTurns is not null && OperatingSystem.IsWindows() ? new[] { AgentBridge.Inbox.Keeper.KeeperTurnReport.WaitingOp } : []] },
             _ => hello with { Capabilities = [.. hello.Capabilities.Where(c => c is not (SessionWindows.Capability or SessionInput.Capability or SessionHeadless.Capability))] },
         }, actionAudit: op is (LaunchProtocol.Launch or Ops.SessionAnswer or Ops.SessionStop or Pauses.Op)
             && callers.Classify(channel).Kind is (CallerKind.App or CallerKind.HostCli) ? audit : null,
