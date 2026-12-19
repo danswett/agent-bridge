@@ -14,6 +14,8 @@ public sealed partial class ReplyService
     // How many stopped handoffs in a row may each be offered again per session before the send stays unconfirmed.
     internal const int MaxWithdrawals = 2;
     const int WithdrawRounds = 16;
+    // Past Codex's paste buffering, two to four seconds (docs/host-replies.md).
+    static readonly TimeSpan CodexPasteSettle = TimeSpan.FromSeconds(5);
     // P1: the box read empty before the host pressed anything, so its words may have been sent (a person's Enter, or the
     // agent taking the prompt): nothing was taken out, so the send is never offered again.
     internal const string EmptiedUnpressed = "emptied-unpressed";
@@ -41,12 +43,21 @@ public sealed partial class ReplyService
     // words are left marked instead.
     async Task<string?> WithdrawAsync(AgentKind agent, int pid, string owned, int typed, Func<string?> fence, Func<bool> unchanged, bool revoked, bool requireIdle, IReadOnlyList<ScreenRow> was, StrongBox<bool> pressed)
     {
+        long? emptySince = null;
         for (var round = 0; round < WithdrawRounds; round++)
         {
             ConsoleScreen screen;
             try { screen = await injector.ReadScreenAsync(pid); }
             catch (Exception e) { log($"could not read the screen to take back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
             if (screen.Rows is not { } rows || Find(agent, rows, rows.Count, owned, screen.Cursor) is not { } box) { return "composer-unverified"; }
+            // CCR r4987534367: Codex shows a pasted burst only after buffering it (two to four seconds, docs/host-replies.md), so
+            // an empty box it was never pressed on is believed only once it has stayed empty past that.
+            if (box.Empty && agent == AgentKind.Codex && !pressed.Value)
+            {
+                emptySince ??= options.Time.GetTimestamp();
+                if (options.Time.GetElapsedTime(emptySince.Value) < CodexPasteSettle) { round--; await Task.Delay(options.PollInterval, options.Time); continue; }
+            }
+            else { emptySince = null; }
             if (box.Empty) { return !pressed.Value ? EmptiedUnpressed : unchanged() ? null : TranscriptAdvanced; }
             // #8527: once the box held someone else's words it is never pressed on again, whatever it shows later.
             if (revoked) { return ForeignDraft; }
