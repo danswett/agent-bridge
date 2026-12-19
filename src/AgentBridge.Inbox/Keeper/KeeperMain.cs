@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
 
 namespace AgentBridge.Inbox.Keeper;
 
@@ -102,18 +104,74 @@ public static class KeeperMain
 // there) and what the child inherits in its environment; whether those apply under -p is for the live qualification to say.
 public static class ClaudePermissions
 {
-    public const string NotAnExecutable = "claude:not-an-executable", BadSession = "claude:bad-session-id", BadModel = "claude:bad-model";
+    public const string NotAnExecutable = "claude:not-an-executable", BadSession = "claude:bad-session-id", BadModel = "claude:bad-model",
+        BadMcp = "claude:bad-mcp-config";
+    // The one MCP server a keeper names on Claude's line: this profile's, under the name the host registers it as.
+    public const string McpServer = "slipgates";
 
     // The whole command line after the executable. sessionId is ours (a new session's id, lowercase D form); the model is the
-    // launch's, when it chose one.
-    public static IReadOnlyList<string> Arguments(string sessionId, string? model = null)
+    // launch's, when it chose one; mcpConfig is McpConfig's text for the server the host named at registration, when it named one.
+    public static IReadOnlyList<string> Arguments(string sessionId, string? model = null, string? mcpConfig = null)
     {
         if (!Session(sessionId)) { throw new ArgumentException(BadSession, nameof(sessionId)); }
         if (model is not null && !Model(model)) { throw new ArgumentException(BadModel, nameof(model)); }
+        if (mcpConfig is not null && McpLine(mcpConfig) != mcpConfig) { throw new ArgumentException(BadMcp, nameof(mcpConfig)); }
         List<string> args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--replay-user-messages",
             "--session-id", sessionId, "--permission-prompt-tool", "stdio"];
         if (model is not null) { args.AddRange(["--model", model]); }
+        if (mcpConfig is not null) { args.AddRange(["--mcp-config", mcpConfig]); }
         return args;
+    }
+
+    // #8542: an update moves the MCP shim's folder, and a registration left naming the old one starts no Slipgates server, so the
+    // session reads no mail. A keeper names the server the host runs now, as --mcp-config: Claude Code takes it over an entry of the
+    // same name in the person's own config, and still loads every other server there (no --strict-mcp-config; Claude Code 2.1.334).
+    // The text for the server {command, args, env} the host's ack named, written one way only; null when it is anything else, or a
+    // command a keeper could not start (Executable).
+    public static string? McpConfig(JsonElement server) => McpConfig(server, typed: false);
+
+    // typed: the server as McpConfig wrote it, with its "type" (stdio); otherwise as the ack names it, without.
+    static string? McpConfig(JsonElement server, bool typed)
+    {
+        if (server.ValueKind != JsonValueKind.Object || server.EnumerateObject().Count() != (typed ? 4 : 3)
+            || typed && !(server.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String && type.GetString() == "stdio")
+            || !server.TryGetProperty("command", out var command) || command.ValueKind != JsonValueKind.String || !Executable(command.GetString())
+            || !server.TryGetProperty("args", out var args) || args.ValueKind != JsonValueKind.Array || args.EnumerateArray().Any(a => a.ValueKind != JsonValueKind.String)
+            || !server.TryGetProperty("env", out var env) || env.ValueKind != JsonValueKind.Object
+            || env.EnumerateObject().Any(e => e.Name.Length == 0 || e.Name.Contains('=') || e.Value.ValueKind != JsonValueKind.String))
+        { return null; }
+        using var stream = new MemoryStream();
+        using (var w = new Utf8JsonWriter(stream))
+        {
+            w.WriteStartObject();
+            w.WriteStartObject("mcpServers");
+            w.WriteStartObject(McpServer);
+            w.WriteString("type", "stdio");
+            w.WriteString("command", command.GetString());
+            w.WriteStartArray("args");
+            foreach (var a in args.EnumerateArray()) { w.WriteStringValue(a.GetString()); }
+            w.WriteEndArray();
+            w.WriteStartObject("env");
+            foreach (var e in env.EnumerateObject().OrderBy(e => e.Name, StringComparer.Ordinal)) { w.WriteString(e.Name, e.Value.GetString()); }
+            w.WriteEndObject();
+            w.WriteEndObject();
+            w.WriteEndObject();
+            w.WriteEndObject();
+        }
+        return Encoding.UTF8.GetString(stream.ToArray());
+    }
+
+    // An --mcp-config value read back: McpConfig's text for its one server, so only text McpConfig wrote equals it; null otherwise.
+    static string? McpLine(string text)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(text);
+            return doc.RootElement is { ValueKind: JsonValueKind.Object } root && root.EnumerateObject().Count() == 1
+                && root.TryGetProperty("mcpServers", out var servers) && servers.ValueKind == JsonValueKind.Object && servers.EnumerateObject().Count() == 1
+                && servers.TryGetProperty(McpServer, out var server) ? McpConfig(server, typed: true) : null;
+        }
+        catch (JsonException) { return null; }
     }
 
     // A session id is exactly a GUID as Guid writes it ("D", lowercase): never empty, never anything a shell or the CLI could read otherwise.
@@ -136,8 +194,13 @@ public static class ClaudePermissions
         if (!string.IsNullOrEmpty(info.Arguments)) { throw new ArgumentException("claude:raw-arguments", nameof(info)); }
         if (!Executable(info.FileName)) { throw new ArgumentException(NotAnExecutable, nameof(info)); }
         var a = info.ArgumentList;
-        // Exactly what Arguments writes for the session (and model) the line itself names; anything else was preset by something else.
-        var expected = a.Count is 11 or 13 && Session(a[8]) && (a.Count == 11 || Model(a[12])) ? Arguments(a[8], a.Count == 13 ? a[12] : null) : null;
+        // Exactly what Arguments writes for the session (and model, and MCP server) the line itself names; anything else was preset by
+        // something else.
+        var model = a.Count > 12 && a[11] == "--model" ? a[12] : null;
+        var at = model is null ? 11 : 13;
+        var mcp = a.Count == at + 2 && a[at] == "--mcp-config" ? a[at + 1] : null;
+        var expected = a.Count >= 11 && a.Count == at + (mcp is null ? 0 : 2) && Session(a[8]) && (model is null || Model(model))
+            && (mcp is null || McpLine(mcp) == mcp) ? Arguments(a[8], model, mcp) : null;
         if (expected is null || !a.SequenceEqual(expected, StringComparer.Ordinal)) { throw new ArgumentException("claude:arguments-preset", nameof(info)); }
         return info;
     }

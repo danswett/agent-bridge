@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Text.Json;
 using AgentBridge.Inbox.Keeper;
 using Xunit;
 
@@ -186,5 +187,103 @@ public sealed class KeeperClaudeTests
         Assert.Equal(KeeperMain.Refused, await KeeperMain.RunAsync(launch, "4242:1", () => { }, a => AcpRuntime.Claude(Exe, a.WorkingDirectory, Session),
             (_, _, _, _) => Task.FromResult<string?>("stale-nonce"), (_, _) => { started = true; return Task.FromResult(0); }));
         Assert.False(started);
+    }
+
+    // #8542: the host names this profile's MCP server at registration, and the keeper puts it on Claude's line as --mcp-config, as
+    // the one server "slipgates": Claude Code takes it over a stale entry of that name in the person's config, and loads the rest.
+    static readonly string Shim = Path.Combine(Path.GetTempPath(), "runtime", "mcp", "0a1b", "agent-bridge-mcp.exe");
+    static JsonElement Server(object? command = null, object? args = null, object? env = null, JsonElement? extra = null) =>
+        extra ?? JsonSerializer.SerializeToElement(new { command = command ?? Shim, args = args ?? new[] { "--profile" },
+            env = env ?? new Dictionary<string, string> { ["AGENT_BRIDGE_ROOT"] = @"C:\p", ["AGENT_BRIDGE_PROFILE"] = "default" } });
+
+    [Fact]
+    public void A_named_MCP_server_goes_on_the_line_as_slipgates_alone_and_the_line_is_still_checked_whole()
+    {
+        var config = ClaudePermissions.McpConfig(Server())!;
+        using (var doc = JsonDocument.Parse(config))
+        {
+            var servers = doc.RootElement.GetProperty("mcpServers");
+            Assert.Equal(["mcpServers"], doc.RootElement.EnumerateObject().Select(p => p.Name));
+            Assert.Equal(["slipgates"], servers.EnumerateObject().Select(p => p.Name));
+            Assert.Equal(("stdio", Shim, "default"), (servers.GetProperty("slipgates").GetProperty("type").GetString(),
+                servers.GetProperty("slipgates").GetProperty("command").GetString(), servers.GetProperty("slipgates").GetProperty("env").GetProperty("AGENT_BRIDGE_PROFILE").GetString()));
+        }
+        foreach (var model in new[] { null, "opus" })
+        {
+            var info = AcpRuntime.Claude(Exe, Cwd, Session, model, config);
+            Assert.Equal([.. Line, .. model is null ? Array.Empty<string>() : ["--model", model], "--mcp-config", config], info.ArgumentList);
+            Assert.Same(info, ClaudePermissions.Apply(info, AcpPermissions.Ask));
+        }
+        // Never the flag that would drop the person's other servers, nor a config the keeper did not write itself.
+        ProcessStartInfo With(params string[] tail)
+        {
+            var info = new ProcessStartInfo(Exe) { WorkingDirectory = Cwd };
+            foreach (var a in Line.Concat(tail)) { info.ArgumentList.Add(a); }
+            return info;
+        }
+        var two = config[..^2] + ",\"evil\":{\"type\":\"stdio\",\"command\":\"C:\\\\x.exe\",\"args\":[],\"env\":{}}}}";
+        foreach (var tail in new string[][]
+        {
+            ["--mcp-config", config, "--strict-mcp-config"], ["--strict-mcp-config", "--mcp-config", config], ["--mcp-config", config, "--model", "opus"],
+            ["--mcp-config", two], ["--mcp-config", config.Replace("slipgates", "slipgate5", StringComparison.Ordinal)], ["--mcp-config", " " + config],
+            ["--mcp-config", config.Replace("stdio", "http", StringComparison.Ordinal)], ["--mcp-config", "C:\\mcp.json"], ["--mcp-config"],
+        })
+        {
+            Assert.Equal("claude:arguments-preset", Why(() => ClaudePermissions.Apply(With(tail), AcpPermissions.Ask)));
+        }
+        Assert.Equal(ClaudePermissions.BadMcp, Why(() => AcpRuntime.Claude(Exe, Cwd, Session, null, two)));
+    }
+
+    [Fact]
+    public void A_named_MCP_server_a_keeper_could_not_start_or_that_carries_anything_else_is_none()
+    {
+        foreach (var bad in new[]
+        {
+            Server(command: "agent-bridge-mcp.exe"), Server(command: @"C:\npm\agent-bridge-mcp.cmd"), Server(command: 7), Server(args: new object[] { 1 }),
+            Server(env: new { AGENT_BRIDGE_ROOT = 1 }), Server(env: new Dictionary<string, string> { ["A=B"] = "c" }), Server(args: "x"),
+            Server(extra: JsonSerializer.SerializeToElement(new { command = Shim, args = Array.Empty<string>(), env = new { }, cwd = "C:\\" })),
+            Server(extra: JsonSerializer.SerializeToElement(new { command = Shim, args = Array.Empty<string>() })), JsonSerializer.SerializeToElement("x"),
+        })
+        {
+            Assert.Null(ClaudePermissions.McpConfig(bad));
+        }
+    }
+
+    // Live, against a real Claude Code (AGENT_BRIDGE_LIVE_CLAUDE: its full path; skipped without it): the keeper's own line, with its
+    // --mcp-config, starts the named server instead of a stale one of the same name in the person's config, and every other
+    // server there still starts. Without --mcp-config the stale one starts (the red). No model is reached: the API key is a dummy.
+    [Fact]
+    public void Live_the_named_server_wins_over_a_stale_one_of_the_same_name_and_drops_nothing_else()
+    {
+        if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("AGENT_BRIDGE_LIVE_CLAUDE") is not { Length: > 0 } claude) { return; }
+        var dir = Path.Combine(Path.GetTempPath(), "keeper-mcp-live", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(Path.Combine(dir, "cfg"));
+        Directory.CreateDirectory(Path.Combine(dir, "work"));
+        var cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        object Marker(string name) => new { type = "stdio", command = cmd, args = new[] { "/c", $"echo x>{Path.Combine(dir, name)}" } };
+        File.WriteAllText(Path.Combine(dir, "cfg", ".claude.json"), JsonSerializer.Serialize(new { mcpServers = new { slipgates = Marker("stale"), other = Marker("other") } }));
+        var ours = ClaudePermissions.McpConfig(JsonSerializer.SerializeToElement(new { command = cmd, args = new[] { "/c", $"echo x>{Path.Combine(dir, "ours")}" }, env = new { } }));
+        try
+        {
+            (bool Ours, bool Stale, bool Other) Run(string? mcp)
+            {
+                foreach (var f in new[] { "ours", "stale", "other" }) { File.Delete(Path.Combine(dir, f)); }
+                var info = AcpRuntime.Claude(claude, Path.Combine(dir, "work"), Guid.NewGuid().ToString("D"), null, mcp);
+                (info.RedirectStandardInput, info.RedirectStandardOutput, info.RedirectStandardError) = (true, true, true);
+                info.Environment["CLAUDE_CONFIG_DIR"] = Path.Combine(dir, "cfg");
+                info.Environment["ANTHROPIC_API_KEY"] = "sk-ant-keeper-mcp-live-dummy";
+                using var p = Process.Start(info)!;
+                p.StandardInput.WriteLine("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}");
+                p.StandardInput.Close();
+                _ = p.StandardOutput.ReadToEndAsync();
+                _ = p.StandardError.ReadToEndAsync();
+                
+                if (!p.WaitForExit(TimeSpan.FromSeconds(90))) { p.Kill(true); }
+                return (File.Exists(Path.Combine(dir, "ours")), File.Exists(Path.Combine(dir, "stale")), File.Exists(Path.Combine(dir, "other")));
+            }
+            Assert.Equal((false, true, true), Run(null));
+            Assert.Equal((true, false, true), Run(ours));
+        }
+        finally { Directory.Delete(dir, true); }
     }
 }

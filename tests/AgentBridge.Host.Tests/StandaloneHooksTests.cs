@@ -200,6 +200,11 @@ public sealed class StandaloneHooksTests : IDisposable
             Assert.Equal("mcp", (string?)entry["args"]![0]);
             Assert.Equal("default", (string?)entry["env"]!["AGENT_BRIDGE_PROFILE"]);
             Assert.Equal(agent == "claude" ? "stdio" : "local", (string?)entry["type"]);
+            // #8542: what a Claude keeper names on Claude's line is this same server, as setup registers it.
+            var keeper = Setup.KeeperMcp();
+            Assert.Equal((string?)entry["command"], keeper.Command);
+            Assert.Equal(entry["args"]!.AsArray().Select(a => (string?)a), keeper.Args);
+            Assert.Equal(entry["env"]!.AsObject().Select(p => (p.Key, (string?)p.Value)).Order(), keeper.Env.Select(p => (p.Key, (string?)p.Value)).Order());
         }
         var repeated = await service.ApplyAsync(new(agent, "install", RegisterMcp: true));
         Assert.True(repeated.Completed, repeated.Detail);

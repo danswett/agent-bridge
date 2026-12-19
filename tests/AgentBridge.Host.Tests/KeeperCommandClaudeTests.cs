@@ -51,6 +51,30 @@ public sealed class KeeperCommandClaudeTests
         Assert.Null(KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe" })).Host!.Claude);
     }
 
+    // #8542: the host names its slipgates server beside the claude; the keeper puts it on claude's line, so a stale entry of the
+    // same name in the person's config never wins. Absent, the line is as before; there without a claude, or not a server, a bad ack.
+    [Fact]
+    public void The_MCP_server_the_ack_names_goes_on_the_claude_line_and_one_without_a_claude_or_unreadable_is_a_bad_ack()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var server = new { command = @"C:\host\runtime\mcp\ab12\agent-bridge-mcp.exe", args = Array.Empty<string>(), env = new { AGENT_BRIDGE_ROOT = @"C:\root", AGENT_BRIDGE_PROFILE = "default" } };
+        var config = ClaudePermissions.McpConfig(Json(server))!;
+        var (host, refused) = KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", claude = @"C:\tools\claude.exe", mcp = server }));
+
+        Assert.Null(refused);
+        Assert.Equal(config, host!.ClaudeMcp);
+        var info = KeeperCommand.Runtime(Launch, host, Session);
+        Assert.Equal(ClaudePermissions.Arguments(Session, "claude-opus-5.5", config), info.ArgumentList);
+        Assert.Equal(["--mcp-config", config], info.ArgumentList.TakeLast(2));
+        Assert.Same(info, ClaudePermissions.Apply(info, AcpPermissions.Ask));
+
+        Assert.Equal((null, "bad-ack"), KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", mcp = server })));
+        foreach (var bad in new object?[] { null, "x", new { command = "agent-bridge-mcp", args = Array.Empty<string>(), env = new { } }, new { command = server.command, args = Array.Empty<string>(), env = new { }, url = "http://x" } })
+        {
+            Assert.Equal((null, "bad-ack"), KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", claude = @"C:\tools\claude.exe", mcp = bad })));
+        }
+    }
+
     sealed class Lines : AgentBridge.Inbox.Adapters.Copilot.IAcpLines
     {
         readonly System.Threading.Channels.Channel<string> toClient = System.Threading.Channels.Channel.CreateUnbounded<string>(), fromClient = System.Threading.Channels.Channel.CreateUnbounded<string>();

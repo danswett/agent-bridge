@@ -14,10 +14,14 @@ namespace AgentBridge.Host;
 // What the host tells its registered keeper (none of it secret: the launch's account is applied to the keeper's environment at spawn).
 // Claude: the claude executable, on a host that serves Claude keepers (agents.headless.claude on and an executable a keeper can
 // run); null otherwise, and then not in the ack at all.
-public sealed record KeeperHostDetails(string Account, string Store, string Copilot, string? Claude = null);
+// ClaudeMcp: the --mcp-config text a Claude keeper starts Claude with (ClaudePermissions.McpConfig), read from the ack's "mcp".
+public sealed record KeeperHostDetails(string Account, string Store, string Copilot, string? Claude = null, string? ClaudeMcp = null);
+
+// #8542: this profile's MCP server as the host would register it now, for a Claude keeper to name on Claude's line.
+public sealed record KeeperMcp(string Command, IReadOnlyList<string> Args, IReadOnlyDictionary<string, string> Env);
 
 public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration?> registration, Func<IProtocolChannel, KeeperProcess?>? client = null,
-    Func<KeeperHostDetails?>? details = null, Action<Guid, IProtocolChannel>? registered = null)
+    Func<KeeperHostDetails?>? details = null, Action<Guid, IProtocolChannel>? registered = null, Func<KeeperMcp?>? mcp = null)
 {
     public const string Op = "keeper.register";
     public const string HeadlessOff = "headless-off";
@@ -53,8 +57,13 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
         // L4: the host reaches this keeper on this connection (KeeperChannels).
         registered?.Invoke(request, channel);
         // A claude this host does not serve is left out of the ack, never sent as null: without it the ack is the one it always was.
-        var ack = new Dictionary<string, string> { ["result"] = "registered", ["account"] = host.Account, ["store"] = host.Store, ["copilot"] = host.Copilot };
-        if (host.Claude is { } claude) { ack["claude"] = claude; }
+        var ack = new Dictionary<string, object> { ["result"] = "registered", ["account"] = host.Account, ["store"] = host.Store, ["copilot"] = host.Copilot };
+        if (host.Claude is { } claude)
+        {
+            ack["claude"] = claude;
+            // Resolved at each registration, never kept: an update's new shim folder is what the next keeper's Claude runs (#8542).
+            if (mcp?.Invoke() is { } server) { ack["mcp"] = new { command = server.Command, args = server.Args, env = server.Env }; }
+        }
         return ack;
     }
 
