@@ -3,14 +3,13 @@ using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Updates;
 using AgentBridge.Host.Core.Processes;
-using AgentBridge.Host.Core.Usage;
 using Microsoft.Extensions.Time.Testing;
 using Velopack;
 using Velopack.Locators;
 using Velopack.Sources;
 using Xunit;
 
-// The host's own updater, as far as it can be tried without an installed package.
+// What else runs from this installation, and the release list the app's updater checks through, without an installed package.
 public sealed class HostUpdatesTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "abhup-" + Guid.NewGuid().ToString("N"));
@@ -21,11 +20,11 @@ public sealed class HostUpdatesTests : IDisposable
     }
 
     [Fact]
-    public async Task The_host_update_gate_exempts_only_readable_cli_clients()
+    public void The_host_update_gate_exempts_only_readable_cli_clients()
     {
         NativeHostProcesses.Observed mcp = new(8181, Path.Combine(root, "agent-bridge-host.exe"),
             "\"agent-bridge-host.exe\" mcp", DateTimeOffset.UnixEpoch);
-        Assert.Null(await HostUpdateGate.ReadyAsync(() => HostUpdateGate.OtherHosts(root, 1, [mcp]), null, CancellationToken.None));
+        Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { Image = null }]));
         Assert.NotNull(HostUpdateGate.OtherHosts(root, 1, [mcp with { StartedAt = null }]));
         Assert.Null(HostUpdateGate.OtherHosts(root, 1, [mcp with { CommandLine = "host.exe mcp --profile work" }]));
@@ -51,158 +50,6 @@ public sealed class HostUpdatesTests : IDisposable
             [mcp with { Image = Path.Combine(root + "-other", "host.exe"), CommandLine = "host.exe serve --profile work" }]));
     }
 
-    [Fact]
-    public async Task Installing_from_Home_Assistant_checks_other_profiles_without_waiting_for_verified_usage_probes()
-    {
-        var stops = 0;
-        var updates = new VelopackHostUpdates(root, "default", () => stops++, _ => { },
-            ready: ct => HostUpdateGate.ReadyAsync(() => null, (_, _) => throw new IOException("the probe never answers"), ct, ownsProbes: true));
-        await updates.ReadyAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(2));
-
-        var why = await HostUpdateGate.ReadyAsync(() => "another profile's host (pid 4242) runs from this installation", null, CancellationToken.None, ownsProbes: true);
-        Assert.StartsWith("another profile's host (pid 4242) runs from this installation, which cannot be stopped from here", why, StringComparison.Ordinal);
-        Assert.Equal(0, stops);
-    }
-
-    [Fact]
-    public async Task Installing_from_Home_Assistant_is_refused_when_the_host_is_stopping()
-    {
-        using var stopping = new CancellationTokenSource();
-        stopping.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => HostUpdateGate.ReadyAsync(() => null, null, stopping.Token));
-    }
-
-    [Fact]
-    public async Task An_unverified_Home_Assistant_install_retains_its_probe_hold_and_rechecks_other_profiles()
-    {
-        var held = false;
-        var why = await HostUpdateGate.ReadyAsync(() => "another profile's host", (_, _) =>
-        {
-            held = true;
-            return Task.FromResult(true);
-        }, CancellationToken.None);
-        Assert.StartsWith("another profile's host", why, StringComparison.Ordinal);
-        Assert.False(held);
-        why = await HostUpdateGate.ReadyAsync(() => null, (budget, _) =>
-        {
-            Assert.Equal(HostUpdateGate.Wait, budget);
-            held = true;
-            return Task.FromResult(false);
-        }, CancellationToken.None);
-        Assert.True(held);
-        Assert.Contains("still finishing after 11 minutes", why);
-        await Assert.ThrowsAsync<IOException>(() => HostUpdateGate.ReadyAsync(() => null,
-            (_, _) => throw new IOException("the probe hold is unreadable"), CancellationToken.None));
-
-        var other = false;
-        why = await HostUpdateGate.ReadyAsync(() => other ? "another profile's host" : null,
-            (_, _) => { other = true; return Task.FromResult(true); }, CancellationToken.None);
-        Assert.StartsWith("another profile's host", why, StringComparison.Ordinal);
-    }
-
-    [Theory]
-    [InlineData("verified", true)]
-    [InlineData("missing", false)]
-    [InlineData("stale", false)]
-    [InlineData("other-profile", false)]
-    public async Task The_Home_Assistant_gate_verifies_its_live_process_owner_before_skipping_the_hold(string owner, bool verified)
-    {
-        using var process = System.Diagnostics.Process.GetCurrentProcess();
-        var profile = Path.Combine(root, "default");
-        if (owner != "missing")
-        {
-            InstallationProbeOwnership.Register(root, AppContext.BaseDirectory,
-                owner == "other-profile" ? Path.Combine(root, "other") : profile, process.Id,
-                owner == "stale" ? process.StartTime.AddSeconds(-1) : process.StartTime);
-        }
-        var held = false;
-        Assert.Null(await HostUpdateGate.ReadyAsync(() => null, (_, _) =>
-        {
-            held = true;
-            return Task.FromResult(true);
-        }, CancellationToken.None, ownsProbes: HostUpdateGate.OwnsProbes(root, profile, _ => { })));
-        Assert.Equal(!verified, held);
-    }
-
-    [Fact]
-    public void The_update_stop_detaches_probe_waits_before_stopping()
-    {
-        var abandoned = false;
-        var stopped = false;
-        var stop = VelopackHostUpdates.StopForUpdate(() => abandoned = true, () => { Assert.True(abandoned); stopped = true; });
-        Assert.False(abandoned);
-        stop();
-        Assert.True(stopped);
-    }
-
-    [Fact]
-    public void A_read_only_host_is_given_no_updater_and_so_serves_no_update_buttons()
-    {
-        var made = 0;
-        IHostUpdates Make() { made++; return new VelopackHostUpdates(root, "default", () => { }, _ => { }); }
-        Assert.Null(VelopackHostUpdates.For(HostSettings.ReadOnlyReason, windows: true, Make));
-        Assert.Null(VelopackHostUpdates.For(null, windows: false, Make));
-        Assert.Equal(0, made);
-        Assert.NotNull(VelopackHostUpdates.For(null, windows: true, Make));
-    }
-
-    [Fact]
-    public void The_app_is_restarted_for_the_profile_of_the_host_that_installed_the_update()
-    {
-        Assert.Equal(["--background", "--profile", "work"], VelopackHostUpdates.RestartArguments("work"));
-        Assert.Equal(["--background", "--profile", "default"], VelopackHostUpdates.RestartArguments("default"));
-    }
-
-    [Fact]
-    public void A_copy_velopack_did_not_install_has_no_installed_version_and_the_feed_decides_the_releases_page()
-    {
-        var updates = new VelopackHostUpdates(root, "default", () => { }, _ => { });
-        Assert.Null(updates.Installed);
-        Assert.Equal("https://github.com/danswett/agent-bridge/releases", updates.ReleasesUrl);
-        Directory.CreateDirectory(Path.Combine(root, "app"));
-        File.WriteAllText(Path.Combine(root, "app", "feed.txt"), Path.Combine(root, "releases"));
-        Assert.Null(updates.ReleasesUrl);
-    }
-
-    [Fact]
-    public async Task Only_the_release_a_check_here_found_and_downloaded_is_downloaded_or_applied()
-    {
-        var stopped = false;
-        var updates = new VelopackHostUpdates(root, "default", () => stopped = true, _ => { });
-        // Same version, but not the one a check here found (another feed's, say): refused.
-        var stranger = new UpdateRelease("0.2.0", null, null);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => updates.DownloadAsync(stranger, _ => { }, CancellationToken.None));
-        Assert.Throws<InvalidOperationException>(() => updates.ApplyAndRestart(stranger));
-        Assert.Throws<InvalidOperationException>(() => updates.ApplyAndRestart(stranger with { Handle = new object() }));
-        Assert.False(stopped);
-    }
-
-    [Fact]
-    public async Task A_check_does_none_of_its_work_on_the_callers_thread()
-    {
-        // The connector starts a check from its pass: nothing of it may run there. A context that
-        // only queues what is posted to it shows whether any of the check ran before returning.
-        Directory.CreateDirectory(Path.Combine(root, "app"));
-        File.WriteAllText(Path.Combine(root, "app", "feed.txt"), Path.Combine(root, "releases"));
-        var updates = new VelopackHostUpdates(root, "default", () => { }, _ => { });
-        var queued = new Queue<(SendOrPostCallback Callback, object? State)>();
-        var before = SynchronizationContext.Current;
-        Task<UpdateRelease?> check;
-        SynchronizationContext.SetSynchronizationContext(new Queueing(queued));
-        try { check = updates.CheckAsync(CancellationToken.None); }
-        finally { SynchronizationContext.SetSynchronizationContext(before); }
-        Assert.False(check.IsCompleted);
-        Assert.NotEmpty(queued);
-        while (queued.TryDequeue(out var work)) { work.Callback(work.State); }
-        // Not installed here: the check itself fails, but only now, off the caller's thread.
-        await Assert.ThrowsAnyAsync<Exception>(() => check);
-    }
-
-    sealed class Queueing(Queue<(SendOrPostCallback, object?)> queued) : SynchronizationContext
-    {
-        public override void Post(SendOrPostCallback d, object? state) => queued.Enqueue((d, state));
-    }
-
     // A release carrying both architectures, as build/publish-prerelease.ps1 publishes it: x64's
     // packages in the feed copies installed before Arm64 builds read (releases.win.json), Arm64's in
     // their own, named as vpk names them (build/app-channels.ps1). Arm64's is the newer here, so an
@@ -220,15 +67,12 @@ public sealed class HostUpdatesTests : IDisposable
             $$"""{"Assets":[{"PackageId":"AgentBridgeApp","Version":"{{version}}","Type":"Full","FileName":"{{file}}","SHA1":"0000000000000000000000000000000000000000","SHA256":"0000000000000000000000000000000000000000000000000000000000000000","Size":1}]}""";
         File.WriteAllText(Path.Combine(feed, "releases.win.json"), Feed("0.1.601", "AgentBridgeApp-0.1.601-full.nupkg"));
         File.WriteAllText(Path.Combine(feed, "releases.win-arm64.json"), Feed("0.1.602", "AgentBridgeApp-0.1.602-win-arm64-full.nupkg"));
-        Directory.CreateDirectory(Path.Combine(root, "app"));
-        File.WriteAllText(Path.Combine(root, "app", "feed.txt"), feed);
         var packages = Directory.CreateDirectory(Path.Combine(root, "packages")).FullName;
         var copy = new TestVelopackLocator("AgentBridgeApp", installed, packages, null, null, null, channel);
-        var updates = new VelopackHostUpdates(root, "default", () => { }, _ => { }, copy);
 
-        var found = await updates.CheckAsync(CancellationToken.None);
+        var found = await new UpdateManager(new SimpleFileSource(new DirectoryInfo(feed)), null, copy).CheckForUpdatesAsync();
 
-        Assert.Equal(offered, found?.Version);
+        Assert.Equal(offered, found?.TargetFullRelease.Version.ToString());
     }
 
     [Fact]
@@ -239,12 +83,11 @@ public sealed class HostUpdatesTests : IDisposable
         var time = new FakeTimeProvider(new DateTimeOffset(2026, 11, 4, 20, 0, 0, TimeSpan.Zero));
         var github = new FakeGitHub();
         using var discovery = new ReleaseDiscovery(Path.Combine(root, "app"), github, time, random: () => 0, cdn: false);
-        var updates = new VelopackHostUpdates(root, "default", () => { }, _ => { }, copy, discovery);
         github.Answer = () => new HttpResponseMessage(HttpStatusCode.TooManyRequests) { Headers = { RetryAfter = new(TimeSpan.FromMinutes(2)) } };
 
-        var limited = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => updates.CheckAsync(CancellationToken.None));
+        var limited = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => CheckAsync(discovery, copy));
         Assert.True(limited.Limited);
-        await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => updates.CheckAsync(CancellationToken.None));
+        await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => CheckAsync(discovery, copy));
         Assert.Equal(1, github.Requests);
 
         // A release without this channel's feed offers nothing, as Velopack's own source treats it.
@@ -253,52 +96,16 @@ public sealed class HostUpdatesTests : IDisposable
         {
             Content = new StringContent("""[{"name":"Agent Bridge 0.1.601","prerelease":true,"published_at":"2026-11-04T19:00:00Z","assets":[]}]"""),
         };
-        Assert.Null(await updates.CheckAsync(CancellationToken.None));
-        Assert.Null(await updates.CheckAsync(CancellationToken.None));
+        Assert.Null(await CheckAsync(discovery, copy));
+        Assert.Null(await CheckAsync(discovery, copy));
         Assert.Equal(2, github.Requests);
         Assert.Equal("https://api.github.com/repos/danswett/agent-bridge/releases?per_page=10&page=1", github.Url);
     }
 
-    // C5: once a slot is active or the setting is on, a host-side native install would replace root\current under them,
-    // so it is refused before anything is stopped or applied; otherwise the legacy install goes on as before. The
-    // bootstrap ledger alone, with no slot active, refuses nothing (#7820): current is what runs then.
-    [Theory]
-    [InlineData(null, false)]
-    [InlineData("active-slot.json", true)]
-    [InlineData("stable-entry.json", false)]
-    [InlineData("slot-activation.json", true)]
-    public async Task A_native_install_is_refused_once_slots_are_in_use_or_the_setting_is_on(string? file, bool refused)
-    {
-        var packages = Directory.CreateDirectory(Path.Combine(root, "packages")).FullName;
-        if (file is not null) { File.WriteAllText(Path.Combine(root, file), """{"On":true,"ChangedAt":"2026-12-13T16:00:00+00:00"}"""); }
-        var stopped = false;
-        var updates = new VelopackHostUpdates(root, "default", () => stopped = true, _ => { },
-            new TestVelopackLocator("AgentBridgeApp", "0.1.600", packages, null, root, null, "win"));
-        var release = new UpdateRelease("0.1.601", null, null);
-
-        var sync = Assert.Throws<InvalidOperationException>(() => updates.ApplyAndRestart(release));
-        var async = await Assert.ThrowsAsync<InvalidOperationException>(() => updates.ApplyAndRestartAsync(release));
-
-        foreach (var why in new[] { sync.Message, async.Message })
-        {
-            Assert.Equal(refused, why.Contains("install from the app", StringComparison.Ordinal));
-        }
-        Assert.False(stopped);
-    }
-
-    [Theory]
-    [InlineData(@"C:\AgentBridge\slots\0.1.2-abc\agent-bridge-host.exe", true)]
-    [InlineData(@"C:\AgentBridge\current\agent-bridge-host.exe", false)]
-    [InlineData(@"C:\slots\current\agent-bridge-host.exe", false)]
-    [InlineData(@"C:\AgentBridge\agent-bridge-host.exe", false)]
-    [InlineData(null, false)]
-    public void Only_a_host_running_from_a_slot_uses_the_slot_locator(string? image, bool slot) =>
-        Assert.Equal(slot, VelopackHostUpdates.RunsFromSlot(OperatingSystem.IsWindows() || image is null ? image : image.Replace('\\', '/')));
-
-    // #3441: a press from Home Assistant must not be answered from the shared list a background
-    // check would reuse.
+    // #3441: a check a person pressed must not be answered from the shared list a background check
+    // would reuse.
     [Fact]
-    public async Task A_check_pressed_from_Home_Assistant_asks_past_the_shared_list_and_a_background_check_does_not()
+    public async Task A_pressed_check_asks_past_the_shared_list_and_a_background_check_does_not()
     {
         var packages = Directory.CreateDirectory(Path.Combine(root, "packages")).FullName;
         var copy = new TestVelopackLocator("AgentBridgeApp", "0.1.600", packages, null, null, null, "win");
@@ -310,12 +117,11 @@ public sealed class HostUpdatesTests : IDisposable
             },
         };
         using var discovery = new ReleaseDiscovery(Path.Combine(root, "app"), github, random: () => 0, cdn: false);
-        IHostUpdates updates = new VelopackHostUpdates(root, "default", () => { }, _ => { }, copy, discovery);
 
-        Assert.Null(await updates.CheckAsync(CancellationToken.None));
-        Assert.Null(await updates.CheckAsync(CancellationToken.None, pressed: false));
+        Assert.Null(await CheckAsync(discovery, copy));
+        Assert.Null(await CheckAsync(discovery, copy, pressed: false));
         Assert.Equal(1, github.Requests);
-        Assert.Null(await updates.CheckAsync(CancellationToken.None, pressed: true));
+        Assert.Null(await CheckAsync(discovery, copy, pressed: true));
         Assert.Equal(2, github.Requests);
     }
 
@@ -353,7 +159,7 @@ public sealed class HostUpdatesTests : IDisposable
             [Download("0.1.602", "releases.win.json")] = Feed("0.1.602"),
             [Download("0.1.601", "releases.win.json")] = Feed("0.1.601"),
         });
-        var source = new DiscoveredGithubSource(VelopackHostUpdates.Repository, prereleases, discovery, feeds);
+        var source = new DiscoveredGithubSource(Repository, prereleases, discovery, feeds);
 
         var found = await new UpdateManager(source, null, copy).CheckForUpdatesAsync();
 
@@ -374,16 +180,15 @@ public sealed class HostUpdatesTests : IDisposable
         var time = new FakeTimeProvider(new DateTimeOffset(2026, 11, 4, 20, 0, 0, TimeSpan.Zero));
         var github = new FakeGitHub { Answer = () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(list) } };
         using var discovery = new ReleaseDiscovery(Path.Combine(root, "app"), github, time, random: () => 0, cdn: false);
-        var updates = new VelopackHostUpdates(root, "default", () => { }, _ => { }, copy, discovery);
 
-        var failed = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => updates.CheckAsync(CancellationToken.None));
+        var failed = await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => CheckAsync(discovery, copy));
         Assert.StartsWith("GitHub's answer to the update check could not be read.", failed.Message);
-        await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => updates.CheckAsync(CancellationToken.None));
+        await Assert.ThrowsAsync<ReleaseDiscoveryException>(() => CheckAsync(discovery, copy));
         Assert.Equal(1, github.Requests);
 
         time.Advance(ReleaseDiscovery.FirstBackoff);
         github.Answer = () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") };
-        Assert.Null(await updates.CheckAsync(CancellationToken.None));
+        Assert.Null(await CheckAsync(discovery, copy));
         Assert.Equal(2, github.Requests);
     }
 
@@ -438,6 +243,17 @@ public sealed class HostUpdatesTests : IDisposable
 
     const string Foreign = "https://example.com/releases.win.json";
 
+    const string Repository = "https://github.com/danswett/agent-bridge";
+
+    // One check through the shared source, as the app's updater makes it. pressed: a person asked, so the list kept for
+    // background checks is asked past (#3441).
+    static async Task<string?> CheckAsync(ReleaseDiscovery discovery, IVelopackLocator copy, bool pressed = false, IFileDownloader? feeds = null)
+    {
+        DiscoveredGithubSource.Pressed.Value = pressed;
+        var source = new DiscoveredGithubSource(Repository, true, discovery, feeds, () => copy.CurrentlyInstalledVersion?.ToString());
+        return (await new UpdateManager(source, null, copy).CheckForUpdatesAsync())?.TargetFullRelease.Version.ToString();
+    }
+
     // What an installed copy is offered through the shared source, its feeds served from here:
     // each version's own, and one elsewhere offering 0.1.666, which no trusted list names.
     async Task<string?> OfferedAsync(ReleaseDiscovery discovery, string installed = "0.1.600", bool prereleases = true)
@@ -454,7 +270,7 @@ public sealed class HostUpdatesTests : IDisposable
             ["https://github.com/someone/agent-bridge/releases/download/v0.1.666/releases.win.json"] = ChannelFeed("0.1.666"),
             [Downloaded("0.1.665", "releases.win.json")] = ChannelFeed("0.1.666"),
         });
-        var source = new DiscoveredGithubSource(VelopackHostUpdates.Repository, prereleases, discovery, feeds, () => installed);
+        var source = new DiscoveredGithubSource(Repository, prereleases, discovery, feeds, () => installed);
         return (await new UpdateManager(source, null, copy).CheckForUpdatesAsync())?.TargetFullRelease.Version.ToString();
     }
 
@@ -525,7 +341,7 @@ public sealed class HostUpdatesTests : IDisposable
     }
 
     [Fact]
-    public async Task A_check_pressed_from_Home_Assistant_re_reads_the_CDN_fresh_and_asks_GitHub_nothing_with_the_CDN_switch_on()
+    public async Task A_pressed_check_re_reads_the_CDN_fresh_and_asks_GitHub_nothing_with_the_CDN_switch_on()
     {
         GitHubAnsweredAt(AMinuteAgo());
         var web = new FakeWeb
@@ -540,9 +356,8 @@ public sealed class HostUpdatesTests : IDisposable
         var copy = new TestVelopackLocator("AgentBridgeApp", "0.1.600", packages, null, null, null, "win");
         web.Cdn = () => Relayed($"[{Listed("0.1.602")}]");
         var feeds = new FakeDownloads(new() { [Downloaded("0.1.602", "releases.win.json")] = ChannelFeed("0.1.602") });
-        IHostUpdates updates = new VelopackHostUpdates(root, "default", () => { }, _ => { }, copy, discovery, downloader: feeds);
 
-        Assert.Equal("0.1.602", (await updates.CheckAsync(CancellationToken.None, pressed: true))?.Version);
+        Assert.Equal("0.1.602", await CheckAsync(discovery, copy, pressed: true, feeds));
         Assert.Equal((2, 0), (web.CdnRequests, web.GitHubRequests));
         Assert.Equal(ReleaseDiscovery.Sources.Cdn, discovery.Source);
     }
@@ -611,7 +426,7 @@ public sealed class HostUpdatesTests : IDisposable
             [Downloaded("0.1.3534", "releases.win.json")] = ChannelFeed("0.1.3534"),
             [Downloaded("0.1.3522", "releases.win.json")] = ChannelFeed("0.1.3522"),
         });
-        var source = new DiscoveredGithubSource(VelopackHostUpdates.Repository, true, discovery, feeds, () => "0.1.3000");
+        var source = new DiscoveredGithubSource(Repository, true, discovery, feeds, () => "0.1.3000");
 
         var offered = (await new UpdateManager(source, null, copy).CheckForUpdatesAsync())?.TargetFullRelease.Version.ToString();
 
@@ -906,60 +721,5 @@ public sealed class HostUpdatesTests : IDisposable
 
         Assert.Equal("0.1.601", await OfferedAsync(discovery));
         Assert.Equal((1, 1), (web.CdnRequests, web.GitHubRequests));
-    }
-
-    [Fact]
-    public async Task A_feed_txt_wins_over_the_cdn_and_github()
-    {
-        var feed = Directory.CreateDirectory(Path.Combine(root, "releases")).FullName;
-        File.WriteAllText(Path.Combine(feed, "releases.win.json"), ChannelFeed("0.1.605"));
-        File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(root, "app")).FullName, "feed.txt"), feed);
-        var web = new FakeWeb { Cdn = () => Relayed($"[{Listed("0.1.602")}]"), GitHub = () => Listing($"[{Listed("0.1.601")}]") };
-        using var discovery = new ReleaseDiscovery(Path.Combine(root, "app"), web, random: () => 0, cdn: true);
-        var packages = Directory.CreateDirectory(Path.Combine(root, "packages")).FullName;
-        var copy = new TestVelopackLocator("AgentBridgeApp", "0.1.600", packages, null, null, null, "win");
-        var updates = new VelopackHostUpdates(root, "default", () => { }, _ => { }, copy, discovery);
-
-        Assert.Equal("0.1.605", (await updates.CheckAsync(CancellationToken.None))?.Version);
-
-        Assert.Equal((0, 0), (web.CdnRequests, web.GitHubRequests));
-    }
-
-    [Fact]
-    public void Pre_releases_follow_the_apps_setting_for_the_profile_read_as_the_app_reads_it()
-    {
-        var updates = new VelopackHostUpdates(root, "work", () => { }, _ => { });
-        Assert.True(updates.Prereleases());
-        var file = Path.Combine(root, "app", "work-settings.json");
-        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-        File.WriteAllText(file, """{"prereleases": false}""");
-        Assert.False(updates.Prereleases());
-        File.WriteAllText(file, """{"Prereleases": false}""");
-        Assert.False(updates.Prereleases());
-        File.WriteAllText(file, """{"prereleases": true}""");
-        Assert.True(updates.Prereleases());
-        File.WriteAllText(file, "not json");
-        Assert.True(updates.Prereleases());
-        // Another profile's choice is its own.
-        File.WriteAllText(Path.Combine(root, "app", "default-settings.json"), """{"prereleases": false}""");
-        File.WriteAllText(file, "{}");
-        Assert.True(updates.Prereleases());
-    }
-
-    [Fact]
-    public async Task A_feed_that_is_configured_but_cannot_be_read_fails_the_check_rather_than_falling_back_to_github()
-    {
-        // A file another process holds without sharing: Windows refuses the read; elsewhere such
-        // locks are only advisory.
-        if (!OperatingSystem.IsWindows()) { return; }
-        Directory.CreateDirectory(Path.Combine(root, "app"));
-        var feed = Path.Combine(root, "app", "feed.txt");
-        File.WriteAllText(feed, Path.Combine(root, "releases"));
-        var updates = new VelopackHostUpdates(root, "default", () => { }, _ => { });
-        using (new FileStream(feed, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-        {
-            await Assert.ThrowsAsync<IOException>(() => updates.CheckAsync(CancellationToken.None));
-            Assert.Null(updates.ReleasesUrl);
-        }
     }
 }
