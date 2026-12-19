@@ -27,6 +27,15 @@ public sealed class AcpRuntime : IAcpLines, IAsyncDisposable
         return info;
     }
 
+    // `codex app-server` (X4): JSON-RPC lines over the same stdio. The model and the permissions are the thread's, not the
+    // command line's (CodexAppServerAdapter, CodexPermissions), so there is nothing else on it.
+    public static ProcessStartInfo Codex(string executable, string workingDirectory)
+    {
+        var info = new ProcessStartInfo(executable) { WorkingDirectory = workingDirectory, CreateNoWindow = true };
+        info.ArgumentList.Add("app-server");
+        return info;
+    }
+
     public static AcpRuntime Start(ProcessStartInfo info)
     {
         (info.UseShellExecute, info.CreateNoWindow) = (false, true);
