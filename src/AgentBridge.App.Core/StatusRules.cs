@@ -71,6 +71,9 @@ public static class StatusRules
     public static StatusLine For(Session s)
     {
         var line = Pick(s);
+        // The figure the phone shows (pwa/js/status.js queueSummary, #6853): the messages the host holds for this session.
+        if (s.QueueDeferral is { PendingCount: > 0 } q)
+        { line = line with { Facts = [.. line.Facts, q.OldestAgeSeconds >= 0 ? $"{q.PendingCount} queued, oldest {Words.Seconds(q.OldestAgeSeconds)}" : $"{q.PendingCount} queued"] }; }
         if (s.QueueDeferral?.LaneError is not null)
         { line = line with { Facts = [.. line.Facts, "Delivery lane parked; clear the input box at the machine"] }; }
         else if (s.QueueDeferral is { Reason: "composerNotEmpty", DraftBlocked: true })

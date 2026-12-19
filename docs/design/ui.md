@@ -1087,6 +1087,9 @@ owner changes them too.
 - **Native lane warning:** `queueDeferral.laneError` adds "Delivery lane parked; clear the input
   box at the machine" to the header, Details and accessible status, independently of the
   queued count or draft-blocking reason. It never replaces the actual session state or glyph.
+- **Native queue figure (#6853):** a `queueDeferral.pendingCount` above zero adds the phone's
+  words, "15 queued, oldest 25m" (no age when the host sends none), before the lane or draft
+  fact. Both apps read the host's own count; an away host reads Offline, never a figure.
 - **Line 2 is one line,** cut short at its end; the title is too. Every fact is still in the
   session's header or Details, and the row reads in full to a screen reader (§9.2).
 
