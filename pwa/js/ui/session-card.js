@@ -36,6 +36,7 @@ import { QuestionPanel, describeAnswer, describeClosed, renderQuestion, renderRe
 import { ReceiptClock, ReceiptTiming, LINGER_READ_MS, drawReceipt, drawn, receiptLive } from './receipt.js';
 import { answerability } from '../answers.js';
 import { escapedApprove } from '../escaped.js';
+import { INPUT_CAPABILITY } from '../question-input.js';
 import { ReplyBox } from './reply-view.js';
 import { EndSession } from './stop-view.js';
 import { SessionWindow } from './session-window.js';
@@ -1860,10 +1861,12 @@ export class SessionCard {
     const held = staleNote(ctx?.stale, this.machineName, 'answered');
     // An approval the host escaped anything in (#803): how Approve is given for it from here.
     const escapedMode = q && answerable ? escapedApprove(q, ctx.capabilities) : null;
+    // Whether Approve here names the Input drawn (P9a): the machine starting or stopping asking for it redraws the panel.
+    const inputGate = !!(q && answerable && typeof q.input === 'string' && (ctx.capabilities ?? []).includes(INPUT_CAPABILITY));
     if (this.#panel?.escaped) { this.#panel.escaped.title = displayName(s); }
     // A quiet hold starting or turning drawn changes the controls only: the panel stays, with what it says,
     // so a sheet open on it keeps the panel whose hold its signing checks (#950).
-    if (!this.#changed('question', [q, answerable, answerable ? ctx.hostId : null, able?.why, ctx?.readOnly ?? null, asker, held?.updating ? '' : holdKey(held), escapedMode])) { this.#panel?.setHeld(held); return; }
+    if (!this.#changed('question', [q, answerable, answerable ? ctx.hostId : null, able?.why, ctx?.readOnly ?? null, asker, held?.updating ? '' : holdKey(held), escapedMode, inputGate])) { this.#panel?.setHeld(held); return; }
     // The question this panel's answer is on its way for (or has gone for) is listed once more as one
     // the machine answers, as a host does while it types the answer in (#1572): the panel keeps
     // saying what became of the answer, and never "can only be answered at the machine".
@@ -1919,6 +1922,7 @@ export class SessionCard {
         asker,
         onSend: (typed) => this.#sent(typed),
         listed: () => this.#s?.question?.id === q.id,
+        capabilities: ctx.capabilities ?? [],
         escaped: escapedMode ? { mode: escapedMode === 'confirm' && !ctx.confirm ? 'device' : escapedMode, sign: ctx.confirm ?? null, title: displayName(s) } : null,
       });
       this.#askingTurns.set(q, (sameQuestion ? this.#askingTurns.get(old.q) : null) ?? { turn: s.activity.turn ?? null, closedPage: null });

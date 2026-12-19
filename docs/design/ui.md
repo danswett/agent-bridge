@@ -2011,12 +2011,14 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   hook's 300-character preview cut short with nothing marking it truncated, so a card draws that
   exactly as written and answers it at the machine. Other questions and the conversation keep
   their Markdown.
-- **An approval's Input** (P9a; v1-sessions.md, `inputShown`): an approval with `input` draws it
+- **An approval's Input** (P9a; v1-sessions.md, `inputShown`; app and PWA, whose one helper is
+  `pwa/js/question-input.js`): an approval with `input` draws it
   under its message, after "It runs:", exactly as an approval's text is drawn (escapes and their
   notes included). Approve names that text with `inputShown` to a host offering
   `sessions.approveInput`; Deny never does. A changed `input` under the same question is a changed
   question: the card draws it again. Such an approval is never answered in the Needs you lane,
   only on its card. A refusal (`inputNotShown`, `inputChanged`) shows on the question as any other.
+  A device that can't work out the digest says so under the controls on Approve, and sends nothing.
 - **Escaped approvals** (#803; copy and layout by the creative director, the token signed off by
   the owner): an approval with `escaped` (v1-sessions.md, "Escaped approvals").
   - **The card** (PWA and app): Approve becomes **"Approve once…"**; the ellipsis says it opens
