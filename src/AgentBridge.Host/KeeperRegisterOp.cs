@@ -13,10 +13,13 @@ namespace AgentBridge.Host;
 // registers. Until the registration is composed with the headless launch path (L3) the op refuses, naming the setting while it is off.
 // What the host tells its registered keeper (none of it secret: the launch's account is applied to the keeper's environment at spawn).
 // Codex: the codex executable, on a host that serves Codex keepers (X4); null otherwise, and then not in the ack at all.
-public sealed record KeeperHostDetails(string Account, string Store, string Copilot, string? Codex = null);
+// Copilot: null only on a host with no Copilot CLI, and only ever told to a Codex keeper (reviews of #8072 and #8078: a host with
+// Codex and no Copilot refused its own Codex keeper `unavailable`); a Copilot keeper is still refused there, before it is admitted.
+public sealed record KeeperHostDetails(string Account, string Store, string? Copilot, string? Codex = null);
 
+// details: what the keeper of this launch request is told, or null when the host cannot serve it (HeadlessLauncher.Details).
 public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration?> registration, Func<IProtocolChannel, KeeperProcess?>? client = null,
-    Func<KeeperHostDetails?>? details = null, Action<Guid, IProtocolChannel>? registered = null)
+    Func<Guid, KeeperHostDetails?>? details = null, Action<Guid, IProtocolChannel>? registered = null)
 {
     public const string Op = "keeper.register";
     public const string HeadlessOff = "headless-off";
@@ -46,13 +49,16 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
         if (version != Version) { return Refused("version", $"this host serves keeper version {Version}"); }
         // A client the host cannot read is refused as one before the host says anything of its own availability.
         if (this.client(channel) is not { } keeper) { return Refused(KeeperRegistration.NotSpawned, "the keeper process could not be read"); }
-        if (details?.Invoke() is not { } host) { return Refused("unavailable", "headless launch is not available on this host yet"); }
+        if (details?.Invoke(request) is not { } host) { return Refused("unavailable", "headless launch is not available on this host yet"); }
         var refused = await admit.RegisterAsync(request, nonce, keeper, ct);
         if (refused is not null) { return Refused(refused, "the registration was refused"); }
         // L4: the host reaches this keeper on this connection (KeeperChannels).
         registered?.Invoke(request, channel);
-        return host.Codex is { } codex ? new { result = "registered", account = host.Account, store = host.Store, copilot = host.Copilot, codex }
-            : new { result = "registered", account = host.Account, store = host.Store, copilot = host.Copilot };
+        // A runtime this host does not have is left out of the ack, never sent as null: with both it is the ack it always was.
+        var ack = new Dictionary<string, string> { ["result"] = "registered", ["account"] = host.Account, ["store"] = host.Store };
+        if (host.Copilot is { } copilot) { ack["copilot"] = copilot; }
+        if (host.Codex is { } codex) { ack["codex"] = codex; }
+        return ack;
     }
 
     internal static KeeperProcess? PipeClient(IProtocolChannel channel) => PipeClient((channel as LocalChannel)?.Peer);

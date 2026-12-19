@@ -84,4 +84,25 @@ public sealed class KeeperCommandCodexTests
             Assert.Equal((null, "bad-ack"), KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", codex = bad })));
         }
     }
+
+    // Reviews of #8072 and #8078: a host with Codex and no Copilot has no CLI to name, and its Codex keeper read that ack as bad.
+    [Fact]
+    public void A_Codex_keeper_reads_an_ack_that_names_no_copilot_and_a_Copilot_keeper_still_calls_it_a_bad_ack()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var codexOnly = Json(new { result = "registered", account = "acct", store = @"C:\store", codex = @"C:\tools\codex.exe" });
+        var launch = new KeeperArguments(Request, Nonce, @"C:\work", AcpPermissions.AllowAll, null, Agent: KeeperArguments.Codex);
+
+        var (host, refused) = KeeperCommand.ReadAck(codexOnly, KeeperArguments.Codex);
+        Assert.Equal((new KeeperHostDetails("acct", @"C:\store", null, @"C:\tools\codex.exe"), (string?)null), (host, refused));
+        Assert.Equal(@"C:\tools\codex.exe", KeeperCommand.Runtime(launch, host!).FileName);
+
+        Assert.Equal((null, "bad-ack"), KeeperCommand.ReadAck(codexOnly));
+        Assert.Equal((null, "bad-ack"), KeeperCommand.ReadAck(codexOnly, KeeperArguments.Copilot));
+        // Neither runtime named, or a copilot that is there and is not a full path: a bad ack to a Codex keeper too.
+        Assert.Equal((null, "bad-ack"), KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store" }), KeeperArguments.Codex));
+        Assert.Equal((null, "bad-ack"), KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = "copilot", codex = @"C:\tools\codex.exe" }), KeeperArguments.Codex));
+        // Should a Copilot keeper ever hold details with no CLI, it starts nothing.
+        Assert.Equal(KeeperCommand.NoCopilot, Assert.Throws<InvalidOperationException>(() => KeeperCommand.Runtime(launch with { Agent = KeeperArguments.Copilot }, host!)).Message);
+    }
 }

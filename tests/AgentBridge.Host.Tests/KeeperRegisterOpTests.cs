@@ -135,7 +135,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
 
     static readonly KeeperHostDetails Details = new("acct", @"C:\store", @"C:\tools\copilot.exe");
     static KeeperRegisterOp Op(Func<bool> enabled, Func<KeeperRegistration?> registration, Func<AgentBridge.Transport.IProtocolChannel, KeeperProcess?> client) =>
-        new(enabled, registration, client, () => Details);
+        new(enabled, registration, client, _ => Details);
 
     // Eng's L5 condition 3: a keeper of another protocol version is refused, and the ack tells the keeper the host's non-secret details.
     [Fact]
@@ -161,10 +161,28 @@ public sealed class KeeperRegisterOpTests : IDisposable
         var plain = JsonSerializer.SerializeToElement(await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce)));
         Assert.Equal(["result", "account", "store", "copilot"], plain.EnumerateObject().Select(p => p.Name));
 
-        var serving = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details with { Codex = @"C:\tools\codex.exe" });
+        var serving = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, _ => Details with { Codex = @"C:\tools\codex.exe" });
         var ack = JsonSerializer.SerializeToElement(await serving.HandleAsync(new Chan(), Body(request, nonce)));
         Assert.Equal(["result", "account", "store", "copilot", "codex"], ack.EnumerateObject().Select(p => p.Name));
         Assert.Equal(@"C:\tools\codex.exe", ack.GetProperty("codex").GetString());
+    }
+
+    // Reviews of #8072 and #8078: the host is asked what the keeper of THIS launch is told (a Codex keeper needs no Copilot CLI),
+    // and a runtime the host does not have is left out of the ack.
+    [Fact]
+    public async Task The_ack_is_the_one_for_the_registering_launch_and_leaves_out_a_copilot_the_host_does_not_have()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var asked = new List<Guid>();
+        var codexOnly = new KeeperRegisterOp(() => true, () => registration, _ => Keeper,
+            launch => { asked.Add(launch); return new("acct", @"C:\store", null, @"C:\tools\codex.exe"); });
+
+        var ack = JsonSerializer.SerializeToElement(await codexOnly.HandleAsync(new Chan(), Body(request, nonce)));
+
+        Assert.Equal([request], asked);
+        Assert.Equal(["result", "account", "store", "codex"], ack.EnumerateObject().Select(p => p.Name));
+        Assert.Equal((KeeperHostDetails?)new("acct", @"C:\store", null, @"C:\tools\codex.exe"), KeeperCommand.ReadAck(ack, AgentBridge.Inbox.Keeper.KeeperArguments.Codex).Host);
     }
     // #7424 (#7313 P3): a keeper from before the version field (a request and a nonce only) is another version, refused as one.
     [Fact]
@@ -184,7 +202,7 @@ public sealed class KeeperRegisterOpTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
-        var reply = await new KeeperRegisterOp(() => true, () => registration, _ => null, () => null).HandleAsync(new Chan(), Body(request, nonce));
+        var reply = await new KeeperRegisterOp(() => true, () => registration, _ => null, _ => null).HandleAsync(new Chan(), Body(request, nonce));
         Assert.Equal(("refused", KeeperRegistration.NotSpawned), (Of(reply, "result"), Of(reply, "reason")));
     }
 
@@ -249,11 +267,11 @@ public sealed class KeeperRegisterOpTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
         var recorded = new List<Guid>();
-        var other = new KeeperRegisterOp(() => true, () => registration, _ => Keeper with { Pid = 4343 }, () => Details, (r, _) => recorded.Add(r));
+        var other = new KeeperRegisterOp(() => true, () => registration, _ => Keeper with { Pid = 4343 }, _ => Details, (r, _) => recorded.Add(r));
         await other.HandleAsync(new Chan(), Body(request, nonce));
         Assert.Empty(recorded);
 
-        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details, (r, _) => recorded.Add(r));
+        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, _ => Details, (r, _) => recorded.Add(r));
         await op.HandleAsync(new Chan(), Body(request, nonce));
         Assert.Equal([request], recorded);
     }

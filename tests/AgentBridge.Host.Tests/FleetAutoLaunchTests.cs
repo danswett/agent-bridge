@@ -119,6 +119,43 @@ public sealed class FleetAutoLaunchTests
             listed with { InboundLocal = new() { Launch = new(["approved"], ["claude"], [], true) } }));
     }
 
+    // Review of #8093: placement dropped the headless requirement, so `--target auto` could choose a host whose headless Codex
+    // is off, which then refused. A console Codex launch never needed the offer, and Copilot's headless placement is as it was.
+    [Theory]
+    [InlineData("codex", true, true, true)]
+    [InlineData("codex", true, null, false)]
+    [InlineData("codex", null, null, true)]
+    [InlineData("copilot", true, null, true)]
+    public void A_host_is_a_candidate_for_a_headless_Codex_launch_only_while_it_offers_one(string agent, bool? headless, bool? offers, bool eligible)
+    {
+        var offered = new LaunchOptions { Defaults = new() { Permissions = "ask" },
+            Agents = [new() { Id = agent, Label = agent, Kind = agent == "codex" ? AgentKind.Codex : AgentKind.Copilot, Headless = offers }] };
+        Assert.Equal(eligible, FleetAutoLaunch.Offers(new("repo", agent, null, null, null, Headless: headless), offered, true, new([], [agent], [])));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(null)]
+    public async Task Placement_asks_this_host_and_its_peers_with_the_launchs_headless_requirement(bool? headless)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReply, depth: 1);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var link = new Link();
+        FleetPlacementQuery? local = null;
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty, "worker", "repo", "codex", "auto", Permissions: "allowAll", Headless: headless);
+        var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root), LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!,
+            (query, _) => { local = query; return Task.FromResult(Candidate(Self)); },
+            (_, _) => Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed), null, false, null, null, null)));
+
+        await adapter.RunAsync(caller, input);
+
+        Assert.NotNull(local);
+        Assert.Equal((headless, headless), (local.Headless, link.Query?.Headless));
+    }
+
     [Theory]
     [InlineData("agency", "worker", "ask", true, true, true)]
     [InlineData("agency", "worker", "ask", false, true, false)]

@@ -182,7 +182,7 @@ public static class McpTools
         var machine = (string?)options["machine"];
         // Owner (Dec 14): headless as fleet launch --headless; unset, the host decides (headless by default where it can take it, Dec 15) and
         // false is typed (--typed). Its ACP runtime applies only the model, so an asked-for headless with an effort or context (given or from a
-        // role) is refused here with the CLI's words; the host checks the rest (copilot, a plain workspace, agents.headless.copilot).
+        // role) is refused here with the CLI's words; the host checks the rest (copilot or codex, a plain workspace, that agent's switch).
         bool? headless = options["headless"] is JsonValue hv && hv.TryGetValue<bool>(out var on) ? on : null;
         var (effort, context) = role is null ? ((string?)options["effort"], (string?)options["context"]) : (role.Effort, role.Context);
         if (headless == true && (effort is not null || context is not null))
