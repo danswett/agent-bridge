@@ -244,6 +244,24 @@ test.describe('on a phone', () => {
     await expect(alertLine).not.toHaveText('');
   });
 
+  test('a machine\'s failed launch is not said again however many local complaints came after it', async ({ page }) => {
+    const alertLine = page.locator('.receipt-alert');
+    const hush = () => page.evaluate(() => { document.querySelector('.receipt-alert').textContent = ''; });
+    await openDemo(page);
+    await openPanel(page);
+    await script(page, { outcome: 'refused', reason: 'the headless launch store has no room' });
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    await field(page, 'agent').selectOption('codex');
+    for (let i = 0; i < 65; i++) { await launchButton(page).click(); }
+    await expect(alertLine).toHaveText('Not launched: Codex starts its session only on a first message; give it a prompt.');
+    await hush();
+    await field(page, 'prompt').fill('Add pagination.');
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    await page.waitForTimeout(300);
+    await expect(alertLine).toHaveText('');
+  });
+
   test('a remembered workspace no longer offered falls back to the configured default, not the first offered (#7961)', async ({ page }) => {
     await page.addInitScript(() => {
       let demo;

@@ -229,9 +229,11 @@ export class LaunchPanel {
   // changes, not until the machine's next list redraws the panel (ui.md §7).
   #localLine = null;
   // Each failure said on the alert line, by its launch attempt or its press of Launch: shown again (another machine picked and back,
-  // a local error cleared), it is not said again.
+  // a local error cleared), it is not said again. By machine, the key of its current launch said, kept until that launch is replaced;
+  // and the press whose complaint was said last.
   #localSeq = 0;
-  #said = new Set();
+  #saidLocal = 0;
+  #saidLaunch = new Map();
   // The launch request whose "Try again in a moment" has been timed, and the one whose line is over.
   #busyFor = null;
   #busyEnded = null;
@@ -1383,10 +1385,16 @@ export class LaunchPanel {
     this.#jumpVisibility = null;
   }
 
-  #sayOnce(key, text) {
-    if (this.#said.has(key)) { return; }
-    this.#said.add(key);
-    if (this.#said.size > 64) { this.#said.delete(this.#said.values().next().value); }
+  #sayLocal(text) {
+    if (this.#saidLocal === this.#localSeq) { return; }
+    this.#saidLocal = this.#localSeq;
+    sayAlert(text);
+  }
+
+  #sayLaunch(entry, text) {
+    const key = `${entry?.request} ${entry?.attempts} ${entry?.state} ${entry?.outcome}`;
+    if (this.#saidLaunch.get(entry?.hostId) === key) { return; }
+    this.#saidLaunch.set(entry?.hostId, key);
     sayAlert(text);
   }
 
@@ -1420,7 +1428,7 @@ export class LaunchPanel {
     const alert = shown.tone === 'bad';
     e.status.setAttribute('aria-live', alert ? 'off' : 'polite');
     if (e.status.textContent !== shown.text) { e.status.textContent = shown.text; }
-    if (alert) { this.#sayOnce(this.#localLine ? `local ${this.#localSeq}` : `${entry?.hostId} ${entry?.request} ${entry?.attempts} ${entry?.state} ${entry?.outcome}`, shown.text); }
+    if (alert) { if (this.#localLine) { this.#sayLocal(shown.text); } else { this.#sayLaunch(entry, shown.text); } }
     e.status.className = `answer-status launch-status${shown.tone ? ` ${shown.tone}` : ''}`;
     this.root.setAttribute('aria-busy', launchPending(entry) ? 'true' : 'false');
     e.resend.hidden = entry?.state !== 'failed';
