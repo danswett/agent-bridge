@@ -72,4 +72,21 @@ public sealed class KeeperCommandClaudeTests
         lines.Close();
         await Assert.ThrowsAnyAsync<Exception>(() => negotiate);
     }
+
+    [Fact]
+    public async Task Only_the_Claude_processs_exit_ends_its_session()
+    {
+        var lines = new Lines();
+        var adapter = KeeperCommand.ClaudeAdapter(Session, lines);
+        var exited = new TaskCompletionSource<int>();
+        var ending = KeeperCommand.EndOnExit(exited.Task, adapter);
+        var first = adapter.SubscribeAsync(0, default).FirstAsync().AsTask();
+        lines.Close();
+        await Task.Delay(100);
+        Assert.False(first.IsCompleted);
+
+        exited.SetResult(0);
+        await ending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("ended", (await first.WaitAsync(TimeSpan.FromSeconds(5))).Kind);
+    }
 }

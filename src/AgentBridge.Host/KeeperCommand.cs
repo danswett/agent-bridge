@@ -92,7 +92,7 @@ public static class KeeperCommand
                         _ = KeeperWatch.RunAsync(() => claude.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
                         turns = () => claude.TurnReport;
                         // The process's real exit ends the session and closes its questions, not only its stdout closing.
-                        _ = runtime.Exited.ContinueWith(_ => claude.ProcessExited(), TaskScheduler.Default);
+                        _ = EndOnExit(runtime.Exited, claude);
                     }
                     else
                     {
@@ -149,6 +149,9 @@ public static class KeeperCommand
             catch (Exception e) { error.WriteLine($"keeper: closing the host link failed: {e.GetType().Name}"); }
         }
     }
+
+    // Only the process's exit says a Claude session ended (ProcessExited): its stdout closing leaves the outcome unknown.
+    internal static Task EndOnExit(Task exited, ClaudeStreamJsonAdapter claude) => exited.ContinueWith(_ => claude.ProcessExited(), TaskScheduler.Default);
 
     // The Claude adapter for a launch, under the session id its command line names. The model and the permissions are on that line.
     internal static ClaudeStreamJsonAdapter ClaudeAdapter(string session, AgentBridge.Inbox.Adapters.Copilot.IAcpLines lines) =>
