@@ -435,6 +435,21 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal(Tone.Warn, launch.StatusTone);
     }
 
+    // Chief S54 (Dec 18, owner P1): plain words in place of the code, and the session to open; a host from before sends the code alone.
+    [Theory]
+    [InlineData(true, "This session is still running headless. Open it instead.")]
+    [InlineData(false, "This session is still running headless. Open it from the list instead.")]
+    public async Task A_resume_of_a_session_still_running_headless_says_so_and_offers_to_open_it(bool current, string expected)
+    {
+        outcome = _ => current
+            ? new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" }
+            : new LaunchResult(LaunchOutcome.Refused, "unsupported:console-retired");
+        ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        Assert.Equal((expected, Tone.Warn, current), (launch.StatusText, launch.StatusTone, launch.ShowOpen));
+    }
+
     [Fact]
     public async Task A_launch_whose_response_is_lost_is_sent_again_with_the_same_request_and_starts_once()
     {

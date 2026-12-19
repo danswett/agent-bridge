@@ -57,6 +57,8 @@ const bytes = (s) => new TextEncoder().encode(s).length;
 // is drawn in the waiting form (progress), and nothing retries it.
 export const launchPending = (entry) => !!entry && (entry.state === 'sending' || entry.state === 'waiting');
 
+const CONSOLE_RETIRED = 'unsupported:console-retired';
+
 // What a launch's progress or outcome says. tone: progress | ok | warn | bad. session: the id of
 // the session it started, when known; a start without one has no card to open, so it says where
 // to find it.
@@ -90,6 +92,10 @@ export function describeLaunch(entry, { machineName, session = entry?.detail?.se
       return { text: `${prefix}${sentence(reason)}${retry}`, tone: 'warn' };
     }
     case 'refused':
+      // Chief S54 (Dec 18, owner P1): a resume of a session its keeper still holds, in plain words; a host from before sends the code alone.
+      if (d.code === CONSOLE_RETIRED || entry.reason === CONSOLE_RETIRED) {
+        return { text: `This session is still running headless. Open it${session ? '' : ' from the list'} instead.`, tone: 'warn' };
+      }
       return { text: `Not launched: ${sentence(entry.reason ?? 'the machine refused it')}`, tone: 'bad' };
     default:
       return { text: `Couldn't launch${entry.reason ? `: ${sentence(entry.reason)}` : '. Check at the machine.'}`, tone: 'bad' };

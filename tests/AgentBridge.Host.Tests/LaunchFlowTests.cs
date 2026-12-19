@@ -1613,13 +1613,18 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     public async Task An_inbox_owned_session_is_not_resumed_into_a_console()
     {
         // inbox-contract §9: its keeper may still hold it; a console agent on the same transcript would be a second writer.
+        // Chief S54 (Dec 18, owner P1): said in plain words, naming the session so the form can open it, and not offered under Resume.
         const string Id = "56565656-5656-4565-8565-565656565656";
         Resumable(Id, app, "Ship the release");
+        Resumable("11111111-1111-4111-8111-111111111111", app, "Fix the flaky test");
         host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"),
             launcher: Launcher(Config(), inputOwnership: new OwnedByInbox(Id))).HandleAsync;
         var ch = await OpenAsync();
 
-        Assert.Equal(("refused", IInputOwnership.ConsoleRetired), Pair(await LaunchAsync(ch, new { resume = Id, prompt = "carry on" })));
+        var options = await RequestAsync(ch, LaunchProtocol.Options, new { });
+        Assert.Equal(["11111111-1111-4111-8111-111111111111"], options.GetProperty("resumable").EnumerateArray().Select(r => r.GetProperty("id").GetString()));
+        var refused = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+        Assert.Equal(("refused", LaunchService.StillHeadlessReason, IInputOwnership.ConsoleRetired, Id), (refused.Outcome_, refused.Reason, refused.Code, refused.Session));
         Assert.Empty(starter.Specs);
     }
 

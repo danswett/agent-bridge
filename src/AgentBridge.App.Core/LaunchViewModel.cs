@@ -921,6 +921,7 @@ public sealed partial class LaunchViewModel : Observable
             "busy" when e.Payload is LaunchRequest { Resume: not null } && e.Reason is { } w && w.StartsWith("Held:", StringComparison.Ordinal)
                 => ($"{(string.IsNullOrEmpty(machineName) ? "The machine" : machineName)} is still finding its sessions. Try Launch again in a moment.", Tone.Progress),
             "busy" => (BusyText(e.Reason), Tone.Warn),
+            "refused" when StillHeadless(e) is { } text => (text, Tone.Warn),
             "refused" => ($"Not launched: {Sentence(e.Reason ?? "the machine refused it")}", Tone.Bad),
             _ => ($"Couldn't launch{(e.Reason is { } f ? $": {Sentence(f)}" : ". Check at the machine.")}{Again(e, machineName)}", Tone.Bad),
         };
@@ -935,6 +936,15 @@ public sealed partial class LaunchViewModel : Observable
     }
 
     static string NameOr(string? name) => string.IsNullOrEmpty(name) ? "The machine" : name;
+
+    // Chief S54 (Dec 18, owner P1): a resume of a session its keeper still holds, in plain words. A host from before says only the code, without the session.
+    const string ConsoleRetired = "unsupported:console-retired";
+    static string? StillHeadless(Delivery e)
+    {
+        var r = Result(e);
+        if (r?.Code != ConsoleRetired && e.Reason != ConsoleRetired) { return null; }
+        return r?.Session is not null ? "This session is still running headless. Open it instead." : "This session is still running headless. Open it from the list instead.";
+    }
 
     // What Try again sends: the launch as it was pressed, which the form may no longer show.
     static string Again(Delivery e, string? machineName)

@@ -183,7 +183,7 @@ Result: `{ "outcome", "reason", "code", "session", "launched" }`:
 | `unconfirmed` | The agent's process was started, but the host cannot say its session runs: it had not registered within the host's wait (60 s; a first launch that has to sign in can take longer), or the agent is asking a question in its window that only a person at the machine answers (whether to trust the folder; Codex's hook review). `reason` says which; `session` is set when the id is known in advance (Copilot, Agency, Claude, a resume). Never retried | Only the process: it may be [waiting at a question](#left-waiting-at-a-question) with no session |
 | `failed` | The host tried, and the agent did not run: it could not be started, or its process exited before its session registered | No session |
 | `busy` | A session launched earlier on this machine is waiting for a person to answer whether to trust its folder, or the host's discovery is held ([below](#while-discovery-is-held)). `reason` says which. Nothing was started | No |
-| `refused` | Nothing was started: an invalid request, a value the machine does not offer (`reason` lists what it does), no approved workspace, a session to resume that is not on the list or is running, its folder no longer approved, worktree isolation that failed or is at its cap, a session from another machine that could not be brought (the reason says only that, "the session couldn't be brought from the other machine"; the other machine's own words go to this host's log, #1021), a prompt too long for the command line, attachments the agent cannot take, launching off, agent-ha-bridge active for the user, an elevated host or one not on the desktop, or a platform without launching | No |
+| `refused` | Nothing was started: an invalid request, a value the machine does not offer (`reason` lists what it does), no approved workspace, a session to resume that is not on the list or is running (one still running headless has `code` `unsupported:console-retired` and its `session`, below), its folder no longer approved, worktree isolation that failed or is at its cap, a session from another machine that could not be brought (the reason says only that, "the session couldn't be brought from the other machine"; the other machine's own words go to this host's log, #1021), a prompt too long for the command line, attachments the agent cannot take, launching off, agent-ha-bridge active for the user, an elevated host or one not on the desktop, or a platform without launching | No |
 
 `reason` is present for anything but `started`. With `unconfirmed` or `busy` because a launched
 agent is asking whether to trust its folder, `trust` is that [question](#folder-trust). `launched` says what was settled on, after the
@@ -248,6 +248,11 @@ one under it. Only when that cannot be told is a session started after the launc
 then only if no other Codex launch could claim it; no session is ever bound to two launches.
 While a launch's agent runs, the session it was started on is not resumable: it is left out of
 `resumable`, and a resume of it is `refused`, even after its launch has answered.
+A session still running headless (its keeper holds its input) is likewise left out of `resumable`.
+A resume of it is `refused` with `code` `unsupported:console-retired`, `session` set to its id, and
+the reason "This session is still running headless. Open it instead.", so a client offers to open
+it. A host from before this sent `unsupported:console-retired` as the reason, with no `code`; a
+client treats that reason the same and says to open it from the list.
 
 ## Folder trust
 

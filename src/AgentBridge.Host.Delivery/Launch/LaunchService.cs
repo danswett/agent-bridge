@@ -660,7 +660,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 title = Repeated(title, e.Id);
                 if (!labels.Add(title)) { continue; }
             }
-            if (!excluded.Contains(e.Id)) { offered.Add(new Offered(e, title, workspace!.Label)); }
+            if (!excluded.Contains(e.Id) && options.InputOwnership?.InboxOwns(e.Id) != true) { offered.Add(new Offered(e, title, workspace!.Label)); }
         }
         return (offered, omitted);
     }
@@ -1065,6 +1065,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
             // Settle reads the resume list for a resume only; a transfer brings its own session.
             var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null);
+            // A session its keeper still holds is said so first, held discovery or not: it is running, only headless.
+            if (request.Resume is { } ownedId && options.InputOwnership?.InboxOwns(ownedId) == true) { return StillHeadless(ownedId); }
             // A resume not on the list while discovery is held may be of a session that is
             // running unseen; that cannot be told until a complete pass, so it waits.
             if (request.Resume is { } resumeId && source.Held is { } held
@@ -1909,7 +1911,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 return Refused("that session is already running; two agents on one session would corrupt it");
             }
-            if (plan.Resume is { } owned && options.InputOwnership?.InboxOwns(owned.Id) == true) { return Refused(IInputOwnership.ConsoleRetired); }
+            if (plan.Resume is { } owned && options.InputOwnership?.InboxOwns(owned.Id) == true) { return StillHeadless(owned.Id); }
             // Or whose agent's discovery became held meanwhile. And a new Codex session, which is
             // bound to its launch as the first new Codex session to appear: with Codex's
             // discovery held, one that was running unseen could appear first and be taken for it.
@@ -3274,6 +3276,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     static LaunchResult Refused(string reason) => new(LaunchOutcome.Refused, reason);
     static LaunchResult Refused(string reason, string code) => new(LaunchOutcome.Refused, reason) { Code = code };
+    // Chief S54 (Dec 18, owner P1): a resume of a session its keeper still holds, in words a person reads, naming it so the form can open it.
+    public const string StillHeadlessReason = "This session is still running headless. Open it instead.";
+    static LaunchResult StillHeadless(string id) => new(LaunchOutcome.Refused, StillHeadlessReason) { Code = IInputOwnership.ConsoleRetired, Session = id };
     static LaunchResult QueueTimedOut => new(LaunchOutcome.Failed, "queue-timeout") { Code = "queue-timeout" };
     // The fixed codes of an unconfirmed launch that did start: its session registered but its window was not seen
     // ready, or its process started but no session appeared in time. A receipt carries them in place of the free text.

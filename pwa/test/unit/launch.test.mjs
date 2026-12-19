@@ -234,6 +234,10 @@ test('what a launch says matches its outcome, and a started session says where i
   assert.equal(describeLaunch(done('unconfirmed', { reason: 'it is asking whether to trust its folder; answer that at the machine' })).tone, 'warn');
   assert.match(describeLaunch(done('busy', { reason: 'a session is waiting at its trust prompt' })).text, /^Not launched: a session is waiting at its trust prompt\. Try again/);
   assert.equal(describeLaunch(done('refused', { reason: 'no workspace is approved' })).text, 'Not launched: no workspace is approved.');
+  // Chief S54 (Dec 18): a session still running headless, in plain words; a host from before sends the code alone, without the session.
+  assert.deepEqual(describeLaunch(done('refused', { reason: 'This session is still running headless. Open it instead.', detail: { code: 'unsupported:console-retired', session: 's1' } })),
+    { text: 'This session is still running headless. Open it instead.', tone: 'warn' });
+  assert.equal(describeLaunch(done('refused', { reason: 'unsupported:console-retired' })).text, 'This session is still running headless. Open it from the list instead.');
   assert.equal(describeLaunch(done('failed', { reason: 'it exited' })).tone, 'bad');
   assert.equal(describeLaunch({ state: 'waiting' }, { machineName: 'Desk' }).tone, 'progress');
   assert.match(describeLaunch({ state: 'sending' }, { machineName: 'Desk' }).text, /on Desk/);
