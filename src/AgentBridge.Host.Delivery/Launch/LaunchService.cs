@@ -863,23 +863,24 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         bool Same(ResumeEntry e) => string.Equals(e.Id, id, StringComparison.OrdinalIgnoreCase);
         if ((await CandidatesAsync(executables, ct)).FirstOrDefault(Same) is { } listed) { return listed; }
         var copilotLauncher = CopilotLauncher(executables);
-        if (copilotLauncher is not null) { await Task.Run(() => RestoreArchived(id), ct); }
         if (await Task.Run(() => resumable.Find(id, Kinds(executables, copilotLauncher)), ct) is not { } found) { return null; }
         if (found.Agent == AgentKind.Copilot) { found = found with { Launcher = copilotLauncher! }; }
         return source.Held is { } held && held.Agents.Contains(found.Agent) ? null : found;
     }
 
-    // A Copilot session ResumableRetention archived is moved back before it is looked up, so it resumes as before.
-    void RestoreArchived(string id)
+    // A Copilot session ResumableRetention archived is moved back before it is looked up, so it resumes as before. True: moved back.
+    bool RestoreArchived(string id)
     {
         if (!Guid.TryParseExact(id, "D", out _) || Directory.Exists(Path.Combine(options.CopilotHome, "session-state", id))
-            || !Directory.Exists(Path.Combine(options.CopilotHome, "session-state-archive", id))) { return; }
+            || !Directory.Exists(Path.Combine(options.CopilotHome, "session-state-archive", id))) { return false; }
         if (new CopilotResumableFolders(options.CopilotHome).Restore(id))
         {
             log($"resumable retention: restored {id}");
             resumable.Forget();
+            return true;
         }
-        else { log($"resumable retention: could not restore {id}"); }
+        log($"resumable retention: could not restore {id}");
+        return false;
     }
 
     // "<summary> - <folder>", the agent named when the list holds more than one kind, cut to 120
@@ -1180,6 +1181,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             using var resumeHold = ResumingHold(request.Resume);
             // Settle reads the resume list for a resume only; a transfer brings its own session.
             var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null);
+            // Restored under the hold before either lookup is trusted: a pass still running may have archived it just before the hold, its
+            // entry still listed until that pass ends. A restore forgets the list, so it is read again.
+            if (request.Resume is { } archivedId && CopilotLauncher(resolved.Executables) is not null
+                && await Task.Run(() => RestoreArchived(archivedId), ct))
+            {
+                resolved = await ResolveAsync(ct, listResumable: true);
+            }
             // A resume not on the list while discovery is held may be of a session that is
             // running unseen; that cannot be told until a complete pass, so it waits.
             if (request.Resume is { } resumeId && source.Held is { } held

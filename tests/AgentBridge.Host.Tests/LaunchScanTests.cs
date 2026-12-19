@@ -279,6 +279,22 @@ public sealed class LaunchScanTests : LaunchFlowFixture
         Assert.False(Directory.Exists(archived));
     }
 
+    // #8176 read: a pass still running archived it after the list was read and before the resume's hold, so its entry is still listed.
+    [Fact]
+    public async Task A_warm_listed_resume_archived_by_an_unfinished_pass_is_restored_before_it_starts()
+    {
+        Stored(First, "Old work", DateTime.UtcNow.AddDays(-30));
+        var service = Service(new Scans(), agencyInstalled: false);
+        Assert.Contains((await service.OptionsAsync()).Resumable, e => e.Id == First);
+        var archived = Archive(First);
+
+        var result = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
+
+        Assert.Equal((LaunchOutcome.Started, First), (result.Outcome, result.Session));
+        Assert.True(Directory.Exists(Path.Combine(f.CopilotHome, "session-state", First)));
+        Assert.False(Directory.Exists(archived));
+    }
+
     [Fact]
     public async Task A_resume_is_held_from_retention_while_it_is_looked_up_before_it_starts()
     {
