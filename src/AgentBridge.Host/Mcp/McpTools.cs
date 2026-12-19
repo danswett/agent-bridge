@@ -154,15 +154,17 @@ public static class McpTools
 
     // Converts another session to headless by the host's session.to-headless, which holds every rule (own session, in a turn, audit). The host
     // waits for the console to exit and the keeper to load the session, so the call waits as long. A lost answer is "unknown": look first.
-    public static async Task<JsonObject> ToHeadlessAsync(IMcpCalls host, string id, CancellationToken ct = default)
+    public static async Task<JsonObject> ToHeadlessAsync(IMcpCalls host, string id, string? machine = null, CancellationToken ct = default)
     {
         JsonObject? result;
-        try { result = Node(await host.CallAsync(SessionHeadless.Op, new ToHeadlessRequest(id), TimeSpan.FromMinutes(3), ct))?.AsObject(); }
+        try { result = Node(await host.CallAsync(SessionHeadless.Op, new ToHeadlessRequest(id, machine), TimeSpan.FromMinutes(machine is null ? 3 : 5), ct))?.AsObject(); }
         catch (McpToolException e)
         {
             return new JsonObject { ["id"] = id, ["outcome"] = e.Kind == McpFailure.Unavailable ? "unknown" : "refused", ["reason"] = e.Message };
         }
-        var answer = new JsonObject { ["id"] = id, ["outcome"] = (string?)result?["outcome"] == "converted" ? "converted" : "refused" };
+        // unconfirmed: another machine's answer was lost, so the session may have been converted.
+        var answer = new JsonObject { ["id"] = id, ["outcome"] = (string?)result?["outcome"] == "converted" ? "converted"
+            : (string?)result?["reason"] == "unconfirmed" ? "unknown" : "refused" };
         if (result?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0) { answer["reason"] = reason; }
         return answer;
     }

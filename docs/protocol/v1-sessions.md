@@ -1670,7 +1670,13 @@ is `{ "id": "<session id>" }` (`ToHeadlessRequest`); callers are those of
 converted, 4 refused, 1 result unavailable, 2 invalid arguments). On the pipe an agent
 session with its credential may also convert (Phase 1, grantless): the same command with
 `AGENT_BRIDGE_TOKEN` set, or the MCP `convert_to_headless` tool. It may convert any of the
-person's sessions on this machine except its own (`own-session`); inside an agent session the
+person's sessions except its own (`own-session`), on this machine or, with `target` (`--target`
+or MCP `machine`: a device id, or for the command also a node id), on another present host of
+the account, which converts and audits it ([fleet-grants.md](../design/fleet-grants.md), convert to
+headless). There `remote-unavailable`, `target-offline`, `peer-not-trusted`, `kill-switch`,
+`warming-up`, `scope` and `policy` refuse before anything is converted, and `unconfirmed` means
+the answer was lost and the session may have been converted (command exit 1; MCP `unknown`). A
+`target` from a person's channel is refused `scope`. Inside an agent session the
 command without the credential is refused. Every conversion writes `attempted`, then
 `converted` or `refused` (reason code only) to the agent audit log as op `session.to-headless`.
 It is never refused for that bookkeeping (owner, Dec 14, 2026): a row that cannot be written is

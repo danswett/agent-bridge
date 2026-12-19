@@ -600,6 +600,16 @@ account and the authenticated peer. The target then ends by its own record under
 whose process it knows, only a working one needing `force`; its kill switches, read-only and audit still apply. No Chief attestation is sent (`chiefOverride` is dropped by the sender), there being no standing to override. The source keeps its own `agents.restrictions`, as a local end does: while they are on (or unreadable) only a depth-0, non-adopted `read+reply+launch` caller may send one, checked before and after signing. An `ended` receipt counts only when it names the session asked for; otherwise the end is `unconfirmed`. Only rejects are rate-capped, the stop path's grantless refusals included (a peer past the cap is refused `policy`); an end that goes ahead spends nothing. Exactly one shared receiver instance is
 wired, reachable from the relay channel only.
 
+Wire operation, convert to headless (Phase 1, grantless; Chief, Dec 15). `fleet.to-headless` (`FleetRemoteHeadless`, listed in
+`RemoteAuthorization.HostOperations`) carries `{envelope, convert: {version: 1, request, session}, signPoint, subject}` with envelope action
+`session.to-headless` and the all-zero grant id. The receiver refuses in the order above (lite kill, own-peer trust, verify, request and payload
+binding, `warming-up`, replay); then the stated subject must hash to the signed digest for this account and the authenticated peer device, else
+`scope`. From verification on, a refusal writes one metered `refused` row for the peer device. An accepted request converts through the same path as
+an agent on that host (`attempted`, then `converted` or `refused`, principal `agent:<source device>/<session>`, the sender's request id), and is never
+refused for that bookkeeping. The sender (`FleetRemoteHeadlessSender`) checks the lite kill before and after signing, rechecks the agent credential,
+resolves the target among present hosts, sends once with a 4-minute relay wait (the MCP tool waits 5) and never retries; a lost answer is `refused` with reason `unconfirmed`, and
+any reason the peer returns that is not a fixed code becomes `refused`.
+
 Sender gates (G9c2), copied from `AgentLiteSender`, not a new check. The sending host checks `ILiteMode.On` (it reads the `agentMessaging.remote` setting and any
 recorded lite kill, the same switch lite messaging uses) before AND after signing, and rechecks the agent credential after the signer returns, so a kill, the setting
 turned off or a lapsed caller signs and sends nothing. A kill while waiting for the reply, or a cancel, after the send is `unconfirmed` (exit 7), never a refusal and
