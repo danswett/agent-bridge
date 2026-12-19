@@ -162,7 +162,8 @@ test.describe('Fleet running sessions', () => {
     expect(await page.evaluate((id) => window.agentBridgeDemo.hosts.link(id), LAPTOP)).toBeNull();
   });
 
-  // Health is the roster's band and its age, never a figure; an age-only redraw keeps the card.
+  // Health is the roster's band and its age, never a figure; an age-only redraw keeps the card, and a
+  // changed word is spoken.
   test('a Fleet card reads its roster health band and moves its age on in place', async ({ page }) => {
     await openDemo(page);
     await go(page, 'machines');
@@ -174,6 +175,7 @@ test.describe('Fleet running sessions', () => {
     }, LAPTOP);
     await expect(laptop.locator('.tile-health-word')).toHaveText('Tight');
     await expect(laptop.getByText(/^Updated \d+ s ago$/)).toBeVisible();
+    await expect(page.locator('.machine-health-announce')).toHaveText(/: Health is Tight$/);
     await expect(laptop.getByRole('meter')).toHaveCount(0);
     const held = await laptop.locator('.tile-health').elementHandle();
     await page.evaluate(() => window.agentBridgeDemo.page.drawMachines());
