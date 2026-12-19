@@ -498,7 +498,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
     }
 
-    // How long a keeper asked to end for a stuck turn has to exit before it is ended by its pid (KeeperTurnWatch).
+    // How long a keeper asked to end for a stuck turn may take to exit before that is logged (KeeperTurnWatch); it is never ended by its pid.
     public TimeSpan StuckExit { get; init; } = TimeSpan.FromSeconds(60);
 
     // Keeper-turn-never-ends, host side (KeeperTurnWatch): the keeper still reporting this turn open is suspended (its launch alone), asked to
@@ -518,11 +518,17 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             var asked = await Channels.EndAsync(request, bound.Token).ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default);
             log($"launch {tag}: suspended for its stuck turn {turn}; its keeper was {(asked ? "asked to end" : "not reached")}");
         }
+        // Never ended by its pid: only its own graceful end withdraws what it held behind the turn as proven no-effect; a hard end would
+        // leave those keeper:submitting, never sent again. Like an update's KeepersEndedAsync, it is waited for however long that takes.
         if (Process(keeper) is { } process && alive is not null)
         {
             var waited = System.Diagnostics.Stopwatch.StartNew();
-            while (alive(process) && waited.Elapsed < StuckExit) { await Task.Delay(KeeperCheck, ct); }
-            if (alive(process) && !End(request, process, "did not exit after its stuck turn was suspended")) { return null; }
+            var told = false;
+            while (alive(process))
+            {
+                if (!told && waited.Elapsed >= StuckExit) { told = true; log($"launch {tag}: its keeper has not exited since its stuck turn was suspended; the session resumes once it does"); }
+                await Task.Delay(KeeperCheck, ct);
+            }
         }
         if (ReadSpawn(request, session) is { } kept) { return kept; }
         GiveUpResume(request, session, "its spawn settings were not kept");

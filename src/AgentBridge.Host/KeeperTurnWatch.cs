@@ -43,7 +43,8 @@ public sealed class KeeperTurnWatch
     public static bool Stuck(Session s, DateTimeOffset? openSince, DateTimeOffset now) =>
         openSince is { } since && Stuck(s, since, now, After);
 
-    public async Task SweepAsync(CancellationToken ct)
+    // Each recovery runs on its own: one waiting out a keeper slow to exit never holds up another session's.
+    public Task SweepAsync(CancellationToken ct)
     {
         var now = clock();
         foreach (var s in sessions())
@@ -60,11 +61,18 @@ public sealed class KeeperTurnWatch
                 tried[s.Id] = turn.Turn;
             }
             log($"[keeper-turn] {Short(s.Id)} turn {turn.Turn} stuck: open since {turn.Since.UtcDateTime:HH:mm:ss}Z, runtime idle since {s.StatusSince.UtcDateTime:HH:mm:ss}Z; resuming it under a new keeper");
-            string? failed;
-            try { failed = await recover(s.Id, turn.Turn, ct); }
-            catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException)) { failed = e.GetType().Name; }
-            log(failed is null ? $"[keeper-turn] {Short(s.Id)} resumed after its turn never ended" : $"[keeper-turn] {Short(s.Id)} not resumed: {failed}");
+            _ = RecoverAsync(s.Id, turn.Turn, ct);
         }
+        return Task.CompletedTask;
+    }
+
+    async Task RecoverAsync(string session, string turn, CancellationToken ct)
+    {
+        string? failed;
+        try { failed = await recover(session, turn, ct); }
+        catch (OperationCanceledException) { return; }
+        catch (Exception e) when (e is not OutOfMemoryException) { failed = e.GetType().Name; }
+        log(failed is null ? $"[keeper-turn] {Short(session)} resumed after its turn never ended" : $"[keeper-turn] {Short(session)} not resumed: {failed}");
     }
 
     public async Task RunAsync(TimeSpan every, CancellationToken ct)

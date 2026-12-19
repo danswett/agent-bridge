@@ -562,6 +562,38 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(["keeper.end"], channel.Sent);
     }
 
+    // A keeper asked to end for a stuck turn is never ended by its pid, however long it takes: a hard end would leave what it held behind
+    // the turn keeper:submitting, never sent again. Past StuckExit it is only reported; the resume waits for it to exit.
+    [Fact]
+    public async Task A_keeper_slow_to_exit_after_its_stuck_turn_is_waited_for_and_never_ended_by_its_pid()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var terminated = new System.Collections.Concurrent.ConcurrentQueue<KeeperProcess>();
+        var lines = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Enqueue, alive: _ => Volatile.Read(ref running),
+            terminate: k => { terminated.Enqueue(k); return true; })
+        { CommitWait = TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10), StuckExit = TimeSpan.FromMilliseconds(50) });
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel);
+        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
+
+        var suspending = headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => lines.Any(l => l.Contains("has not exited")), TimeSpan.FromSeconds(10)));
+        Assert.False(suspending.IsCompleted);
+        Assert.Empty(terminated);
+
+        Volatile.Write(ref running, false);
+        Assert.NotNull(await suspending.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Empty(terminated);
+    }
+
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
     // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
     [Fact]
