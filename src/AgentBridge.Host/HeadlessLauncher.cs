@@ -584,6 +584,35 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         finally { suspending.Release(); }
     }
 
+    // #8439 part 4: each connected keeper's release, by its session, as the session's row shows it.
+    readonly ConcurrentDictionary<string, SessionKeeper> shownKeepers = new(StringComparer.Ordinal);
+
+    public SessionKeeper? KeeperOf(string session) => shownKeepers.TryGetValue(session, out var keeper) ? keeper : null;
+
+    // Reads every connected keeper's release against current and returns the sessions whose keeper is new, changed or gone, to be shown again.
+    public IReadOnlyList<string> KeepersChanged(string current)
+    {
+        var now = new Dictionary<string, SessionKeeper>(StringComparer.Ordinal);
+        if (Existing() is { } store)
+        {
+            var older = Channels.Releases(current).Older.ToHashSet();
+            foreach (var request in Channels.Connected())
+            {
+                if (store.Launch(request) is { Registered: true, Session: { } session }) { now[session] = new(Channels.ReleaseOf(request), older.Contains(request)); }
+            }
+        }
+        var changed = new List<string>();
+        foreach (var (session, keeper) in now)
+        {
+            if (!shownKeepers.TryGetValue(session, out var was) || was != keeper) { shownKeepers[session] = keeper; changed.Add(session); }
+        }
+        foreach (var session in shownKeepers.Keys.Where(s => !now.ContainsKey(s)).ToList())
+        {
+            if (shownKeepers.TryRemove(session, out _)) { changed.Add(session); }
+        }
+        return changed;
+    }
+
     // An update's stop given back: the suspended sessions are resumed only once their old keepers have exited (a keeper holds its session's
     // drain until it exits, and one the end did not reach exits only once its link breaks), however long that takes.
     public async Task KeepersEndedAsync(IReadOnlyList<KeeperProcess> ended, CancellationToken ct)
