@@ -4,7 +4,7 @@ import Testing
 
 // Role continuity (#4977 R9, role-ids.md): a successor holding its predecessor's role takes its place, pin and group.
 // Case for case with pwa/test/unit/role-order.test.mjs (R9b, #8188) and tests/AgentBridge.App.Tests/RoleOrderTests.cs
-// (R9c, #8190). The PWA's pinnedKeys cases wait for a pin listener here; an ended row is one no longer listed.
+// (R9c, #8190). The PWA's pin listener has no counterpart here; an ended row is one no longer listed.
 
 private let role = "0f1e2d3c-4b5a-4978-8a1b-2c3d4e5f6071"
 private let pred = "11111111-1111-4111-8111-111111111111"
@@ -94,6 +94,35 @@ private final class RoleStore: SessionOrderStorage {
     #expect(ids(order.arrange([a, row(succ, 9, "h2"), b]).pinned) == [succ])
     #expect(order.isPinned(key(succ, "h2")))
     #expect(order.groupOf(key(succ, "h2")) == group)
+    #expect(order.pinnedKeys == [key(succ, "h2")])
+}
+
+@Test func aRolesPinIsToldToNoMachineWhileNobodyHoldingItIsShown() {
+    let order = SessionOrder(storage: RoleStore())
+    order.setHolders(holding(pred))
+    _ = order.arrange([row(pred, 1)])
+    order.setPinned(key(pred), true)
+    #expect(order.pinnedKeys == [key(pred)])
+    _ = order.arrange([])
+    #expect(order.pinnedKeys == [])
+}
+
+/// Not in the PWA's file: pwa/js/session-order.js #rememberGroups forgets a role's membership by age alone.
+@Test func aRolesGroupLapsesAfterThirtyDaysUnlistedThoughNoMachineHasSentItsWholeList() throws {
+    final class Clock { var date = Date(timeIntervalSince1970: 1_797_000_000) }
+    let clock = Clock()
+    let order = SessionOrder(storage: RoleStore(), now: { clock.date })
+    _ = order.arrange([row(pred, 1), row("b", 2, "h2")])
+    let group = try order.createGroup("Builders")
+    try order.setGroup(key(pred), group)
+    try order.setGroup(key("b", "h2"), group)
+    order.setHolders(holding(pred))
+    _ = order.arrange([row(pred, 1), row("b", 2, "h2")])
+    #expect(order.groupOf(RoleSeats.roleKey(role)) == group)
+    clock.date += 31 * 86400
+    _ = order.arrange([row("a", 3)], settled: { (_: String) -> Bool in false })
+    #expect(order.groupOf(RoleSeats.roleKey(role)) == nil)
+    #expect(order.groupOf(key("b", "h2")) == group)
 }
 
 @Test func thePlaceARoleKeepsIsTheOneMovedToWhileItWasHeld() {
