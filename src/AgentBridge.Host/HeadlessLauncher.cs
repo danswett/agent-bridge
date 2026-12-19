@@ -429,7 +429,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         if (Launch() is not { } headless) { return Failed("no inbox store is open"); }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = session };
-        if (!pending.TryAdd(start.Key, waiting)) { return Failed("its launch is already starting"); }
+        // Q2 on #8626: a key already resuming (the update's given-back bulk resume and a refresh can both reach it) is left to that resume; this
+        // one steps aside and gives nothing up, since the row, its nonce and its spawn settings are the first resume's.
+        if (!pending.TryAdd(start.Key, waiting)) { return "its resume is already starting"; }
         var nonce = Guid.NewGuid();
         bool started;
         try { started = await headless.ResumeAsync(start.Key, nonce, ct); }

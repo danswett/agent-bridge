@@ -478,6 +478,33 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(key, Store()!.LaunchOf(session));
     }
 
+    // Q2 on #8626: an update's given-back bulk resume and a refresh can both resume one suspended key. The second steps aside: exactly one
+    // keeper is spawned, and the row, its nonce and its spawn settings are left to the first, which loads the session.
+    [Fact]
+    public async Task A_second_resume_of_a_key_already_resuming_steps_aside_and_spawns_nothing()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (key, session) = await Suspended(Open());
+        var failed = new List<string>();
+        var headless = Open();
+        headless.ResumeFailed = (s, _) => failed.Add(s);
+        var before = spawned.Count;
+
+        var first = headless.ResumeAsync(Start(key), session, CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.NotNull(await headless.ResumeAsync(Start(key), session, CancellationToken.None));
+
+        Assert.Equal(before + 1, spawned.Count);
+        Assert.Empty(failed);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.True(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, nonce, Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Null(await first);
+        Assert.Equal(key, Store()!.LaunchOf(session));
+    }
+
     // A resumed keeper that ends without loading its session (the CLI could not load it): the row is marked resume-failed, never loaded
     // again, its spawn settings dropped, and the host raises the session's error.
     [Fact]
