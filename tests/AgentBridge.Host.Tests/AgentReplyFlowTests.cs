@@ -528,18 +528,22 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
 
     // Codex review of #3743: the Enter pressed again once Claude took the first as part of the paste is a send
     // like the first, so a fenced reply (Lite) whose authority is lost meanwhile presses nothing more.
+    // Lost at the retry's own attach (#6814, Copilot review): the rows are unchanged, so only its Final stops the Enter.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task A_fenced_Claude_reply_presses_Enter_again_only_while_its_fence_holds_and_holds_the_keys_to_it(bool lost)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public async Task A_fenced_Claude_reply_presses_Enter_again_only_while_its_fence_holds_and_holds_the_keys_to_it(bool lost, bool atAttach)
     {
         console.Rows = ClaudeIdle();
-        var current = true;
+        var (current, hooked) = (true, false);
         console.OnInject = plan =>
         {
             if (plan.Sends is [{ Text: "", Enter: true }]) { Fixture.Append(claude, ClaudePrompt("a long reply")); return; }
             console.Rows = [.. ClaudeIdle().Take(5), "> a long reply", .. ClaudeIdle().Skip(6)];
-            if (lost) { current = false; } // messaging killed, grant revoked or account changed while the paste was taken in
+            // messaging killed, grant revoked or account changed while the paste was taken in, or as the retry attaches
+            if (atAttach) { console.Attached = () => (current, hooked) = (false, true); }
+            else if (lost) { current = false; }
         };
         var request = new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "a long reply", StillCurrent = () => current };
 
@@ -549,6 +553,7 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         {
             Assert.Single(console.Plans);
             Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+            Assert.Equal(atAttach, hooked);
             return;
         }
         Assert.Equal(AnswerOutcome.Delivered, result.Outcome);

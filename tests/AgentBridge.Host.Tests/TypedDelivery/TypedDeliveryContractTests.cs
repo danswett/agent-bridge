@@ -577,7 +577,7 @@ public sealed class TypedDeliveryContractTests
     // Parked is the public lane error the PWA badges, separate from session status (#6566).
     // Noticed and State are what the sender is told. Neither reads the scheduler's private parked entry.
     sealed record End(AgentKind Agent, ComposerFault Fault, DeliveryOfferState State, bool Recorded, bool NothingTyped, bool Parked,
-        bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain, string? Code = null)
+        bool Noticed, bool ForeignSubmitted, string Box, string Results, DeliveryOfferStatus Offered, bool Saved, bool Typed, bool Pending, bool Uncertain, string? Code = null, string? Reason = null)
     {
         // What main meets everywhere: nothing is reported delivered that the agent did not record, a person's text is never
         // submitted, and a typed send that is neither recorded nor parked at least tells someone it is unconfirmed.
@@ -613,6 +613,31 @@ public sealed class TypedDeliveryContractTests
             setup: c => c.Attaching = send => { if (send.Submit != SubmitKey.None && c.HostTyped.Length > 0) { current = false; } });
         end.AssertFloor();
         Assert.True(end is { Typed: true, Recorded: false, State: DeliveryOfferState.Unconfirmed }, end.ToString());
+    }
+
+    // #6814 (Copilot review): lost as the worker attaches for the first text chunk, or for a later one, the chunk is not
+    // typed and no submit key goes; Proceed, asked before the attach, still passed. Codex types its words as one chunk.
+    // Lost part way, the reason says what went and never "nothing was typed".
+    [Theory]
+    [InlineData(AgentKind.Claude, true)]
+    [InlineData(AgentKind.Codex, true)]
+    [InlineData(AgentKind.Claude, false)]
+    public async Task Authority_lost_at_the_attach_for_a_text_chunk_types_that_chunk_and_no_submit(AgentKind agent, bool first)
+    {
+        var (current, hooked, typedBefore) = (true, false, (string?)null);
+        ComposerConsole? console = null;
+        var end = await DeliverAsync(agent, ComposerFault.None, current: () => current, setup: c => (console = c).Attaching = send =>
+        {
+            if (hooked || send.Text.Length == 0 || (c.HostTyped.Length == 0) != first) { return; }
+            (current, hooked, typedBefore) = (false, true, c.HostTyped);
+        });
+        end.AssertFloor();
+        Assert.True(hooked, end.ToString());
+        Assert.Equal(typedBefore, console!.HostTyped);
+        Assert.Empty(console.Submits);
+        Assert.False(end.Recorded, end.ToString());
+        if (first) { Assert.False(end.Typed, end.ToString()); }
+        else { Assert.True(end is { Typed: true, State: DeliveryOfferState.Unconfirmed }, end.ToString()); Assert.True(end.Reason is { } why && !why.Contains("nothing was typed") && why.Contains("no longer current"), end.Reason); }
     }
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null,
         string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true, TimeSpan? between = null, Func<bool>? current = null)
@@ -679,7 +704,7 @@ public sealed class TypedDeliveryContractTests
             Noticed: notices.Any(n => n.Cause == DeliveryNoticeCause.Unconfirmed),
             ForeignSubmitted: console.Recorded.Any(r => r.Contains(ComposerConsole.Foreign)),
             console.Box.Replace("\n", "\\n"), string.Join(",", results),
-            offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain, Code: queried.Code);
+            offered, Saved: appended > replayed || journal.Find(request) is not null, Typed: console.HostTyped.Length > 0, Pending: scheduler.HasPending(id), Uncertain: scheduler.Uncertain, Code: queried.Code, Reason: queried.Reason);
     }
 
     [Fact]

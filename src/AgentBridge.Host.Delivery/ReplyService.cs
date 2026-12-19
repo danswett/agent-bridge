@@ -1161,8 +1161,11 @@ public sealed partial class ReplyService : ISessionReplier
                 return Done(Refused(result.Detail == WorkerInjector.ScreenChanged
                     ? $"{name}'s screen changed just as the reply was to be typed, so nothing was typed; try again, or reply at the machine"
                     : DeliveryReasons.Of(result.Detail)));
+            // Keys went before the fence failed: say lost authority, never the fence's own "nothing was typed".
             case InjectionStatus.NothingTyped or InjectionStatus.Interrupted:
-                return new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; part of the reply may have reached the session"), null, KeysWent: true);
+                var why = stillCurrent is not null && result.Detail.EndsWith(changedReason, StringComparison.Ordinal)
+                    ? "the send was no longer current part way through, so no more keys went" : DeliveryReasons.Of(result.Detail);
+                return new Attempt(Unconfirmed($"{why}; part of the reply may have reached the session"), null, KeysWent: true);
         }
 
         if (handoff is null && !queueSubmit) { await SubmitAsync(session.Id, agent, pid, transcript, from, plan, timeline, stillCurrent is null ? null : Fence, before); }
