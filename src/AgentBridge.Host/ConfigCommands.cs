@@ -235,7 +235,7 @@ public static class ConfigCommands
         var text = root.ToJsonString(Pretty) + Environment.NewLine;
         var folder = Path.GetDirectoryName(path)!;
         var (settings, problem) = HostSettings.Parse(text, path);
-        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).ToList();
+        var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings).ToList();
         if (problems.Count > 0)
         {
             error.WriteLine("Not written: " + string.Join("; ", problems));
