@@ -4212,10 +4212,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var status = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
-        // Held until the finally releases it, however long the runner stalls on the way: a 10 s wall-clock bound here could
-        // run out while the test's own pause-counted waits were still within their patience. A hang ends at --blame-hang.
+        // Event-driven: held until the finally releases it. FakeHost.Patience is only its deadlock guard (contributor-workflow.md, Test waits).
         auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time,
-            preflight: _ => { entered.TrySetResult(); release.Wait(); return null; });
+            preflight: _ => { entered.TrySetResult(); Assert.True(release.Wait(FakeHost.Patience)); return null; });
         if (boundary == 1) { channel.ReadStatus = () => { entered.TrySetResult(); return status.Task; }; }
         var press = boundary >= 2 ? NowAsync(life: TimeSpan.FromMinutes(1)) : PressAsync();
         try
