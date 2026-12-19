@@ -351,7 +351,7 @@ static partial class SelfTest
             await CheckMessageTimes(window, main, Check);
             await CheckHistoryScrollBudget(window, main, demo, Check, result);
             await CheckHistoryLine(window, main, demo, Check);
-            CheckLayoutCycleTrace(window, Check);
+            await CheckLayoutCycleTrace(window, Check);
 
         launch:
             if (!Stage("launch")) { goto approve; }
