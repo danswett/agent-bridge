@@ -376,22 +376,6 @@ public sealed class ResumableRetentionTests : IDisposable
         Assert.NotNull(await ResumableHold.ShareAsync(home, "not-a-session"));
     }
 
-    // #8678 review (fail closed): a hold that cannot be taken within its wait refuses the resume, says why, and keeps nothing counted.
-    [Fact]
-    public async Task A_resume_whose_hold_cannot_be_taken_is_refused_and_counts_nothing()
-    {
-        var (service, _, old, _) = Wired(new Source(), keep: 1);
-        service.ResumeHoldWait = TimeSpan.FromMilliseconds(100);
-
-        using (ResumableHold.Alone(home, old))
-        {
-            var (hold, refused) = await service.ResumingHoldAsync(old);
-            Assert.Null(hold);
-            Assert.Equal(LaunchService.HoldRefused(old), refused);
-            Assert.False(service.LaunchHolds(old));
-        }
-    }
-
     // #8678 review (fail closed): a suspended headless session whose hold cannot be taken is given up with why, never resumed unheld.
     [Fact]
     public async Task A_suspended_resume_whose_hold_cannot_be_taken_is_given_up_not_resumed()

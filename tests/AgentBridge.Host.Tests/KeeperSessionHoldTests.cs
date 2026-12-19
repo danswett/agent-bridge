@@ -24,15 +24,6 @@ public sealed class KeeperSessionHoldTests : IDisposable
     }
 
     [Fact]
-    public async Task A_session_being_archived_is_refused_with_why()
-    {
-        using var moving = ResumableHold.Alone(home, id);
-        using var keep = new KeeperSessionHold(home, TimeSpan.FromMilliseconds(100));
-
-        Assert.Equal(LaunchService.HoldRefused(id), await keep.TakeAsync(id, default));
-    }
-
-    [Fact]
     public async Task A_resume_the_keeper_cannot_hold_is_not_loaded_with_its_line_and_exit_9()
     {
         using var moving = ResumableHold.Alone(home, id);
@@ -41,6 +32,7 @@ public sealed class KeeperSessionHoldTests : IDisposable
 
         Assert.Equal(KeeperServe.ResumeFailed, await KeeperCommand.HoldResumeAsync(keep, id, lines.Add, default));
         Assert.Equal($"{KeeperServe.ResumeFailedCode} keeper: session {id} was not loaded: {KeeperCommand.Plain(LaunchService.HoldRefused(id))}", Assert.Single(lines));
+        Assert.Equal(LaunchService.HoldRefused(id), await keep.TakeAsync(id, default));
         Assert.Null(await KeeperCommand.HoldResumeAsync(new KeeperSessionHold(home), null, lines.Add, default));
     }
 }
