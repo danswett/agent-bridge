@@ -205,4 +205,20 @@ public sealed class ReconcileTests
         Assert.Equal(new Step.Switch(P, X, HostOnN), Reconcile.Next(halted with { State = State(N, Old, X), Offered = Y, Folders = [.. halted.Folders, new(Y, true)],
             Halted = [new("0.1.6", "pulled", null)] }));
     }
+
+    // #8403 C4 (Q16 P2): a halted release is never a target from any direction: a profile left on the older release is
+    // not moved up onto it, a host that is down is not started on it, it is not gone back to, and it is not repaired.
+    [Fact]
+    public void A_halted_release_is_never_a_target_even_once_the_record_is_on_it()
+    {
+        Halt[] haltX = [new("0.1.5", "pulled", null)];
+        var older = See(State(X, N), profiles: [P, Q], hosts: [On(X), On(N, Q, 42)]) with { Halted = haltX };
+        Assert.Contains("0.1.5 is halted (pulled), so no host is moved onto it", Assert.IsType<Step.Nothing>(Reconcile.Next(older)).Why);
+        Assert.IsType<Step.Nothing>(Reconcile.Next(older with { Hosts = [On(X)] }));
+        Assert.IsType<Step.Nothing>(Reconcile.Next(See(State(X), broken: [X], hosts: []) with { Halted = haltX }));
+
+        Halt[] haltN = [new("0.1.4", "pulled", null)];
+        Assert.Equal(new Step.Prepare(X), Reconcile.Next(See(State(X, N), broken: [X]) with { Halted = haltN }));
+        Assert.IsNotType<Step.ReturnToPrevious>(Reconcile.Next(See(Failed(State(X, N), X, 3), hosts: [HostOnN]) with { Halted = haltN }));
+    }
 }

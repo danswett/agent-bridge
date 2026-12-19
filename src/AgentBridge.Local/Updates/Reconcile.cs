@@ -67,14 +67,16 @@ public static class Reconcile
                 : new Step.Nothing("there is no record, no pointer and no verified version folder: this installation has not been converted and still runs from current\\");
         }
         var current = state.Current;
-        var previous = state.Previous is { } p && Verifies(seen, p) ? p : null;
+        // A halted release is never a target (#8403 C4): not gone back to, not repaired, and no host is moved or started onto it.
+        var stop = Halted(seen, current);
+        var previous = state.Previous is { } p && Verifies(seen, p) && Halted(seen, p) is null ? p : null;
 
         // A current version that cannot be run is left at once when there is one to go back to. Without one it is
         // repaired where it stands, and is still what runs.
         if (!Verifies(seen, current))
         {
             return previous is not null ? new Step.ReturnToPrevious($"the folder of {current.Version} is missing or fails verification")
-                : new Step.Prepare(current);
+                : stop is not null ? Stopped(stop, current) : new Step.Prepare(current);
         }
         if (previous is not null && HeldUntil(seen, state, current) is not null)
         {
@@ -100,6 +102,7 @@ public static class Reconcile
         {
             var host = Host(seen, profile);
             if (host is not null && SameFolder(host.Folder, current.Folder)) { continue; }
+            if (stop is not null) { left ??= Stopped(stop, current); continue; }
             // A held current with nothing to go back to is still the only version there is: a missing host is
             // started from it, and a host running from somewhere else is left serving until the hold ends. That one
             // is only said once every other profile has been looked at: it must not hide a host that is down.
@@ -139,6 +142,9 @@ public static class Reconcile
     // clock alone, and before that when a newer release is prepared: that release is then the one wanted, and going
     // on trial it takes the older counts out of the record (InstallState.OnTrial).
     static DateTimeOffset? HeldUntil(Observed seen, InstallState state, VersionRef version) => state.HeldUntil(version.Version, seen.Now);
+
+    static Step.Nothing Stopped(Halt halt, VersionRef current) =>
+        new($"{current.Version} is halted ({halt.Why}), so no host is moved onto it" + (halt.Until is { } until ? $"; the halt ends at {until:u}" : "; until the halt is lifted"), halt.Until);
 
     static Halt? Halted(Observed seen, VersionRef version) =>
         seen.Halted?.FirstOrDefault(h => h.Version == version.Version && (h.Until is not { } until || until > seen.Now));
