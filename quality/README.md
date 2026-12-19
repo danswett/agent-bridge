@@ -2493,7 +2493,7 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   that label. Its body names the test, each failure's pull request, head branch and job run, and for PR-LOCAL the TRX
   message's first line. Each clustered pull request gets one bot comment pointing at it, marked `<!-- ci-cluster:TEST:HASH -->` (the sanitised name and 12 hex of its SHA-256)
   and edited or left alone, never reposted. A marked issue whose test no armed pull request failed in the window closes,
-  only with `--hours` 3 or more and a read with no warning or unread coverage. Watchers route on the labels; it sends no
+  only with `--hours` 3 or more and a run with no unread coverage and no warning, a failed issue or comment read or write included. Watchers route on the labels; it sends no
   messages and reruns nothing (the one rerun comes in a later slice). `--dry-run` writes nothing and lists what it would
   do; every action is a line of output and of the summary. Read and write failures warn and exit 0. Command:
   `agent-bridge-quality ci-cluster [--repository OWNER/REPO] [--hours 3] [--out FILE] [--dry-run]`, with offline

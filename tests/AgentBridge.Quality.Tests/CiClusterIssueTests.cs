@@ -127,6 +127,8 @@ public sealed class CiClusterIssueTests
 
         var comments = PrLocal();
         comments.Rest[$"repos/{Repo}/issues/1/comments?per_page=100"] = "{";
+        // A quiet marked issue stays open too: closing waits for a run with no warning at all.
+        comments.Rest[Issues] = Lines(new { number = 8, title = "CI cluster: Old.Test", body = M("Old.Test") + "\nx", labels = new[] { "ci-cluster" } });
         Assert.Contains("::warning::ci-cluster: couldn't read PR #1's comments, so it wasn't marked", comments.Run(), StringComparison.Ordinal);
         Assert.Equal([$"repos/{Repo}/issues", $"repos/{Repo}/issues/2/comments"], comments.Writes.Select(w => w[3]));
     }

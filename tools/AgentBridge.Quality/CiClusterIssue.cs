@@ -38,7 +38,6 @@ static partial class CiClusterIssue
     internal static List<string> Publish(IReadOnlyList<CiClusterFinding> clusters, CiClusterSession s, Func<IReadOnlyList<string>, string> gh, int hours, bool dry)
     {
         var done = new List<string>();
-        var complete = s.Warnings.Count == 0 && s.Incomplete.Count == 0;
         List<Issue> open;
         try { open = [.. Lines<Issue>(s.Gh("api", $"repos/{s.Repository}/issues?state=open&labels=ci-cluster&per_page=100", "--paginate", "--jq", IssueQuery))]; }
         catch (Exception e) when (CiClusterPrs.IsReadFailure(e))
@@ -85,8 +84,9 @@ static partial class CiClusterIssue
             else if (mine.Body != body) Write($"update the comment on PR #{pr}", "api", "-X", "PATCH", $"repos/{s.Repository}/issues/comments/{mine.Id}", "-f", $"body={body}");
         }
 
-        // A shorter window can't show 3 h without a failure, and an incomplete read could have missed one.
-        if (hours >= CloseHours && complete)
+        // A shorter window can't show 3 h without a failure, and an incomplete read could have missed one; any warning so far,
+        // a failed issue or comment read or write included, defers closing to a clean run.
+        if (hours >= CloseHours && s.Warnings.Count == 0 && s.Incomplete.Count == 0)
         {
             var failing = s.Failing.Select(Marker).ToList();
             foreach (var issue in open.Where(i => i.Title.StartsWith(Prefix, StringComparison.Ordinal) && (i.Body ?? "").StartsWith("<!-- ci-cluster:", StringComparison.Ordinal) && !failing.Any(m => Marks(i, m))))
