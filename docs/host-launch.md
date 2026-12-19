@@ -276,7 +276,8 @@ own-lane enforcement exists. No enabling step is supplied.
 Copilot's own store lacks. With Agency installed, Copilot's store's sessions are listed under Agency,
 ranked by transcript activity (the `events.jsonl` last-write time), leaving out any with an empty or
 missing transcript, as Agency's list did; with Copilot alone they are listed under Copilot, as before.
-`resumablePending` is no longer sent. Agency is still asked for profiles, on a separate turn (#4711);
+`resumablePending` is no longer sent, and the host holds no code that asks for the list (#6719).
+Agency is still asked for profiles, on a separate turn (#4711);
 this does not bound that lookup or the resume folder checks. A person's explicit session id, like a
 resume the host runs itself (a restore, `fleet.resume`, the deaf-session resume), is looked up beyond
 the newest 200 and with `launch.resumeCount` 0, and a Copilot session is resumed under Agency when it

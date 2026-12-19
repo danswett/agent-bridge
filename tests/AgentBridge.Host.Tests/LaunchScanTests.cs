@@ -93,13 +93,24 @@ public sealed class LaunchScanTests : LaunchFlowFixture
 
         var options = await service.OptionsAsync();
         var listed = Assert.Single(options.Resumable);
+        var handed = await service.TransferableAsync(First);
         var result = await service.LaunchAsync(Resume(First), "phone").WaitAsync(Patience);
 
         Assert.Equal((First, "agency"), (listed.Id, listed.Launcher));
         Assert.Null(options.ResumablePending);
+        Assert.Equal(First, handed.Entry?.Id);
         Assert.Equal((LaunchOutcome.Started, First), (result.Outcome, result.Session));
         Assert.Equal(AgencyExe, Assert.Single(starter.Specs).Executable);
         Assert.Equal(0, agency.Count);
+    }
+
+    // #6719: the session scan is gone, not just unused, so no launch path can start asking Agency for its list again.
+    [Fact]
+    public void Agency_is_asked_only_for_profiles_and_launch_probes()
+    {
+        var asks = typeof(AgencyCatalog).GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly)
+            .Select(m => m.Name).Order(StringComparer.Ordinal);
+        Assert.Equal(["ProbeAsync", "ProfilesAsync"], asks);
     }
 
     // Agency lists no session with no conversation, so none is offered under it; Copilot alone keeps offering them.
