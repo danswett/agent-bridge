@@ -432,6 +432,19 @@ public sealed class AttachmentStoreTests : IDisposable
         }
     }
 
+    // Q17 on #7679 at d6b22e36 (P1): a long message spilled to a file is named from its first 64 bytes, which can end inside a character.
+    [Fact]
+    public async Task A_fetched_text_whose_head_ends_inside_a_character_stays_text()
+    {
+        var blobs = new FakeBlobs();
+        using var s = WithBlobs(blobs);
+        var text = System.Text.Encoding.UTF8.GetBytes("GIF89a" + new string('x', 57) + "\u00e9" + new string('x', 5000));
+        var start = FromBlob(text, blobs, "message.md");
+        await FetchedAsync(s, start);
+        var (claim, _) = s.Claim(Phone, Refs(start));
+        Assert.EndsWith("-message.md", Assert.Single(s.Stage(claim!)));
+    }
+
     [Fact]
     public async Task A_file_from_the_blob_store_is_fetched_into_a_private_folder_staged_like_any_other_and_deleted_from_the_store()
     {
