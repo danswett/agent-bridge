@@ -1454,7 +1454,8 @@ controls consume that same contract; this extraction does not disable or remove 
   are removed, it also deletes the default profile's staged copies
   ([#8716](https://github.com/danswett/agent-bridge/issues/8716)): `app-update-coordinator`,
   `app-update-helper`, and `runtime\mcp` when its `host.json` points into this install's
-  root (a shim another copy serves stays). A linked folder is never followed, and a file
+  root (a shim another copy serves stays). A folder with a link anywhere on its path from the
+  profile down (the profile itself, `runtime`, or the folder) is kept unread, and a file
   in use stays and is logged. The host's profile (device key,
   account, `config.json`, logs) stays in `%LOCALAPPDATA%\AgentBridge`, like any app's
   data, so a reinstall picks up where it was.

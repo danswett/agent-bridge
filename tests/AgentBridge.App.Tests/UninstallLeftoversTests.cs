@@ -28,7 +28,15 @@ public sealed class UninstallLeftoversTests : IDisposable
         }
     }
 
-    public void Dispose() => Directory.Delete(temp, recursive: true);
+    public void Dispose()
+    {
+        // Remove the links first so the recursive delete never meets a junction.
+        foreach (var link in new[] { Profile, Path.Combine(Profile, "runtime") })
+        {
+            if (new DirectoryInfo(link) is { Exists: true } d && d.Attributes.HasFlag(FileAttributes.ReparsePoint)) { d.Delete(); }
+        }
+        Directory.Delete(temp, recursive: true);
+    }
 
     void Pointer(string host) => File.WriteAllText(Path.Combine(Mcp, "host.json"),
         JsonSerializer.Serialize(new Dictionary<string, object> { ["host"] = host, ["sha256"] = new Dictionary<string, string>() }));
@@ -103,5 +111,50 @@ public sealed class UninstallLeftoversTests : IDisposable
         Remove();
         Assert.True(File.Exists(Path.Combine(target, "keep.txt")));
         Assert.True(Directory.Exists(Coordinator));
+    }
+
+    // A junction needs no privilege on Windows; elsewhere a symlink does the same.
+    static bool Link(string link, string target)
+    {
+        try
+        {
+            if (!OperatingSystem.IsWindows()) { Directory.CreateSymbolicLink(link, target); return true; }
+            using var p = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", link, target])
+            { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true })!;
+            p.WaitForExit();
+            return p.ExitCode == 0;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception) { return false; }
+    }
+
+    [Fact]
+    public void A_linked_runtime_ancestor_is_not_followed_to_the_shim_outside()
+    {
+        // The runtime folder links to a tree outside the profile whose mcp pointer names this install.
+        var outside = Path.Combine(temp, "outside");
+        var shim = Path.Combine(outside, "mcp", new string('a', 64), "agent-bridge-mcp-shim.exe");
+        Directory.CreateDirectory(Path.GetDirectoryName(shim)!);
+        File.WriteAllText(shim, "other");
+        File.WriteAllText(Path.Combine(outside, "mcp", "host.json"), JsonSerializer.Serialize(
+            new Dictionary<string, object> { ["host"] = Path.Combine(Root, "current", "agent-bridge-host.exe") }));
+        Directory.Delete(Path.Combine(Profile, "runtime"), recursive: true);
+        if (!Link(Path.Combine(Profile, "runtime"), outside)) { return; }
+        Remove();
+        Assert.True(File.Exists(shim));
+        Assert.Contains(log, l => l.Contains("is a link", StringComparison.Ordinal));
+        Assert.False(Directory.Exists(Coordinator));
+    }
+
+    [Fact]
+    public void A_linked_profile_is_not_followed_to_the_copies_outside()
+    {
+        var outside = Path.Combine(temp, "outside-profile");
+        Directory.Move(Profile, outside);
+        if (!Link(Profile, outside)) { return; }
+        Pointer(Path.Combine(Root, "current", "agent-bridge-host.exe"));
+        Remove();
+        Assert.True(File.Exists(Path.Combine(outside, "app-update-coordinator", "agent-bridge-hostw.exe")));
+        Assert.True(File.Exists(Path.Combine(outside, "app-update-helper", "AgentBridge.exe")));
+        Assert.True(Directory.Exists(Path.Combine(outside, "runtime", "mcp", new string('a', 64))));
     }
 }

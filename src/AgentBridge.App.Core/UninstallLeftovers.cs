@@ -12,11 +12,38 @@ public static class UninstallLeftovers
         var mcp = Path.Combine(profileFolder, "runtime", "mcp");
         if (Directory.Exists(mcp))
         {
-            if (ServesInstall(mcp, installRoot)) { Delete(mcp, "MCP shim", log); }
+            if (Linked(profileFolder, mcp, "MCP shim", log)) { }
+            else if (ServesInstall(mcp, installRoot)) { Delete(profileFolder, mcp, "MCP shim", log); }
             else { log($"Uninstall kept the MCP shim at {mcp}: it does not serve this install."); }
         }
-        Delete(Path.Combine(profileFolder, "app-update-coordinator"), "update coordinator", log);
-        Delete(Path.Combine(profileFolder, "app-update-helper"), "update helper", log);
+        Delete(profileFolder, Path.Combine(profileFolder, "app-update-coordinator"), "update coordinator", log);
+        Delete(profileFolder, Path.Combine(profileFolder, "app-update-helper"), "update helper", log);
+    }
+
+    // A link anywhere from the profile folder down to the target (the target included) would
+    // send the marker read and the delete outside the profile, so the target is left alone.
+    static bool Linked(string profileFolder, string folder, string what, Action<string> log)
+    {
+        try
+        {
+            var top = Path.TrimEndingDirectorySeparator(Path.GetFullPath(profileFolder));
+            for (var at = new DirectoryInfo(Path.GetFullPath(folder)); at is not null; at = at.Parent)
+            {
+                if (at.Exists && at.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                {
+                    log($"Uninstall kept the {what} at {folder}: {at.FullName} is a link.");
+                    return true;
+                }
+                if (string.Equals(Path.TrimEndingDirectorySeparator(at.FullName), top, StringComparison.OrdinalIgnoreCase)) { return false; }
+            }
+            log($"Uninstall kept the {what} at {folder}: it is not inside the profile.");
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            log($"Uninstall kept the {what} at {folder}: its path could not be checked: {e.Message}");
+            return true;
+        }
     }
 
     static bool ServesInstall(string mcp, string installRoot)
@@ -37,17 +64,12 @@ public static class UninstallLeftovers
         }
     }
 
-    static void Delete(string folder, string what, Action<string> log)
+    static void Delete(string profileFolder, string folder, string what, Action<string> log)
     {
         try
         {
             var info = new DirectoryInfo(folder);
-            if (!info.Exists) { return; }
-            if (info.Attributes.HasFlag(FileAttributes.ReparsePoint))
-            {
-                log($"Uninstall kept the {what} at {folder}: it is a link.");
-                return;
-            }
+            if (!info.Exists || Linked(profileFolder, folder, what, log)) { return; }
             DeleteTree(info);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
