@@ -246,9 +246,11 @@ apply, and the connecting process's own full executable path must be known and m
 somewhere above another executable does not qualify. This never changes the caller's
 person classification or permits `host.update.depart`, management or Install presses.
 In an installation that uses slots, "the canonical `AgentBridge.exe`" is the app of any
-folder the slot pointer names, its Previous slot as well as its Current one, once each is
-verified (`SlotLayout.NamedEntries`), so the app of the slot just switched away from may
-still report.
+folder the slot pointer names (`SlotLayout.NamedEntries`): its Current slot unless a kept
+verification there does not match it, and its Previous slot once verified, so the app of the
+slot just switched away from may still report. When the pointer is damaged or unreadable,
+names no usable folder, or cannot be read with certainty, it is the app the launcher falls
+back to, `current\AgentBridge.exe` (not a link), and the host logs one line saying why.
 
 `session.launch` checks caller classification afresh. An untraceable caller is refused
 with `untraceableCaller` and audited as `unknown:local`, without trusting identity fields

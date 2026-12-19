@@ -238,7 +238,7 @@ public sealed class CallerGuardTests
         [.. (SlotLayout.NamedEntries(payload, CallerGuard.AppExecutable, notes is null ? null : notes.Add) ?? throw new Xunit.Sdk.XunitException("not an installation")).Select(Final)];
 
     [Fact]
-    public void The_named_entries_are_the_verified_apps_of_the_pointer_s_current_and_previous_or_current_without_one()
+    public void The_named_entries_are_the_pointer_s_current_and_verified_previous_or_what_the_launcher_falls_back_to()
     {
         var root = Directory.CreateTempSubdirectory("ab-slot-").FullName;
         try
@@ -255,11 +255,12 @@ public sealed class CallerGuardTests
             Assert.Null(SlotLayout.NamedEntries(root, CallerGuard.AppExecutable));
             // No pointer: current\ alone.
             Assert.Equal([Final(current)], Named(payload));
-            // A pointer: its folders, each once verified, and never current\.
+            // A pointer: Current even without a kept verification (Ruling A), Previous only once verified, never current\.
             Point(root, Target("0.1.2", 'a'), Target("0.1.1", 'b'));
             var notes = new List<string>();
-            Assert.Empty(Named(payload, notes));
-            Assert.Contains(notes, n => n.Contains("0.1.2-") && n.Contains("(Current)") && n.Contains("no verification"));
+            Assert.Equal([Final(a)], Named(payload, notes));
+            Assert.Contains(notes, n => n.Contains("0.1.2-") && n.Contains("(Current)") && n.Contains("accepted without a kept verification"));
+            Assert.Contains(notes, n => n.Contains("0.1.1-") && n.Contains("(Previous)") && n.Contains("no verification"));
             Verify(root, "0.1.2", 'a');
             Assert.Equal([Final(a)], Named(payload));
             Verify(root, "0.1.1", 'b');
@@ -267,7 +268,8 @@ public sealed class CallerGuardTests
             Point(root, Target("0.1.2", 'a'), null);
             Assert.Equal([Final(a)], Named(payload));
 
-            // A verification binds this target and this app, or it is none.
+            // A kept verification binds this target and this app, or Current is refused; with nothing else named, the
+            // launcher's fallback, current\, is what is trusted (Ruling B), said in one line.
             foreach (var (target, entry, length) in new (string?, string, long)[]
             {
                 (Target("0.1.1", 'b'), CallerGuard.AppExecutable, 3),       // another slot's
@@ -277,17 +279,19 @@ public sealed class CallerGuardTests
             })
             {
                 Verify(root, "0.1.2", 'a', target, entry, length);
-                Assert.Empty(Named(payload));
+                notes.Clear();
+                Assert.Equal([Final(current)], Named(payload, notes));
+                Assert.Single(notes, n => n.Contains("names no usable folder") && n.Contains("(Current)") && n.Contains("falls back"));
             }
             foreach (var damaged in new[] { "", "{}", "{not json", $$"""{"Target":{{Target("0.1.2", 'a')}},"PackageLength":10,"Files":[],"Required":[],"Extra":1}""" })
             {
                 File.WriteAllText(Path.Combine(root, "slots", $"0.1.2-{Hex('a')}.verified.json"), damaged);
-                Assert.Empty(Named(payload));
+                Assert.Equal([Final(current)], Named(payload));
             }
             Verify(root, "0.1.2", 'a');
             Assert.Equal([Final(a)], Named(payload));
 
-            // Anything the launcher would not load names nothing, and says so.
+            // Anything the launcher would not load is a damaged pointer: current\, as the launcher falls back to.
             var good = Target("0.1.2", 'a');
             foreach (var bad in new[]
             {
@@ -298,24 +302,38 @@ public sealed class CallerGuardTests
             })
             {
                 Point(root, good, bad);
-                Assert.True(Named(payload).Length == 0, bad);
+                notes.Clear();
+                Assert.Equal([Final(current)], Named(payload, notes));
+                Assert.Single(notes, n => n.Contains("not one the launcher would load") && n.Contains("falls back"));
             }
             Point(root, good, null, generation: "0");
+            Assert.Equal([Final(current)], Named(payload));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{good}},"Previous":null,"Generation":1,"Next":null}""");
+            Assert.Equal([Final(current)], Named(payload));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{good}},"Previous":null,"Generation":1}""" + new string(' ', 8192));
+            Assert.Equal([Final(current)], Named(payload));
+            // A hand-truncated pointer (the update lab's case): current\, in one line saying the pointer could not be read.
+            var whole = $$"""{"Current":{{good}},"Previous":null,"Generation":1}""";
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), whole[..(whole.Length / 2)]);
+            notes.Clear();
+            Assert.Equal([Final(current)], Named(payload, notes));
+            Assert.Single(notes);
+            Assert.Contains("could not be read", notes[0]);
+            Assert.Contains("falls back", notes[0]);
+            // A pointer naming a folder that is not there names no usable folder.
+            Point(root, Target("0.1.3", 'c'), null);
+            Assert.Equal([Final(current)], Named(payload));
+
+            // Without current\ either, nothing is trusted, and the line says so.
+            File.Delete(current);
             notes.Clear();
             Assert.Empty(Named(payload, notes));
-            Assert.Contains(notes, n => n.Contains("could not be read") && n.Contains("no app is trusted"));
-            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{good}},"Previous":null,"Generation":1,"Next":null}""");
-            Assert.Empty(Named(payload));
-            File.WriteAllText(Path.Combine(root, "active-slot.json"), $$"""{"Current":{{good}},"Previous":null,"Generation":1}""" + new string(' ', 8192));
-            Assert.Empty(Named(payload));
+            Assert.Single(notes, n => n.Contains("names no usable folder") && n.Contains("no app is trusted"));
             File.WriteAllText(Path.Combine(root, "active-slot.json"), "{not json");
-            Assert.Empty(Named(payload));
-            Point(root, Target("0.1.3", 'c'), null);
             Assert.Empty(Named(payload));
         }
         finally { Directory.Delete(root, recursive: true); }
     }
-
     // #8415 Q2: a link above the installation's root (a redirected profile folder) names on as before, in the spelling the
     // caller's image is reported in; a link on one named folder refuses that folder alone.
     [Fact]

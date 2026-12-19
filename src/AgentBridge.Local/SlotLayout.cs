@@ -77,27 +77,45 @@ public static class SlotLayout
     }
 
     // #8254, ruling (a) of #8415: the app entries an installed host trusts, for a payload folder (root\current or
-    // root\slots\<name>). Those of the folders active-slot.json names, Current and Previous, each only once the slot has
-    // been verified (its slots\<name>.verified.json, SlotPointer's); root\current only when there is no pointer. Null
-    // when the folder is not a payload of an installation (no Update.exe), where the app beside the host is the app.
-    // Empty when the pointer is unreadable or damaged: an installed host trusts no folder it cannot name (fails closed),
-    // which also refuses the launcher's documented fallback to current\ for a damaged pointer (the ruling). The entries
-    // are spelled from the installation root's final path (junctions, subst and short names resolved), the spelling a
-    // caller's image is reported in. note hears, in plain words, why a folder was not trusted.
+    // root\slots\<name>). Those of the folders active-slot.json names, Current and Previous: Previous only once verified
+    // (its slots\<name>.verified.json, SlotPointer's), Current also when it has no kept verification at all (Fable's
+    // Ruling A: SlotPointer.Remember is best-effort, and the launcher starts a pinned Current without one), never when a
+    // kept verification is there and does not match. root\current only when there is no pointer, or when the pointer is
+    // damaged, unreadable or names no usable folder, or a read cannot tell: then the list is what SlotEntry's
+    // LegacyFallback would start, current\<entry> if it is there and not a link (Fable's Ruling B), and note hears one
+    // line saying so and why. Null when the folder is not a payload of an installation (no Update.exe), where the app
+    // beside the host is the app. The entries are spelled from the installation root's final path (junctions, subst and
+    // short names resolved), the spelling a caller's image is reported in. note hears, in plain words, why a folder was
+    // not trusted.
     public static IReadOnlyList<string>? NamedEntries(string payload, string entry, Action<string>? note = null)
     {
-        string? root = null;
+        if (RootOf(payload) is not { } spelled) { return null; }
         try
         {
-            if (InstallRoot(payload) is not { } spelled) { return null; }
-            root = FinalRoot(spelled);
-            var pointer = Path.Combine(root, "active-slot.json");
+            if (!Present(Path.Combine(spelled, "Update.exe"))) { return null; }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        { return Fallback(spelled, entry, $"whether {Path.Combine(spelled, "Update.exe")} is there could not be told ({e.Message})", note); }
+        string root;
+        try { root = FinalRoot(spelled); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        { return Fallback(spelled, entry, $"the installation root's final path could not be resolved ({e.Message})", note); }
+        var pointer = Path.Combine(root, "active-slot.json");
+        JsonDocument document;
+        try
+        {
             NoLinksBelow(root, pointer);
             if (!Present(pointer)) { return Existing(root, Path.Combine(root, "current", entry)) is { } current ? [current] : []; }
-            using var document = Read(pointer);
+            document = Read(pointer);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException)
+        { return Fallback(root, entry, $"the slot pointer could not be read ({e.Message})", note); }
+        using (document)
+        {
             var state = document.RootElement;
-            if (!PointerShape(state)) { throw new InvalidDataException("not a slot pointer the launcher would load"); }
+            if (!PointerShape(state)) { return Fallback(root, entry, "the slot pointer is not one the launcher would load", note); }
             var named = new List<string>(2);
+            var refused = new List<string>(2);
             foreach (var key in (string[])["Current", "Previous"])
             {
                 if (!state.TryGetProperty(key, out var target) || target.ValueKind == JsonValueKind.Null) { continue; }
@@ -105,30 +123,52 @@ public static class SlotLayout
                 try
                 {
                     var executable = Path.Combine(root, "slots", name, entry);
-                    if (Existing(root, executable) is null) { note?.Invoke($"Slot {name} ({key}) has no {entry}; its app is not trusted."); continue; }
-                    if (!Verified(root, name, target, entry, new FileInfo(executable).Length))
-                    { note?.Invoke($"Slot {name} ({key}) has no verification that matches it; its app is not trusted until the slot is verified again."); continue; }
+                    if (Existing(root, executable) is null) { refused.Add($"Slot {name} ({key}) has no {entry}; its app is not trusted."); continue; }
+                    switch (Verified(root, name, target, entry, new FileInfo(executable).Length))
+                    {
+                        case Verification.Matches: break;
+                        case Verification.Absent when key == "Current":
+                            note?.Invoke($"Slot {name} (Current) was accepted without a kept verification.");
+                            break;
+                        default:
+                            refused.Add($"Slot {name} ({key}) has no verification that matches it; its app is not trusted until the slot is verified again.");
+                            continue;
+                    }
                     named.Add(executable);
                 }
-                catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException or JsonException)
-                { note?.Invoke($"Slot {name} ({key}) is not trusted: {e.Message}"); }
+                catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+                { refused.Add($"Slot {name} ({key}) is not trusted: {e.Message}"); }
             }
+            if (named.Count == 0) { return Fallback(root, entry, "the slot pointer names no usable folder: " + string.Join(" ", refused), note); }
+            foreach (var reason in refused) { note?.Invoke(reason); }
             return named;
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or ArgumentException or InvalidOperationException)
-        {
-            note?.Invoke($"The slot pointer in {root ?? payload} could not be read ({e.Message}); no app is trusted until it is repaired.");
-            return [];
         }
     }
 
-    static string? InstallRoot(string payload)
+    // What SlotEntry.LegacyFallback would start: current\<entry>, if it is there and not a link; told in one line.
+    static IReadOnlyList<string> Fallback(string root, string entry, string why, Action<string>? note)
+    {
+        var legacy = Path.Combine(root, "current", entry);
+        try
+        {
+            if (Existing(root, legacy) is { } current)
+            {
+                note?.Invoke($"In {root}, {why}; trusting the app the launcher falls back to, {current}.");
+                return [current];
+            }
+            note?.Invoke($"In {root}, {why}; the launcher's fallback {legacy} is not there either, so no app is trusted.");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+        { note?.Invoke($"In {root}, {why}; the launcher's fallback {legacy} is not trusted either ({e.Message}), so no app is trusted."); }
+        return [];
+    }
+
+    static string? RootOf(string payload)
     {
         payload = Path.TrimEndingDirectorySeparator(Path.GetFullPath(payload));
         var parent = Path.GetDirectoryName(payload);
-        var root = string.Equals(Path.GetFileName(payload), "current", StringComparison.OrdinalIgnoreCase) ? parent
+        return string.Equals(Path.GetFileName(payload), "current", StringComparison.OrdinalIgnoreCase) ? parent
             : parent is not null && string.Equals(Path.GetFileName(parent), "slots", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(parent) : null;
-        return root is not null && Present(Path.Combine(root, "Update.exe")) ? root : null;
     }
 
     // Whether a file is there: false only when it is known to be absent; anything that cannot tell throws (fails closed).
@@ -149,7 +189,10 @@ public static class SlotLayout
 
     // What SlotPointer.LoadState (with CheckReference) accepts, and no more: exactly Current, Previous and Generation
     // (> 0), each target exactly {Slot, Package}, each Slot exactly {RelativePath, Version, Digest, ManifestIdentity}, and
-    // its folder named <version>-<sha256>, as SlotPreparation names it.
+    // its folder named <version>-<sha256>, as SlotPreparation names it. An aligned copy, not the parser itself (this
+    // assembly cannot reference App.Core): a change to either must be made to both. The pointer's shape is frozen for the
+    // hosts in the field, which read anything else as damaged and fall back to current\; new state (Pending, say) goes in
+    // a new file, never a new member here.
     static bool PointerShape(JsonElement state) =>
         Only(state, "Current", "Previous", "Generation")
         && state.TryGetProperty("Generation", out var generation) && generation.ValueKind == JsonValueKind.Number && generation.TryGetInt64(out var g) && g > 0
@@ -182,16 +225,19 @@ public static class SlotLayout
         && !segment.Any(c => c < 32 || "<>:\"|?*~/\\".Contains(c))
         && !Regex.IsMatch(segment, @"\A(?:CON(?:IN\$|OUT\$)?|PRN|AUX|NUL|(?:COM|LPT)[0-9\u00B9\u00B2\u00B3])(?:\.|\z)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    enum Verification { Absent, Matches, Mismatch }
+
     // The slot's kept verification (SlotPointer.Remember's <name>.verified.json) binds this target and this app: its
     // Target is the pointer's, exactly, and it lists the entry at the length the file has. Cheap on purpose, no hashing per
-    // lookup: the launcher hashes each payload file against the same record when it runs one.
-    static bool Verified(string root, string name, JsonElement target, string entry, long length)
+    // lookup: the launcher hashes each payload file against the same record when it runs one. Absent only when the file
+    // is known not to be there; one that is there and cannot be read or matched is a Mismatch.
+    static Verification Verified(string root, string name, JsonElement target, string entry, long length)
     {
         var path = Path.Combine(root, "slots", name + ".verified.json");
         NoLinksBelow(root, path);
-        if (!Present(path)) { return false; }
+        if (!Present(path)) { return Verification.Absent; }
         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-        if (file.Length is <= 0 or > 1 << 20) { return false; }
+        if (file.Length is <= 0 or > 1 << 20) { return Verification.Mismatch; }
         var bytes = new byte[file.Length];
         file.ReadExactly(bytes);
         try
@@ -203,9 +249,10 @@ public static class SlotLayout
                 && verified.TryGetProperty("Files", out var files) && files.ValueKind == JsonValueKind.Array
                 && files.EnumerateArray().Any(f => f.ValueKind == JsonValueKind.Object
                     && string.Equals(Text(f, "Name"), entry, StringComparison.OrdinalIgnoreCase)
-                    && f.TryGetProperty("Length", out var l) && l.ValueKind == JsonValueKind.Number && l.TryGetInt64(out var n) && n == length);
+                    && f.TryGetProperty("Length", out var l) && l.ValueKind == JsonValueKind.Number && l.TryGetInt64(out var n) && n == length)
+                ? Verification.Matches : Verification.Mismatch;
         }
-        catch (JsonException) { return false; }
+        catch (JsonException) { return Verification.Mismatch; }
     }
 
     static string? Existing(string root, string executable)
@@ -215,8 +262,13 @@ public static class SlotLayout
     }
 
     // The installation root's final path: what a caller's image is reported under (QueryFullProcessImageNameW gives the
-    // path behind junctions, symbolic links and subst drives, with long names). Unresolvable fails closed.
-    static string FinalRoot(string root)
+    // path behind junctions, symbolic links and subst drives, with long names). Resolved once per root for the process's
+    // life (a host run); an unresolvable root is not remembered, and throws.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> FinalRoots = new(StringComparer.OrdinalIgnoreCase);
+
+    static string FinalRoot(string root) => FinalRoots.TryGetValue(root, out var known) ? known : FinalRoots.GetOrAdd(root, ResolveFinalRoot(root));
+
+    static string ResolveFinalRoot(string root)
     {
         if (!OperatingSystem.IsWindows()) { return root; }
         using var handle = CreateFileW(root, 0, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);

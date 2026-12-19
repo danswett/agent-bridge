@@ -89,7 +89,9 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
         && (namedApps?.Invoke() is { } named ? named.Any(app => Same(image, app)) : Same(image, appImage));
 
     // Always case-insensitive, as Windows paths are, wherever the host runs. Named entries are spelled from the
-    // installation root's final path, the spelling a caller's image is reported in.
+    // installation root's final path, the spelling a caller's image is reported in. Only GetFullPath on the caller's side:
+    // an app started through an 8.3 (short-name) spelling is reported in that spelling and does not match. Not expected in
+    // normal use, where the launcher starts the app by its long name.
     static bool Same(string image, string? app) => app is not null
         && string.Equals(Path.GetFullPath(image), Path.GetFullPath(app), StringComparison.OrdinalIgnoreCase);
 
