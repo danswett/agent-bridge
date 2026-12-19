@@ -123,11 +123,22 @@ public sealed class InstallStateAdoptionTests : IDisposable
         Folder(newest);
         var adopted = InstallStateFile.Adopt(root, running.Folder, out var why);
         Assert.Equal(new InstallState(running, Ref("0.0.298", 'a'), newest), adopted);
-        Assert.Equal("more than 256 version folders; the 44 oldest are ignored", why);
+        Assert.Equal("more than 256 verified version folders; the oldest are ignored", why);
         // With no host seen the newest is current; and a host on a folder older than every one kept is still found.
         Assert.Equal(new InstallState(newest, running), InstallStateFile.Adopt(root));
         Assert.Equal(Ref("0.0.1", 'a'), InstallStateFile.Adopt(root, Ref("0.0.1", 'a').Folder)!.Current);
         Assert.Equal([Full(newest), Full(running)], InstallStateFile.NamedFolders(root));
+    }
+
+    [Fact]
+    public void Newer_folders_that_never_verified_do_not_push_the_verified_releases_out()
+    {
+        // A stuck download or a half-finished Prepare can leave any number of well-named folders above the real ones.
+        Folder(V1); Folder(V2);
+        for (var i = 1; i <= 300; i++) { Folder(Ref($"1.0.{i}", 'e'), verified: false); }
+        Assert.Equal(new InstallState(V2, V1), InstallStateFile.Adopt(root, null, out var why));
+        Assert.Null(why);
+        Assert.Equal([Full(V2), Full(V1)], InstallStateFile.NamedFolders(root));
     }
 
     // A junction where a link cannot be made without rights (Windows without developer mode).
