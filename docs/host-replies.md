@@ -762,8 +762,8 @@ A reply refused because a complete, non-shell Copilot box holds words (refusal `
 also returns `input`: the box as the host shows it (hidden characters escaped, host `marks`),
 capped at 500 characters, `truncated`, `mode: "text"`, the SHA-256 `digest` of the whole
 escaped box, and `clearable`. Only a reply classified as a person's (the same `Steer` provenance the clear requires) gets `input` and the draft in `reason`; an agent, an MCP child or an unclassified sender gets the reason with the draft's length only (`ReplyReasons.Shared`). **Lite never shows the box:** the Lite refusal stays the content-free `composerNotEmpty`, because the box may hold a person's draft that an agent must not read; it may later say only that a person can clear it. Slice 2 only showed. `clearable` is true only for a person-class reply, for a one-row box that fits whole, to a relay device the policy `replies.clearAndSend` and the approved devices accept (slice 3b below); otherwise false. In slice 2 no key is
-sent, and nothing is cleared. A cut never splits an escape or a surrogate pair. Shell mode,
-Claude and Codex boxes carry no `input` yet. The signed clear and policy follow in later slices.
+sent, and nothing is cleared. A cut never splits an escape or a surrogate pair. Shell mode carries no `input` yet. A full Claude or Codex box refused as `Occupied` returns the same `input` to a
+person-class reply, with `clearable` always false, since only a Copilot box is cleared (#5802); everyone else gets no `input`. The signed clear and policy follow in later slices.
 
 ### Clear and send is wired (#804 slice 3b)
 
