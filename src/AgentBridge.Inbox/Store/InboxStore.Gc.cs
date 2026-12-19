@@ -57,20 +57,34 @@ public sealed partial class InboxStore
     public IReadOnlyList<(string Session, int Ops)> HeldSessions() => Rows("SELECT session, sum(n) FROM (SELECT session, count(*) n FROM operations" +
         " GROUP BY session UNION ALL SELECT session, 0 FROM sessions) GROUP BY session ORDER BY session", r => (r.GetString(0), r.GetInt32(1)));
 
-    // #8568 item 4 (the person's `inbox clear-ended`): deletes every operation of these sessions, live ones included, and their ownership rows,
-    // in the same bounded batches as GC. Only for sessions that have ended: nothing will deliver or acknowledge their mail again. Dedup stays
-    // (streams, windows, ahead), as after GC. Returns how many operations it deleted; fewer than held when maintenance is busy (run it again).
-    public int ClearSessions(IReadOnlyCollection<string> ended)
+    // #8568 item 4: a session's operations, which the person's preview names and clear-ended deletes (and nothing admitted after it).
+    public IReadOnlyList<Guid> OpsOf(string session) => Rows("SELECT id FROM operations WHERE session = $0 ORDER BY id", r => r.GetGuid(0), session);
+
+    // #8568 item 4 (the person's `inbox clear-ended`): deletes exactly the confirmed operations of each session, in GC's bounded batches, and
+    // then its ownership row once it holds none. Each batch first asks ended, under the gate admission takes, so a session that comes back
+    // keeps everything not yet deleted, and work admitted after the preview is never in the set. Dedup stays (streams, windows, ahead), as
+    // after GC. Returns how many operations it deleted; fewer than confirmed when maintenance is busy or a session came back (run it again).
+    public int ClearSessions(IReadOnlyCollection<(string Session, IReadOnlyList<Guid> Ops)> confirmed, Func<string, bool> ended)
     {
         var total = 0;
-        foreach (var session in ended)
+        foreach (var (session, ops) in confirmed)
         {
-            int deleted;
-            while ((deleted = DeleteBatch(() => Rows("SELECT id FROM operations WHERE session = $0 LIMIT $1", r => r.GetGuid(0), session, GcBatch))) > 0)
-            { total += deleted; Vacuum(); }
-            if (deleted < 0) { return total; }
+            var back = false;
+            foreach (var chunk in ops.Chunk(GcBatch))
+            {
+                var deleted = DeleteBatch(() => (back = !ended(session)) ? [] : [.. chunk]);
+                if (deleted < 0) { return total; }
+                if (back) { break; }
+                total += deleted;
+                Vacuum();
+            }
             using (new HostGate(host))
-            lock (gate) { if (disposed || !MaintenanceFree()) { return total; } Exec("DELETE FROM sessions WHERE session = $0", session); AfterCommit(); }
+            lock (gate)
+            {
+                if (disposed || !MaintenanceFree()) { return total; }
+                if (!back && ended(session) && Scalar<long>("SELECT count(*) FROM operations WHERE session = $0", session) == 0)
+                { Exec("DELETE FROM sessions WHERE session = $0", session); AfterCommit(); }
+            }
         }
         return total;
     }

@@ -78,7 +78,7 @@ internal static class InboxCommands
             foreach (var s in sessions) { output.WriteLine($"  {s.GetProperty("session").GetString()}  {s.GetProperty("ops").GetInt32()}"); }
             output.Write("Their mail will never be delivered. Type yes to delete it: ");
             if (input.ReadLine()?.Trim() != "yes") { output.WriteLine("Nothing cleared."); return 0; }
-            var done = await call(endpoint, new { apply = true, expect = ops });
+            var done = await call(endpoint, new { apply = true, expect = preview.GetProperty("expect").GetString() });
             var cleared = done.GetProperty("cleared").GetInt32();
             output.WriteLine(cleared == ops ? $"Cleared {cleared} operation(s)." : $"Cleared {cleared} of {ops} operation(s); the store was busy, run it again.");
             return 0;

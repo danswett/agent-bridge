@@ -169,7 +169,7 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Contains("Nothing cleared.", said, StringComparison.Ordinal);
         Assert.Equal(3, store.HeldSessions().Sum(s => s.Ops));
         Assert.StartsWith("refused:", Assert.Throws<InvalidOperationException>(() =>
-            inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { apply = true, expect = 1 }), live)).Message);
+            inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { apply = true, expect = "0" }), live)).Message);
         Assert.Equal(4, await InboxCommands.ClearEndedAsync(["inbox", "clear-ended"], root, () => false, null, TextWriter.Null, TextWriter.Null, Call)); // piped: refused
 
         (code, said) = await Run("yes");
