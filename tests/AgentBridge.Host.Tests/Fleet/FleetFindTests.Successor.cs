@@ -1,16 +1,18 @@
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Fleet;
+using AgentBridge.Protocol;
 using AgentBridge.Relay;
 using Xunit;
 
 // Owner S54: with followSuccessor an exact id proven ended is answered by the one session that declares it replaced it.
 public sealed partial class FleetFindTests
 {
-    const string X = "aaaaaaaa-0000-4000-8000-000000000001", Y = "bbbbbbbb-0000-4000-8000-000000000002", Z = "cccccccc-0000-4000-8000-000000000003";
+    const string X = "aaaaaaaa-0000-4000-8000-000000000001", Y = "bbbbbbbb-0000-4000-8000-000000000002", Z = "cccccccc-0000-4000-8000-000000000003",
+        W = "dddddddd-0000-4000-8000-000000000004";
 
-    static FleetSession Row(string id, string state, string? replaces = null) =>
-        new("agent_bridge_" + id.Replace("-", "")[..16], "Session", state, Started, SessionId: id) { Replaces = replaces };
+    static FleetSession Row(string id, string state, string? replaces = null, params string[] chain) =>
+        new("agent_bridge_" + id.Replace("-", "")[..16], "Session", state, Started, SessionId: id) { Replaces = replaces, ReplacesChain = chain.Length > 0 ? chain : null };
 
     static FleetMachine On(params FleetSession[] rows) => M("a", true, null, verified: true) with { Sessions = rows };
 
@@ -45,21 +47,52 @@ public sealed partial class FleetFindTests
         Assert.StartsWith("refused: fleet.find followSuccessor", refusal.Message);
     }
 
-    // Pins today's documented limit (Eng R7b ruling on #8236): each row carries one replaces id and a removed session leaves the
-    // published snapshot, so once Y in X->Y->Z is gone X no longer reaches Z. Slice D (replacesChain) lifts it; flip this then.
+    // Slice D (Eng R7b ruling on #8236): a row's replacesChain names every older id it stands for, so X reaches Z once Y is gone.
+    // A live session nearer X still answers first, and two lines descending from X stay ambiguous.
     [Fact]
-    public async Task Removing_the_middle_of_a_chain_leaves_the_first_id_not_found_until_slice_D()
+    public async Task Follow_successor_reaches_through_a_published_chain_and_still_never_guesses()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var gone = await Follow(Op(On(Row(Z, "idle", Y, Y, X))), X);
+        Assert.Equal(("found", Z, X), (Text(gone, "result"), Text(gone.GetProperty("session"), "sessionId"), Text(gone, "redirectedFrom")));
+        Assert.Equal(Y, Text((await Follow(Op(On(Row(Y, "idle", X), Row(Z, "idle", Y, Y, X))), X)).GetProperty("session"), "sessionId"));
+        Assert.Equal("ambiguous", Text(await Follow(Op(On(Row(W, "idle", X), Row(Z, "idle", Y, Y, X))), X), "result"));
+        var untrusted = M("b", true, null) with { Sessions = [Row(Z, "idle", Y, Y, X)] };
+        Assert.Equal("notFound", Text(await Follow(Op(On(Row(X, "ended")), untrusted), X), "result"));
+    }
+
+    [Fact]
+    public void A_launch_inherits_the_replaced_rows_own_chain_from_trusted_live_rows_only()
+    {
+        var snapshot = new FleetRosterSnapshot("account-a", [On(Row(Y, "idle", X), Row(Z, "idle", Y, Y, X)),
+            M("b", true, null) with { Sessions = [Row(W, "idle", Z)] }]);
+        Assert.Equal([X], FleetList.LineageOf(snapshot, Y));
+        Assert.Equal([Y, X], FleetList.LineageOf(snapshot, Z));
+        Assert.Empty(FleetList.LineageOf(snapshot, W));
+        Assert.Empty(FleetList.LineageOf(snapshot, X));
+        Assert.Equal([Y, X, W], RosterReplaces.Chain(Y, [X, W, Y, Z], self: null));
+        Assert.Null(RosterReplaces.Chain(Y, [Z, X], self: Z));
+        Assert.Equal(RosterReplaces.MaxChain, RosterReplaces.Chain(Y, Enumerable.Range(1, 20).Select(n => $"{n:x8}-0000-4000-8000-000000000000"), null)!.Count);
+    }
+
+    // The X->Y->Z lifecycle through the real publisher and relay registry: Z's launch recorded [Y, X], so removing Y keeps X
+    // reaching Z; a relay without rosterReplacesChainV1 never sees the chain and keeps the single-hop limit.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Removing_the_middle_of_a_chain_keeps_the_first_id_reaching_the_live_session(bool relayTakesChain)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var source = new FleetPublisherTests.Source
         { Sessions = [FleetPublisherTests.NewSession(1) with { Id = Y }, FleetPublisherTests.NewSession(2) with { Id = Z }] };
         var registry = new SessionRegistry(TimeProvider.System);
-        var publisher = new FleetPublisher(source, "fixture", replaces: (id, _) => id == Y ? X : id == Z ? Y : null);
+        var publisher = new FleetPublisher(source, "fixture", replaces: (id, _) => id == Y ? X : id == Z ? Y : null,
+            replacesChain: (id, _) => id == Z ? [Y, X] : null);
         async Task Publish() => Assert.True(await publisher.PublishAsync((record, _) =>
         {
             Assert.Null(registry.Put("account-a", "fixture", record));
             return Task.CompletedTask;
-        }, force: true, relaySupportsSessionId: true, relaySupportsReplaces: true));
+        }, force: true, relaySupportsSessionId: true, relaySupportsReplaces: true, relaySupportsReplacesChain: relayTakesChain));
         var op = new FleetList(store, new RegistryRoster(registry, "account-a"), audit: new AgentAuditLog(root))
         { LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = _ => { } };
 
@@ -68,7 +101,9 @@ public sealed partial class FleetFindTests
 
         source.Sessions = [FleetPublisherTests.NewSession(2) with { Id = Z }];
         await Publish();
-        Assert.Equal("notFound", Text(await Follow(op, X), "result"));
+        var fromX = await Follow(op, X);
+        if (relayTakesChain) { Assert.Equal((Z, X), (Text(fromX.GetProperty("session"), "sessionId"), Text(fromX, "redirectedFrom"))); }
+        else { Assert.Equal("notFound", Text(fromX, "result")); }
         var fromY = await Follow(op, Y);
         Assert.Equal((Z, Y), (Text(fromY.GetProperty("session"), "sessionId"), Text(fromY, "redirectedFrom")));
     }

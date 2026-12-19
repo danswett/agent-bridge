@@ -285,11 +285,19 @@ Relays advertise `rosterReplacesV1`. Only on that connection does a host add opt
 session id the launcher said this launch replaces (`fleet launch --replaces`, MCP `replaces`), recorded with the launch and
 published for the process that launch started. It is never a name, never guessed and never inherited by a resume; anything
 other than a canonical session id rejects the record. A by-id send follows it (`fleet.find` `followSuccessor`, see
-[agent-operations](agent-operations.md)); nothing else acts on it yet. Each row carries one `replaces` id and a removed
-session leaves the published snapshot, so in X→Y→Z, once Y is removed a send to X answers `notFound` even while Z is live
-(Y still reaches Z); the follow-up `replacesChain` (slice D) carries the lineage on Z's row. Like `turn` it is never stamped in
+[agent-operations](agent-operations.md)); nothing else acts on it yet. Like `turn` it is never stamped in
 `fieldObservedAt`, `fleet list --json` carries it on the row, and it publishes live; the shard flip's reader floor must
 include this member.
+
+Relays that also advertise `rosterReplacesChainV1` (slice D) take optional session `replacesChain`: 2 to 8 distinct canonical ids,
+the first equal to the row's `replaces` and none its own `sessionId`; anything else rejects the record. When Z's launch replaces Y,
+the host reads Y's live row the way `fleet.find` does (covering machines only, one exact non-stale row, bounded at 3 s) and records
+Y followed by that row's own chain (or its `replaces`), stopping at the cap, a repeat or Z itself. A failed read records no chain.
+The host publishes the chain only beside its `replaces`. `followSuccessor` treats a row as succeeding every id in its chain and keeps
+only the nearest: in X→Y→Z a live Y still answers for X, and once Y is removed X reaches Z; two rows descending from X by different
+lines answer `ambiguous`. Without the capability, or for a row launched before it, only the single `replaces` hop applies, so once Y
+is removed a send to X answers `notFound`. Hosts that do not understand the member never receive it; like `replaces` it is not
+stamped in `fieldObservedAt` and `fleet list --json` carries it on the row.
 
 ### Screen and composer proof
 
