@@ -238,16 +238,6 @@ copilot_waiver:
   one_review_paths:
     - docs/status.md
 
-# Owner card, Dec 18 (#8298): docs the organization's content exclusion hides from GPT readers. A pull
-# request whose every changed path (a rename's old one too) is listed here, and that isn't marked as a
-# security change, needs one Sonnet read: a success independent-review-2 receipt starting
-# "claude-sonnet-" stands in for both, while the GPT context holds no success, failure or error (a
-# failure still blocks). Only docs/**.md globs load; add a doc here only once a GPT reader is refused it.
-gpt_excluded_paths:
-  - docs/design/agent-principals.md
-  - docs/protocol/v1-sessions.md
-  - docs/protocol/inbox-contract.md
-
 # A pull request that changes any of these paths also needs the independent review. Globs as in
 # quality/catalog.yml (src/**trust** is any path below src/ with "trust" in it, folders included),
 # matched case-insensitively against each changed path and each renamed file's old path. The list

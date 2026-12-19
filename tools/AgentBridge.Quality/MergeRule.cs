@@ -26,8 +26,6 @@ sealed class MergeRuleConfig
     public CodexWaiverConfig? CodexWaiver { get; set; }
     public CopilotWaiverConfig CopilotWaiver { get; set; } = new();
     public List<string> SensitivePaths { get; set; } = [];
-    /// <summary>Docs the organization's content exclusion hides from GPT readers (MergeRule.SonnetOnly).</summary>
-    public List<string> GptExcludedPaths { get; set; } = [];
     public SizeCapConfig? SizeCap { get; set; }
     public OutcomeGuardConfig? OutcomeGuard { get; set; }
     public AutoArmConfig AutoArm { get; set; } = new();
@@ -44,7 +42,6 @@ sealed class MergeRuleConfig
         config.IgnoreWorkflows ??= [];
         config.IgnoreWorkflowPaths ??= [];
         config.SensitivePaths ??= [];
-        config.GptExcludedPaths ??= [];
         config.IndependentReview ??= new();
         config.IndependentReview.Posters ??= [];
         config.SecurityMarks ??= new();
@@ -82,10 +79,6 @@ sealed class MergeRuleConfig
         if (config.MainGreen.RelianceRecordFrom is { } recordFrom && !DateTimeOffset.TryParse(recordFrom, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out _))
             missing.Add("valid main_green.reliance_record_from");
         if (config.SensitivePaths.Count == 0) missing.Add("sensitive_paths");
-        // Docs only: the one-read rule must never reach code, config or a workflow.
-        if (config.GptExcludedPaths.Any(p => string.IsNullOrWhiteSpace(p) || !p.StartsWith("docs/", StringComparison.Ordinal)
-            || !p.EndsWith(".md", StringComparison.OrdinalIgnoreCase) || p.Contains("..", StringComparison.Ordinal)))
-            missing.Add("valid gpt_excluded_paths (docs/**.md only)");
         if (config.IgnoreWorkflowPaths.Any(p => p is null || !System.Text.RegularExpressions.Regex.IsMatch(p, @"\A\.github/workflows/[\w.-]+\.ya?ml\z") || p.Contains("..", StringComparison.Ordinal)))
             missing.Add("valid ignore_workflow_paths");
         // With nowhere to read the second review from, one review would stand in for two on a
@@ -371,13 +364,6 @@ static class MergeRule
         // A reviewer's failure in the second context blocks below whatever else is on the head
         // (sr-962b).
         var second = LatestReceipt(config, pr, config.CopilotWaiver.SecondReview);
-        // Docs GPT can't read (gpt_excluded_paths): the Sonnet second receipt is the review, alone (SonnetOnly).
-        var sonnetOnly = SonnetOnly(config, pr, receipt, second);
-        if (sonnetOnly)
-        {
-            receipt = second;
-            needsSecond = false;
-        }
         var realFamilies = needsSecond && receipt is not null && second is not null && DifferentFamilies(receipt.Description, second.Description);
         // The owner waiver (codex_waiver): the whole, case-sensitive description of a successful second receipt from an allowed poster, next to a
         // successful first receipt that names a model family; it never stands in for the first. Off unless the switch is on.
@@ -451,7 +437,7 @@ static class MergeRule
         var reasons = failures.Concat(pending).ToList();
         var state = failures.Count > 0 ? (mainBlocks && main.State == "error" ? "error" : "failure") : pending.Count > 0 ? "pending" : "success";
         var description = state == "success"
-            ? $"{(copilot ? $"Copilot reviewed {sha}" : needsSecond ? (ownerWaived ? $"One model family's review and the owner waiver ({config.CodexWaiver!.Description})" : "Two model families' reviews on file") : sonnetOnly ? "One Sonnet review on file (every path GPT-excluded)" : "Independent review on file")}; every check passed{(copilot ? "; independent review on file" : "")}{(main.State != "success" ? $"; fixes-main bypass used" : "")}"
+            ? $"{(copilot ? $"Copilot reviewed {sha}" : needsSecond ? (ownerWaived ? $"One model family's review and the owner waiver ({config.CodexWaiver!.Description})" : "Two model families' reviews on file") : "Independent review on file")}; every check passed{(copilot ? "; independent review on file" : "")}{(main.State != "success" ? $"; fixes-main bypass used" : "")}"
             : Capitalize(string.Join("; ", reasons));
         if (size.Failure is not null)
             description = $"{(mainBlocks ? $"{config.Base} {main.State}; " : "")}{(pr.IsDraft ? "draft; " : "")}"
@@ -494,24 +480,6 @@ static class MergeRule
     internal static bool MarkedSecurity(MergeRuleConfig config, PullRequestFacts pr) =>
         (config.SecurityMarks.TitlePrefix.Length > 0 && pr.Title.TrimStart().StartsWith(config.SecurityMarks.TitlePrefix, StringComparison.OrdinalIgnoreCase))
         || pr.Labels.Any(l => config.SecurityMarks.Labels.Contains(l, StringComparer.OrdinalIgnoreCase));
-
-    /// <summary>
-    /// Owner card (Dec 18, #8298): a docs-only pull request whose every changed path (a rename's old one too) is in
-    /// gpt_excluded_paths, which the content exclusion hides from GPT readers, lands on one Sonnet read: a success
-    /// second receipt from a poster whose description starts with the second context's prefix (claude-sonnet-). Never
-    /// for a security mark or an incomplete file list, nor while the first context holds a poster's success, failure or
-    /// error (a GPT reader's pending "BLOCKED" note doesn't count).
-    /// </summary>
-    internal static bool SonnetOnly(MergeRuleConfig config, PullRequestFacts pr, StatusFact? first, StatusFact? second)
-    {
-        var globs = config.GptExcludedPaths.Select(p => new Glob(p, ignoreCase: true)).ToList();
-        return pr.FullyRead && pr.FilesComplete && pr.Files.Count > 0 && globs.Count > 0 && !MarkedSecurity(config, pr)
-            && pr.Files.All(f => globs.Any(g => g.IsMatch(f)))
-            && first is not { State: "success" or "failure" or "error" }
-            && second is { State: "success", Description: { } text }
-            && config.AutoArm.ReceiptPrefixes.GetValueOrDefault(config.CopilotWaiver.SecondReview) is { Length: > 0 } prefix
-            && text.StartsWith(prefix, StringComparison.Ordinal);
-    }
 
     /// <summary>The newest status in this context on the head from one of the review posters.</summary>
     internal static StatusFact? LatestReceipt(MergeRuleConfig config, PullRequestFacts pr, string context) =>
