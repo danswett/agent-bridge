@@ -1526,6 +1526,25 @@ public sealed class ConversationEndPinTests
         Assert.False(view.Pinned, view.PinState());
     }
 
+    // #8595: a notch from more than a viewport back that the list clamps onto a lower end keeps its original aim. When
+    // the reply then grows and the notch moves on, the clamp ends, and the reader is still short of the end.
+    [Fact]
+    public void A_far_notch_clamped_onto_a_lower_end_is_not_followed_when_the_reply_then_grows()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(47300);
+
+        view.Scroller.Wheel(-120); view.Moved(47500, final: false);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 47000;
+        view.Moved(47000, final: false);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 47200;
+        view.Moved(47010);
+
+        Assert.False(view.Pinned, view.PinState());
+    }
+
     // Review on #8511: a notch the list clamps onto a remeasured end mid-way has reached the end, even if the reply then
     // grows before the notch's final view change: the reader is followed again.
     [Fact]

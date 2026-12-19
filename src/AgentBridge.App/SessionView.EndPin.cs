@@ -306,8 +306,9 @@ public sealed partial class SessionView
             }
             clampedToEnd = clamped && !notchToEnd;
         }
-        // A notch clamped onto a lower end part way keeps that end as its destination, so later growth is still reached.
-        if (wheelEnd is { } aim && offset >= extent - 0.5 && extent < aim) { wheelEnd = extent; }
+        // A near notch clamped onto a lower end part way keeps that end as its destination, so later growth is still
+        // reached. A far one keeps its aim: once growth moves it off the clamp it is still short of the end (#8595).
+        if (wheelEnd is { } aim && wheelNear && offset >= extent - 0.5 && extent < aim) { wheelEnd = extent; }
         // The person's own scroll (wheel, arrow, key) landing on the very end re-engages the pin (#4243; #1756 case 5),
         // so the last rows realising as the end comes into view are followed, not left above it.
         // A reply that grew during the notch moved the end on; the reader still scrolled as far as there was (wheelEnd).
