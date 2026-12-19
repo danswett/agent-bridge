@@ -107,8 +107,13 @@ public sealed class ClaudeClient(IAcpLines lines)
     // JSON writer; the id is encoded here, so nothing reaches the line unescaped. still: asked once this write holds the line,
     // immediately before it is written; false and nothing is written (the answer is false). An answer can wait here behind another
     // write, and the request it answers may be withdrawn meanwhile.
+    // The response is spliced into the line as it is, so one that holds a line break is refused before anything is written: JSON may
+    // carry a raw CR or LF between tokens (what the runtime wrote goes back as written), and that would be two lines on this wire.
     public Task<bool> RespondAsync(string requestId, string response, CancellationToken ct, Func<bool>? still = null) =>
+        response.AsSpan().IndexOfAny('\r', '\n') >= 0 ? throw new ArgumentException("claude: a response is one line", nameof(response)) :
         WriteAsync($"{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{JsonEncodedText.Encode(requestId)}\",\"response\":{response}}}}}", ct, still);
+    // ct ends the wait for the line and nothing else: a write that has begun is never abandoned part-way (review, Dec 18: a cancel's
+    // token reached the line writer).
     async Task<bool> WriteAsync(string line, CancellationToken ct, Func<bool>? still = null)
     {
         // Request ids are fixed ASCII or encoded, and the JSON is unindented with control characters escaped, so the line has no embedded newline.
@@ -116,7 +121,7 @@ public sealed class ClaudeClient(IAcpLines lines)
         try
         {
             if (still?.Invoke() == false) { return false; }
-            await (closed ? throw new IOException("claude transport closed") : lines.WriteLineAsync(line, ct));
+            await (closed ? throw new IOException("claude transport closed") : lines.WriteLineAsync(line, CancellationToken.None));
             return true;
         }
         finally { writes.Release(); }
