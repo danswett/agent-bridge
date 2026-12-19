@@ -205,6 +205,24 @@ public sealed partial class SettingsTests : IAsyncLifetime
         return settings.CaptureVerificationSelection();
     }
 
+    // B2 (#7697): Load choices shares the host's launch.options cache with the Launch page: asked again only once a notice names a change.
+    [Fact]
+    public async Task Verification_choices_come_from_the_hosts_kept_answer_while_it_announces_its_changes()
+    {
+        host.Capabilities.Add(LaunchProtocol.Notice);
+        host.On(LaunchProtocol.Options, _ => VerificationOptions());
+        await Connected();
+        await settings.LoadVerificationChoicesAsync();
+        await settings.LoadVerificationChoicesAsync();
+        Assert.Single(host.Received, r => r.Op == LaunchProtocol.Options);
+        Assert.Single(settings.VerificationAgents);
+
+        await host.SendAsync(LaunchProtocol.OptionsChanged, new LaunchOptionsChanged { Version = 2 });
+        await Wait.UntilAsync(() => !connection.LaunchOptionsCache.Fresh(true), "the notice");
+        await settings.LoadVerificationChoicesAsync();
+        Assert.Equal(2, host.Received.Count(r => r.Op == LaunchProtocol.Options));
+    }
+
     [Fact]
     public async Task A_new_test_requires_explicit_picks_and_a_confirmation_of_the_exact_folder_and_profile()
     {

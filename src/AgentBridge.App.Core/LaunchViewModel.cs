@@ -506,7 +506,7 @@ public sealed partial class LaunchViewModel : Observable
         }
         // This machine's pipe lists its folder-trust questions read-only: whether this app may
         // answer one is its host's word through the relay.
-        var trust = m.IsLocal ? await LocalTrustAsync(got) : null;
+        var trust = m.IsLocal ? await LocalTrustAsync(got, force) : null;
         var done = new TaskCompletionSource();
         ui.Post(() =>
         {

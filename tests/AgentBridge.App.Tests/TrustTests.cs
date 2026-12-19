@@ -650,6 +650,26 @@ public sealed class TrustTests : IAsyncLifetime
         await Wait.UntilAsync(() => page.State == "busy" && page.TrustQuestions.Count == 1 && page.TrustQuestions[0].CanAnswer, "Trust offered");
     }
 
+    // B2 (#7697): the loopback's answer is held as the pipe's is, so opening the page again asks neither while the host says nothing changed.
+    [Fact]
+    public async Task This_machines_questions_through_the_relay_are_drawn_from_the_loopbacks_kept_answer_when_the_page_opens_again()
+    {
+        localHost.Capabilities.Add(LaunchProtocol.Notice);
+        await localHost.SendAsync(Events.HelloChanged, new { });
+        await Wait.UntilAsync(() => local.Can(LaunchProtocol.Notice), "the pipe's notices");
+        localTrust = [Question() with { Workspace = "here" }];
+        link.Set(FleetState.Connected, ("host-id", "Test PC"));
+        var page = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => page.TrustQuestions.Count == 1 && page.TrustQuestions[0].CanAnswer, "an answerable question");
+        var asked = localHost.Sent(LaunchProtocol.Options).Count;
+
+        ui.Post(() => { page.Closed(); page.Opened(); });
+        await Task.Delay(300);
+
+        await Wait.UntilAsync(() => page.TrustQuestions.Count == 1 && page.TrustQuestions[0].CanAnswer, "still answerable");
+        Assert.Equal(asked, localHost.Sent(LaunchProtocol.Options).Count);
+    }
+
     [Fact]
     public async Task This_machines_question_is_answered_through_the_relay_as_its_host_lists_it_there()
     {
