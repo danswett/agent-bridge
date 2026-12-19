@@ -22,6 +22,11 @@ public static partial class LaunchProtocol
     // prompt itself from its own brief pack. A client only shows the text and sends back the digest it showed; it never composes.
     public const string BriefCapability = "launch.brief";
     public const string BriefPreview = "brief.preview";
+    // The roles and providers a brief pack holds (Blueprint's LaunchBrief takes these), so a form offers what a host composes.
+    public static readonly IReadOnlyList<string> BriefRoles = ["builder", "reviewer", "lead", "quality", "helper"];
+    public static readonly IReadOnlyList<string> BriefProviders = ["github", "ado"];
+    // The refusal of a launch whose shownDigest is no longer the host's: a form previews again on it.
+    public const string BriefStale = "brief preview is stale; reopen the form";
 
     // The opening prompt. One request carries it whole, so it is bounded well inside a
     // message; a longer handover goes as an attachment (Copilot), as at the machine.

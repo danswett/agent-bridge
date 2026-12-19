@@ -679,6 +679,7 @@ public sealed partial class LaunchViewModel : Observable
         {
             Raise(p);
         }
+        DrawBrief();
         Show();
     }
 
@@ -714,6 +715,7 @@ public sealed partial class LaunchViewModel : Observable
             FleetName = ShowFleetName && !string.IsNullOrWhiteSpace(fleetName) ? fleetName.Trim() : null,
             AgentScope = ShowMayStartAgents && mayStartAgents ? AgentProtocol.ScopeReadReplyLaunch : null,
             Headless = ShowHeadless && headless ? true : null,
+            LaunchBrief = BriefChoice(),
         };
     }
 
@@ -733,7 +735,8 @@ public sealed partial class LaunchViewModel : Observable
             ?? (launch.Headless == true && o.Workspaces.FirstOrDefault(w => w.Label == launch.Workspace)?.Isolate == true
                 ? "a headless session runs in an approved folder itself, not a new worktree; pick another workspace or untick Headless" : null)
             ?? (launch.FleetName is { } named && !ValidFleetName(named)
-                ? "a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters" : null);
+                ? "a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters" : null)
+            ?? BriefProblem(launch);
         if (problem is not null)
         {
             SetProblem($"Not launched: {Sentence(problem)}");
@@ -853,7 +856,7 @@ public sealed partial class LaunchViewModel : Observable
         if (outcome is "started" or "unconfirmed" && !mayStartAgentsEdited) { Set(ref mayStartAgents, true, nameof(MayStartAgents)); }
         if (outcome is "started" or "unconfirmed") { Headless = true; }
         // A refusal unticks it as a failed send does (a full headless store refuses until the host's options say so): the next press is typed.
-        if (outcome == "refused") { Headless = false; }
+        if (outcome == "refused") { Headless = false; BriefRefused(m, d); }
         if (outcome == "started")
         {
             // Only the prompt that went: one typed since for the next launch stays.
@@ -919,6 +922,7 @@ public sealed partial class LaunchViewModel : Observable
             "busy" when e.Payload is LaunchRequest { Resume: not null } && e.Reason is { } w && w.StartsWith("Held:", StringComparison.Ordinal)
                 => ($"{(string.IsNullOrEmpty(machineName) ? "The machine" : machineName)} is still finding its sessions. Try Launch again in a moment.", Tone.Progress),
             "busy" => (BusyText(e.Reason), Tone.Warn),
+            "refused" when e.Reason == LaunchProtocol.BriefStale => ("Not launched: the launch brief changed on the machine. Its new text is shown; check it and press Launch again.", Tone.Bad),
             "refused" => ($"Not launched: {Sentence(e.Reason ?? "the machine refused it")}", Tone.Bad),
             _ => ($"Couldn't launch{(e.Reason is { } f ? $": {Sentence(f)}" : ". Check at the machine.")}{Again(e, machineName)}", Tone.Bad),
         };

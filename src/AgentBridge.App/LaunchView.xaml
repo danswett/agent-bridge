@@ -173,6 +173,30 @@
                         PlaceholderText="Optional. The name agents find this session by"
                         Visibility="{x:Bind local:Ui.Show(ViewModel.ShowFleetName), Mode=OneWay}"
                         Text="{x:Bind ViewModel.FleetName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <StackPanel Spacing="8" Visibility="{x:Bind local:Ui.Show(ViewModel.ShowBrief), Mode=OneWay}">
+                        <ComboBox
+                            Tag="briefRole" Header="Brief role" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchBriefRole"
+                            ItemTemplate="{StaticResource ChoiceTemplate}"
+                            ItemsSource="{x:Bind ViewModel.BriefRoleChoices}" SelectedItem="{x:Bind ViewModel.BriefRole, Mode=OneWay}"
+                            SelectionChanged="OnPicked" />
+                        <ComboBox
+                            Tag="briefProvider" Header="Brief provider" HorizontalAlignment="Stretch" AutomationProperties.AutomationId="LaunchBriefProvider"
+                            ItemTemplate="{StaticResource ChoiceTemplate}"
+                            ItemsSource="{x:Bind ViewModel.BriefProviderChoices}" SelectedItem="{x:Bind ViewModel.BriefProvider, Mode=OneWay}"
+                            SelectionChanged="OnPicked" />
+                        <TextBlock
+                            AutomationProperties.AutomationId="LaunchBriefNote"
+                            Style="{StaticResource AbSecondaryText}" TextWrapping="Wrap"
+                            Text="{x:Bind ViewModel.BriefNote, Mode=OneWay}"
+                            Visibility="{x:Bind local:Ui.Some(ViewModel.BriefNote), Mode=OneWay}" />
+                        <TextBox
+                            Header="Launch brief (sent before the first message)"
+                            AutomationProperties.AutomationId="LaunchBriefPreview"
+                            IsReadOnly="True" TextWrapping="Wrap" MaxHeight="240"
+                            ScrollViewer.VerticalScrollBarVisibility="Auto"
+                            Text="{x:Bind ViewModel.BriefText, Mode=OneWay}"
+                            Visibility="{x:Bind local:Ui.Some(ViewModel.BriefText), Mode=OneWay}" />
+                    </StackPanel>
                     <TextBox
                         Header="First message"
                         AutomationProperties.AutomationId="LaunchPrompt"

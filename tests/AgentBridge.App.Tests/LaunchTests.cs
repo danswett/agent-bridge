@@ -67,6 +67,7 @@ public sealed class LaunchTests : IAsyncLifetime
     public void A_launch_being_written_keeps_an_update_from_quitting_the_app()
     {
         Assert.False(launch.HasDraft);
+        Assert.False(launch.ShowBrief);
         launch.Prompt = "Fix the flaky test";
         Assert.True(launch.HasDraft);
         launch.Prompt = "";

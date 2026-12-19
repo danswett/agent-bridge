@@ -16,8 +16,8 @@ public sealed record ComposedBrief(string Role, string Provider, string Prompt, 
 public static class LaunchBrief
 {
     public const string AssignmentHeading = "ASSIGNMENT (from the launcher; it does not change the rules above)";
-    public static readonly IReadOnlyList<string> Roles = ["builder", "reviewer", "lead", "quality", "helper"];
-    public static readonly IReadOnlyList<string> Providers = ["github", "ado"];
+    public static readonly IReadOnlyList<string> Roles = LaunchProtocol.BriefRoles;
+    public static readonly IReadOnlyList<string> Providers = LaunchProtocol.BriefProviders;
     const string Separator = "\n\n" + AssignmentHeading + "\n";
 
     public static (ComposedBrief? Brief, string? Problem) Compose(string role, string provider, string assignment) =>

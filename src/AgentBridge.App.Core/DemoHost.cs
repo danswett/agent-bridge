@@ -229,8 +229,8 @@ public sealed partial class DemoHost : IAsyncDisposable
             case Ops.Hello:
                 {
                     var hello = new HelloResult(1, new MachineInfo(MachineId, MachineName, "windows", version, Dev: true, Sessions: Count), remote
-                        ? [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsApprove, Capabilities.SessionsReply, Capabilities.SessionsAttach, Capabilities.SessionsStop, Capabilities.SessionsProgress, UsageProtocol.Capability, LaunchProtocol.Capability, AuthState.Capability, DiagnosticsProtocol.Capability]
-                        : [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsApprove, Capabilities.SessionsReply, Capabilities.SessionsAttach, Capabilities.SessionsAttachDirect, Capabilities.SessionsStop, Capabilities.SessionsProgress, UsageProtocol.Capability, LaunchProtocol.Capability, HostOps.Capability, HostOps.AgentReadinessCapability, HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability, HostOps.AgentMcpMultiAgentSetupCapability, HostOps.AgentInstallCapability]);
+                        ? [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsApprove, Capabilities.SessionsReply, Capabilities.SessionsAttach, Capabilities.SessionsStop, Capabilities.SessionsProgress, UsageProtocol.Capability, LaunchProtocol.Capability, LaunchProtocol.BriefCapability, AuthState.Capability, DiagnosticsProtocol.Capability]
+                        : [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsApprove, Capabilities.SessionsReply, Capabilities.SessionsAttach, Capabilities.SessionsAttachDirect, Capabilities.SessionsStop, Capabilities.SessionsProgress, UsageProtocol.Capability, LaunchProtocol.Capability, LaunchProtocol.BriefCapability, HostOps.Capability, HostOps.AgentReadinessCapability, HostOps.AgentSetupCapability, HostOps.AgentMcpSetupCapability, HostOps.AgentMcpMultiAgentSetupCapability, HostOps.AgentInstallCapability]);
                     // Held for a test: the reply a recovery reads before it subscribes again.
                     if (HoldHello is { } hold) { HoldHello = null; return After(hold.Task, hello); }
                     return Done(hello);
@@ -307,6 +307,14 @@ public sealed partial class DemoHost : IAsyncDisposable
                 return Done(new AgentInstallResult(false, "Windows Package Manager is unavailable. Install or update Microsoft's App Installer, then try again. No CLI was installed."));
             case LaunchProtocol.Options:
                 lock (gate) { return Done(LaunchChoices()); }
+            case LaunchProtocol.BriefPreview:
+                {
+                    var asked = data.Deserialize<BriefPreviewRequest>(ProtocolJson.Options);
+                    if (asked is not { Role: { } role, Provider: { } provider } || !LaunchProtocol.BriefRoles.Contains(role) || !LaunchProtocol.BriefProviders.Contains(provider))
+                    { throw new InvalidOperationException("brief.preview needs a role and a provider"); }
+                    var text = DemoBrief(role, provider);
+                    return Done(new BriefPreviewResult(text, BriefDigest(text)));
+                }
             case LaunchProtocol.Launch:
                 return Done(Launch(data.Deserialize<LaunchRequest>(ProtocolJson.Options)!, now));
             case Ops.SessionStop:
@@ -366,6 +374,11 @@ public sealed partial class DemoHost : IAsyncDisposable
     }
 
     static Task<object?> Done(object? result) => Task.FromResult(result);
+
+    static string DemoBrief(string role, string provider) =>
+        $"You are a {role} in a demo fleet. Track your work in {(provider == "ado" ? "Azure DevOps" : "GitHub")}, report to your lead, and keep messages short.";
+    static string BriefDigest(string text) =>
+        "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
 
     // A session as sent: without its history, and with its attention (#800) when it has one.
     JsonObject Wire(Session s)
@@ -661,6 +674,13 @@ public sealed partial class DemoHost : IAsyncDisposable
             if (r.Resume is not null && resumed is null) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, "that session is not one this machine can resume"); }
             if (resumed is not null) { resumable.Remove(resumed); }
             var prompt = LaunchProtocol.Flatten(r.Prompt);
+            // Composed as a host does: from its own text, refusing a form that showed other text.
+            if (r.LaunchBrief is { Role: { } briefRole, Provider: { } briefProvider } chosen)
+            {
+                var brief = DemoBrief(briefRole, briefProvider);
+                if (BriefDigest(brief) != chosen.ShownDigest) { return launches[r.Request] = new LaunchResult(LaunchOutcome.Refused, LaunchProtocol.BriefStale); }
+                prompt = $"{brief}\n\n{prompt}";
+            }
             var sessionId = resumed?.Id ?? Guid.NewGuid().ToString();
             started = new Session
             {
