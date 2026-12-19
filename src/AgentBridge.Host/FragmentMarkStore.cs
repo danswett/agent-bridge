@@ -54,7 +54,9 @@ internal sealed class FragmentMarkStore(string hostFolder, Action<string> log) :
             if ((File.GetAttributes(file) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) { return null; }
             var bytes = File.ReadAllBytes(file);
             if (bytes.Length is < 1 or > MaxFileBytes) { return null; }
-            return JsonSerializer.Deserialize<Saved>(bytes) is { Session.Length: > 0, ProcessId: > 0, ProcessStarted: > 0 } saved ? saved : null;
+            // Ticks past DateTimeOffset.MaxValue would throw when restored, losing every other mark and keeping this file (#8627).
+            return JsonSerializer.Deserialize<Saved>(bytes) is { Session.Length: > 0, ProcessId: > 0, ProcessStarted: > 0 } saved
+                && saved.ProcessStarted <= DateTimeOffset.MaxValue.UtcTicks ? saved : null;
         }
         catch (Exception e) when (e is FileNotFoundException or JsonException) { return null; }
     }
