@@ -448,4 +448,21 @@ public sealed class McpToolsTests
         var denied = new FakeHost { Answer = (op, d) => throw new McpToolException("not allowed", McpFailure.Refused) };
         Assert.Equal("refused", (string?)(await McpTools.EndAsync(denied, Session1, null))["outcome"]);
     }
+
+    [Theory]
+    [InlineData("converted", null, "converted")]
+    [InlineData("refused", "in-turn", "refused")]
+    [InlineData("future", null, "refused")]
+    [InlineData(null, "did not answer", "unknown")]
+    public async Task To_headless_sends_the_op_once_and_only_a_converted_answer_says_converted(string? outcome, string? reason, string said)
+    {
+        var host = new FakeHost
+        {
+            Answer = (op, d) => outcome is null ? throw new McpToolException(reason!, McpFailure.Unavailable)
+                : new JsonObject { ["outcome"] = outcome, ["reason"] = reason },
+        };
+        var result = await McpTools.ToHeadlessAsync(host, Session1);
+        Assert.Equal((said, reason), ((string?)result["outcome"], (string?)result["reason"]));
+        Assert.Equal(("session.to-headless", Session1), (host.Calls.Single().Op, (string?)host.Calls.Single().Data!["id"]));
+    }
 }

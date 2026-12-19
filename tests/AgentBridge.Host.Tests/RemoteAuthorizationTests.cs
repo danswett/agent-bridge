@@ -653,6 +653,26 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         Assert.DoesNotContain("forged", stored);
     }
 
+    [Fact]
+    public async Task A_pinned_persons_relay_conversion_writes_its_audit_rows()
+    {
+        var profile = Path.Combine(fixture.Root, "headless-audit");
+        string? asked = null;
+        host.Hub.Handler = authorization.Handler(new SessionService(source, new MachineInfo(host.Id, "Host", "windows", "0.1.0"))
+        { ToHeadless = id => { asked = id; return Task.FromResult<string?>(null); } }, new AgentAuditLog(profile));
+        var peer = await PeerAsync("pwa");
+        Pin(peer, TrustedPeerStore.Person);
+        var channel = await peer.Hub.OpenAsync(host.Id, Patience);
+
+        Assert.Equal("converted", Result(await channel.RequestAsync(SessionHeadless.Op, new { id = SessionId }, Patience)).GetProperty("outcome").GetString());
+
+        Assert.Equal(SessionId, asked);
+        var rows = Directory.GetFiles(Path.Combine(profile, AgentAuditLog.FolderName), "agents-*.jsonl").SelectMany(File.ReadAllLines)
+            .Select(l => JsonSerializer.Deserialize<AgentAuditEntry>(l, ProtocolJson.Options)!).Where(r => r.Action == SessionHeadless.Op).ToArray();
+        Assert.Equal(["attempted", "converted"], rows.Select(r => r.Outcome));
+        Assert.All(rows, r => Assert.Equal((SessionId, $"person:{peer.Id}"), (r.Target, r.Principal)));
+    }
+
     // The roster's own record of the device (kind and platform), never the channel's declaration.
     sealed class ClientRoster(string mode) : AgentBridge.Host.SignIn.IPersonDeviceRoster
     {
