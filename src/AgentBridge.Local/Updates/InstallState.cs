@@ -230,6 +230,7 @@ public static partial class InstallStateFile
         {
             if ((next.Current.Invalid ?? next.Previous?.Invalid ?? next.Pending?.Invalid) is { } bad) { return (null, $"the next record names a version that cannot be used: {bad}"); }
             if (Linked(path)) { return (null, "a link is in the record's path"); }
+            if (Linked(Path.Combine(root, LockName))) { return (null, "a link is in the lock's path"); }
             using var writer = Lock(root);
             if (writer is null) { return (null, "another writer holds the record"); }
             var disk = Read(root);
@@ -260,13 +261,22 @@ public static partial class InstallStateFile
         }
     }
 
+    const string LockName = ".state.lock";
+
     // A handle, so a writer that dies lets go by itself. Tried for a second and then given up: a hung writer delays
-    // this look, and the next look tries again.
+    // this look, and the next look tries again. A link put there between the caller's look and the open is let go.
     static FileStream? Lock(string root)
     {
+        var path = Path.Combine(root, LockName);
         for (var tries = 0; ; tries++)
         {
-            try { return new(Path.Combine(root, ".state.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None); }
+            try
+            {
+                var held = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None);
+                if (!Linked(path)) { return held; }
+                held.Dispose();
+                return null;
+            }
             catch (DirectoryNotFoundException) { return null; }
             catch (IOException) when (tries < 20) { Thread.Sleep(50); }
             catch (IOException) { return null; }

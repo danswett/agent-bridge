@@ -116,6 +116,31 @@ public sealed class InstallStateTests : IDisposable
         Assert.Equal(V2, Written(old, old with { Pending = V2 }).Pending);
     }
 
+    // The lock is opened to be created and written, so a link standing there would have a file made, or held, wherever
+    // it points. It is refused as a link at the record's own path is.
+    [Fact]
+    public void A_link_where_the_lock_should_be_is_not_followed_and_nothing_is_written()
+    {
+        var elsewhere = Directory.CreateDirectory(Path.Combine(root, "elsewhere")).FullName;
+        var target = Path.Combine(elsewhere, "taken");
+        try { System.IO.File.CreateSymbolicLink(File(".state.lock"), target); }
+        catch (Exception e) when (OperatingSystem.IsWindows() && e is IOException or UnauthorizedAccessException)
+        {
+            // A junction where a link cannot be made without rights (Windows without developer mode).
+            target = Directory.CreateDirectory(target).FullName;
+            using var made = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe", $"/c mklink /J \"{File(".state.lock")}\" \"{target}\"")
+                { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true })!;
+            made.WaitForExit();
+        }
+        Assert.True(InstallStateFile.Linked(File(".state.lock")), "the test could not make a link");
+
+        var (written, why) = InstallStateFile.Write(root, null, new(V1));
+        Assert.Null(written);
+        Assert.Equal("a link is in the lock's path", why);
+        Assert.Empty(Directory.GetFiles(elsewhere));
+        Assert.Equal(StateRead.Missing, InstallStateFile.Read(root).Read);
+    }
+
     [Fact]
     public void A_write_from_a_stale_copy_changes_nothing_and_says_so()
     {
