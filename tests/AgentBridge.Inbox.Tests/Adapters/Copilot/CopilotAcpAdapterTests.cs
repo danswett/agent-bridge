@@ -814,45 +814,158 @@ public sealed class CopilotAcpAdapterTests
     }
 
     // #8353 part 2, the silent bound: a turn with no runtime activity for SilentAfter, or SilentHeld with prompts held behind it, faults
-    // turn-silent, logged and carried in the keeper's turn report; nothing is ended or sent. Its next activity recovers it.
-    [Fact]
-    public async Task A_silent_turn_faults_turn_silent_in_its_report_and_its_next_activity_recovers_it()
+    // turn-silent, logged and carried in the keeper's turn report; nothing is ended or sent. Its next activity clears it (turn-heard).
+    async Task<JsonElement> Silenced()
     {
         Clocked();
         await Ready();
-        var log = Channel.CreateUnbounded<string>();
-        using var stop = new CancellationTokenSource();
-        var logging = AgentBridge.Inbox.Keeper.KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, stop.Token), line => log.Writer.TryWrite(line), stop.Token);
         await adapter.SendAsync(Env("first"), default);
         var prompt = await Prompted("first");
         agent.Update("agent_message_chunk");
         Assert.Equal("ingested", (await Events(3))[^1]);
-        async Task Check(TimeSpan by) { now += by; (await clock.Pending(CopilotAcpAdapter.SilentCheck)).SetResult(); await clock.Pending(CopilotAcpAdapter.SilentCheck); }
-        await Check(CopilotAcpAdapter.SilentHeld);
-        Assert.Null(adapter.Fault); // nothing held: SilentAfter applies
+        return prompt;
+    }
+    // One silent check, `by` after the last; then waits for the next to be armed.
+    async Task Check(TimeSpan by) { now += by; (await clock.Pending(CopilotAcpAdapter.SilentCheck)).SetResult(); await clock.Pending(CopilotAcpAdapter.SilentCheck); }
+    // Checks SilentCheck apart until `span` has passed.
+    async Task Quiet(TimeSpan span) { for (var left = span; left > TimeSpan.Zero; left -= CopilotAcpAdapter.SilentCheck) { await Check(left < CopilotAcpAdapter.SilentCheck ? left : CopilotAcpAdapter.SilentCheck); } }
+    string? Silent() => adapter.TurnReport?.Fault;
+
+    [Fact]
+    public async Task A_silent_turn_faults_turn_silent_in_its_report_and_its_next_activity_clears_it()
+    {
+        var prompt = await Silenced();
+        var log = Channel.CreateUnbounded<string>();
+        using var stop = new CancellationTokenSource();
+        var logging = AgentBridge.Inbox.Keeper.KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, stop.Token), line => log.Writer.TryWrite(line), stop.Token);
+        await Quiet(CopilotAcpAdapter.SilentAfter - TimeSpan.FromSeconds(1));
+        Assert.Null(Silent()); // nothing held: SilentAfter applies
+        await Check(TimeSpan.FromSeconds(1));
+        Assert.Equal("turn-silent", Silent());
+        Assert.Null(adapter.Fault); // the session's prompt faults are another thing
         var held = adapter.SendAsync(Env("second"), default);
-        await Check(TimeSpan.Zero);
-        Assert.Equal(("turn-silent", "turn-silent"), (adapter.Fault, adapter.TurnReport?.Fault));
         Assert.True(await agent.Silent() && !held.IsCompleted);
         agent.Update("agent_message_chunk");
-        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "fault:turn-silent", "recovered"], await Events(5));
-        Assert.Equal((null, null), (adapter.Fault, adapter.TurnReport?.Fault));
-        now += CopilotAcpAdapter.SilentHeld - TimeSpan.FromSeconds(1);
-        await Check(TimeSpan.Zero);
-        Assert.Null(adapter.Fault);
-        await Check(TimeSpan.FromSeconds(1));
-        Assert.Equal("turn-silent", adapter.Fault);
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "fault:turn-silent", "turn-heard"], await Events(5));
+        Assert.Null(Silent());
+        await Quiet(CopilotAcpAdapter.SilentHeld - TimeSpan.FromSeconds(1));
+        Assert.Null(Silent());
+        await Check(TimeSpan.FromSeconds(1)); // a prompt held: SilentHeld applies
+        Assert.Equal("turn-silent", Silent());
         agent.Reply(prompt, """{"stopReason":"end_turn"}""");
         await Prompted("second");
-        Assert.Equal<string>(["fault:turn-silent", "turn-end:end_turn", "recovered", "turn-start"], (await Events(9))[^4..]);
-        Assert.Null(adapter.Fault);
-        var lines = await log.Reader.ReadAllAsync().Take(4).ToListAsync().AsTask().WaitAsync(HangGuard);
-        Assert.Equal<string>(["keeper: acp-turn-silent: the turn has shown no runtime activity (acp-turn-1)", "keeper: acp-recovered (-)",
-            "keeper: acp-turn-silent: the turn has shown no runtime activity (acp-turn-1)", "keeper: acp-recovered (-)"], lines);
+        Assert.Equal<string>(["fault:turn-silent", "turn-heard", "fault:turn-silent", "turn-end:end_turn", "turn-start"], (await Events(8))[^5..]);
+        Assert.Null(Silent());
+        var lines = await log.Reader.ReadAllAsync().Take(3).ToListAsync().AsTask().WaitAsync(HangGuard);
+        Assert.Equal<string>(["keeper: acp-turn-silent: the turn has shown no runtime activity (acp-turn-1)",
+            "keeper: acp-turn-heard: the turn shows runtime activity again (acp-turn-1)",
+            "keeper: acp-turn-silent: the turn has shown no runtime activity (acp-turn-1)"], lines);
         stop.Cancel();
         await logging.WaitAsync(HangGuard);
     }
+
+    // Silence is summed over the checks, never read off the wall clock: a machine that slept 8 hours, or a clock stepped back, adds at most SilentGap.
     [Fact]
+    public async Task A_clock_jump_counts_at_most_one_gap_of_silence()
+    {
+        await Silenced();
+        await Check(TimeSpan.FromHours(8));
+        await Check(-TimeSpan.FromHours(1));
+        await Check(TimeSpan.FromHours(8));
+        Assert.Null(Silent());
+        await Quiet(CopilotAcpAdapter.SilentAfter - 2 * CopilotAcpAdapter.SilentGap - TimeSpan.FromSeconds(1));
+        Assert.Null(Silent());
+        await Check(TimeSpan.FromSeconds(1));
+        Assert.Equal("turn-silent", Silent());
+    }
+
+    // A turn waiting on a person is not silent: no silence accrues while a question bound to it is open (Fable P1 on #8461).
+    [Fact]
+    public async Task An_open_question_pauses_the_silent_bound()
+    {
+        await Silenced();
+        var held = adapter.SendAsync(Env("second"), default);
+        AskPermission("7");
+        var q = await Asked();
+        await Quiet(CopilotAcpAdapter.SilentAfter + TimeSpan.FromMinutes(1));
+        Assert.Null(Silent());
+        Assert.Equal(Outcome.Answered, (await adapter.AnswerAsync(q, Answer(q, "allow_once"), default)).Outcome);
+        await Quiet(CopilotAcpAdapter.SilentHeld - TimeSpan.FromSeconds(1));
+        Assert.Null(Silent());
+        await Check(TimeSpan.FromSeconds(1));
+        Assert.Equal("turn-silent", Silent());
+        Assert.False(held.IsCompleted);
+    }
+
+    // A long synchronous tool streams nothing while it runs: the turn is not silent until the tool call says completed or failed.
+    [Fact]
+    public async Task A_running_tool_call_pauses_the_silent_bound()
+    {
+        await Silenced();
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Build","kind":"execute","status":"in_progress"}}}""");
+        Assert.True(await agent.Silent());
+        await Quiet(CopilotAcpAdapter.SilentAfter + TimeSpan.FromMinutes(1));
+        Assert.Null(Silent());
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}}}""");
+        Assert.True(await agent.Silent());
+        await Quiet(CopilotAcpAdapter.SilentAfter - TimeSpan.FromSeconds(1));
+        Assert.Null(Silent());
+        await Check(TimeSpan.FromSeconds(1));
+        Assert.Equal("turn-silent", Silent());
+    }
+
+    // A sub-agent's events are our session's activity, though its idle never settles our turn; another session's are not.
+    [Fact]
+    public async Task A_sub_agents_events_count_as_activity_and_another_sessions_do_not()
+    {
+        await Silenced();
+        await Quiet(CopilotAcpAdapter.SilentAfter - TimeSpan.FromMinutes(1));
+        Runtime("assistant.turn_start", """{"turnId":"0"}""", agentId: "sub-1");
+        Runtime("assistant.idle", "{}", agentId: "sub-1");
+        Assert.True(await agent.Silent());
+        await Quiet(CopilotAcpAdapter.SilentAfter - TimeSpan.FromMinutes(1));
+        Assert.Null(Silent());
+        Assert.Equal("acp-turn-1", adapter.Running?.Turn); // the sub-agent's idle did not end it
+        Runtime("assistant.turn_start", """{"turnId":"0"}""", session: "sess_2");
+        agent.Say("""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_2","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}}""");
+        Assert.True(await agent.Silent());
+        await Quiet(TimeSpan.FromMinutes(1));
+        Assert.Equal("turn-silent", Silent());
+    }
+
+    // A prompt fault and the turn's silence are kept apart: neither hides, replaces nor clears the other (Fable P2 on #8461).
+    [Fact]
+    public async Task A_stalled_prompt_and_a_silent_turn_are_both_reported()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("slow"), default);
+        await Prompted("slow");
+        (await clock.Pending(CopilotAcpAdapter.StallAfter)).SetResult();
+        Assert.Equal<string>(["negotiated", "turn-start", "fault:prompt-stalled"], await Events(3));
+        await Quiet(CopilotAcpAdapter.SilentAfter);
+        Assert.Equal(("prompt-stalled", "turn-silent"), (adapter.Fault, Silent()));
+        agent.Update("agent_message_chunk");
+        var seen = await Events(7);
+        Assert.Equal(["ingested", "recovered", "turn-heard"], seen[^4..].Order().Where(k => k != "fault:turn-silent"));
+        Assert.Equal((null, null), (adapter.Fault, Silent()));
+    }
+
+    // A malformed answer with no idle after it is taken as the turn's idle: the same grace, then the turn settles (Fable P2 on #8461).
+    [Fact]
+    public async Task A_malformed_answer_with_no_idle_after_it_settles_the_turn_after_the_grace()
+    {
+        var prompt = await Silenced();
+        var held = adapter.SendAsync(Env("second"), default);
+        agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}}}""");
+        Assert.Equal("unknown", (await Events(4))[^1]);
+        var settle = await clock.Pending(CopilotAcpAdapter.IdleSettleAfter);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        settle.SetResult();
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "unknown", "turn-end:idle-unanswered", "turn-start"], await Events(6));
+    }    [Fact]
     public async Task A_question_asked_in_a_runtime_turn_is_answerable_in_it_and_closed_when_it_settles()
     {
         await Ready();

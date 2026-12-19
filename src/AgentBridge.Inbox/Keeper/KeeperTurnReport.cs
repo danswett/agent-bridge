@@ -22,7 +22,7 @@ public static class KeeperTurnReport
         Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct)
     {
         (KeeperTurn? Turn, object? Channel, DateTimeOffset At)? last = null;
-        var failing = false;
+        bool failing = false, faultless = false;
         try
         {
             while (true)
@@ -31,7 +31,18 @@ public static class KeeperTurnReport
                 if (over is not null && Due(now, over, last, at))
                 {
                     string? refused;
-                    try { refused = await send(now, ct); }
+                    try
+                    {
+                        refused = await send(now, ct);
+                        // A host older than the fault refuses a report carrying one as bad-argument: the turn goes again without it, so
+                        // that host's report stays fresh (and a cancel still finds the turn) rather than going stale while it is silent.
+                        if (refused == "bad-argument" && now is { Fault: not null })
+                        {
+                            refused = await send(now with { Fault = null }, ct);
+                            if (refused is null && !faultless) { log("keeper: the host does not take turn faults; the turn is reported without them"); }
+                            faultless = refused is null;
+                        }
+                    }
                     catch (Exception e) when (e is not OperationCanceledException || !ct.IsCancellationRequested) { refused = e.GetType().Name; }
                     last = refused is null ? (now, over, at) : null;
                     // One line per run of failures, not one a pass: the next change or connection tries again.

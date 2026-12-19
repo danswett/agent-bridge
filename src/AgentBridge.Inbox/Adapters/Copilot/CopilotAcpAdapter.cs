@@ -26,8 +26,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // A turn its own idle settled without the prompt response (#8353): settled, never proof the input was processed.
     const string IdleUnanswered = "idle-unanswered";
     // A turn with no runtime activity this long with prompts held behind it (SilentHeld), or at all (SilentAfter), faults turn-silent (#8353
-    // part 2): the keeper raises it in its turn report so the host can act; nothing is ended or sent here. Checked every SilentCheck.
-    public static readonly TimeSpan SilentHeld = TimeSpan.FromMinutes(10), SilentAfter = TimeSpan.FromMinutes(30), SilentCheck = TimeSpan.FromSeconds(30);
+    // part 2): the keeper raises it in its turn report so the host can act; nothing is ended or sent here. Checked every SilentCheck; a
+    // turn waiting on a person (an open question) or on a running tool call accrues no silence, and a check counts at most SilentGap.
+    public static readonly TimeSpan SilentHeld = TimeSpan.FromMinutes(10), SilentAfter = TimeSpan.FromMinutes(30), SilentCheck = TimeSpan.FromSeconds(30), SilentGap = SilentCheck * 2;
     const string TurnSilent = "turn-silent";
     // 2 s, doubling, at most 5 min between attempts.
     internal static TimeSpan Backoff(int failures) => TimeSpan.FromSeconds(Math.Min(300, 2 << Math.Min(failures - 1, 8)));
@@ -59,14 +60,18 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
     }
     // Claimed: its end is being taken, by the prompt response or by its idle (SettleAsync), never both. Idles: its idles and model-turn starts seen.
-    // Done: cancelled at its end. Heard: its last runtime activity (any session/update or session event for our session).
+    // Done: cancelled at its end. Quiet: how long it has gone without runtime activity (any session/update or session event for our session),
+    // summed over the silent checks (Checked: when the last one ran). Silent: it has faulted turn-silent, until its next activity. Running: its
+    // tool calls not yet completed or failed. Answered: its prompt's answer came malformed, so it ends at its next idle whatever it showed.
     // Ending: its last top-level model event was its assistant.idle, so SettleAsync may end it at any moment.
     sealed record Turn(string Id, Op Op, TaskCompletionSource<string?> End)
     {
         public readonly CancellationTokenSource Stall = new(), Done = new();
-        public bool Acted, Claimed, Ending;
+        public bool Acted, Claimed, Ending, Silent, Answered;
         public int Idles;
-        public DateTimeOffset Heard;
+        public TimeSpan Quiet;
+        public DateTimeOffset Checked;
+        public readonly HashSet<string> Running = [];
     }
     // An open session/request_permission or elicitation/create: the agent's request id, to answer it, its tool call (for resolution
     // evidence), the turn it was asked in (closed at that turn's end) and what is shown. A form's Question has Fields; a permission's has Options.
@@ -120,7 +125,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public (string Turn, DateTimeOffset Since, int Held)? Running { get { lock (gate) { return current is { } t ? (t.Id, since, held.Count)
         : runtime is { } r ? (r.Id, r.Since, held.Count) : null; } } }
     // The same, with how many held prompts are urgent: what the keeper reports to its host (KeeperTurnReport).
-    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent), RuntimeEpoch, fault is TurnSilent ? fault : null)
+    public KeeperTurn? TurnReport { get { lock (gate) { return current is { } t ? new(t.Id, since, held.Count, held.Count(o => o.Urgent), RuntimeEpoch, t.Silent ? TurnSilent : null)
         : runtime is { } r ? new(r.Id, r.Since, held.Count, held.Count(o => o.Urgent), RuntimeEpoch) : null; } } }
     // Whether our own turn is past its assistant.idle and may settle at any moment: a steer must not target it (#8143's stale:turn guard).
     internal bool Ending { get { lock (gate) { return current?.Ending == true; } } }
@@ -343,7 +348,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate)
         {
             (current, writing, turn.Op.Now.State, since) = (turn, null, early ? RuntimeIngested : ProviderAdmitted, Clock());
-            turn.Heard = since;
+            turn.Checked = since;
             Emit("turn-start", turn, ProviderAdmitted); if (early) { Emit("ingested", turn, RuntimeIngested); Recovered(); }
         }
         turn.Op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
@@ -356,9 +361,23 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         catch (AcpException e) when (e.Message != AcpClient.MalformedResponse) { if (Claim(turn)) { await Failed(turn, body, e.Code); } return; }
         // No definitive turn end: the op reconciles and `current` stays set, so one-prompt-per-turn keeps dispatch blocked until exit or close.
         catch (IOException) { if (Claim(turn)) { Lose(turn); turn.End.TrySetResult(null); } return; }
-        // A malformed answer (#8353): it came, so the agent is done with the prompt, but it proves nothing. The op reconciles and the turn is
-        // left unclaimed, for its idle to settle (SettleAsync) or the silent bound to raise.
-        catch (Exception e) when (e is AcpException or KeyNotFoundException or InvalidOperationException) { lock (gate) { if (!turn.Claimed) { Lose(turn); } } return; }
+        // A malformed answer (#8353): it came, so the agent is done with the prompt, but it proves nothing. The op reconciles, and the answer
+        // is taken as the turn's idle (unless one already is): the same grace, then the turn settles, unless another model turn starts first;
+        // the next idle then settles it, whatever the turn showed.
+        catch (Exception e) when (e is AcpException or KeyNotFoundException or InvalidOperationException)
+        {
+            int idle;
+            lock (gate)
+            {
+                if (turn.Claimed) { return; }
+                Lose(turn);
+                turn.Answered = true;
+                if (turn.Ending) { return; }
+                (turn.Ending, idle) = (true, ++turn.Idles);
+            }
+            _ = Task.Run(() => SettleAsync(turn, idle, aborted: false));
+            return;
+        }
         if (!Claim(turn)) { return; }
         await End(turn, stop);
         _ = PumpAsync();
@@ -418,6 +437,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             // The prompt response is correlated turn evidence; "cancelled" (and an idle that settled the turn without it) ends the turn without
             // proving the input was processed, and an error proves nothing beyond what was seen.
             if (stop is "error") { turn.Op.Now.Settled = true; }
+            // A malformed answer's turn settled before any turn content keeps its state: nothing proves the runtime took the input.
+            else if (stop is IdleUnanswered && turn.Op.Now.State < RuntimeIngested) { turn.Op.Now.Settled = true; }
             else if (stop is not null) { turn.Op.Now = turn.Op.Now with { State = stop is "cancelled" or IdleUnanswered ? RuntimeIngested : Processed, Settled = true }; }
             if (stop is not null) { ended[turn.Id] = stop; }
             current = null;
@@ -425,7 +446,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             turn.Done.Cancel();
             orphaned = EndUnderGate(turn.Id);
             Emit(stop is null ? "prompt-error" : "turn-end:" + stop, turn, stop is null or "cancelled" or "error" or IdleUnanswered ? null : Processed);
-            if (stop is not (null or "error") || fault is TurnSilent) { Recovered(); }
+            if (stop is not (null or "error")) { Recovered(); }
         }
         await CloseOrphansAsync(orphaned);
         turn.End.TrySetResult(stop);
@@ -554,6 +575,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 var known = tools.GetValueOrDefault(tool);
                 if (!tools.ContainsKey(tool) && tools.Count >= capacity) { tools.Remove(tools.Keys.First()); }
                 tools[tool] = (Text(update, "title") ?? known.Title, Text(update, "kind") ?? known.Kind, toolTurn);
+                // Our turn waits on a tool call until it says completed or failed (a long synchronous tool streams nothing meanwhile).
+                if (current is { } waiting && waiting.Id == toolTurn)
+                {
+                    if (Text(update, "status") is "completed" or "failed") { waiting.Running.Remove(tool); }
+                    else if (waiting.Running.Count < capacity) { waiting.Running.Add(tool); }
+                }
             }
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") == "tool_call_update"
                 && Text(update, "toolCallId") is { } call && resolving.TryGetValue(call, out var r)
@@ -605,7 +632,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     void Settling(Turn turn, string? type, JsonElement data)
     {
         if (type == "assistant.turn_start") { turn.Idles++; turn.Ending = false; return; }
-        if (type != "assistant.idle" || turn.Op.Now.State < RuntimeIngested) { return; }
+        if (type != "assistant.idle" || turn.Op.Now.State < RuntimeIngested && !turn.Answered) { return; }
         turn.Ending = true;
         var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
         _ = Task.Run(() => SettleAsync(turn, ++turn.Idles, aborted));
@@ -623,10 +650,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     // Takes the turn's end for its prompt response, unless its idle already settled it.
     bool Claim(Turn turn) { lock (gate) { return !turn.Claimed && (turn.Claimed = true); } }
-    // Under gate: runtime activity for our session while our turn runs; it clears a turn-silent fault.
-    void Heard(Turn turn) { turn.Heard = Clock(); if (fault is TurnSilent) { Recovered(); } }
-    // The silent bound: until the turn ends, a turn with no runtime activity for SilentHeld with prompts held, or SilentAfter at all, faults
-    // turn-silent once (it takes over a prompt-stalled fault; any other is kept). The keeper logs it and reports it with the turn (KeeperTurn.Fault).
+    // Under gate: runtime activity for our session while our turn runs; it clears the turn's silence, never the session's prompt faults.
+    void Heard(Turn turn) { turn.Quiet = TimeSpan.Zero; if (turn.Silent) { turn.Silent = false; Emit("turn-heard", turn, null); } }
+    // The silent bound: a turn with no runtime activity for SilentHeld with prompts held, or SilentAfter at all, faults turn-silent; its next
+    // activity clears that, and it may fault again. Kept apart from the prompt faults (Fault), so neither hides, replaces nor clears the other.
+    // Silence is summed over the checks, each counting at most SilentGap, never read off the wall clock: a machine that slept, a paused VM or
+    // a clock step adds at most that. A turn waiting on a person (a question bound to it is open) or on a running tool call is not silent.
+    // The keeper logs it and reports it with the turn (KeeperTurn.Fault); nothing is ended or sent.
     async Task SilentAsync(Turn turn)
     {
         while (true)
@@ -635,7 +665,11 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             lock (gate)
             {
                 if (current != turn || lost) { return; }
-                if (fault is null or "prompt-stalled" && Clock() - turn.Heard >= (held.Count > 0 ? SilentHeld : SilentAfter)) { Faulted(TurnSilent, turn); }
+                var now = Clock();
+                var step = now - turn.Checked;
+                (turn.Quiet, turn.Checked) = (turn.Quiet + (step < TimeSpan.Zero ? TimeSpan.Zero : step > SilentGap ? SilentGap : step), now);
+                if (turn.Running.Count > 0 || questions.Values.Any(q => q.Turn == turn.Id)) { turn.Quiet = TimeSpan.Zero; }
+                if (!turn.Silent && turn.Quiet >= (held.Count > 0 ? SilentHeld : SilentAfter)) { turn.Silent = true; Emit("fault:" + TurnSilent, turn, null); }
             }
         }
     }

@@ -43,9 +43,9 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
             || data.TryGetProperty("epoch", out e) && e.ValueKind is not JsonValueKind.Null
                 && (e.ValueKind != JsonValueKind.String || !Guid.TryParseExact(e.GetString(), "D", out epoch) || epoch == Guid.Empty)
             || data.TryGetProperty("fault", out f) && f.ValueKind is not JsonValueKind.Null
-                && (f.ValueKind != JsonValueKind.String || f.GetString() is not { Length: > 0 and <= 64 } || t.ValueKind != JsonValueKind.String))
+                && (f.ValueKind != JsonValueKind.String || f.GetString() is not { Length: > 0 and <= 64 } token || !token.All(ch => ch is (>= 'a' and <= 'z') or '-') || t.ValueKind != JsonValueKind.String))
         {
-            return Refused("bad-argument", "keeper.turn takes only a request, a turn and its start (both null or absent between turns), held and urgent counts, a runtime epoch and the turn's fault");
+            return Refused("bad-argument", "keeper.turn takes only a request, a turn and its start (both null or absent between turns), held and urgent counts, a runtime epoch and the turn's fault (a lower-case token)");
         }
         if (!channels.TryGetValue(request, out var registered) || !ReferenceEquals(registered, channel))
         { return Refused("not-registered", "no keeper is registered for that request on this connection"); }

@@ -145,6 +145,8 @@ public sealed class KeeperChannelsTests
         Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted("acp-turn-1", ""), now)));
         Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted("acp-turn-1", 7), now)));
         Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted("acp-turn-1", new string('x', 65)), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted("acp-turn-1", "Turn-Silent"), now)));
+        Assert.Equal("bad-argument", Reason(channels.Report(keeper, Faulted("acp-turn-1", "turn silent\nforged log line"), now)));
         Assert.Equal("reported", Result(channels.Report(keeper, Faulted("acp-turn-1", null), now)));
         Assert.Equal("reported", Result(channels.Report(keeper, Faulted("acp-turn-1", "turn-silent"), now)));
         Assert.Equal("turn-silent", channels.TurnOf(Session, now)?.Turn.Fault);
