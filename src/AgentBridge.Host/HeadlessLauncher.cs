@@ -424,6 +424,26 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         return found;
     }
 
+    // Every account's store, read-only (the signed-in one too, never opened as a store here): the sessions retention must not archive.
+    public IReadOnlySet<string>? SuspendedSessions()
+    {
+        var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (!Directory.Exists(root)) { return found; }
+            foreach (var store in Directory.GetDirectories(root).Where(d => InboxStore.IsStoreFolder(Path.GetFileName(d))))
+            {
+                if (Path.Combine(store, "inbox.db") is var file && File.Exists(file)) { found.UnionWith(InboxStore.SuspendedSessions(file)); }
+            }
+            return found;
+        }
+        catch (Exception e)
+        {
+            log($"headless: suspended sessions unreadable ({e.GetType().Name})");
+            return null;
+        }
+    }
+
     // One suspended launch: a keeper spawned at a fresh nonce loads the session (--resume), registers and names it again within ResumeWait.
     public async Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
     {

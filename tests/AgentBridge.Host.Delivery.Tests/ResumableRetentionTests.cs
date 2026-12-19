@@ -164,9 +164,15 @@ public sealed class ResumableRetentionTests : IDisposable
     {
         public IReadOnlyList<Session> Live = [];
         public DiscoveryHeld? Held { get; set; }
+        // A hold that begins once the pass has read the live sessions.
+        public DiscoveryHeld? HeldOnSnapshot;
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
-        public IReadOnlyList<Session> Snapshot() => Live;
+        public IReadOnlyList<Session> Snapshot()
+        {
+            if (HeldOnSnapshot is { } held) { Held = held; }
+            return Live;
+        }
         public SessionList List(string? cursor = null) => new(Live, 0);
         public Session? Get(string id) => Live.FirstOrDefault(s => s.Id == id);
         public SessionSubscription Subscribe() => throw new NotSupportedException();
@@ -175,14 +181,16 @@ public sealed class ResumableRetentionTests : IDisposable
         public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
-    sealed class Suspending(string session) : IHeadlessLauncher
+    sealed class Suspending(string? session) : IHeadlessLauncher
     {
         public bool Composed => true;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new NotSupportedException();
-        public IReadOnlyList<HeadlessSuspended> Suspended() => [new(Guid.NewGuid(), session, "", null, false, 0)];
+        public IReadOnlyList<HeadlessSuspended> Suspended() => session is null ? [] : [new(Guid.NewGuid(), session, "", null, false, 0)];
+        public IReadOnlySet<string>? SuspendedSessions() => session is null ? null : new HashSet<string> { session };
     }
 
-    (LaunchService Service, string Newest, string Old, string Waiting) Wired(Source source, int keep, bool archive = true, bool suspendOld = false)
+    (LaunchService Service, string Newest, string Old, string Waiting) Wired(Source source, int keep, bool archive = true, bool suspendOld = false,
+        bool unreadable = false)
     {
         var old = T0.UtcDateTime.AddDays(-30);
         string newest = Guid.NewGuid().ToString("D"), plain = Guid.NewGuid().ToString("D"), waiting = Guid.NewGuid().ToString("D");
@@ -194,7 +202,7 @@ public sealed class ResumableRetentionTests : IDisposable
         {
             CopilotHome = home, ClaudeHome = home, CodexHome = home, Time = time,
             Config = keep == 0 ? LaunchConfig.Default : LaunchConfig.Default with { ResumableKeep = keep, ResumableArchive = archive },
-            Headless = suspendOld ? new Suspending(plain) : null,
+            Headless = unreadable ? new Suspending(null) : suspendOld ? new Suspending(plain) : null,
         }, log.Add);
         return (service, newest, plain, waiting);
     }
@@ -244,6 +252,40 @@ public sealed class ResumableRetentionTests : IDisposable
         var (service, newest, old, waiting) = Wired(new Source { Held = new("a slow pass", [AgentKind.Copilot]) }, keep: 1);
 
         Assert.Null(service.RetainResumable());
+        Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
+    }
+
+    [Fact]
+    public void When_suspended_sessions_cannot_be_read_nothing_is_decided()
+    {
+        var (service, newest, old, waiting) = Wired(new Source(), keep: 1, unreadable: true);
+
+        Assert.Null(service.RetainResumable());
+        Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
+    }
+
+    [Fact]
+    public void A_session_being_resumed_here_is_kept_and_released_after()
+    {
+        var (service, _, old, _) = Wired(new Source(), keep: 1);
+
+        using (service.ResumingHold(old.ToUpperInvariant()))
+        {
+            Assert.Equal(new RetentionResult(3, 0, 3, 0), service.RetainResumable());
+            Assert.False(Archived(old));
+        }
+        Assert.Equal(new RetentionResult(3, 1, 2, 0), service.RetainResumable());
+        Assert.True(Archived(old));
+    }
+
+    [Fact]
+    public void Discovery_held_after_the_pass_began_keeps_every_folder()
+    {
+        var source = new Source();
+        var (service, newest, old, waiting) = Wired(source, keep: 1);
+        source.HeldOnSnapshot = new("a slow pass", [AgentKind.Copilot]);
+
+        Assert.Equal(new RetentionResult(3, 0, 3, 0), service.RetainResumable());
         Assert.False(Archived(newest) || Archived(old) || Archived(waiting));
     }
 }

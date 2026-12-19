@@ -35,6 +35,9 @@ public sealed record LaunchConfig
     public int ResumableKeep { get; init; }
     public double ResumableMinAgeDays { get; init; } = 14;
     public bool ResumableArchive { get; init; }
+    // A retention value that was wrong, and so left as it was. Said (logged and shown), never one of Read's Problems: those
+    // stop launching and resuming, and retention is not worth that.
+    public IReadOnlyList<string> RetentionWarnings { get; init; } = [];
     public IReadOnlyDictionary<string, AgentConfig> Agents { get; init; } = new Dictionary<string, AgentConfig>();
     // Moving ended sessions between this account's machines (docs/host-transfer.md).
     public TransferConfig Transfer { get; init; } = TransferConfig.Default;
@@ -68,6 +71,7 @@ public sealed record LaunchConfig
     public static (LaunchConfig Config, IReadOnlyList<string> Problems) Read(JsonElement? launch)
     {
         var problems = new List<string>();
+        var retention = new List<string>();
         if (launch is not { } l || l.ValueKind == JsonValueKind.Null) { return (Default, problems); }
         if (l.ValueKind != JsonValueKind.Object) { return (Default with { Enabled = false }, ["launch is not an object" + SectionOff]); }
         try
@@ -108,17 +112,17 @@ public sealed record LaunchConfig
                     if (keep is > 0 and < 50) { throw new FormatException("launch.resumableKeep is not 0 (off) or at least 50"); }
                     config = config with { ResumableKeep = keep };
                 }
-                catch (FormatException e) { problems.Add(e.Message + "; ignored"); }
+                catch (FormatException e) { retention.Add(e.Message + "; ignored"); }
             }
             if (Get(l, "resumableMinAgeDays") is { } ra)
             {
                 try { config = config with { ResumableMinAgeDays = Number(ra, "launch.resumableMinAgeDays", 1, 36_500) }; }
-                catch (FormatException e) { problems.Add(e.Message + "; ignored"); }
+                catch (FormatException e) { retention.Add(e.Message + "; ignored"); }
             }
             if (Get(l, "resumableArchive") is { } rar)
             {
                 try { config = config with { ResumableArchive = Bool(rar, "launch.resumableArchive") }; }
-                catch (FormatException e) { problems.Add(e.Message + "; ignored"); }
+                catch (FormatException e) { retention.Add(e.Message + "; ignored"); }
             }
             if (Get(l, "transfer") is { } tr) { config = config with { Transfer = ReadTransfer(tr) }; }
             if (Get(l, "copilotAccount") is { } ca) { config = config with { CopilotAccount = Text(ca, "launch.copilotAccount") }; }
@@ -165,7 +169,7 @@ public sealed record LaunchConfig
                 }
                 config = config with { Agents = map };
             }
-            return (config, problems);
+            return (retention.Count == 0 ? config : config with { RetentionWarnings = retention }, problems);
         }
         catch (FormatException e)
         {
