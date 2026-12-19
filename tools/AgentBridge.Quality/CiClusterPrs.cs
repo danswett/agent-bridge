@@ -101,7 +101,8 @@ static partial class CiClusterPrs
     /// <summary>
     /// A non-draft PR that is armed, or whose latest auto-merge event is the merge step's disarm (#8443): the merge step
     /// (MergeStepCommand, auto-arm.yml with MERGE_STEP on) disarms a PR with failed shards as the automation App, so a
-    /// shared failure would otherwise leave the set. A human disarm, or a re-arm after the disarm, does not count.
+    /// shared failure would otherwise leave the set. A human disarm, or a re-arm after the disarm, does not count. The App is
+    /// shared, so a fleet tool disarming with its key counts too; that is accepted (Eng R7b), since it is one of ours.
     /// </summary>
     static bool Candidate(JsonElement pr)
     {
