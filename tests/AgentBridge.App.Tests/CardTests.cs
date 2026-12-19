@@ -1495,25 +1495,68 @@ public sealed class CardTests : IAsyncLifetime
         answering.Question!.FreeText = "Because";
 
         var carried = IdleRelaunch.Carry([writing, answering, idle], [deliveries], ["the Launch form"]);
-        Assert.Equal(new Dictionary<string, string> { ["s1"] = "half a reply" }, carried.Drafts);
+        Assert.Equal(["s1"], carried.Drafts.Keys);
+        Assert.Equal(new IdleRelaunch.Draft("Writing", "half a reply"), carried.Drafts["s1"]);
         Assert.Equal(["an answer you were writing in \u201CAnswering\u201D", "the Launch form"], carried.Lost);
 
         var folder = Directory.CreateTempSubdirectory("idle-relaunch-cards-").FullName;
         try
         {
-            new IdleRelaunch.Store(folder).Save(carried with { Drafts = new Dictionary<string, string> { ["s1"] = "half a reply", ["s3"] = "other" } });
-            var store = new IdleRelaunch.Store(folder);
+            var drafts = new Dictionary<string, IdleRelaunch.Draft> { ["s1"] = new("Writing", "half a reply"), ["s3"] = new("Other", "other") };
+            Assert.True(new IdleRelaunch.Store(folder).Save(carried with { Drafts = drafts }, "t1"));
+            var store = new IdleRelaunch.Store(folder, "t1");
             var again = new SessionCardViewModel(Make.Session("s1"), Context());
             var typed = new SessionCardViewModel(Make.Session("s3"), Context());
             typed.Reply!.Text = "typed since";
             Assert.Equal(1, store.Restore([again, typed]));
             Assert.Equal("half a reply", again.Reply!.Text);
             Assert.Equal("typed since", typed.Reply!.Text);
-            Assert.Equal(["s3"], new IdleRelaunch.Store(folder).Pending.Keys);
+            Assert.Equal(["s3"], store.Pending.Keys);
+            // When the restore window closes, what was not put back is listed by session and its words go.
+            Assert.True(store.EndRestore());
+            Assert.Contains("words you were writing in \u201COther\u201D", store.Lost);
+            Assert.DoesNotContain("other\"", File.ReadAllText(Path.Combine(folder, IdleRelaunch.FileName)));
         }
         finally { Directory.Delete(folder, recursive: true); }
     }
 
+    [Fact]
+    public async Task A_restart_names_a_reply_on_its_way_keeps_only_words_typed_beyond_it_and_gives_a_failed_reply_its_words_back()
+    {
+        var reply = new TaskCompletionSource<ReplyResult>();
+        host.OnAsync(Ops.SessionReply, async _ => await reply.Task.ConfigureAwait(ConfigureAwaitOptions.ForceYielding));
+        var card = new SessionCardViewModel(Make.Session("s1") with { DisplayTitle = "Busy" }, Context());
+        card.Reply!.Text = "Done";
+        card.Reply!.Send();
+        await Wait.UntilAsync(() => host.Sent(Ops.SessionReply).Count == 1, "the reply");
+        card.Reply!.Text = "Done and then";
+
+        var carried = IdleRelaunch.Carry([card], [deliveries]);
+        Assert.Equal("and then", carried.Drafts["s1"].Text);
+        Assert.Equal(["a reply on its way in \u201CBusy\u201D; check that it arrived"], carried.Lost);
+
+        reply.SetException(new InvalidOperationException("no"));
+        await Wait.UntilAsync(() => card.Reply!.Failed, "the failed reply");
+        card.Reply!.Text = "";
+        carried = IdleRelaunch.Carry([card], [deliveries]);
+        Assert.Equal("Done", carried.Drafts["s1"].Text);
+        Assert.Equal(["a reply in \u201CBusy\u201D that had failed to send: its words are back; send it again"], carried.Lost);
+    }
+
+    [Fact]
+    public void A_restart_keeps_the_words_of_a_reply_set_aside_while_the_host_took_no_replies()
+    {
+        var caps = new List<string>(connection.Capabilities);
+        var card = new SessionCardViewModel(Make.Session("s1") with { DisplayTitle = "Aside" }, Context(caps: () => caps));
+        card.Reply!.Text = "set aside";
+        caps.Remove(Capabilities.SessionsReply);
+        card.Update(Make.Session("s1") with { DisplayTitle = "Aside" });
+        Assert.Null(card.Reply);
+
+        var carried = IdleRelaunch.Carry([card], [deliveries]);
+        Assert.Equal(new IdleRelaunch.Draft("Aside", "set aside"), carried.Drafts["s1"]);
+        Assert.Empty(carried.Lost);
+    }
     [Fact]
     public async Task A_reply_on_its_way_to_another_machine_keeps_an_update_from_quitting_the_app()
     {

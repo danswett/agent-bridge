@@ -395,6 +395,7 @@ public sealed partial class SessionCardViewModel : Observable
     public bool HasDraft => orphanText is not null || parkedReply?.HasDraft == true || reply?.HasDraft == true || question?.HasDraft == true
         || fleetName?.HasDraft == true;
     internal bool HasParkedDraft => parkedReply?.HasDraft == true;
+    internal ReplyViewModel? Parked => parkedReply;
     public void DismissOrphan() { OrphanText = null; OrphanNote = null; }
 
     // What became of an answer whose question has gone from the card.

@@ -23,6 +23,8 @@ public partial class App : Application
     TrayIcon? tray;
     DispatcherTimer? timer;
     IdleRelaunch.Store? relaunchDrafts;
+    const long RestoreWindowMs = 120_000;
+    string? relaunchNoticeShown;
     DispatcherTimer? updateTimer;
     AutoUpdater? autoUpdater;
     UpdateReporter? updateReporter;
@@ -356,20 +358,44 @@ public partial class App : Application
         tray = new TrayIcon(window.Handle, Path.Combine(AppContext.BaseDirectory, AppAssets.Icon), () => ShowWindow(null, null), window.FeedbackFromTray, Quit,
             () => main.AllCards.Select(c => c.Window).OfType<SessionWindowViewModel>().ToArray(),
             async session => tray?.ShowInfo(await session.PressAsync()));
-        // #8272: after a restart for an update, what it could not keep is said once, in full in the log; the reply
-        // words it kept go back into their cards' empty boxes as those cards appear, for two minutes.
-        relaunchDrafts = new IdleRelaunch.Store(manager.Layout.ProfileFolder);
-        foreach (var lost in relaunchDrafts.Lost) { AppLog.Write($"restart for an update did not keep: {lost}"); }
-        if (relaunchDrafts.Damaged) { AppLog.Write("restart for an update: its saved drafts could not be read; replaced at the next save"); }
-        if (relaunchDrafts.TakeLost() is { } notKept) { tray.ShowInfo(notKept); }
-        var restoreUntil = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(2);
+        // #8272: after a restart for an update (only the start that carries its token), the reply words it kept go back
+        // into their cards' empty boxes as those cards appear, for two minutes; what it could not keep is shown until
+        // dismissed. With no saved file this reads nothing and says nothing. Read off the UI thread; the log has counts
+        // and kinds only, never session titles.
+        var profileFolder = manager.Layout.ProfileFolder;
+        var relaunchToken = options.Relaunched;
+        var restoreFrom = Environment.TickCount64;
+        _ = Task.Run(() => new IdleRelaunch.Store(profileFolder, relaunchToken)).ContinueWith(read =>
+        {
+            if (read.Exception is { } failed) { AppLog.Write($"restart for an update: saved drafts not read: {failed.InnerException?.GetType().Name}"); return; }
+            queue.TryEnqueueGuarded(() =>
+            {
+                var store = read.Result;
+                if (store.Outcome is not IdleRelaunch.Reading.None || relaunchToken is not null)
+                {
+                    AppLog.Write($"restart for an update: saved drafts {store.Outcome}, {store.Pending.Count} to put back, {store.Lost.Count} not kept");
+                }
+                relaunchDrafts = store;
+                ShowRelaunchNotice();
+            });
+        }, TaskScheduler.Default);
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
             main.Tick();
             window.TryShowRecovery();
-            if (relaunchDrafts?.Pending.Count > 0 && DateTimeOffset.UtcNow < restoreUntil
-                && relaunchDrafts.Restore(main.AllCards) is > 0 and var put) { AppLog.Write($"restart for an update: {put} reply draft(s) put back"); }
+            if (relaunchDrafts?.Pending.Count > 0)
+            {
+                if (Environment.TickCount64 - restoreFrom < RestoreWindowMs)
+                {
+                    if (relaunchDrafts.Restore(main.AllCards) is > 0 and var put) { AppLog.Write($"restart for an update: {put} reply draft(s) put back"); }
+                }
+                else if (relaunchDrafts.EndRestore())
+                {
+                    AppLog.Write($"restart for an update: {relaunchDrafts.Lost.Count} not kept after the restore window");
+                    ShowRelaunchNotice();
+                }
+            }
             if (link is RelayFleetLink relay)
             {
                 _ = relay.ReportTimingsAsync(() => main.AllCards.SelectMany(c => c.Reply?.Turns.Drain() ?? []).ToArray());
@@ -390,6 +416,13 @@ public partial class App : Application
         }
 
         if (!options.Background && !options.ToastActivated) { window.Activate(); }
+        // #8272: the window and tray are up; a restart for an update that started this one waits for this.
+        try
+        {
+            using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, SingleInstance.ReadyName(options.Profile));
+            ready.Set();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or WaitHandleCannotBeOpenedException) { AppLog.Write($"ready signal not set: {e.GetType().Name}"); }
         // Asked for now, though it runs after the setup: a Stop pressed meanwhile cancels it (StartAsync(stopsSeen)).
         var stopsSeen = manager.Stops;
         _ = StartupChores.RunAsync(setUp, options.Demo ? null : () => StartHostAsync(stopsSeen), AppLog.Write);
@@ -636,6 +669,15 @@ public partial class App : Application
         why = ProfileApps.Answer(folder, request, why);
         AppLog.Write(why is null ? "update: closing for another profile's update of this installation" : $"update: not closing for another profile's update: {why}");
         if (why is null) { Program.EndingForUpdate(); Quit(); }
+    }
+
+    // The notice of what a restart for an update did not keep: a balloon with its start, the window's dialog in full.
+    void ShowRelaunchNotice()
+    {
+        if (relaunchDrafts is not { Notice: { } notice } store || notice == relaunchNoticeShown) { return; }
+        relaunchNoticeShown = notice;
+        tray?.ShowInfo(store.Balloon ?? notice, "Restarted for an update");
+        window?.OfferRelaunchNotice(notice, store.Dismiss);
     }
 
     void Quit()

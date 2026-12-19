@@ -27,6 +27,11 @@ public static class Program
 
     // #8272: the stable entry to start once this app has ended, set by the restart for an update (the supervisor, #8401).
     internal static string? RelaunchWith { get; set; }
+    // The window was open when the restart was decided: the new start shows it rather than starting in the tray.
+    internal static bool RelaunchShown { get; set; }
+    // The token IdleRelaunch.Store.Save wrote: only the start that carries it puts the saved words back.
+    internal static string? RelaunchToken { get; set; }
+    static readonly TimeSpan RelaunchProof = TimeSpan.FromSeconds(30);
 
     [STAThread]
     static int Main(string[] args)
@@ -102,17 +107,39 @@ public static class Program
         });
         ToastActivator.Stop();
         // #8272: a restart for an update starts the stable entry once this app's lock is let go, so the new start
-        // is not turned away as a second one.
+        // is not turned away as a second one (the lock is why the old app cannot stay up until the new one shows).
+        // The new start says it is up by its ready signal; with no sign of it this version is started again, so the
+        // person is never left with no app.
         if (RelaunchWith is { } stable)
         {
             single.Dispose();
-            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(stable, ["--profile", options.Profile, "--background"]) { UseShellExecute = false })?.Dispose(); }
-            catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException) { AppLog.Write($"restart for an update not started: {e.GetType().Name}"); }
+            List<string> again = ["--profile", options.Profile];
+            if (!RelaunchShown) { again.Add("--background"); }
+            if (RelaunchToken is { } token) { again.AddRange(["--relaunched", token]); }
+            if (!Relaunch(stable, again, options.Profile) && Environment.ProcessPath is { } self)
+            {
+                AppLog.Write("restart for an update: the new start gave no sign of being up; this version starts again");
+                Relaunch(self, again, options.Profile);
+            }
         }
         // Said in the self-test's log: on CI, a run whose result showed no failure once ended with
         // exit code 1, and this tells the app's own code from what happened after it.
         if (options.SelfTest is not null) { AppLog.Write($"self-test: the app ends with exit code {App.ExitCode}"); }
         return App.ExitCode;
+    }
+
+    // True once the started app has signalled it is up (SingleInstance.Ready), within RelaunchProof.
+    static bool Relaunch(string exe, IReadOnlyList<string> args, string profile)
+    {
+        using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, SingleInstance.ReadyName(profile));
+        ready.Reset();
+        try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, args) { UseShellExecute = false })?.Dispose(); }
+        catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or InvalidOperationException)
+        {
+            AppLog.Write($"restart for an update not started: {e.GetType().Name}");
+            return false;
+        }
+        return ready.WaitOne(RelaunchProof);
     }
 
     // Update.exe's apply, or in place when a held file refuses it; then the app again either way (InPlaceHandoff.Run).
@@ -160,6 +187,9 @@ sealed class SingleInstance : IDisposable
         this.mutex = mutex;
         Show = show;
     }
+
+    // Set by a started app once its window and tray are up: what a restart for an update waits for (#8272).
+    public static string ReadyName(string profile) => $@"Local\AgentBridgeApp.{profile}.ready";
 
     public static SingleInstance? TryClaim(AppOptions options)
     {
