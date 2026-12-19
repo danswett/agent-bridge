@@ -137,6 +137,22 @@ test.describe('on a phone', () => {
     await expect(more).toHaveAttribute('open');
   });
 
+  // More options looks clickable (ui.md 6.15 rule 9): a bordered row whose chevron turns when it opens, not bare text.
+  test('More options is drawn as a bordered row with a chevron that turns when it opens', async ({ page }) => {
+    await openDemo(page, '', { more: false });
+    await openPanel(page);
+    const toggle = panel(page).locator('.launch-more > summary');
+    const look = () => toggle.evaluate((el) => {
+      const s = getComputedStyle(el); const c = getComputedStyle(el, '::after');
+      return { cursor: s.cursor, border: s.borderTopStyle, chevron: c.content !== 'none' && c.borderRightStyle === 'solid', turn: c.transform };
+    });
+    const closed = await look();
+    expect(closed).toMatchObject({ cursor: 'pointer', border: 'solid', chevron: true });
+    await toggle.tap();
+    await expect(panel(page).locator('.launch-more')).toHaveAttribute('open');
+    await expect.poll(async () => (await look()).turn).not.toBe(closed.turn);
+  });
+
   test('Resume a session opens More options at Resume, and a session picked is named beside it once closed', async ({ page }) => {
     await openDemo(page, '', { more: false });
     await openPanel(page);
