@@ -32,17 +32,25 @@ public sealed class UpdateLabCasesTests
             "leftover-package: n:host-away n:window-gone n+1:host-away n+1:window-gone",
             "leftover-record: n:never-reached n:host-away n:window-gone n+1:host-away n+1:window-gone",
             "bad-release: bad:moved bad:still-away n+1:host-away n+1:window-gone",
+            "slotted-update: n:host-away n:window-gone n+1:host-away n+1:window-gone after:host-log-refusals after:slot-notes",
+            "junction-root: n:host-away n:window-gone n+1:host-away n+1:window-gone after:host-log-refusals after:slot-notes",
+            "first-conversion: n:host-away n:window-gone n+1:host-away n+1:window-gone after:host-log-refusals after:slot-notes",
+            "kept-file-deleted: n:host-away n:window-gone n+1:never-reached n+1:host-away n+1:window-gone n+1:still-away after:host-log-refusals after:slot-notes",
+            "kept-file-corrupt: n:host-away n:window-gone n+1:never-reached n+1:host-away n+1:window-gone n+1:still-away after:host-log-refusals after:slot-notes",
+            "pointer-truncated: n:host-away n:window-gone n+1:never-reached n+1:host-away n+1:window-gone n+1:still-away after:host-log-refusals after:slot-notes",
+            "inplace-slots-off: n:host-away n:window-gone n+1:host-away n+1:window-gone after:host-log-refusals",
         ], UpdateLabCases.All.Select(c => $"{c.Name}: {string.Join(' ', c.KnownGaps)}"));
         Assert.Equal("main", UpdateLabCases.Main);
         Assert.Equal([new UpdateLabOffer("n", "n", "n"), new UpdateLabOffer("n+1", "next", "next")], UpdateLabCases.Find("main").Offers);
-        Assert.Equal("case must be one of main, app-closed, host-killed, damaged-package, feed-away, in-tray, leftover-package, leftover-record, bad-release, not 'Main'.",
+        Assert.Equal("case must be one of main, app-closed, host-killed, damaged-package, feed-away, in-tray, leftover-package, leftover-record, bad-release, slotted-update, junction-root, first-conversion, kept-file-deleted, kept-file-corrupt, pointer-truncated, inplace-slots-off, not 'Main'.",
             Assert.Throws<ArgumentException>(() => UpdateLabCases.Find("Main")).Message);
     }
 
     [Fact]
     public void Every_case_is_well_formed_and_its_known_gaps_are_failures_its_own_offers_can_have()
     {
-        string[] staging = ["end-app", "end-host-when-downloaded", "damage-feed", "fill-feed", "to-tray", "plant-partial-package", "plant-install-record"];
+        string[] staging = ["end-app", "end-host-when-downloaded", "damage-feed", "fill-feed", "to-tray", "plant-partial-package", "plant-install-record",
+            "slots-on", "install-through-junction", "delete-kept-verification", "corrupt-kept-verification", "truncate-pointer", "start-app-from-entry"];
         Assert.All(UpdateLabCases.All, c =>
         {
             Assert.Matches("^[a-z][a-z-]+$", c.Name);
@@ -62,6 +70,12 @@ public sealed class UpdateLabCasesTests
             });
             Assert.All(c.KnownGaps, gap =>
             {
+                // A check after the offers (the harness's after-phases): only those the harness runs for a case.
+                if (gap.StartsWith("after:", StringComparison.Ordinal))
+                {
+                    Assert.Contains(gap, new[] { "after:host-log-refusals", "after:slot-notes" });
+                    return;
+                }
                 var (offer, kind) = (c.Offers.Single(o => gap.StartsWith(o.Name + ":", StringComparison.Ordinal)), gap[(gap.IndexOf(':') + 1)..]);
                 Assert.True(kind switch
                 {
@@ -151,6 +165,24 @@ public sealed class UpdateLabCasesTests
         Assert.Equal(["bad:moved", "bad:still-away"], Judge("bad-release", "...hhhhhhh", null, Update("bad", "0.1.2", 200, null, "0.1.1", "")).Result.Kinds);
         var (window, windowStanding) = Judge("bad-release", "...wwwwwww", null, Update("bad", "0.1.2", 200, null, "0.1.1", "0.1.1"));
         Assert.Equal(("bad:still-away", "bad: window-gone had not ended when the readings stopped", UpdateLabCases.KnownGap), (string.Join(' ', window.Kinds), window.Reasons[0], windowStanding));
+    }
+
+    [Fact]
+    public void A_slot_case_whose_host_refused_its_own_app_is_a_known_gap_today_and_a_fail_where_slots_are_off()
+    {
+        // #8485's real-machine checks: today's host refuses an app it does not trust, said after the offers.
+        UpdateLabPhase[] refused = [new("host-log-refusals", "fail", "app-refused"), new("slot-notes", "pass"), new("uninstall", "pass")];
+        UpdateLabUpdate[] both = [Update("n", "0.1.2", 200, 300, "0.1.2", "0.1.2"), Update("n+1", "0.1.3", 400, 500, "0.1.3", "0.1.3", "0.1.2")];
+        var (slotted, standing) = Judge("slotted-update", "..........", refused, both);
+        Assert.Equal(("after:host-log-refusals", UpdateLabCases.KnownGap), (string.Join(' ', slotted.Kinds), standing));
+        Assert.Equal(["after: host-log-refusals fail (app-refused)"], slotted.Reasons);
+        // With slots off nothing is in a slot to distrust: a refusal there is a surprise, and slot notes are not expected at all.
+        Assert.DoesNotContain("after:slot-notes", UpdateLabCases.Find("inplace-slots-off").KnownGaps);
+        var (off, offStanding) = Judge("inplace-slots-off", "..........", [new("slot-notes", "fail", "slot-note-with-slots-off")], both);
+        Assert.Equal(("after:slot-notes", UpdateLabVerdict.Fail), (string.Join(' ', off.Kinds), offStanding));
+        // Every staged fault says which steps a person takes that it does not exercise.
+        Assert.All(UpdateLabCases.All.Where(c => c.Offers.Any(o => o.Before?.Contains("slots-on") == true) || c.Name == "inplace-slots-off"),
+            c => Assert.Contains("Not exercised: Stop, Restart, sign-in and Settings", c.Stages));
     }
 
     [Fact]
