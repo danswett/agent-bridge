@@ -52,6 +52,17 @@ public sealed class LaneNoticeSinkTests
     }
 
     [Fact]
+    public void A_cut_off_send_taken_back_out_and_offered_again_replaces_not_retried_with_its_fresh_id()
+    {
+        using var sink = new LaneNoticeSink(null);
+        var id = Guid.NewGuid(); var fresh = Guid.NewGuid();
+        sink.Accept(Event(id, DeliveryNoticeCause.Unconfirmed));
+        sink.Accept(new(new LaneNotice("t", new DeliveryHeader("system", id.ToString("D"), null, DateTimeOffset.UnixEpoch, "normal", 0),
+            "Target t: SECRET", DeliveryNoticeCause.Reoffered) { Again = fresh }, null, false));
+        Assert.Equal($"taken back id={id:D}: never submitted; taken back out of the box; offered again as id={fresh:D}", sink.Describe(id));
+    }
+
+    [Fact]
     public void The_same_id_and_cause_is_kept_once()
     {
         using var sink = new LaneNoticeSink(null);
