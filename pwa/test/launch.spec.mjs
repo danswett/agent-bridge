@@ -117,6 +117,10 @@ test.describe('on a phone', () => {
     await field(page, 'model').selectOption('gpt-6-sol');
     await field(page, 'permissions').selectOption('allowAll');
     await panel(page).locator('.launch-more > summary').tap();
+    // Closed is kept on the toggle event too, and the summary's words come from the form's change events, not that toggle: wait for
+    // closed to be kept before the reload, as for open below.
+    await expect(more).not.toHaveAttribute('open');
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('agent-bridge.app.launchMoreOpen'))).toBe('closed');
     await expect(summary).toHaveText('Model gpt-6-sol · Allow all');
     await expect(panel(page).locator('#launch-more-description')).toHaveText('Model gpt-6-sol · Allow all');
     await field(page, 'model').evaluate((s) => { s.value = 'claude-opus-5.5'; s.dispatchEvent(new Event('change', { bubbles: true })); });
