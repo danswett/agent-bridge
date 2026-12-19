@@ -115,4 +115,39 @@ public sealed class MachineTileTests
     [InlineData(899, false)]
     [InlineData(900, true)]
     public void The_list_and_tile_sit_side_by_side_from_900_wide(double width, bool wide) => Assert.Equal(wide, MachineTile.IsWide(width));
+
+    static XElement Card()
+    {
+        var page = MainWindow();
+        return page.Descendants().Single(e => e.Name.LocalName == "DataTemplate" && (string?)e.Attribute(XName.Get("DataType", "http://schemas.microsoft.com/winfx/2006/xaml")) == "fleet:FleetCardViewModel");
+    }
+
+    // ui.md §6.6.1 rule 15: a tile is a region named by its machine, and its sections are named in tab order.
+    [Fact]
+    public void A_card_is_a_region_named_by_the_machine_with_its_sections_named_in_tab_order()
+    {
+        var card = Card();
+        var tile = card.Descendants().Single(e => e.Name.LocalName == "FleetTile");
+        Assert.Equal("{x:Bind Name, Mode=OneWay}", (string?)tile.Attribute("AutomationProperties.Name"));
+        Assert.Equal("region", (string?)tile.Attribute("AutomationProperties.LocalizedLandmarkType"));
+        var sections = tile.Descendants().Where(e => e.Name.LocalName == "FleetSection").Select(e => (string?)e.Attribute("AutomationProperties.Name"));
+        Assert.Equal(["Header", "Health", "Can run", "Running", "Actions"], sections);
+    }
+
+    // Text at 200% wraps rather than losing words; icons are left out of the tree (their words say it);
+    // and every colour is a theme brush, which high contrast maps to system colours.
+    [Fact]
+    public void A_card_wraps_its_words_hides_its_icons_and_takes_only_theme_colours()
+    {
+        var card = Card();
+        Assert.DoesNotContain(card.Descendants(), e => e.Attribute("TextTrimming") is not null);
+        foreach (var icon in card.Descendants().Where(e => e.Name.LocalName == "FontIcon" || ((string?)e.Attribute("Style"))?.StartsWith("{StaticResource AbIcon", StringComparison.Ordinal) == true))
+        {
+            Assert.Equal("Raw", (string?)icon.Attribute("AutomationProperties.AccessibilityView"));
+        }
+        foreach (var colour in card.Descendants().SelectMany(e => e.Attributes()).Where(a => a.Name.LocalName is "Foreground" or "Background" or "BorderBrush"))
+        {
+            Assert.StartsWith("{ThemeResource ", colour.Value, StringComparison.Ordinal);
+        }
+    }
 }
