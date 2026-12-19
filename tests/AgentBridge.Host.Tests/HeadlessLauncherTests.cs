@@ -535,6 +535,33 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(new[] { connected, broken }.Order(), headless.Suspended().Select(s => s.Key).Order());
     }
 
+    // Keeper-turn-never-ends, host side: a session whose keeper still reports the stuck turn is suspended alone, its keeper asked to end,
+    // and its spawn settings handed back for a resume. A turn that is not the one reported (it ended, or a later one) changes nothing.
+    [Fact]
+    public async Task A_stuck_turn_suspends_only_its_own_launch_and_asks_its_keeper_to_end()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open(alive: _ => false);
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        await launching;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(key, channel);
+        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
+
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-6", CancellationToken.None));
+        Assert.Null(await headless.SuspendStuckAsync(Guid.NewGuid().ToString("D"), "acp-turn-7", CancellationToken.None));
+        Assert.True(Store()!.Launch(key)!.Registered);
+        Assert.Empty(channel.Sent);
+
+        var suspended = await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None);
+        Assert.Equal(new HeadlessSuspended(key, session, @"C:\work", "gpt-6.1-sol", true, 0), suspended);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.Equal(["keeper.end"], channel.Sent);
+    }
+
     // Convert to headless: a typed session whose console exited is adopted as a launch born suspended, inbox-owned, with its spawn settings
     // kept, and resumed as an update's is. A second adoption of the session is refused and keeps nothing.
     [Fact]

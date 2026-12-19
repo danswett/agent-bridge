@@ -498,6 +498,37 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
     }
 
+    // How long a keeper asked to end for a stuck turn has to exit before it is ended by its pid (KeeperTurnWatch).
+    public TimeSpan StuckExit { get; init; } = TimeSpan.FromSeconds(60);
+
+    // Keeper-turn-never-ends, host side (KeeperTurnWatch): the keeper still reporting this turn open is suspended (its launch alone), asked to
+    // end and waited out, so a new keeper resumes the session as after an update. Ending gracefully, the keeper withdraws what it held behind
+    // the turn as proven no-effect and the new keeper's reconcile dispatches it again. Null, and nothing changed, unless that keeper still
+    // reports that turn; a suspended row whose spawn settings were not kept is given up.
+    public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct)
+    {
+        if (Existing() is not { } current || current.LaunchOf(session) is not { } request
+            || Channels.TurnOf(session, clock())?.Turn.Turn != turn
+            || current.Launch(request) is not { Registered: true, Keeper: { } keeper, Session: { } named } || named != session
+            || !current.Suspend(request, keeper)) { return null; }
+        var tag = request.ToString("D")[..8];
+        using (var bound = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            bound.CancelAfter(EndSend);
+            var asked = await Channels.EndAsync(request, bound.Token).ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default);
+            log($"launch {tag}: suspended for its stuck turn {turn}; its keeper was {(asked ? "asked to end" : "not reached")}");
+        }
+        if (Process(keeper) is { } process && alive is not null)
+        {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (alive(process) && waited.Elapsed < StuckExit) { await Task.Delay(KeeperCheck, ct); }
+            if (alive(process) && !End(request, process, "did not exit after its stuck turn was suspended")) { return null; }
+        }
+        if (ReadSpawn(request, session) is { } kept) { return kept; }
+        GiveUpResume(request, session, "its spawn settings were not kept");
+        return null;
+    }
+
     // An update's stop given back: the suspended sessions are resumed only once their old keepers have exited (a keeper holds its session's
     // drain until it exits, and one the end did not reach exits only once its link breaks), however long that takes.
     public async Task KeepersEndedAsync(IReadOnlyList<KeeperProcess> ended, CancellationToken ct)

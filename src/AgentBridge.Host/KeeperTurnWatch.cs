@@ -1,0 +1,81 @@
+using AgentBridge.Host.Delivery;
+using AgentBridge.Protocol;
+
+namespace AgentBridge.Host;
+
+// Keeper-turn-never-ends, host side (notes fable/FABLE-KEEPER-TURN-NEVER-ENDS.txt and FABLE-KEEPERS-AND-HOST-RESTARTS-DEC18.txt, Chief S54's
+// order (b)): a keeper is never replaced by an update, so one already running never takes a keeper-side fix. The host therefore watches for a
+// keeper still reporting a turn open while its own reading of the session's runtime has been idle, with nothing running and nothing asked,
+// for After. Such a session is suspended alone, its keeper ended, and a new keeper resumes it, as after an update; what the old keeper held
+// behind the turn is withdrawn as proven no-effect and dispatched again. Once for each turn. Never logs words from the session.
+public sealed class KeeperTurnWatch
+{
+    public static readonly TimeSpan After = TimeSpan.FromMinutes(10);
+
+    readonly Func<IEnumerable<Session>> sessions;
+    readonly Func<string, DateTimeOffset, (string Turn, DateTimeOffset Since)?> turnOf;
+    readonly Func<string, string, CancellationToken, Task<string?>> recover;
+    readonly Func<DateTimeOffset> clock;
+    readonly Action<string> log;
+    readonly TimeSpan after;
+    readonly Lock gate = new();
+    // The turns a recovery was started for, by session: tried once each, never again.
+    readonly Dictionary<string, string> tried = new(StringComparer.Ordinal);
+
+    // turnOf: the keeper's open turn as last reported (KeeperChannels.TurnOf); recover: suspends that turn's keeper and resumes the session,
+    // null once resumed, else why not.
+    public KeeperTurnWatch(Func<IEnumerable<Session>> sessions, Func<string, DateTimeOffset, (string Turn, DateTimeOffset Since)?> turnOf,
+        Func<string, string, CancellationToken, Task<string?>> recover, Func<DateTimeOffset>? clock = null, Action<string>? log = null, TimeSpan? after = null)
+    {
+        this.sessions = sessions;
+        this.turnOf = turnOf;
+        this.recover = recover;
+        this.clock = clock ?? (() => DateTimeOffset.UtcNow);
+        this.log = log ?? (_ => { });
+        this.after = after ?? After;
+    }
+
+    // Stuck: the turn open and the runtime idle (DeafPolicy's checks: nothing running, nothing asked), both for at least after.
+    public static bool Stuck(Session s, DateTimeOffset since, DateTimeOffset now, TimeSpan after) =>
+        DeafPolicy.Unsafe(s) is null && now - (s.StatusSince > since ? s.StatusSince : since) >= after;
+
+    public async Task SweepAsync(CancellationToken ct)
+    {
+        var now = clock();
+        foreach (var s in sessions())
+        {
+            if (turnOf(s.Id, now) is not { } turn)
+            {
+                lock (gate) { tried.Remove(s.Id); }
+                continue;
+            }
+            if (!Stuck(s, turn.Since, now, after)) { continue; }
+            lock (gate)
+            {
+                if (tried.TryGetValue(s.Id, out var was) && was == turn.Turn) { continue; }
+                tried[s.Id] = turn.Turn;
+            }
+            log($"[keeper-turn] {Short(s.Id)} turn {turn.Turn} stuck: open since {turn.Since.UtcDateTime:HH:mm:ss}Z, runtime idle since {s.StatusSince.UtcDateTime:HH:mm:ss}Z; resuming it under a new keeper");
+            string? failed;
+            try { failed = await recover(s.Id, turn.Turn, ct); }
+            catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException)) { failed = e.GetType().Name; }
+            log(failed is null ? $"[keeper-turn] {Short(s.Id)} resumed after its turn never ended" : $"[keeper-turn] {Short(s.Id)} not resumed: {failed}");
+        }
+    }
+
+    public async Task RunAsync(TimeSpan every, CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(every);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                try { await SweepAsync(ct); }
+                catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException)) { log($"[keeper-turn] sweep failed: {e.GetType().Name}"); }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    static string Short(string id) => id.Length > 8 ? id[..8] : id;
+}

@@ -1378,6 +1378,11 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception e) when (e is not OutOfMemoryException) { log($"headless: resuming suspended sessions stopped: {e.GetType().Name}"); }
     }
 
+    // Keeper-turn-never-ends, host side (KeeperTurnWatch): one launch suspended for a turn that never ended is resumed as after an update.
+    // Null once the keeper loaded the session; otherwise why not, and the launch was given up.
+    public Task<string?> ResumeStuckAsync(HeadlessSuspended s, CancellationToken ct) =>
+        options.Headless is { } headless ? ResumeOneAsync(headless, s, "after its turn never ended", ct) : Task.FromResult<string?>("headless-unavailable");
+
     // The HA reply address a launched agent is given, when that path is on.
     Uri? ReplyUrl() => options.HomeAssistantEnabled ? options.HomeAssistantBaseUrl : null;
 

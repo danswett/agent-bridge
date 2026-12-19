@@ -1468,6 +1468,16 @@ async Task<int> ServeAsync(HostHandover handover)
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+    // Keeper-turn-never-ends, host side: a keeper whose turn stays open over an idle runtime is ended and its session resumed by a new keeper.
+    if (local is not null)
+    {
+        var stuckTurns = new KeeperTurnWatch(() => source.Snapshot(),
+            (session, now) => headless.Channels.TurnOf(session, now) is { } open ? (open.Turn.Turn, open.Turn.Since) : null,
+            async (session, turn, ct) => await headless.SuspendStuckAsync(session, turn, ct) is { } suspended
+                ? await launcher.ResumeStuckAsync(suspended, ct) : "its keeper no longer reports that turn, or could not be suspended",
+            log: Log);
+        _ = stuckTurns.RunAsync(TimeSpan.FromMinutes(1), stop.Token);
+    }
     suspendKeepers = async () =>
     {
         if (await headless.SuspendForUpdateAsync() is not { } suspension) { return null; }
