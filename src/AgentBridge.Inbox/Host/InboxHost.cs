@@ -29,11 +29,11 @@ public sealed class InboxHost : IDisposable
     public const string Dispatching = "dispatching", PossibleEffect = "reconciling:host-restart";
     public const string Updating = "pending: host-updating", Overdue = "pending: host-updating-overdue", Held = "held: ";
     public const int MaxNoEffectRetries = 3;
-    // #8397: a prompt its dead keeper held unwritten is put back as queued with "resent:held-unwritten n/2", at most MaxResends times; after
+    // #8397: a prompt its dead keeper held unwritten is put back as queued with "resent:held-unwritten 1/1", once (MaxResends); after
     // that it is held visibly, as an exhausted refusal is, so keepers that keep dying on it cannot loop. One whose write had begun shows
     // "unknown:written-unconfirmed" and is never sent again.
     public const string Resent = "resent:held-unwritten", Unconfirmed = "unknown:written-unconfirmed";
-    public const int MaxResends = 2;
+    public const int MaxResends = 1;
     public static readonly TimeSpan CancelWait = TimeSpan.FromSeconds(60);
 
     readonly InboxStore store;

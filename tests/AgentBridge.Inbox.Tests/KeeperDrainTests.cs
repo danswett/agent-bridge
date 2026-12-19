@@ -395,14 +395,14 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(new KeeperSubmission(1, KeeperState.Submitting, null, Written: false), host.Submission(b));
     }
 
-    // Keepers that keep dying on the same held prompt cannot loop: it is put back twice, each time saying so on its receipt, and then held
+    // Keepers that keep dying on the same held prompt cannot loop: it is put back once, saying so on its receipt, and then held
     // visibly, in custody and never sent, while the mail after it still goes. The no-effect tries are not spent on a keeper's death.
     [Fact]
-    public async Task A_prompt_held_by_one_dying_keeper_after_another_is_put_back_twice_then_held_and_strands_nothing()
+    public async Task A_prompt_held_by_one_dying_keeper_after_another_is_put_back_once_then_held_and_strands_nothing()
     {
         using var host = Store();
         var (a, d) = (Admit(host, E()), Admit(host, E()));
-        foreach (var (attempt, reason) in new[] { (1, "resent:held-unwritten 1/2"), (2, "resent:held-unwritten 2/2"), (3, "held: resent-exhausted: held-unwritten") })
+        foreach (var (attempt, reason) in new[] { (1, "resent:held-unwritten 1/1"), (2, "held: resent-exhausted: held-unwritten") })
         {
             var o = host.Outcome(a)!.Value;
             Assert.Null(host.Transition(a, o.Revision, o.Receipt.Uncertain(InboxHost.Dispatching)));
