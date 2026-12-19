@@ -13,13 +13,17 @@ namespace AgentBridge.Host;
 // switch without a baseline fails its health gate. Null when written, otherwise why not.
 static class SwitchBaseline
 {
-    public static string? Write(string? root, string transaction, long generation, string machine, ISessionSource sessions)
+    // self is this host's process (id, start in UTC ticks) and now the clock; both default to the real ones.
+    public static string? Write(string? root, string transaction, long generation, string machine, ISessionSource sessions,
+        (int Pid, long Started)? self = null, TimeProvider? time = null)
     {
         if (root is null) { return "no installation root"; }
         // Every input of a session's instance id must be known, or nothing is written.
         if (string.IsNullOrWhiteSpace(machine)) { return "no machine name"; }
         if (!Regex.IsMatch(transaction, @"\A[0-9a-f]{32}\z") || generation <= 0) { return "not a switch's transaction"; }
-        if (Pending(root, transaction, generation) is { } notPending) { return notPending; }
+        var host = self ?? Self();
+        time ??= TimeProvider.System;
+        if (Pending(root, transaction, generation, host, time.GetUtcNow()) is { } notPending) { return notPending; }
         if (sessions.CaptureStopSafety() is not { } pass) { return "discovery has no complete pass"; }
         if (pass.Held is { } held) { return $"discovery cannot account for every session ({held})"; }
         var listed = new List<SwitchHealthFiles.Session>();
@@ -34,12 +38,21 @@ static class SwitchBaseline
             listed.Add(new(session.Id, SessionInstance.Id(machine, session.Id, bound.Id, ticks), bound.Id, ticks));
         }
         SwitchHealthFiles.Write(root, SwitchHealthFiles.BaselineFile, new SwitchHealthFiles.Baseline(transaction, generation, listed));
-        return null;
+        // Recovery or the deadline may have overtaken the switch while discovery was read: then the host does not leave
+        // (the baseline left behind is for a switch no longer pending, which the health gate never judges).
+        return Pending(root, transaction, generation, host, time.GetUtcNow());
     }
 
-    // Bound to this installation's durable switch transaction (update-txn.json): that id and generation, published and
-    // pending health. Null when it is; otherwise why not.
-    static string? Pending(string root, string transaction, long generation)
+    static (int, long) Self()
+    {
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        return (process.Id, process.StartTime.ToUniversalTime().Ticks);
+    }
+
+    // Bound to this installation's durable switch transaction (update-txn.json): that id and generation, published,
+    // pending health and before its update deadline, with this host as the old pair's host. A retried request reaching
+    // the replacement host, or one arriving after recovery has taken over, writes nothing. Null when it is; otherwise why not.
+    static string? Pending(string root, string transaction, long generation, (int Pid, long Started) self, DateTimeOffset now)
     {
         var file = new FileInfo(Path.Combine(root, "update-txn.json"));
         if (!file.Exists) { return "no pending switch"; }
@@ -48,11 +61,22 @@ static class SwitchBaseline
         {
             using var document = JsonDocument.Parse(File.ReadAllBytes(file.FullName), new() { AllowDuplicateProperties = false, MaxDepth = 16 });
             var record = document.RootElement;
-            return record.ValueKind == JsonValueKind.Object
+            if (!(record.ValueKind == JsonValueKind.Object
                 && record.TryGetProperty("Transaction", out var id) && id.ValueKind == JsonValueKind.String && id.GetString() == transaction
                 && record.TryGetProperty("Generation", out var number) && number.ValueKind == JsonValueKind.Number && number.TryGetInt64(out var g) && g == generation
-                && record.TryGetProperty("Phase", out var phase) && phase.ValueKind == JsonValueKind.String && phase.GetString() == "pending-health"
-                ? null : "not this installation's pending switch";
+                && record.TryGetProperty("Phase", out var phase) && phase.ValueKind == JsonValueKind.String && phase.GetString() == "pending-health"))
+            {
+                return "not this installation's pending switch";
+            }
+            if (!(record.TryGetProperty("OldPair", out var pair) && pair.ValueKind == JsonValueKind.Object
+                && pair.TryGetProperty("HostPid", out var pid) && pid.ValueKind == JsonValueKind.Number && pid.TryGetInt32(out var p) && p == self.Pid
+                && pair.TryGetProperty("HostStarted", out var started) && started.ValueKind == JsonValueKind.Number && started.TryGetInt64(out var s) && s == self.Started))
+            {
+                return "this host is not the pending switch's old host";
+            }
+            return record.TryGetProperty("UpdateDeadline", out var deadline) && deadline.ValueKind == JsonValueKind.String
+                && deadline.TryGetDateTimeOffset(out var by) && now < by
+                ? null : "the pending switch is past its update deadline";
         }
         catch (JsonException) { return "the pending switch cannot be read"; }
     }

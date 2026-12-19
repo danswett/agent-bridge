@@ -19,20 +19,34 @@ public sealed class SwitchBaselineTests : IDisposable
     public void Dispose() => Directory.Delete(root, recursive: true);
 
     // The installation's durable switch transaction (update-txn.json), as the committer published it.
-    void Pending(string? text = null) => File.WriteAllText(Path.Combine(root, "update-txn.json"),
-        text ?? $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"pending-health","Release":"0.2.0"}""");
+    // Its old host is this process, and its deadline is still ahead.
+    void Pending(string? text = null) => File.WriteAllText(Path.Combine(root, "update-txn.json"), text ?? Txn7());
+
+    static readonly (int Pid, long Started) Self = SelfNow();
+    static (int, long) SelfNow()
+    {
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        return (process.Id, process.StartTime.ToUniversalTime().Ticks);
+    }
+
+    static string Txn7(string phase = "pending-health", int? hostPid = null, long? hostStarted = null, string deadline = "2100-01-01T00:00:00+00:00") =>
+        $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"{{phase}}","Release":"0.2.0","OldPair":{"HostPid":{{hostPid ?? Self.Pid}},"HostStarted":{{hostStarted ?? Self.Started}},"LauncherPid":77,"LauncherStarted":1},"UpdateDeadline":"{{deadline}}"}""";
 
     sealed class Sessions : ISessionSource
     {
         public readonly Dictionary<string, SessionProcess?> Live = [];
         public DiscoveryHeld? HeldNow;
         public bool InProgress;
+        public Action? DuringPass;
         public long Revision => 0;
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
         // Only the coherent capture may be read: these change between calls while discovery runs.
         public IReadOnlyList<Session> Snapshot() => throw new InvalidOperationException("not coherent");
-        public SessionStopSafetySnapshot? CaptureStopSafety() => InProgress ? null
-            : new(2, HeldNow, [.. Live.Select(e => new SessionStopSafety(S(e.Key), e.Value, true, true))]);
+        public SessionStopSafetySnapshot? CaptureStopSafety()
+        {
+            DuringPass?.Invoke();
+            return InProgress ? null : new(2, HeldNow, [.. Live.Select(e => new SessionStopSafety(S(e.Key), e.Value, true, true))]);
+        }
         public Session? Get(string id) => null;
         public SessionList List(string? cursor = null) => throw new NotSupportedException();
         public SessionSubscription Subscribe() => throw new NotSupportedException();
@@ -204,6 +218,44 @@ public sealed class SwitchBaselineTests : IDisposable
 
         Assert.Contains("pending switch", SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
         Assert.Null(Written);
+    }
+
+    // A retried request that reaches the replacement host (or any host but the recorded old one), or one after the
+    // update deadline when recovery owns the switch, writes nothing: the replacement's roster is no baseline.
+    [Theory]
+    [InlineData("other-pid")]
+    [InlineData("other-start")]
+    [InlineData("no-old-pair")]
+    [InlineData("past-deadline")]
+    [InlineData("no-deadline")]
+    public void Only_the_old_host_before_the_deadline_writes_a_baseline(string gap)
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        Pending(gap switch
+        {
+            "other-pid" => Txn7(hostPid: Self.Pid + 1),
+            "other-start" => Txn7(hostStarted: Self.Started + 1),
+            "no-old-pair" => $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"pending-health","UpdateDeadline":"2100-01-01T00:00:00+00:00"}""",
+            "past-deadline" => Txn7(deadline: "2000-01-01T00:00:00+00:00"),
+            _ => Txn7().Replace("\"UpdateDeadline\"", "\"Deadline\""),
+        });
+
+        Assert.Contains("pending switch", SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
+        Assert.Null(Written);
+        // The same record does serve its recorded host, at a time before its deadline.
+        var self = gap switch { "other-pid" => (Self.Pid + 1, Self.Started), "other-start" => (Self.Pid, Self.Started + 1), _ => Self };
+        var early = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(new DateTimeOffset(1999, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        Assert.Equal(gap is "other-pid" or "other-start" or "past-deadline", SwitchBaseline.Write(root, Txn, 7, Machine, sessions, self, early) is null);
+    }
+
+    // Recovery taking the switch over while discovery is read: the baseline does not let the host leave.
+    [Fact]
+    public void A_switch_overtaken_while_its_baseline_is_written_is_refused()
+    {
+        sessions.Live["s1"] = new(4242, Now);
+        sessions.DuringPass = () => Pending(Txn7(phase: "recovering"));
+
+        Assert.Contains("pending switch", SwitchBaseline.Write(root, Txn, 7, Machine, sessions));
     }
 
     // The observer asks with the installation's root launcher image: through the real guard and pipe, it reaches the switch's
