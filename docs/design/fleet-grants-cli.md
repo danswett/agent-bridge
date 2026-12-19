@@ -149,6 +149,14 @@ workspace and no unpushed or uncommitted work; otherwise its log says
 `lead` it refuses `bad-argument` (exit 2) before contacting the host; given twice it
 also exits 2.
 
+`--plan` (`"plan": true` in `--json`) takes no value and asks for Plan mode: only with
+`--headless` and `--agent codex` (refused by the command itself otherwise, and as
+`"plan": false`). Codex then plans before it acts and can ask blocking questions; it is an
+explicit choice, never a default. A headless Codex session also needs `--permissions allowAll`
+(nothing answers its approval requests yet), which for an ungranted launch needs the owner's
+fleet opt-in as any `allowAll` does, and the target host's `agents.headless.codex` on (off
+unless stated).
+
 Headless is the default (owner, Dec 15): a grantless launch that names neither `--headless` nor `--typed` is
 started headless by the host whenever it can take it (Copilot, a new session in a plain workspace, no worker role,
 agent scope, attachments, asked-for effort or context, or launch profile, the headless path composed,
@@ -160,9 +168,10 @@ Dec 15). The headless launch store holds 128 launch rows; at the cap it prunes i
 moved back to the console, or a start given up) to make room, so only a host with 128 live headless launches starts these launches typed. `--typed` (`"headless": false` in `--json`) starts a typed session, on any route. An older host refuses `--typed`
 `bad-argument`; it launches typed anyway, so leave the flag off there.
 `--headless` (`"headless": true` in `--json`) takes no value and asks for a headless
-Copilot session: it runs under a keeper over ACP and its input is inbox-owned
+Copilot or Codex session: it runs under a keeper (Copilot over ACP, Codex over its app-server)
+and its input is inbox-owned
 ([session-adoption.md section 4](session-adoption.md)). It needs the all-zero grant,
-`--agent copilot` and no `--isolated`; otherwise, or given with `--typed` or twice, it refuses `bad-argument` (exit 2)
+`--agent copilot` or `--agent codex`, and no `--isolated`; otherwise, or given with `--typed` or twice, it refuses `bad-argument` (exit 2)
 before contacting the host. The host still
 refuses it unless `agents.headless.copilot` is on and its headless path is composed,
 the workspace is a plain approved one, and no worker `role` (launch.workerMcp) or
