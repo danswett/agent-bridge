@@ -1177,7 +1177,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // An agent's launch waits for its start turn instead (TakeTurnAsync).
             if (!fleet && !peer.StartsWith("agent:", StringComparison.Ordinal) && BusyReason() is { } busy) { return new LaunchResult(LaunchOutcome.Busy, busy) { Trust = BusyQuestion() }; }
 
-            // Held from before the lookup restores an archived folder until the launch ends, so retention cannot archive it again meanwhile.
+            // Held from before the resume list is read until the start returns (#8170 read): retention must not move the folder while the
+            // list is read or a folder approval waits, nor archive again a folder the lookup restored.
             using var resumeHold = ResumingHold(request.Resume);
             // Settle reads the resume list for a resume only; a transfer brings its own session.
             var resolved = await ResolveAsync(ct, listResumable: request.Resume is not null);

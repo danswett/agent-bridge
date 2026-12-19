@@ -184,8 +184,10 @@ public sealed partial class InboxStore
     public IReadOnlyList<(Guid Request, string Session)> SuspendedLaunches() => Rows($"SELECT request, keeper FROM launches WHERE keeper LIKE '{LaunchRow.SuspendedMark} %'",
         r => (r.GetGuid(0), r.GetString(1)[(LaunchRow.SuspendedMark.Length + 1)..]));
 
-    // #6230: the sessions a store's launches keep suspended or failed to resume, read like HasSessionRow (read-only by path, any account's
-    // store, nothing given up). A store from before launches (user_version 1-2) keeps none; an unknown schema or anything unreadable throws.
+    // #6230: the sessions a store's launches keep suspended or failed to resume, and (#8170 read) every session the inbox owns, held from
+    // its keeper's Register until the end releases it, read like HasSessionRow (read-only by path, any account's store, nothing given up).
+    // A store from before launches (user_version 1-2) keeps none, one before the ownership gate (3-4) only its launches' rows;
+    // an unknown schema or anything unreadable throws.
     public static IReadOnlyList<string> SuspendedSessions(string file)
     {
         if (!File.Exists(file)) { throw new FileNotFoundException("no inbox store file", file); }
@@ -202,7 +204,14 @@ public sealed partial class InboxStore
         var found = new List<string>();
         using var reader = command.ExecuteReader();
         while (reader.Read()) { found.Add(reader.GetString(0)[2..]); }
-        return found;
+        reader.Close();
+        if (version >= 5)
+        {
+            command.CommandText = "SELECT session FROM sessions";
+            using var owned = command.ExecuteReader();
+            while (owned.Read()) { found.Add(owned.GetString(0)); }
+        }
+        return [.. found.Distinct(StringComparer.OrdinalIgnoreCase)];
     }
 
     // Convert to headless: a typed session (its console still running, between turns) becomes a launch born suspended at this nonce, its

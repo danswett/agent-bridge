@@ -477,6 +477,23 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Null(Over(unlisted).SuspendedSessions());
     }
 
+    // #8170 read: a live keeper's session stays kept past the launch's hand-off grace, for as long as the inbox owns it, in any profile.
+    [Fact]
+    public async Task Retention_keeps_an_inbox_owned_session_until_its_ownership_ends()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Equal(session, (await launching).Session);
+
+        Assert.Equal([session], headless.SuspendedSessions());
+        Assert.Null(Store()!.SetOwner(session, InputOwner.Inbox, InputOwner.Legacy));
+        Assert.Empty(headless.SuspendedSessions()!);
+    }
+
     [Fact]
     public async Task A_suspended_launch_is_resumed_by_a_keeper_that_loads_its_session()
     {
