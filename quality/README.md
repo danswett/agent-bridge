@@ -2467,13 +2467,13 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   run the Linux shards once as before; `rerun-known-flakes.yml` stays the fallback. Windows legs keep
   their own retry, above. Command: `agent-bridge-quality known-flakes [--repository OWNER/REPO]`
   (writes `known-flakes=` to `GITHUB_OUTPUT`), with `RerunKnownFlakesTests`, `ProductTestRetryTests` and `ProductTestShardsTests`.
-- **CI clusters: a test failing on several armed pull requests, slice C1a (summary only)**
+- **CI clusters: a test failing on several armed pull requests, slices C1a and C1b (summary, issues, comments)**
   ([ci-cluster.yml](../.github/workflows/ci-cluster.yml), CI cluster design, Dec 15). A failed pull_request run of CI
-  wakes it, with a 30-minute schedule as the backstop; it checks out main, never the run's code, and only reads
-  (`contents`, `actions` and `pull-requests: read`). The native `ci-cluster` command reads the open pull requests and
+  wakes it, with a 30-minute schedule as the backstop; it checks out main, never the run's code, reads with `contents` and
+  `actions: read`, and writes only issues and comments (`issues` and `pull-requests: write`). The native `ci-cluster` command reads the open pull requests and
   their head's checks in GraphQL pages (most recently updated first, at most 5 of 100 pull requests, and 5 of 100 checks each), keeps the non-draft,
   auto-merge-armed ones' failed `product (OS, K/N)` checks completed in the last 3 hours, and names each shard's failed
-  tests from its `test-hang-OS-K` artifact (a missing or expired artifact names none). A test failing on 2 or more of
+  tests from its `test-hang-OS-K` artifact (a missing or expired artifact, or one withholding a TRX as `NotPublished`, names none and is unread coverage). A test failing on 2 or more of
   those pull requests is a cluster, classified against main's newest 10 completed ci.yml push runs, newest first. In each
   run a test's outcome is its worst across every shard: every `coverage-OS-K` TRX is read (`test-hang-OS-K` where a shard has
   no coverage), a failure kept beside a passing retry in a green run counts as non-green, and the run counts as
@@ -2488,10 +2488,18 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   through `XmlReader` in memory (no DTDs, nothing extracted). What goes unread is warned about and listed as "coverage
   incomplete". It writes a table to the job summary (test, class, pull requests, main's evidence run, first seen), one
   line per cluster, and with `--out FILE` a JSON file; test names and other read text are escaped for markdown and
-  stripped of line breaks, `::`, `##[` and `##vso[`, so they can't start a workflow command. Read failures warn and exit 0. Issues
-  (`ci-cluster`, `fixes-main`, `pr-local`), pull request comments and the one rerun come in later slices. Command:
-  `agent-bridge-quality ci-cluster [--repository OWNER/REPO] [--hours 3] [--out FILE]`, with offline `CiClusterTrxTests`,
-  `CiClusterPrsTests`, `CiClusterMainTests` and `CiClusterTests` (catalog suite `ci-cluster`).
+  stripped of line breaks, `::`, `##[` and `##vso[`, so they can't start a workflow command. Each cluster then gets one open
+  issue "CI cluster: TEST", found again by exact title (cut to 256 characters) and marker among the bot's open `ci-cluster` issues so it's never duplicated,
+  labelled `ci-cluster` plus `pr-local`, `needs-triage` (UNKNOWN) or `fixes-main` (MAIN-RED); a class change swaps only
+  that label. Its body names the test, each failure's pull request, head branch and job run, and for PR-LOCAL the TRX
+  message's first line. Each clustered pull request gets one bot comment pointing at it, marked `<!-- ci-cluster:TEST:HASH -->` (the sanitised name and 12 hex of its SHA-256)
+  and edited or left alone, never reposted. A marked issue whose test no armed pull request failed in the window closes,
+  only with `--hours` 3 or more and a run with no unread coverage and no warning, a failed issue or comment read or write included. Watchers route on the labels; it sends no
+  messages and reruns nothing (the one rerun comes in a later slice). `--dry-run` writes nothing and lists what it would
+  do; every action is a line of output and of the summary. Read and write failures warn and exit 0. Command:
+  `agent-bridge-quality ci-cluster [--repository OWNER/REPO] [--hours 3] [--out FILE] [--dry-run]`, with offline
+  `CiClusterTrxTests`, `CiClusterPrsTests`, `CiClusterMainTests`, `CiClusterIssueTests` and `CiClusterTests` (catalog
+  suite `ci-cluster`).
 - **Native Merge rule sweep, wired Dec 15** (#4956, slices 1 to 3 of 3): `merge-rule-sweep.yml` runs it, not the script,
   on its cron and on CI's push run on main finishing (GitHub drops the cron under load). With `--holder-file` (the
   workflow passes one, cached like the ghost file), the Dec 15 rules apply: a judge seen queued for a runner, so holding

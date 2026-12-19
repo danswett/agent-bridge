@@ -761,8 +761,8 @@ suites:
     kind: unit
     ring: 0
     select: affected
-    # The shared-failure detector (C1a): clustering, TRX parsing, main classification and the download
-    # caps, against stand-ins for gh and artifact downloads. Nothing reaches GitHub.
+    # The shared-failure detector (C1a, C1b): clustering, TRX parsing, main classification, the download caps
+    # and the cluster issues and pull request comments, against stand-ins for gh and artifact downloads. Nothing reaches GitHub.
     platforms: [win-x64, linux-x64]
     runner: local
     project: tests/AgentBridge.Quality.Tests

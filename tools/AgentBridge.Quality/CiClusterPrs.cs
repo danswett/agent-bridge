@@ -6,7 +6,7 @@ using System.Xml;
 
 namespace AgentBridge.Quality;
 
-internal sealed record CiClusterFailure(int Pr, string Head, string Os, int Shard, long Run, long Job, DateTimeOffset CompletedAt);
+internal sealed record CiClusterFailure(int Pr, string Head, string Os, int Shard, long Run, long Job, DateTimeOffset CompletedAt, string Branch);
 internal sealed record CiClusterArtifact(long Id, long Size);
 
 /// <summary>One CI cluster invocation's reads: the call budget, both download caps, the inflated-byte cap, and what went unread.</summary>
@@ -16,6 +16,9 @@ internal sealed class CiClusterSession(string repository, Func<IReadOnlyList<str
     public string Repository { get; } = repository;
     public List<string> Warnings { get; } = [];
     public List<string> Incomplete { get; } = [];
+    /// <summary>Every test failing on an armed PR in the window, clustered or not, and each PR's first failure line for a test.</summary>
+    public HashSet<string> Failing { get; } = new(StringComparer.Ordinal);
+    public Dictionary<(int Pr, string Test), string> FirstLines { get; } = [];
     readonly StrongBox<long> inflated = new();
     int calls, prLeft = MaxDownloads, mainLeft = MaxDownloads;
 
@@ -45,7 +48,7 @@ internal sealed class CiClusterSession(string repository, Func<IReadOnlyList<str
     /// An artifact's test outcomes, or null when it's past a cap, over a limit, unreadable or refused by
     /// <paramref name="refuse"/> (which names why a downloaded zip can't be evidence): warned and recorded as unread.
     /// </summary>
-    public Dictionary<string, string>? Read(CiClusterArtifact artifact, string what, bool main, Func<byte[], string?>? refuse = null)
+    public Dictionary<string, string>? Read(CiClusterArtifact artifact, string what, bool main, Func<byte[], string?>? refuse = null, Dictionary<string, string>? firstLines = null)
     {
         if ((main ? mainLeft : prLeft) <= 0) { Incomplete.Add($"{what} not read (past the {MaxDownloads}-download cap)"); return null; }
         try
@@ -56,7 +59,7 @@ internal sealed class CiClusterSession(string repository, Func<IReadOnlyList<str
                 if (main) mainLeft--; else prLeft--;
                 var zip = download($"repos/{Repository}/actions/artifacts/{artifact.Id}/zip");
                 return zip.LongLength <= CiClusterTrx.MaxArtifactBytes && refuse?.Invoke(zip) is { } why ? throw new InvalidDataException(why) : zip;
-            }, inflated);
+            }, inflated, firstLines);
         }
         catch (Exception e) when (CiClusterPrs.IsReadFailure(e))
         {
@@ -78,7 +81,7 @@ static partial class CiClusterPrs
     internal const int MaxPrPages = 5, MaxContextPages = 5;
     const string Checks = "pageInfo{hasNextPage endCursor} nodes{__typename ... on CheckRun{name conclusion completedAt detailsUrl}}";
     const string PrQuery = "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){pullRequests(states:OPEN,first:100,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}){"
-        + "pageInfo{hasNextPage endCursor} nodes{number isDraft autoMergeRequest{enabledAt} headRefOid commits(last:1){nodes{commit{oid "
+        + "pageInfo{hasNextPage endCursor} nodes{number isDraft autoMergeRequest{enabledAt} headRefOid headRefName commits(last:1){nodes{commit{oid "
         + "statusCheckRollup{id contexts(first:100){" + Checks + "}}}}}}}}}";
     const string ContextQuery = "query($id:ID!,$after:String){node(id:$id){... on StatusCheckRollup{contexts(first:100,after:$after){" + Checks + "}}}}";
 
@@ -108,14 +111,14 @@ static partial class CiClusterPrs
             foreach (var pr in prs.GetProperty("nodes").EnumerateArray())
             {
                 if (pr.GetProperty("isDraft").GetBoolean() || pr.GetProperty("autoMergeRequest").ValueKind == JsonValueKind.Null) continue;
-                var (number, head) = (pr.GetProperty("number").GetInt32(), pr.GetProperty("headRefOid").GetString() ?? "");
+                var (number, head, branch) = (pr.GetProperty("number").GetInt32(), pr.GetProperty("headRefOid").GetString() ?? "", pr.GetProperty("headRefName").GetString() ?? "");
                 foreach (var commit in pr.GetProperty("commits").GetProperty("nodes").EnumerateArray().Select(n => n.GetProperty("commit")))
                 {
                     if (commit.GetProperty("oid").GetString() != head || commit.GetProperty("statusCheckRollup") is not { ValueKind: JsonValueKind.Object } rollup) continue;
                     var contexts = rollup.GetProperty("contexts");
                     for (var cp = 1; ; cp++)
                     {
-                        Collect(contexts, s.Repository, number, head, since, list);
+                        Collect(contexts, s.Repository, (number, head, branch), since, list);
                         if (!More(contexts, out var next)) break;
                         if (cp == MaxContextPages) { s.Incomplete.Add($"PR #{number}'s checks past {MaxContextPages * 100}"); break; }
                         contexts = s.Graph(ContextQuery, "-f", $"id={rollup.GetProperty("id").GetString()}", "-f", $"after={next}").GetProperty("node").GetProperty("contexts");
@@ -128,7 +131,7 @@ static partial class CiClusterPrs
         return list;
     }
 
-    static void Collect(JsonElement contexts, string repository, int pr, string head, DateTimeOffset since, List<CiClusterFailure> list)
+    static void Collect(JsonElement contexts, string repository, (int Number, string Head, string Branch) pr, DateTimeOffset since, List<CiClusterFailure> list)
     {
         foreach (var check in contexts.GetProperty("nodes").EnumerateArray())
         {
@@ -140,8 +143,8 @@ static partial class CiClusterPrs
                 || check.GetProperty("completedAt").GetString() is not { } done) continue;
             var completed = DateTimeOffset.Parse(done, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal);
             if (completed >= since)
-                list.Add(new(pr, head, shard.Groups["os"].Value, int.Parse(shard.Groups["k"].Value, CultureInfo.InvariantCulture),
-                    long.Parse(url.Groups["run"].Value, CultureInfo.InvariantCulture), long.Parse(url.Groups["job"].Value, CultureInfo.InvariantCulture), completed));
+                list.Add(new(pr.Number, pr.Head, shard.Groups["os"].Value, int.Parse(shard.Groups["k"].Value, CultureInfo.InvariantCulture),
+                    long.Parse(url.Groups["run"].Value, CultureInfo.InvariantCulture), long.Parse(url.Groups["job"].Value, CultureInfo.InvariantCulture), completed, pr.Branch));
         }
     }
 
@@ -159,13 +162,20 @@ static partial class CiClusterPrs
                     lists[f.Run] = list = (Artifacts(json), Partial(json));
                 }
                 var artifact = $"test-hang-{f.Os}-{f.Shard}";
+                var lines = new Dictionary<string, string>(StringComparer.Ordinal);
+                // A failed shard with no artifact (or none on a partial first page), or one withholding a TRX (NotPublished), is unread coverage: it blocks closing an issue.
                 if (!list.Named.TryGetValue(artifact, out var a))
                 {
-                    // Past the first page the shard's artifact may still exist: not "no failed tests", but unread.
-                    if (list.Partial) s.Incomplete.Add($"PR #{f.Pr} run {f.Run} {artifact} not read (past the run's first 100 artifacts)");
+                    s.Incomplete.Add($"PR #{f.Pr} run {f.Run} has no {artifact}" + (list.Partial ? " (past the run's first 100 artifacts)" : ""));
+                    continue;
                 }
-                else if (s.Read(a, $"PR #{f.Pr} run {f.Run} {artifact}", main: false) is { } results)
-                    named.AddRange(results.Where(r => r.Value == "Failed").Select(r => (f, r.Key)));
+                if (s.Read(a, $"PR #{f.Pr} run {f.Run} {artifact}", main: false, refuse: CiClusterMain.Withheld, firstLines: lines) is not { } results) continue;
+                foreach (var test in results.Where(r => r.Value == "Failed").Select(r => r.Key))
+                {
+                    named.Add((f, test));
+                    s.Failing.Add(test);
+                    if (lines.TryGetValue(test, out var line)) s.FirstLines.TryAdd((f.Pr, test), line);
+                }
             }
             catch (Exception e) when (IsReadFailure(e))
             {
