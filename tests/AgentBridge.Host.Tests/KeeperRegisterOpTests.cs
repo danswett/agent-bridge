@@ -1,8 +1,10 @@
 using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Core;
 using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
 using AgentBridge.Local;
+using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using Xunit;
 
@@ -128,6 +130,97 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(("refused", "unavailable"), (Of(uncomposed, "result"), Of(uncomposed, "reason")));
         Assert.Equal(("refused", "bad-argument"), (Of(extra, "result"), Of(extra, "reason")));
         Assert.Equal(InputOwner.Legacy, store!.OwnerOf(Session));
+    }
+
+    // A keeper spawned to resume an adopted (convert to headless) row and registered at the resume's nonce: the row holds the session.
+    async Task Resumed()
+    {
+        store = InboxStore.Open(root, "acct", () => now);
+        var spawner = new KeeperSpawner((_, _, _) => Task.FromResult(Keeper));
+        launch = new HeadlessLaunch(store, spawner, () => now);
+        Assert.Null(store.Adopt(request, Guid.NewGuid(), Session));
+        var fresh = Guid.NewGuid();
+        Assert.True(await launch.ResumeAsync(request, fresh));
+        Assert.Null(await new KeeperRegistration(launch, spawner, store).RegisterAsync(request, fresh, Keeper));
+    }
+
+    sealed class Holders(Func<string, ISet<SessionProcess>, string?> other) : ISessionSource
+    {
+        public readonly List<(string Session, SessionProcess[] Console)> Asked = [];
+        public string? OtherHolder(string id, ISet<SessionProcess> console) { Asked.Add((id, [.. console])); return other(id, console); }
+        public long Revision => 0;
+        public event EventHandler<SessionChange>? Changed { add { } remove { } }
+        public IReadOnlyList<AgentBridge.Protocol.Session> Snapshot() => [];
+        public SessionList List(string? cursor = null) => new([], 0);
+        public AgentBridge.Protocol.Session? Get(string id) => null;
+        public SessionSubscription Subscribe() => throw new NotSupportedException();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    const int Runtime = 5151;
+    static readonly DateTimeOffset RuntimeStarted = Keeper.StartedAt.AddSeconds(2);
+    static JsonElement Check(Guid request, int runtime = Runtime) => JsonSerializer.SerializeToElement(new { request = request.ToString("D"), runtime });
+    KeeperLoadCheckOp LoadCheck(ISessionSource sessions, Func<IProtocolChannel, KeeperProcess?>? client = null, Func<int, (int?, DateTimeOffset?)>? process = null) =>
+        new(() => true, () => launch, sessions, client ?? (_ => Keeper), process ?? (pid => pid == Runtime ? (Keeper.Pid, RuntimeStarted) : (null, null)));
+
+    // #7992: just before session/load the host checks the session its own row holds for the resuming keeper, the keeper's runtime counted as
+    // its own; a holder that appeared after the host's last check, or one it cannot rule out, refuses the load.
+    [Fact]
+    public async Task The_load_check_asks_of_the_rows_session_with_the_keepers_runtime_as_its_own_and_refuses_another_holder()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await Resumed();
+        var clear = new Holders((_, _) => null);
+        Assert.Equal("clear", Of(LoadCheck(clear).Handle(new Chan(), Check(request)), "result"));
+        var (session, console) = Assert.Single(clear.Asked);
+        Assert.Equal((Session, new SessionProcess(Runtime, RuntimeStarted)), (session, Assert.Single(console)));
+
+        var held = LoadCheck(new Holders((_, _) => "other-holder")).Handle(new Chan(), Check(request));
+        var thrown = LoadCheck(new Holders((_, _) => throw new IOException("unreadable"))).Handle(new Chan(), Check(request));
+        Assert.Equal(("refused", "other-holder"), (Of(held, "result"), Of(held, "reason")));
+        Assert.Equal(("refused", KeeperLoadCheckOp.HoldersUnknown), (Of(thrown, "result"), Of(thrown, "reason")));
+    }
+
+    // The runtime must be the keeper's own child, started after it; anything else, or a process the host cannot read, is not ruled out.
+    [Theory]
+    [InlineData("other-parent")]
+    [InlineData("unreadable")]
+    [InlineData("before-keeper")]
+    [InlineData("the-keeper")]
+    public async Task A_runtime_that_is_not_the_keepers_child_is_refused_holders_unknown(string how)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await Resumed();
+        var holders = new Holders((_, _) => null);
+        var reply = LoadCheck(holders, process: how switch
+        {
+            "other-parent" => _ => (4343, RuntimeStarted),
+            "unreadable" => _ => (null, null),
+            "before-keeper" => _ => (Keeper.Pid, Keeper.StartedAt.AddSeconds(-1)),
+            _ => _ => (1, Keeper.StartedAt),
+        }).Handle(new Chan(), Check(request, how == "the-keeper" ? Keeper.Pid : Runtime));
+        Assert.Equal(("refused", KeeperLoadCheckOp.HoldersUnknown), (Of(reply, "result"), Of(reply, "reason")));
+        Assert.Empty(holders.Asked);
+    }
+
+    [Fact]
+    public async Task The_load_check_is_only_the_registered_keepers_of_its_request_and_takes_exactly_a_request_and_a_runtime()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await Resumed();
+        var holders = new Holders((_, _) => null);
+        string Reason(object reply) => (Of(reply, "result"), Of(reply, "reason")) is ("refused", var why) ? why : "not refused";
+        Assert.Equal("wrong-keeper", Reason(LoadCheck(holders, _ => Keeper with { Pid = 4343 }).Handle(new Chan(), Check(request))));
+        Assert.Equal(KeeperRegistration.NotSpawned, Reason(LoadCheck(holders, _ => null).Handle(new Chan(), Check(request))));
+        Assert.Equal("unknown-request", Reason(LoadCheck(holders).Handle(new Chan(), Check(Guid.NewGuid()))));
+        foreach (var bad in new object[] { new { request = request.ToString("D") }, new { request = request.ToString("D"), runtime = "5151" },
+            new { request = request.ToString("D"), runtime = Runtime, session = Session }, new { request = request.ToString("N"), runtime = Runtime },
+            new { request = request.ToString("D"), runtime = 0 } })
+        { Assert.Equal("bad-argument", Reason(LoadCheck(holders).Handle(new Chan(), JsonSerializer.SerializeToElement(bad)))); }
+        Assert.Equal(KeeperRegisterOp.HeadlessOff, Reason(new KeeperLoadCheckOp(() => false, () => null, holders).Handle(new Chan(), Check(request))));
+        Assert.Empty(holders.Asked);
     }
 
     static JsonElement Body(Guid request, Guid nonce, int version = KeeperRegisterOp.Version) =>

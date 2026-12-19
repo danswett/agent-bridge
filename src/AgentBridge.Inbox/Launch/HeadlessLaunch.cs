@@ -54,6 +54,19 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     public bool Keeps(Guid requestId, string keeper, string session) =>
         store.Launch(requestId) is { Registered: true } row && row.Keeper == keeper && row.Session == session && store.OwnerOf(session) == InputOwner.Inbox;
 
+    // keeper.load-check: the session the registered keeper of a request is about to load, from the row alone (a resume's Register keeps the
+    // suspended row's session); otherwise why not. The keeper never says which session.
+    public (string? Session, string? Refused) Loading(Guid requestId, string keeper) => store.Launch(requestId) switch
+    {
+        null => (null, "unknown-request"),
+        { GivenUp: true } => (null, LaunchRow.GiveUpCode),
+        { ResumeFailed: true } => (null, LaunchRow.ResumeFailedCode),
+        { Registered: false } => (null, "not-registered"),
+        { Keeper: var registered } when registered != keeper => (null, "wrong-keeper"),
+        { Session: { } session } => (session, null),
+        _ => (null, "no-session"),
+    };
+
     public LaunchReply Status(Guid requestId) => store.Launch(requestId) switch
     {
         null => new(LaunchStatus.Refused, "unknown-request"),

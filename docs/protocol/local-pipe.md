@@ -896,6 +896,24 @@ reported epoch and turn and wakes the keeper ([inbox-contract.md](inbox-contract
 form closing on the runtime is still appended, since the entry outlives the form, and the keeper's fence settles it `stale:question`. Windows
 only.
 
+### `keeper.load-check` (headless resume, #7992)
+
+ACP `session/load` takes no lock, so just before it a resuming keeper (`--resume`) asks the host whether another Copilot runtime holds its
+session:
+
+```json
+{ "id": 2, "op": "keeper.load-check", "data": { "request": "<launch request id>", "runtime": <pid of the keeper's copilot --acp child> } }
+```
+
+The keeper is identified by the pipe exactly as for `keeper.register` and must be the one registered for that request; the session is the one
+the launch row holds, never named by the keeper. `runtime` must be a child of the keeper started after it; it is counted as the keeper's own,
+with its launcher, npm loader and self-relaunch, and the host then checks as convert to headless does ([inbox-contract.md](inbox-contract.md)
+§6). The reply is `{ "result": "clear" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `headless-off`, `unavailable`,
+`bad-argument` (anything but exactly a UUID `request` and a positive numeric `runtime`), `keeper-not-spawned`, `unknown-request`, `given-up`,
+`resume-failed`, `not-registered`, `wrong-keeper`, `no-session`, `other-holder`, and `holders-unknown` (the runtime is not the keeper's child
+or cannot be read, or the holders cannot be). On any refusal, or no valid answer, the keeper sends no `session/load` and exits as a load that
+failed (`acp:load-held: <reason>`, code 9). Windows only.
+
 ### `inbox.register` (#6156)
 
 How the bridge MCP server proves its session's reader ([design §5](../design/doorbell-mailbox-delivery.md#5-fallback-and-migration), proven reader).

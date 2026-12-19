@@ -12,10 +12,12 @@ namespace AgentBridge.Inbox.Adapters.Copilot;
 // the prompt with a stopReason, and only then may the client prompt again (https://agentclientprotocol.com/protocol/v1/prompt-turn).
 // So a send during a turn is held in this adapter's FIFO, never refused or typed, and becomes the next session/prompt.
 // resume: a session to load (ACP session/load) rather than one to start; see ResumeFailure.
+// loadFence: asked just before session/load (ACP's load takes no lock) whether another runtime holds the session: null when none does,
+// otherwise why; a fence that throws is "holders-unknown". Either way nothing is loaded (ResumeFailure "acp:load-held: <why>").
 // forms: offer elicitation forms (clientCapabilities.elicitation.form), which is what makes Copilot give its model ask_user; each
 // elicitation/create is then an open question, answered with its fields. Off, the agent has no ask_user and never sends one.
 public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = CopilotAcpAdapter.Capacity, string? resume = null, bool forms = false,
-    Func<TimeSpan, CancellationToken, Task>? wait = null) : IInboxAdapter
+    Func<TimeSpan, CancellationToken, Task>? wait = null, Func<CancellationToken, Task<string?>>? loadFence = null) : IInboxAdapter
 {
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     // Prompt errors in a row that fault the session, and how long a written prompt may show no turn content before it is stalled.
@@ -112,8 +114,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // The agent's session id from session/new (or the loaded one); null until negotiated, and after a failed load. The keeper reports it to
     // the host (keeper.session) before any prompt.
     public string? SessionId { get { lock (gate) { return sessionId; } } }
-    // Why the session to resume was not loaded: "acp:load-unsupported" (the agent declared no loadSession) or the load's error. Negotiation
-    // still completes, with no session, so the keeper sends nothing and ends.
+    // Why the session to resume was not loaded: "acp:load-unsupported" (the agent declared no loadSession), "acp:load-held: <why>" (the
+    // load fence found another holder or could not tell) or the load's error. Negotiation still completes, with no session, so the keeper
+    // sends nothing and ends.
     public string? ResumeFailure { get { lock (gate) { return resumeFailure; } } }
     string? resumeFailure;
     // F25 #7807: initialize and session/new (or session/load) must be answered within this, or negotiation fails with a TimeoutException
@@ -153,6 +156,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             // The load replays the session's history as session/update before it answers; sessionId is set only after, so none of it is
             // read as a turn's content.
             string? failure = !CanLoadSession ? "acp:load-unsupported" : null;
+            if (failure is null && loadFence is not null)
+            {
+                string? held;
+                try { held = await loadFence(default); }
+                catch (Exception e) when (e is not OutOfMemoryException) { held = "holders-unknown"; }
+                if (held is not null) { failure = $"acp:load-held: {held}"; }
+            }
             if (failure is null)
             {
                 try { await acp.RequestAsync("session/load", new(resume, cwd, []), AcpJson.Default.AcpLoadSession, default); }

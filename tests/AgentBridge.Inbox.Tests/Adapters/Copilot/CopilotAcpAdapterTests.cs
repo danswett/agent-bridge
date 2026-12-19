@@ -93,6 +93,38 @@ public sealed class CopilotAcpAdapterTests
         Assert.False(sent.IsCompleted && (await sent).Outcome != Outcome.Admitted);
     }
 
+    // #7992: ACP's load takes no lock, so just before session/load the keeper asks its host whether another runtime holds the session. A
+    // holder, or a fence that cannot answer, fails the load closed: no session/load is sent and no session is negotiated. Clear, it loads.
+    // A new session (session/new) is never fenced.
+    [Theory]
+    [InlineData("clear")]
+    [InlineData("held")]
+    [InlineData("throws")]
+    [InlineData("new")]
+    public async Task The_load_fence_is_asked_just_before_session_load_and_a_holder_or_no_answer_fails_it_closed(string how)
+    {
+        var asked = 0;
+        adapter = new(new AcpClient(agent), @"C:\work", resume: how == "new" ? null : "sess_1", loadFence: _ =>
+        {
+            asked++;
+            return how switch { "held" => Task.FromResult<string?>("other-holder"), "throws" => throw new IOException("the host went"), _ => Task.FromResult<string?>(null) };
+        });
+        if (how == "new") { await Ready(); Assert.Equal((0, "sess_1", null), (asked, adapter.SessionId, adapter.ResumeFailure)); return; }
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}""");
+        if (how == "clear")
+        {
+            var load = await agent.Next();
+            Assert.Equal(("session/load", 1), (load.GetProperty("method").GetString(), asked));
+            agent.Reply(load, "null");
+        }
+        await negotiate;
+        Assert.Equal(1, asked);
+        Assert.Equal(how switch { "clear" => ("sess_1", null), "held" => (null, "acp:load-held: other-holder"), _ => ((string?)null, (string?)"acp:load-held: holders-unknown") },
+            (adapter.SessionId, adapter.ResumeFailure));
+        if (how != "clear") { Assert.True(await agent.Silent()); }
+    }
+
     async Task<JsonElement> Prompted(string text)
     {
         var (prompt, p) = await agent.Next() is var m ? (m, m.GetProperty("params")) : default;
