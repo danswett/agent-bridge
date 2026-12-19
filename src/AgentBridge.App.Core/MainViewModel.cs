@@ -174,6 +174,8 @@ public sealed partial class MainViewModel : Observable
         }
         Raise(nameof(ShowOfflineMachines));
         SyncMachineRows();
+        // An entry updated in place (seen again, renamed) raises no CollectionChanged: Launch's picker redraws its words from here.
+        MachinesUpdated?.Invoke();
     }
 
     // The account's other machines whose updates can be seen and asked for (#51): those whose

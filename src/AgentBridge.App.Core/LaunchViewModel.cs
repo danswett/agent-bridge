@@ -419,8 +419,10 @@ public sealed partial class LaunchViewModel : Observable
         else
         {
             selectedMachine = keep;
-            // Back, or connected at last, with no choices yet (a listing that failed while it was away).
-            if (!wasReady && keep is { Disabled: false } && options is null && shown && !loading && machine is not null) { _ = RefreshAsync(); }
+            // Back, or connected at last, with no choices yet (a listing that failed while it was away), or with what it offered
+            // before its link dropped: held, never trusted (LaunchOptionsCache.Lost), so asked for again.
+            if (!wasReady && keep is { Disabled: false } && shown && !loading && machine is { } back
+                && (options is null || !back.Host.LaunchOptionsCache.Fresh(back.Host.Can(LaunchProtocol.Notice)))) { _ = RefreshAsync(force: false); }
             if (InspectOnly != drawnInspect) { Draw(); }
         }
         Raise(nameof(SelectedMachine));
@@ -507,10 +509,10 @@ public sealed partial class LaunchViewModel : Observable
     // The page was opened: a workspace approved, an agent installed or a session ended since.
     public void Opened()
     {
-        shown = true;
-        // How long ago an offline machine was seen, as of now.
+        // How long ago an offline machine was seen, as of now. Before shown: discovery is started once, below, not here too.
         MachinesUpdated();
-        if (machine is not null && !loading) { _ = RefreshAsync(force: false); }
+        shown = true;
+        if (machine is not null && !loading) { _ = RefreshAsync(force: false); } else { Rediscover(); }
     }
 
     // Left for another page: the choices are asked for again when it is opened (a host that announces its changes only if one came),
