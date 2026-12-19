@@ -741,7 +741,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         if (Seats is null) { throw new InvalidOperationException("refused: fleet.find role: this host reads no role seats"); }
         var seat = await Seats.ReadAsync(name, ct);
         if (seat.Error is { } why) { throw new InvalidOperationException($"refused: fleet.find role {name}: seat {why}"); }
-        return seat.HolderSessionId is { } holder && FleetSessionMatch.IsId(holder) && seat.Epoch >= 1 ? seat
+        return seat.Verified is not null ? seat
             : throw new InvalidOperationException($"refused: fleet.find role {name} has no holder");
     }
 

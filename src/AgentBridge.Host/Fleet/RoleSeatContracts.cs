@@ -18,7 +18,12 @@ public static class RoleSeatId
 }
 
 public sealed record SeatClaim(string? Error, string RoleId, int Epoch);
-public sealed record SeatHolder(string? Error, string RoleId, string? HolderSessionId, int Epoch);
+public sealed record SeatHolder(string? Error, string RoleId, string? HolderSessionId, int Epoch)
+{
+    // The holder a role lookup trusts (fleet.find role, send --role, a seat launch's replaces): a read without error, an active
+    // binding's session id, at an epoch the store issued. Anything else is no holder.
+    public string? Verified => Error is null && HolderSessionId is { } id && FleetSessionMatch.IsId(id) && Epoch >= 1 ? id : null;
+}
 // One seat as the relay shows it; HolderSessionId only for an active binding (a pending holder's ID is never a target).
 public sealed record SeatView(string RoleId, string RoleClass, string State, string Binding, string? HolderSessionId);
 public sealed record SeatList(string? Error, IReadOnlyList<SeatView> Seats);
