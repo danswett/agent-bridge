@@ -766,11 +766,15 @@ export class SessionCard {
       if (!this.#s || !ctx?.capabilities?.includes('sessions.input.clear')) { throw new Error('clearing the input box is no longer available'); }
       return ctx.clearInput(this.#s.id, confirm);
     } });
+    // The page's notice, taken as the request goes: by its outcome the machine (and so answering()) may be gone too.
+    let notice = null;
     this.#headless = new ToHeadless({ machineName: this.machineName, key: () => (this.#s ? `${this.hostId ?? ''}\n${this.#s.id}` : null), confirm: (signal) => confirmHeadless(this.machineName ?? 'the machine', signal), convert: () => {
       const ctx = this.answering();
       if (!this.#s || !ctx?.capabilities?.includes('sessions.to-headless')) { throw new Error('converting to headless is no longer available'); }
+      const title = displayName(this.#s);
+      notice = ctx.report ? (text, tone, speak) => ctx.report(`${title}: ${text}`, tone, speak) : null;
       return ctx.toHeadless(this.#s.id);
-    } });
+    }, report: (text, tone, speak) => notice?.(text, tone, speak) });
     this.#inbox = new SessionInbox({ machineName: this.machineName, confirm: (verb, signal) => confirmInbox(verb, this.machineName ?? 'the machine', signal), ask: (verb) => {
       const ctx = this.answering();
       if (!this.#s || !ctx?.capabilities?.includes(INBOX.capability)) { throw new Error('the inbox is no longer available'); }
