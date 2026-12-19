@@ -96,6 +96,8 @@ var supervisor = new HostSupervisor
     Stopped = () => files?.Stopped() ?? false,
     ClearStopped = () => files?.ClearStoppedBefore(startedUtc),
     BeforeStart = () => files?.HoldRecord(Environment.ProcessId, startedUtc),
+    // On the pool: the launcher starts the host again without waiting for the measurement's file (a write lost reads "?").
+    Exited = profileFolder is null ? null : (code, crash) => _ = Task.Run(() => AgentBridge.Host.Core.Switches.SwitchRecord.HostExited(profileFolder, code, crash, TimeProvider.System)),
     PassesUpRestart = stableEntry is "1" or "switch",
     ResumesSwitch = stableEntry is "switch",
 };
