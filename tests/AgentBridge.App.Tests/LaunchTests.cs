@@ -158,7 +158,7 @@ public sealed class LaunchTests : IAsyncLifetime
     [Fact]
     public async Task With_ask_picked_the_headless_tick_hides_and_says_it_needs_allow_all()
     {
-        options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        options = options with { Headless = true, HeadlessPermissions = LaunchProtocol.AllowAll, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
         await launch.RefreshAsync();
         ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); });
         Assert.Equal(LaunchProtocol.Ask, launch.Permissions!.Value);
@@ -172,6 +172,20 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll));
         Assert.Contains(nameof(launch.ShowHeadless), changed);
         Assert.Contains(nameof(launch.ShowHeadlessNeedsAllowAll), changed);
+        Assert.True(launch.ShowHeadless);
+        Assert.False(launch.ShowHeadlessNeedsAllowAll);
+        Assert.True(launch.Settings().Headless);
+    }
+
+    // #8558: the needed permissions are the machine's (launch.options headlessPermissions), as the PWA reads them; a host that names none
+    // (older than #8625) holds the tick to nothing, so it shows with Ask as it did before.
+    [Fact]
+    public async Task The_headless_tick_follows_the_permissions_the_machine_names()
+    {
+        options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); });
+        Assert.Equal(LaunchProtocol.Ask, launch.Permissions!.Value);
         Assert.True(launch.ShowHeadless);
         Assert.False(launch.ShowHeadlessNeedsAllowAll);
         Assert.True(launch.Settings().Headless);

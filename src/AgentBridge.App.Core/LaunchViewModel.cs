@@ -272,10 +272,11 @@ public sealed partial class LaunchViewModel : Observable
     public bool Headless { get => headless; set { if (Set(ref headless, value)) { RaiseHeadless(); } } }
     void RaiseHeadless() { Raise(nameof(ShowMayStartAgents)); Raise(nameof(ShowEffort)); Raise(nameof(ShowContext)); }
     void RaiseShowHeadless() { Raise(nameof(ShowHeadless)); Raise(nameof(ShowHeadlessNeedsAllowAll)); RaiseHeadless(); }
-    // #8558: a headless session cannot answer permission prompts, so the host refuses a headless Ask launch; the tick shows only with Allow all.
+    // #8558: a headless session cannot answer permission prompts, so the host refuses a headless Ask launch; the tick shows only with the
+    // permissions the machine names (launch.options headlessPermissions), as the PWA reads them. A host that names none holds it to nothing.
     bool HeadlessOffered => options?.Headless == true && Resumed is null && Brought is null && agent?.Value == "copilot"
         && options.Workspaces.FirstOrDefault(w => w.Label == workspace?.Value)?.Isolate != true;
-    public bool ShowHeadless => HeadlessOffered && permissions?.Value == LaunchProtocol.AllowAll;
+    public bool ShowHeadless => HeadlessOffered && (options?.HeadlessPermissions is not { Length: > 0 } needs || permissions?.Value == needs);
     public bool ShowHeadlessNeedsAllowAll => HeadlessOffered && !ShowHeadless;
     public string CountText
     {
