@@ -205,6 +205,45 @@ test.describe('on a phone', () => {
     await expect(status(page)).toHaveAttribute('aria-live', 'polite');
   });
 
+  // #8002: a failure is said once per launch attempt or press, not each time it is shown again.
+  test('a failed launch shown again is not said again, and a new failure or local complaint is', async ({ page }) => {
+    const alertLine = page.locator('.receipt-alert');
+    const hush = () => page.evaluate(() => { document.querySelector('.receipt-alert').textContent = ''; });
+    await openDemo(page, '&machines=2');
+    await openPanel(page);
+    await script(page, { outcome: 'refused', reason: 'the headless launch store has no room' });
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    const failed = await status(page).textContent();
+    await expect(alertLine).toHaveText(failed);
+    // Another machine picked and back: the same failure, shown again, is not said again.
+    await hush();
+    await field(page, 'machine').selectOption('demo-laptop');
+    await expect(panel(page)).not.toHaveAttribute('data-launch', 'refused');
+    await field(page, 'machine').selectOption('demo');
+    await expect(panel(page)).toHaveAttribute('data-launch', 'refused');
+    await page.waitForTimeout(300);
+    await expect(alertLine).toHaveText('');
+    // The form's own complaint is said; when it is cleared, the launch failure under it is not said again.
+    await field(page, 'agent').selectOption('codex');
+    await launchButton(page).tap();
+    await expect(alertLine).toHaveText('Not launched: Codex starts its session only on a first message; give it a prompt.');
+    await hush();
+    await field(page, 'prompt').fill('Add pagination.');
+    await expect(panel(page)).not.toHaveAttribute('data-launch', 'invalid');
+    await page.waitForTimeout(300);
+    await expect(alertLine).toHaveText('');
+    // The same complaint on a new press is said again, and so is a new launch's failure.
+    await field(page, 'prompt').fill('');
+    await launchButton(page).tap();
+    await expect(alertLine).toHaveText('Not launched: Codex starts its session only on a first message; give it a prompt.');
+    await field(page, 'prompt').fill('Add pagination.');
+    await hush();
+    await script(page, { outcome: 'refused', reason: 'the headless launch store has no room' });
+    await launchButton(page).tap();
+    await expect(alertLine).not.toHaveText('');
+  });
+
   test('a remembered workspace no longer offered falls back to the configured default, not the first offered (#7961)', async ({ page }) => {
     await page.addInitScript(() => {
       let demo;

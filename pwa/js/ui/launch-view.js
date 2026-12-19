@@ -225,6 +225,10 @@ export class LaunchPanel {
   // The form's own complaint about what is picked (#press): { text, tone }. It stays until a setting
   // changes, not until the machine's next list redraws the panel (ui.md §7).
   #localLine = null;
+  // Each failure said on the alert line, by its launch attempt or its press of Launch: shown again (another machine picked and back,
+  // a local error cleared), it is not said again.
+  #localSeq = 0;
+  #said = new Set();
   // The launch request whose "Try again in a moment" has been timed, and the one whose line is over.
   #busyFor = null;
   #busyEnded = null;
@@ -1160,6 +1164,7 @@ export class LaunchPanel {
     this.refresh();
   }
   #local(shown) {
+    this.#localSeq++;
     this.#localLine = shown;
     this.#show(this.#target ? this.service.get(this.#target.hostId) : null);
   }
@@ -1349,6 +1354,13 @@ export class LaunchPanel {
     this.#jumpVisibility = null;
   }
 
+  #sayOnce(key, text) {
+    if (this.#said.has(key)) { return; }
+    this.#said.add(key);
+    if (this.#said.size > 64) { this.#said.delete(this.#said.values().next().value); }
+    sayAlert(text);
+  }
+
   #show(entry) {
     const e = this.els;
     // Its session, as the Open button below goes by.
@@ -1377,10 +1389,8 @@ export class LaunchPanel {
     // A failure stops the person: said assertively, on the page's alert line, and so not here too (9.1 A6).
     const alert = shown.tone === 'bad';
     e.status.setAttribute('aria-live', alert ? 'off' : 'polite');
-    if (e.status.textContent !== shown.text) {
-      e.status.textContent = shown.text;
-      if (alert) { sayAlert(shown.text); }
-    }
+    if (e.status.textContent !== shown.text) { e.status.textContent = shown.text; }
+    if (alert) { this.#sayOnce(this.#localLine ? `local ${this.#localSeq}` : `${entry?.hostId} ${entry?.request} ${entry?.attempts} ${entry?.state} ${entry?.outcome}`, shown.text); }
     e.status.className = `answer-status launch-status${shown.tone ? ` ${shown.tone}` : ''}`;
     this.root.setAttribute('aria-busy', launchPending(entry) ? 'true' : 'false');
     e.resend.hidden = entry?.state !== 'failed';
