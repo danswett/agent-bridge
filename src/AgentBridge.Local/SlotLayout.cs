@@ -120,10 +120,20 @@ public static class SlotLayout
             var named = new List<string>(2);
             var refused = new List<string>(2);
             string? mismatched = null;
+            string? unbound = null;
             foreach (var key in (string[])["Current", "Previous"])
             {
                 if (!state.TryGetProperty(key, out var target) || target.ValueKind == JsonValueKind.Null) { continue; }
                 var name = SlotName(target)!;
+                if (!Bound(target, name))
+                {
+                    // The launcher loads a pointer whose folder name does not bind its version and digest (CheckReference
+                    // does not tie them), so that is no reason to fall back to current\; such a folder was not made by
+                    // SlotPreparation, so it is not trusted, and an unbound Current trusts nothing (refuse, never fall back).
+                    if (key == "Current") { unbound = name; }
+                    refused.Add($"Slot {name} ({key}) is not named for its version and digest; its app is not trusted.");
+                    continue;
+                }
                 try
                 {
                     var executable = Path.Combine(root, "slots", name, entry);
@@ -152,6 +162,12 @@ public static class SlotLayout
                 // both fail, which the host cannot tell beforehand. So current\ is not trusted; once the launcher has
                 // verified the slot again, the next check (namedApps runs per call) accepts it.
                 note?.Invoke($"In {root}, slot {mismatched} (Current) has a kept verification that does not match it, and no usable Previous; the launcher verifies it again in full before starting it and starts current\\ only if that and a repair fail, which cannot be told beforehand, so no app is trusted until the slot is verified again."
+                    + (refused.Count > 1 ? " " + string.Join(" ", refused.Where(r => !r.Contains("(Current)"))) : ""));
+                return [];
+            }
+            if (named.Count == 0 && unbound is not null)
+            {
+                note?.Invoke($"In {root}, slot {unbound} (Current) is not named for its version and digest, and no usable Previous; the launcher would start it, not current\\, so no app is trusted."
                     + (refused.Count > 1 ? " " + string.Join(" ", refused.Where(r => !r.Contains("(Current)"))) : ""));
                 return [];
             }
@@ -205,7 +221,8 @@ public static class SlotLayout
 
     // What SlotPointer.LoadState (with CheckReference) accepts, and no more: exactly Current, Previous and Generation
     // (> 0), each target exactly {Slot, Package}, each Slot exactly {RelativePath, Version, Digest, ManifestIdentity}, and
-    // its folder named <version>-<sha256>, as SlotPreparation names it. An aligned copy, not the parser itself (this
+    // its folder slots/<safe name>. Whether the name binds the version and digest is not part of it (the launcher loads
+    // such a pointer); Bound checks that per folder. An aligned copy, not the parser itself (this
     // assembly cannot reference App.Core): a change to either must be made to both. The pointer's shape is frozen for the
     // hosts in the field, which read anything else as damaged and fall back to current\; new state (Pending, say) goes in
     // a new file, never a new member here.
@@ -221,7 +238,7 @@ public static class SlotLayout
     static string? Text(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
-    // The <name> of a well-formed pointer target, its Slot.RelativePath exactly slots/<name>; null otherwise.
+    // The <name> of a target SlotPointer.CheckReference accepts, its Slot.RelativePath exactly slots/<name>; null otherwise.
     static string? SlotName(JsonElement target)
     {
         if (!Only(target, "Slot", "Package") || !target.TryGetProperty("Slot", out var slot)
@@ -231,9 +248,18 @@ public static class SlotLayout
             || !Regex.IsMatch(hex, Text(digest, "Algorithm") switch { "SHA256" => @"\A[0-9a-fA-F]{64}\z", "SHA1" => @"\A[0-9a-fA-F]{40}\z", _ => @"\b\B" })
             || Text(target, "Package") is not { } package || package.Split('/') is not ["packages", { } file] || !Safe(file)
             || Text(slot, "RelativePath")?.Replace('\\', '/').Split('/') is not ["slots", { } name] || !Safe(name)) { return null; }
-        var sha256 = Text(digest, "Algorithm") == "SHA256" ? hex.ToLowerInvariant() : null;
+        return name;
+    }
+
+    // Whether a target SlotName accepts has its folder named <version>-<sha256>, as SlotPreparation names it.
+    static bool Bound(JsonElement target, string name)
+    {
+        var slot = target.GetProperty("Slot");
+        var version = Text(slot, "Version")!;
+        var digest = slot.GetProperty("Digest");
+        var sha256 = Text(digest, "Algorithm") == "SHA256" ? Text(digest, "Hex")!.ToLowerInvariant() : null;
         return name.StartsWith(version.ToLowerInvariant() + "-", StringComparison.Ordinal)
-            && Regex.IsMatch(name[(version.Length + 1)..], @"\A[0-9a-f]{64}\z") && (sha256 is null || name.EndsWith(sha256, StringComparison.Ordinal)) ? name : null;
+            && Regex.IsMatch(name[(version.Length + 1)..], @"\A[0-9a-f]{64}\z") && (sha256 is null || name.EndsWith(sha256, StringComparison.Ordinal));
     }
 
     // SlotPayloadRules.SafeRelative for one segment.
@@ -251,7 +277,8 @@ public static class SlotLayout
     {
         var path = Path.Combine(root, "slots", name + ".verified.json");
         NoLinksBelow(root, path);
-        if (!Present(path)) { return Verification.Absent; }
+        try { if ((File.GetAttributes(path) & FileAttributes.Directory) != 0) { return Verification.Mismatch; } }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return Verification.Absent; }
         using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         if (file.Length is <= 0 or > 1 << 20) { return Verification.Mismatch; }
         var bytes = new byte[file.Length];

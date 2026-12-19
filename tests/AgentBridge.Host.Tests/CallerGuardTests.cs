@@ -302,13 +302,22 @@ public sealed class CallerGuardTests
             Verify(root, "0.1.2", 'a');
             Assert.Equal([Final(a)], Named(payload));
 
+            // A directory where the kept verification goes is not an absent one: Current is refused, not accepted unverified.
+            var kept = Path.Combine(root, "slots", $"0.1.2-{Hex('a')}.verified.json");
+            File.Delete(kept);
+            Directory.CreateDirectory(kept);
+            notes.Clear();
+            Assert.Empty(Named(payload, notes));
+            Assert.Single(notes, n => n.Contains("verifies it again in full") && n.Contains("no app is trusted"));
+            Directory.Delete(kept);
+            Verify(root, "0.1.2", 'a');
+
             // Anything the launcher would not load is a damaged pointer: current\, as the launcher falls back to.
             var good = Target("0.1.2", 'a');
             foreach (var bad in new[]
             {
                 good.Replace(@"slots\\0.1.2-", @"slots\\..\\0.1.2-"), good.Replace(@"slots\\0.1.2-", @"current\\0.1.2-"),
-                good.Replace($"0.1.2-{Hex('a')}", "0.1.2-ab"), good.Replace($"0.1.2-{Hex('a')}", $"0.1.3-{Hex('a')}"),
-                good.Replace($"\"Hex\":\"{Hex('A')}\"", $"\"Hex\":\"{Hex('B')}\""), good.Replace(",\"ManifestIdentity\":\"m\"", ""),
+                good.Replace(",\"ManifestIdentity\":\"m\"", ""),
                 good.Replace("packages/p.nupkg", "elsewhere/p.nupkg"), good.Replace("\"Package\"", "\"Extra\":1,\"Package\""),
             })
             {
@@ -316,6 +325,36 @@ public sealed class CallerGuardTests
                 notes.Clear();
                 Assert.Equal([Final(current)], Named(payload, notes));
                 Assert.Single(notes, n => n.Contains("not one the launcher would load") && n.Contains("falls back"));
+            }
+            // A folder not named for its version and digest, which the launcher loads (CheckReference does not tie them),
+            // is refused alone (#8485 GPT P2): as Previous, Current is still trusted and current\ is not.
+            var unbound = new[]
+            {
+                good.Replace($"0.1.2-{Hex('a')}", "0.1.2-ab"), good.Replace($"0.1.2-{Hex('a')}", $"0.1.3-{Hex('a')}"),
+                good.Replace($"\"Hex\":\"{Hex('A')}\"", $"\"Hex\":\"{Hex('B')}\""),
+            };
+            foreach (var bad in unbound)
+            {
+                Assert.Contains("\"Hex\"", bad);
+                Assert.NotEqual(good, bad);
+                Point(root, good, bad);
+                notes.Clear();
+                Assert.Equal([Final(a)], Named(payload, notes));
+                Assert.Single(notes);
+                Assert.Contains("(Previous) is not named for its version and digest", notes[0]);
+            }
+            // As Current: nothing is trusted (the launcher would start it, not current\), unless a verified Previous is usable.
+            foreach (var bad in unbound)
+            {
+                Point(root, bad, null);
+                notes.Clear();
+                Assert.Empty(Named(payload, notes));
+                Assert.Single(notes);
+                Assert.Contains("(Current) is not named for its version and digest", notes[0]);
+                Assert.Contains("no app is trusted", notes[0]);
+                Assert.DoesNotContain("falls back", notes[0]);
+                Point(root, bad, Target("0.1.1", 'b'));
+                Assert.Equal([Final(b)], Named(payload));
             }
             Point(root, good, null, generation: "0");
             Assert.Equal([Final(current)], Named(payload));
