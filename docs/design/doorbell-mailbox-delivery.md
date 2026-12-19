@@ -77,7 +77,9 @@ per-session mailbox sequence (section 2), at most 8 digits, separate from the ty
 and `u`. `<id>` is the session's 16-hex short id (its full id's first 16 hex digits, which `inbox read` takes, #7078),
 never a node id, so no lookup is needed; a full 8-4-4-4-12 id still parses, for a ring an earlier host typed. The short id
 keeps the line inside a ~120-column composer row, which the full-id line (125 characters at the smallest) never fit, so a narrow
-window's mail never rang (Dec 13). The worst case is 129 characters; the hard maximum is 150, and a formatter that would exceed it refuses and
+window's mail never rang (Dec 13). A console too narrow even for that gets the compact form, with ` --session-id <id>` left out
+(#6669 slice 2), only when the session's own process chain is whole and readable, runs as the host's user and level and holds no other
+live session's process, so the id-less read binds it alone; otherwise the mail stays accepted, not rung. Its sighting settles it. The worst case is 129 characters; the hard maximum is 150, and a formatter that would exceed it refuses and
 types nothing. The doorbell carries no sender, sender class, body, path or token. The session
 id is not a secret (the roster already shows it) and grants nothing alone: the read also checks
 the caller's process ancestry (section 3). **Q2** keeps the id in the doorbell.

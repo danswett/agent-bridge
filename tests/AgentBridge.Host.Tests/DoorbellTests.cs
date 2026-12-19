@@ -170,6 +170,26 @@ public sealed class DoorbellTests : IDisposable
         Assert.Contains("--session-id", composer.Typed[^1]);
     }
 
+    // A compact read binds the one live session in the reader's chain, so a nested session (another bound session's process above
+    // it), an incomplete walk, an unreadable start or a stranger's process never gets the compact ring.
+    [Fact]
+    public void Only_a_lone_session_in_a_whole_readable_chain_of_the_hosts_own_user_is_compactable()
+    {
+        var at = time.GetUtcNow();
+        var me = new AgentBridge.Local.PeerProcess(1234, at, "copilot") { User = "S-1-5-21-1", Level = 8192 };
+        var outer = new AgentBridge.Local.PeerProcess(77, at.AddMinutes(-5), "copilot") { User = "S-1-5-21-1", Level = 8192 };
+        var t = new DoorbellTarget(S, 1234, at.UtcTicks);
+        AgentBridge.Local.ProcessAncestry Chain(bool complete, params AgentBridge.Local.PeerProcess[] p) => new(p, complete);
+        Assert.True(Doorbell.Alone(t, Chain(true, me, outer), [], me));
+        Assert.False(Doorbell.Alone(t, Chain(true, me, outer), [new(77, outer.StartedAt)], me));
+        Assert.True(Doorbell.Alone(t, Chain(true, me, outer), [new(77, at)], me));
+        Assert.False(Doorbell.Alone(t, Chain(false, me, outer), [], me));
+        Assert.False(Doorbell.Alone(t, Chain(true, me with { StartedAt = null }, outer), [], me));
+        Assert.False(Doorbell.Alone(t, Chain(true, me with { StartedAt = at.AddMinutes(1) }, outer), [], me));
+        Assert.False(Doorbell.Alone(t, Chain(true, me with { User = "S-1-5-21-2" }, outer), [], me));
+        Assert.False(Doorbell.Alone(t, Chain(true, me, outer), [], null));
+    }
+
     [Fact]
     public void The_formatter_types_ids_only_within_150_characters_and_refuses_anything_it_cannot_parse_back()
     {
@@ -497,14 +517,14 @@ public sealed class DoorbellTests : IDisposable
         Assert.Equal("rung", ringer.Ring(target, ++position));
         DoorbellLane Held() => new(false, true, false, true, time.GetUtcNow());
         time.Advance(DoorbellRinger.ParkBound);
-        Assert.Equal(("doorbell-parked", 1, 2), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count)); // short, then full form
+        Assert.Equal(("doorbell-parked", 1, 3), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count)); // short, full, then compact form
         composer.Clears = null;
-        Assert.Equal(("doorbell-parked", 2, 3), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count));
-        Assert.Equal(("doorbell-parked", 3), (ringer.Check(target, Held()), composer.Wiped.Count)); // its bound restarted
+        Assert.Equal(("doorbell-parked", 2, 4), (ringer.Check(target, Held()), composer.Reasked, composer.Wiped.Count));
+        Assert.Equal(("doorbell-parked", 4), (ringer.Check(target, Held()), composer.Wiped.Count)); // its bound restarted
         time.Advance(DoorbellRinger.ParkBound);
-        Assert.Equal(("doorbell-parked", 4), (ringer.Check(target, Held()), composer.Wiped.Count));
+        Assert.Equal(("doorbell-parked", 5), (ringer.Check(target, Held()), composer.Wiped.Count));
         time.Advance(TimeSpan.FromHours(1));
-        Assert.Equal(("doorbell-parked", 4), (ringer.Check(target, Held()), composer.Wiped.Count));
+        Assert.Equal(("doorbell-parked", 5), (ringer.Check(target, Held()), composer.Wiped.Count));
         Assert.True(Assert.Single(journal.Rings(S)).Pending);
         Assert.Equal("park-timeout", ringer.Check(target, Held() with { ComposerEmpty = true })); // read empty later: the bound retires it
     }

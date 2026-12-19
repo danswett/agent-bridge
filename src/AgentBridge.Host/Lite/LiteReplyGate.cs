@@ -152,7 +152,9 @@ public static class LiteComposition
             // Chief S54: Claude Code rings too, under the composer's agents rules (CopilotDoorbellComposer.Agents.cs); Codex is never bound here.
             var composer = new CopilotDoorbellComposer(s => Writable() && source.GetForDelivery(s) is { ProcessId: not null } live && MailboxRouting.Rings(live.Agent) ? live : null, source.ProcessOf, new GateTrackedInjector(injector, gate), () => defaultProfile && Writable() && on(), keys, agents: true); // #6191: and the lane's switch
             // Owner, Dec 13: the doorbell's own lines are drawn as the mailbox's, never the person's (AttributedDoorbellComposer).
-            var ringer = new DoorbellRinger(store, journal, drivers is null ? composer : new AttributedDoorbellComposer(composer, drivers, time, Senders(journal, senderNames)), time, log, gate, readers.Version, ownership);
+            var self = new Lazy<AgentBridge.Local.PeerProcess?>(() => AgentBridge.Local.ProcessChain.Read(Environment.ProcessId).Processes.FirstOrDefault());
+            var ringer = new DoorbellRinger(store, journal, drivers is null ? composer : new AttributedDoorbellComposer(composer, drivers, time, Senders(journal, senderNames)), time, log, gate, readers.Version, ownership,
+                t => Doorbell.Alone(t, AgentBridge.Local.ProcessChain.Read(t.Pid), source.Snapshot().Where(s => s.Id != t.Session).Select(s => source.ProcessOf(s.Id)).OfType<SessionProcess>(), self.Value));
             var delivery = new MailboxDelivery(() => on() ? MailboxMode(folder, settings, readOnly) : MessageDeliverySettings.Off, s => source.GetForDelivery(s)?.Agent ?? AgentKind.Unknown, Fleet, readers,
                 store, ringer, journal, s => { var now = source.Get(s); if (now?.Activity?.Turn is { } turn) { turns[s] = turn; } else { turns.TryRemove(s, out _); } return now is null ? 0 : Consumed(now); },
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())
@@ -162,7 +164,6 @@ public static class LiteComposition
                     && p.Id == t.Pid && at.UtcTicks == t.StartedAt ? (a.UserMessage, Consumed(s, a.Turn is { } turn && turns.TryGetValue(t.Session, out var before) && turn != before)) : null,
                 Time = time, Current = adverts.Incarnation, Log = log,
             };
-            var self = new Lazy<AgentBridge.Local.PeerProcess?>(() => AgentBridge.Local.ProcessChain.Read(Environment.ProcessId).Processes.FirstOrDefault());
             opened(new MailboxReader(store, journal, queue, item => Writable() && delivery.Readable(item.Request, () => recovery(item).Current()), () => source.Snapshot()
                 .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log) { Self = () => self.Value });
             delivery.Sweep = store.StartSweep(); // the lane drains it before it closes the journal

@@ -11,9 +11,9 @@ internal sealed class SessionInputClear(Func<string, Func<string, bool>, string?
     public SessionInputClear(CopilotDoorbellComposer composer, DeliveryGate gate, Action<string> log)
         : this((session, rung, confirm) => composer.Clear(session, rung, confirm, () => true), gate, log) { }
 
-    // The host's own ring or probe for this session, the only text cleared without a confirmation.
+    // The host's own ring or probe for this session, the only text cleared without a confirmation. A compact ring (#6669) names no id.
     internal static bool Rung(string session, string text) =>
-        Doorbell.Parse(text) is { } ring && FleetSessionId.Names(ring.Session, session) || text == Doorbell.Probe(session);
+        Doorbell.Parse(text) is { } ring && (ring.Session.Length == 0 || FleetSessionId.Names(ring.Session, session)) || text == Doorbell.Probe(session);
 
     public Task<ClearInputResult> ClearAsync(ClearInputRequest request) => Task.Run(() =>
     {
