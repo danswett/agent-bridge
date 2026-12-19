@@ -287,12 +287,97 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => { launch.FleetName = " SG Headless 1 "; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("SG Headless 1", Assert.Single(Sent()).GetProperty("fleetName").GetString());
-        await Wait.UntilAsync(() => launch.FleetName == "", "the name cleared, so a second launch is not refused as a duplicate");
-        ui.Post(() => { launch.Prompt = "again"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge", "the name it went with replaced by a fresh suggestion");
+        ui.Post(() => { launch.FleetName = ""; launch.Prompt = "again"; launch.Launch(); });
         await Wait.UntilAsync(() => Sent().Count() == 2, "second launch");
         Assert.False(Sent().Last().TryGetProperty("fleetName", out _));
         ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
         Assert.False(TestUi.Read(() => launch.ShowFleetName));
+    }
+
+    // ui.md 6.15 rule 5 (#7713): a suggestion from the agent and workspace, past a name a listed session holds, which no redraw
+    // replaces once edited or cleared; a taken name is said under the box and stops the press.
+    [Fact]
+    public async Task The_fleet_name_is_suggested_past_a_listed_name_and_an_edit_or_clear_outlives_a_redraw()
+    {
+        Assert.Equal("Copilot bridge", launch.FleetName);
+        Assert.False(launch.HasDraft);
+        await host.SendAsync(Events.SessionUpsert, Make.Session("named-1") with { Title = "Copilot bridge" });
+        await Wait.UntilAsync(() => main.AllCards.Any(c => c.Id == "named-1"), "the named session listed");
+        await launch.RefreshAsync();
+        Assert.Equal("Copilot bridge 2", TestUi.Read(() => launch.FleetName));
+
+        // A title may be the conversation's own, not a name the session holds: the host decides that one.
+        ui.Post(() => launch.FleetName = "Copilot bridge");
+        Assert.Equal("", TestUi.Read(() => launch.FleetNameError));
+
+        // A name the Fleet roster publishes for a live session is said under the box once read, and freed once read gone.
+        var told = 0;
+        launch.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(LaunchViewModel.FleetNameError)) { Interlocked.Increment(ref told); } };
+        object[] rows = [new { machine = "host-id", node = "agent_bridge_0000000000000001", state = "idle", name = "Copilot bridge" }];
+        host.On("fleet.list", _ => new { machines = new object[] { new { machine = "host-id", state = "online", machineName = "Test PC", complete = true } }, sessions = rows });
+        await main.ReadRosterAsync();
+        await Wait.UntilAsync(() => Volatile.Read(ref told) == 1, "the error told");
+        Assert.Equal("A live session is already named Copilot bridge.", TestUi.Read(() => launch.FleetNameError));
+        rows = [];
+        await main.ReadRosterAsync();
+        await Wait.UntilAsync(() => Volatile.Read(ref told) == 2, "the error told again");
+        Assert.Equal("", TestUi.Read(() => launch.FleetNameError));
+        rows = [new { machine = "host-id", node = "agent_bridge_0000000000000001", state = "idle", name = "Copilot bridge" }];
+        await main.ReadRosterAsync();
+        await Wait.UntilAsync(() => Volatile.Read(ref told) == 3, "the error told once more");
+
+        ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
+        Assert.Equal("Not launched: a live session is already named Copilot bridge.", TestUi.Read(() => launch.Problem));
+        Assert.Empty(Sent());
+
+        ui.Post(() => launch.FleetName = "");
+        await launch.RefreshAsync();
+        ui.Post(() => launch.Agent = Pick(launch.Agents, "codex"));
+        Assert.Equal("", TestUi.Read(() => launch.FleetName));
+        ui.Post(() => launch.FleetName = "Mine");
+        await launch.RefreshAsync();
+        Assert.Equal("Mine", TestUi.Read(() => launch.FleetName));
+        Assert.True(launch.HasDraft);
+    }
+
+    // #7969: a redraw that hides the box takes back what was said under it, edited or not.
+    [Fact]
+    public async Task A_redraw_that_hides_the_fleet_name_box_takes_back_its_error()
+    {
+        host.On("fleet.list", _ => new { machines = new object[] { new { machine = "host-id", state = "online", machineName = "Test PC", complete = true } },
+            sessions = new object[] { new { machine = "host-id", node = "agent_bridge_0000000000000001", state = "idle", name = "Taken" } } });
+        await main.ReadRosterAsync();
+        ui.Post(() => launch.FleetName = "Taken");
+        Assert.Equal("A live session is already named Taken.", TestUi.Read(() => launch.FleetNameError));
+        var told = 0;
+        launch.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(LaunchViewModel.FleetNameError)) { Interlocked.Increment(ref told); } };
+        ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
+        await Wait.UntilAsync(() => Volatile.Read(ref told) > 0, "the error taken back");
+        Assert.Equal("", TestUi.Read(() => launch.FleetNameError));
+    }
+
+    // A machine with named launches off refuses any fleet name: none is suggested there, and one typed still goes for the host to answer.
+    [Fact]
+    public async Task No_fleet_name_is_suggested_where_named_launches_are_off_and_a_typed_one_is_kept()
+    {
+        Assert.Equal("Copilot bridge", launch.FleetName);
+        host.Status = FakeHost.StatusOf() with { Settings = new HostSettingsView(true, FleetLaunchRule: "off") };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => connection.Status?.Settings.FleetLaunchRule == "off", "the rule taken in");
+        // #7969: the status itself takes the suggestion back, with no relisting, and gives it again once the rule is back on.
+        await Wait.UntilAsync(() => launch.FleetName == "", "the suggestion taken back");
+        host.Status = FakeHost.StatusOf();
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => launch.FleetName == "Copilot bridge", "the suggestion back");
+        host.Status = FakeHost.StatusOf() with { Settings = new HostSettingsView(true, FleetLaunchRule: "off") };
+        await host.SendAsync(HostOps.StatusEvent, host.Status);
+        await Wait.UntilAsync(() => launch.FleetName == "", "the suggestion taken back again");
+        await launch.RefreshAsync();
+        Assert.Equal("", TestUi.Read(() => launch.FleetName));
+        ui.Post(() => launch.FleetName = "Mine");
+        await launch.RefreshAsync();
+        Assert.Equal("Mine", TestUi.Read(() => launch.FleetName));
     }
 
     // ui.md 6.15 rule 1 (#7719): More options is closed the first time; while closed, what in it differs from the machine's defaults
@@ -1045,7 +1130,7 @@ public sealed class LaunchTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("", launch.Prompt);
-        Assert.Equal("", launch.FleetName);
+        Assert.NotEqual("SG Late", launch.FleetName);
         // A card asked to open before it arrived opens as it arrives: once it is here, it would have.
         await Wait.UntilAsync(() => main.AllCards.Any(c => c.Id == "new-1"), "its card");
         Assert.Empty(opened);
@@ -1329,6 +1414,35 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.StartsWith("here-2 is no longer offered on ", launch.WorkspaceNote);
         await AwayAndBack();
         Assert.StartsWith("here-2 is no longer offered on ", launch.WorkspaceNote);
+    }
+
+    // #7969: the last account's roster names nothing for the next: its names go with the switch, and a read still on its way is dropped.
+    [Fact]
+    public async Task Fleet_names_from_the_last_account_go_with_it_and_a_read_still_on_its_way_is_dropped()
+    {
+        var gate = new TaskCompletionSource();
+        var held = false;
+        localHost.OnAsync("fleet.list", async _ =>
+        {
+            if (held) { await FakeHost.Until(gate.Task); }
+            return (object)new { machines = new object[] { new { machine = "host-id", state = "online", machineName = "Test PC", complete = true } },
+                sessions = new object[] { new { machine = "host-id", node = "agent_bridge_0000000000000001", state = "idle", name = "Taken" } } };
+        });
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.ShowForm, "the form");
+        await main.ReadRosterAsync();
+        ui.Post(() => launch.FleetName = "Taken");
+        await Wait.UntilAsync(() => launch.FleetNameError == "A live session is already named Taken.", "the name said taken");
+
+        held = true;
+        var reading = main.ReadRosterAsync();
+        await Wait.UntilAsync(() => localHost.Sent("fleet.list").Count == 2, "a second read on its way");
+        link.Switch();
+        await Wait.UntilAsync(() => launch.FleetNameError == "", "the last account's names gone");
+        gate.SetResult();
+        await reading;
+        Assert.Empty(main.RosterNames);
+        Assert.Equal("", launch.FleetNameError);
     }
 
     [Fact]
