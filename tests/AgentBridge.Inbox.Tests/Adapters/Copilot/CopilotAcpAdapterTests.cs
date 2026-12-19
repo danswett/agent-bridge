@@ -520,7 +520,7 @@ public sealed class CopilotAcpAdapterTests
     }
 
     // No form is ever left unanswered: one the host could not name or show is cancelled, a mode not offered is invalid, and one its turn
-    // outlived is cancelled when the turn ends.
+    // outlived is cancelled when the turn ends. Each one never asked is reported refused with why (L2), so a person can see a form went.
     [Theory]
     [InlineData("no-tool-call", ""","mode":"form","message":"Tea?","requestedSchema":{"type":"object","properties":{"drink":{"type":"string"}}}""")]
     [InlineData("no-fields", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{}}""")]
@@ -543,6 +543,27 @@ public sealed class CopilotAcpAdapterTests
         if (how == "url") { Assert.Equal(-32602, response.GetProperty("error").GetProperty("code").GetInt32()); }
         else { Assert.Equal("cancel", response.GetProperty("result").GetProperty("action").GetString()); }
         Assert.Empty((await adapter.NegotiateAsync(default)).Snapshot.OpenQuestions);
+        if (how == "turn-end") { return; } // an asked form its turn outlived is closed (question-closed), not refused
+        var refused = await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind.StartsWith("question-refused:", StringComparison.Ordinal))
+            .AsTask().WaitAsync(HangGuard);
+        var reason = how switch { "no-fields" or "no-message" => "unreadable", "url" => "mode", "request-scoped" => "no-session", _ => how };
+        Assert.Equal("question-refused:" + reason, refused.Kind);
+        Assert.Equal(how is "no-fields" or "no-message" ? CopilotAcpAdapter.FormQuestionId("sess_1", "toolu_9") : null, refused.QuestionId);
+        Assert.Equal("acp-turn-1", refused.TurnId);
+    }
+
+    // A form refused (never opened) holds no pause on the silent bound: the turn's silence still counts (MESSAGING on #8461).
+    [Fact]
+    public async Task A_refused_form_leaves_the_silent_bound_counting()
+    {
+        await Silenced(forms: true);
+        AskForm("9", ""","mode":"form","toolCallId":"toolu_9","message":"Tea?","requestedSchema":{"type":"object","properties":{}}""");
+        Assert.Equal("cancel", (await agent.Next()).GetProperty("result").GetProperty("action").GetString());
+        await Quiet(CopilotAcpAdapter.SilentAfter - TimeSpan.FromSeconds(1));
+        Assert.Null(Silent());
+        await Check(TimeSpan.FromSeconds(1));
+        Assert.Equal("turn-silent", Silent());
+        Assert.Equal<string>(["negotiated", "turn-start", "ingested", "question-refused:unreadable", "fault:turn-silent"], await Events(5));
     }
 
     // A duplicate of the open request keeps it; another request for the same tool call, open or answered, is one the host could not tell
@@ -837,9 +858,9 @@ public sealed class CopilotAcpAdapterTests
 
     // #8353 part 2, the silent bound: a turn with no runtime activity for SilentAfter, or SilentHeld with prompts held behind it, faults
     // turn-silent, logged and carried in the keeper's turn report; nothing is ended or sent. Its next activity clears it (turn-heard).
-    async Task<JsonElement> Silenced()
+    async Task<JsonElement> Silenced(bool forms = false)
     {
-        Clocked();
+        Clocked(forms);
         await Ready();
         await adapter.SendAsync(Env("first"), default);
         var prompt = await Prompted("first");

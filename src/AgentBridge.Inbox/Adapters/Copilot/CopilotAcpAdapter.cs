@@ -729,6 +729,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             _ = acp.RespondErrorAsync(id, forms ? -32602 : -32601, forms ? "acp:elicitation-mode-unsupported" : "acp:elicitation-not-offered", default)
                 .ContinueWith(_ => { }, TaskScheduler.Default);
+            lock (gate) { if (!lost) { Emit("question-refused:" + (forms ? "mode" : "forms-off"), null, null, turnId: Live); } }
             return;
         }
         var (message, toolCall) = (Text(p, "message"), Text(p, "toolCallId"));
@@ -746,11 +747,17 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             // A duplicate of the open request keeps it. Another request for the same tool call (or one for an answered or closed one) cannot
             // be told apart from it by the host, so it is cancelled, as is a request-scoped form or one for another session.
             if (questions.TryGetValue(qid, out var open) && open.NativeId.GetRawText() == id.GetRawText()) { return; }
-            if (session != sessionId || questions.ContainsKey(qid) || retired.ContainsKey(qid) || cancelling is not null && cancelling == current?.Id
-                || questions.Count >= capacity || retired.Count >= capacity
-                || turn is null || toolCall is null || string.IsNullOrWhiteSpace(message) || schema.Length == 0)
+            // Refused forms are never opened, so they hold no pause on the silent bound. The reason names no form content (L design).
+            var refused = session is null ? "no-session" : session != sessionId ? "other-session"
+                : questions.ContainsKey(qid) || retired.ContainsKey(qid) ? "duplicate"
+                : cancelling is not null && cancelling == current?.Id ? "cancelling"
+                : questions.Count >= capacity || retired.Count >= capacity ? "capacity"
+                : turn is null ? "no-turn" : toolCall is null ? "no-tool-call"
+                : string.IsNullOrWhiteSpace(message) || schema.Length == 0 ? "unreadable" : null;
+            if (refused is not null || turn is null || toolCall is null || message is null)
             {
                 _ = Close(id, form: true).ContinueWith(_ => { }, TaskScheduler.Default);
+                Emit("question-refused:" + refused, null, null, qid == Guid.Empty ? null : qid, turnId: turn);
                 return;
             }
             questions[qid] = new(id, toolCall, turn, new(qid, message, "form", [], schema));
