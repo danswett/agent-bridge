@@ -93,6 +93,18 @@ internal static class UpdateLabVerdict
                 if (samples[k].Utc > from && samples[k - 1].Utc < to && samples[k].T - samples[k - 1].T > stallMs) return false;
             return true;
         }
+        // How long into a gap the probe watched it without a stall, from the reading it is counted from.
+        long WatchedFrom(UpdateLabGap gap)
+        {
+            var end = gap.StartMs;
+            for (var k = 1; k < samples.Count && samples[k].T <= gap.EndMs; k++)
+            {
+                if (samples[k].T <= gap.StartMs) continue;
+                if (samples[k].T - samples[k - 1].T > stallMs) break;
+                end = samples[k].T;
+            }
+            return end - gap.StartMs;
+        }
         List<string> failed = [], kinds = [];
         // #8454 P2b: one reading is not a baseline.
         if (samples.Count(s => s.Utc <= run.Updates[0].OfferedUtc) < 2) invalid.Add("the outside probe had fewer than two readings by the first offer");
@@ -121,12 +133,16 @@ internal static class UpdateLabVerdict
             // #8454 P2b: a pass needs readings up to the moment the update landed, not only before it.
             else if (samples[^1].Utc < update.ReachedUtc!.Value)
                 invalid.Add($"{update.Name}: the outside probe has no reading from when it reached {update.Target} or later");
-            // Only a gap the probe watched from end to end proves its length.
-            UpdateLabGap[] proven = [.. mine.Where(g => !g.Open && Watched(g.StartUtc, g.EndUtc))];
-            var provenAway = UpdateLabIntervals.LongestMs(proven.Where(g => g.Kind == UpdateLabIntervals.HostAway));
-            var provenGone = UpdateLabIntervals.LongestMs(proven.Where(g => g.Kind == UpdateLabIntervals.WindowGone));
-            if (offer.Timed && provenAway > limitMs) Failed("host-away", $"the host was away {provenAway} ms (limit {limitMs} ms)");
-            if (offer.Timed && offer.Window && provenGone > limitMs) Failed("window-gone", $"the app window was gone {provenGone} ms (limit {limitMs} ms)");
+            // Only what the probe watched proves a length: a closed gap watched end to end, its whole length;
+            // any other, as a floor, the stretch it watched without a stall from where the gap began (#8522).
+            // So a proven outage stays a fail whatever the lab does after it (stalls, ends, or the probe dies).
+            (long Ms, bool Floor) Proven(string kind) => mine.Where(g => g.Kind == kind)
+                .Select(g => !g.Open && Watched(g.StartUtc, g.EndUtc) ? (g.LengthMs, false) : (WatchedFrom(g), true))
+                .OrderByDescending(p => p.Item1).ThenBy(p => p.Item2).FirstOrDefault();
+            var (provenAway, awayFloor) = Proven(UpdateLabIntervals.HostAway);
+            var (provenGone, goneFloor) = Proven(UpdateLabIntervals.WindowGone);
+            if (offer.Timed && provenAway > limitMs) Failed("host-away", $"the host was away {(awayFloor ? "at least " : "")}{provenAway} ms (limit {limitMs} ms)");
+            if (offer.Timed && offer.Window && provenGone > limitMs) Failed("window-gone", $"the app window was gone {(goneFloor ? "at least " : "")}{provenGone} ms (limit {limitMs} ms)");
             // Still away at the end is never right, timed or not, but only a lab that did not fail can say so;
             // a window that is not there by the case's own staging is not judged.
             string[] open = [.. mine.Where(g => g.Open && (offer.Window || g.Kind != UpdateLabIntervals.WindowGone)).Select(g => g.Kind)];

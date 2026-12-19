@@ -163,6 +163,24 @@ public sealed class UpdateLabVerdictTests
         Assert.Equal(["n: never reached 0.1.2 within 1200 s (last read: app 0.1.2, host 0.1.2)", "after: harness not checked: lab fault (probe-exited)"], result.Reasons);
     }
 
+    // #8522: an outage the probe watched past the limit, still open, is proven however the lab ends after it.
+    [Fact]
+    public void An_open_outage_watched_past_the_limit_fails_even_when_the_probe_then_dies_or_stalls()
+    {
+        var died = Run(Update("n", "0.1.2", 150, 200)) with { After = [new("harness", "invalid", "probe-exited"), new("uninstall", "pass")] };
+        var result = UpdateLabVerdict.Judge(died, Readings("..hhhhhh"), limitMs: 300);
+        Assert.Equal(UpdateLabVerdict.Fail, result.Verdict);
+        Assert.Equal(["n: the host was away at least 600 ms (limit 300 ms)", "after: harness not checked: lab fault (probe-exited)"], result.Reasons);
+
+        UpdateLabSample[] stalled = [.. Readings("..hhhhhh"), new(3200, Start.AddMilliseconds(3200), false, false, true)];
+        var stall = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 150, 200)), stalled, limitMs: 300);
+        Assert.Equal(UpdateLabVerdict.Fail, stall.Verdict);
+        Assert.Equal(["n: the host was away at least 600 ms (limit 300 ms)", "the outside probe went 2500 ms without a reading (at most 2000 ms)"], stall.Reasons);
+
+        // Watched only up to the limit, it proves nothing yet: the lab fault leaves it unjudged.
+        Assert.Equal(UpdateLabVerdict.Invalid, UpdateLabVerdict.Judge(died, Readings("..hhh"), limitMs: 300).Verdict);
+    }
+
     // #8454 P2a: the lab's own machinery failing after the first offer (its relay, the harness) is not the candidate's failure.
     [Fact]
     public void A_lab_fault_after_the_first_offer_is_invalid_and_not_a_fail()
