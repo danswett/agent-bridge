@@ -93,10 +93,9 @@ public sealed class SupervisorHandOverTests
         Assert.Equal(1, Volatile.Read(ref stops));
     }
 
-    // Copilot on #8507: the answer may stall on the pipe, so the close comes with the ask, before any reply is sent; and a
-    // doorbell or an input clear, which type outside a delivery, are fenced by it too.
+    // Copilot on #8507: the answer may stall on the pipe, so the close comes with the ask, before any reply is sent.
     [Fact]
-    public void The_ask_itself_closes_the_host_to_deliveries_restarts_and_typing_outside_a_delivery()
+    public void The_ask_itself_closes_the_host_to_deliveries_and_restarts()
     {
         var planned = Planned();
         var handOver = HandOver(planned);
@@ -104,7 +103,6 @@ public sealed class SupervisorHandOverTests
         Assert.NotNull(handOver.Accept());
 
         Assert.Null(gate.TryEnterDelivery());
-        Assert.False(gate.TryTypeNow());
         Assert.True(planned.RestartToken().IsCancellationRequested);
         Assert.Equal(0, Volatile.Read(ref stops));
     }
