@@ -78,16 +78,20 @@ public static class KeptVerification
         }
     }
 
-    // Whether this one file of the folder (its name relative to the folder) is, byte for byte, the file that was verified.
-    public static bool Matches(string root, VersionRef version, string name, out string? why)
+    // Whether the open file, which is this one file of the folder (its name relative to the folder, as the file system
+    // spells it), is byte for byte the file that was verified. The bytes hashed are the open file's own, never a file
+    // found again by the listed name: in a folder that tells case apart (Linux; NTFS per-folder case sensitivity) a
+    // planted agentbridge.exe beside a verified AgentBridge.exe is another file, and its own bytes are what decide.
+    public static bool Matches(string root, VersionRef version, string name, FileStream file, out string? why)
     {
         try
         {
             if (Read(root, version, out why) is not { } files) { return false; }
             name = name.Replace('\\', '/');
-            if (files.FirstOrDefault(f => f.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) is not { } kept)
+            if ((files.FirstOrDefault(f => f.Name.Equals(name, StringComparison.Ordinal))
+                ?? files.FirstOrDefault(f => f.Name.Equals(name, StringComparison.OrdinalIgnoreCase))) is not { } kept)
             { why = $"{name} is not a file of the verified folder"; return false; }
-            using var file = new FileStream(Path.Combine(root, version.Folder, kept.Name), FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            file.Position = 0;
             if (file.Length != kept.Length || !Convert.ToHexString(SHA256.HashData(file)).Equals(kept.Sha256, StringComparison.OrdinalIgnoreCase))
             { why = $"{name} is not the file that was verified"; return false; }
             return true;
