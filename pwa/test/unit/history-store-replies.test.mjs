@@ -6,7 +6,7 @@ import { DemoHost } from '../../js/demo.js';
 import { HostClient } from '../../js/host-client.js';
 import { HistoryStore } from '../../js/history-store.js';
 import { readSession } from '../../js/protocol.js';
-import { currentReply, shownParts } from '../../js/ui/history-view.js';
+import { currentReplies, currentReply, shownParts } from '../../js/ui/history-view.js';
 import { HISTORY, readHistoryResult } from '../../js/history.js';
 
 const ID = 's1';
@@ -111,6 +111,24 @@ test('a stored page replaces the id-less live parts without duplicating them', a
   })) }];
   await store.open('h', ID);
   assert.deepEqual(replyTexts(store), ['First reply.', 'Second reply.']);
+});
+
+// #4581: replies in one turn (a notice the agent woke to is no prompt) stay apart in the live card, each with its time.
+test('the live card keeps each reply of its turn apart with the time it was sent', async () => {
+  const page = [{ id: turn(6), at: '2026-11-21T22:00:00Z', prompt: { text: 'Question' }, parts: [
+    { id: 'a', kind: 'response', text: 'The watcher is running again.', at: '2026-11-21T22:00:01Z' },
+    { id: 'b', kind: 'response', text: 'Here is where things stand.', at: '2026-11-21T22:05:00Z' },
+  ] }];
+  const store = new HistoryStore({ current: () => ({ client: { capabilities: [HISTORY.capability], history: async () => readHistoryResult({ turns: page }) } }) });
+  await store.open('h', ID);
+  const live = saySession('c', 'Still streaming');
+  store.live('h', live);
+  assert.deepEqual(currentReplies(store.get('h', ID), live), [
+    { text: 'The watcher is running again.', at: '2026-11-21T22:00:01Z' },
+    { text: 'Here is where things stand.', at: '2026-11-21T22:05:00Z' },
+    { text: 'Still streaming', at: null },
+  ]);
+  assert.equal(currentReply(store.get('h', ID), live), 'The watcher is running again.\n\nHere is where things stand.\n\nStill streaming');
 });
 test('an old hosts missing reply identity keeps the legacy single streaming slot', async (t) => {
   const { store } = await setup(t);
