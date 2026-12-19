@@ -2405,7 +2405,8 @@ machine, online ones first, then the account's offline machines (#213):
     4. **Can run.** Collapsed line "2 agents · 6 models". Open: each agent with its models, efforts and
        contexts exactly as the host lists them. Not reported: the section is hidden.
     5. **Running.** Collapsed line with counts by state, "3 working · 5 idle · 1 needs you", zero
-       counts left out. Open: one session row per session (the §5.1 row: title, state; line 2 "model ·
+       counts left out. Needs you counts only a wait on a person, as the list's Needs you does; an
+       errored session counts as "error" in Danger text. Open: one session row per session (the §5.1 row: title, state; line 2 "model ·
        effort · context"), the first five, then "Show all N" in place. Not reported: the count from
        line 2 only. "Needs you" rows open the session as in the lane (§6.1).
        The PWA (#7658) draws these rows and counts from each machine's live roster record
