@@ -110,6 +110,8 @@ public sealed class CopilotResumableFolders(string copilotHome, Func<int, bool>?
         try
         {
             if (!Directory.Exists(from) || Directory.Exists(to)) { return false; }
+            // A home holding only the archive (session-state renamed away) has no live parent to move into (#8652).
+            Directory.CreateDirectory(root);
             Directory.Move(from, to);
             return true;
         }
