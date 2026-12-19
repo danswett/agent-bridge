@@ -240,7 +240,9 @@ public static class AccountsCommands
             bool? uses;
             // Only a config.json the folder plainly lacks is no use. Any failure, not only a JsonException (a duplicate name is an
             // ArgumentException, thrown when its object is first read), or a shape serve does not read, leaves its use unknown.
-            try { uses = !Directory.EnumerateFileSystemEntries(other, HostSettings.FileName).Any() ? false : File.Exists(config) ? Uses(ConfigCommands.Read(config)["launch"], name, same) : null; }
+            // A link (symlink or other reparse point) is not the plain file serve reads, so its use is unknown too.
+            try { uses = !Directory.EnumerateFileSystemEntries(other, HostSettings.FileName).Any() ? false
+                    : File.Exists(config) && !File.GetAttributes(config).HasFlag(FileAttributes.ReparsePoint) ? Uses(ConfigCommands.Read(config)["launch"], name, same) : null; }
             catch (Exception e) when (e is not OperationCanceledException) { uses = null; }
             if (uses is null) { found.Add($"'{profile}' (its config.json could not be read)"); }
             else if (uses == true) { found.Add($"'{profile}'"); }
@@ -257,6 +259,8 @@ public static class AccountsCommands
             return text is not null;
         }
         if (node is null) { return false; }
+        // A section serve does not read (it turns launching off) is unknown, whichever names it carries (Q2: fail closed).
+        using (var section = System.Text.Json.JsonDocument.Parse(node.ToJsonString())) { if (LaunchConfig.SectionUnread(LaunchConfig.Read(section.RootElement).Problems)) { return null; } }
         if (node is not JsonObject launch || launch["tokens"] is not (null or JsonArray) || launch["agents"] is not (null or JsonObject)) { return null; }
         var uses = false;
         foreach (var token in launch["tokens"] as JsonArray ?? [])
