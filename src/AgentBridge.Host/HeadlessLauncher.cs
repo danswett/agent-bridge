@@ -536,20 +536,25 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (UpdateTurns.Take(root, log) is not { Count: > 0 } turns) { return; }
         var until = clock() + CameBackWithin;
         // Review of #8396: a connection for the launch was taken for the turn going on, though a keeper ended and resumed for the update
-        // registers under the same launch. The turn went on only in the very process that held it; a suspended or newly registered row
+        // registers under the same launch. The turn went on only in the very process that held it; a newly registered row
         // is a resumed session, whose turn did not carry over. Gone: ended with the host (a keeper the host's job held) or by the update.
-        KeeperFate Fate(UpdateTurn t) => Existing()?.Launch(t.Request) is not { } row ? KeeperFate.Gone : row.Suspended ? KeeperFate.Resumed
-            : !Channels.Connected().Contains(t.Request) ? KeeperFate.Gone : row.Keeper == t.Keeper ? KeeperFate.Same : KeeperFate.Resumed;
+        // Review of #8396 (Q2): a row still suspended was said resumed, though no keeper had loaded its session; it is waited for, and
+        // said not yet resumed at the deadline. Resumed: a new keeper registered and connected; Failed: its resume could not load it.
+        KeeperFate Fate(UpdateTurn t) => Existing()?.Launch(t.Request) is not { } row ? KeeperFate.Gone : row.ResumeFailed ? KeeperFate.Failed
+            : row.Suspended ? KeeperFate.Resuming : !Channels.Connected().Contains(t.Request) ? KeeperFate.Gone
+            : row.Keeper == t.Keeper ? KeeperFate.Same : KeeperFate.Resumed;
         // A capture showed the notice over-claiming: "the turn went on" was said from the reconnect alone, though a keeper that comes back
         // may hold a turn that never ends (the adapter closes a turn only on the prompt's response). Only what its keeper reports over the
         // new connection is said: that turn still open, no longer open, or nothing reported yet. Its report is waited for like its return.
-        bool Unsaid(UpdateTurn t) => Fate(t) == KeeperFate.Gone || (Fate(t) == KeeperFate.Same && t.Turn is not null && !Channels.Heard(t.Request));
+        bool Unsaid(UpdateTurn t) => Fate(t) is KeeperFate.Gone or KeeperFate.Resuming || (Fate(t) == KeeperFate.Same && t.Turn is not null && !Channels.Heard(t.Request));
         while (turns.Any(Unsaid) && clock() < until) { await Task.Delay(KeeperCheck, ct); }
-        var said = turns.Select(t => (t, Fate(t))).Where(t => t.t.Turn is not null || t.Item2 == KeeperFate.Gone).Select(t => (t.t, t.Item2, t.Item2 switch
+        var said = turns.Select(t => (t, Fate(t))).Where(t => t.t.Turn is not null || t.Item2 is KeeperFate.Gone or KeeperFate.Failed).Select(t => (t.t, t.Item2, t.Item2 switch
         {
             KeeperFate.Same => "its keeper is connected again; " + (!Channels.Heard(t.t.Request) ? "it has not yet reported whether the turn that was running is still open"
                 : Channels.TurnOf(t.t.Session, clock())?.Turn.Turn == t.t.Turn ? "the turn that was running is still open" : "the turn that was running has since ended"),
             KeeperFate.Resumed => "the session was resumed under a new keeper; the turn that was running did not carry over, and its outcome is unknown",
+            KeeperFate.Resuming => "its session has not been resumed yet; the turn that was running did not carry over, and its outcome is unknown",
+            KeeperFate.Failed => "its session could not be resumed" + (t.t.Turn is null ? "" : "; the turn's outcome is unknown"),
             _ => $"its keeper has not connected again in {CameBackWithin.TotalSeconds:0} s (it ended with the host or by the update); the session is not running"
                 + (t.t.Turn is null ? "" : ", the turn's outcome is unknown") + "; resume it from Launch",
         })).ToList();
@@ -630,7 +635,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 public sealed record KeeperSuspension(IReadOnlyList<KeeperProcess> Ended, bool Complete);
 
 // What became of a keeper across an update's restart: the same process connected again, another one resumed the session, or none.
-public enum KeeperFate { Same, Resumed, Gone }
+public enum KeeperFate { Same, Resumed, Gone, Resuming, Failed }
 
 // Where a keeper's program is: in a folder an update replaces, elsewhere (the runtime copy), or not readable.
 public static class KeeperImage

@@ -107,12 +107,16 @@ public sealed partial class HeadlessLauncherTests
         var (idleGone, idleBack) = (await Connected(before, null), await Connected(before, null));
         // A capture showed "the turn went on" said from the reconnect alone. Of a keeper that is back, only what it then reports is said:
         // `back` reports its turn still open, `ended` reports none, `quiet` reports nothing before the notice.
-        var (ended, quiet) = (await Connected(before, "t2"), await Connected(before, "t4"));
+        var (ended, quiet, failed) = (await Connected(before, "t2"), await Connected(before, "t4"), await Connected(before, "t6"));
         Assert.NotNull(await before.SuspendForUpdateAsync());
         var started = spawned.Count;
         // `other` is recorded as another process than the one that registers below; `paused` was suspended for the update.
         UpdateTurns.Write(root, [.. UpdateTurns.Take(root, _ => { })!.Select(t => t.Request == other.Key ? t with { Keeper = "1:1" } : t)], _ => { });
         Assert.Equal(paused.Key, Assert.Single(Store()!.SuspendAll([(paused.Key, Store()!.Launch(paused.Key)!.Keeper!)], overTurns: true).Suspended));
+        // Review of #8396 (Q2): a suspended row was said resumed with no keeper loading it; it is said not yet resumed, and a failed resume failed.
+        Assert.Single(Store()!.SuspendAll([(failed.Key, Store()!.Launch(failed.Key)!.Keeper!)], overTurns: true).Suspended);
+        var fresh = Guid.NewGuid();
+        Assert.True(Store()!.Resume(failed.Key, fresh) && Store()!.FailResume(failed.Key, fresh));
 
         var lines = new List<string>();
         var said = new List<(UpdateTurn Turn, KeeperFate Fate, string What)>();
@@ -134,7 +138,9 @@ public sealed partial class HeadlessLauncherTests
         await after.ReportUpdateTurnsAsync(CancellationToken.None);
 
         Assert.Equal(new[] { (back.Session, KeeperFate.Same), (ended.Session, KeeperFate.Same), (quiet.Session, KeeperFate.Same), (gone.Session, KeeperFate.Gone), (other.Session, KeeperFate.Resumed),
-            (paused.Session, KeeperFate.Resumed), (idleGone.Session, KeeperFate.Gone) }.Order(), said.Select(t => (t.Turn.Session, t.Fate)).Order());
+            (paused.Session, KeeperFate.Resuming), (failed.Session, KeeperFate.Failed), (idleGone.Session, KeeperFate.Gone) }.Order(), said.Select(t => (t.Turn.Session, t.Fate)).Order());
+        Assert.Contains(lines, l => l.Contains($"session {paused.Session[..8]} had turn t5 running", StringComparison.Ordinal) && l.EndsWith("its session has not been resumed yet; the turn that was running did not carry over, and its outcome is unknown", StringComparison.Ordinal));
+        Assert.Contains(lines, l => l.Contains($"session {failed.Session[..8]} had turn t6 running", StringComparison.Ordinal) && l.EndsWith("its session could not be resumed; the turn's outcome is unknown", StringComparison.Ordinal));
         string Line(string session, string turn) => Assert.Single(lines, l => l.StartsWith($"[keeper-update-turn] session {session[..8]} had turn {turn} running when the host restarted for the update: ", StringComparison.Ordinal));
         Assert.EndsWith(": its keeper is connected again; the turn that was running is still open", Line(back.Session, "t7"), StringComparison.Ordinal);
         Assert.EndsWith(": its keeper is connected again; the turn that was running has since ended", Line(ended.Session, "t2"), StringComparison.Ordinal);

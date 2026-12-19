@@ -1571,6 +1571,30 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.False(applied);
     }
 
+    // Review of #8396 (Q2): a wait that ran out in an attempt that then failed let the next attempt skip its own, so it installed at once.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_keeper_wait_that_ran_out_in_a_failed_attempt_is_made_again_by_the_next()
+    {
+        await StartAsync();
+        var (arrives, looks) = (true, 0);
+        var updating = Manager(packageNow: () => Volatile.Read(ref arrives) && looks > 0 ? [7070] : [], keepers: () =>
+        {
+            Interlocked.Increment(ref looks);
+            held.Advance(TimeSpan.FromSeconds(31));
+            return [9090];
+        });
+        processes.OnStart = () => host.Start();
+        await Assert.ThrowsAsync<HostBusyException>(() => updating.StopAndApplyAsync(() => { }, () => { }));
+        (arrives, looks) = (false, 0);
+        var applied = false;
+
+        await updating.StopAndApplyAsync(() => { }, () => applied = true).WaitAsync(FakeHost.Patience);
+
+        Assert.True(applied);
+        Assert.Equal(1, looks);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task An_update_stops_nothing_when_a_host_of_the_package_cannot_be_reached()

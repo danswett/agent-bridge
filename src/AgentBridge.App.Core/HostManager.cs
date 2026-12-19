@@ -876,7 +876,8 @@ public sealed partial class HostManager
     // the install waits for them to exit. Owner, Dec 18: nothing refuses an update for a session, so one still running past the wait no
     // longer refuses the install (it did, every time, while such a keeper stayed): the install goes ahead and ends it. Its session is
     // resumed by the host that starts after the update when that host suspended it, and is otherwise resumed from Launch; that host says
-    // which. True when one was waited for (the files and hosts are then looked at again); once the wait has run out, it is not made again.
+    // which. True when one was waited for (the files and hosts are then looked at again); once the wait has run out, it is not made again
+    // in that attempt (the next attempt makes its own: the flag is cleared when an attempt ends, however it ends).
     bool keeperWaitOver;
     async Task<bool> KeepersEndedAsync(CancellationToken ct)
     {
@@ -1029,7 +1030,7 @@ public sealed partial class HostManager
             }
             throw;
         }
-        finally { lock (updating) { installing = false; } }
+        finally { lock (updating) { installing = false; keeperWaitOver = false; } }
     }
 
     async Task ObserveUpdateRestartAsync(Task restart)
