@@ -12,12 +12,15 @@ internal static class UpdateLabVerdictCommand
 {
     internal const string Usage = """
           update-lab-verdict --run FILE --samples FILE --mode record|gate --out FILE [--limit-ms 5000] [--summary FILE] [--attempt 1|2] [--case NAME]
+                             [--baseline-readings 20] [--settle-ms 30000]
               The update lab's verdict: pass, fail or invalid, from the harness's run record and the
               outside probe's readings, written to --out and appended to --summary. Exits 1 only for a fail
               under gate; an invalid run is reported as "lab not run" and never fails the job. --attempt 2 is
               the retry of an invalid run on a fresh runner: invalid again is "lab not run twice", a warning.
               --case judges the run as that case (update-lab-plan): a failure the case expects of today's
               product is a known gap, which never fails the job; any other failure is a fail.
+              A pass needs the probe to have watched the whole update: --baseline-readings before the first
+              offer, readings until --settle-ms after the last arrival, and the probe alive at the end.
         """;
 
     internal const string PlanUsage = """
@@ -37,14 +40,15 @@ internal static class UpdateLabVerdictCommand
     [QualityCommand("update-lab-verdict", Usage)]
     static int Dispatch(IReadOnlyList<string> args, TextWriter output)
     {
-        var options = UpdateLabProbe.Options("update-lab-verdict", args, ["run", "samples", "mode", "out"], ["limit-ms", "summary", "attempt", "case"]);
+        var options = UpdateLabProbe.Options("update-lab-verdict", args, ["run", "samples", "mode", "out"], ["limit-ms", "summary", "attempt", "case", "baseline-readings", "settle-ms"]);
         var mode = options["mode"];
         _ = UpdateLabVerdict.ExitCode(UpdateLabVerdict.Pass, mode);
         var limit = UpdateLabProbe.Number(options, "limit-ms", (int)UpdateLabVerdict.LimitMs);
         var attempt = options.GetValueOrDefault("attempt", "1") is "1" or "2" ? options.GetValueOrDefault("attempt", "1")[0] - '0'
             : throw new ArgumentException("--attempt must be 1 or 2.");
         var @case = options.TryGetValue("case", out var name) ? UpdateLabCases.Find(name) : null;
-        var result = Judge(options["run"], options["samples"], limit, @case, out var record);
+        var coverage = new UpdateLabCoverage(UpdateLabProbe.Number(options, "baseline-readings", 20), UpdateLabProbe.Number(options, "settle-ms", 30000));
+        var result = Judge(options["run"], options["samples"], limit, @case, coverage, out var record);
         // Judged against the target either way; a case adds where that stands against today's product.
         var standing = @case is null ? result.Verdict : UpdateLabCases.Standing(@case, result);
         var headline = UpdateLabVerdict.Headline(standing, mode, attempt);
@@ -52,7 +56,7 @@ internal static class UpdateLabVerdictCommand
         File.WriteAllText(options["out"], JsonSerializer.Serialize(new
         {
             schemaVersion = 1, verdict = result.Verdict, standing, headline, mode, attempt, final, limitMs = limit, reasons = result.Reasons,
-            kinds = result.Kinds, stalled = result.Stalled, @case = @case?.Name, today = @case?.Today, target = @case?.Target, knownGaps = @case?.KnownGaps,
+            kinds = result.Kinds, stalled = result.Stalled, beside = result.Beside, @case = @case?.Name, today = @case?.Today, target = @case?.Target, knownGaps = @case?.KnownGaps,
             samples = result.Samples, longestSpacingMs = result.LongestSpacingMs, updates = result.Updates, run = record,
         }, new JsonSerializerOptions(UpdateLabProbe.Json) { WriteIndented = true }));
         var summary = Summary(result, headline, limit, record, @case) + (final ? attempt > 1 ? "This is the retry on a fresh runner: its verdict is the final one.\n" : ""
@@ -65,7 +69,7 @@ internal static class UpdateLabVerdictCommand
         return UpdateLabVerdict.ExitCode(standing, mode);
     }
 
-    static UpdateLabResult Judge(string runFile, string samplesFile, long limit, UpdateLabCase? @case, out JsonElement? record)
+    static UpdateLabResult Judge(string runFile, string samplesFile, long limit, UpdateLabCase? @case, UpdateLabCoverage coverage, out JsonElement? record)
     {
         record = null;
         UpdateLabRun run;
@@ -84,7 +88,7 @@ internal static class UpdateLabVerdictCommand
         try
         {
             var samples = File.Exists(samplesFile) ? UpdateLabProbe.ReadSamples(File.ReadLines(samplesFile)) : [];
-            return UpdateLabVerdict.Judge(run, samples, limit, @case: @case);
+            return UpdateLabVerdict.Judge(run, samples, limit, @case: @case, coverage: coverage);
         }
         // Both messages are this tool's own (a line that is not a reading, a clock that went back): no system text.
         catch (InvalidDataException e) { return new(UpdateLabVerdict.Invalid, [e.Message], [], 0, 0); }
@@ -97,7 +101,7 @@ internal static class UpdateLabVerdictCommand
     static bool Whole(UpdateLabRun run)
     {
         static bool Phases(IReadOnlyList<UpdateLabPhase>? phases) => phases is not null && phases.All(p => p is { Name: not null, Outcome: not null, Detail: not null });
-        return Phases(run.Setup) && Phases(run.After) && run.Updates is not null
+        return Phases(run.Setup) && Phases(run.After) && Phases(run.Lab ?? []) && run.Updates is not null
             && run.Updates.All(u => u is { Name: not null, Target: not null, AppAfter: not null, HostAfter: not null, From: not null });
     }
 
@@ -130,6 +134,7 @@ internal static class UpdateLabVerdictCommand
             text.Append(CultureInfo.InvariantCulture, $"- {result.Reasons[i]}{known}\n");
         }
         if (result.Stalled is { } stalled) text.Append(CultureInfo.InvariantCulture, $"\nAlso: {stalled}. What it could not see is not judged; the failures above did not depend on it.\n");
+        foreach (var also in result.Beside) text.Append(CultureInfo.InvariantCulture, $"\nBeside the verdict, the lab's own: {also}.\n");
         if (@case is not null && UpdateLabCases.Unseen(@case, result) is { Count: > 0 } unseen)
             text.Append(CultureInfo.InvariantCulture, $"\nKnown gaps this run did not show (closed, or not reached): {string.Join(", ", unseen)}.\n");
         text.Append(CultureInfo.InvariantCulture, $"\n{result.Samples} readings by the outside probe, at most {result.LongestSpacingMs} ms apart; the limit judged is {Ms(limit)} for the host and for the window, each on its own.\n");

@@ -126,9 +126,13 @@ public sealed class UpdateLabVerdictTests
         Assert.Empty(setup.Updates);
         Assert.Equal(["setup: pack fail"], UpdateLabVerdict.Judge(new([new("pack", "fail")], [], []), []).Reasons);
         Assert.Equal(["the candidate was never offered"], UpdateLabVerdict.Judge(Run(), Readings("......")).Reasons);
-        Assert.Equal(["the outside probe recorded nothing"], UpdateLabVerdict.Judge(run, []).Reasons);
-        // A stalled probe cannot pass a run in which nothing else went wrong: it saw too little.
+        // A stalled probe, or one that read nothing, cannot pass a run in which nothing else went wrong: it saw too little.
         var arrived = Run(Update("n", "0.1.2", 200, 400));
+        var blind = UpdateLabVerdict.Judge(arrived, []);
+        Assert.Equal((UpdateLabVerdict.Invalid, "the outside probe recorded nothing"), (blind.Verdict, blind.Reasons.Single()));
+        // But a version the harness never saw arrive, in a wait that ran out, is the product's fail with or without readings.
+        var unseen = UpdateLabVerdict.Judge(run, []);
+        Assert.Equal((UpdateLabVerdict.Fail, "n:never-reached", "the outside probe recorded nothing"), (unseen.Verdict, unseen.Kinds.Single(), unseen.Beside.Single()));
         var stalled = UpdateLabVerdict.Judge(arrived, Readings("......", step: 2001));
         Assert.Equal((UpdateLabVerdict.Invalid, 2001L, null), (stalled.Verdict, stalled.LongestSpacingMs, stalled.Stalled));
         Assert.Equal(["the outside probe went 2001 ms without a reading (at most 2000 ms)"], stalled.Reasons);
@@ -163,6 +167,73 @@ public sealed class UpdateLabVerdictTests
         Assert.Equal((UpdateLabVerdict.Invalid, 2700L), (lent.Verdict, lent.Updates[0].LongestHostAwayMs));
         // With no stall nothing is said of one.
         Assert.Null(UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 200, null)), Readings("......")).Stalled);
+    }
+
+    static readonly UpdateLabPhase Alive = new(UpdateLabVerdict.ProbeAlive, "pass");
+
+    [Fact]
+    public void From_the_first_offer_on_what_is_proved_is_a_fail_whatever_the_lab_got_wrong_beside_it()
+    {
+        var never = Update("n", "0.1.2", 200, null, app: "0.1.1", host: "0.1.1");
+        // The harness broke after a wait that had run out: the product's fail stands, the lab's trouble is said beside it.
+        var proved = UpdateLabVerdict.Judge(Run(never) with { Lab = [new("harness", "fail", "command-failed"), new("stage-fill-feed", "not-run")] }, Readings("......"));
+        Assert.Equal((UpdateLabVerdict.Fail, "n:never-reached"), (proved.Verdict, proved.Kinds.Single()));
+        Assert.Equal(["lab: harness fail (command-failed)", "lab: stage-fill-feed not-run"], proved.Beside);
+        // The harness broke during the wait: that the version had not arrived yet proves nothing, and nothing else is left.
+        var cut = UpdateLabVerdict.Judge(Run(never with { Complete = false }) with { Lab = [new("harness", "fail", "command-failed")] }, Readings("...hhh"));
+        Assert.Equal(UpdateLabVerdict.Invalid, cut.Verdict);
+        Assert.Equal(["lab: harness fail (command-failed)", "n: the lab stopped watching before the wait for it was over"], cut.Reasons);
+        Assert.Empty(cut.Kinds);
+        // A gap seen whole in a watch that was cut short is still evidence; the host away when the watch stopped is not.
+        var gap = UpdateLabVerdict.Judge(Run(never with { Complete = false }), Readings("...hhhh..."), limitMs: 300);
+        Assert.Equal((UpdateLabVerdict.Fail, "n:host-away", "n: the lab stopped watching before the wait for it was over"), (gap.Verdict, gap.Kinds.Single(), gap.Beside.Single()));
+        // Watched to its end, a host still away is the product's, whatever the lab did after.
+        var away = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 200, 300)) with { Lab = [new("harness", "fail")] }, Readings("....hh"));
+        Assert.Equal((UpdateLabVerdict.Fail, "n:still-away", "lab: harness fail"), (away.Verdict, away.Kinds.Single(), away.Beside.Single()));
+        // A lab that broke after the offer cannot pass a run in which nothing is proved either way.
+        var unproved = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 200, 400)) with { Lab = [Alive, new("harness", "fail")] }, Readings("......"));
+        Assert.Equal((UpdateLabVerdict.Invalid, "lab: harness fail"), (unproved.Verdict, unproved.Reasons.Single()));
+        // Before the first offer every failure is the lab's, whatever was recorded after it.
+        var before = UpdateLabVerdict.Judge(Run(never) with { Setup = [new("install", "fail", "setup-failed")] }, Readings("......"));
+        Assert.Equal((UpdateLabVerdict.Invalid, "setup: install fail (setup-failed)"), (before.Verdict, before.Reasons.Single()));
+    }
+
+    [Fact]
+    public void What_the_lab_could_not_check_is_never_the_products_failure_and_a_probe_in_the_hosts_way_voids_the_run()
+    {
+        var arrived = Run(Update("n", "0.1.2", 200, 400));
+        // The lab's relay stand-in was down, so "the host is back on the relay" was not looked at: said, not failed.
+        var relay = UpdateLabVerdict.Judge(arrived with { After = [new("relay-return", UpdateLabVerdict.NotChecked, "lab-relay-down"), new("uninstall", "pass")] }, Readings("......"));
+        Assert.Equal((UpdateLabVerdict.Pass, "after: relay-return not checked (lab-relay-down)"), (relay.Verdict, relay.Beside.Single()));
+        Assert.Empty(relay.Kinds);
+        // The host itself not coming back to a relay that is up is still the product's.
+        Assert.Equal(["after:relay-return"], UpdateLabVerdict.Judge(arrived with { After = [new("relay-return", "fail", "host-not-back-on-relay")] }, Readings("......")).Kinds);
+        // The host answered on its pipe only once the probe had gone: no reading of "host away" can be trusted, proved fail or not.
+        var held = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 200, null)) with { Lab = [new(UpdateLabVerdict.ProbeHeldPipe, "fail", "host-claimed-its-pipe-once-the-probe-left")] }, Readings("...ppp"));
+        Assert.Equal(UpdateLabVerdict.Invalid, held.Verdict);
+        Assert.Equal(["the host claimed its pipe only once the probe had let go of it: the probe was in the host's way, so its readings judge nothing"], held.Reasons);
+        Assert.Equal(UpdateLabVerdict.Fail, UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 200, null)) with { Lab = [new(UpdateLabVerdict.ProbeHeldPipe, "pass")] }, Readings("...ppp")).Verdict);
+    }
+
+    [Theory]
+    // Readings, the offer, the arrival, whether the probe was seen alive; then what was not watched, or nothing.
+    [InlineData(29, 2000, 2500, true, "")]
+    [InlineData(28, 2000, 2500, true, "the readings stopped 200 ms after n arrived (at least 300 ms)")]
+    [InlineData(29, 1900, 2500, true, "19 readings before the first offer (at least 20)")]
+    [InlineData(29, 2000, 2500, false, "the probe was not seen alive at the end")]
+    // The hole there was: two healthy readings, then an offer and an arrival nobody watched.
+    [InlineData(2, 200, 900, true, "2 readings before the first offer (at least 20)|the readings stopped 0 ms after n arrived (at least 300 ms)")]
+    [InlineData(1, 200, 900, true, "1 readings before the first offer (at least 20)|the readings stopped 0 ms after n arrived (at least 300 ms)")]
+    public void A_pass_needs_the_probe_to_have_watched_from_before_the_offer_until_after_the_arrival_and_to_be_alive(int readings, int offered, int reached, bool alive, string missing)
+    {
+        var run = Run(Update("n", "0.1.2", offered, reached)) with { Lab = alive ? [Alive] : [] };
+        var result = UpdateLabVerdict.Judge(run, Readings(new string('.', readings)), coverage: new(20, 300));
+        Assert.Equal(missing.Length == 0 ? UpdateLabVerdict.Pass : UpdateLabVerdict.Invalid, result.Verdict);
+        Assert.Equal(missing.Length == 0 ? [] : missing.Split('|').Select(m => "the lab did not watch the whole update: " + m), result.Reasons);
+        // A fail that is proved does not wait on coverage: it is a fail, with the shortfall beside it.
+        var failed = UpdateLabVerdict.Judge(run with { After = [new("uninstall", "fail", "left-folder")] }, Readings(new string('.', readings)), coverage: new(20, 300));
+        Assert.Equal((UpdateLabVerdict.Fail, "after:uninstall", missing.Length == 0 ? 0 : missing.Split('|').Length), (failed.Verdict, failed.Kinds.Single(), failed.Beside.Count));
+        Assert.Equal((20, 30000L), (new UpdateLabCoverage().BaselineReadings, new UpdateLabCoverage().SettleMs));
     }
 
     [Theory]
