@@ -2011,7 +2011,8 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   hook's 300-character preview cut short with nothing marking it truncated, so a card draws that
   exactly as written and answers it at the machine. Other questions and the conversation keep
   their Markdown.
-- **An approval's Input** (P9a; v1-sessions.md, `inputShown`): an approval with `input` draws it
+- **An approval's Input** (P9a; v1-sessions.md, `inputShown`; app and PWA, whose one helper is
+  `pwa/js/question-input.js`): an approval with `input` draws it
   under its message, after "It runs:", exactly as an approval's text is drawn (escapes and their
   notes included). Approve names that text with `inputShown` to a host offering
   `sessions.approveInput`; Deny never does. A changed `input` under the same question is a changed

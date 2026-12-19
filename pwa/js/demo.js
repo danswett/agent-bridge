@@ -46,6 +46,7 @@ import { DIAGNOSTICS } from './diagnostics.js';
 import { LAUNCH, TRUST, checkLaunch, flattenPrompt, trustAction } from './launch.js';
 import { TRANSFER, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
 import { ESCAPED_CAPABILITY } from './escaped.js';
+import { INPUT_CAPABILITY, inputDigest } from './question-input.js';
 import { P256KeyPair } from './noise-p256.js';
 import { deviceIdOf } from './identity.js';
 import { fromUtf8 } from './bytes.js';
@@ -239,17 +240,18 @@ export class DemoHost {
   // progress: false plays a host from before sessions.progress, which says nothing of an answer
   // or a reply until its outcome.
   // confirming: false, one that does not take an escaped approval's confirmation from this device (#803).
+  // showingInput: false, one from before sessions.approveInput (P6a), which takes Approve of an approval with Input without inputShown.
   // diagnosing: true, one that offers its diagnostics to this device (#802);
   // diagnosticsReason: why this channel does not offer it, absent when it does (#1947).
   // history: false plays a host from before session.history (#292), which does not offer it.
   // inbox: true, one that offers #5868's person inbox verbs to this device (#5891).
   // noticing: true, one that announces each change to what launch.options answers (#7698).
-  constructor(fixture, { readOnly = null, machineId = 'demo', machineName = 'Demo machine', answerDelayMs = 700, answering = true, replying = answering, attaching = replying, large = attaching, stopping = answering, approving = answering, confirming = approving, stopWindowMs = 10000, usage = true, launching = answering, transferring = launching, trusting = launching, updating = false, updatingNow = false, signingIn = false, progress = true, diagnosing = false, diagnosticsReason = null, history = true, inbox = false, noticing = false } = {}) {
+  constructor(fixture, { readOnly = null, machineId = 'demo', machineName = 'Demo machine', answerDelayMs = 700, answering = true, replying = answering, attaching = replying, large = attaching, stopping = answering, approving = answering, confirming = approving, showingInput = approving, stopWindowMs = 10000, usage = true, launching = answering, transferring = launching, trusting = launching, updating = false, updatingNow = false, signingIn = false, progress = true, diagnosing = false, diagnosticsReason = null, history = true, inbox = false, noticing = false } = {}) {
     this.machine = { id: machineId, name: machineName, os: 'windows', hostVersion: '0.1.0', dev: true, ...(readOnly ? { readOnly } : {}), ...(!diagnosing && diagnosticsReason ? { diagnosticsReason } : {}) };
     this.usage = demoUsage();
     this.answerDelayMs = answerDelayMs;
     this.stopWindowMs = stopWindowMs;
-    this.capabilities = ['sessions.read', ...(answering ? ['sessions.answer'] : []), ...(answering && approving ? ['sessions.approve'] : []), ...(answering && confirming ? [ESCAPED_CAPABILITY] : []), ...(replying ? ['sessions.reply'] : []), ...(replying && attaching ? ['sessions.attach'] : []), ...(replying && attaching && large ? ['sessions.attach.blob'] : []), ...(stopping ? ['sessions.stop'] : []), ...((answering || replying) && progress ? ['sessions.progress'] : []), ...(usage ? [USAGE.capability] : []), ...(launching ? [LAUNCH.capability] : []), ...(launching && noticing ? [LAUNCH.notice] : []), ...(launching && transferring ? [TRANSFER.capability] : []), ...(launching && trusting ? [TRUST.capability] : []), ...(updating ? [UPDATE.capability] : []), ...(signingIn && answering ? [SIGN_IN.capability] : []), ...(diagnosing ? [DIAGNOSTICS.capability] : []), ...(history ? [HISTORY.capability] : []), ...(inbox ? [INBOX.capability] : [])];
+    this.capabilities = ['sessions.read', ...(answering ? ['sessions.answer'] : []), ...(answering && approving ? ['sessions.approve'] : []), ...(answering && confirming ? [ESCAPED_CAPABILITY] : []), ...(answering && approving && showingInput ? [INPUT_CAPABILITY] : []), ...(replying ? ['sessions.reply'] : []), ...(replying && attaching ? ['sessions.attach'] : []), ...(replying && attaching && large ? ['sessions.attach.blob'] : []), ...(stopping ? ['sessions.stop'] : []), ...((answering || replying) && progress ? ['sessions.progress'] : []), ...(usage ? [USAGE.capability] : []), ...(launching ? [LAUNCH.capability] : []), ...(launching && noticing ? [LAUNCH.notice] : []), ...(launching && transferring ? [TRANSFER.capability] : []), ...(launching && trusting ? [TRUST.capability] : []), ...(updating ? [UPDATE.capability] : []), ...(signingIn && answering ? [SIGN_IN.capability] : []), ...(diagnosing ? [DIAGNOSTICS.capability] : []), ...(history ? [HISTORY.capability] : []), ...(inbox ? [INBOX.capability] : [])];
     if (diagnosing) { this.diagnostics = demoDiagnostics(); }
     if (updating) {
       this.update = { current: '0.1.0', installer: true, available: '0.2.0', notes: 'Updates from your phone', checkedAt: now(), phase: 'idle', automatic: false };
@@ -867,17 +869,18 @@ export class DemoHost {
       this.#after(() => null).then(() => fail(scripted.error));
       return;
     }
-    const result = this.#delivered(delivery, (typed) => this.#decide(data, scripted, typed));
+    const result = this.#delivered(delivery, (typed) => this.#inputRefusal(data).then((input) => this.#decide(data, scripted, typed, input)));
     this.answers.set(request, delivery);
     // drop: the host did the work, but its response never reached the phone.
     result.then((r) => { if (!scripted.drop) { reply(delivery.told(r, delivery.start, !!progress)); } });
   }
 
-  #decide(data, scripted, typed = () => {}) {
+  #decide(data, scripted, typed = () => {}, input = null) {
     const s = this.sessions.get(data?.id);
     const q = s?.question ? readQuestion(s.question) : null;
     if (!q || q.id !== data.question) { return { outcome: 'stale', reason: 'the session is no longer asking that question' }; }
-    const problem = checkAnswer(q, data) ?? this.#escapedRefusal(q, data);
+    const problem = checkAnswer(q, data) ?? this.#escapedRefusal(q, data) ?? input?.reason;
+    if (problem && problem === input?.reason) { return { outcome: 'refused', reason: problem, code: input.code }; }
     // With the code a host sends for a reason that has one, as AnswerService does.
     if (problem) { const code = answerReasonCode(problem); return { outcome: 'refused', reason: problem, ...(code ? { code } : {}) }; }
     const { outcome } = scripted;
@@ -908,6 +911,15 @@ export class DemoHost {
     if (body.action !== 'session.approve:escaped' || t.session !== data.id || t.question !== q.id || body.request !== data.request) { return 'the confirmation is for another approval'; }
     if (t.shown !== q.escaped.shown) { return 'the command changed after it was confirmed: read it again'; }
     return null;
+  }
+
+  // As the host's AnswerService.InputRefusal (P6a), to one offering sessions.approveInput: Approve of an approval with Input only
+  // with inputShown naming that exact Input; Deny, and an approval without Input, need none. Resolves to { reason, code } or null.
+  async #inputRefusal(data) {
+    const q = this.sessions.get(data?.id)?.question;
+    if (!this.capabilities.includes(INPUT_CAPABILITY) || q?.id !== data.question || q.kind !== 'approval' || typeof q.input !== 'string' || data.fields?.decision !== 'approve') { return null; }
+    if (typeof data.inputShown !== 'string') { return { reason: 'this approval carries the call it lets run, which this app does not show: deny it, update the app, or answer at the machine', code: 'inputNotShown' }; }
+    return data.inputShown === await inputDigest(q.input) ? null : { reason: 'the call this approval lets run reads differently now from what was shown; read it again', code: 'inputChanged' };
   }
 
   confirmLog = [];

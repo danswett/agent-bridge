@@ -434,6 +434,8 @@ async function startDemo() {
     approving: params.get('approve') !== '0',
     // ?confirm=0: a host that does not take an escaped approval's confirmation from this device (#803).
     confirming: params.get('confirm') !== '0' && params.get('approve') !== '0',
+    // ?input=0: a host from before sessions.approveInput (P6a), which asks for no inputShown.
+    showingInput: params.get('input') !== '0',
     stopWindowMs,
     usage: params.get('usage') !== '0',
     launching: params.get('launch') !== '0' && params.get('answer') !== '0' && !ahb,

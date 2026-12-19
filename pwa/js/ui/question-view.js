@@ -13,6 +13,7 @@ import { UPDATING, holdKey, holdOf } from './hold.js';
 import { renderMarkdown } from '../markdown.js';
 import { ReceiptClock, answeredValue, describeInFlight, drawReceipt, drawn, holdCheck, receiptLive } from './receipt.js';
 import { openConfirmSheet } from './escaped-sheet.js';
+import { inputDigest, needsInputShown, withInputShown } from '../question-input.js';
 import { COMMAND_LIFETIME_S } from '../transfer.js';
 import {
   AnswerReasons, Limits, NOT_SENT, draftText, initialState, isRecommended, optionTone, orderOptions, prepareAnswer,
@@ -137,6 +138,14 @@ function shell(q, idBase, answerable, asker = null) {
   const message = h('div', { class: `md question-message${approval ? ' md-approval' : ''}`, id: `${idBase}-m`, dir: approval ? 'ltr' : null });
   message.append(renderMarkdown(q.message, document, { approval }));
   section.append(message);
+  // An approval's Input (P6a): what Approve lets run, drawn as an approval's message is, exactly as sent
+  // with its hidden characters and right-to-left letters as escapes. Approve names this text (inputShown).
+  if (approval && typeof q.input === 'string') {
+    section.append(h('p', { class: 'question-input-label', id: `${idBase}-il` }, 'It runs:'));
+    const input = h('div', { class: 'md question-input md-approval', id: `${idBase}-i`, dir: 'ltr', 'aria-labelledby': `${idBase}-il` });
+    input.append(renderMarkdown(q.input, document, { approval: true }));
+    section.append(input);
+  }
   return section;
 }
 
@@ -358,6 +367,10 @@ export class QuestionPanel {
   #receipt = null;
   // The text the form held when its answer last went (unsentText).
   #sentDraft = null;
+  // The Input's digest: a promise, and its value once known.
+  #inputDigest = null;
+  #inputShown = null;
+  #gone = false;
 
   // answering: { service, hostId, sessionId }. state: what a previous panel for the same
   // question held, so a re-render loses nothing. escaped: for an approval the host escaped anything
@@ -366,9 +379,14 @@ export class QuestionPanel {
   // saying why. Null for any other question.
   // onSend(typed): called as an answer goes, with the text the form held, so the card can let go of
   // text it kept for the person once that text is sent. listed(): whether the session still lists
-  // this question, for what is said of its answer once the panel is gone.
-  constructor(q, { machineName, answering, state = null, asker = null, escaped = null, onSend = null, listed = () => false, sentDraft = null }) {
+  // this question, for what is said of its answer once the panel is gone. capabilities: what its machine
+  // takes from here; with sessions.approveInput, Approve of an approval with Input names it (inputShown).
+  constructor(q, { machineName, answering, state = null, asker = null, escaped = null, onSend = null, listed = () => false, sentDraft = null, capabilities = [] }) {
     this.q = q;
+    this.capabilities = capabilities;
+    // The digest of the Input drawn, worked out as the panel is (crypto.subtle answers asynchronously).
+    this.#inputDigest = typeof q.input === 'string' ? inputDigest(q.input) : null;
+    this.#inputDigest?.then((d) => { this.#inputShown = d; }, () => {});
     this.#sentDraft = sentDraft;
     this.asker = asker;
     this.onSend = onSend;
@@ -398,7 +416,7 @@ export class QuestionPanel {
     this.#show(service.get(hostId, sessionId, q.id));
   }
 
-  destroy() { this.#unwatch?.(); clearTimeout(this.#busyTimer); this.#receipt.destroy(); }
+  destroy() { this.#gone = true; this.#unwatch?.(); clearTimeout(this.#busyTimer); this.#receipt.destroy(); }
 
   // Why nothing can be sent now (its machine offline, #269), or null: everything entered stays,
   // and the controls take nothing until it is null again.
@@ -595,7 +613,10 @@ export class QuestionPanel {
         // The machine's route gone while it was signed (#269's gate): nothing is queued, so the sheet
         // must not close as if it went. It stays open saying so, its button the Try again, which
         // signs afresh once the machine is back (#836 review 5780082443).
-        const entry = service.submit({ hostId, sessionId, questionId: q.id, answer: { fields: { [q.fields[0].name]: 'approve' }, confirm }, request });
+        const approve = { fields: { [q.fields[0].name]: 'approve' }, confirm };
+        const answer = needsInputShown(q, approve, this.capabilities) ? withInputShown(q, approve, this.capabilities, await this.#inputDigest) : approve;
+        if (cancelled()) { return false; }
+        const entry = service.submit({ hostId, sessionId, questionId: q.id, answer, request });
         if (!entry) { throw new Error(`Not sent: ${this.machineName ?? 'the machine'} isn't connected now. Press again once it's back`); }
         this.state[q.fields[0].name].selected = 'approve';
         this.state[q.fields[0].name].otherChosen = false;
@@ -752,8 +773,15 @@ export class QuestionPanel {
     if (entry && (entry.state === 'sending' || entry.state === 'waiting')) { return; }
     const q = this.q;
     const { service, hostId, sessionId } = this.answering;
-    const { answer, problem, field } = prepareAnswer(q, this.state, sessionId);
+    const { answer: prepared, problem, field } = prepareAnswer(q, this.state, sessionId);
     if (problem) { this.#fail(problem, field); return; }
+    // Approve names the Input drawn (inputShown); its digest is usually known by the time of a tap, and
+    // when it is not, the tap goes once it is.
+    if (needsInputShown(q, prepared, this.capabilities) && this.#inputShown === null) {
+      this.#inputDigest.then(() => { if (!this.#gone && this.#inputShown !== null) { this.#send({ tapped }); } }, () => {});
+      return;
+    }
+    const answer = withInputShown(q, prepared, this.capabilities, this.#inputShown);
     this.#clearError();
     tapped?.setAttribute('aria-pressed', 'true');
     const typed = draftText(q, this.state);
