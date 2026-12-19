@@ -4218,7 +4218,13 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         var press = boundary >= 2 ? NowAsync(life: TimeSpan.FromMinutes(1)) : PressAsync();
         try
         {
-            if (boundary != 0) { await entered.Task.WaitAsync(FakeHost.Patience); }
+            if (boundary != 0)
+            {
+                // Reached, or the press ended without reaching it: never a wall-clock bound, which a stalled runner ran out
+                // before the install got to its file check (#8317). A press that hangs before it ends at --blame-hang.
+                await Task.WhenAny(entered.Task, press);
+                if (!entered.Task.IsCompleted) { Assert.Fail($"the press ended before the boundary was reached: {string.Join(" | ", log)}"); }
+            }
             else { await press; }
             refusal = permanent && boundary != 0 ? permanentRefusal : DeviceKeyNotReadyException.StatusDetail
                 + (pathWarning ? "; PATH overflow: process length 33000" : "");
