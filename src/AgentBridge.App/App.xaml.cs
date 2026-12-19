@@ -18,7 +18,7 @@ public partial class App : Application
     string? MoveOnto(string exe, DispatcherQueue queue)
     {
         if (quitting) { return "it is already closing"; }
-        if (!queue.TryEnqueue(() => { RestartWith = exe; AppLog.Write($"slots off: restarting from {exe}"); Quit(); })) { return "it could not close"; }
+        if (!queue.TryEnqueueGuarded(() => { RestartWith = exe; AppLog.Write($"slots off: restarting from {exe}"); Quit(); })) { return "it could not close"; }
         return null;
     }
 

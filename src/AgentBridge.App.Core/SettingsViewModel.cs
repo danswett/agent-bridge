@@ -724,7 +724,7 @@ public sealed partial class SettingsViewModel : Observable
         var said = new List<string>();
         if (notRestarted.Count > 0) { said.Add($"Updates now replace the installed app, but a host was not restarted; it moves at its next restart: {string.Join("; ", notRestarted)}"); }
         if (appToMove is not null && (moveApp is null ? "this copy cannot restart itself" : moveApp(appToMove)) is { } why)
-        { said.Add($"Slipgates still runs from its slot and could not restart ({why}); quit Slipgates and start it from the Start menu before you update."); }
+        { said.Add($"{Product.Name} still runs from its slot and could not restart ({why}); quit {Product.Name} and start it from the Start menu before you update."); }
         return said.Count > 0 ? string.Join(" ", said) : null;
     }
     public bool AutoSendCrashReports { get => prefs().AutoSendCrashReports; set { if (value != AutoSendCrashReports) { Save(prefs() with { AutoSendCrashReports = value }); } } }
