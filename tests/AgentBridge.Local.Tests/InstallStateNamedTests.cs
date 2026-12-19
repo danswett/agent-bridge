@@ -191,21 +191,25 @@ public sealed class InstallStateNamedTests : IDisposable
         Assert.Equal([Full(V1)], InstallStateFile.NamedFolders(root));
     }
 
-    [Fact]
+    // Process: on Windows the folder is made case-sensitive with fsutil.exe (quality/catalog.yml, test categories).
+    [Fact, Trait("Category", "Process")]
     public void A_file_that_differs_from_a_verified_one_only_by_case_is_judged_by_its_own_bytes()
     {
         // A folder that tells case apart: always so on Linux, and on Windows by NTFS's per-folder case sensitivity.
+        // A setup that cannot make one fails here, never passes without the security assertions below.
         var folder = Directory.CreateDirectory(Full(V1)).FullName;
         if (OperatingSystem.IsWindows())
         {
             using var made = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("fsutil.exe", $"file setCaseSensitiveInfo \"{folder}\" enable")
                 { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true })!;
+            var said = made.StandardOutput.ReadToEnd() + made.StandardError.ReadToEnd();
             made.WaitForExit();
+            Assert.True(made.ExitCode == 0, $"fsutil could not make {folder} case-sensitive (exit {made.ExitCode}): {said.Trim()}");
         }
         var ours = Program(folder);
         var planted = Path.Combine(folder, "agentbridge.exe");
         File.WriteAllText(planted, "PROGRAM");
-        if (File.ReadAllText(ours) != "program") { return; } // this machine's folder does not tell case apart: nothing to plant beside
+        Assert.True(File.ReadAllText(ours) == "program", $"{folder} does not tell case apart, so the planted file replaced the genuine one");
         Record(V1);
 
         Assert.True(InstallStateFile.InNamedFolder(root, ours, out var why), why);
