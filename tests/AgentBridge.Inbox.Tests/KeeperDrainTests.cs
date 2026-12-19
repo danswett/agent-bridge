@@ -230,6 +230,31 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal([a, a, b, d], runtime.Order); // held c is skipped, never sent, and d is delivered
     }
 
+    // #8600: a pass waiting on one admission (ACP holds it until the running turn ends) leaves the rest of the session's mail undispatched, so
+    // the runtime's own FIFO holds one prompt while the inbox holds them all. The backlog counts the one in flight and every one behind it;
+    // mail held for good is not behind the turn.
+    [Fact]
+    public async Task The_backlog_counts_all_mail_behind_a_held_admission_not_only_the_runtimes_one()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var a = Admit(host, E());
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var (b, c) = (Admit(host, E()), Admit(host, E()));
+        var revision = host.Outcome(c)!.Value.Revision;
+        Assert.Null(host.Transition(c, revision, host.Outcome(c)!.Value.Receipt with { Reason = InboxHost.Held + "no-effect-retries-exhausted: busy" }));
+        Admit(host, E());
+        Assert.Equal(3, drain.Backlog);
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        await drain.DrainAsync(); // mail admitted mid-pass goes on the next one
+        Assert.Equal(0, drain.Backlog);
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(b)!.Value.Receipt.State);
+    }
+
     // Mail queued before the keeper starts gets the same barrier: startup's first dispatch is the keeper's ordered pass.
     [Fact]
     public async Task Mail_queued_before_start_is_not_overtaken_by_a_retry_or_a_failed_negotiation()
