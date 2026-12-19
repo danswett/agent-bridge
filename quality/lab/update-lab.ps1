@@ -53,12 +53,13 @@ function Get-LabCode($Exception) {
 }
 
 # A phase of $List (setup or after). A setup phase is not run once an earlier one did not pass.
-function Phase([string]$List, [string]$Name, [scriptblock]$Body) {
+# $Broken is what a throw records: fail, or invalid for a phase that checks the lab's own machinery.
+function Phase([string]$List, [string]$Name, [scriptblock]$Body, [string]$Broken = 'fail') {
     $entry = [ordered]@{ name = $Name; outcome = 'not-run'; detail = '' }
     if ($List -ne 'setup' -or -not @($run.setup | Where-Object { $_.outcome -ne 'pass' })) {
         try { $entry.detail = "$(& $Body)"; $entry.outcome = 'pass' }
         catch {
-            $entry.outcome = 'fail'; $entry.detail = Get-LabCode $_.Exception
+            $entry.outcome = $Broken; $entry.detail = Get-LabCode $_.Exception
             Write-Host "::error title=Update lab $Arch $Name::$($_.Exception.Message)"
         }
     }
@@ -377,6 +378,8 @@ try {
             $run.updates = @($run.updates) + $update
             Save-Run
             Write-Host "offer $($offer.name) ($($offer.expect) $target): as expected=$reached app=$($update.appAfter) host=$($update.hostAfter) updater: $($update.updaterSaid)"
+            # A probe that died did not watch the rest: what follows could not be judged.
+            if ($state.Probe.HasExited) { throw 'lab:probe-exited' }
             # Nothing more is offered to a copy that did not do what this offer asked: what it does next is not this candidate's.
             if (-not $reached) { $went = $false; break }
             if ($offer.expect -ne 'stay') { $before = $target }
@@ -384,7 +387,7 @@ try {
             Start-Sleep -Seconds 30
         }
         if ($run.notes.relayOnline -and $went) {
-            Phase after 'relay-return' { if (-not (Wait-Lab 60 { (Read-BetaHealth $state.Relay).online -eq 1 })) { throw 'lab:host-not-back-on-relay' } }
+            Phase after 'relay-return' { if (-not (Wait-Lab 60 { (Read-BetaHealth $state.Relay).online -eq 1 })) { throw 'lab:host-not-back-on-relay' } } 'invalid'
         }
         # The product's own measurement (#8398), when a version that writes it is installed: numbers only.
         $said = @(Get-ChildItem (Join-Path $dataRoot 'app'), (Join-Path $dataRoot 'default/logs') -Filter '*.log' -ErrorAction SilentlyContinue |
@@ -394,9 +397,12 @@ try {
     }
 }
 catch {
-    # The harness itself broke: whatever it had recorded is not a judgement of the candidate.
+    # The harness itself broke: whatever it had recorded is not a judgement of the candidate. Before the first
+    # offer that is a setup failure; after it, a lab fault (invalid), which a proven failure already recorded still outranks.
     Write-Host "::error title=Update lab $Arch harness::$($_.Exception.Message)"
-    $run.setup = @($run.setup) + [ordered]@{ name = 'harness'; outcome = 'fail'; detail = (Get-LabCode $_.Exception) }
+    $broke = [ordered]@{ name = 'harness'; outcome = 'fail'; detail = (Get-LabCode $_.Exception) }
+    if (@($run.updates).Count -gt 0) { $broke.outcome = 'invalid'; $run.after = @($run.after) + $broke }
+    else { $run.setup = @($run.setup) + $broke }
 }
 finally {
     if ($state.Probe) {
