@@ -147,22 +147,7 @@ static class MergeStepCommand
             var stale = Regex.Match(said, @"^arm: no reason=stale head=([0-9a-f]{40}) base=\S+ age-hours=([0-9]+\.[0-9]) run=[0-9]+$", RegexOptions.Multiline);
             if (!stale.Success) return true;
             var head = stale.Groups[1].Value;
-            static bool Is(JsonNode? node, bool want) => node is JsonValue v && v.TryGetValue<bool>(out var b) && b == want;
-            var suites = pull["commits"]?["nodes"]?[0]?["commit"]?["checkSuites"];
-            var nodes = suites?["nodes"] as JsonArray ?? [];
-            var ci = nodes.Where(s => Text(s?["workflowRun"]?["event"]) == "pull_request" && Text(s?["workflowRun"]?["workflow"]?["name"]) == "CI").ToList();
-            var created = ci.Select(s => DateTimeOffset.TryParse(Text(s?["workflowRun"]?["createdAt"]), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) ? at : (DateTimeOffset?)null).ToList();
-            var hours = created.Count > 0 && created.All(a => a is not null) ? (DateTimeOffset.UtcNow - created.Max()!.Value).TotalHours : (double?)null;
-            var why = !Is(pull["isDraft"], false) ? "it is a draft"
-                : !Is(pull["isCrossRepository"], false) ? "it is from another repository"
-                : Text(pull["baseRefName"]) != "main" ? "its base is not main"
-                : Text(pull["headRefOid"]) != head ? "its head is not the one judged"
-                : suites?["totalCount"] is not JsonValue total || !total.TryGetValue<int>(out var count) || count != nodes.Count ? "its CI runs could not all be read"
-                : ci.Any(s => Text(s?["status"]) != "COMPLETED") ? "its CI is queued or running"
-                : hours is not { } h ? "the age of its newest CI run is unreadable"
-                : !(h > maxAge) ? string.Create(CultureInfo.InvariantCulture, $"its newest CI run is {h:0.0} h old (max {maxAge:0.#} h)")
-                : refreshed >= limit ? $"this run has refreshed its limit of {limit}"
-                : null;
+            var why = Unsafe(pull, head) ?? (refreshed >= limit ? $"this run has refreshed its limit of {limit}" : null);
             if (why is null)
             {
                 var branch = Text(pull["headRefName"]);
@@ -182,6 +167,19 @@ static class MergeStepCommand
                 output.WriteLine($"#{pr} would refresh at {head}: {reason} (FRESHNESS_REFRESH is off)");
                 return true;
             }
+            // Review, Dec 18 (Q2 P2): the guards above judged the snapshot read before arm-check. A push or a CI run since
+            // then must not be closed, so the pull request is read again just before the close and judged by the same guards.
+            // Residual: GitHub's close takes no expected head, so a push between this read and the close is still closed.
+            var again = Gh(["api", "graphql", .. repo, "-F", "number=" + pr, "-F", "query=@" + Path.Combine(dir, "quality", "auto-arm-snapshot.graphql")]);
+            JsonNode? now = null;
+            try { now = again.Exit == 0 ? JsonNode.Parse(again.Out)?["data"]?["repository"]?["pullRequest"] : null; }
+            catch (JsonException) { }
+            var moved = now is null ? "it could not be read again" : Text(now["state"]) != "OPEN" ? "it is no longer open" : Unsafe(now, head);
+            if (moved is not null)
+            {
+                output.WriteLine($"#{pr} not refreshed at {head}: {moved} (read again just before closing)");
+                return true;
+            }
             var endpoint = $"repos/{repository}/pulls/{pr}";
             if (Gh("api", "-X", "PATCH", endpoint, "-f", "state=closed").Exit != 0)
             {
@@ -199,6 +197,26 @@ static class MergeStepCommand
             if (Gh("api", $"repos/{repository}/issues/{pr}/comments", "-f", $"body=Closed and reopened by the merge step so CI runs again on today's main: {reason}. Nothing is needed from you.").Exit != 0)
                 output.WriteLine($"::warning::#{pr} refreshed, but its comment could not be posted");
             return true;
+        }
+
+        // Why the pull request as read is no refresh at the judged head, or null: the guards, judged on a snapshot.
+        string? Unsafe(JsonNode pull, string head)
+        {
+            static bool Is(JsonNode? node, bool want) => node is JsonValue v && v.TryGetValue<bool>(out var b) && b == want;
+            var suites = pull["commits"]?["nodes"]?[0]?["commit"]?["checkSuites"];
+            var nodes = suites?["nodes"] as JsonArray ?? [];
+            var ci = nodes.Where(s => Text(s?["workflowRun"]?["event"]) == "pull_request" && Text(s?["workflowRun"]?["workflow"]?["name"]) == "CI").ToList();
+            var created = ci.Select(s => DateTimeOffset.TryParse(Text(s?["workflowRun"]?["createdAt"]), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at) ? at : (DateTimeOffset?)null).ToList();
+            var hours = created.Count > 0 && created.All(a => a is not null) ? (DateTimeOffset.UtcNow - created.Max()!.Value).TotalHours : (double?)null;
+            return !Is(pull["isDraft"], false) ? "it is a draft"
+                : !Is(pull["isCrossRepository"], false) ? "it is from another repository"
+                : Text(pull["baseRefName"]) != "main" ? "its base is not main"
+                : Text(pull["headRefOid"]) != head ? "its head is not the one judged"
+                : suites?["totalCount"] is not JsonValue total || !total.TryGetValue<int>(out var count) || count != nodes.Count ? "its CI runs could not all be read"
+                : ci.Any(s => Text(s?["status"]) != "COMPLETED") ? "its CI is queued or running"
+                : hours is not { } h ? "the age of its newest CI run is unreadable"
+                : !(h > maxAge) ? string.Create(CultureInfo.InvariantCulture, $"its newest CI run is {h:0.0} h old (max {maxAge:0.#} h)")
+                : null;
         }
 
         // Barrier slice 4 (Engineering, Dec 14): this step merges and GitHub's auto-merge never does, since it would merge on a

@@ -29,7 +29,7 @@ public sealed class MergeStepTests : IDisposable
     // Calls names what gh was asked after the budget, the list and the snapshot; a kind in failing is refused with error.
     (int Exit, string Calls, string Log, string Summary) Run(Action<JsonNode>? change = null, string mainNow = Judged, string failing = "",
         string error = "GraphQL: refused", string? snapshotMain = Main, int points = 5000, string list = "7\n", string? poster = Poster, string? mainRaw = null,
-        IReadOnlyDictionary<string, string>? vars = null, string stack = "0\n")
+        IReadOnlyDictionary<string, string>? vars = null, string stack = "0\n", Func<JsonNode, string>? reread = null)
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
         pr["id"] = "PR_x"; pr["mergeStateStatus"] = "CLEAN"; pr["autoMergeRequest"] = null;
@@ -45,6 +45,7 @@ public sealed class MergeStepTests : IDisposable
                 : all.Contains("state=open") ? "reopen" : all.Contains("/comments") ? "comment" : all.Contains("pullRequests(states: OPEN") ? "list" : all.Contains("query=@") ? "snapshot" : all.Contains("/files?") ? "files"
                 : all.Contains("mergePullRequest(") ? "merge" : all.Contains("disablePullRequestAutoMerge") ? "disable" : all.Contains("refs/heads/main") ? "main" : "other";
             made.Add(kind + " " + all);
+            if (kind == "snapshot" && reread is not null && made.Count(m => m.StartsWith("snapshot ", StringComparison.Ordinal)) > 1) return (0, reread(JsonNode.Parse(snapshot)!), "");
             if (failing.Split(' ').Contains(kind)) return (1, "", error);
             return (0, kind switch { "budget" => $"{points}\n", "list" => list, "snapshot" => snapshot, "main" => (mainRaw ?? MainNow(mainNow, poster)) + "\n", "merge" => Commit + "\n", "stack" => stack,
                 "files" => """{"src/AgentBridge.Fleet/Launch.cs":"src/AgentBridge.Fleet/Old.cs"}""" + "\n", _ => "" }, "");
@@ -307,5 +308,32 @@ public sealed class MergeStepTests : IDisposable
 
         Assert.Equal((exit, calls, summarised), (run.Exit, run.Calls, run.Summary));
         Assert.Contains(logged, run.Log, StringComparison.Ordinal);
+    }
+
+    // Review, Dec 18 (Q2 P2): the pull request is read again just before the close; a push, a CI run or a close since the
+    // snapshot, or a read that fails, is no refresh. GitHub's close takes no expected head, so that read is the last guard.
+    [Theory]
+    [InlineData("pushed", "its head is not the one judged")]
+    [InlineData("ci-again", "its CI is queued or running")]
+    [InlineData("closed", "it is no longer open")]
+    [InlineData("drafted", "it is a draft")]
+    [InlineData("unreadable", "it could not be read again")]
+    public void A_pull_request_that_changed_since_the_snapshot_is_not_closed(string shape, string why)
+    {
+        var run = Run(Stale, vars: Fresh(), reread: root =>
+        {
+            if (shape == "unreadable") return "x";
+            var pr = root["data"]!["repository"]!["pullRequest"]!;
+            var suites = pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!;
+            if (shape == "pushed") pr["headRefOid"] = Main;
+            if (shape == "ci-again") suites["nodes"]![0]!["status"] = "IN_PROGRESS";
+            if (shape == "closed") pr["state"] = "CLOSED";
+            if (shape == "drafted") pr["isDraft"] = true;
+            return root.ToJsonString();
+        });
+
+        Assert.Equal((0, "stack", ""), (run.Exit, run.Calls, run.Summary));
+        Assert.Equal(2, made.Count(m => m.StartsWith("snapshot ", StringComparison.Ordinal)));
+        Assert.Contains($"#7 not refreshed at {Head}: {why} (read again just before closing)\n", run.Log, StringComparison.Ordinal);
     }
 }
