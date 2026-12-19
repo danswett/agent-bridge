@@ -446,7 +446,7 @@ try {
                         $kept = (Join-Path $installDir (Get-Content $pointer -Raw | ConvertFrom-Json).Current.Slot.RelativePath) + '.verified.json'
                         if (-not (Test-Path $kept)) { throw 'lab:kept-file-not-rewritten' }
                         # What the launcher's full verification writes (SlotPointer.Remember): the '{}' the case left is not it.
-                        if ($Case -eq 'kept-file-corrupt') { try { $k = Get-Content $kept -Raw | ConvertFrom-Json } catch { $k = $null }; if (-not ($k.Target -and @($k.Files).Count)) { throw 'lab:kept-file-not-rewritten' } }
+                        if ($Case -eq 'kept-file-corrupt') { try { $k = Get-Content $kept -Raw | ConvertFrom-Json } catch { $k = $null }; $kt = if ($k -is [psobject]) { $k.PSObject.Properties['Target'] } else { $null }; $kf = if ($k -is [psobject]) { $k.PSObject.Properties['Files'] } else { $null }; if (-not ($kt -and $kt.Value -and $kf -and @($kf.Value).Count)) { throw 'lab:kept-file-not-rewritten' } }
                     }
                     'pointer-truncated' {
                         if (& $count 'no app is trusted') { throw 'lab:slot-refused' }
