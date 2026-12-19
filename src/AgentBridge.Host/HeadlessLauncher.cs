@@ -534,18 +534,20 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         List<KeeperHold> holds = [];
         try
         {
-            var until = clock() + wait;
+            var (until, busy) = (clock() + wait, 0);
             while (true)
             {
-                var (busy, held) = current.SuspendIdle([.. Connected(current).Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
-                holds.AddRange(held);
-                TurnWaiting = busy.Count == 0 ? null : (busy.Count, until);
-                if (busy.Count == 0) { return new(this, current, holds); }
-                if (clock() >= until)
+                // The bound first (Q17): a last turn that ends only past it still refuses the stop.
+                if (busy > 0 && clock() >= until)
                 {
-                    log($"not stopping for the update: {busy.Count} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted");
-                    throw new TurnsBusyException(busy.Count, wait);
+                    log($"not stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted");
+                    throw new TurnsBusyException(busy, wait);
                 }
+                var (inTurn, held) = current.SuspendIdle([.. Connected(current).Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
+                holds.AddRange(held);
+                busy = inTurn.Count;
+                TurnWaiting = busy == 0 ? null : (busy, until);
+                if (busy == 0) { return new(this, current, holds); }
                 await Task.Delay(KeeperCheck, ct);
             }
         }
@@ -560,14 +562,22 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         public void Dispose() { if (Interlocked.Exchange(ref holds, null) is { } given && store is not null) { owner.GiveBack(store, given); } }
     }
     // Holds taken while waiting out turns, given back: a row something else changed meanwhile is left to the usual resume of suspended rows.
-    void GiveBack(InboxStore current, IEnumerable<KeeperHold> holds)
+    // One whose link ended meanwhile (its keeper refused at the old nonce, and exiting) stays suspended and is resumed once it has exited.
+    void GiveBack(InboxStore current, IReadOnlyCollection<KeeperHold> holds)
     {
-        foreach (var h in holds)
+        var open = Channels.Connected();
+        var lost = holds.Where(h => !open.Contains(h.Request)).ToList();
+        foreach (var h in holds.Except(lost))
         {
             try { if (!current.Unsuspend(h)) { log($"headless session {h.Session[..Math.Min(8, h.Session.Length)]} changed while held for the update; it is resumed as after an update"); } }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"a headless keeper held for the update could not be given back ({e.GetType().Name})"); }
         }
+        if (lost.Count == 0) { return; }
+        log($"{lost.Count} headless session(s) lost their link while held for the update; they are resumed once their keepers exit");
+        LinkLost?.Invoke([.. lost.Select(h => Process(h.Keeper)).OfType<KeeperProcess>()]);
     }
+    // Given the keepers of sessions left suspended by GiveBack: the host resumes those sessions once they have exited.
+    public Action<IReadOnlyList<KeeperProcess>>? LinkLost { get; set; }
 
     // While a person's update waits out turns (#8864): how many headless sessions are still in one, and until when it waits.
     public (int Busy, DateTimeOffset Until)? TurnWaiting { get; private set; }

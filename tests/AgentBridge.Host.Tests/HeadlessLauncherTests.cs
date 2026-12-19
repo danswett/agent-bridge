@@ -566,9 +566,16 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Null(headless.TurnWaiting);
         Assert.Empty(idle.Channel.Sent);
         Assert.Empty(busy.Channel.Sent);
+        // Q17: a turn that ends only past the bound still refuses the stop.
+        waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        await Until(() => headless.TurnWaiting is not null);
+        now = now.AddMinutes(10).AddSeconds(1);
+        Move(AgentBridge.Inbox.Contract.ReceiptState.Processed);
+        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
+        Assert.Equal(idleKeeper, Store()!.Launch(idle.Key));
 
         // A hold the update then does not use (its fence refused) gives every keeper back.
-        using (await HoldTurnsAfter(() => Move(AgentBridge.Inbox.Contract.ReceiptState.Processed)))
+        using (await HoldTurnsAfter(() => { }))
         {
             Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
         }
@@ -630,6 +637,23 @@ public sealed class HeadlessLauncherTests : IDisposable
         using var held = await holding.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal((true, true), (Store()!.Launch(first.Key)!.Suspended, Store()!.Launch(second.Key)!.Suspended));
         Assert.Null(headless.TurnWaiting);
+    }
+
+    // Q17: a held keeper whose link ends before the hold is given back is not restored as registered (it took no mail); it stays suspended,
+    // and its keeper is handed over to be resumed once it exits.
+    [Fact]
+    public async Task A_held_keeper_whose_link_ended_stays_suspended_for_its_resume()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (gone, kept) = (await Named(headless), await Named(headless));
+        IReadOnlyList<KeeperProcess>? lost = null;
+        headless.LinkLost = ended => lost = ended;
+        var held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        gone.Channel.Closing.SetResult();
+        held.Dispose();
+        Assert.Equal((true, true), (Store()!.Launch(gone.Key)!.Suspended, Store()!.Launch(kept.Key)!.Registered));
+        Assert.Equal([Keeper], lost);
     }
 
     async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless)

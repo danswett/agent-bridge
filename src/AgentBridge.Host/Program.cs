@@ -1465,16 +1465,18 @@ async Task<int> ServeAsync(HostHandover handover)
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+    void ResumeAfter(IReadOnlyList<AgentBridge.Inbox.Launch.KeeperProcess> ended) => _ = Task.Run(async () =>
+    {
+        try { await headless.KeepersEndedAsync(ended, stop.Token); }
+        catch (OperationCanceledException) { return; }
+        if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+    });
+    headless.LinkLost = ResumeAfter;
     holdTurns = async (wait, ct) => await headless.HoldTurnsAsync(wait, ct);
     suspendKeepers = async (held, ct) =>
     {
         if (await headless.SuspendForUpdateAsync(held as HeadlessLauncher.TurnHold, ct) is not { } suspension) { return null; }
-        var resume = new Released(() => _ = Task.Run(async () =>
-        {
-            try { await headless.KeepersEndedAsync(suspension.Ended, stop.Token); }
-            catch (OperationCanceledException) { return; }
-            if (local is not null) { launcher.ResumeSuspended(stop.Token); }
-        }));
+        var resume = new Released(() => ResumeAfter(suspension.Ended));
         if (suspension.Complete) { return resume; }
         resume.Dispose();
         return null;
