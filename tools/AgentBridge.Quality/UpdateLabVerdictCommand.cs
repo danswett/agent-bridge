@@ -74,6 +74,8 @@ internal static class UpdateLabVerdictCommand
             var text = File.ReadAllText(runFile);
             using (var document = JsonDocument.Parse(text)) record = document.RootElement.Clone();
             run = JsonSerializer.Deserialize<UpdateLabRun>(text, UpdateLabProbe.Json) ?? throw new JsonException();
+            // Null where the record has a list or a text is no record either: the judge reads every one.
+            if (!Whole(run)) throw new JsonException();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -92,6 +94,13 @@ internal static class UpdateLabVerdictCommand
         }
     }
 
+    static bool Whole(UpdateLabRun run)
+    {
+        static bool Phases(IReadOnlyList<UpdateLabPhase>? phases) =>
+            phases is not null && phases.All(p => p is { Name: not null, Outcome: not null, Detail: not null });
+        return Phases(run.Setup) && Phases(run.After) && run.Updates is not null
+            && run.Updates.All(u => u is { Name: not null, Target: not null, AppAfter: not null, HostAfter: not null, From: not null });
+    }
     internal static string Summary(UpdateLabResult result, string headline, long limit, JsonElement? record, UpdateLabCase? @case = null)
     {
         string Text(params string[] path)
