@@ -99,8 +99,17 @@ namespace AgentBridge.App.Core
             finally { Volatile.Write(ref rosterReading, 0); }
             if (read is not null) { fleetRoster = read; }
             rosterCurrent = read is not null;
+            RosterNames = rosterCurrent && fleetRoster is { } r
+                ? r.Sessions.Where(s => !s.Stale && s.Name is { Length: > 0 }).Select(s => s.Name!).ToHashSet(StringComparer.Ordinal)
+                : new HashSet<string>(StringComparer.Ordinal);
+            RosterRead?.Invoke();
             SyncFleetCards();
         }
+
+        // The names the last whole roster read published for current sessions (a fleet name, or a title a person gave): Launch's
+        // duplicate check, with no read of its own; none after a failed read, leaving the host to say.
+        public IReadOnlySet<string> RosterNames { get; private set; } = new HashSet<string>(StringComparer.Ordinal);
+        public event Action? RosterRead;
 
         // The cards in the page's order; a card keeps its disclosure state, and takes its machine's actions from its row.
         void SyncFleetCards()

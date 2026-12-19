@@ -62,18 +62,23 @@ public sealed partial class LaunchViewModel
         return (Seed(nameof(Model), t?.Model), Seed(nameof(Effort), t?.Effort), Seed(nameof(Context), t?.Context));
     }
 
-    // After the choices are drawn: a remembered value that did not survive is named at its control.
+    // After every draw: a remembered or picked value that did not survive is named at its control. One that did survive
+    // stays checked, so a later answer that drops it falls back with its note too (ui.md 6.15 rules 3 and 4).
     void Checked(string control, Choice? now, bool applies = true)
     {
-        if (!seeded.Remove(control, out var was)) { return; }
-        if (applies && now?.Value != was.Value) { gone[control] = $"{was.Label} is no longer offered on {Name}. Using the default."; }
+        if (!seeded.TryGetValue(control, out var was)) { return; }
+        if (applies && now?.Value == was.Value) { return; }
+        seeded.Remove(control);
+        if (applies) { gone[control] = $"{was.Label} is no longer offered on {Name}. Using the default."; }
     }
+
+    static readonly HashSet<string> CheckedControls = [nameof(Agent), nameof(Workspace), nameof(Model), nameof(Effort), nameof(Context)];
 
     // The person picked: kept for this machine (and, for Model, Effort and Context, its agent), and that control's note goes.
     void Remember(string? control, Choice value)
     {
         if (control is null) { return; }
-        seeded.Remove(control);
+        if (CheckedControls.Contains(control)) { seeded[control] = value; } else { seeded.Remove(control); }
         if (gone.Remove(control)) { Raise($"{control}Note"); }
         if (machine is not { } m || Prefs?.Invoke() is not { } p || SavePrefs is not { } save) { return; }
         var mem = p.LaunchChoices?.GetValueOrDefault(m.Key) ?? new LaunchMemory();

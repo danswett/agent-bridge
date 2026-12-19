@@ -11,13 +11,16 @@ public sealed partial class LaunchViewModel
     public enum Refusal { Other, NoFolder, NotOffered, Off }
 
     // The host's NotOffered ("model not offered by Desk: 'x' for Copilot; it offers …") and its older
-    // "Unknown effort 'x' for Copilot; …" form.
-    static readonly Regex NotOfferedReason = new(@"^(?<what>agent|workspace|profile|model|effort|context) not offered by .*?(?:: '(?<value>[^']*)')?(?: for [^;]*)?; it offers", RegexOptions.CultureInvariant);
-    static readonly Regex UnknownReason = new(@"^Unknown (?<what>agent|workspace|profile|model|effort|context) '(?<value>[^']*)'", RegexOptions.CultureInvariant);
+    // "Unknown effort 'x' for Copilot; …" form. A value may hold an apostrophe ('Bob's work'), so its
+    // closing quote is the one the host's suffix follows.
+    static readonly Regex NotOfferedReason = new(@"^(?<what>agent|workspace|profile|model|effort|context) not offered by .*?(?:: '(?<value>.*)')?(?: for [^;]*)?; it offers", RegexOptions.CultureInvariant);
+    static readonly Regex UnknownReason = new(@"^Unknown (?<what>agent|workspace|profile|model|effort|context) '(?<value>.*)'(?: for [^;]*?)?(?:;| -) ", RegexOptions.CultureInvariant);
 
     public static (Refusal Kind, string? Control, string? Value) Classify(string? reason, string? code)
     {
-        if (code == "kill-switch" || reason is not null && (reason.StartsWith("launching is turned off", StringComparison.Ordinal) || reason.StartsWith("agent launch is off", StringComparison.Ordinal)))
+        // agents.launch.enabled off refuses only a launch giving the agent launch scope, with the same code: the host's words, not "off".
+        if (reason is not null && reason.StartsWith("agent launch is off", StringComparison.Ordinal)) { return (Refusal.Other, null, null); }
+        if (code == "kill-switch" || reason is not null && reason.StartsWith("launching is turned off", StringComparison.Ordinal))
         {
             return (Refusal.Off, null, null);
         }
@@ -46,7 +49,7 @@ public sealed partial class LaunchViewModel
     {
         var agent = agentLabel ?? (e.Payload as LaunchRequest)?.Agent ?? "the agent";
         return Result(e)?.Code == "executableNotFound"
-            ? $"Couldn't start {agent}: it isn't installed where {NameOr(machineName, "the machine")} looks."
+            ? $"Couldn't start {agent}: {NameOr(machineName)} couldn't find a program it needs to start it."
             : $"Couldn't start {agent}{(e.Reason is { Length: > 0 } f ? $": {Sentence(f)}" : ". Check at the machine.")}";
     }
 
@@ -57,8 +60,9 @@ public sealed partial class LaunchViewModel
     void NextStep(Machine m, Delivery d)
     {
         var (kind, control, _) = Classify(d.Reason, Result(d)?.Code);
-        if (kind is not (Refusal.NoFolder or Refusal.NotOffered)) { return; }
-        if (m == machine && shown) { _ = RefreshAsync(); }
+        // Only for the machine still shown on a page still open: nothing is opened or focused for one left.
+        if (kind is not (Refusal.NoFolder or Refusal.NotOffered) || m != machine || !shown) { return; }
+        _ = RefreshAsync();
         if (kind != Refusal.NotOffered || control is null) { return; }
         if (control is "profile" or "model" or "effort" or "context") { MoreOpen = true; }
         FocusRequested?.Invoke(control);

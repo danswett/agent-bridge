@@ -3862,10 +3862,12 @@ only, the same fields and rules; the native form is that track's decision.
    - **Not remembered:** First message, attachments, the Resume or transfer pick and Fleet name
      (rule 5 suggests a fresh one). Headless and May start agents follow their own rules below,
      not this memory.
-   - **Today** both clients remember all of these but Account, which waits for #7720; rule 7's
-     Approve a folder is in both.
+   - **Today** the Windows app remembers all of these but Account, which waits for #7720, and
+     offers rule 7's Approve a folder. The phone does not yet: it starts from the host's defaults
+     and shows the CLI approval hint until its #7711 slice lands.
    - **Permissions defaults to Allow all** (Q5, Phase 1 grantless) when nothing is remembered,
-     in both clients, and the host's `launch.permissions` default becomes `allowAll` with #7711
+     in the Windows app now and on the phone with its #7711 slice, and the host's
+     `launch.permissions` default becomes `allowAll` with #7711
      ([host-config.md](../host-config.md)). **Ask for permissions** stays offered, and a person's
      remembered Ask is kept. This changes only the prompt mode: approved folders, capability
      checks and person-only checks stay as they are, and no grant is added (#6381 is Phase 2).
