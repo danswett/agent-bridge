@@ -221,7 +221,7 @@ public sealed partial class InboxStore
             r => (Op: r.GetGuid(0), State: (Contract.ReceiptState)r.GetInt32(1), Revision: r.GetInt64(2)),
             session, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, TurnClosedByHost, (since - CloseSlack).UtcTicks);
         var closed = 0;
-        foreach (var (op, state, revision) in open.Where(o => o.Revision < MaxRevisions))
+        foreach (var (op, state, revision) in open.Where(o => o.Revision + 1 < MaxRevisions)) // the last revision stays free for a terminal move
         {
             Record(op, new(state, false, TurnClosedByHost), revision + 1);
             closed++;

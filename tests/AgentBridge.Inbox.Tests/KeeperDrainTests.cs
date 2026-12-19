@@ -240,6 +240,25 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal(0, store.CloseTurnByHost(session, since));
     }
 
+    // Q8's read of #8532: closing a turn never takes the last revision, which is kept for a terminal move, so Processed stays reachable.
+    [Fact]
+    public void A_turn_closed_by_the_host_leaves_the_terminal_revision_free()
+    {
+        using var store = Store();
+        var session = Guid.NewGuid().ToString("D");
+        var op = Admit(store, E(session));
+        var o = store.Outcome(op)!.Value;
+        Assert.Null(store.Transition(op, o.Revision, o.Receipt.Move(S.RuntimeIngested)));
+        while ((o = store.Outcome(op)!.Value).Revision < InboxStore.MaxRevisions - 1)
+        {
+            Assert.Null(store.Transition(op, o.Revision, o.Receipt with { Reason = "r" + o.Revision }));
+        }
+
+        Assert.Equal(0, store.CloseTurnByHost(session, now));
+        o = store.Outcome(op)!.Value;
+        Assert.Null(store.Transition(op, o.Revision, o.Receipt.Move(S.Processed)));
+    }
+
     [Fact]
     public async Task One_drainer_per_session_until_it_ends()
     {
