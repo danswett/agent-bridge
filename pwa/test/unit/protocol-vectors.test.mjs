@@ -17,7 +17,7 @@ import {
 import { checkAnswer } from '../../js/answers.js';
 import { checkReply } from '../../js/replies.js';
 import { checkHistoryRequest, readDelegateEvent, readHistoryResult, readPart, readPrompt, readStart, readTurn } from '../../js/history.js';
-import { checkLaunch, readLaunchOptions, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
+import { checkLaunch, readBriefPreview, readLaunchOptions, readLaunchResult, readTrustQuestion, readTrustResult } from '../../js/launch.js';
 import { acceptOf, nowArgs, readBusy, readUpdateCommandResult, readUpdateState } from '../../js/update.js';
 import { readSignInDevices } from '../../js/signin-devices.js';
 import { readUsage } from '../../js/usage.js';
@@ -265,6 +265,8 @@ const READS = {
   LaunchTuning: { read: (j) => readLaunchOptions({ agents: [{ id: 'copilot', label: 'Copilot', kind: 'copilot', defaults: j }] }).agents[0].defaults },
   LaunchWorkspace: { read: (j) => readLaunchOptions({ workspaces: [j] }).workspaces[0] ?? null },
   ResumableSession: { read: (j) => readLaunchOptions({ resumable: [j] }).resumable[0] ?? null },
+  // what a host's brief.preview answered, as the launch form shows it.
+  BriefPreviewResult: { read: readBriefPreview, exact: true },
   // The form shows where a launch went, not what it was started with.
   LaunchResult: { read: readLaunchResult, unread: ['launched.profile', 'launched.model', 'launched.effort', 'launched.context'] },
   LaunchedWith: { read: (j) => readLaunchResult({ launched: j }).launched, unread: ['profile', 'model', 'effort', 'context'] },
@@ -369,7 +371,22 @@ const BUILDS = {
         launch.transfer = { from: j.transfer.from, session: j.transfer.session, ...(c ? { command: { body: c.body, by: c.by, mac: c.mac } } : {}) };
       }
       if (j.attachments) { launch.attachments = j.attachments.map((a) => ({ id: a.id })); }
+      if (j.launchBrief) { launch.launchBrief = { role: j.launchBrief.role, provider: j.launchBrief.provider, shownDigest: j.launchBrief.shownDigest }; }
       return sentBy(LaunchService, 'launch', j.request, (s) => s.submit({ hostId: 'h', launch }));
+    },
+  },
+  // The form's brief choice, as it goes in a launch.
+  LaunchBriefChoice: {
+    build: async (j) => (await BUILDS.LaunchRequest.build({ request: '00000000-0000-4000-8000-000000000000', agent: 'copilot', workspace: 'B', prompt: 'x', launchBrief: j })).launchBrief,
+  },
+  // As the launch form asks for the brief it shows.
+  BriefPreviewRequest: {
+    build: async (j) => {
+      const t = fakeTransport();
+      const p = new HostClient(t, { timeoutMs: 1000 }).briefPreview(j.role, j.provider);
+      await respond(t, 'brief.preview', { text: '', digest: `sha256:${'0'.repeat(64)}` });
+      await p;
+      return t.lastRequest('brief.preview').data;
     },
   },
   FocusRequest: {
@@ -455,6 +472,7 @@ const BUILDS = {
 
 // Records the PWA neither reads nor builds through a function these tests can call, and why.
 const NOT_REPLAYED = {
+  LaunchBriefDigest: 'the brief a launch was composed from, on the host\'s launch ledger and fleet status; the PWA never receives it',
   RosterFieldObservedAt: 'host registry observation stamps are not projected by the PWA yet',
   RosterScreenProof: 'host registry screen proof is not projected by the PWA yet (#5793)',
   RosterSessionHealth: 'registry health fields use the signed registry schema, not a standalone PWA record reader',

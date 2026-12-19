@@ -274,6 +274,10 @@ without it hides them and sends no `launchBrief`. Picking both previews the text
 empty first message (the assignment). A `stale` refusal re-reads the preview and says so; the next
 press sends the new digest.
 
+The PWA's Launch form (T5c) does the same, with the same rules and the same words: the two pickers
+show only for a new session on a machine with `launch.brief`, the read-only text sits above
+**First message**, and a `stale` refusal shows the new text for the next press.
+
 ## Folder trust
 
 A pending folder-trust question, in `launch.options`' `trust` and a launch result's `trust`:

@@ -22,7 +22,7 @@
 // choice (../transfer.js); otherwise it says to answer at the machine, and how to allow it.
 import { h } from './dom.js';
 import { ago } from './time.js';
-import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, checkLaunch } from '../launch.js';
+import { ASK, ALLOW_ALL, BRIEF, FLEET_NAME, MAX_PROMPT, TRUST, briefProblem, checkLaunch } from '../launch.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
 import { LINGER_READ_MS } from './receipt.js';
 
@@ -73,6 +73,8 @@ export function describeLaunch(entry, { machineName, session = entry?.detail?.se
       return { text: `${prefix}${sentence(reason)}${retry}`, tone: 'warn' };
     }
     case 'refused':
+      // The brief changed on the machine since the form showed it: the form shows the new text (#settled).
+      if (entry.reason === BRIEF.stale) { return { text: 'Not launched: the launch brief changed on the machine. Its new text is shown; check it and press Launch again.', tone: 'bad' }; }
       return { text: `Not launched: ${sentence(entry.reason ?? 'the machine refused it')}`, tone: 'bad' };
     default:
       return { text: `Couldn't launch${entry.reason ? `: ${sentence(entry.reason)}` : '. Check at the machine.'}`, tone: 'bad' };
@@ -144,6 +146,10 @@ export class LaunchPanel {
   #signing = false;
   // Counts changes of the machine picked, which presence updates for the same one do not.
   #selection = 0;
+  // The launch brief shown (launch.brief): { key, text, digest, error } for the machine, role and provider in key, or null.
+  // Each preview asked for is counted: an answer to one no longer the last is dropped.
+  #brief = null;
+  #briefAsks = 0;
   // Folder-trust answers pressed here, by machine and then question id: { hostId, question,
   // choice, state, data, result, reason, trust }. Kept across machines picked, so a signed answer
   // whose response was lost can still be resent, and one that may have typed is never offered
@@ -240,7 +246,14 @@ export class LaunchPanel {
     e.count = h('span', { class: 'launch-count note', 'aria-live': 'polite' });
     // The name agents find a new session by (fleet tools, messaging): a headless session has no other. Blank sends none.
     e.fleetName = h('input', { type: 'text', name: 'fleetName', maxlength: 64, autocomplete: 'off', placeholder: 'Optional. The name agents find this session by' });
-    for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName]) { c.classList.add('text-input'); }
+    // The launch brief (launch.brief): the machine's standing text for a role and provider, shown read-only and sent as its digest.
+    e.briefRole = h('select', { name: 'briefRole', onchange: () => this.#drawBrief() },
+      h('option', { value: '' }, 'None'), ...BRIEF.roles.map((r) => h('option', { value: r }, r)));
+    e.briefProvider = h('select', { name: 'briefProvider', onchange: () => this.#drawBrief() },
+      h('option', { value: '' }, 'Pick a provider'), ...BRIEF.providers.map((p) => h('option', { value: p }, p)));
+    e.briefNote = h('span', { class: 'note launch-brief-note', 'aria-live': 'polite' });
+    e.briefText = h('pre', { class: 'launch-brief-text', tabindex: 0, hidden: true });
+    for (const c of [e.resume, e.agent, e.workspace, e.profile, e.model, e.effort, e.context, e.permissions, e.prompt, e.fleetName, e.briefRole, e.briefProvider]) { c.classList.add('text-input'); }
     e.fields = {
       resume: field('Resume', e.resume),
       agent: field('Agent', e.agent),
@@ -252,9 +265,13 @@ export class LaunchPanel {
       permissions: field('Permissions', e.permissions),
       headless: h('label', { class: 'check launch-headless', hidden: true }, e.headless, ' Headless (no console: messages go to its inbox)'),
       plan: h('label', { class: 'check launch-plan', hidden: true }, e.plan, ' Plan mode (Codex plans before it acts)'),
+      briefRole: field('Brief role', e.briefRole),
+      briefProvider: field('Brief provider', e.briefProvider),
+      brief: h('div', { class: 'launch-field launch-brief', hidden: true }, h('span', { class: 'launch-label' }, 'Launch brief'), e.briefNote, e.briefText),
       prompt: field('First message', e.prompt, e.count),
       fleetName: field('Fleet name', e.fleetName),
     };
+    for (const name of ['briefRole', 'briefProvider']) { e.fields[name].hidden = true; }
     e.note = h('p', { class: 'note launch-note', role: 'status' });
     e.busy = h('p', { class: 'note warn launch-busy', role: 'status', hidden: true });
     // How old the choices shown are, and why they could not be renewed. Not a live region: it is rewritten only when a draw finds its words changed.
@@ -347,6 +364,9 @@ export class LaunchPanel {
     this.#selection++;
     this.#localLine = null;
     this.#target = target;
+    // Another machine's brief may differ: it is asked for again, and one still on its way is dropped.
+    this.#brief = null;
+    this.#briefAsks++;
     // What the machine last said, kept from a background ask: shown at once, with its age.
     // A machine held (#269) when picked shows its held note, not a form: its choices are asked
     // for once it is current again, as before the cache.
@@ -632,6 +652,7 @@ export class LaunchPanel {
     this.#drawHeadless();
     e.fields.prompt.hidden = false;
     e.fields.fleetName.hidden = !!resume;
+    this.#drawBrief();
     e.prompt.placeholder = agent?.needsPrompt && !resume ? `${agent.label} starts on a first message: what should it do?` : 'What should the session do first? (optional)';
 
     const noAgent = o.agents.length === 0;
@@ -676,6 +697,60 @@ export class LaunchPanel {
     e.count.classList.toggle('warn', n > MAX_PROMPT);
   }
 
+  // The brief is only for a new session (not a resume, nor one brought from another machine) on a machine that composes it.
+  #briefShown() { return !!this.#target?.brief && !this.#target.held && !this.#resumable(); }
+
+  #briefKey() { return `${this.#target?.hostId}\n${this.els.briefRole.value}\n${this.els.briefProvider.value}`; }
+
+  #drawBrief() {
+    const e = this.els;
+    const shown = this.#briefShown();
+    const role = shown ? e.briefRole.value : '';
+    e.fields.briefRole.hidden = !shown;
+    e.fields.briefProvider.hidden = !role;
+    e.fields.brief.hidden = !role;
+    if (!role) { return; }
+    if (!e.briefProvider.value) {
+      e.briefNote.textContent = 'Pick a provider to see the brief.';
+      e.briefText.hidden = true;
+      return;
+    }
+    // Picking the role or provider, or another machine, asks for it again.
+    if (this.#brief?.key !== this.#briefKey()) { this.#previewBrief(); }
+    const b = this.#brief;
+    const text = b?.error ? `Couldn't read the brief: ${sentence(b.error)}` : b?.digest ? '' : 'Reading the brief…';
+    if (e.briefNote.textContent !== text) { e.briefNote.textContent = text; }
+    e.briefText.hidden = !b?.digest;
+    if (b?.digest && e.briefText.textContent !== b.text) { e.briefText.textContent = b.text; }
+  }
+
+  #previewBrief() {
+    const target = this.#target;
+    const key = this.#briefKey();
+    const ask = ++this.#briefAsks;
+    this.#brief = { key, text: '', digest: null, error: null };
+    let timer;
+    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('the machine did not answer in time')), LaunchPanel.briefTimeoutMs); });
+    Promise.race([Promise.resolve().then(() => target.brief.preview(this.els.briefRole.value, this.els.briefProvider.value)), late])
+      .then((r) => ({ key, text: r.text, digest: r.digest, error: null }), (err) => ({ key, text: '', digest: null, error: err?.message ?? String(err) }))
+      .then((b) => {
+        clearTimeout(timer);
+        if (ask !== this.#briefAsks) { return; }
+        this.#brief = b;
+        this.#drawBrief();
+      });
+  }
+
+  // What the form picked for the launch brief: { role, provider, shownDigest }, any not yet had left out; null for None.
+  #briefChoice() {
+    const e = this.els;
+    if (e.fields.briefRole.hidden || !e.briefRole.value) { return null; }
+    const choice = { role: e.briefRole.value };
+    if (e.briefProvider.value) { choice.provider = e.briefProvider.value; }
+    if (choice.provider && this.#brief?.key === this.#briefKey() && this.#brief.digest) { choice.shownDigest = this.#brief.digest; }
+    return choice;
+  }
+
   // session.launch's settings, as picked. Model, effort and context always go: "" is the
   // agent's own default, which the picker offers alongside the machine's.
   settings() {
@@ -696,6 +771,8 @@ export class LaunchPanel {
     if (!e.fields.headless.hidden && e.headless.checked) { launch.headless = true; }
     // Omitted unless ticked, never false: a host from before the field sees the request it always saw.
     if (!e.fields.plan.hidden && e.plan.checked) { launch.plan = true; }
+    const brief = this.#briefChoice();
+    if (brief) { launch.launchBrief = brief; }
     return launch;
   }
 
@@ -712,6 +789,7 @@ export class LaunchPanel {
         ? this.#options.workspaces.length ? 'pick a workspace' : `no workspace is approved on this machine yet; approve one at the machine (${APPROVE_HINT})`
         : null)
       ?? (launch.transfer && !target.transfers ? `this machine does not take sessions from other machines` : null)
+      ?? briefProblem(launch)
       ?? (launch.transfer ? null : checkLaunch(launch))
       ?? (launch.fleetName != null && !FLEET_NAME.test(launch.fleetName) ? 'a fleet name is 1 to 64 letters, digits, spaces or _.+()- characters' : null)
       ?? (launch.headless && this.#options.workspaces.find((w) => w.label === launch.workspace)?.isolate
@@ -819,6 +897,8 @@ export class LaunchPanel {
   #askedAt = 0;
   // How often a machine shown only for its questions, with none shown, is asked again on updates.
   static recheckMs = 30000;
+  // How long a brief.preview is waited for, as the desktop's.
+  static briefTimeoutMs = 20000;
   #results = new Map();
 
   #answersFor(hostId) {
@@ -1034,6 +1114,8 @@ export class LaunchPanel {
     const started = entry?.state === 'done' && ['started', 'unconfirmed'].includes(entry.outcome);
     if (failed || started) { this.#headlessFor = { copilot: started, codex: false }; this.#drawHeadless(); }
     if (entry?.state !== 'done') { return; }
+    // The machine's brief changed since it was shown: its new text is asked for, so the next press sends what is shown.
+    if (entry.outcome === 'refused' && entry.reason === BRIEF.stale && hostId === this.#target?.hostId) { this.#brief = null; this.#drawBrief(); }
     if (entry.outcome === 'started') { this.els.prompt.value = ''; this.#drawCount(); this.#clearName(entry.answer?.fleetName); this.#openSession(false); }
     // What it offers has changed: a resumed session is no longer resumable, a worktree counts. A
     // busy that names a folder-trust question may name one that can be answered now, which the

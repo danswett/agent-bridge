@@ -9,7 +9,7 @@ import { Capabilities, Events, Ops, readAnswerResult, readReplyResult, readAttac
 import { PatchError, applyPatch, readPatch, readHandles, resolveId } from './session-patch.js';
 import { USAGE, readUsage } from './usage.js';
 import { UPDATE, readUpdateState } from './update.js';
-import { LAUNCH, TRUST, readLaunchOptions, readLaunchResult, readTrustResult } from './launch.js';
+import { BRIEF, LAUNCH, TRUST, readBriefPreview, readLaunchOptions, readLaunchResult, readTrustResult } from './launch.js';
 import { SIGN_IN } from './auth-state.js';
 import { Limits, hostJsonBytes } from './answers.js';
 import { checkReply } from './replies.js';
@@ -259,6 +259,13 @@ export class HostClient {
 
 // launch.options: what session.launch can name on this machine now.
   async launchOptions() { return readLaunchOptions(await this.request(LAUNCH.options)); }
+
+  // brief.preview (launch.brief): the standing brief this machine would compose for a role and provider, and its digest.
+  async briefPreview(role, provider) {
+    const result = readBriefPreview(await this.request(BRIEF.preview, { role, provider }));
+    if (!result) { throw new HostError(BRIEF.preview, 'the machine sent a brief this app cannot read'); }
+    return result;
+  }
 
   // Launches or resumes a session: data is session.launch's settings with a request. A host
   // answers once the session has registered, which it waits up to a minute for, after making a
