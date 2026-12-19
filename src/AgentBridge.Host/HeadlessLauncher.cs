@@ -477,17 +477,20 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!suspending.Wait(0)) { log("not stopping for the update yet: a headless keeper is being refreshed"); return null; }
         try
         {
-            if (Existing() is not { } current) { return new([], true); }
+            // Q2 GPT on #8626: a refresh still waiting for its keeper (its row suspended, so not among these) is waited for too when the stop
+            // is given back; otherwise the bulk resume would start its session while the old keeper still holds the drain.
+            KeeperProcess[] refreshing = ending is { Process: { } p } ? [p] : [];
+            if (Existing() is not { } current) { return new(refreshing, true); }
             var keepers = Channels.Connected().Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
                 .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);
-            if (keepers.Count == 0) { return new([], true); }
+            if (keepers.Count == 0) { return new(refreshing, true); }
             var (busy, suspended) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
             if (busy is not null) { log($"not stopping for the update yet: headless session {busy[..Math.Min(8, busy.Length)]} is in a turn"); return null; }
             using var bound = new CancellationTokenSource(EndSend);
             var sent = await Task.WhenAll(suspended.Select(request => Channels.EndAsync(request, bound.Token)
                 .ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default)));
             var missed = sent.Count(s => !s);
-            var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().ToList();
+            var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().Concat(refreshing).ToList();
             log(missed == 0 ? $"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"
                 : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
             return new(ended, missed == 0);
