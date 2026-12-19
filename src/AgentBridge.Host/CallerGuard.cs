@@ -165,14 +165,16 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
     }
 
     // #8813: a console opened inside an ssh login sits between the caller and sshd, so look past the
-    // nearest launcher for sshd. Anything unattended or any svchost first means it is not a login's.
+    // nearest launcher for sshd. Anything unattended, any svchost, a parent that cannot be read, or an
+    // sshd.exe that is not the one Windows OpenSSH installs, first, means it is not a login's.
+    static readonly string Sshd = (OperatingSystem.IsWindows() ? Environment.SystemDirectory : @"C:\Windows\System32") + @"\OpenSSH\sshd.exe";
+
     static bool UnderSsh(IReadOnlyList<PeerProcess> chain)
     {
         foreach (var process in chain.Skip(1))
         {
-            var file = AgentAncestry.FileName(process.Image);
-            if (file is null) { continue; }
-            if (file.Equals("sshd.exe", StringComparison.OrdinalIgnoreCase)) { return true; }
+            if (AgentAncestry.FileName(process.Image) is not { Length: > 0 } file) { return false; }
+            if (file.Equals("sshd.exe", StringComparison.OrdinalIgnoreCase)) { return string.Equals(process.Image, Sshd, StringComparison.OrdinalIgnoreCase); }
             if (Unattended.Contains(file) || file.Equals("svchost.exe", StringComparison.OrdinalIgnoreCase)) { return false; }
         }
         return false;

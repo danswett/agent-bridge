@@ -153,6 +153,10 @@ public sealed class CallerGuardTests
     [InlineData(false, 0, "taskhostw|sshd")]
     [InlineData(false, 0, "conhost|taskhostw|sshd")]
     [InlineData(false, 0, "conhost|scheduler|sshd")]
+    [InlineData(false, 0, "conhost|svchost|sshd")]
+    [InlineData(false, 0, "conhost|unreadable|sshd")]
+    [InlineData(false, 0, "conhost|spoofed|sshd")]
+    [InlineData(false, 0, "conhost|spoofed|services")]
     public void An_ssh_login_counts_through_a_console_opened_inside_it(bool person, int session, string above)
     {
         const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";
@@ -166,6 +170,9 @@ public sealed class CallerGuardTests
             {
                 "scheduler" => P(7, @"C:\Windows\System32\svchost.exe", 1),
                 "sshd" => P(id--, @"C:\Windows\System32\OpenSSH\sshd.exe", 2),
+                // Only the image Windows OpenSSH installs counts, not any file named sshd.exe.
+                "spoofed" => P(id--, @"C:\Users\me\tools\OpenSSH\sshd.exe", 2),
+                "unreadable" => new PeerProcess(id--, T0, null),
                 _ => P(id--, $@"C:\Windows\System32\{name}.exe", 2),
             });
         }
