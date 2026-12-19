@@ -226,6 +226,23 @@ export class HistoryView {
   // onLoadEarlier(): the person asked for the page before the oldest turn (the button, or Try again).
   onLoadEarlier = null;
 
+  // gapNode(turnId) -> what the card draws after that turn, or null; leadNode() -> what it draws
+  // above the oldest turn, or null (its delegate lines, ui.md §6.4 D1/D4). arrange() puts them
+  // where they now go.
+  gapNode = () => null;
+  leadNode = () => null;
+  #noteShown = false;
+
+  arrange() {
+    const turns = [...this.element.children].filter((n) => n.classList.contains('history-turn'));
+    const lead = this.leadNode();
+    const nodes = [this.#top, this.#noteShown ? this.#noteNode : null, lead, ...turns.flatMap((n) => [n, this.gapNode(n.dataset.turn)])].filter(Boolean);
+    this.anchor(() => {
+      syncChildren(this.element, nodes);
+      this.element.hidden = !turns.length && !this.#noteShown && !lead && this.#top.hidden;
+    });
+  }
+
   // Draws the line above the oldest turn; the turns below stay where they are on screen.
   #drawTop(plan) {
     if ((plan?.kind ?? null) === this.#topKind && (plan?.text ?? null) === this.#topText) { return; }
@@ -308,10 +325,14 @@ export class HistoryView {
     const keep = new Map();
     const nodes = [this.#top];
     this.hosted = false;
+    this.#noteShown = !!note;
     if (note) {
       if (this.#noteNode?.textContent !== note) { this.#noteNode = h('p', { class: 'history-meta history-state' }, note); }
       nodes.push(this.#noteNode);
     }
+    const lead = this.leadNode();
+    if (lead) { nodes.push(lead); }
+    let count = 0;
     for (const t of turns.slice(from)) {
       // Turns are replaced when they change, so the same object is the same drawing.
       const { placements, keptQuestions } = questionPlaces(t, inline);
@@ -344,6 +365,9 @@ export class HistoryView {
       }
       keep.set(t.id, { turn: t, sender, node, placements, keptQuestions });
       nodes.push(node);
+      count += 1;
+      const gap = this.gapNode(t.id);
+      if (gap) { nodes.push(gap); }
     }
     this.#drawn = keep;
     // A live exchange re-renders this on every update with the same drawn turns, and a new message
@@ -352,9 +376,9 @@ export class HistoryView {
     // drawn stay where they are; only turns that are gone (or rebuilt) are taken out, and the new
     // ones put in their place.
     syncChildren(this.element, nodes);
-    const shown = nodes.length > 1;
+    const shown = count > 0 || !!note;
     this.#drawTop(this.onLoadEarlier ? topPlan(snapshot) : null);
-    this.element.hidden = !shown && this.#top.hidden;
+    this.element.hidden = !shown && !lead && this.#top.hidden;
     this.#ticker.refresh();
     if (this.#backlog.length) { this.#schedule(); }
     return shown;
@@ -382,7 +406,7 @@ export class HistoryView {
       this.#drawn.set(t.id, { turn: t, sender: senderOf(t, this.machineName), node: turnView(t, this.#inline, this.machineName), ...places });
     }
     if (batch.length) {
-      const nodes = batch.map((t) => this.#drawn.get(t.id).node);
+      const nodes = batch.flatMap((t) => [this.#drawn.get(t.id).node, this.gapNode(t.id)]).filter(Boolean);
       const top = this.element.querySelector(':scope > .history-turn');
       this.anchor(() => { if (top) { top.before(...nodes); } else { this.element.append(...nodes); } this.element.hidden = false; });
             this.#ticker.refresh();

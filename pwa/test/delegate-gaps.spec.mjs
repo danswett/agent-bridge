@@ -1,0 +1,59 @@
+// Delegate lines between messages (ui.md §6.4, #661 D1/D4): each sits in the gap its time puts it
+// in, after an earlier message's turn rather than under the latest reply, and those older than
+// the oldest message shown fold into the Earlier line at the top.
+import { test, expect } from '@playwright/test';
+import { open } from './nav.mjs';
+
+const ID = 'gapped';
+
+// count turns 10 minutes apart, the latest 10 minutes ago; delegates timed in minutes ago.
+async function gapped(page, count, delegates) {
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  await page.evaluate(({ id, count, delegates }) => {
+    const ago = (m) => new Date(Date.now() - m * 60000).toISOString();
+    const turns = Array.from({ length: count }, (_, i) => ({ id: `t${i}`, kind: 'person', at: ago((count - i) * 10),
+      prompt: { from: 'person', text: `Message ${i}` }, parts: [{ id: `t${i}-1`, kind: 'response', text: `Reply ${i}` }] }));
+    const d = window.agentBridgeDemo;
+    const t = turns.at(-1);
+    d.host.historyTurns.set(id, turns);
+    d.upsert({ id, agent: 'copilot', title: 'Gapped', status: 'idle', updatedAt: t.at,
+      subagents: delegates.map((a) => ({ kind: 'background', shells: 0, ...a, startedAt: ago(a.startedAt), endedAt: a.endedAt ? ago(a.endedAt) : undefined })),
+      activity: { turn: t.id, kind: t.kind, responseTurn: t.id, responseId: t.parts[0].id,
+        userMessage: t.prompt.text, userMessageFrom: t.prompt.from, response: t.parts[0].text, turnCount: count } });
+  }, { id: ID, count, delegates });
+  return open(page, ID);
+}
+
+test('a delegate that started and reported back between two earlier messages is one line after the first of them, and one started since is under the latest reply', async ({ page }) => {
+  const v = await gapped(page, 3, [
+    { id: 'mid', name: 'Mid run', status: 'idle', outcome: 'done', startedAt: 25, endedAt: 22 },
+    { id: 'now', name: 'Now run', status: 'working', startedAt: 5 },
+  ]);
+  const after = v.locator('.history > [data-turn="t0"] + .delegate-events');
+  await expect(after.locator('li.delegate-event')).toHaveCount(1);
+  await expect(after).toContainText('Mid run');
+  await expect(after).toContainText('reported back');
+  const live = v.locator('.agent-block .delegate-events li.delegate-event');
+  await expect(live).toHaveCount(1);
+  await expect(live).toContainText('Now run');
+  await expect(v.locator('.history > [data-turn="t1"] + .delegate-events')).toHaveCount(0);
+});
+
+test('delegates older than the oldest message shown fold into one Earlier line at the top that opens to their lines', async ({ page }) => {
+  const v = await gapped(page, 45, [
+    { id: 'early', name: 'Early run', status: 'idle', outcome: 'done', startedAt: 500, endedAt: 490 },
+  ]);
+  const earlier = v.locator('.history > .delegate-events').first();
+  const toggle = earlier.locator('.delegate-fold-toggle');
+  await expect(toggle).toHaveText('Earlier · 1 delegate started, 1 reported back');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  expect(await earlier.evaluate((n) => n.previousElementSibling?.classList.contains('history-top') && n.nextElementSibling?.classList.contains('history-turn'))).toBe(true);
+  await toggle.focus();
+  await page.keyboard.press('Enter');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(toggle).toBeFocused();
+  await expect(earlier.locator('.delegate-fold-lines li.delegate-event')).toHaveCount(1);
+  await expect(earlier.locator('.delegate-fold-lines')).toContainText('Early run');
+  await expect(v.locator('.agent-block .delegate-events')).toBeHidden();
+});
