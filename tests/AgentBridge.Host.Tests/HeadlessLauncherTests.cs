@@ -569,23 +569,36 @@ public sealed class HeadlessLauncherTests : IDisposable
         Move(AgentBridge.Inbox.Contract.ReceiptState.ProviderAdmitted);
         async Task Until(Func<bool> done) { for (var i = 0; i < 500 && !done(); i++) { await Task.Delay(10); } Assert.True(done()); }
         var idleKeeper = Store()!.Launch(idle.Key)!;
-
-        var waiting = headless.SuspendForUpdateAsync(TimeSpan.FromMinutes(10));
+        // The idle keeper is held at once; the busy one only once its turn ends (end), and is then held too.
+        async Task<HeadlessLauncher.TurnHold> HoldTurnsAfter(Action end)
+        {
+            var hold = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+            await Until(() => Store()!.Launch(idle.Key)!.Suspended);
+            end();
+            return await hold;
+        }
+        var waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
         await Until(() => headless.TurnWaiting is not null);
         Assert.Equal((1, now.AddMinutes(10)), headless.TurnWaiting!.Value);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
         now = now.AddMinutes(10);
-        Assert.Null(await waiting);
+        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
         Assert.Equal(idleKeeper, Store()!.Launch(idle.Key));
         Assert.Null(headless.TurnWaiting);
         Assert.Empty(idle.Channel.Sent);
         Assert.Empty(busy.Channel.Sent);
 
-        waiting = headless.SuspendForUpdateAsync(TimeSpan.FromMinutes(10));
-        await Until(() => Store()!.Launch(idle.Key)!.Suspended);
-        Assert.False(waiting.IsCompleted);
-        Move(AgentBridge.Inbox.Contract.ReceiptState.Processed);
-        var suspension = (await waiting)!;
+        // A hold the update then does not use (its fence refused) gives every keeper back.
+        using (await HoldTurnsAfter(() => Move(AgentBridge.Inbox.Contract.ReceiptState.Processed)))
+        {
+            Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
+        }
+        Assert.Equal(idleKeeper, Store()!.Launch(idle.Key));
+        Assert.False(Store()!.Launch(busy.Key)!.Suspended);
+
+        var held = await HoldTurnsAfter(() => { });
+        Assert.Empty(busy.Channel.Sent);
+        var suspension = (await headless.SuspendForUpdateAsync(held))!;
         Assert.Equal([Keeper, Keeper], suspension.Ended);
         Assert.True(suspension.Complete);
         Assert.Equal(["keeper.end"], idle.Channel.Sent);

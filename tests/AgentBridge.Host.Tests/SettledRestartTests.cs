@@ -236,6 +236,45 @@ public sealed class SettledRestartTests
         Assert.Null(gate.TryEnterDelivery());
     }
 
+    // #8864: a person's update holds the sessions' turns before the delivery fence, so a turn still running can be delivered to and commit
+    // while it is waited for; the fence is then taken and the hold handed to the suspension. Unused (busy or refused), the hold is given back.
+    [Fact]
+    public async Task An_update_holds_turns_before_the_fence_so_a_running_turn_can_still_be_delivered_to()
+    {
+        var gate = new DeliveryGate();
+        var stops = new PlannedStops(gate, Bound, _ => { });
+        var steps = new Steps();
+        var taken = false;
+        var hold = new Released(() => { if (!taken) { steps.Add("given back"); } });
+        Task<IDisposable> HoldTurns(CancellationToken _)
+        {
+            using var midTurn = gate.TryEnterDelivery();
+            steps.Add(midTurn is null ? "delivery refused" : "delivered");
+            return Task.FromResult<IDisposable>(hold);
+        }
+        Task<IDisposable?> Suspend(IDisposable? held, CancellationToken _, bool busy)
+        {
+            steps.Add(gate.TryEnterDelivery() is null && held == hold ? "suspended under the fence" : "unfenced");
+            taken = !busy;
+            return Task.FromResult<IDisposable?>(busy ? null : new Released(() => steps.Add("resumed")));
+        }
+
+        using (var stop = await stops.PrepareUpdateStopAsync(HoldTurns, (h, ct) => Suspend(h, ct, busy: false)))
+        {
+            Assert.NotNull(stop);
+            Assert.Null(gate.TryEnterDelivery());
+        }
+        Assert.Equal(["delivered", "suspended under the fence", "resumed"], steps.Seen());
+
+        steps.Taken.Clear();
+        Assert.Null(await stops.PrepareUpdateStopAsync(HoldTurns, (h, ct) => Suspend(h, ct, busy: true)));
+        Assert.Equal(["delivered", "suspended under the fence", "given back"], steps.Seen());
+        using (var after = gate.TryEnterDelivery()) { Assert.NotNull(after); }
+
+        await Assert.ThrowsAsync<TurnsBusyException>(() => stops.PrepareUpdateStopAsync(_ => throw new TurnsBusyException(2, Bound), null));
+        using (var after = gate.TryEnterDelivery()) { Assert.NotNull(after); }
+    }
+
     [Fact]
     public async Task Without_a_usage_monitor_a_restart_hands_over_then_stops_unless_already_stopping()
     {

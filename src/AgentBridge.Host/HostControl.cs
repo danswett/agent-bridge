@@ -381,6 +381,7 @@ public sealed class HostControl
                         log("not stopping for the update: the app that asked went before deliveries here finished");
                         throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
                     }
+                    catch (TurnsBusyException e) { throw new InvalidOperationException(e.Message); }
                     if (prepared is null) { throw new InvalidOperationException(HostStopRequest.DeliveryBusy); }
                     if (gone.IsCancellationRequested || channel.Closed.IsCompleted)
                     {
