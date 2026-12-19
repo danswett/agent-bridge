@@ -21,7 +21,7 @@ public sealed class SupervisorHandOverTests
     int stops, exits;
 
     // As Program composes it, with the fence's wait shortened: the real gate and the real planned stops decide.
-    SupervisorHandOver HandOver(PlannedStops planned) => new(() => owns, async _ => await planned.PrepareStopAsync(TimeSpan.FromMilliseconds(50)) is not null,
+    SupervisorHandOver HandOver(PlannedStops planned) => new(() => owns, _ => planned.CloseForHandOverAsync(TimeSpan.FromMilliseconds(50)),
         () => { Interlocked.Increment(ref stops); stopped.TrySetResult(); }, () => Interlocked.Increment(ref exits), time, m => { lock (logged) { logged.Add(m); } });
 
     PlannedStops Planned() => new(gate, TimeSpan.FromMilliseconds(50), _ => { });
@@ -55,6 +55,27 @@ public sealed class SupervisorHandOverTests
         Assert.Equal(1, Volatile.Read(ref stops));
         Assert.Contains(logged, m => m.Contains("still in progress") && m.Contains("leaving all the same"));
         Assert.True(other is null || !other.IsCompleted);
+    }
+
+    // R8 P2 on #8507: a hand-over whose wait for the fence timed out must not hand the fence back. Before, the refused
+    // stop reopened admissions, so a delivery or a restart could start in the host's last second.
+    [Fact]
+    public async Task A_hand_over_whose_wait_times_out_stays_closed_to_deliveries_and_restarts()
+    {
+        var planned = Planned();
+        var typing = gate.TryEnterDelivery();
+        Assert.NotNull(typing);
+        var handOver = HandOver(planned);
+
+        handOver.Accept();
+        await handOver.LeaveAsync();
+        typing!.Dispose();
+
+        Assert.Contains(logged, m => m.Contains("still in progress"));
+        Assert.Null(gate.TryEnterDelivery());
+        Assert.Null(gate.TryExclude(TimeSpan.FromSeconds(5), out _));
+        Assert.True(planned.RestartToken().IsCancellationRequested);
+        Assert.False(planned.TryCommitRestart(CancellationToken.None, () => { }));
     }
 
     // The second latch (a journal doubt, set once and never cleared) refuses an update's departure, not a stop.

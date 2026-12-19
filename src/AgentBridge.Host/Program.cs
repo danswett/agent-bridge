@@ -1295,7 +1295,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // in the product asks. It closes the stop fence without waiting on its answer, stops as an update's host.stop does (two field writes: no
     // wait for usage probes, and the hook intake left for the next host), and exits by its own clock.
     control.HandOver = new SupervisorHandOver(() => SupervisorHandOver.Owns(AppContext.BaseDirectory),
-        async grace => await plannedStops.PrepareStopAsync(grace) is not null,
+        plannedStops.CloseForHandOverAsync,
         () => { usageMonitor?.AbandonProbesForUpdate(); runningIntake?.PrepareForReplacement(); stop.Cancel(); }, SupervisorHandOver.ExitNow, TimeProvider.System, Log);
     LocalServer? local = null;
     var liteLink = new AgentBridge.Host.Lite.RelayLiteLink(service.LiteReceiver, identity.Key.Public, () => identity.Account?.AccountId ?? "");

@@ -8,6 +8,8 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
     readonly Lock state = new();
     CancellationTokenSource restart = new();
     bool stopping;
+    // A hand-over never gives the host back: no restart commits after it, even once its fence wait has timed out.
+    bool handedOver;
 
     // Called when a stop holds the delivery fence, or a restart commits (S6): the lane pump stops draining then, never before.
     public Action? StopHeld { get; set; }
@@ -28,14 +30,14 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
 
     public CancellationToken RestartToken()
     {
-        lock (state) { return stopping ? new CancellationToken(true) : restart.Token; }
+        lock (state) { return stopping || handedOver ? new CancellationToken(true) : restart.Token; }
     }
 
     public bool TryCommitRestart(CancellationToken interrupted, Action handover)
     {
         lock (state)
         {
-            if (stopping || interrupted.IsCancellationRequested) { return false; }
+            if (stopping || handedOver || interrupted.IsCancellationRequested) { return false; }
             BeginPumpStop();
             try { handover(); }
             catch
@@ -45,6 +47,22 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
             }
             return true;
         }
+    }
+
+    // The hand-over's close (SupervisorHandOver): closed to new deliveries and restarts for good at once, then the same
+    // bounded wait for those already typing. Null from the wait only says so; nothing it closed is reopened.
+    public async Task<bool> CloseForHandOverAsync(TimeSpan wait)
+    {
+        CancellationTokenSource interrupt;
+        lock (state)
+        {
+            handedOver = true;
+            interrupt = restart;
+        }
+        gate.CloseForGood();
+        // Outside the lock: a waiting restart's callbacks may ask this class again.
+        interrupt.Cancel();
+        return await PrepareStopAsync(wait).ConfigureAwait(false) is not null;
     }
 
     public async Task<IDisposable?> PrepareStopAsync(TimeSpan? wait = null, CancellationToken cancellation = default)
@@ -85,7 +103,7 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         lock (state)
         {
             // A refused stop never cancelled the token a waiting restart holds, so it stays.
-            if (restart.IsCancellationRequested) { restart = new CancellationTokenSource(); }
+            if (restart.IsCancellationRequested && !handedOver) { restart = new CancellationTokenSource(); }
             try { if (abortPump) { AbortPumpStop(); } }
             finally { stopping = false; }
         }

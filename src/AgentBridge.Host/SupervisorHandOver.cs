@@ -86,8 +86,22 @@ sealed class SupervisorHandOver(Func<bool> supervisorOwns, Func<TimeSpan, Task<b
     // (HostSupervisor): the supervisor starts the next host.
     public static void ExitNow()
     {
-        // Environment.Exit runs exit handlers, and one that hangs would keep a host that said it was leaving.
-        _ = Task.Delay(TimeSpan.FromMilliseconds(300)).ContinueWith(_ => { using var self = System.Diagnostics.Process.GetCurrentProcess(); self.Kill(); }, TaskScheduler.Default);
+        // Environment.Exit runs exit handlers, and one that hangs would keep a host that said it was leaving. The fallback
+        // keeps exit code 0 too: Process.Kill ends a process with -1, which the launcher reads as a crash and restarts.
+        _ = Task.Delay(TimeSpan.FromMilliseconds(300)).ContinueWith(_ => Terminate(), TaskScheduler.Default);
         Environment.Exit(0);
     }
+
+    static void Terminate()
+    {
+        if (OperatingSystem.IsWindows()) { TerminateProcess(GetCurrentProcess(), 0); }
+        else { using var self = System.Diagnostics.Process.GetCurrentProcess(); self.Kill(); }
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    static extern bool TerminateProcess(nint process, uint exitCode);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern nint GetCurrentProcess();
 }
