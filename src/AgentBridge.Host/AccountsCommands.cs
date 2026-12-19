@@ -51,7 +51,13 @@ public static class AccountsCommands
                         if (Ready(args[2], "copilot", vault, error) is { } refused) { return refused; }
                         var value = userToken()?.Trim();
                         if (string.IsNullOrEmpty(value)) { error.WriteLine($"{LegacyVariable} is not set in your user environment; nothing to import."); return 1; }
-                        var (settings, _) = HostSettings.Load(folder);
+                        // A config.json or launch section that does not load reads as defaults, losing launch.copilotAccount.
+                        var (settings, problem) = HostSettings.Load(folder);
+                        if ((problem ?? settings.LaunchProblems.FirstOrDefault()) is { } broken)
+                        {
+                            error.WriteLine($"{broken}; fix it first. Nothing was imported.");
+                            return 1;
+                        }
                         var code = await Save(path, vault!, args[2], "copilot", settings.Launch.CopilotAccount, "imported from " + LegacyVariable, value, args.Contains("--use"), check, output, error);
                         if (code == 0) { output.WriteLine($"{LegacyVariable} in your user environment is unchanged; remove it yourself once launches use the saved token."); }
                         return code;

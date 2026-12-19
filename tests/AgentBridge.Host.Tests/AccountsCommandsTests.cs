@@ -219,6 +219,22 @@ public sealed class AccountsCommandsTests : IDisposable
         NoValueShown();
     }
 
+    // #8449 (#7203 CCR): a launch section that does not load reads as defaults, so the copilotAccount pin would be lost and the
+    // import checked against no login at all. The problem is named and nothing is checked or saved.
+    [Fact]
+    public async Task Import_env_refuses_a_launch_section_that_does_not_load_before_checking_the_token()
+    {
+        userToken = EnvValue;
+        File.WriteAllText(Path.Combine(folder, HostSettings.FileName), """{"version":1,"launch":{"copilotAccount":"octo-work","agents":{"copilot":{"account":{"source":"env"}}}}}""");
+
+        Assert.Equal(1, await Run("import-env", "personal", "--use"));
+
+        Assert.Contains("launch.agents.copilot.account", error.ToString());
+        Assert.Empty(checks);
+        Assert.Empty(vault.Saved);
+        NoValueShown();
+    }
+
     [Fact]
     public void Every_change_is_for_a_person_and_listing_is_not()
     {
