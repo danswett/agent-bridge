@@ -25,11 +25,8 @@ public sealed class KeeperLoadCheckOp(Func<bool> enabled, Func<HeadlessLaunch?> 
 
     public object Handle(IProtocolChannel channel, JsonElement data)
     {
-        if (launch() is not { } headless)
-        {
-            return enabled() ? Refused("unavailable", "headless launch is not available on this host yet")
-                : Refused(KeeperRegisterOp.HeadlessOff, "agents.headless.copilot is off on this host");
-        }
+        if (!enabled()) { return Refused(KeeperRegisterOp.HeadlessOff, "agents.headless.copilot is off on this host"); }
+        if (launch() is not { } headless) { return Refused("unavailable", "headless launch is not available on this host yet"); }
         if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Count() != 2
             || !data.TryGetProperty("request", out var r) || r.ValueKind != JsonValueKind.String || !Guid.TryParseExact(r.GetString(), "D", out var request)
             || !data.TryGetProperty("runtime", out var p) || p.ValueKind != JsonValueKind.Number || !p.TryGetInt32(out var runtime) || runtime <= 0)

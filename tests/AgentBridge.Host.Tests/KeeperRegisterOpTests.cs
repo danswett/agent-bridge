@@ -220,6 +220,9 @@ public sealed class KeeperRegisterOpTests : IDisposable
             new { request = request.ToString("D"), runtime = 0 } })
         { Assert.Equal("bad-argument", Reason(LoadCheck(holders).Handle(new Chan(), JsonSerializer.SerializeToElement(bad)))); }
         Assert.Equal(KeeperRegisterOp.HeadlessOff, Reason(new KeeperLoadCheckOp(() => false, () => null, holders).Handle(new Chan(), Check(request))));
+        // Turning headless off fences a load even while the launch service is still up.
+        Assert.Equal(KeeperRegisterOp.HeadlessOff, Reason(new KeeperLoadCheckOp(() => false, () => launch, holders, _ => Keeper,
+            pid => pid == Runtime ? (Keeper.Pid, RuntimeStarted) : (null, null)).Handle(new Chan(), Check(request))));
         Assert.Empty(holders.Asked);
     }
 
