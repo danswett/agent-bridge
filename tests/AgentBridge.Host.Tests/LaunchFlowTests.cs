@@ -462,6 +462,25 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         }
     }
 
+    // #8449 (CCR on #7183): an explicit `login` source for Claude or Codex is applied, so an API key the host inherited never overrides
+    // the agent's own sign-in in the child; with no account set, their variables are left as they were.
+    [Theory]
+    [InlineData("claude", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")]
+    [InlineData("codex", "OPENAI_API_KEY", "CODEX_API_KEY")]
+    public async Task A_Claude_or_Codex_login_source_clears_its_API_key_overrides_in_the_child(string agent, params string[] names)
+    {
+        locator.Installed[agent] = $@"C:\fake\{agent}.exe";
+
+        _ = Launcher(Config()).LaunchAsync(LaunchOf(agent) with { Prompt = "go" }, "phone");
+        await WaitAsync(() => Task.FromResult(starter.Specs.Count == 1));
+        Assert.True(names.All(n => !starter.Specs[0].Environment!.ContainsKey(n)));
+        _ = Launcher(WithAccount(agent, AgentAccount.StoredLogin)).LaunchAsync(LaunchOf(agent) with { Prompt = "go" }, "phone");
+        await WaitAsync(() => Task.FromResult(starter.Specs.Count == 2));
+
+        var environment = starter.Specs[1].Environment!;
+        Assert.All(names, n => Assert.True(environment.TryGetValue(n, out var v) && v is null, n));
+    }
+
     [Fact]
     public async Task A_Copilot_launch_hands_the_child_the_checked_token_and_leaves_GH_TOKEN_and_GITHUB_TOKEN_alone()
     {

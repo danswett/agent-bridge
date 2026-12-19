@@ -25,7 +25,7 @@ owner's P0 preflight fix, is PR #7179.
 
 | Value | Meaning |
 |---|---|
-| `{ "source": "login" }` | The agent's own stored login (`/login` for Copilot and Agency, Claude's or Codex's account file). The host clears **every** variable that agent's credential resolution reads before its stored login (Copilot: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`), so nothing inherited overrides it. These are cleared in the child only; `gh` in that session then uses its own stored login. |
+| `{ "source": "login" }` | The agent's own stored login (`/login` for Copilot and Agency, Claude's or Codex's account file). The host clears **every** variable that agent's credential resolution reads before its stored login (Copilot: `COPILOT_GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_TOKEN`; Claude: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN`; Codex: `OPENAI_API_KEY`, `CODEX_API_KEY`), so nothing inherited overrides it. These are cleared in the child only; `gh` in that session then uses its own stored login. |
 | `{ "source": "token", "name": "<name>" }` | One named token from the machine's token list (below), injected as that agent's variable. `copilot` and `agency` (Agency wraps the Copilot CLI) take this in Phase 1; `claude` and `codex` are login-only (Q3). |
 
 Defaults keep today's behaviour: `copilot` and `agency` use the configured Copilot account (the user-level token,
