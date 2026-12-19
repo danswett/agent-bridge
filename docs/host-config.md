@@ -924,12 +924,15 @@ Closed days still target 30 days; unknown actions, incomplete rows and active-ru
 are not expired. Optional messaging/read/renewal and known stop/answer/gate-control, push,
 audit-failure, fleet resume/limit, script-management and grant-control days are classified for deletion,
 subject to active-run and batch-evidence holds. Held-day classification
-is cached until its length or write time changes. Admission first tries eligible age retirement
+is cached until its length or write time changes. Each unresolved gate intent reserves space
+for its terminal in its own stream. Admission first tries eligible age retirement
 under pressure, preserving a successor as the anchored root and never expiring recent days.
-Retiring grant-control coverage causes grant operations to refuse with `AuditIncomplete`.
-Quota-driven settled-day retirement and
-completion reservations are separate follow-up work.
-If retained evidence cannot fit, appending refuses the audited action
+Under continued quota pressure, closed settled prior days retire through the authenticated
+recovery plan, including when only one old day remains. An incoming grant row protects the
+gated history it needs. Retiring grant-control coverage causes grant operations to refuse with
+`AuditIncomplete`. Explicit archive still moves evidence unchanged; archived bytes do not become
+quota credit.
+If retained evidence plus reservations cannot fit, appending refuses the audited action
 instead of growing past the budget. Sticky `audit-incomplete` still refuses launches.
 Age pruning does not trust a clock jump; unreadable oldest evidence is held. A torn line is not joined to
 the next event. An unwritable log (a read-only folder, a full disk) refuses the action being
@@ -962,6 +965,17 @@ an over-quota append changes no file, returns false and uses the same host-log w
 described above, without prompt text or paths. The caller must refuse the action on false.
 The date and record timestamp use one UTC clock read. Send retention cannot delete launch
 evidence; launch pruning and launch-handler wiring remain in later #1401 slices.
+
+Priority run journals share a 4 MiB payload budget, 8 KiB recovery headroom and 128 run
+directories. Active leases, unknown files, malformed or uncertain history and unresolved
+delivery dependencies prevent retirement. Settled runs use an authenticated retirement
+marker before deletion so interruption can resume without trusting partially deleted history.
+Authenticated mailbox read/drop outcomes settle matching priority dependencies too;
+acceptance alone, damaged history and mismatched sender/target evidence do not.
+If protected evidence fills either cap, new lane delivery is refused for that host
+run; it does not fall back to unaudited messaging or delete uncertain evidence.
+Opening the shared run lock retries only sharing/lock contention for up to 30 seconds.
+Writes and flushes are never retried; exhausted contention still fails closed.
 
 `agent.send` now writes one outbound `agent.send` attempt after caller and input validation,
 before invoking the sender (#1985, #1401 A1). Its principal and chain come from the credential,
