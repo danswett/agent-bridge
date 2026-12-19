@@ -224,7 +224,7 @@ public sealed class GrantStore
             && !rows.Any(r => r.Action is "grant.issue" or "grant.revoke") ? GrantStoreProblem.RotationRequired : GrantStoreProblem.AuditIncomplete); }
         // Adopted history is unproven, and per-stream chains cannot see a rollback of one stream: require one global gated sequence.
         step("audit-verification");
-        if (!complete || adopted || retained > 0 || !audit.Verify(readOnly: true, key: key).Intact || !audit.Verify(launch: true, readOnly: true, key: key).Intact
+        if (!complete || adopted || retained > 0 || !audit.VerifyForAction(false, key).Intact || !audit.VerifyForAction(true, key).Intact
             || rows.Where(r => r.Gate is not null).Select(r => r.Gate!.Sequence).Order().Where((s, i) => s != i + 1L).Any())
         { throw new StoreFault(GrantStoreProblem.AuditIncomplete); }
         var history = rows.Where(r => r.Action is "grant.issue" or "grant.revoke" or "grant.reserve" or "grant.update").ToArray();

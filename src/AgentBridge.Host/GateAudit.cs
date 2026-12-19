@@ -70,13 +70,13 @@ internal static class GateAuditProjection
         "grant.reserve" => "admitted", "grant.update" => "updated", _ => null
     };
 
-    internal static (List<AuditCommands.Row> Rows, bool Complete) Load(string profile, Action<string>? fault = null, bool alreadyLocked = false, Action<long, bool>? boundary = null, AuditLockTiming? lockTiming = null)
+    internal static (List<AuditCommands.Row> Rows, bool Complete) Load(string profile, Action<string>? fault = null, bool alreadyLocked = false, Action<long, bool>? boundary = null, AuditLockTiming? lockTiming = null, AuditSnapshot? snapshot = null)
     {
         profile = System.IO.Path.TrimEndingDirectorySeparator(System.IO.Path.GetFullPath(profile));
         var rows = new List<AuditCommands.Row>();
         var error = new StringWriter();
         var code = AuditCommands.Read(["audit", "--profile", System.IO.Path.GetFileName(profile)],
-            System.IO.Path.GetDirectoryName(profile)!, TextWriter.Null, error, rows.Add, fault, alreadyLocked, boundary, lockTiming);
+            System.IO.Path.GetDirectoryName(profile)!, TextWriter.Null, error, rows.Add, fault, alreadyLocked, boundary, lockTiming, snapshot);
         return (rows, code == 0 && error.GetStringBuilder().Length == 0);
     }
 
@@ -142,6 +142,8 @@ internal static class GateAuditProjection
         var identities = new HashSet<(string Action, string? Target, Guid Incarnation, Guid? Question)>();
         var invalidated = coverage;
         var haDispatches = 0;
+        // Each operation's runs, gathered once: asking every row per operation made a run-wide projection quadratic in history.
+        var runs = rows.Where(r => r.Gate is not null).ToLookup(r => r.Gate!.Operation, r => r.Gate!.Run);
         foreach (var operation in selected.GroupBy(r => r.Gate!.Operation))
         {
             var first = operation.First();
@@ -156,7 +158,7 @@ internal static class GateAuditProjection
                 || r.Target != first.Target && (!binding || r.Gate?.Phase != "terminal") || r.Gate is not { } other || other.Path != gate.Path
                 || other.ActorKind != gate.ActorKind || other.Incarnation != gate.Incarnation || other.Question != gate.Question
                 || other.LaunchBinding != gate.LaunchBinding)
-                || since is null && rows.Any(r => r.Gate is { } other && other.Operation == gate.Operation && other.Run != run)
+                || since is null && runs[gate.Operation].Any(other => other != run)
                 || terminals.Select(r => (r.Outcome, r.Gate!.ReasonCode, r.Target, r.Gate.LaunchProcess)).Distinct().Count() > 1)
             { invalidated = true; continue; }
             if (gate.Phase == "terminal" && operation.All(r => r.Gate is { Phase: "terminal" }
