@@ -77,9 +77,10 @@ public sealed class HistoryDrawTests
         var row = Assert.Single(HistoryDraw.Rows([turn], "prompt 1", closed: kept));
 
         Assert.Equal("before", row.Items[0].Response!.Text);
-        Assert.Equal("Question closed", row.Items[1].Question!.Summary);
-        Assert.Equal("after", row.Items[2].Response!.Text);
-        Assert.Equal("q1", row.Items[1].Question!.Question.Id);
+        Assert.True(row.Items[1].Response!.IsEnd);
+        Assert.Equal("Question closed", row.Items[2].Question!.Summary);
+        Assert.Equal("after", row.Items[3].Response!.Text);
+        Assert.Equal("q1", row.Items[2].Question!.Question.Id);
     }
 
     [Fact]
@@ -266,6 +267,26 @@ public sealed class HistoryDrawTests
         Assert.Equal("29 min ago", row.Times!.Prompt!.Text);
         Assert.Equal("25 min ago", row.Times.Reply!.Text);
         Assert.StartsWith("Mon Nov 9, 2026, ", row.Times.Prompt.Exact);
+    }
+
+    // #4581: a stored turn's replies stay apart as the live turn's do (#8865): each earlier one ended by
+    // its own time, the latest reply's time on the label line; a reply with no time gets no end.
+    [Fact]
+    public void A_stored_turns_replies_stay_apart_each_earlier_one_ended_by_its_time()
+    {
+        var clock = new MessageClock(T0.AddMinutes(30), TimeZoneInfo.Utc, System.Globalization.CultureInfo.GetCultureInfo("en-US"));
+        HistoryPart Reply(string id, string text, DateTimeOffset at) => new() { Id = id, Kind = HistoryPartKind.Response, At = at, Text = text };
+        var turn = Turn(1) with { Parts = [Reply("a", "First.", T0.AddMinutes(2)), Reply("b", "Untimed.", default), Reply("c", "Last.", T0.AddMinutes(9))] };
+
+        var row = Assert.Single(HistoryDraw.Rows([turn], null, clock: clock));
+
+        Assert.Equal(["First.", clock.Stamp(T0.AddMinutes(2)).Exact, "Untimed.", "Last."], row.Blocks.Select(b => b.Text));
+        Assert.True(row.Blocks[1].IsEnd);
+        Assert.Equal(row.Blocks.Select(b => b.Text), row.Items.Select(i => i.Response!.Text));
+        Assert.Equal("21 min ago", row.Reply!.Text);
+        var one = Assert.Single(HistoryDraw.Rows([Turn(1, "Only.", replyAt: T0.AddMinutes(5))], null, clock: clock));
+        Assert.DoesNotContain(one.Blocks, b => b.IsEnd);
+        Assert.Equal("25 min ago", one.Reply!.Text);
     }
 
     [Fact]
