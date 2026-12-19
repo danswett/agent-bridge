@@ -111,4 +111,24 @@ public sealed class SentThumbnailFetcher
             throw;
         }
     }
+
+    // A part younger than this may be another save's, written and not yet moved; older, an interrupted write's leftover.
+    public static readonly TimeSpan PartGrace = TimeSpan.FromMinutes(10);
+
+    // At most keep thumbnails, none older than keepFor; leftovers of an interrupted write go too, never a part still
+    // in flight (#8393). How many went.
+    public static int Prune(string folder, DateTime nowUtc, int keep, TimeSpan keepFor)
+    {
+        if (!Directory.Exists(folder)) { return 0; }
+        var cutoff = nowUtc - keepFor;
+        var files = new DirectoryInfo(folder).GetFiles("*.png*").OrderByDescending(f => f.LastWriteTimeUtc).ToList();
+        var removed = 0;
+        var kept = 0;
+        foreach (var file in files)
+        {
+            if (file.Extension == ".png" ? kept++ < keep && file.LastWriteTimeUtc >= cutoff : file.LastWriteTimeUtc >= nowUtc - PartGrace) { continue; }
+            try { file.Delete(); removed++; } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        return removed;
+    }
 }

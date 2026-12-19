@@ -122,6 +122,56 @@ public sealed class SentThumbnailFetcherTests
     }
 
     [Fact]
+    public async Task A_prune_during_another_save_leaves_its_part_to_be_moved_and_still_clears_an_abandoned_one()
+    {
+        // #8393: a prune from a concurrent save ran between this save's write and its move, deleted the part, and the
+        // move failed, so a valid host reply showed as unavailable.
+        var folder = Directory.CreateTempSubdirectory("sent-thumbs-").FullName;
+        try
+        {
+            var path = Path.Combine(folder, "a.png");
+            var abandoned = Path.Combine(folder, "b.png.0123456789abcdef0123456789abcdef.part");
+            await File.WriteAllBytesAsync(abandoned, [9]);
+            File.SetLastWriteTimeUtc(abandoned, DateTime.UtcNow.AddHours(-1));
+
+            await SentThumbnailFetcher.WriteAtomicAsync(path, [1, 2], (from, to) =>
+            {
+                SentThumbnailFetcher.Prune(folder, DateTime.UtcNow, 200, TimeSpan.FromDays(30));
+                File.Move(from, to, overwrite: true);
+            });
+
+            Assert.Equal([path], Directory.GetFiles(folder));
+            Assert.Equal([1, 2], await File.ReadAllBytesAsync(path));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public async Task A_prune_keeps_the_newest_thumbnails_up_to_the_limit_without_counting_parts_in_flight()
+    {
+        var folder = Directory.CreateTempSubdirectory("sent-thumbs-").FullName;
+        try
+        {
+            var now = DateTime.UtcNow;
+            async Task<string> At(string name, TimeSpan age)
+            {
+                var path = Path.Combine(folder, name);
+                await File.WriteAllBytesAsync(path, [1]);
+                File.SetLastWriteTimeUtc(path, now - age);
+                return path;
+            }
+            var part = await At("c.png.0123456789abcdef0123456789abcdef.part", TimeSpan.Zero);
+            var newer = await At("a.png", TimeSpan.FromMinutes(1));
+            await At("b.png", TimeSpan.FromMinutes(2));
+            await At("old.png", TimeSpan.FromDays(31));
+
+            Assert.Equal(2, SentThumbnailFetcher.Prune(folder, now, 1, TimeSpan.FromDays(30)));
+            Assert.Equal(new[] { newer, part }.Order(), Directory.GetFiles(folder).Order());
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
     public void What_a_host_made_is_kept_apart_per_host_and_from_this_devices_own()
     {
         const string Ref = @"C:\work\attachments\0123456789abcdef0123456789abcdef-a.png";
