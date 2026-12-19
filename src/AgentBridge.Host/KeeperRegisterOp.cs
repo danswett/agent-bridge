@@ -12,7 +12,9 @@ namespace AgentBridge.Host;
 // (session-adoption.md section 4): a keeper spawned before it was turned off, or one replaying its ack after a host restart, still
 // registers. Until the registration is composed with the headless launch path (L3) the op refuses, naming the setting while it is off.
 // What the host tells its registered keeper (none of it secret: the launch's account is applied to the keeper's environment at spawn).
-public sealed record KeeperHostDetails(string Account, string Store, string Copilot);
+// Claude: the claude executable, on a host that serves Claude keepers (agents.headless.claude on and an executable a keeper can
+// run); null otherwise, and then not in the ack at all.
+public sealed record KeeperHostDetails(string Account, string Store, string Copilot, string? Claude = null);
 
 public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration?> registration, Func<IProtocolChannel, KeeperProcess?>? client = null,
     Func<KeeperHostDetails?>? details = null, Action<Guid, IProtocolChannel>? registered = null)
@@ -50,7 +52,10 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
         if (refused is not null) { return Refused(refused, "the registration was refused"); }
         // L4: the host reaches this keeper on this connection (KeeperChannels).
         registered?.Invoke(request, channel);
-        return new { result = "registered", account = host.Account, store = host.Store, copilot = host.Copilot };
+        // A claude this host does not serve is left out of the ack, never sent as null: without it the ack is the one it always was.
+        var ack = new Dictionary<string, string> { ["result"] = "registered", ["account"] = host.Account, ["store"] = host.Store, ["copilot"] = host.Copilot };
+        if (host.Claude is { } claude) { ack["claude"] = claude; }
+        return ack;
     }
 
     internal static KeeperProcess? PipeClient(IProtocolChannel channel) => PipeClient((channel as LocalChannel)?.Peer);
