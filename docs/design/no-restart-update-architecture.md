@@ -259,7 +259,8 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    commit or finished recovery closes the switch under the lock (#7824): the baseline handoff first (while its record
    still stands as the takeover), then the record, then the writer intent once its helper provably exited (otherwise
    no-handoff reconciliation clears it later). Still to come: recovery clears its transaction before any rollback
-   health gate (U5).
+   health gate (U5). U4 queues no registrations; once the registry-writer queue comes, its replay acknowledgment must
+   precede the handoff's clearing.
    `UpdateObserverLoop` (U4) is the root observer's loop around it: each look carries on a recovery already
    begun, leaves terminal failed recovery, and otherwise reconciles under the lock, completing a published switch
    pending health. A relaunched observer finds the old pair gone and does not exit it again; a legacy start its
