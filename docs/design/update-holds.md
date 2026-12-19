@@ -17,9 +17,10 @@ H<n> is audit row n. This file is now the list of record; the audit stays as his
 - Mark each site in code with a comment `// update-hold: H<n>` (or `# update-hold: H<n>`
   in scripts) when the issue that owns the row touches it. `UpdateHoldsListTests` in
   AgentBridge.Quality.Tests fails when a tag names a row that is not here, when a tag
-  sits in a file its row does not name, or when a named file does not exist.
-- **Issue** is the child of #8397 that removes or bounds the row, or `owner: pending`
-  until one is chosen. Pending is allowed; an empty cell is not.
+  sits in a file its row does not name, when a row has no owning issue, or when a named
+  file does not exist.
+- **Issue** is the child of #8397 that removes or bounds the row. Every row has one,
+  including a new row; the test fails on an empty cell or a placeholder.
 - **Exit today** is the audit's: self-recovery / remote recovery / what a person must
   do. **Sev**: FE for ever, UA until someone acts, D delayed, C cosmetic.
 - **Target** is filled by the owning issue: `removed`, or the self-exit and its time

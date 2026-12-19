@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 using Xunit;
 
 // #8419: docs/design/update-holds.md is the one list of every refusal, hold and wait in the
-// update path. A row needs an owning issue (or "owner: pending"), and the files it names must
+// update path. Every row needs an owning issue, and the files it names must
 // exist unless its target is "removed"; an `update-hold: H<n>` tag in code must name a row whose
 // sites include the tagged file.
 public sealed partial class UpdateHoldsListTests
@@ -30,7 +30,7 @@ public sealed partial class UpdateHoldsListTests
     [GeneratedRegex(@"update-hold: H(\d+)\b")]
     private static partial Regex TagPattern();
 
-    [GeneratedRegex(@"^(#\d+(, #\d+)*|owner: pending)$")]
+    [GeneratedRegex(@"^#\d+(, #\d+)*$")]
     private static partial Regex IssuePattern();
 
     [GeneratedRegex(@"`([^`]+)`")]
@@ -56,7 +56,7 @@ public sealed partial class UpdateHoldsListTests
         foreach (var row in rows)
         {
             if (!byNumber.TryAdd(row.Number, row)) { problems.Add($"H{row.Number} is listed twice"); }
-            if (!IssuePattern().IsMatch(row.Issue)) { problems.Add($"H{row.Number} has no issue or 'owner: pending' ('{row.Issue}')"); }
+            if (!IssuePattern().IsMatch(row.Issue)) { problems.Add($"H{row.Number} has no owning issue ('{row.Issue}')"); }
             if (row.Sites.Count == 0) { problems.Add($"H{row.Number} names no file"); }
             if (row.Target.StartsWith("removed", StringComparison.OrdinalIgnoreCase)) { continue; }
             problems.AddRange(row.Sites.Where(site => !exists(site)).Select(site => $"H{row.Number} names {site}, which does not exist"));
@@ -99,10 +99,11 @@ public sealed partial class UpdateHoldsListTests
         string Doc(params string[] rows) => head + string.Join("\n", rows) + "\n";
         var exists = (string site) => site == "src/A.cs";
         const string ok = "| H1 | `src/A.cs` | t | told | No / no / x | UA | #8403 | | |";
-        const string pending = "| H2 | `src/A.cs` | t | told | No / no / x | UA | owner: pending | | |";
+        const string two = "| H2 | `src/A.cs` | t | told | No / no / x | UA | #8406, #8412 | | |";
 
-        Assert.Empty(Problems(Doc(ok, pending), exists, [("src/A.cs", "// update-hold: H1\n// update-hold: H2")]));
-        Assert.Equal(["H2 has no issue or 'owner: pending' ('')"], Problems(Doc(ok, "| H2 | `src/A.cs` | t | told | x | UA |  | | |"), exists, []));
+        Assert.Empty(Problems(Doc(ok, two), exists, [("src/A.cs", "// update-hold: H1\n// update-hold: H2")]));
+        Assert.Equal(["H2 has no owning issue ('')"], Problems(Doc(ok, "| H2 | `src/A.cs` | t | told | x | UA |  | | |"), exists, []));
+        Assert.Equal(["H2 has no owning issue ('owner: pending')"], Problems(Doc(ok, "| H2 | `src/A.cs` | t | told | x | UA | owner: pending | | |"), exists, []));
         Assert.Equal(["H2 names src/Gone.cs, which does not exist"], Problems(Doc(ok, "| H2 | `src/Gone.cs` | t | told | x | UA | #1 | | |"), exists, []));
         Assert.Empty(Problems(Doc(ok, "| H2 | `src/Gone.cs` | t | told | x | UA | #1 | removed by #1 | |"), exists, []));
         Assert.Equal(["H2 is missing"], Problems(Doc(ok, "| H3 | `src/A.cs` | t | told | x | UA | #1 | | |"), exists, []));
