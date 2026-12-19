@@ -1501,6 +1501,25 @@ public sealed class CardTests : IAsyncLifetime
         await Wait.UntilAsync(() => !other.AnyOnItsWay, "delivered");
     }
     [Fact]
+    public async Task A_reply_box_tells_a_restart_what_it_sent_while_on_its_way_and_once_it_failed()
+    {
+        var reply = new TaskCompletionSource<ReplyResult>();
+        host.OnAsync(Ops.SessionReply, async _ => await reply.Task.ConfigureAwait(ConfigureAwaitOptions.ForceYielding));
+        var card = new SessionCardViewModel(Make.Session("s1"), Context());
+        Assert.Null(card.Reply!.SentText);
+        card.Reply!.Text = "Done";
+        card.Reply!.Send();
+        await Wait.UntilAsync(() => deliveries.OnItsWay == 1, "the reply on its way");
+        card.Reply!.Text = "Done and then";
+
+        Assert.Equal(("Done", 0, false, false), (card.Reply!.SentText, card.Reply!.SentFiles, card.Reply!.Failed, card.Reply!.Preparing));
+
+        reply.SetException(new InvalidOperationException("no"));
+        await Wait.UntilAsync(() => card.Reply!.Failed, "the failed reply");
+        Assert.Equal(0, deliveries.OnItsWay);
+        Assert.Equal("Done", card.Reply!.SentText);
+    }
+    [Fact]
     public async Task A_failed_reply_keeps_an_update_from_quitting_the_app_after_its_box_is_cleared()
     {
         host.On(Ops.SessionReply, _ => throw new InvalidOperationException("the host failed after reading it"));
