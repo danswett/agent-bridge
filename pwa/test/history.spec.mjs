@@ -236,8 +236,9 @@ test('a drawn history prompt names its sender machine once that name is known, k
   expect(drawn.expanded).toBe('true');
   expect(drawn.name).toBe('From: s-9 on BUILD-HOST-B, Hide prompt');
 });
+
 // #4581: a turn's replies after a notice the agent woke to (no prompt of its own) stay apart in the live exchange, each
-// earlier one ended by a rule with its time, where they used to run together.
+// earlier one ended by its time and a rule under it, where they used to run together.
 test('replies in the latest turn are kept apart by a rule with the time each was sent', async ({ page }) => {
   await page.goto('?demo=1&static=1');
   await page.waitForSelector('html[data-demo-ready]');
@@ -256,5 +257,5 @@ test('replies in the latest turn are kept apart by a rule with the time each was
   await expect(breaks.locator('.msg-time time')).toHaveAttribute('datetime', '2026-12-05T20:00:00Z');
   const order = await v.locator('.response').evaluate((r) => [...r.children].map((n) => (n.classList.contains('reply-break') ? '|' : n.textContent)));
   expect(order).toEqual([replies[0], '|', replies[1]]);
-  expect(await breaks.evaluate((n) => getComputedStyle(n).borderTopStyle)).toBe('solid');
+  expect(await breaks.evaluate((n) => getComputedStyle(n).borderBottomStyle)).toBe('solid');
 });

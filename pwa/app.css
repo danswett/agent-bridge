@@ -1373,6 +1373,8 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 /* A message's time (#1619, ui.md §6.4). The owner's row always exists, so a time arriving later moves nothing. */
 .msg-time-row { display: flex; min-height: var(--type-meta-line); }
 .msg-time-owner { justify-content: flex-end; }
+/* Replies of one live turn, each earlier one ended by its time and a rule (#4581). */
+.response .reply-break { padding-bottom: var(--ab-space-2); margin-bottom: var(--ab-space-3); border-bottom: 1px solid var(--ab-stroke2); }
 .msg-time { position: relative; margin: 0; padding: 0; border: 0; background: none; font: inherit; font-size: var(--type-meta); line-height: var(--type-meta-line); color: var(--ab-text2); font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; text-align: start; }
 /* A 44px target that does not grow the row. */
 .msg-time::after { content: ""; position: absolute; inset: calc((var(--type-meta-line) - 44px) / 2) -8px; }

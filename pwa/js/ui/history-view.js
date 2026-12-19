@@ -144,16 +144,28 @@ export function shownParts(t) {
   return [...t.parts, { kind: 'response', text: t.live.response, truncated: t.live.responseTruncated === true }];
 }
 
-export function currentReply(snapshot, session) {
+// The live turn's replies, each { text, at } (at null when not yet stored).
+export function currentReplies(snapshot, session) {
   const voice = liveVoice(session);
-  if (!voice.response) { return ''; }
+  if (!voice.response) { return []; }
   const turn = snapshot?.turns.find((t) => t.id === session.activity.responseTurn);
-  if (!turn) { return voice.response; }
+  const only = [{ text: voice.response, at: null }];
+  if (!turn) { return only; }
+  const replies = (parts) => parts.filter((p) => p.kind === 'response' && p.text).map((p) => ({ text: p.text, at: p.at ?? null }));
   // Replies kept as parts by id read together. With no id (#3649) they read together only up to the last id-less live part the store held: a stored
   // part after it is deferred, and a lone id-less reply is just the live words.
-  if (session.activity.responseId) { return shownParts(turn).filter((p) => p.kind === 'response' && p.text).map((p) => p.text).join('\n\n'); }
+  if (session.activity.responseId) { return replies(shownParts(turn)); }
   const live = turn.parts.findLastIndex((p) => p.live);
-  return live < 0 ? voice.response : turn.parts.slice(0, live + 1).filter((p) => p.kind === 'response' && p.text).map((p) => p.text).join('\n\n');
+  return live < 0 ? only : replies(turn.parts.slice(0, live + 1));
+}
+
+export const currentReply = (snapshot, session) => currentReplies(snapshot, session).map((r) => r.text).join('\n\n');
+
+// The live replies, each earlier one ended by its time and a rule (#4581): a turn the agent went on
+// with after a notice, which is no prompt, would otherwise read as one reply.
+export function repliesView(replies) {
+  return replies.flatMap((r, i) => [
+    ...(i ? [h('div', { class: 'reply-break msg-time-row' }, timeButton(replies[i - 1].at))] : []), renderMarkdown(r.text)]);
 }
 
 // machineName(id) -> a known machine's name, or null: an agent's prompt names the machine it came from.
