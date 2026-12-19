@@ -70,7 +70,9 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
     internal static string? PipeRelease(PipePeer? peer)
     {
         if (peer is not { ProcessId: > 0 } || peer.Ancestry.Processes is not [{ Image: { } image } self, ..] || self.Id != peer.ProcessId) { return null; }
-        // Read once, with no existence check before it (the image can go between the two); any failure to read it is unknown.
+        // Read once, with no existence check before it (the image can go between the two); any failure to read it is unknown. Only a fully
+        // qualified image: ProcessChain falls back to the bare name, which must never be read against this host's directory (#8649).
+        if (!Path.IsPathFullyQualified(image)) { return null; }
         try
         {
             return System.Diagnostics.FileVersionInfo.GetVersionInfo(image).ProductVersion is { Length: > 0 } v && v.Split('+')[0] is var release
