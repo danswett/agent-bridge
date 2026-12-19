@@ -255,8 +255,17 @@ public sealed record AppPreferences
 
     public static AppPreferences Load(string path)
     {
-        try { return UpdateWhenMigration.Apply(File.Exists(path) ? JsonSerializer.Deserialize<AppPreferences>(File.ReadAllText(path), Json) ?? new() : new()); }
+        AppPreferences read;
+        try { read = File.Exists(path) ? JsonSerializer.Deserialize<AppPreferences>(File.ReadAllText(path), Json) ?? new() : new(); }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return UpdateWhenMigration.Apply(new()); }
+        var migrated = UpdateWhenMigration.Apply(read);
+        // The marker is saved the moment the migration is decided, even when nothing else changed: a hold set in the file
+        // after this start (the supervisor's, #8401) is then never migrated away by a later one (#8782 Q2).
+        if (!read.UpdateWhenMigrated && File.Exists(path))
+        {
+            try { migrated.Save(path); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+        }
+        return migrated;
     }
 
     public void Save(string path)

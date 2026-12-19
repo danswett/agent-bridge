@@ -181,4 +181,24 @@ public sealed class InstallWindowTests
         }
         finally { File.Delete(file); }
     }
+
+    // #8782 Q2: an ordinary start that finds nothing to migrate still saves the marker, so a hold set in the file before
+    // the next start (the supervisor's own) is kept by it rather than migrated to At once.
+    [Fact]
+    public void A_hold_set_after_a_start_that_migrated_nothing_is_kept_by_the_next_start()
+    {
+        var file = Path.Combine(Path.GetTempPath(), $"ab-8782-{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(file, "{\"setUp\":true,\"installWindowStart\":\"02:00\",\"installWindowEnd\":\"05:00\"}");
+            Assert.False(AppPreferences.Load(file).InstallHold);
+
+            var json = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(file))!.AsObject();
+            json["installHold"] = true;
+            File.WriteAllText(file, json.ToJsonString());
+
+            Assert.True(AppPreferences.Load(file).InstallHold);
+        }
+        finally { File.Delete(file); }
+    }
 }
