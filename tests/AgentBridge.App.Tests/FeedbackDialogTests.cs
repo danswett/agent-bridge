@@ -145,6 +145,7 @@ public sealed class FeedbackDialogTests
                 readonly RootView Root = new();
                 Func<FeedbackDialog>? CreateFeedbackDialog;
                 readonly NoNotice architectureNotices = new();
+                readonly NoNotice relaunchNotices = new();
                 public bool Deferred => feedbackWhenLoaded;
                 public Task<bool> Show(bool recovery) => ShowFeedbackAsync(recovery ? () => new FeedbackDialog() : null);
             """ + method + """
@@ -167,6 +168,50 @@ public sealed class FeedbackDialogTests
         Assert.True(Deferred());
         await Show(recovery: true);
         Assert.True(Deferred());
+    }
+
+    // #8603: WinUI allows one ContentDialog per XamlRoot. Send feedback asked while the relaunch notice is showing waits
+    // for it to close, then opens, instead of failing in ShowAsync and being lost.
+    [Fact]
+    public async Task Send_feedback_asked_while_the_relaunch_notice_shows_opens_once_it_closes()
+    {
+        var method = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(Root, "src", "AgentBridge.App", "MainWindow.xaml.cs")))
+            .GetRoot().DescendantNodes().OfType<MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "ShowFeedbackAsync");
+        var window = Compile("RelaunchCollisionProbe", """
+            using System;
+            using System.Runtime.InteropServices;
+            using System.Threading.Tasks;
+            using AgentBridge.App.Core;
+            public class MainWindow {
+                bool feedbackDialogOpen, feedbackWhenLoaded;
+                readonly RootView Root = new() { XamlRoot = new object() };
+                Func<FeedbackDialog>? CreateFeedbackDialog;
+                readonly NoNotice architectureNotices = new();
+                readonly StartupNotice<string> relaunchNotices = new();
+                public static int Shown;
+                public bool Showing(string notice) { relaunchNotices.Offer(notice); return relaunchNotices.Take(true) == notice; }
+                public void Close(string notice) => relaunchNotices.Closed(notice, answered: true)?.Invoke();
+                public Task<bool> Show() => ShowFeedbackAsync();
+            """ + method + """
+            }
+            class RootView { public object? XamlRoot { get; set; } }
+            class NoNotice { public bool Defer(Action later) => false; }
+            class FeedbackDialog {
+                public object? XamlRoot { get; set; }
+                public event Action<object, object>? Opened;
+                public Task ShowAsync() { MainWindow.Shown++; Opened?.Invoke(this, this); return Task.CompletedTask; }
+            }
+            static class AppLog { public static void Write(string text) { } }
+            """).GetType("MainWindow")!;
+        var view = Activator.CreateInstance(window)!;
+        int Shown() => (int)window.GetField("Shown")!.GetValue(null)!;
+        Assert.True((bool)window.GetMethod("Showing")!.Invoke(view, ["restarted"])!);
+
+        Assert.False(await (Task<bool>)window.GetMethod("Show")!.Invoke(view, [])!);
+        Assert.Equal(0, Shown());
+
+        window.GetMethod("Close")!.Invoke(view, ["restarted"]);
+        Assert.Equal(1, Shown());
     }
 
     [Fact]
