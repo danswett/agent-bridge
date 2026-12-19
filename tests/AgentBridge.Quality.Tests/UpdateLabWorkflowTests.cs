@@ -68,6 +68,27 @@ public sealed class UpdateLabWorkflowTests
         Assert.Equal(runs, Holds(Expr.Parse(Job["if"].ToString()), variable, gitRef));
     }
 
+    // The job's if: compares without case, so a branch named Main would pass it. Its first step stops the job
+    // unless the ref is main exactly, before anything is built, run or judged.
+    [Theory]
+    [InlineData(Main, true)]
+    [InlineData("refs/heads/Main", false)]
+    [InlineData("refs/heads/MAIN", false)]
+    [InlineData("REFS/HEADS/main", false)]
+    [InlineData("refs/heads/main-next", false)]
+    [InlineData("", false)]
+    public void Its_first_step_stops_any_ref_but_main_exactly(string gitRef, bool continues)
+    {
+        var first = Steps[0];
+        Assert.Equal("pwsh", first.Children.TryGetValue("shell", out var shell) ? shell.ToString() : "");
+        Assert.False(first.Children.ContainsKey("if"));
+        var start = new System.Diagnostics.ProcessStartInfo("pwsh", ["-NoProfile", "-NonInteractive", "-Command", Run(first)]) { RedirectStandardOutput = true, RedirectStandardError = true };
+        start.Environment["GITHUB_REF"] = gitRef;
+        using var p = System.Diagnostics.Process.Start(start)!;
+        var output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+        p.WaitForExit();
+        Assert.True(continues == (p.ExitCode == 0), $"{gitRef}: exit {p.ExitCode}, {output}");
+    }
     [Fact]
     public void It_is_dispatched_by_hand_only_and_no_input_reaches_a_script()
     {
