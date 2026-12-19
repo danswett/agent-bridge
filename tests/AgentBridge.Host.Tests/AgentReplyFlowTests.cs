@@ -1318,6 +1318,30 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.True(result.ResumeHandoff is null || await result.ResumeHandoff() != ReplyResult.ResumeCleared);
     }
 
+    // #8504 item 3: a person who begins typing into the empty box between the handoff's two looks gets nothing typed on
+    // the end of their words; nothing is reserved, and the lane keeps the mail queued (Busy).
+    [Theory]
+    [InlineData(ClaudeId)]
+    [InlineData(CodexId)]
+    public async Task A_lane_handoff_types_nothing_when_someone_begins_typing_between_its_two_looks(string id)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        List<string> Shows(string typed) => id == ClaudeId ? ClaudeIdle(typed) : CodexIdle(typed.Length == 0 ? null : typed);
+        console.Rows = Shows("");
+        console.AfterRead = _ => { console.Rows = Shows("why aren't"); console.AfterRead = null; };
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var reserved = false;
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => { reserved = true; return frame; } }, Peer);
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Equal(ReplyRefusal.Busy, result.Refusal);
+        Assert.Equal(ReplyKeyDisposition.NoKeysSent, result.KeyDisposition);
+        Assert.False(reserved);
+        Assert.Empty(console.Plans);
+        Assert.Contains(logged, l => l.Contains("changed between two looks (check=typed)", StringComparison.Ordinal));
+    }
+
     // #6158 F1: a Claude or Codex lane handoff reads the box's geometry too, so the batch trims to it and a summary can ride.
     [Theory]
     [InlineData(ClaudeId)]

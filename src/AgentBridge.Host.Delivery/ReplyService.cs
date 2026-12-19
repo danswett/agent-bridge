@@ -76,6 +76,10 @@ public sealed class ReplyOptions
     // How long Codex is given to show a pasted image path as "[Image #n]" before the next keys.
     public TimeSpan ImageWait { get; init; } = TimeSpan.FromSeconds(10);
 
+    // #8504 item 3: how far apart a lane handoff's two looks at an empty input box are, so words a person has begun
+    // typing there stop it before anything is reserved or typed. Zero looks once.
+    public TimeSpan QuietLook { get; init; } = TimeSpan.FromMilliseconds(750);
+
     public TimeSpan RememberFor { get; init; } = TimeSpan.FromMinutes(15);
 
     public IReplyHistory? History { get; init; }
@@ -1127,6 +1131,15 @@ public sealed partial class ReplyService : ISessionReplier
                 var pinned = box.ForHandoff(agent, rows, requireIdle);
                 if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor)))
                 { return Done(Refused($"{name}'s screen still shows a turn or a dialog, so nothing was reserved or typed") with { Refusal = ReplyRefusal.Busy }); }
+                string? busy;
+                try { busy = await QuietAsync(agent, pid, box, pinned); }
+                catch (Exception e) { return Done(Failed(AnswerOutcome.Refused, $"could not read the screen of {name} {Short(session.Id)} a second time before a handoff", e)); }
+                if (busy is not null)
+                {
+                    log($"not typing a lane handoff into {name} {Short(session.Id)}: its input box changed between two looks (check={busy})");
+                    return Done(Refused($"{name}'s input box changed while the host looked, so someone may be using it; nothing was reserved or typed") with { Refusal = ReplyRefusal.Busy });
+                }
+                if (Fence() is { } moved) { return Done(Stale(moved)); }
                 // #6158: read geometry trims the batch and gates the summary; unlike Copilot's, a false never refuses the head.
                 limitHandoff?.Invoke(box.Fit(agent, rows));
                 text = InjectableText.Collapse(handoff());
