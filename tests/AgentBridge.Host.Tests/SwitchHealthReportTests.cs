@@ -23,8 +23,9 @@ public sealed class SwitchHealthReportTests : IDisposable
     {
         File.WriteAllText(Path.Combine(root, "Update.exe"), "");
         Directory.CreateDirectory(Slot);
-        // The old host writes a baseline only for the installation's pending switch.
-        File.WriteAllText(Path.Combine(root, "update-txn.json"), $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"pending-health"}""");
+        // The old host (this process here) writes a baseline only for the installation's pending switch, before its deadline.
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        File.WriteAllText(Path.Combine(root, "update-txn.json"), $$"""{"Transaction":"{{Txn}}","Generation":7,"Phase":"pending-health","OldPair":{"HostPid":{{self.Id}},"HostStarted":{{self.StartTime.ToUniversalTime().Ticks}},"LauncherPid":77,"LauncherStarted":1},"UpdateDeadline":"2100-01-01T00:00:00+00:00"}""");
     }
 
     public void Dispose() => Directory.Delete(root, recursive: true);
