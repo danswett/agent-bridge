@@ -1413,8 +1413,19 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         var start = new HeadlessStart(new() { Request = s.Key.ToString("D") }, s.Key, "", s.Directory, "", s.Model, s.AllowAll, environment)
         {
-            Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
-            Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth,
+            // #9028: the resumed session is known before its keeper starts, so the credential is named to it as soon as it is bound, before the
+            // resumed Copilot's MCP server says agent.hello (a provisional credential refuses it, "not named yet"); the commit names nothing again.
+            Spawned = (pid, at) =>
+            {
+                BindCredential(s.Key, pid, at, provisional);
+                if (credentials is not null) { _ = NameWithRetryAsync(s.Key, s.Session, provisional); }
+            },
+            Committed = session =>
+            {
+                if (!string.Equals(session, s.Session, StringComparison.OrdinalIgnoreCase))
+                { log($"launch {Short(s.Key)}: its keeper committed session {Short(session)}, not the resumed {Short(s.Session)}; the credential stays named to the resumed one"); }
+            },
+            Depth = s.Depth,
         };
         if (held?.Invoke() is { } holder)
         {

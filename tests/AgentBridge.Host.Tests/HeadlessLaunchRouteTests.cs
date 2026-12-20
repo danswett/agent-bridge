@@ -161,9 +161,23 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public readonly List<HeadlessSuspended> Adopted = [];
         public readonly List<(HeadlessStart Start, string Session)> Resumed = [];
         public string? AdoptAnswer, ResumeAnswer;
+        // Plays the resumed keeper's spawn (and, when set, its commit), reading the credential calls made by the time Copilot could say hello.
+        public Issued? Spawns;
+        public bool Commits;
+        public List<string>? AtHello;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
         public string? Adopt(HeadlessSuspended s) { Adopted.Add(s); return AdoptAnswer; }
-        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) { Resumed.Add((start, session)); return Task.FromResult(ResumeAnswer); }
+        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
+        {
+            Resumed.Add((start, session));
+            if (Spawns is { } issued)
+            {
+                start.Spawned?.Invoke(7000, DateTimeOffset.UtcNow);
+                lock (issued.Calls) { AtHello = [.. issued.Calls]; }
+                if (Commits) { start.Committed?.Invoke(session); }
+            }
+            return Task.FromResult(ResumeAnswer);
+        }
     }
 
     // Convert to headless: a typed session is resumed by a keeper in its own folder, with its model, Allow all only as asked, at the depth
@@ -214,6 +228,33 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             Assert.Equal("fake-pat-headless", start.Environment["COPILOT_GITHUB_TOKEN"]);
         }
         Assert.Empty(starter.Specs);
+    }
+
+    // #9028: a resumed session's id is known before its keeper starts, so its agent credential is named to it as the keeper is bound, before
+    // the resumed Copilot's MCP server can say agent.hello (which a provisional credential refuses, "not named yet"); the keeper's commit then
+    // names nothing again. A resume that fails still revokes it, named or not.
+    [Theory]
+    [InlineData("resumed")]
+    [InlineData("resume-fails")]
+    public async Task A_resumed_sessions_credential_is_named_when_its_keeper_is_bound_before_any_hello(string how)
+    {
+        const string Typed = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
+        var started = DateTimeOffset.UtcNow;
+        f.CopilotSession(Typed, 7200, lockWrite: started.AddSeconds(1));
+        Resumable(Typed, app, "typed");
+        f.Processes.Run(AgentKind.Copilot, 7200, "copilot", started);
+        await source.RefreshAsync();
+        var issued = new Issued();
+        var converting = new Converting { Spawns = issued, Commits = how == "resumed", ResumeAnswer = how == "resume-fails" ? "its keeper ended without loading the session" : null };
+        var launcher = Launcher(Config(), headless: converting, headlessOn: () => true, credentials: issued, agentsOn: () => true,
+            account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+
+        await launcher.ToHeadlessAsync(Typed, allowAll: false, (_, adopt) => { f.Processes.Exit(AgentKind.Copilot, 7200); return Task.FromResult(new HeadlessExit(true, adopt())); }, CancellationToken.None);
+
+        var prepared = Assert.Single(issued.Calls, c => c.StartsWith("prepare ", StringComparison.Ordinal));
+        var provisional = prepared.Split(' ')[1];
+        Assert.Equal([prepared, $"bind {provisional} 7000", $"name {provisional} {Typed}"], converting.AtHello);
+        Assert.Equal(how == "resumed" ? converting.AtHello : [.. converting.AtHello!, $"revoke {provisional}"], issued.Calls);
     }
 
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
