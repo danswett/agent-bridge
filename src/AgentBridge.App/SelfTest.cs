@@ -968,7 +968,8 @@ static partial class SelfTest
         window.ShowPage("machines");
         // The window's timer is not started in a self-test: the roster is read here, as showing the page would.
         await main.ReadRosterAsync();
-        List<Grid> Rows() => Find<Grid>(window.RootElement).Where(g => AutomationProperties.GetAutomationId(g) == "MachineRow" && g.ActualHeight > 0).ToList();
+        // Visible: the machine list kept until a roster is read is collapsed once it is, and its rows keep their last height.
+        List<Grid> Rows() => Find<Grid>(window.RootElement).Where(g => AutomationProperties.GetAutomationId(g) == "MachineRow" && Visible(g)).ToList();
         await Until(() => main.FleetCards.Count > 0 && Rows().Count == main.FleetCards.Count, TimeSpan.FromSeconds(5));
         var rows = Rows();
         check(rows.Count == main.FleetCards.Count && rows.Count >= 4, $"draws a card for every machine in the roster on the Fleet page ({rows.Count} of {main.FleetCards.Count})");
