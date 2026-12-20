@@ -1382,6 +1382,24 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Null(result.ResumeHandoff);
     }
 
+    // #8998 (Q16 P2): the transcript moves after the last look but before the clear's own fence, which refuses the keys:
+    // that is the same move the look would have seen, so the stop is final and nothing is offered again.
+    [Fact]
+    public async Task A_stopped_lane_handoff_whose_clear_fence_finds_the_transcript_moved_is_never_offered_again()
+    {
+        var request = await HandoffAsync();
+        console.OnInject = plan =>
+        {
+            console.Rows = ClaudeIdle(Typed(plan)[..^10]);
+            console.BeforeInject = () => Fixture.Append(claude, ClaudePrompt("something else"));
+        };
+        var result = await Replier().ReplyAsync(request, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.Contains(logged, l => l.Contains("withdraw transcript-advanced", StringComparison.Ordinal));
+        Assert.Null(result.ResumeHandoff);
+    }
+
     // #8504 item 3: a person who begins typing into the empty box between the handoff's two looks gets nothing typed on
     // the end of their words; nothing is reserved, and the lane keeps the mail queued (Busy).
     [Theory]
