@@ -539,6 +539,8 @@ export class SessionCard {
   // arriving after that fades in.
   #live = null;
   #earlier = null;
+  // A focused control whose line went to a gap not yet drawn, and where; given it once it is.
+  #lostFocus = null;
   // Gaps after an earlier message's turn, by that turn's id; the marks (turn ids and sent times)
   // they are placed by, and whether the session's start is shown (§6.4, D1/D4).
   #gapGroups = new Map();
@@ -1128,33 +1130,51 @@ export class SessionCard {
     const st = this.#eventState();
     const folds = [...gaps].map(([id, lines]) => [id, lines, delegateFold(lines)]);
     if (!this.#changed('events', [liveId, this.#marks, this.#marksStart, earlier, folds, [...st.open], [...st.more]])) { return; }
+    // The control with keyboard focus, in whichever gap it is; its line may move to another. One
+    // that lost it because its line's gap wasn't drawn yet (its turn still coming) gets it there.
+    let from = [this.#live, this.#earlier, ...this.#gapGroups.values()].find((g) => g.events.contains(document.activeElement));
+    let had = from ? document.activeElement : null;
+    let where = had && { from, key: had.closest('.delegate-event')?.dataset.key ?? null, id: had.dataset.id ?? null, more: had.classList.contains('delegate-more') };
+    const lost = this.#lostFocus;
+    this.#lostFocus = null;
+    if (!had && lost && (!document.activeElement || document.activeElement === document.body)) { ({ had, from } = lost); where = lost; }
     this.#live.gap = liveId;
-    this.#drawEvents(this.#live, gaps.get(liveId) ?? gaps.get(null) ?? [], st);
+    const draws = [[this.#live, gaps.get(liveId) ?? gaps.get(null) ?? []]];
     for (const [id, lines] of gaps) {
       if (id === null || id === liveId) { continue; }
       if (!this.#gapGroups.has(id)) { this.#gapGroups.set(id, this.#eventGroup(`${this.ids.events}-${++this.#gapCount}`, id)); }
-      this.#drawEvents(this.#gapGroups.get(id), lines, st);
+      draws.push([this.#gapGroups.get(id), lines]);
     }
     for (const id of [...this.#gapGroups.keys()]) { if (id === liveId || !gaps.has(id)) { this.#gapGroups.delete(id); } }
-    this.#drawEvents(this.#earlier, earlier, st);
+    draws.push([this.#earlier, earlier]);
+    // Focus goes with its line to the gap it is now in; a fold's own control stays in its gap.
+    const holds = (lines) => where.key && lines.some((l) => l.key === where.key || l.was === where.key);
+    const to = !where ? null
+      : (had === from.foldToggle || had === from.foldWorking ? null : draws.find(([, lines]) => holds(lines))?.[0])
+        ?? (draws.some(([g]) => g === from) ? from : this.#live);
+    const refocus = draws.map(([g, lines]) => this.#drawEvents(g, lines, st, g === to ? { had, ...where } : null));
     const shape = JSON.stringify([[...this.#gapGroups.keys()], earlier.length > 0]);
     if (shape !== this.#gapShape) {
       this.#gapShape = shape;
       this.turns.arrange();
     }
+    // Only once every gap is in its place, so a gap just made can take it.
+    const retry = refocus.find((f) => f && !f());
+    if (retry) { this.#lostFocus = { had, ...where, retry }; }
   }
 
   // Drawn again as they change and as their ages move on, line by line by key (D2): a line that
   // changes is the same line, its words changed at once and its glyph cross-faded (setGlyph), and
   // only a line arriving fades in, so nothing beside it slides. A control with keyboard focus
-  // keeps it, or gives it to where its line went.
-  #drawEvents(g, lines, st) {
+  // keeps it, or gives it to where its line went: focus is the control that had it, and where,
+  // when this gap is where its line now is; what it returns does that once every gap is placed.
+  #drawEvents(g, lines, st, focus = null) {
     const label = g === this.#earlier ? earlierLabel(lines) : null;
     // The Earlier line expands to its lines, which don't fold again.
     const fold = g === this.#earlier ? (label && { button: label, label }) : delegateFold(lines);
     const open = st.open.has(g.gap ?? '');
-    const had = g.events.contains(document.activeElement) ? document.activeElement : null;
-    const where = had && { key: had.closest('.delegate-event')?.dataset.key ?? null, id: had.dataset.id ?? null, more: had.classList.contains('delegate-more') };
+    const had = focus?.had ?? null;
+    const where = focus;
     const old = new Map([...g.events.querySelectorAll('li.delegate-event')].map((li) => [li.dataset.key, li]));
     const drawn = g.keys;
     const keys = new Set(lines.map((l) => l.key));
@@ -1180,9 +1200,21 @@ export class SessionCard {
     }
     g.events.hidden = lines.length === 0;
     if (drawn) { items.forEach((li, i) => { if (!drawn.has(lines[i].key) && !drawn.has(was(lines[i]))) { enter(li, 'listItem'); } }); }
+    if (!had) { return null; }
+    return () => this.#refocusEvents(g, lines, fold, open, had, where, was);
+  }
+
+  // Once the turns are drawn, the gap focus was waiting for takes it, unless focus went elsewhere.
+  #retryLostFocus() {
+    const lost = this.#lostFocus;
+    if (!lost) { return; }
+    if ((document.activeElement && document.activeElement !== document.body) || lost.retry()) { this.#lostFocus = null; }
+  }
+
+  #refocusEvents(g, lines, fold, open, had, where, was) {
     // A control no longer drawn has lost focus, whatever activeElement says (WebKit keeps a
     // hidden one there).
-    if (!had || (document.activeElement === had && had.isConnected && !had.hidden && had.getClientRects().length)) { return; }
+    if (document.activeElement === had && had.isConnected && !had.hidden && had.getClientRects().length) { return true; }
     // Its line went into a closed fold: to the fold's button. Its name still drawn, in its line or
     // one of its own it moved to: to its name there. Else to what its line has left. The fold
     // gone from under its button or link: to the working delegate's name the link named, else
@@ -1194,6 +1226,8 @@ export class SessionCard {
       : (fold && !open) ? g.foldToggle
         : (li && byId(li)) ?? byId(g.events) ?? (li && ((where.more ? li.querySelector('.delegate-more') : null) ?? li.querySelector('.delegate-link')));
     target?.focus({ preventScroll: true });
+    // A gap not drawn yet can't take it: false, to try again once it is.
+    return !target || target.isConnected;
   }
 
   // One line: the delegate icon for a start, the outcome's glyph once it reported back; its words
@@ -1770,6 +1804,7 @@ export class SessionCard {
     this.#marksStart = snapshot.phase === 'ready' && !snapshot.more && !!snapshot.start && !snapshot.start.limited;
     this.#renderEvents(this.#s);
     const drawn = this.turns.render({ ...snapshot, turns: shown }, this.#follow.shown?.activity.turn ?? null, inline);
+    this.#retryLostFocus();
     this.#syncStoredLatest();
     // Not in a turn (none holds it, or the history is not drawn): back where the live exchange ends.
     const questionHost = this.#follow.questionHost ?? this.els.stream;
