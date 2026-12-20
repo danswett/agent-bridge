@@ -271,7 +271,8 @@ public static class LiteComposition
         try
         {
             using var process = Process.GetProcessById(bound.Id);
-            return process.HasExited || new DateTimeOffset(process.StartTime.ToUniversalTime()) != bound.StartedAt;
+            // #8939: a start mismatch alone is no exit; Capture refuses a pid reused outside StartSlack, and its record waits for that exit.
+            return process.HasExited;
         }
         catch (ArgumentException) { return true; }
         catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }

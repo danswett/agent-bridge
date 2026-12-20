@@ -90,13 +90,48 @@ public sealed class LiteLaunchLogTests : IDisposable
     }
 
     [Fact]
-    public void Native_exit_probe_distinguishes_live_exact_process_from_exit_and_reuse()
+    public void Native_exit_probe_ends_on_exit_or_a_gone_pid_never_on_a_start_mismatch_alone()
     {
         using var current = System.Diagnostics.Process.GetCurrentProcess();
         var bound = new SessionProcess(current.Id, new DateTimeOffset(current.StartTime.ToUniversalTime()));
         Assert.False(LiteComposition.ProcessEnded(bound));
-        Assert.True(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddTicks(1) }));
+        // #8939: a start mismatch alone, in either direction and of any size, is no exit.
+        Assert.False(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddTicks(1) }));
+        Assert.False(LiteComposition.ProcessEnded(bound with { StartedAt = bound.StartedAt!.Value.AddSeconds(-2) }));
         Assert.True(LiteComposition.ProcessEnded(bound with { Id = int.MaxValue }));
+    }
+
+    [Theory]
+    [InlineData(400)]
+    [InlineData(-400)]
+    public async Task A_restarted_host_that_re_estimates_the_start_inside_the_slack_keeps_the_launch_grant(int ms)
+    {
+        var launches = Open(); Launch(launches, LaunchProtocol.AllowAll);
+        var original = process!;
+        process = original with { StartedAt = original.StartedAt!.Value.AddMilliseconds(ms) };
+        var reopened = Open();
+        Assert.Equal(LaunchProtocol.AllowAll, reopened.PermissionsOf(Id));
+        Assert.Equal(process, reopened.Capture(Id)!.Process);
+        Assert.True((await All(reopened, Enabled)).Allowed);
+        Launch(reopened, LaunchProtocol.AllowAll);
+        Assert.Single(JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(File.ReadAllBytes(Path.Combine(root, LiteLaunchLog.FileName)).AsSpan(32))!);
+    }
+
+    [Theory]
+    [InlineData(1500)]
+    [InlineData(-1500)]
+    public async Task The_same_pid_outside_the_slack_is_never_a_reply_target_but_its_record_is_held_not_pruned(int ms)
+    {
+        var launches = Open(); Launch(launches, LaunchProtocol.AllowAll);
+        var original = process!;
+        var evidence = File.ReadAllBytes(Path.Combine(root, LiteLaunchLog.FileName));
+        process = original with { StartedAt = original.StartedAt!.Value.AddMilliseconds(ms) };
+        var reopened = Open(); reopened.Prune();
+        Assert.Null(reopened.PermissionsOf(Id));
+        Assert.False((await All(reopened, Enabled)).Allowed);
+        Assert.Equal(evidence, File.ReadAllBytes(Path.Combine(root, LiteLaunchLog.FileName)));
+        process = original;
+        Assert.Equal(LaunchProtocol.AllowAll, Open().PermissionsOf(Id));
     }
 
     [Theory]
@@ -106,7 +141,7 @@ public sealed class LiteLaunchLogTests : IDisposable
     {
         var launches = Open(); Launch(launches);
         var original = process;
-        process = reuse ? process! with { StartedAt = process.StartedAt!.Value.AddTicks(1) } : process! with { Id = 43 };
+        process = reuse ? process! with { StartedAt = process.StartedAt!.Value.AddSeconds(2) } : process! with { Id = 43 };
         ended = true;
         Assert.Null(launches.PermissionsOf(Id));
         Assert.Null(Open().PermissionsOf(Id));
@@ -200,7 +235,7 @@ public sealed class LiteLaunchLogTests : IDisposable
             case "unknown": process = null; break;
             case "unknown-start": process = process! with { StartedAt = null }; break;
             case "pid": process = process! with { Id = 43 }; break;
-            case "start": process = process! with { StartedAt = process.StartedAt!.Value.AddTicks(1) }; break;
+            case "start": process = process! with { StartedAt = process.StartedAt!.Value.AddSeconds(2) }; break;
             case "ended": ended = true; break;
             case "ambiguous": launches.Launched(current, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.AllowAll }); break;
         }

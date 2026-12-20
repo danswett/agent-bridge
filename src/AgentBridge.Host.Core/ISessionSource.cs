@@ -134,6 +134,8 @@ public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt)
     // A stored incarnation (pid, start ticks) is this process: an equal pid and an equal start, or both starts known and within StartSlack.
     public bool Is(int? pid, long? startedTicks) => pid == Id && (startedTicks == StartedAt?.UtcTicks
         || StartedAt is { } started && startedTicks is { } ticks && SameStart(started.UtcTicks, ticks));
+
+    public bool Is(SessionProcess? other) => other is not null && Is(other.Id, other.StartedAt?.UtcTicks);
 }
 
 public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete);

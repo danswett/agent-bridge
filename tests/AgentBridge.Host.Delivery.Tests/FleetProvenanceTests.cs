@@ -25,8 +25,29 @@ public sealed class FleetProvenanceTests : IDisposable
         Assert.Equal(fleet, reopened.IsAgentLaunched(Session, Process));
         Assert.False(reopened.IsFleetWorker(Guid.NewGuid().ToString(), Process));
         Assert.False(reopened.IsFleetWorker(Session, Process with { Id = 701 }));
-        Assert.False(reopened.IsFleetWorker(Session, Process with { StartedAt = Process.StartedAt!.Value.AddTicks(1) }));
+        Assert.False(reopened.IsFleetWorker(Session, Process with { StartedAt = Process.StartedAt!.Value.AddSeconds(2) }));
         Assert.False(reopened.IsFleetWorker(Session, null));
+    }
+
+    [Theory]
+    [InlineData(400)]
+    [InlineData(-400)]
+    public void A_restarted_host_that_re_estimates_the_start_inside_the_slack_keeps_the_launch_roles_and_recovery_hold(int ms)
+    {
+        var store = Open();
+        var request = Guid.NewGuid();
+        store.Preparing(request, Session, "fleet");
+        store.Bound(request, Session, Process);
+        Assert.True(store.HoldRecoveryTree(Session, Process, pending: true));
+        var live = Process with { StartedAt = Process.StartedAt!.Value.AddMilliseconds(ms) };
+        var reopened = Open();
+        Assert.True(reopened.Matches(request, Session, live));
+        Assert.True(reopened.Contains(Session, live));
+        Assert.True(reopened.LaunchedBy(request, Session, live));
+        Assert.True(reopened.IsFleetWorker(Session, live));
+        Assert.True(reopened.IsAgentLaunched(Session, live));
+        Assert.True(reopened.RecoveryHeld(Session, live));
+        Assert.False(reopened.IsFleetWorker(Session, Process with { StartedAt = Process.StartedAt!.Value.AddMilliseconds(ms * 4) }));
     }
 
     [Theory]
@@ -314,7 +335,7 @@ public sealed class FleetProvenanceTests : IDisposable
         store.Bound(request, Session, Process);
         Assert.Equal(agentOrigin, Open().IsAgentLaunched(Session, Process));
         Assert.Equal(agentOrigin, Open().AgentOriginKept(Session));
-        Assert.False(Open().IsAgentLaunched(Session, Process with { StartedAt = Process.StartedAt!.Value.AddTicks(1) }));
+        Assert.False(Open().IsAgentLaunched(Session, Process with { StartedAt = Process.StartedAt!.Value.AddSeconds(2) }));
         store.Preparing(Guid.NewGuid(), Session, depth: 1);
         Assert.False(Open().AgentOriginKept(Session));
     }
