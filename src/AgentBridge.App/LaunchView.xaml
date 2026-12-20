@@ -9,7 +9,11 @@
          the choices that machine offers (launch.options), and the whole prompt. -->
     <UserControl.Resources>
         <DataTemplate x:Key="ChoiceTemplate" x:DataType="core:Choice">
-            <TextBlock Text="{x:Bind Label}" />
+            <StackPanel>
+                <TextBlock Text="{x:Bind Label}" />
+                <!-- A machine that cannot launch now says why (ui.md §6.15 rule 2). -->
+                <TextBlock Style="{StaticResource AbSecondaryText}" Text="{x:Bind Why}" Visibility="{x:Bind local:Ui.Some(Why)}" />
+            </StackPanel>
         </DataTemplate>
         <!-- A launched agent asking whether to trust its folder: the whole path, wrapped and
              selectable, never cut short; its repository root and its own words; Trust and Quit
@@ -73,7 +77,7 @@
         <Grid>
             <StackPanel MaxWidth="720" Padding="24,20,24,24" Spacing="12">
                 <TextBlock Style="{StaticResource AbTypeTitle}" AutomationProperties.HeadingLevel="Level1" AutomationProperties.AutomationId="LaunchTitle" Text="{x:Bind ViewModel.Title, Mode=OneWay}" />
-                <ComboBox
+                <local:ChoiceBox
                     x:Name="MachineBox" Tag="machine" Header="Machine" HorizontalAlignment="Stretch"
                     AutomationProperties.AutomationId="LaunchMachine"
                     ItemTemplate="{StaticResource ChoiceTemplate}"
