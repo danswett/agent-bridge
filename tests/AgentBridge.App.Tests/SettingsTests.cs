@@ -2990,6 +2990,12 @@ public sealed partial class SettingsTests : IAsyncLifetime
         var both = SettingsViewModel.AfterSlotsOff(["profile work: no answer"], @"C:\i\current\AgentBridge.exe", _ => "access denied");
         Assert.Contains("profile work: no answer", both, StringComparison.Ordinal);
         Assert.Contains("Start menu", both, StringComparison.Ordinal);
+
+        // #8945 (e): this profile's own host still runs from its slot, so the app is not moved: it stays open and says so.
+        moved.Clear();
+        var stayed = SettingsViewModel.AfterSlotsOff(["default: no answer"], @"C:\i\current\AgentBridge.exe", e => { moved.Add(e); return null; }, ownStayed: true);
+        Assert.Empty(moved);
+        Assert.Contains("its host was not restarted", stayed, StringComparison.Ordinal);
     }
     [Fact]
     public async Task A_switch_set_to_what_it_already_says_installs_or_sends_nothing()
