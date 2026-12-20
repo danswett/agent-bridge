@@ -687,6 +687,27 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal([ended], resumed);
     }
 
+    // #8439 part 4: each connected keeper's release as its session's row shows it; a refresh tick returns the sessions whose keeper changed.
+    [Fact]
+    public async Task A_keepers_release_and_wait_for_idle_are_shown_by_session_and_changes_are_returned()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (older, current) = (await Named(headless), await Named(headless));
+        var (olderSession, currentSession) = (Store()!.Launch(older)!.Session!, Store()!.Launch(current)!.Session!);
+        var olderChannel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(older, olderChannel, "1.0.0");
+        headless.Channels.Registered(current, new KeeperChannelsTests.Chan(), "1.0.1");
+
+        Assert.Equal(new[] { olderSession, currentSession }.Order(), headless.KeepersChanged("1.0.1").Order());
+        Assert.Equal(new SessionKeeper("1.0.0", true), headless.KeeperOf(olderSession));
+        Assert.Equal(new SessionKeeper("1.0.1", false), headless.KeeperOf(currentSession));
+        Assert.Empty(headless.KeepersChanged("1.0.1"));
+        olderChannel.Closing.SetResult();
+        Assert.Equal([olderSession], headless.KeepersChanged("1.0.1"));
+        Assert.Null(headless.KeeperOf(olderSession));
+    }
+
     // Q2 GPT on #8626: an update's suspension taken while a refresh still waits for its keeper names that keeper among those to end, so its
     // stop given back (complete, or abandoned because a keeper was not reached) resumes the refreshed session only once its keeper has exited.
     [Theory]

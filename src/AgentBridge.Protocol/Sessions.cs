@@ -410,6 +410,9 @@ public sealed class SessionFinishedEvidence
     public bool? Value { get; init; }
 }
 
+// Host-only (Session.Keeper, never sent), so a struct and not a protocol record.
+public readonly record struct SessionKeeper(string? Release, bool WaitingForIdle);
+
 public sealed record Session
 {
     // Host-only, never sent: the background work counted WITHOUT the stale-shell limit (Limits.BackgroundShellStale),
@@ -428,6 +431,10 @@ public sealed record Session
     // no fleet name is set (owner P0, Dec 13 19:05).
     [JsonIgnore]
     public string? NamedTitle { get; init; }
+    // Host-only, never sent here: a headless session's keeper as its row shows it (#8439): its release (null when it could not be read), and
+    // whether that is older than this host's, so the keeper waits for its session to be between turns to be refreshed. Absent with no keeper.
+    [JsonIgnore]
+    public SessionKeeper? Keeper { get; init; }
     [Strict(Strictness.Identity)]
     public required string Id { get; init; }
     [Strict(Strictness.Identity)]

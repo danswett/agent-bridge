@@ -1483,8 +1483,10 @@ async Task<int> ServeAsync(HostHandover handover)
     };
     lanePump?.Start();
     // #8439 part 2: a keeper on an older release than this host's is refreshed at idle, one at a time (HeadlessLauncher.RefreshAsync).
+    // Part 4: each keeper's release is on its session's row, shown again when it changes.
     if (local is not null)
     {
+        source.Keeper = headless.KeeperOf;
         _ = Task.Run(async () =>
         {
             while (!stop.IsCancellationRequested)
@@ -1493,6 +1495,10 @@ async Task<int> ServeAsync(HostHandover handover)
                 {
                     await Task.Delay(TimeSpan.FromMinutes(1), stop.Token);
                     await headless.RefreshAsync(hostVersion, launcher.ResumeRefreshedAsync, stop.Token);
+                    foreach (var id in headless.KeepersChanged(hostVersion))
+                    {
+                        _ = source.DisplayTitleChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                    }
                 }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
                 catch (Exception e) when (e is not OutOfMemoryException) { Log($"[keeper-release] a keeper refresh stopped: {e.GetType().Name}"); }
