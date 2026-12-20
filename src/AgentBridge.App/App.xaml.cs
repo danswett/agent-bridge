@@ -396,6 +396,8 @@ public partial class App : Application
         main.DueChanged += Arm;
         // Back from sleep the timer's wait has not counted the time away: what fell due meanwhile goes now.
         dueResume = new ResumeNotifier(() => queue.TryEnqueueGuarded(Arm));
+        // A due time is on the wall clock and the timer's wait is not: set forward, what is now due goes now.
+        tray.ClockChanged += () => queue.TryEnqueueGuarded(Arm);
         window.OnScreenChanged += shown => main.OnScreen = shown;
         main.OnScreen = window.IsOpen;
         Arm();
