@@ -142,6 +142,63 @@ public sealed class DoorbellTests : IDisposable
         Assert.False(reopened.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
     }
 
+    // #8822 review: once per open range, however readability moves the range between refusals.
+    [Fact]
+    public void A_refused_range_still_open_is_not_kept_again_after_a_different_range()
+    {
+        var sidecar = Path.Combine(folder, "mailbox", "unrung.txt");
+        using var journal = Journal(); Open(journal);
+        journal.Unrung(S, 1, 3); journal.Unrung(S, 1, 1); journal.Unrung(S, 1, 3);
+        Assert.Equal(2, File.ReadAllLines(sidecar).Count(l => !l.StartsWith("mac ", StringComparison.Ordinal)));
+    }
+
+    // #8822 review: mail a sighted ring already announced stays rung when a later width refusal covers it again.
+    [Fact]
+    public void Mail_a_sighted_ring_announced_stays_rung_when_a_later_refusal_covers_it_again()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var first = Item(); store.Accept(first, "agent", "normal");
+        Assert.Equal("rung", ringer.Ring(target, 1)); Assert.True(ringer.Sighted(target, composer.Typed[^1], 2));
+        var second = Item(); store.Accept(second, "agent", "normal");
+        composer.WidthFits = false; time.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal("doorbell-width", ringer.Ring(target, 3));
+        Assert.False(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        Assert.True(journal.MailboxOutcome(second.Request, S, second.Sender)!.Unrung);
+    }
+
+    // #8822 review: journal times are milliseconds, so a ring sighted in the expiry's millisecond came after it by journal order;
+    // expired m2 between live m1 and m3 stays unrung, as its expiry log said, here and after replay.
+    [Fact]
+    public void Mail_that_expired_unrung_stays_unrung_when_a_covering_ring_lands_in_the_same_millisecond()
+    {
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var m1 = Item(); store.Accept(m1, "agent", "normal");
+        var m2 = Item(); store.Accept(m2, "agent", "fyi");
+        var m3 = Item(); store.Accept(m3, "agent", "normal");
+        composer.WidthFits = false; Assert.Equal("doorbell-width", ringer.Ring(target, 1));
+        time.Advance(TimeSpan.FromMinutes(31)); Assert.Equal(1, store.Expire(S));
+        composer.WidthFits = true; Assert.Equal("rung", ringer.Ring(target, 2)); Assert.True(ringer.Sighted(target, composer.Typed[^1], 3));
+        Assert.Equal((true, false), (journal.MailboxOutcome(m2.Request, S, m2.Sender)!.Unrung, journal.MailboxOutcome(m1.Request, S, m1.Sender)!.Unrung));
+        using var replayed = Journal(lines); Open(replayed);
+        Assert.Equal((true, false), (replayed.MailboxOutcome(m2.Request, S, m2.Sender)!.Unrung, replayed.MailboxOutcome(m1.Request, S, m1.Sender)!.Unrung));
+    }
+
+    // #8822 review: mail that never expires keeps its unrung range past the age prune while it is unread; a range over no open mail goes.
+    [Fact]
+    public void An_old_refusal_over_unread_mail_outlives_the_age_prune()
+    {
+        var sidecar = Path.Combine(folder, "mailbox", "unrung.txt");
+        using var journal = Journal(); var (store, ringer) = Open(journal);
+        var first = Item(); store.Accept(first, "agent", "normal");
+        composer.WidthFits = false; Assert.Equal("doorbell-width", ringer.Ring(target, 1));
+        journal.Unrung("s2", 1, 1);
+        time.Advance(TimeSpan.FromDays(9)); journal.Unrung("s3", 1, 1);
+        Assert.Equal([S, "s3"], File.ReadAllLines(sidecar).Where(l => !l.StartsWith("mac ", StringComparison.Ordinal)).Select(l => l.Split(' ')[0]));
+        Assert.True(journal.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+        using var replayed = Journal(lines); Open(replayed);
+        Assert.True(replayed.MailboxOutcome(first.Request, S, first.Sender)!.Unrung);
+    }
+
     // Q12 (#8822): a ring recorded before its keys that then fails (keys uncertain, or a crash before any key) never notified
     // anyone, so the mail it covers stays unrung, in this process and after a restart that recovers the ring pending.
     [Fact]

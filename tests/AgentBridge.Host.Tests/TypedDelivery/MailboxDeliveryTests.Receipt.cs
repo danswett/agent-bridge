@@ -15,4 +15,18 @@ public sealed partial class MailboxDeliveryTests
         Assert.Equal(LaneResult.HandedOff, await rig.Lane.DeliverNextAsync(S));
         Assert.Equal("Mailbox: queued.", rig.Lane.Query(id, S, new("peer")).Reason);
     }
+
+    // #8822 review: a ring in flight withholds the width reason only from queued mail; expired mail keeps its history.
+    [Fact]
+    public async Task An_expired_receipt_names_the_width_refusal_while_another_ring_is_pending()
+    {
+        var rig = Open(); var id = Guid.NewGuid(); composer.Fit = false;
+        Offer(rig, id: id, priority: "fyi");
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        time.Advance(TimeSpan.FromMinutes(31)); Assert.Equal(1, rig.Store.Expire(S));
+        Offer(rig); composer.Fit = true; composer.RefuseEnter = true; time.Advance(DeliveryLaneScheduler.Reprobe);
+        await rig.Lane.DeliverNextAsync(S);
+        Assert.Contains(rig.Journal.Rings(S), r => r.Pending);
+        Assert.Equal("Mailbox: expired; not rung, console too narrow.", rig.Lane.Query(id, S, new("peer")).Reason);
+    }
 }
