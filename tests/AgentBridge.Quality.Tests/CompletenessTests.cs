@@ -76,6 +76,7 @@ public class CompletenessTests
         Assert.Single(TypedDeliveryEscapes([("New.cs", "public sealed class NewTests\n{\n    [Fact]\n    public void Delivers() { }\n}\n")]));
         Assert.Single(TypedDeliveryEscapes([("New.cs", "public sealed partial class DeliveryLaneSchedulerTests\n{\n    [Theory, InlineData(1)]\n    public async Task Contract_holds(int n) { }\n}\n")]));
         Assert.Empty(TypedDeliveryEscapes([("New.cs", "namespace AgentBridge.Host.Tests.TypedDelivery;\n\npublic sealed class NewTests\n{\n    [Fact]\n    public void Delivers() { }\n}\n")]));
+        Assert.Empty(TypedDeliveryEscapes([("New.cs", "public sealed partial class RootTests\n{\n    [Fact]\n    public void TypedDelivery_delivers() { }\n}\n")]));
     }
 
     static IEnumerable<(string Space, string Class, string Method)> TypedDeliveryTests(string source)
