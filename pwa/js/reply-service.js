@@ -109,9 +109,9 @@ export class ReplyService extends AnswerService {
 
   #recover(record, late = false) {
     let reason = this.#state.expired(record) ? 'The first reply may have arrived. Check the conversation before sending again.'
-      : record.attachments.length ? 'An attachment is missing after reload. The first reply may have arrived; attach it again before a new send.' : null;
+      : record.attachments.length && record.unconfirmed === undefined ? 'An attachment is missing after reload. The first reply may have arrived; attach it again before a new send.' : null;
     if (reason && late) { reason += ` Unconfirmed reply: ${record.text}`; }
-    // A reply the host said was not confirmed is shown so again, and nothing is sent (#5796).
+    // A reply the host said was not confirmed is shown so again, files or not, and nothing is sent (#5796).
     const terminal = !reason && record.unconfirmed !== undefined;
     const entry = super.restore({
       ...record, answer: { text: record.text, attachments: [] },

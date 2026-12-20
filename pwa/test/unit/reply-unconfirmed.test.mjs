@@ -25,7 +25,7 @@ function fixture() {
   // A host that has forgotten the request (restarted): asked again, it would type it again, and says delivered.
   const client = { closed: false, async reply(data) { calls.push(data); return script.shift() ?? { outcome: 'delivered' }; } };
   const make = () => new ReplyService({ current: () => ({ hostId: 'h1', client }), uuid: () => `request-${++serial}`, now: () => 1000, persistence: { storage, account: 'a', locks } });
-  return { calls, script, make, saved: () => JSON.parse(storage.getItem(key)) };
+  return { calls, script, make, storage, saved: () => JSON.parse(storage.getItem(key)) };
 }
 const seen = (e) => [e.state, e.outcome, e.reason, e.answer.text];
 
@@ -66,4 +66,20 @@ test('an unconfirmed reply with a stage is still asked about again after a reloa
   assert.equal(f.calls[1].request, 'request-1');
   assert.equal(reloaded.get('h1', 's1').outcome, 'delivered');
   reloaded.clear();
+});
+
+// One with a file keeps its outcome too: a missing attachment matters only to a reply that could still be sent.
+test('an unconfirmed reply with an attachment survives reload after reload as it was, with its identity held', async () => {
+  const f = fixture();
+  const record = { ...slot, questionId: '', request: 'request-1', text: 'see file', attachments: ['file-1'], firstSentAt: 1000, unconfirmed: REASON };
+  f.storage.setItem(key, JSON.stringify(record));
+  for (let i = 0; i < 2; i++) {
+    const reloaded = f.make();
+    assert.deepEqual(seen(reloaded.get('h1', 's1')), ['done', 'unconfirmed', REASON, 'see file']);
+    await reloaded.ready();
+    await flush();
+    assert.deepEqual(f.saved(), record);
+    reloaded.clear();
+  }
+  assert.equal(f.calls.length, 0);
 });
