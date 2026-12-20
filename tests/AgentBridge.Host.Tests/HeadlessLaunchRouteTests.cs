@@ -49,12 +49,17 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
-    // The launch form offers its Headless tick only while the host has its headless path, composed, and the person's switch is on.
+    // The launch form offers its Headless tick only while the host has its headless path, composed, and the person's switch is on; and (#8558)
+    // only with permissions Allow all, which the options say beside it.
     [Fact]
     public async Task Launch_options_offer_headless_only_with_the_path_composed_and_the_switch_on()
     {
-        Assert.True((await Launcher(Config(), headless: new Taken(), headlessOn: () => true).OptionsAsync()).Headless);
-        Assert.Null((await Launcher(Config(), headless: new Taken(), headlessOn: () => false).OptionsAsync()).Headless);
+        var offered = await Launcher(Config(), headless: new Taken(), headlessOn: () => true).OptionsAsync();
+        Assert.True(offered.Headless);
+        Assert.Equal(LaunchProtocol.AllowAll, offered.HeadlessPermissions);
+        var off = await Launcher(Config(), headless: new Taken(), headlessOn: () => false).OptionsAsync();
+        Assert.Null(off.Headless);
+        Assert.Null(off.HeadlessPermissions);
         Assert.Null((await Launcher(Config(), headlessOn: () => true).OptionsAsync()).Headless);
         Assert.Null((await Launcher(Config(), headless: new Taken { Composed = false }, headlessOn: () => true).OptionsAsync()).Headless);
         Assert.Null((await Launcher(Config(), headless: new Taken { Refuses = "the headless launch store has no room (backpressure: launches)" }, headlessOn: () => true).OptionsAsync()).Headless);
