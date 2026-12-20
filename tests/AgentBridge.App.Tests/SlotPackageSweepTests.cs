@@ -143,6 +143,59 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(target, read!.Target);
     }
 
+    // #8570 review (Copilot): what is moved is decided under the locks, so a release published after the cheap first look
+    // and before the locks are taken is moved too, never left as a *.nupkg for the sweep.
+    [Fact]
+    public void A_release_published_while_the_locks_are_awaited_is_moved_too()
+    {
+        Activated("first");
+        AsAnOlderReleaseLeftIt();
+        SlotPointer.Target? second = null;
+        Assert.Null(SlotMigration.Relocate(Root, checkpoint: step =>
+        {
+            if (step == "looked" && second is null) { second = Activated("second"); AsAnOlderReleaseLeftIt(); }
+        }));
+        Assert.DoesNotContain(".nupkg", Named(), StringComparison.Ordinal);
+        Sweep();
+        using var launch = SlotEntry.Resolve(Root, "AgentBridge.exe");
+        Assert.Equal(second, launch.Target);
+    }
+
+    // #8570 review (Copilot): an active package another program holds is busy, so the launch waits for it and never
+    // starts the previous release in its place.
+    [Fact]
+    public void A_busy_active_package_never_starts_the_previous_slot()
+    {
+        Activated("first");
+        var second = Activated("second");
+        var logs = new List<string>();
+        using (new FileStream(Path.Combine(Root, second.Package), FileMode.Open, FileAccess.Read, FileShare.None))
+        { Assert.StartsWith("Slot package busy: ", Assert.Throws<PackageMismatchException>(() => SlotEntry.Resolve(Root, "AgentBridge.exe", logs.Add)).Message); }
+        Assert.DoesNotContain(logs, line => line.StartsWith("stable-entry fallback: ", StringComparison.Ordinal));
+        using var launch = SlotEntry.Resolve(Root, "AgentBridge.exe");
+        Assert.Equal(second, launch.Target);
+    }
+
+    // #8485: a slot's kept verification names the package by the name the pointer now gives it, so the host still
+    // trusts the slot and a lost package still starts from it, also after a move that stopped part way.
+    [Theory]
+    [InlineData(false), InlineData(true)]
+    public void A_moved_package_keeps_its_slots_verification(bool interrupted)
+    {
+        var target = Activated("first");
+        AsAnOlderReleaseLeftIt();
+        if (interrupted) { Assert.Throws<Stopped>(() => SlotMigration.Relocate(Root, checkpoint: step => { if (step == "pointer") { throw new Stopped(); } })); }
+        Assert.Null(SlotMigration.Relocate(Root));
+        var record = File.ReadAllText(Path.Combine(Root, target.Slot.RelativePath) + ".verified.json");
+        Assert.Contains(target.Package, record, StringComparison.Ordinal);
+        Assert.DoesNotContain(".nupkg", record, StringComparison.Ordinal);
+        File.Delete(Path.Combine(Root, target.Package));
+        var logs = new List<string>();
+        using var launch = SlotEntry.Resolve(Root, "AgentBridge.exe", logs.Add);
+        Assert.Equal(target, launch.Target);
+        Assert.StartsWith($"stable-entry: slot {Version} has lost its package (", Assert.Single(logs));
+    }
+
     [Fact]
     public void A_previous_slot_alone_is_moved_and_a_kept_name_is_one_a_deployed_launcher_accepts()
     {
