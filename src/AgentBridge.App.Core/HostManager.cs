@@ -5,7 +5,9 @@ using System.Security;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Xml.Linq;
 using AgentBridge.Local;
+using AgentBridge.Local.Updates;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
 using AgentBridge.Host.Core.Usage;
@@ -136,22 +138,26 @@ public sealed class SystemProcesses : IProcesses
 // when it fails, never stopped for battery or time, and one instance at a time.
 public static class LogonTaskXml
 {
-    public static string Build(string userId, string launcher, IReadOnlyList<string> arguments, string description)
+    // atSignIn false (#8401 S3c): no trigger at all, a task that runs only when something runs it (the supervisor).
+    public static string Build(string userId, string launcher, IReadOnlyList<string> arguments, string description, bool atSignIn = true)
     {
         string X(string s) => SecurityElement.Escape(s) ?? "";
         var args = string.Join(" ", arguments.Select(Quote));
-        return $"""
-            <?xml version="1.0" encoding="UTF-16"?>
-            <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-              <RegistrationInfo>
-                <Description>{X(description)}</Description>
-              </RegistrationInfo>
+        var triggers = atSignIn ? $"""
               <Triggers>
                 <LogonTrigger>
                   <Enabled>true</Enabled>
                   <UserId>{X(userId)}</UserId>
                 </LogonTrigger>
               </Triggers>
+            """ : "  <Triggers />";
+        return $"""
+            <?xml version="1.0" encoding="UTF-16"?>
+            <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+              <RegistrationInfo>
+                <Description>{X(description)}</Description>
+              </RegistrationInfo>
+            {triggers}
               <Principals>
                 <Principal id="Author">
                   <UserId>{X(userId)}</UserId>
@@ -195,6 +201,18 @@ public static class LogonTaskXml
     // Windows command-line quoting, for the few plain arguments the host takes.
     public static string Quote(string arg) =>
         arg.Length > 0 && arg.All(c => !char.IsWhiteSpace(c) && c != '"') ? arg : "\"" + arg.Replace("\"", "\\\"") + "\"";
+
+    // A registered task's definition with its sign-in triggers taken out and all else as it was (#8401 S3c); null when it
+    // has none, so there is nothing to change.
+    public static string? WithoutSignIn(string xml)
+    {
+        XNamespace ns = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+        var task = XDocument.Parse(xml);
+        var signIn = task.Descendants(ns + "LogonTrigger").ToList();
+        if (signIn.Count == 0) { return null; }
+        signIn.ForEach(t => t.Remove());
+        return task.ToString();
+    }
 
     // Ours alone (G3): never agent-ha-bridge's AgentBridgeDaemon*, which the G5 probe looks for,
     // and per user, since the task folder is shared by everyone on the machine.
@@ -399,9 +417,26 @@ public sealed partial class HostManager
         {
             var launcher = LauncherPath;
             if (launcher is null || !File.Exists(layout.HostExe) || !File.Exists(launcher)) { throw new InvalidOperationException($"the host is not beside the app ({layout.HostExe})"); }
-            tasks.Register(TaskName, LogonTaskXml.Build(userId, launcher, layout.ServeArguments, $"{Product.Name} host for profile \"{layout.Profile}\": shows this machine's agent sessions to the {Product.App} and the user's devices."));
+            tasks.Register(TaskName, LogonTaskXml.Build(userId, launcher, layout.ServeArguments, $"{Product.Name} host for profile \"{layout.Profile}\": shows this machine's agent sessions to the {Product.App} and the user's devices.",
+                atSignIn: !SupervisorOwned));
         }
         else if (tasks.Exists(TaskName)) { tasks.Delete(TaskName); }
+    }
+
+    // #8401 S3c: once the root's update owner is the supervisor and its own sign-in task is registered as expected
+    // (SupervisorStart.Verified), that task starts this host at sign-in, so this profile's own task keeps no sign-in
+    // trigger (no second start) and stays for the supervisor to run. Never before it is verified: a registration that
+    // failed would otherwise leave nothing to start the host at sign-in (#8804).
+    bool SupervisorOwned => SlotEntry.RootForPayload(layout.AppFolder) is { } root && UpdateOwner.Supervisor(root)
+        && SupervisorStart.Verified(root, tasks, userSid);
+
+    // The cutover, by the supervisor as it starts: this profile's task loses its sign-in trigger, once. Whether it changed.
+    public bool CutOver()
+    {
+        if (!SupervisorOwned || tasks.Xml(TaskName) is not { } xml || LogonTaskXml.WithoutSignIn(xml) is not { } onDemand) { return false; }
+        tasks.Register(TaskName, onDemand);
+        Log($"the sign-in task {TaskName} no longer starts the host at sign-in: the supervisor does");
+        return true;
     }
 
     // Whether the host answers on its pipe now.

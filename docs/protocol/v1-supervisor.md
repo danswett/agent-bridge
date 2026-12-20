@@ -52,6 +52,40 @@ Each refusal is an error reply whose text is for a person.
 v1 supervisors answer the control ops with "not handled by this supervisor yet", once the caller
 check has passed, until the slice that handles each op lands (#8401 S3-S5).
 
+The host ops are handled from S3. The supervisor runs them one at a time through the same host
+manager the app uses, so each profile's serve launcher keeps its own restart loop. A profile must
+be a valid name with a folder on the machine. While `update-owner.json` names the supervisor, a
+host takes the root's `agent-bridge-hostw.exe` as its app. It still turns that process away when an
+agent is above it, and it turns it away whenever its ancestry can't be read in full.
+
+Starting the supervisor (S3). While `update-owner.json` names the supervisor, the app registers a
+logon task for each person and root. The task runs `agent-bridge-hostw.exe supervise`, and the app
+also runs it when the supervisor's mutex isn't held. Task Scheduler starts the supervisor outside
+any host's job, so stopping a host doesn't end it. As it starts, the supervisor starts each
+profile's host that isn't running, isn't stopped by the person, and is set to start at sign-in.
+`serve` does not hand off to the supervisor: the supervisor starts a host through that host's own
+logon task, which runs `serve`. That is also why a host never starts twice: sign-in and the
+supervisor run the same task, which is registered IgnoreNew, and the supervisor runs it only when no
+instance is running, otherwise waiting for that instance's host to answer. Before the owner names
+the supervisor, nothing registers or runs. No `hostw` path calls a control op, so
+`SupervisorCallers` stays the app and the CLI.
+
+Cutting over (S3c). Once `update-owner.json` names the supervisor, three things change:
+
+- As it starts, the supervisor first strips the sign-in trigger from every profile's logon task, so
+  only the supervisor's own logon task starts hosts at sign-in. The task itself stays, with its
+  actions, for the supervisor to run. Enabling start at sign-in registers the task without a
+  trigger. Both happen only once the supervisor's own logon task is verified registered (an
+  enabled task with an enabled sign-in trigger, running the root's launcher with `supervise`); until then every
+  profile's task keeps its trigger, so a failed registration never loses start at sign-in.
+- A slot's `hostw` launcher no longer ties its host to its kill-on-close job. Ending a launcher, or
+  replacing the supervisor, never ends a host. An untied host checks for the person's Stop itself
+  and starts its own replacement on `host.restart`.
+- Every `hostw serve` from a slot starts the supervisor through its logon task when its mutex isn't
+  held. If that fails, the failure is logged and the host still starts.
+
+Before the owner names the supervisor, none of this happens.
+
 ## Snapshot
 
 ```json

@@ -46,7 +46,7 @@ public interface ICallerGuard
 // mistake, through the obvious door: the agent-ha-bridge incident, not an attacker.
 public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string? appImage, IReadOnlyList<string>? agentNames = null, TimeProvider? time = null,
     Func<IProtocolChannel, ProcessAncestry>? ancestryOf = null, string? hostImage = null, Func<PeerProcess?>? desktopShell = null,
-    Func<string?>? activeApp = null) : ICallerGuard
+    Func<string?>? activeApp = null, Func<string?>? supervisor = null) : ICallerGuard
 {
     // The desktop shell (GetShellWindow's process), for callers that require it (desktopShell).
     public static PeerProcess? DesktopShell()
@@ -113,6 +113,12 @@ public sealed class CallerGuard(Func<IReadOnlyList<KnownProcess>> known, string?
         if (IsAppImage(self.Image))
         {
             return new Caller(CallerKind.App, $"the {Product.App}");
+        }
+        // The root's supervisor (#8401 S3), only while update-owner.json names it: it stops and starts the host for the app.
+        if (AgentAncestry.FileName(self.Image) is { } name && string.Equals(name, AgentBridge.Local.Supervisor.SupervisorContract.Launcher, StringComparison.OrdinalIgnoreCase)
+            && self.Image is { } launcher && Path.IsPathFullyQualified(launcher) && Same(launcher, supervisor?.Invoke()))
+        {
+            return new Caller(CallerKind.App, $"the supervisor (pid {self.Id})");
         }
         if (hostImage is not null && self.Image is { } program && string.Equals(Path.GetFullPath(program), Path.GetFullPath(hostImage), StringComparison.OrdinalIgnoreCase))
         {
