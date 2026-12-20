@@ -253,8 +253,9 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
     [Fact]
     public async Task A_changes_publication_delay_runs_from_the_change_to_its_put()
     {
-        var delays = new List<TimeSpan>();
-        publication.Published = delays.Add;
+        // Published fires after the put returns, on the publisher's loop, so the test waits for it rather than racing Read().
+        var delays = Channel.CreateUnbounded<TimeSpan>();
+        publication.Published = d => delays.Writer.TryWrite(d);
         var heartbeat = clock.Expect(20000);
         Start();
         await Read();
@@ -265,7 +266,8 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         await coalescing;
         clock.Time.Advance(TimeSpan.FromMilliseconds(75));
         await Read();
-        Assert.Equal(TimeSpan.FromMilliseconds(75), Assert.Single(delays));
+        Assert.Equal(TimeSpan.FromMilliseconds(75), await delays.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(delays.Reader.TryRead(out _));
     }
 
     [Fact]

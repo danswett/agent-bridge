@@ -157,6 +157,25 @@ public sealed class CiAppJobTests
         Assert.DoesNotContain("test-app-self-test-cause.ps1", Field(steps[judge], "run"));
     }
 
+    // #2026 on the installer: Arm64 retries only the installed self-test, once, in the job; the install is never retried,
+    // and the retry runs on fresh evidence so the first attempt's result file cannot stand in for it.
+    [Fact]
+    public void Only_the_win_arm64_installed_self_test_is_retried_once_on_fresh_evidence()
+    {
+        var steps = JobSteps("app-installer");
+        var install = steps.Single(s => Field(s, "name") == "The installer installs per user, into its own channel and architecture");
+        var first = steps.Single(s => Field(s, "id") == "installed-selftest");
+        var retry = steps.Single(s => Field(s, "id") == "installed-selftest-retry");
+        Assert.Null(Field(install, "continue-on-error"));
+        Assert.DoesNotContain("app-self-test.ps1", Field(install, "run"));
+        Assert.Equal("${{ matrix.runtime == 'win-arm64' }}", Field(first, "continue-on-error"));
+        Assert.Equal("steps.installed-selftest.outcome == 'failure' && matrix.runtime == 'win-arm64'", Field(retry, "if"));
+        Assert.Null(Field(retry, "continue-on-error"));
+        var run = Field(retry, "run")!;
+        Assert.True(run.IndexOf("Move-Item $logs $first", StringComparison.Ordinal) < run.IndexOf("app-self-test.ps1", StringComparison.Ordinal));
+        Assert.True(steps.IndexOf(install) < steps.IndexOf(first) && steps.IndexOf(first) < steps.IndexOf(retry));
+    }
+
     [Fact]
     public void App_calls_the_shared_checks_with_the_same_publish_folder_and_separate_retry_evidence()
     {

@@ -290,6 +290,15 @@ record. Counts only: no sender, text or id, and it grants nothing. It is never s
 adds a trailing `held: N behind a turn since HH:MM` column (local time, with `(U urgent)` when any are), and `--json`
 carries it on the row. Host readers other than the dark shard reader ignore a member they lack.
 
+### Replaced session
+
+Relays advertise `rosterReplacesV1`. Only on that connection does a host add optional session `replaces`: the canonical full
+session id the launcher said this launch replaces (`fleet launch --replaces`, MCP `replaces`), recorded with the launch and
+published for the process that launch started. It is never a name, never guessed and never inherited by a resume; anything
+other than a canonical session id rejects the record. Nothing acts on it yet. Like `turn` it is never stamped in
+`fieldObservedAt`, `fleet list --json` carries it on the row, and it publishes live; the shard flip's reader floor must
+include this member.
+
 ### Screen and composer proof
 
 Relays advertise `rosterScreenProofV1`. Only on that connection does a host add

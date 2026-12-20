@@ -13,7 +13,7 @@ public static class NativeHostProcesses
     // Only a run that may hold or write profile or package state blocks an update; its first argument says
     // which. Every other verb (send, inbox, fleet, status, mcp, ...) is a client of a host, whatever quoted paths
     // or text follow it: what it changes, the host it talks to changes. One that cannot be read, or whose verb
-    // is not plain, still blocks: not knowing is not permission.
+    // is not plain, still blocks: not knowing is not permission. A keeper is told apart (IsKeeper).
     public static bool IsClient(string? image, DateTimeOffset? startedAt, string? commandLine) =>
         image is not null && startedAt is not null && Leading(commandLine) is [{ Length: > 0 } verb, var next]
         && !HoldsState.Contains(verb)
@@ -32,11 +32,32 @@ public static class NativeHostProcesses
         "setup-unattended", "disable-unattended",
     };
 
+    // A readable keeper holding a headless session (`keeper ...`; its working folder may be quoted, so only the first argument is read). It
+    // is no serving host: its host's update stop suspends and ends it (inbox-contract §7.6), and the update waits for it to exit (Keepers).
+    public static bool IsKeeper(string? image, DateTimeOffset? startedAt, string? commandLine) =>
+        image is not null && startedAt is not null && FirstArgument(commandLine) == "keeper";
+
     public static IEnumerable<Observed> Serving(string appFolder, IEnumerable<Observed> running)
     {
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)) + Path.DirectorySeparatorChar;
         return running.Where(p => (p.Image is null || p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase))
-            && !IsClient(p.Image, p.StartedAt, p.CommandLine));
+            && !IsClient(p.Image, p.StartedAt, p.CommandLine) && !IsKeeper(p.Image, p.StartedAt, p.CommandLine));
+    }
+
+    public static IEnumerable<Observed> Keepers(string appFolder, IEnumerable<Observed> running)
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)) + Path.DirectorySeparatorChar;
+        return running.Where(p => p.Image is not null && p.Image.StartsWith(root, StringComparison.OrdinalIgnoreCase) && IsKeeper(p.Image, p.StartedAt, p.CommandLine));
+    }
+
+    static string? FirstArgument(string? commandLine)
+    {
+        if (string.IsNullOrEmpty(commandLine) || commandLine[0] is ' ' or '\t') { return null; }
+        var end = commandLine[0] == '"' ? commandLine.IndexOf('"', 1) + 1 : commandLine.IndexOfAny([' ', '\t']);
+        if (end <= 0 || end >= commandLine.Length || commandLine[end] is not (' ' or '\t') || commandLine.AsSpan(0, end)[1..^1].Contains('"')) { return null; }
+        var rest = commandLine.AsSpan(end).TrimStart(" \t");
+        var stop = rest.IndexOfAny(' ', '\t');
+        return (stop < 0 ? rest : rest[..stop]).ToString();
     }
 
     public static IEnumerable<Observed> Running()
