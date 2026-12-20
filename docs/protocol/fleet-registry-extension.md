@@ -153,7 +153,8 @@ New capability `rosterMetadataV1` advertises the envelope; separate
 `rosterMetadataUsageV1`, `rosterMetadataMachineV1` advertise group support.
 Publish only the intersection advertised by `ready.capabilities` on THIS
 connection, with explicit producer sharing consent. Missing/malformed/unknown
-capabilities omit unsupported groups; no capability is advertised by this PR.
+capabilities omit unsupported groups. The relay advertises every group (#4969 R2);
+no producer publishes them until reader negotiation and relay-side omission land (#8996).
 Legacy `rosterSessionRole`, `rosterEvidence`, `rosterSessionId` stay independent;
 `rosterDisplayRole` retains the coexistence rule above.
 Readers must explicitly negotiate the same version/group projection before

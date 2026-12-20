@@ -169,7 +169,7 @@ public sealed class FleetMetadataSizeTests(ITestOutputHelper output)
         Assert.InRange(supported, 1, 31);
         Assert.True(SignedSize(Record(supported, metadata, Machine()), "enrichedSupported") <= RegistryStreamProtocol.LegacyMaxRecordBytes);
         Assert.True(SignedSize(Record(supported + 1, metadata, Machine()), "enrichedNext") > RegistryStreamProtocol.LegacyMaxRecordBytes);
-        Assert.Equal("bad-record", RosterFields.Check(JsonSerializer.SerializeToElement(Record(1, metadata)), new string('a', 32), out _, out _, out _));
+        Assert.Null(RosterFields.Check(JsonSerializer.SerializeToElement(Record(1, metadata)), new string('a', 32), out _, out _, out _));
     }
 
     [Fact]

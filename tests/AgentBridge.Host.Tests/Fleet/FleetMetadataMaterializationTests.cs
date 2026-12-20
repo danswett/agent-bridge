@@ -75,4 +75,30 @@ public sealed class FleetMetadataMaterializationTests
         connection.Registry();
         Assert.Null(Assert.Single(await reader.ReadAsync(default)).MachineMetadata);
     }
-}
+
+    // R2h (Refs #8996): a newer relay may pass a group this host never advertised. The host keeps the whole publication,
+    // with every group it knows, and holds nothing it does not, so no output of it can show one.
+    static FleetMachine WithFuture()
+    {
+        var record = Rec(1, Machine.Insert(Machine.Length - 1, RegistryRoleMetadataTests.Future));
+        record["sessions"]![0]!["metadata"] = JsonNode.Parse(RegistryRoleMetadataTests.Shared.Insert(RegistryRoleMetadataTests.Shared.Length - 1, RegistryRoleMetadataTests.Future));
+        return Assert.Single(RelayFleetRoster.Parse([Frame(record)]));
+    }
+
+    [Fact]
+    public void A_group_the_host_never_advertised_keeps_the_whole_publication()
+    {
+        var machine = WithFuture();
+        Assert.Equal("session", Assert.Single(machine.Sessions).Name);
+        Assert.Equal(RegistryRoleMetadataTests.Shared, machine.Sessions[0].Metadata!.Value.GetRawText());
+        Assert.Equal(Machine, machine.MachineMetadata!.Value.GetRawText());
+    }
+
+    [Fact]
+    public void Host_output_hides_a_group_it_never_advertised()
+    {
+        var machine = WithFuture();
+        Assert.False(machine.Sessions[0].Metadata!.Value.TryGetProperty("future", out _));
+        Assert.False(machine.MachineMetadata!.Value.TryGetProperty("future", out _));
+        Assert.DoesNotContain("future", JsonSerializer.Serialize(machine), StringComparison.Ordinal);
+    }}

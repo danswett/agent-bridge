@@ -8,8 +8,8 @@ public static class RosterMachineMetadata
 {
     public const string Member = "machineMetadata";
 
-    // The relay admits the member only once it advertises rosterMetadataMachineV1 (#4969 R2): only the activation slice sets this.
-    public static bool Advertised { get; } = false;
+    // The relay advertises rosterMetadataMachineV1 and so admits the member (#4969 R2h).
+    public static bool Advertised => true;
 
     static readonly Dictionary<string, string[]> Sources = new()
     {
@@ -19,8 +19,9 @@ public static class RosterMachineMetadata
         ["counts"] = ["host-observed"],
     };
 
-    public static JsonElement Read(JsonElement value) =>
-        RosterRoleMetadata.Envelope(value, "machine", 1 + $"\"{Member}\":".Length, 512, 4, Sources, Sources.ContainsKey, Payload);
+    // `retain`: as for session metadata, a host keeps the record and drops a group it does not know (Refs #8996).
+    public static JsonElement Read(JsonElement value, bool retain = false) =>
+        RosterRoleMetadata.Envelope(value, "machine", 1 + $"\"{Member}\":".Length, 512, 4, Sources, Sources.ContainsKey, Payload, retain);
 
     static void Payload(string group, JsonElement payload, JsonElement o)
     {

@@ -477,10 +477,11 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   start publishing it with claimed admission (native launcher S9).
   Session `metadata` admits `o` and the advertised groups from
   [the extension contract](fleet-registry-extension.md#encoding-observations-and-rejection).
-  `ready` advertises `rosterMetadataV1` and `rosterMetadataDisplayRoleV1`, so only `displayRole`
-  is admitted. The `name`, `lifecycle`, `launch`, `assignment`, `queue` and `usage` validators land
-  dark (#4969 R2): an unadvertised group refuses the record until the activation slice advertises
-  its capability ([roster-r2-transport.md](../design/roster-r2-transport.md)).
+  `ready` advertises `rosterMetadataV1` and every group capability (`displayRole`, `name`,
+  `lifecycle`, `launch`, `assignment`, `queue`, `usage`, `machine`; #4969 R2), so relay ingress
+  admits each group; a group the relay does not name still refuses the record
+  ([roster-r2-transport.md](../design/roster-r2-transport.md)). No producer publishes R2 groups
+  until reader negotiation and relay-side omission for old readers land (#8996).
   `o` holds 1..7 `untrusted` observations, each used by at
   least one group; only `usage` takes a `partial` one. `displayRole` needs a person or
   launcher claim and a known value `{role,roleId?}` (including `manual`, with a canonical
@@ -511,8 +512,7 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   no more than total, `connectivity` `{hostOnline,relayOnline,lastSeen}` with lastSeen no
   later than the observation, and `counts` `{working,waiting,idle,ending,complete}`. The
   unescaped key is charged 19 bytes against a 512-byte budget. Machine metadata never
-  overrides relay presence or decides placement. It lands dark too: until the activation
-  slice advertises `rosterMetadataMachineV1`, a record carrying it is refused.
+  overrides relay presence or decides placement. `ready` advertises `rosterMetadataMachineV1`.
   Existing displayRole/sessionRole stay independent; negotiated readers follow
   the extension's legacy/metadata role conflict rule. No metadata establishes
   routing, holder, grant or action authority.
@@ -520,7 +520,9 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   expose it to legacy consumers. A host retains every session and machine group it
   validates, untrusted, on its internal rows; malformed metadata in a baseline or
   delta refuses that publication until a valid replacement, which never merges an
-  omitted group back from an earlier revision. Negotiated record/frame/session limits are unchanged.
+  omitted group back from an earlier revision. A group the host does not know (a newer
+  relay's) keeps the publication: the host drops that group from its row and never shows it,
+  where the relay refuses it. Negotiated record/frame/session limits are unchanged.
   The signed size test measures even 64 nameless rows with the shortest role
   and a canonical role ID at 17,787 bytes (96-character signature reserve);
   maximum names/roles need 23,099. Neither fits the legacy 16 KiB budget.

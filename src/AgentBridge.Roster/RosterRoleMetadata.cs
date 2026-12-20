@@ -22,17 +22,18 @@ public static class RosterRoleMetadata
     // Every group this reader validates; fixtures pass it to exercise a group before the relay admits it.
     public static IReadOnlySet<string> Groups { get; } = Sources.Keys.ToHashSet(StringComparer.Ordinal);
 
-    // The groups the relay advertises and so admits (#4969 R2): any other refuses the record. Only the activation slice widens it.
-    public static IReadOnlySet<string> Advertised { get; } = new HashSet<string>(["displayRole"], StringComparer.Ordinal);
+    // The groups the relay advertises and so admits (#4969 R2h): every one validated here. Any other refuses the record at ingress.
+    public static IReadOnlySet<string> Advertised => Groups;
 
     // `named`: the row carries a top-level name, which a known name group describes.
-    public static JsonElement Read(JsonElement value, bool named, IReadOnlySet<string>? groups = null) =>
-        Envelope(value, "session", 1 + "\"metadata\":".Length, 1024, 7, Sources, (groups ?? Advertised).Contains, (group, payload, o) => Payload(group, payload, named, o));
+    // `retain`: a host keeps a publication carrying a group it does not know, and drops that group (Refs #8996).
+    public static JsonElement Read(JsonElement value, bool named, IReadOnlySet<string>? groups = null, bool retain = false) =>
+        Envelope(value, "session", 1 + "\"metadata\":".Length, 1024, 7, Sources, (groups ?? Advertised).Contains, (group, payload, o) => Payload(group, payload, named, o), retain);
 
     // The shared envelope: `o` plus closed groups, each [index, value] using an observation from that group's sources.
     // `charged` is the key, its colon and the comma before it; `admitted` filters the groups this caller accepts.
     internal static JsonElement Envelope(JsonElement value, string what, int charged, int budget, int maxObservations,
-        Dictionary<string, string[]> sources, Func<string, bool> admitted, Action<string, JsonElement, JsonElement> payload)
+        Dictionary<string, string[]> sources, Func<string, bool> admitted, Action<string, JsonElement, JsonElement> payload, bool retain = false)
     {
         var raw = value.GetRawText();
         if (Encoding.UTF8.GetByteCount(raw) + charged > budget) { throw new InvalidDataException($"{what} metadata exceeds its byte budget"); }
@@ -40,7 +41,8 @@ public static class RosterRoleMetadata
         {
             using var doc = StrictJson.Parse(Encoding.UTF8.GetBytes(raw), "metadata");
             var m = StrictJson.Object(doc.RootElement, "metadata");
-            StrictJson.Members(m, ["o", .. sources.Keys.Where(admitted)], ["o"], "metadata");
+            bool Foreign(string name) => retain && name != "o" && !sources.ContainsKey(name);
+            StrictJson.Members(m, ["o", .. sources.Keys.Where(admitted), .. m.EnumerateObject().Select(p => p.Name).Where(Foreign)], ["o"], "metadata");
             var observations = m.GetProperty("o");
             if (observations.ValueKind != JsonValueKind.Array || observations.GetArrayLength() < 1 || observations.GetArrayLength() > maxObservations)
             { throw new InvalidDataException("invalid metadata observations"); }
@@ -53,6 +55,7 @@ public static class RosterRoleMetadata
                     || StrictJson.Integer(group[0], g.Name) is not { } index || index >= used.Length)
                 { throw new InvalidDataException("invalid metadata group"); }
                 used[index] = true;
+                if (Foreign(g.Name)) { continue; }
                 var o = observations[index];
                 if (o.ValueKind != JsonValueKind.Array || o.GetArrayLength() != 5
                     || o[2].ValueKind != JsonValueKind.String || !sources[g.Name].Contains(o[2].GetString()))
@@ -67,7 +70,9 @@ public static class RosterRoleMetadata
             }
             foreach (var o in observations.EnumerateArray()) { Observation(o); }
             if (used.Contains(false)) { throw new InvalidDataException("unused metadata observation"); }
-            return value.Clone();
+            if (!m.EnumerateObject().Any(p => Foreign(p.Name))) { return value.Clone(); }
+            using var known = JsonDocument.Parse("{" + string.Join(",", m.EnumerateObject().Where(p => !Foreign(p.Name)).Select(p => p.ToString())) + "}");
+            return known.RootElement.Clone();
         }
         catch (RosterFormatException e) { throw new InvalidDataException($"invalid {what} metadata", e); }
     }

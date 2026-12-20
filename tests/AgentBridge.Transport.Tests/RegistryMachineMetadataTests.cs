@@ -6,7 +6,7 @@ using Xunit;
 namespace AgentBridge.Transport.Tests;
 
 // R2 (#4969): record-level machine metadata rides the session envelope with its own four groups and 512-byte budget.
-// It lands dark: the relay refuses the member until it advertises rosterMetadataMachineV1, so fixtures call the reader.
+// R2h advertises rosterMetadataMachineV1, so the relay admits the member; a group it does not name still refuses the record.
 public sealed class RegistryMachineMetadataTests
 {
     const string At = "2026-12-01T20:00:00Z";
@@ -27,11 +27,11 @@ public sealed class RegistryMachineMetadataTests
     }
 
     [Fact]
-    public void Ingress_refuses_machine_metadata_until_the_relay_advertises_it()
+    public void Ingress_admits_advertised_machine_metadata_and_refuses_a_group_it_does_not_name()
     {
-        Assert.False(RosterMachineMetadata.Advertised);
-        Assert.Null(Check(Machine));
-        Assert.Equal("bad-record", RosterFields.Check(Record(Machine), "machine", out _, out _, out _));
+        Assert.True(RosterMachineMetadata.Advertised);
+        Assert.Null(RosterFields.Check(Record(Machine), "machine", out _, out _, out _));
+        Assert.Equal("bad-record", RosterFields.Check(Record(Machine.Insert(Machine.Length - 1, RegistryRoleMetadataTests.Future)), "machine", out _, out _, out _));
     }
 
     [Theory]
