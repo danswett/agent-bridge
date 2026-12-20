@@ -108,7 +108,7 @@ public static class Program
                 foreach (var a in new[] { "--profile", options.Profile }) { start.ArgumentList.Add(a); }
                 System.Diagnostics.Process.Start(start)?.Dispose();
             }
-            catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException) { AppLog.Write($"slots off: {restart} did not start: {e.Message}"); }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or InvalidOperationException) { AppLog.Write($"slots off: {restart} did not start: {e.Message}"); }
         }
         // Said in the self-test's log: on CI, a run whose result showed no failure once ended with
         // exit code 1, and this tells the app's own code from what happened after it.
