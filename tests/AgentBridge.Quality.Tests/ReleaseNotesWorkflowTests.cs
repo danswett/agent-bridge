@@ -105,7 +105,7 @@ public sealed class ReleaseNotesWorkflowTests
         var job = (YamlMappingNode)Jobs("attest-train.yml").Children[new YamlScalarNode("attest")];
         Assert.False(job.Children.ContainsKey(new YamlScalarNode("environment")));
         var permissions = (YamlMappingNode)job.Children[new YamlScalarNode("permissions")];
-        Assert.Equal(["contents:read", "id-token:write", "attestations:write"], permissions.Children.Select(p => $"{p.Key}:{p.Value}"));
+        Assert.Equal(["contents:read", "actions:read", "id-token:write", "attestations:write"], permissions.Children.Select(p => $"{p.Key}:{p.Value}"));
         var text = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "attest-train.yml"));
         foreach (var write in new[] { "gh release upload", "gh release create", "gh release edit", "gh release delete", "git push", "git tag", "gh api -X", "--method" })
             Assert.DoesNotContain(write, text, StringComparison.Ordinal);
@@ -113,6 +113,12 @@ public sealed class ReleaseNotesWorkflowTests
         var check = Field(steps[0], "run")!;
         Assert.Contains("[[ \"$COMMIT\" == \"$GITHUB_SHA\" ]]", check);
         Assert.Contains("[[ \"$GITHUB_REF\" =~ ^refs/tags/v([0-9]+\\.[0-9]+\\.[0-9]+)$ ]]", check);
+        // #9012 item 2: the named run is CI's release of this commit. A train run's head is main's, not the commit, so its
+        // run-name (ci.yml's `Release train <commit>`) is what names the commit.
+        var named = Field(steps[1], "run")!;
+        Assert.Contains("gh api \"repos/$REPO/actions/runs/$RUN_ID\"", named);
+        Assert.Contains("\"$path\" == .github/workflows/ci.yml && \"$event\" == workflow_dispatch && \"$branch\" == main", named);
+        Assert.Contains("\"$title\" == \"Release train $COMMIT\" || \"$title\" == \"Release critical $COMMIT\"", named);
         var digests = steps.FindIndex(s => Field(s, "run")?.Contains("sha256sum --check --strict", StringComparison.Ordinal) == true);
         var download = steps.FindIndex(s => Field(s, "run")?.Contains("gh release download", StringComparison.Ordinal) == true);
         var digestRun = Field(steps[digests], "run")!;

@@ -30,6 +30,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read # the release's assets
+      actions: read # the named CI run, to check it is this commit's release (#9012)
       id-token: write
       attestations: write
     steps:
@@ -44,6 +45,19 @@ jobs:
           [[ "$COMMIT" == "$GITHUB_SHA" ]] || { echo "::error::$GITHUB_REF is at $GITHUB_SHA, not the train commit $COMMIT"; exit 1; }
           [[ "$GITHUB_REF" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "::error::$GITHUB_REF is not a release tag"; exit 1; }
           echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+      # The predicate names run-id, so it must be CI's release of this commit (#9012). A train's run is at main's head, not
+      # at the commit, so its head_sha cannot say; its run-name, which ci.yml sets to `Release train <commit>`, does.
+      - name: Check the named run is CI's release of this commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run-id }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          IFS=$'\t' read -r path event branch title < <(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '[.path, .event, .head_branch, .display_title] | @tsv')
+          [[ "$path" == .github/workflows/ci.yml && "$event" == workflow_dispatch && "$branch" == main ]] \
+            && [[ "$title" == "Release train $COMMIT" || "$title" == "Release critical $COMMIT" ]] \
+            || { echo "::error::run $RUN_ID ($path, $event on $branch, '$title') is not CI's release of $COMMIT"; exit 1; }
       - name: Download the packages publish uploaded
         env:
           GH_TOKEN: ${{ github.token }}
