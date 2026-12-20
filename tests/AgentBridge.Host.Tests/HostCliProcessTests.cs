@@ -18,11 +18,9 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
         using var agent = StartFixtureAgent(fixture);
         try
         {
-            var ready = await agent.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10));
-            if (ready != "ready")
-            {
-                throw new InvalidOperationException($"Fixture agent did not become ready: {await agent.StandardError.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(10))}");
-            }
+            // Discovery reads only the pid's name, start time, parent and command line, all set once Process.Start
+            // returns; the child then blocks on our open stdin. No wall-clock wait for its output (#6323).
+            Assert.False(agent.HasExited, "The fixture agent exited before discovery could see it.");
             Fixture.Append(fixture.CopilotSession(Id, agent.Id, "Fixture CLI session", DateTimeOffset.UtcNow),
                 Copilot.User("Fixture request", 1), Copilot.Assistant("Fixture response", 2), Copilot.TurnEnd(3));
             var observation = new SystemProcessInspector().Observe(AgentKind.Copilot);
