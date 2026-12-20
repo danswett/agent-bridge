@@ -2398,10 +2398,14 @@ machine, online ones first, then the account's offline machines (#213):
          (the host's working-set sum, labelled "memory in use", not unique RAM). Fewer than three: show
          those; none: "No session to pause." and no Relieve (rule 7).
        - A change of the Health word is announced once, politely; refreshed figures are not announced.
-       - **PWA card (#7658):** the owner's roster-only rule (Dec 15) overrides the load channel here:
-         the PWA shows the roster's word and its age, "Updated 12 s ago" or "Last measured 4 min ago",
-         from `measuredAt`, never a new timer, and no CPU or Memory figures, bars or heaviest sessions.
-         Until the roster publishes the band, Health says "Not measured yet"; offline says "Offline".
+       - **PWA card (#7658, #8903):** Health is the roster's word and its age, "Updated 12 s ago" or
+         "Last measured 4 min ago", from `measuredAt`, never a new timer. Until the roster publishes the
+         band, Health says "Not measured yet"; offline says "Offline". The owner's Dec 19 ask (#8903)
+         brings CPU and Memory back beside it, from each online host's own load channel (`load.get`
+         and `load.subscribe`, as `read_machine_load` reads it), never the roster or Home Assistant:
+         fixed label/bar/value columns, whole percentages, free GB on Memory, and each bar's own
+         freshness mark and word. A host without the load capability, or that refuses it, draws no
+         bars; an offline machine draws none. No heaviest sessions.
     4. **Can run.** Collapsed line "2 agents · 6 models". Open: each agent with its models, efforts and
        contexts exactly as the host lists them. Not reported: the section is hidden.
     5. **Running.** Collapsed line with counts by state, "3 working · 5 idle · 1 needs you", zero
