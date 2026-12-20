@@ -300,6 +300,76 @@ public sealed class StandaloneHooksTests : IDisposable
         }
     }
 
+    // #9015: removing Claude's or Codex's setup left their slipgates entry naming the profile's MCP shim, so uninstall could
+    // never delete the shim's folder. Removal now takes this profile's entry with it, as Copilot's already did.
+    [Theory]
+    [InlineData("claude")]
+    [InlineData("codex")]
+    public async Task Removing_setup_removes_this_profiles_MCP_entry_and_its_record(string agent)
+    {
+        var home = agent == "claude" ? Homes.Claude : Homes.Codex;
+        var config = Path.Combine(home, agent == "claude" ? ".claude.json" : "config.toml");
+        var personal = agent == "claude" ? "{\"personal\": 1, \"mcpServers\": {\"other\": {\"command\": \"mine\"}}}" : "# personal\n";
+        Write(config, personal);
+        codex.McpConfig = config;
+        var service = new AgentSetupService(Setup, () => null);
+        Assert.True((await service.ApplyAsync(new(agent, "install", RegisterMcp: true))).Completed);
+        var record = Path.Combine(home, "agent-bridge-mcp.json");
+        Assert.True(File.Exists(record));
+
+        await Setup.RemoveAsync(agent, false, TextWriter.Null);
+
+        Assert.False(File.Exists(record));
+        if (agent == "codex")
+        {
+            Assert.Null(codex.Mcp);
+            Assert.Contains(codex.Calls, c => c.SequenceEqual(new[] { "mcp", "remove", "slipgates" }));
+            Assert.Equal(personal, File.ReadAllText(config));
+        }
+        else
+        {
+            var servers = Read(config)["mcpServers"]!.AsObject();
+            Assert.False(servers.ContainsKey("slipgates"));
+            Assert.Equal("mine", (string?)servers["other"]!["command"]);
+            Assert.Equal(1, (int)Read(config)["personal"]!);
+        }
+    }
+
+    [Theory]
+    [InlineData("claude")]
+    [InlineData("codex")]
+    public async Task Removing_setup_leaves_an_MCP_entry_it_does_not_own(string agent)
+    {
+        var home = agent == "claude" ? Homes.Claude : Homes.Codex;
+        var config = Path.Combine(home, agent == "claude" ? ".claude.json" : "config.toml");
+        await Setup.InstallAsync(agent, false, TextWriter.Null);
+        codex.McpConfig = config;
+        string original;
+        if (agent == "codex") { codex.LegacyMcp(Path.Combine(root, "foreign.exe")); codex.Mcp!["name"] = "slipgates"; original = codex.McpTable(); }
+        else { original = "{\"mcpServers\": {\"slipgates\": {\"command\": \"foreign.exe\", \"args\": []}}}"; }
+        Write(config, original);
+
+        await Setup.RemoveAsync(agent, false, TextWriter.Null);
+
+        Assert.False(File.Exists(Owner(agent)));
+        Assert.Equal(original, File.ReadAllText(config));
+        Assert.DoesNotContain(codex.Calls, c => c[0] == "mcp" && c[1] == "remove");
+    }
+
+    [Fact]
+    public async Task Removing_Codex_setup_refuses_when_its_owned_MCP_entry_was_edited()
+    {
+        codex.McpConfig = Path.Combine(Homes.Codex, "config.toml");
+        Assert.True((await new AgentSetupService(Setup, () => null).ApplyAsync(new("codex", "install", RegisterMcp: true))).Completed);
+        codex.Mcp!["transport"]!["command"] = Path.Combine(root, "edited.exe");
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => Setup.RemoveAsync("codex", false, TextWriter.Null));
+
+        Assert.NotNull(codex.Mcp);
+        Assert.True(File.Exists(Path.Combine(Homes.Codex, "agent-bridge-mcp.json")));
+        Assert.Equal(true, (bool?)Read(Owner("codex"))["setupCompleted"]);
+    }
+
     string Instructions(string agent) => agent switch
     {
         "copilot" => Path.Combine(Homes.Copilot, "instructions", "agent-bridge.instructions.md"),
