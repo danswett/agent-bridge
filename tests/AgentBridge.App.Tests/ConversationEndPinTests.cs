@@ -1506,6 +1506,24 @@ public sealed class ConversationEndPinTests
 
         Assert.False(view.Pinned, view.PinState());
     }
+    // A landing ends with its final view change (review on #8511): a separate final move back before the correction
+    // runs is a screen reader's, not more of the landing, and lets go of the end.
+    [Fact]
+    public void A_separate_final_move_after_a_landing_still_lets_go_of_the_end()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300;
+        view.ReplyForProbe();
+        view.Moved(47950);
+        view.Moved(47800);
+        view.DrainForProbe();
+
+        Assert.False(view.Pinned, view.PinState());
+        Assert.Empty(view.Scroller.Targets);
+    }
     // Split over view changes, the landing is still bounded by the remeasure: a move past it is the reader's.
     [Fact]
     public void A_screen_readers_move_back_after_a_split_landing_still_lets_go_of_the_end()
