@@ -38,7 +38,7 @@ test('a collapsed group keeps its needs-you row visible, counts it, and remember
   await expect(row(page, COPILOT)).toBeVisible();
   await expect(row(page, CLAUDE)).toHaveCount(0);
   await expect(row(page, CODEX)).toBeVisible();
-  await expect(page.locator('.needs-you-head')).toContainText('1');
+  await expect(page.locator('.needs-filter')).toHaveAccessibleName('Needs you \u00b7 1');
   await page.reload();
   await page.waitForSelector('html[data-demo-ready]');
   await expect(header(page)).toHaveAttribute('aria-expanded', 'false');

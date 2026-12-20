@@ -20,11 +20,11 @@ const DELEGATES = 'demo-delegates';
 // the moving part of a working and a delegating glyph, Send's in-flight ring (#600), a usage bar, a
 // session row (Arriving and leaving, Press), the pushed session
 // (Push and pop), a tab (on a phone; a desktop has none), the row menu (Menu and flyout), the
-// inspector (Pane and inspector; on a phone it holds the Tools tab), a Needs you entry (Arriving
-// and leaving), and Show reasoning (Disclosure).
+// inspector (Pane and inspector; on a phone it holds the Tools tab), and Show reasoning
+// (Disclosure).
 const ANIMATED = [
   '.glyph .glyph-spin', '.glyph .glyph-orbit', '.reply .button.send[aria-busy="true"]', '.usage-fill',
-  '.session .row-main', '.session-view', '.view-tab', '.row-menu', '.inspector', '.needs-you-list > li', 'details.reasoning > summary',
+  '.session .row-main', '.session-view', '.view-tab', '.row-menu', '.inspector', 'details.reasoning > summary',
 ];
 
 async function openDemo(page, query = '') {

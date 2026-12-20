@@ -44,10 +44,8 @@ for (const width of [390, 1440]) {
       }));
       expect(box.right).toBeLessThanOrEqual(box.paneRight);
       expect(box.height).toBeGreaterThanOrEqual(width < 760 ? 44 : 36);
-      await expect(page.locator('#needs-you')).toBeVisible();
       await control(page).click();
       await expect(control(page)).toHaveAttribute('aria-pressed', 'true');
-      await expect(page.locator('#needs-you')).toBeHidden();
       await expect(group(page)).toHaveAttribute('aria-expanded', 'true');
       await expect(row(page, COPILOT)).toBeVisible();
       await expect(row(page, CODEX)).toBeVisible();
@@ -57,7 +55,7 @@ for (const width of [390, 1440]) {
       await expect(group(page)).toHaveAttribute('aria-expanded', 'true');
       expect(await savedCollapse(page)).toEqual(saved);
       await control(page).click();
-      await expect(page.locator('#needs-you')).toBeVisible();
+      await expect(control(page)).toHaveAttribute('aria-pressed', 'false');
       await expect(group(page)).toHaveAttribute('aria-expanded', 'false');
       expect(await savedCollapse(page)).toEqual(saved);
       await page.reload();

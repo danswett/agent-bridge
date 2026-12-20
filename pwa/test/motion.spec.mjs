@@ -122,7 +122,6 @@ const motions = (page) => page.evaluate(() => window.__motions.map((m) => ({
   duration: m.duration,
   travels: m.keyframes.some((k) => k.transform && k.transform !== 'none'),
   from: m.keyframes[0]?.transform ?? null,
-  inLane: !!m.el.closest?.('#needs-you') || !!m.el.querySelector?.('#needs-you'),
   cls: m.el.getAttribute?.('class') ?? null,
 })));
 
@@ -207,7 +206,7 @@ async function desktopTour(page) {
 
 test('nothing moves as the app starts, and every motion a desktop then draws is timed by its catalogue entry\'s token, none past 300 ms', async ({ page }) => {
   await openDemo(page);
-  await expect(page.locator('#needs-you .needs-entry')).not.toHaveCount(0);
+  await expect(page.locator('.needs-filter')).toBeVisible();
   await page.waitForTimeout(400);
   expect(await motions(page)).toEqual([]);
   expect(await cssMotions(page)).toEqual([]);
@@ -252,47 +251,21 @@ test('on a phone a session\'s content slides in from the trailing side, and the 
 
 test('an approval\'s command never moves: a session asking a question fades in where it is, and Needs you is back at once', async ({ page }) => {
   await openDemo(page, { width: 390, height: 844 });
-  await expect(page.locator('#needs-you')).toBeVisible();
+  await expect(page.locator('.needs-filter')).toBeVisible();
   await open(page, COPILOT);
   await view(page, COPILOT).locator('.session-bar .back').click();
   await expect(row(page, COPILOT)).toBeVisible();
+  await expect(page.locator('.needs-filter')).toBeVisible();
   const push = (await motions(page)).filter((m) => m.id === 'ab-motion-push');
   expect(push[0]).toMatchObject({ travels: false });
   expect(push.length).toBeGreaterThan(1);
-  expect((await motions(page)).filter((m) => m.inLane)).toEqual([]);
-  expect(await cssMotions(page)).toEqual([]);
-});
-
-test('a Needs you entry that arrives once the app is running has its mark fade in, and nothing else in the lane moves', async ({ page }) => {
-  await openDemo(page);
-  const t = await tokens(page);
-  await page.waitForTimeout(400);
-  await ask(page, CLAUDE);
-  await expect(page.locator(`#needs-you .needs-entry[data-id="${CLAUDE}"]`)).toBeVisible();
-  expect((await motions(page)).filter((m) => m.inLane)).toEqual([
-    { id: 'ab-motion-listItem', duration: t.listItem[0], travels: false, from: null, inLane: true, cls: 'needs-mark' },
-  ]);
-  expect(await cssMotions(page)).toEqual([]);
-});
-
-test('on a phone, Back to the list shows Needs you as it was: no mark fades in again', async ({ page }) => {
-  await openDemo(page, { width: 390, height: 844 });
-  await page.waitForTimeout(400);
-  await ask(page, CLAUDE);
-  await expect(page.locator(`#needs-you .needs-entry[data-id="${CLAUDE}"]`)).toBeVisible();
-  const before = (await motions(page)).filter((m) => m.inLane).length;
-  await open(page, CODEX);
-  await view(page, CODEX).locator('.session-bar .back').click();
-  await expect(page.locator(`#needs-you .needs-entry[data-id="${CLAUDE}"]`)).toBeVisible();
-  await page.waitForTimeout(300);
-  expect((await motions(page)).filter((m) => m.inLane)).toHaveLength(before);
   expect(await cssMotions(page)).toEqual([]);
 });
 
 test('with reduced motion nothing travels: the only motions are fades no longer than the cross-fade, and presses change at once', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await openDemo(page, { width: 390, height: 844 });
-  await expect(page.locator('#needs-you .needs-entry')).not.toHaveCount(0);
+  await expect(page.locator('.needs-filter')).toBeVisible();
   await page.waitForTimeout(400);
   expect(await cssMotions(page)).toEqual([]);
   await open(page, COPILOT);
@@ -408,8 +381,10 @@ for (const scheme of ['light', 'dark']) {
       };
       d.upsert({ ...d.host.get(id), status: 'waiting', statusSince: t, updatedAt: t, question });
     }, COPILOT);
-    for (const [name, cls] of [['Approve once', 'needs-approve'], ['Deny', 'needs-deny']]) {
-      const button = page.locator(`#needs-you .needs-entry[data-id="${COPILOT}"] .${cls}`);
+    const card = await open(page, COPILOT);
+    for (const [name, value] of [['Approve once', 'approve'], ['Deny', 'deny']]) {
+      const button = card.locator(`.question .choice[data-value="${value}"]`);
+      await button.scrollIntoViewIfNeeded();
       await expect(button).toBeVisible();
       const b = await button.boundingBox();
       await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2);
@@ -869,11 +844,8 @@ async function historyAfterInSightOpen(page, { reader = null } = {}) {
     };
   }, { id: CODEX, reader });
   await askCodex(page, choices('q-in-sight'));
-  // As a person opens it from Needs you, which brings the question into sight (sessions-page.js, showSession).
-  const entry = page.locator(`#needs-you .needs-entry[data-id="${CODEX}"]`);
-  await expect(entry).toHaveCount(1);
-  await expect(page.locator('#needs-you .needs-you-list[data-arriving]')).toHaveCount(0);
-  await entry.getByRole('button', { name: /open the session/ }).click();
+  // As the app opens it for a person (sessions-page.js, showSession), which brings the question into sight.
+  await page.evaluate((id) => window.agentBridgeDemo.page.showSession(id), CODEX);
   const v = view(page, CODEX);
   await expect(v).toBeVisible();
   await expect(v.locator('.history-turn')).toHaveCount(2);
@@ -1758,7 +1730,7 @@ test('a click that lands on a question\'s choice as the question appears is igno
   await page.keyboard.press('Enter');
   await expect.poll(answers).toBe(before + 2);
 });
-test('a question already there takes no click for a moment when its session is opened on a phone, or brought into sight from Needs you', async ({ page }) => {
+test('a question already there takes no click for a moment when its session is opened on a phone, or brought into sight as the app opens it', async ({ page }) => {
   await openDemo(page, { width: 390, height: 844 });
   const answers = () => page.evaluate(() => window.agentBridgeDemo.host.answerLog.length);
   const before = await answers();
@@ -1771,11 +1743,11 @@ test('a question already there takes no click for a moment when its session is o
     };
     d.upsert({ ...d.host.get('019a1b2c-codex-example'), status: 'waiting', statusSince: t, updatedAt: t, question });
   });
-  await expect(page.locator('#needs-you .needs-entry[data-id="019a1b2c-codex-example"]')).toBeVisible();
-  // The tap that opens it, and a second tap where its first choice now is.
+  await expect(row(page, CODEX)).toBeVisible();
+  // The tap that opens it (or, with no opener, the app's own showSession), and a second tap where its first choice now is.
   const tapThrough = (opener) => page.evaluate(async (opener) => {
     const tap = (el) => el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
-    tap(document.querySelector(opener));
+    if (opener) { tap(document.querySelector(opener)); } else { window.agentBridgeDemo.page.showSession('019a1b2c-codex-example'); }
     await new Promise((r) => setTimeout(r, 0));
     const choice = document.querySelector('.session-view[data-id="019a1b2c-codex-example"] .question-slot .choice');
     if (!choice) { return false; }
@@ -1787,11 +1759,11 @@ test('a question already there takes no click for a moment when its session is o
   expect(await answers()).toBe(before);
   await view(page, CODEX).locator('.session-bar .back').click();
   await expect(row(page, CODEX)).toBeVisible();
-  expect(await tapThrough('#needs-you .needs-entry[data-id="019a1b2c-codex-example"] .needs-title')).toBe(true);
+  expect(await tapThrough(null)).toBe(true);
   await page.waitForTimeout(100);
   expect(await answers()).toBe(before);
 });
-test('a question scrolled into sight from Needs you in a session already open takes no click for a moment', async ({ page }) => {
+test('a question scrolled into sight as the app opens a session already open takes no click for a moment', async ({ page }) => {
   await openDemo(page, { height: 600 });
   const long = Array.from({ length: 60 }, (_, i) => `Line ${i + 1} of a long answer.`).join('\n\n');
   await page.evaluate((long) => {
@@ -1811,7 +1783,7 @@ test('a question scrolled into sight from Needs you in a session already open ta
   const before = await answers();
   const tapped = await page.evaluate(async () => {
     const tap = (el) => el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
-    tap(document.querySelector('#needs-you .needs-entry[data-id="019a1b2c-codex-example"] .needs-title'));
+    window.agentBridgeDemo.page.showSession('019a1b2c-codex-example');
     await new Promise((r) => setTimeout(r, 0));
     const choice = document.querySelector('.session-view[data-id="019a1b2c-codex-example"] .question-slot .choice');
     if (!choice) { return false; }
@@ -1874,14 +1846,14 @@ test('bringing a question already in sight into view starts no wait for a later 
   await expect(v.locator('.question-slot .question')).toBeInViewport({ ratio: 0.99 });
   const answers = () => page.evaluate(() => window.agentBridgeDemo.host.answerLog.length);
   const before = await answers();
-  // In one go, so the page's own clock times it: from Needs you, with the question in sight
+  // In one go, so the page's own clock times it: shown by the app, with the question in sight
   // already (nothing scrolls); past the guard, the person scrolls a little, and clicks a choice
   // once that scroll has ended.
   const arriving = await page.evaluate(async (id) => {
     const tap = (el) => el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
     const view = document.querySelector(`.session-view[data-id="${id}"]`);
     const el = view.querySelector('.stream-scroll');
-    tap(document.querySelector(`#needs-you .needs-entry[data-id="${id}"] .needs-title`));
+    window.agentBridgeDemo.page.showSession(id);
     await new Promise((r) => setTimeout(r, 600));
     const ended = new Promise((r) => el.addEventListener('scrollend', r, { once: true }));
     el.scrollTop -= 20;
@@ -1914,7 +1886,7 @@ test('where the browser sends no scrollend, as Safari doesn\'t, a question scrol
   const v = await open(page, CODEX);
   await v.locator('.stream-scroll').evaluate((el) => { el.scrollTop = 0; });
   await expect(v.locator('.question-slot .question')).not.toBeInViewport();
-  // From Needs you, with the scroll's steps sent by the test, as Safari's smooth scroll sends
+  // Shown by the app, with the scroll's steps sent by the test, as Safari's smooth scroll sends
   // them, and nothing else scrolling: the browser's own scroll doesn't move (a smooth one in
   // headed or CI Chromium would send steps of its own), and the page's clock is the test's, so a
   // slow runner can't stretch a step past the scroll's rest. Steps 30 ms apart over 450 ms; 300 ms
@@ -1927,7 +1899,7 @@ test('where the browser sends no scrollend, as Safari doesn\'t, a question scrol
   const step = () => page.evaluate((s) => document.querySelector(s).dispatchEvent(new Event('scroll')), scroller);
   await page.evaluate((id) => {
     Element.prototype.scrollIntoView = function () {};
-    document.querySelector(`#needs-you .needs-entry[data-id="${id}"] .needs-title`).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+    window.agentBridgeDemo.page.showSession(id);
   }, CODEX);
   for (let i = 0; i < 15; i += 1) {
     await page.clock.runFor(30);
@@ -1968,7 +1940,7 @@ for (const takeover of ['wheel', 'touchstart', 'keydown']) {
           quiet = setTimeout(() => { sc.removeEventListener('scroll', step); resolve(); }, 150);
         };
         sc.addEventListener('scroll', step);
-        document.querySelector(`#needs-you .needs-entry[data-id="${id}"] .needs-title`).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
+        window.agentBridgeDemo.page.showSession(id);
       });
       // Past the 100 ms fallback, but still inside the retained reveal's 1.5 s lifetime.
       const elapsed = performance.now() - started;
@@ -2181,13 +2153,12 @@ test('a question that arrives while another window has the focus takes no click 
   const tapped = await page.evaluate(() => {
     const visible = document.visibilityState === 'visible';
     window.dispatchEvent(new FocusEvent('focus'));
-    const lane = document.querySelector('#needs-you .needs-you-list').hasAttribute('data-arriving');
     const choice = document.querySelector('.session-view[data-id="019a1b2c-codex-example"] .question-slot .choice');
     if (!choice || !choice.getClientRects().length) { return null; }
     choice.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
-    return { visible, lane };
+    return { visible };
   });
-  expect(tapped).toEqual({ visible: true, lane: true });
+  expect(tapped).toEqual({ visible: true });
   await page.waitForTimeout(100);
   expect(await answers()).toBe(before);
 });

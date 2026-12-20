@@ -5,7 +5,7 @@
 // session pushed over the list.
 // docs/approval.png: a permission request, answered with a tap.
 // docs/all-machines.png: every machine at once, each row naming its machine.
-// docs/needs-you-light.png, needs-you-dark.png and needs-you-wide.png: Needs you (#165) on a phone and wide.
+// docs/needs-you-light.png, needs-you-dark.png and needs-you-wide.png: the Needs you filter (#165, #1823) on, on a phone and wide.
 // docs/delegates-light.png and delegates-dark.png: a session's main agent and its delegates (#176), wide.
 import { webkit, devices } from '@playwright/test';
 import path from 'node:path';
@@ -102,9 +102,9 @@ try {
     console.log('docs/all-machines.png');
   }
 
-  // Needs you (#165), with every machine shown: a permission prompt answered in the lane, a
-  // delegate's question, the forms that open their sessions and a read-only machine's question.
-  // Tall enough for the whole lane: at desktop widths the list pane scrolls on its own.
+  // The Needs you filter (#165, #1823) on, with every machine shown: a permission prompt, a
+  // delegate's question, forms and a read-only machine's question, each on its session's row.
+  // Tall enough for every row: at desktop widths the list pane scrolls on its own.
   const wide = { viewport: { width: 1440, height: 1400 } };
   for (const [scheme, name, device] of [['light', 'needs-you-light.png', undefined], ['dark', 'needs-you-dark.png', undefined], ['light', 'needs-you-wide.png', wide]]) {
     const { context, page } = await open(scheme, '&machines=3', device);
@@ -126,15 +126,15 @@ try {
         question: { id: 'q-delegate', kind: 'form', agent: 'agent-7', answerAtMachine: true, askedAt: t, message: 'Keep the old witness format?', fields: [] },
       });
     });
-    await page.locator('#needs-you .needs-entry').nth(4).waitFor();
-    await page.evaluate(() => { for (const t of document.querySelectorAll('.needs-age')) { t.textContent = '4m'; } });
+    await page.waitForFunction(() => Number(document.querySelector('.needs-filter')?.getAttribute('aria-label')?.match(/\d+$/)?.[0]) >= 5);
+    await page.locator('.needs-filter').click();
     await fixTimes(page);
     await hideBar(page);
-    const [lane, list] = await page.evaluate(() => ['needs-you', 'session-list'].map((id) => {
-      const r = document.getElementById(id).getBoundingClientRect();
-      return { x: r.left, y: r.top + scrollY, width: r.width };
+    const [toggle, list] = await page.evaluate(() => [document.querySelector('.needs-filter'), document.getElementById('session-list')].map((el) => {
+      const r = el.getBoundingClientRect();
+      return { x: r.left, y: r.top + scrollY, width: r.width, bottom: r.bottom + scrollY };
     }));
-    await page.screenshot({ path: out(name), fullPage: true, clip: { x: Math.max(0, lane.x - 8), y: lane.y - 8, width: Math.min(page.viewportSize().width, lane.width + 16), height: list.y - lane.y + 160 } });
+    await page.screenshot({ path: out(name), fullPage: true, clip: { x: Math.max(0, list.x - 8), y: toggle.y - 8, width: Math.min(page.viewportSize().width, list.width + 16), height: list.bottom - toggle.y + 16 } });
     await context.close();
     console.log(`docs/${name}`);
   }

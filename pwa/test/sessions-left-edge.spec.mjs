@@ -34,7 +34,6 @@ for (const hasTouch of [false, true]) {
             expect((await row.locator('.row-glyph .glyph').boundingBox()).x).toBeCloseTo(pane.x + 20 + (sort === 'yours' ? 24 : 0), 1);
             expect((await row.locator('.row-main').boundingBox()).x).toBeCloseTo(pane.x + 8, 1);
           }
-          expect((await page.locator('#needs-you').boundingBox()).x).toBeCloseTo(pane.x + 8, 1);
         });
 
         test('the session title, first view tab text and reply box share the reading column edge', async ({ page }) => {

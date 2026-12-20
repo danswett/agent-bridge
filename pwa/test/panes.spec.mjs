@@ -375,19 +375,19 @@ test('Tools are not fetched while another page shows, and are fetched once on co
   await expect.poll(calls).toBe(before + 1);
 });
 
-test('a Needs you entry opens its session on Conversation, where its question is, even if Tools was left open', async ({ page }) => {
+test('showing a session for its question opens it on Conversation, where its question is, even if Tools was left open', async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 900 });
   await openDemo(page);
   const v = await open(page, COPILOT);
   await v.locator('.view-tab', { hasText: 'Tools' }).click();
   await open(page, CLAUDE);
-  await page.locator(`#needs-you .needs-entry[data-id="${COPILOT}"] .needs-title`).click();
+  await page.evaluate((id) => window.agentBridgeDemo.page.showSession(id), COPILOT);
   await expect(v).toBeVisible();
   await expect(v.locator('.view-tab', { hasText: 'Conversation' })).toHaveAttribute('aria-selected', 'true');
   await expect(v.locator('.question')).toBeVisible();
 });
 
-test('a Needs you entry scrolls its question into sight, however far its conversation was scrolled', async ({ page }) => {
+test('showing a session for its question scrolls the question into sight, however far its conversation was scrolled', async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 600 });
   await openDemo(page);
   // A long response above the question, and the conversation scrolled to its top.
@@ -395,7 +395,7 @@ test('a Needs you entry scrolls its question into sight, however far its convers
   const v = await open(page, COPILOT);
   await v.locator('.stream-scroll').evaluate((e) => { e.scrollTop = 0; });
   await open(page, CLAUDE);
-  await page.locator(`#needs-you .needs-entry[data-id="${COPILOT}"] .needs-title`).click();
+  await page.evaluate((id) => window.agentBridgeDemo.page.showSession(id), COPILOT);
   await expect(v.locator('.question-slot .question')).toBeInViewport();
 });
 
@@ -834,16 +834,14 @@ test.describe('the session pane after #221\'s review', () => {
     d.upsert({ ...s, updatedAt: new Date(Date.now() + 1000).toISOString(), waitingOn, subagents, question: agent ? { ...question, agent } : question });
   }, { id: COPILOT, agent, waitingOn, subagents });
 
-  test('a delegate\'s question is the delegate\'s by its own agent, else by waitingOn, as Needs you says', async ({ page }) => {
+  test('a delegate\'s question is the delegate\'s by its own agent, else by waitingOn', async ({ page }) => {
     await openDemo(page);
     const v = await open(page, COPILOT);
     await askAs(page, { waitingOn: 'agent-7' });
     await expect(v.locator('.question .question-head')).toHaveText('Delegate Read witness shell logic asks');
-    await expect(page.locator('#needs-you .needs-delegate')).toHaveText('Delegate Read witness shell logic asks');
-    // Where the question and waitingOn name different delegates, the question's own asks, in both.
+    // Where the question and waitingOn name different delegates, the question's own asks.
     await askAs(page, { agent: 'agent-9', waitingOn: 'agent-7' });
     await expect(v.locator('.question .question-head')).toHaveText('Delegate Lint the PWA asks');
-    await expect(page.locator('#needs-you .needs-delegate')).toHaveText('Delegate Lint the PWA asks');
   });
 
   test('a delegate\'s question whose delegate the list left out is a delegate\'s, never the main agent\'s', async ({ page }) => {
@@ -853,7 +851,7 @@ test.describe('the session pane after #221\'s review', () => {
     await expect(v.locator('.question .question-head')).toHaveText('A delegate asks');
   });
 
-  test('a delegate named "Main agent", disguised or not, asks as a delegate in the pane, Needs you and its row', async ({ page }) => {
+  test('a delegate named "Main agent", disguised or not, asks as a delegate in the pane and its row', async ({ page }) => {
     await openDemo(page);
     const v = await open(page, COPILOT);
     for (const [name, asks] of [
@@ -866,7 +864,6 @@ test.describe('the session pane after #221\'s review', () => {
     ]) {
       await askAs(page, { waitingOn: 'agent-7', subagents: [{ ...DELEGATES[0], name }, DELEGATES[1]] });
       await expect(v.locator('.question .question-head')).toHaveText(asks);
-      await expect(page.locator('#needs-you .needs-delegate')).toHaveText(asks);
       await expect(page.locator(`.session[data-id="${COPILOT}"] .row-facts`)).toContainText(asks);
     }
     await expect(page.getByText('Main agent asks', { exact: true })).toHaveCount(0);

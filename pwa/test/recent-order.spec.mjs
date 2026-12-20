@@ -65,7 +65,7 @@ for (const width of [390, 1440]) {
     await expect(row(page, A).locator('.row-main')).toBeFocused();
     await page.evaluate(() => document.activeElement.blur());
     await expect.poll(async () => (await order(page))[0]).toBe(B);
-    await page.locator('#needs-you button').first().focus();
+    await page.locator('.needs-filter').focus();
     await update(page, C);
     await page.clock.runFor(5000);
     expect((await order(page))[0]).toBe(B);
@@ -148,7 +148,7 @@ for (const width of [390, 1440]) {
     await touched.dispose();
   });
 
-  test(`attention bypass preserves row focus and the approval stability wait at ${width}`, async ({ page }) => {
+  test(`attention bypass preserves row focus at ${width}`, async ({ page }) => {
     await setup(page, width);
     await row(page, A).locator('.row-main').focus();
     const shown = await order(page);
@@ -156,69 +156,8 @@ for (const width of [390, 1440]) {
     await update(page, D, approval());
     await expect.poll(() => order(page)).toEqual([D, ...shown.filter((id) => id !== D)]);
     await expect(row(page, A).locator('.row-main')).toBeFocused();
-    await page.clock.runFor(400);
-    const answers = () => page.evaluate(() => window.agentBridgeDemo.host.answerLog.length);
-    const count = await answers();
-    const lane = page.locator('#needs-you .needs-you-list');
-    await expect(lane).toHaveAttribute('data-arriving', '');
-    await page.locator(`#needs-you .needs-entry[data-id="${D}"]`).evaluate((el) => {
-      for (const button of el.querySelectorAll('.needs-approve, .needs-deny')) {
-        button.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
-      }
-
-    });
-    await page.clock.runFor(1);
-    expect(await answers()).toBe(count);
-    await page.clock.runFor(600);
-    await expect(lane).not.toHaveAttribute('data-arriving', '');
   });
 }
-
-test('a timed anchoring scroll protects unchanged visible approval controls for 500 ms', async ({ page }) => {
-  await page.emulateMedia({ reducedMotion: 'reduce' });
-  await setup(page, 1440);
-  await page.evaluate((id) => {
-    const d = window.agentBridgeDemo;
-    for (let i = 0; i < 12; i++) { d.upsert({ ...d.host.get(id), id: `guard-${i}` }); }
-  }, D);
-  await page.clock.runFor(6000);
-  await update(page, D, approval());
-  await page.clock.runFor(6000);
-  await update(page, C);
-  await page.clock.runFor(1000);
-  const pane = page.locator('#list-pane');
-  await pane.evaluate((el) => {
-    el.style.overflowAnchor = 'none';
-    const top = el.querySelector('.session').getBoundingClientRect().top - el.getBoundingClientRect().top;
-    el.scrollTop = Math.max(40, top - el.clientHeight * 0.6);
-  });
-  await pane.dispatchEvent('scroll');
-  await page.clock.runFor(200);
-  const button = page.locator(`#needs-you .needs-entry[data-id="${D}"] .needs-approve`);
-  const before = await button.evaluate((el) => {
-    const pane = document.querySelector('#list-pane'), rect = el.getBoundingClientRect(), bounds = pane.getBoundingClientRect();
-    return { top: rect.top, scroll: pane.scrollTop, visible: rect.top >= bounds.top && rect.bottom <= bounds.bottom };
-  });
-  expect(before.scroll).toBeGreaterThan(0);
-  expect(before.visible).toBe(true);
-  await expect(page.locator('#needs-you .needs-you-list')).not.toHaveAttribute('data-arriving', '');
-  const count = await page.evaluate(() => window.agentBridgeDemo.host.answerLog.length);
-  await update(page, B);
-  expect((await order(page))[0]).toBe(C);
-  await page.clock.runFor(3800);
-  expect((await order(page))[0]).toBe(B);
-  const after = await button.evaluate((el) => {
-    const top = el.getBoundingClientRect().top;
-    el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 }));
-    return { top, guarded: el.closest('.needs-you-list').hasAttribute('data-arriving') };
-  });
-  expect(Math.abs(after.top - before.top)).toBeGreaterThan(1);
-  expect(after.guarded).toBe(true);
-  await page.clock.runFor(1);
-  expect(await page.evaluate(() => window.agentBridgeDemo.host.answerLog.length)).toBe(count);
-  await page.clock.runFor(501);
-  await expect(page.locator('#needs-you .needs-you-list')).not.toHaveAttribute('data-arriving', '');
-});
 
 async function rowMotionsDone(page) {
   // The fake clock does not advance native Web Animations.
@@ -245,7 +184,8 @@ async function normalMotionBatch(page, initialBatch = false) {
   await page.clock.runFor(6000);
   if (initialBatch) { await firstBatch(page, C); }
   const pane = page.locator('#list-pane');
-  await pane.evaluate((el) => { el.scrollTop = 300; });
+  // Room below for the row the batch puts above the one being read, whatever sits above the list.
+  await pane.evaluate((el) => { el.scrollTop = Math.min(300, el.scrollHeight - el.clientHeight - 150); });
   await pane.dispatchEvent('scroll');
   await page.clock.runFor(200);
   await rowMotionsDone(page);

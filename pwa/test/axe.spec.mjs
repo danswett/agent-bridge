@@ -157,12 +157,12 @@ for (const layout of LAYOUTS) {
         // WebKit on a loaded CI runner took over 60 s to open this page and run the walk (#1690): three times the time there.
         test.slow(browserName === 'webkit', 'the walk is long and WebKit is slow under load, #1690');
         await openDemo(page, '&machines=3&delegates=1');
-        // An approval in Needs you beside the worked example's question.
+        // An approval beside the worked example's question.
         await page.evaluate(({ id, q, t }) => {
           const h = window.agentBridgeDemo.host;
           h.upsert({ ...h.get(id), status: 'waiting', statusSince: t, updatedAt: t, question: { kind: 'form', askedAt: t, ...q } });
         }, { id: LAND, q: permission, t: new Date(Date.now() + 1000).toISOString() });
-        await expect(page.locator('#needs-you .needs-you-list > li')).not.toHaveCount(0);
+        await expect(page.locator('.needs-filter')).toHaveAccessibleName(/^Needs you \u00b7 [1-9]/);
         await check(page, 'the session list with Needs you');
 
         // Narrow tabs retain More; wide tabs scroll (#1894).

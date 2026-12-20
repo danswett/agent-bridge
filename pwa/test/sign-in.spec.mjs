@@ -157,7 +157,12 @@ test('sessions that need sign-in say so on their rows, rolled up into one banner
     await expect(row(page, id)).toHaveAttribute('data-rule', '10');
   }
   // The banner owns sign-in (owner decision 6675817525): Needs you counts questions and approvals only.
-  await expect(page.locator('#needs-you .needs-entry[data-id^="signin-"]')).toHaveCount(0);
+  await page.locator('.needs-filter').click();
+  await expect(page.locator('.needs-filter')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.locator('#session-list .session[data-id^="signin-"]')).toHaveCount(0);
+  await expect(page.locator('#session-list .session[data-id="error-quota"], #session-list .session[data-id="stalled"]')).toHaveCount(0);
+  await page.locator('.needs-filter').click();
+  await expect(page.locator('.needs-filter')).toHaveAttribute('aria-pressed', 'false');
   // The other ways a session can stop: never idle, never working, never counted in Needs you.
   await expect(row(page, 'error-quota').locator('.row-status')).toHaveText('Agent error');
   await expect(row(page, 'stalled').locator('.row-status')).toHaveText(/^Not responding$/);
@@ -167,7 +172,6 @@ test('sessions that need sign-in say so on their rows, rolled up into one banner
     await expect(row(page, id).locator('.row-status.driver')).toHaveCount(0);
     await expect(row(page, id).locator('.row-main .glyph')).toHaveAccessibleName(/driven by an agent/);
   }
-  await expect(page.locator('#needs-you .needs-entry[data-id="error-quota"], #needs-you .needs-entry[data-id="stalled"]')).toHaveCount(0);
   // The host's message is in Details as it is, as plain text, and never on its row (6649775484).
   await row(page, 'error-quota').click();
   await expect(page.locator('#session-views .session-view[data-id="error-quota"] .fact-attention dt')).toHaveText('Message');

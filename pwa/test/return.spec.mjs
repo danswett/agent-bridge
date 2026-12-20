@@ -47,10 +47,7 @@ async function observeAwayReturn(page, rowId = IDLE) {
         render: {
           tab: { class: tab?.className, label: tab?.getAttribute('aria-label') },
           row: { id: rowId, present: !!row, stale: row?.getAttribute('data-stale'), status: row?.querySelector('.row-status')?.textContent, glyph: row?.querySelector('.row-glyph .glyph')?.getAttribute('data-glyph') },
-          needsYou: {
-            count: document.querySelectorAll('#needs-you .needs-entry[data-host-id="demo-laptop"]').length,
-            heading: document.querySelector('#needs-you .needs-you-head')?.textContent,
-          },
+          needs: document.querySelector('.needs-filter')?.getAttribute('aria-label'),
           strip: { hidden: strip?.hidden, text: strip?.textContent, focused: document.activeElement === strip },
           focus: { id: document.activeElement?.id, tag: document.activeElement?.tagName },
           slot: document.querySelector('#return-slot')?.textContent,
@@ -239,7 +236,7 @@ test('a list not whole 1 s after a return says Updating… in the title row\'s s
   expect(await top()).toBe(before);
   await expect(slot(page)).toBeVisible();
   expect(await slot(page).evaluate((s) => s.scrollWidth <= s.clientWidth)).toBe(true);
-  expect(await page.locator('#session-list').evaluate((l) => l.previousElementSibling?.matches('#sign-in-banners, #needs-you, #machine-tabs') ?? true)).toBe(true);
+  await expect(page.locator('.count-row > #return-slot')).toHaveCount(1);
 });
 
 test('the relay link down when the grace ends puts a strip in the title row at its height, said once politely', async ({ page }) => {
@@ -307,23 +304,24 @@ test('focus on the sort control when the strip takes the title row goes to the s
   await expect(page.locator('#connection-strip')).toBeFocused();
 });
 
-test('a lane entry held for a return is aria-disabled at once, a press says Updating… and sends nothing, and answers again once the list is whole', async ({ page }) => {
+test('an approval held for a return is aria-disabled at once, a press says Updating… and sends nothing, and answers again once the list is whole', async ({ page }) => {
   await openDemo(page);
   await page.evaluate(() => {
     const m = window.agentBridgeDemo.machines['demo-laptop'];
     const t = new Date().toISOString();
     m.upsert({ ...m.get('laptop-ask-1'), status: 'waiting', statusSince: t, updatedAt: t, question: { kind: 'approval', askedAt: t, id: 'r1#0123456789abcdef', message: 'Allow **shell**?', fields: [{ name: 'decision', type: 'choice', required: true, options: [{ value: 'approve', label: 'Approve once' }, { value: 'deny', label: 'Deny' }] }] } });
   });
-  const entry = page.locator(`#needs-you .needs-entry[data-host-id="${LAPTOP}"]`).filter({ has: page.locator('.needs-approve') }).first();
+  await open(page, ASK, LAPTOP);
+  const entry = sv(page, ASK).locator('.question');
   await expect(entry).toBeVisible();
-  const approve = entry.locator('.needs-approve');
+  const approve = entry.locator('.choice[data-value="approve"]');
   await comeBack(page);
   await setOnline(page, false);
   await page.clock.runFor(10);
   await expect(approve).toHaveAttribute('aria-disabled', 'true');
   expect(await approve.evaluate((b) => b.disabled)).toBe(false);
   await approve.evaluate((b) => b.click());
-  await expect(entry.locator('.needs-updating')).toHaveText('Updating…');
+  await expect(entry.locator('.answer-updating')).toHaveText('Updating…');
   await expect(page.getByRole('alert').filter({ hasText: /\S/ })).toHaveCount(0);
   expect(await page.evaluate(() => window.agentBridgeDemo.machines['demo-laptop'].answerLog.length)).toBe(0);
   await page.clock.runFor(600);
@@ -331,7 +329,7 @@ test('a lane entry held for a return is aria-disabled at once, a press says Upda
   await setOnline(page, true);
   await page.clock.runFor(4000);
   await expect(approve).not.toHaveAttribute('aria-disabled', 'true');
-  await expect(entry.locator('.needs-updating')).toBeHidden();
+  await expect(entry.locator('.answer-updating')).toBeHidden();
 });
 
 test('a second event inside the grace leaves a held control drawn disabled, with no snap back to quiet', async ({ page }) => {
@@ -402,15 +400,15 @@ test(HELD_QUESTION_RETURN, async ({ page, browserName }) => {
   // Quarantined on webkit (#1693, #1692): failed on a PR with no pwa/ change; restore by 2026-11-13.
   test.skip(browserName === 'webkit', 'flaky on webkit, #1693');
   await openDemo(page);
-  const entries = page.locator(`#needs-you .needs-entry[data-host-id="${LAPTOP}"]`);
-  await expect(entries).toHaveCount(1);
-  const head = await page.locator('#needs-you .needs-you-head').textContent();
+  const needs = page.locator('.needs-filter');
+  await expect(needs).toHaveAccessibleName(/^Needs you \u00b7 \d+$/);
+  const head = await needs.getAttribute('aria-label');
+  const counted = Number(head.match(/\d+$/)[0]);
   await observeAwayReturn(page, ASK);
   await setOnline(page, false);
   await advanceHeldQuestionClock(page, 1500);
-  await expect(entries).toHaveCount(1);
-  await expect(page.locator('#needs-you .needs-you-head')).toHaveText(head);
+  await expect(needs).toHaveAttribute('aria-label', head);
   await expect(card(page, ASK)).not.toHaveAttribute('data-stale', /./);
   await advanceHeldQuestionClock(page, 1600);
-  await expect(entries).toHaveCount(0);
+  await expect(needs).toHaveAttribute('aria-label', `Needs you \u00b7 ${counted - 1}`);
 });

@@ -1070,12 +1070,12 @@ test('a machine that leaves for a moment keeps its rows, offline, beside the oth
   await expect(page.locator('#host-state')).toBeHidden();
   await expect(page.locator('#return-slot')).toHaveText('');
   // Its question is neither listed nor counted while it may have gone.
-  await expect(page.locator(`#needs-you .needs-entry[data-host-id="${LAPTOP}"]`)).toHaveCount(0);
+  await expect(page.locator('.needs-filter')).toHaveAccessibleName('Needs you \u00b7 1');
 
   await page.evaluate(() => window.agentBridgeDemo.setOnline('demo-laptop', true));
   await expect(page.locator('.session[data-stale]')).toHaveCount(0);
   expect(await drawn()).toEqual(before);
-  await expect(page.locator(`#needs-you .needs-entry[data-host-id="${LAPTOP}"]`)).toHaveCount(1);
+  await expect(page.locator('.needs-filter')).toHaveAccessibleName('Needs you \u00b7 2');
 });
 
 // #4547: the count is the fleet roster's: live sessions only. Demo machines=2 is 3 sessions on Demo
@@ -1122,7 +1122,7 @@ test.describe('a machine back from offline', () => {
     await expect(v.locator('.end-button')).toBeDisabled();
     await expect(asked.locator('.question .choice').first()).toBeDisabled();
     await expect(asked.locator('.question .answer-held')).toHaveText('Laptop is offline · you can answer once it\'s back');
-    await expect(page.locator(`#needs-you .needs-entry[data-host-id="${LAPTOP}"]`)).toHaveCount(0);
+    await expect(page.locator('.needs-filter')).toHaveAccessibleName('Needs you \u00b7 1');
     // Launch keeps the laptop picked, held.
     await go(page, 'launch');
     await expect(page.locator('#launch .launch-title')).toHaveText('Start a session on Laptop');
@@ -1151,7 +1151,7 @@ test.describe('a machine back from offline', () => {
     await expect(v.locator('.reply .send')).toBeEnabled();
     await expect(v.locator('.end-button')).toBeEnabled();
     await expect(asked.locator('.question .choice').first()).toBeEnabled();
-    await expect(page.locator(`#needs-you .needs-entry[data-host-id="${LAPTOP}"]`)).toHaveCount(1);
+    await expect(page.locator('.needs-filter')).toHaveAccessibleName('Needs you \u00b7 2');
     await go(page, 'launch');
     await expect(page.locator('#launch .launch-busy')).toBeHidden();
     await expect(page.locator('#launch').getByRole('button', { name: 'Launch' })).toBeEnabled();
@@ -1183,7 +1183,7 @@ test.describe('a machine back from offline', () => {
     await expect(v.locator('.reply-held')).toHaveText('Laptop is reconnecting. This can be replied to once it has sent its sessions again.');
     await expect(v.locator('.end-button')).toBeDisabled();
     await expect(asked.locator('.question .choice').first()).toBeDisabled();
-    await expect(page.locator(`#needs-you .needs-entry[data-host-id="${LAPTOP}"]`)).toHaveCount(0);
+    await expect(page.locator('.needs-filter')).toHaveAccessibleName('Needs you \u00b7 1');
     await go(page, 'launch');
     await expect(page.locator('#launch .launch-busy')).toHaveText('Laptop is reconnecting. Sessions can be started on it once it has sent its sessions again.');
     await expect(page.locator('#launch').getByRole('button', { name: 'Launch' })).toBeDisabled();
@@ -1200,7 +1200,7 @@ test.describe('a machine back from offline', () => {
     await expect(card(page, LAPTOP, IDLE)).not.toHaveAttribute('data-stale', /./);
     await expect(v.locator('.reply .send')).toBeEnabled();
     await expect(asked.locator('.question .choice').first()).toBeEnabled();
-    await expect(page.locator(`#needs-you .needs-entry[data-host-id="${LAPTOP}"]`)).toHaveCount(1);
+    await expect(page.locator('.needs-filter')).toHaveAccessibleName('Needs you \u00b7 2');
   });
 
   test('with every machine shown, a machine away stays in the launch picker, disabled with why, and stays chosen if it was', async ({ page }) => {
