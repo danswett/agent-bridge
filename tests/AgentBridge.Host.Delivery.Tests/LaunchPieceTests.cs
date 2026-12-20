@@ -590,6 +590,59 @@ public sealed class LaunchPieceTests : IDisposable
         File.WriteAllText(dll, "OBSOLETE.DLL");
     }
 
+    [WindowsFact]
+    public void A_package_refresh_keeps_a_trusted_preparation_held_until_it_is_disposed()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        using (runtime.Image.Prepare()) { }
+        var dll = Path.Combine(runtime.Image.Get().Folder, "obsolete.dll");
+        var prepared = runtime.Image.Prepare();
+
+        runtime.WriteManifest(includeObsolete: false);
+        runtime.Image.Get();
+        Assert.Throws<IOException>(() => File.WriteAllText(dll, "OBSOLETE.DLL"));
+        prepared.Dispose();
+        File.WriteAllText(dll, "OBSOLETE.DLL");
+    }
+
+    [WindowsFact]
+    public void A_cached_copy_reached_through_a_junction_is_not_trusted_and_its_real_copy_cannot_be_swapped()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        var image = runtime.Image.Get();
+        using (SessionConsoleImage.Prepare(image)) { }
+        var moved = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "elsewhere")).FullName, Path.GetFileName(image.Folder));
+        Directory.Move(image.Folder, moved);
+        using (var mklink = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe",
+            ["/c", "mklink", "/J", image.Folder, moved]) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!)
+        {
+            mklink.WaitForExit();
+            Assert.Equal(0, mklink.ExitCode);
+        }
+
+        Assert.False(SessionConsoleImage.Intact(image));
+        using (runtime.Image.Prepare())
+        {
+            Assert.False(File.GetAttributes(image.Folder).HasFlag(FileAttributes.ReparsePoint));
+            Assert.ThrowsAny<IOException>(() => Directory.Move(image.Folder, image.Folder + ".swapped"));
+        }
+    }
+
+    [Fact]
+    public void A_directory_in_place_of_a_cached_asset_is_copied_again()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        var image = runtime.Image.Get();
+        using (SessionConsoleImage.Prepare(image)) { }
+        var dll = Path.Combine(image.Folder, "obsolete.dll");
+        File.Delete(dll);
+        Directory.CreateDirectory(dll);
+
+        Assert.False(SessionConsoleImage.Intact(image));
+        using (SessionConsoleImage.Prepare(image)) { }
+        Assert.Equal("obsolete.dll", File.ReadAllText(dll));
+    }
+
     [Fact]
     public void Prepare_after_the_manifest_drops_an_obsolete_asset_and_the_old_cache_is_pruned_copies_the_new_list()
     {
