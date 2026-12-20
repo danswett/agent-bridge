@@ -57,7 +57,7 @@ public class CompletenessTests
     // TypedDeliveryContract[Guard]Tests are never retried or skipped (#4791): a case there in another class slips both (#9007).
     // These classes ran there before the guard; the list only shrinks.
     static readonly string[] OutsideTypedDeliveryFilter = ["AgentLiteDeliveryTests", "AuditStorageBoundTests", "DeliveryLaneSchedulerTests",
-        "MailboxActivationTests", "MailboxDeliveryTests", "OrphanPayloadCollisionTests", "PersonReplyMailboxTests", "ReplyPatienceTests"];
+        "MailboxActivationTests", "MailboxDeliveryTests", "PersonReplyMailboxTests"];
 
     [Fact]
     public void Every_typed_delivery_test_is_in_the_ring_filter_and_every_contract_case_is_never_retried()
