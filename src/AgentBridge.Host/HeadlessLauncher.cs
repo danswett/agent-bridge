@@ -498,12 +498,18 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public void GiveUpResume(Guid key, string session, string reason) => GiveUpResume(key, session, reason, null);
 
-    // An app update's stop, deliveries already held: the keepers connected now are suspended, all or none (InboxStore.SuspendAll), and asked to
-    // end, so the update can replace the files they run from; the new host resumes their sessions. False while a session is in a turn: the
-    // update waits for it (Chief, Dec 15: no turn is interrupted). A keeper not connected now is not suspended, and the update waits for it.
-    // The end is sent before the stop is accepted (the host's stop closes the pipes). A keeper it does not reach stays suspended (its link
-    // broken, it reconnects, is refused stale-nonce and exits) and the stop is refused (Complete false): all of them are then resumed as after
-    // an abandoned stop. Null if busy.
+    // An app update's stop, deliveries already held. Owner, Dec 18: an update restarts the host over a headless session's running turn; it
+    // never refuses for one (on Dec 18 a machine of working headless sessions could not update all day, since some session was always in a
+    // turn). A keeper is its own process, outside any job of the host's, running from a copy of the runtime outside the installation: it
+    // outlives the host, keeps its ACP session and its turn, drains on its own timer, and registers again with the new host (KeeperLink). So
+    // a keeper is left as it is, in a turn or not, and nothing is refused for it.
+    // Only a keeper that runs from the installation itself (the copy was not available when it started), which the update
+    // would end or be held by, is still suspended and asked to end, now whether or not it is in a turn: suspended, its session is resumed
+    // by the new host, where a keeper the update ended would leave a registered row nothing ever resumes. The end is sent before the stop
+    // is accepted (the host's stop closes the pipes). A keeper it does not reach stays suspended (its link broken, it reconnects, is refused
+    // stale-nonce and exits); its session is resumed all the same. Never null without a hold: no keeper refuses that stop.
+    // held (#8864, a person's press): the keepers it held as their turns ended, and any launched since, are suspended and asked to end as
+    // before; one that began a turn meanwhile refuses the stop (null) and every hold is given back. Each is between turns, so none is cut.
     public async Task<KeeperSuspension?> SuspendForUpdateAsync(TurnHold? held = null, CancellationToken ct = default)
     {
         List<KeeperHold> holds = [];
@@ -514,10 +520,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             IReadOnlyList<Guid> suspended;
             if (held is null)
             {
+                var named = keepers.Select(k => (r: k.Key, k: k.Value, s: current.Launch(k.Key)?.Session)).Where(k => k.s is not null).ToList();
+                if (named.Count == 0) { return new([], true); }
+                // Not known to run outside the installation is taken as inside: ended and resumed, its session is kept for certain.
+                keepers = named.Where(k => InPackage is { } inside && (Process(k.k) is not { } p || inside(p))).ToDictionary(k => k.r, k => k.k);
+                log($"leaving {named.Count - keepers.Count} headless keeper(s) running across the update; they register again with the new host");
                 if (keepers.Count == 0) { return new([], true); }
-                var (busy, all) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
-                if (busy is not null) { log($"not stopping for the update yet: headless session {busy[..Math.Min(8, busy.Length)]} is in a turn"); return null; }
-                suspended = all;
+                (_, suspended) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))], overTurns: true);
             }
             else
             {
@@ -543,17 +552,35 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 .ContinueWith(t => t.IsCompletedSuccessfully && t.Result, TaskScheduler.Default)));
             var missed = sent.Count(s => !s);
             var ended = suspended.Select(request => Process(keepers[request])).OfType<KeeperProcess>().ToList();
-            log(missed == 0 ? $"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"
-                : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
-            return new(ended, missed == 0);
+            if (held is not null)
+            {
+                log(missed == 0 ? $"suspended {ended.Count} headless keeper(s) for the update; the new host resumes their sessions"
+                    : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
+                return new(ended, missed == 0);
+            }
+            // One the end did not reach stays suspended: it exits when it is refused stale-nonce or the update ends it, and the new host resumes
+            // its session either way, so the stop goes ahead.
+            log($"suspended {ended.Count} headless keeper(s) that run from the installation for the update; the new host resumes their sessions"
+                + (missed == 0 ? "" : $" ({missed} could not be asked to end and exit once refused or ended by the update)"));
+            return new(ended, true);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             if (holds.Count > 0 && Existing() is { } current) { GiveBack(current, holds); }
-            log($"not stopping for the update yet: headless keepers could not be suspended ({e.GetType().Name})");
-            return null;
+            if (held is not null)
+            {
+                log($"not stopping for the update yet: headless keepers could not be suspended ({e.GetType().Name})");
+                return null;
+            }
+            // Not a refusal either: the keepers are left as they are, and reconnect.
+            log($"headless keepers could not be looked at for the update ({e.GetType().Name}); they are left running and the stop goes ahead");
+            return new([], true);
         }
     }
+
+    // Whether a keeper runs from the installation, which an update replaces (Program: KeeperImage.Replaceable). Null: none is looked
+    // at, and every keeper is left running.
+    public Func<KeeperProcess, bool>? InPackage { get; set; }
 
     Dictionary<Guid, string> Connected(InboxStore current) => Channels.Connected()
         .Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
@@ -689,4 +716,40 @@ public sealed record KeeperSuspension(IReadOnlyList<KeeperProcess> Ended, bool C
 public sealed class TurnsBusyException(int busy, TimeSpan wait) : Exception(HostStopRequest.TurnsBusy(busy, wait))
 {
     public int Busy => busy;
+}
+
+// Where a keeper's program is: in a folder an update replaces, elsewhere (the runtime copy), or not readable.
+public static class KeeperImage
+{
+    // Review of #8396: only the host's own payload folder was looked at, so a keeper running from another payload of the same
+    // installation (an older slot, or current beside a slot) was left to be ended by the update. What an update removes or replaces is
+    // the payloads: <root>\current and everything under <root>\slots, where <root> is the folder above the host's own payload. Not the
+    // whole root: the runtime copy keepers are meant to run from may itself be beside them under it. No such layout: the host's folder.
+    public static IReadOnlyList<string> Payloads(string own)
+    {
+        own = Path.TrimEndingDirectorySeparator(Path.GetFullPath(own));
+        var parent = Path.GetDirectoryName(own);
+        var installation = string.Equals(Path.GetFileName(own), "current", StringComparison.OrdinalIgnoreCase) ? parent
+            : string.Equals(Path.GetFileName(parent), "slots", StringComparison.OrdinalIgnoreCase) ? Path.GetDirectoryName(parent) : null;
+        return installation is null ? [own] : [Path.Combine(installation, "current"), Path.Combine(installation, "slots")];
+    }
+
+    public static bool Replaceable(string image, string own) => Payloads(own).Any(folder => Under(image, folder));
+
+    public static bool? InFolder(KeeperProcess keeper, string folder)
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(keeper.Pid);
+            // The pid may be another process's by now: only the one that started when the keeper did is read.
+            if ((process.StartTime.ToUniversalTime() - keeper.StartedAt.UtcDateTime).Duration() > TimeSpan.FromSeconds(1) || process.MainModule?.FileName is not { } image) { return null; }
+            return Replaceable(image, folder);
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return null; }
+    }
+
+    // Review of #8396: a prefix test failed for a filesystem root (its separator kept, so "C:\\"); the relative path is read instead.
+    public static bool Under(string image, string folder) =>
+        Path.GetRelativePath(Path.GetFullPath(folder), Path.GetFullPath(image)) is var relative && relative != "." && !Path.IsPathRooted(relative)
+            && relative != ".." && !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal) && !relative.StartsWith(".." + Path.AltDirectorySeparatorChar, StringComparison.Ordinal);
 }

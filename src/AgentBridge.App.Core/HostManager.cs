@@ -879,11 +879,16 @@ public sealed partial class HostManager
         }
     }
 
-    // Every host stopped for the update has suspended its headless keepers and asked them to end (inbox-contract §7.6); the install goes
-    // ahead only once they have exited, so Update.exe never ends one mid-turn. One still running past the wait refuses the install: the hosts
-    // come back, and the sessions resume. True when one was waited for.
+    // A host stopped for the update has suspended the keepers that run from the installation and asked them to end (inbox-contract §7.6);
+    // the install waits for them to exit. Owner, Dec 18: nothing refuses an update for a session, so one still running past the wait no
+    // longer refuses the install (it did, every time, while such a keeper stayed): the install goes ahead and ends it. Its session is
+    // resumed by the host that starts after the update when that host suspended it, and is otherwise resumed from Launch; that host says
+    // which. True when one was waited for (the files and hosts are then looked at again); once the wait has run out, it is not made again
+    // in that attempt (the next attempt makes its own: the flag is cleared when an attempt ends, however it ends).
+    bool keeperWaitOver;
     async Task<bool> KeepersEndedAsync(CancellationToken ct)
     {
+        if (keeperWaitOver) { keeperWaitOver = false; return false; }
         var until = Time.GetUtcNow() + KeeperWait;
         var waited = false;
         while (PackageKeepers() is { Count: > 0 } running)
@@ -891,7 +896,9 @@ public sealed partial class HostManager
             waited = true;
             if (Time.GetUtcNow() >= until)
             {
-                throw new HostBusyException($"a headless session's keeper (pid {running.First()}) did not end for the update within {FormatWait(KeeperWait)}, so nothing was installed; try again");
+                Log($"a headless session's keeper (pid {running.First()}) did not end for the update within {FormatWait(KeeperWait)}; the install goes ahead and ends it, and its session is resumed after the update (by the host if it suspended it, else from Launch)");
+                keeperWaitOver = true;
+                break;
             }
             await Task.Delay(TimeSpan.FromMilliseconds(250), Time, ct);
         }
@@ -1030,7 +1037,7 @@ public sealed partial class HostManager
             }
             throw;
         }
-        finally { lock (updating) { installing = false; } }
+        finally { lock (updating) { installing = false; keeperWaitOver = false; } }
     }
 
     async Task ObserveUpdateRestartAsync(Task restart)

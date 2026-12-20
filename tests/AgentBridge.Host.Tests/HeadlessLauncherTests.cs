@@ -9,7 +9,7 @@ using Xunit;
 
 // L3c-2 of headless launch: the host's headless path composed. A settled launch starts one keeper with the session's environment; only the
 // keeper spawned for that request and nonce registers; its session, named over keeper.session and inbox-owned, is what the launch answers.
-public sealed class HeadlessLauncherTests : IDisposable
+public sealed partial class HeadlessLauncherTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "headless-" + Guid.NewGuid().ToString("N"));
     readonly List<(HeadlessStart Start, IReadOnlyList<string> Arguments)> spawned = [];
@@ -529,13 +529,15 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
     }
 
-    // An app update suspends the keepers connected now and asks each to end; a launch whose keeper is not connected stays as it is (it is not
-    // resumed after the update, and the app waits for it). A keeper the end does not reach stays suspended and the stop is refused.
+    // An app update suspends the connected keepers that run from the installation, which it replaces, and asks each to end; a launch whose
+    // keeper is not connected stays as it is. A keeper the end does not reach stays suspended, and its session is resumed with the others:
+    // since Dec 18 that refuses nothing (it exits when it is refused stale-nonce, or the update ends it).
     [Fact]
-    public async Task An_update_suspends_only_the_connected_keepers_and_ends_them()
+    public async Task An_update_suspends_only_the_connected_keepers_that_run_from_the_installation_and_ends_them()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var headless = Open();
+        headless.InPackage = _ => true;
         async Task<Guid> Named()
         {
             var (key, _, launching) = await Begin(headless);
@@ -555,7 +557,7 @@ public sealed class HeadlessLauncherTests : IDisposable
 
         var suspension = (await headless.SuspendForUpdateAsync())!;
         Assert.Equal([Keeper, Keeper], suspension.Ended);
-        Assert.False(suspension.Complete);
+        Assert.True(suspension.Complete);
         Assert.True(Store()!.Launch(broken)!.Suspended);
         Assert.Equal(["keeper.end"], channel.Sent);
         Assert.Empty(closed.Sent);

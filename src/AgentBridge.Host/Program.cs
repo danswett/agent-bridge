@@ -572,8 +572,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var deliveryGate = new DeliveryGate();
     var plannedStops = new PlannedStops(deliveryGate, TimeSpan.FromSeconds(15), Log);
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
-    // An update's stop also suspends the headless keepers (HeadlessLauncher.SuspendForUpdate), composed once they exist: null while one is in a
-    // turn, so the stop is refused busy and the updater tries again; given back (the update not stopping the host after all), they are resumed.
+    // An update's stop leaves the headless keepers running, in a turn or not (owner, Dec 18; HeadlessLauncher.SuspendForUpdate), and suspends
+    // only one that runs from the installation; composed once they exist. Given back (the update not stopping the host after all), those are resumed.
     // A person's press first holds them as their turns end, before the fence (holdTurns, #8864).
     Func<TimeSpan, CancellationToken, Task<IDisposable>>? holdTurns = null;
     Func<IDisposable?, CancellationToken, Task<IDisposable?>>? suspendKeepers = null;
@@ -1475,6 +1475,7 @@ async Task<int> ServeAsync(HostHandover handover)
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+    headless.InPackage = keeper => KeeperImage.InFolder(keeper, AppContext.BaseDirectory) != false;
     void ResumeAfter(IReadOnlyList<AgentBridge.Inbox.Launch.KeeperProcess> ended) => _ = Task.Run(async () =>
     {
         try { await headless.KeepersEndedAsync(ended, stop.Token); }
