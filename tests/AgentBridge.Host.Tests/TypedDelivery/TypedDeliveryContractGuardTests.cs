@@ -12,24 +12,13 @@ public sealed class TypedDeliveryContractGuardTests
     [Fact]
     public void TypedDeliveryContractIsNeverSkipped()
     {
-        var type = typeof(TypedDeliveryContractTests);
-        var methods = ContractMethods();
-        Assert.NotEmpty(methods);
-        foreach (var method in methods)
-        {
-            Assert.All(method.GetCustomAttributes<FactAttribute>(), a => Assert.True(string.IsNullOrEmpty(a.Skip), $"{method.Name} is skipped"));
-            Assert.All(method.GetCustomAttributes<DataAttribute>(), a => Assert.True(string.IsNullOrEmpty(a.Skip), $"{method.Name} has skipped data"));
-        }
-        // A Category trait would take it out of ring 0's filter; on the class it would take out every test.
-        var traits = type.GetCustomAttributesData().Concat(methods.SelectMany(m => m.GetCustomAttributesData()))
-            .Where(a => a.AttributeType == typeof(TraitAttribute))
-            .Select(a => (string?)a.ConstructorArguments[0].Value);
-        Assert.DoesNotContain("Category", traits, StringComparer.OrdinalIgnoreCase);
+        Assert.NotEmpty(ContractMethods());
+        Assert.Empty(Skipped(typeof(TypedDeliveryContractGuardTests).Assembly.GetTypes().Where(t => !t.IsAbstract)));
 
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         // A runtime skip passes in the log like a test that ran.
-        Assert.Empty(RuntimeSkips(Path.Combine(root.FullName, "tests", "AgentBridge.Host.Tests", "TypedDelivery")));
+        Assert.Empty(RuntimeSkips(Path.Combine(root.FullName, "tests", "AgentBridge.Host.Tests")));
         // quality/README.md states this policy in prose that names the guard and Skip; prose never filters a test run.
         var sources = Directory.EnumerateFiles(Path.Combine(root.FullName, ".github"), "*", SearchOption.AllDirectories)
             .Concat(Directory.EnumerateFiles(Path.Combine(root.FullName, "quality"), "*", SearchOption.AllDirectories))
@@ -40,11 +29,67 @@ public sealed class TypedDeliveryContractGuardTests
             Assert.Empty(Exclusions(File.ReadAllText(file)).Select(e => $"{Path.GetRelativePath(root.FullName, file)}: {e}"));
     }
 
-    // The contract's cases may sit in partial files (#9007), each read for a runtime skip.
-    static IEnumerable<string> RuntimeSkips(string folder) =>
-        Directory.EnumerateFiles(folder, "TypedDeliveryContractTests*.cs")
-            .Where(f => Regex.IsMatch(File.ReadAllText(f), @"Assert\.Skip|SkipException|Skip\.(?:If|Unless)|\bSkip(?:When|Unless)\b"))
-            .Select(f => Path.GetFileName(f));
+    // Only a platform gate may skip, and only off Windows: the ring's Windows legs run every gated case (#9008).
+    static readonly string[] PlatformGates = ["WindowsFactAttribute", "WindowsTheoryAttribute"];
+
+    // Every case the ring's FullyQualifiedName~TypedDelivery filter selects is never skipped or tagged out of it (#9008).
+    static IEnumerable<string> Skipped(IEnumerable<Type> types)
+    {
+        const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+        foreach (var type in types)
+            foreach (var method in type.GetMethods(all).Where(m => m.GetCustomAttributes<FactAttribute>().Any()))
+            {
+                if (type != typeof(TypedDeliveryContractTests)) continue;
+                var name = $"{type.Name}.{method.Name}";
+                if (method.GetCustomAttributes<FactAttribute>().Any(a => !string.IsNullOrEmpty(a.Skip) && (OperatingSystem.IsWindows() || !PlatformGates.Contains(a.GetType().Name))))
+                    yield return $"{name} is skipped";
+                if (method.GetCustomAttributes<DataAttribute>().Any(a => !string.IsNullOrEmpty(a.Skip)))
+                    yield return $"{name} has skipped data";
+                // A Category trait would take it out of ring 0's filter; on a class it would take out every test.
+                var owners = new List<MemberInfo> { method };
+                for (var t = type; t is not null; t = t.DeclaringType) owners.Add(t);
+                if (method.DeclaringType is { } declaring) owners.Add(declaring);
+                if (owners.SelectMany(o => o.GetCustomAttributesData()).Any(a => a.AttributeType == typeof(TraitAttribute) &&
+                    string.Equals((string?)a.ConstructorArguments[0].Value, "Category", StringComparison.OrdinalIgnoreCase)))
+                    yield return $"{name} has a Category trait";
+            }
+    }
+
+    const string TestHeader = @"\[\s*(?:Xunit\.)?\w*(?:Fact|Theory)(?:Attribute)?\b[^\]]*\](?:\s*\[[^\]]*\])*\s*(?:(?:public|internal|private|static|async)\s+)*[\w<>?]+\s+(?<m>\w+)\s*\(";
+
+    // A ring case may sit in any file, a partial of the contract (#9007) or of a root class (#9008); its own body is read,
+    // its name taken from the namespace and every class declared above it, so a nested class fails closed.
+    static IEnumerable<string> RuntimeSkips(string folder)
+    {
+        foreach (var file in Directory.EnumerateFiles(folder, "*.cs", SearchOption.AllDirectories)
+            .Where(f => !Regex.IsMatch(Path.GetRelativePath(folder, f), @"^(?:bin|obj)[\\/]")))
+        {
+            var text = File.ReadAllText(file);
+            var space = Regex.Match(text, @"(?m)^namespace\s+(?<n>[\w.]+)") is { Success: true } n ? n.Groups["n"].Value : "";
+            var classes = Regex.Matches(text, @"\bclass\s+(?<c>\w+)");
+            var tests = Regex.Matches(text, TestHeader);
+            for (var i = 0; i < tests.Count; i++)
+            {
+                var owners = string.Join(".", classes.Where(c => c.Index < tests[i].Index).Select(c => c.Groups["c"].Value));
+                if (!Path.GetFileName(file).StartsWith("TypedDeliveryContractTests", StringComparison.Ordinal)) continue;
+                if (Regex.IsMatch(Body(text, tests[i].Index, tests[i].Index + tests[i].Length - 1), @"Assert\.Skip|SkipException|Skip\.(?:If|Unless)|\bSkip(?:When|Unless)\b"))
+                    yield return $"{Path.GetFileName(file)}: {tests[i].Groups["m"].Value}";
+            }
+        }
+    }
+
+    // From the attributes to the block's closing brace, or an expression body's semicolon.
+    static string Body(string text, int start, int parameters)
+    {
+        var depth = 0;
+        for (var i = parameters; i < text.Length; i++)
+        {
+            if (text[i] is '(' or '{') depth++;
+            else if (text[i] is ')' or '}') { if (--depth == 0 && text[i] == '}') return text[start..(i + 1)]; }
+            else if (text[i] == ';' && depth == 0) return text[start..(i + 1)];
+        }
+        return text[start..];
+    }
 
     [Fact]
     public void A_runtime_skip_in_a_partial_file_of_the_contract_is_caught()
@@ -55,9 +100,32 @@ public sealed class TypedDeliveryContractGuardTests
             File.WriteAllText(Path.Combine(folder, "TypedDeliveryContractTests.cs"), "public sealed partial class TypedDeliveryContractTests { }");
             File.WriteAllText(Path.Combine(folder, "TypedDeliveryContractTests.Probe.cs"),
                 "public sealed partial class TypedDeliveryContractTests\n{\n    [Fact]\n    public void Contract_probe() => Assert" + ".Skip(\"later\");\n}\n");
-            Assert.Equal(["TypedDeliveryContractTests.Probe.cs"], RuntimeSkips(folder));
+            Assert.Equal(["TypedDeliveryContractTests.Probe.cs: Contract_probe"], RuntimeSkips(folder));
         }
         finally { Directory.Delete(folder, true); }
+    }
+
+    [Fact]
+    public void A_runtime_skip_in_a_ring_case_of_a_root_class_is_caught_and_a_root_case_is_not()
+    {
+        var folder = Directory.CreateTempSubdirectory("typed-ring-").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, "DeliveryLaneSchedulerTests.cs"), "public sealed partial class DeliveryLaneSchedulerTests\n{\n" +
+                "    [Fact]\n    public void TypedDelivery_probe() => Assert" + ".Skip(\"later\");\n\n    [Fact]\n    public void Root_case() => Assert" + ".Skip(\"later\");\n}\n");
+            Directory.CreateDirectory(Path.Combine(folder, "TypedDelivery"));
+            File.WriteAllText(Path.Combine(folder, "TypedDelivery", "TypedDeliveryOwnerTests.cs"), "public sealed class TypedDeliveryOwnerTests\n{\n" +
+                "    [Theory, InlineData(1)]\n    public void Holds(int n) { if (n > 0) throw new Skip" + "Exception(\"later\"); }\n}\n");
+            Assert.Equal(["DeliveryLaneSchedulerTests.cs: TypedDelivery_probe", "TypedDeliveryOwnerTests.cs: Holds"], RuntimeSkips(folder).Order());
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    [Fact]
+    public void A_skipped_ring_case_in_a_root_class_is_caught_and_only_a_platform_gate_skips_and_only_off_windows()
+    {
+        Assert.Equal(["SkippedRootProbe.TypedDelivery_case is skipped"], Skipped([typeof(SkippedRootProbe)]));
+        Assert.Equal(OperatingSystem.IsWindows() ? ["TypedDeliveryGateProbe.Gated_case is skipped"] : [], Skipped([typeof(TypedDeliveryGateProbe)]));
     }
 
     static List<MethodInfo> ContractMethods() =>
@@ -128,4 +196,24 @@ public sealed class TypedDeliveryContractGuardTests
         var writes = Regex.Matches(text, @"(?i)" + variable + @"\b\s*[-+*/?]{0,2}=(?!=)").Count;
         return literals.Count == 0 || writes != literals.Count ? [null] : literals;
     }
+}
+
+// Probes for the guard: abstract, so xunit never runs them.
+public abstract class SkippedRootProbe
+{
+    sealed class ProbeSkipAttribute : FactAttribute { public ProbeSkipAttribute() { Skip = "probe"; } }
+
+    [ProbeSkip]
+    public void TypedDelivery_case() { }
+
+    [ProbeSkip]
+    public void Root_case() { }
+}
+
+public abstract class TypedDeliveryGateProbe
+{
+    sealed class WindowsFactAttribute : FactAttribute { public WindowsFactAttribute() { Skip = "probe gate"; } }
+
+    [WindowsFact]
+    public void Gated_case() { }
 }
