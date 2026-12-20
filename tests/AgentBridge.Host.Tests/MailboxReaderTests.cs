@@ -539,6 +539,21 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Contains("same process words", reply.Text);
     }
 
+    // #8927: outside StartSlack the same pid is another process (pid reuse) and stays rejected: a later start drops the
+    // older binding's mail, an earlier one holds it as a newer incarnation's.
+    [Theory]
+    [InlineData(1500, "dropped")]
+    [InlineData(-1500, "mailboxed")]
+    public void A_reused_pid_whose_start_is_outside_the_slack_is_never_served_the_old_process_s_mail(int offsetMs, string state)
+    {
+        var item = Offer("agent", "old process words");
+        var again = started.AddMilliseconds(offsetMs);
+        live[0] = live[0] with { Process = new(42, again) };
+        var reply = Restart().Read("s1", Caller(new PeerProcess(42, again, "node.exe")));
+        Assert.Equal(state, restarted[^1].Mailbox("s1").Single(e => e.Id == item.Request).State);
+        Assert.DoesNotContain("old process words", reply.Text ?? "");
+    }
+
     [Fact]
     public void A_message_accepted_with_an_unknown_start_is_held_never_dropped_as_a_changed_binding()
     {
