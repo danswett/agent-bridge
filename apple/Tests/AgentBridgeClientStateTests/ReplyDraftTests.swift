@@ -244,7 +244,8 @@ func undeliveredOrUncertainReceiptsKeepTheWholeDraft(outcome: String) async thro
     #expect(relaunched.attempts.isEmpty)
     #expect(relaunched.repeatsUnconfirmedReply("Continue", sessionID: "s1"))
     #expect(!relaunched.repeatsUnconfirmedReply("Different", sessionID: "s1"))
-    #expect(String(decoding: try JSONEncoder().encode(mark), as: UTF8.self).contains("Continue") == false)
+    let encoded = try JSONEncoder().encode(mark)
+    #expect(String(decoding: encoded, as: UTF8.self).contains("Continue") == false)
     try await Task.sleep(for: .milliseconds(50))
     #expect(await second.replyRequests.isEmpty)
 }
