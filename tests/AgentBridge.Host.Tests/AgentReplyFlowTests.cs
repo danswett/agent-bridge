@@ -1318,6 +1318,33 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.True(result.ResumeHandoff is null || await result.ResumeHandoff() != ReplyResult.ResumeCleared);
     }
 
+    // #8527 review (GsvUR): a box still holding the typed words that the host may not press on (Codex, or a Claude whose
+    // fence moved) is read against the transcript first: once that moved past the boundary, the words may have been sent,
+    // so the send is never offered again, rather than parked as unverified.
+    [Theory]
+    [InlineData(CodexId, false)]
+    [InlineData(ClaudeId, true)]
+    public async Task A_stopped_lane_handoff_it_may_not_press_whose_transcript_moved_is_never_offered_again(string id, bool fenced)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = id == ClaudeId ? ClaudeIdle() : CodexIdle();
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var current = true;
+        console.OnInject = plan =>
+        {
+            Fixture.Append(id == ClaudeId ? claude : rollout, id == ClaudeId ? ClaudePrompt(Typed(plan)) : CodexPrompt(Typed(plan)));
+            console.Rows = id == ClaudeId ? ClaudeIdle(Typed(plan)[..^10]) : CodexIdle(Typed(plan)[..^10]);
+            current = !fenced;
+        };
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = id, Request = Guid.NewGuid().ToString(), Text = frame,
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => current, HandoffText = () => frame }, Peer);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.Contains(logged, l => l.Contains("withdraw transcript-advanced", StringComparison.Ordinal));
+        Assert.Null(result.ResumeHandoff);
+    }
+
     // #6158 F1: a Claude or Codex lane handoff reads the box's geometry too, so the batch trims to it and a summary can ride.
     [Theory]
     [InlineData(ClaudeId)]
