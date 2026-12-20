@@ -6300,6 +6300,29 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.False(updater.Applied);
     }
 
+    // #8945 (a): a host that committed its departure has already closed delivery, so a turn wait could only
+    // outlast the departure watchdog; that stop asks for none. A device's Install press still lets turns finish (#8864).
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_departed_Update_now_stops_without_a_turn_wait_and_a_device_press_keeps_it(bool now)
+    {
+        prefs = prefs with { AutoUpdate = false };
+        await StartAsync();
+        Departs(Committed);
+
+        if (now) { await NowAsync(); }
+        else { await PressAsync(); }
+        await Wait.UntilAsync(() => updater.Applied, "the install", FakeHost.Patience);
+
+        var stop = Assert.Single(host.Sent(HostOps.Stop));
+        var wait = stop.TryGetProperty("turnWait", out var w) && w.ValueKind == System.Text.Json.JsonValueKind.String ? w.GetString() : null;
+        Assert.Equal(now, wait is null);
+        if (now) { Assert.Equal([Press], Departed()); }
+        else { Assert.Empty(Departed()); }
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task An_Update_now_ask_on_a_copy_the_updater_did_not_install_is_refused_unavailable()
