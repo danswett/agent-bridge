@@ -111,7 +111,7 @@ public sealed class UpdateLabCasesTests
         Assert.Equal(("n:settled-elsewhere", "n: settled on host 0.1.3, the app being closed, not 0.1.2"), (string.Join(' ', wrong.Kinds), wrong.Reasons[0]));
         // A case with nothing expected to go wrong passes plainly.
         var none = UpdateLabCases.Find("main") with { KnownGaps = [] };
-        var plain = UpdateLabVerdict.Judge(new([], [Update("n", "0.1.2", 200, 700, "0.1.2", "0.1.2")], []), Readings("......"), @case: none);
+        var plain = UpdateLabVerdict.Judge(new([], [Update("n", "0.1.2", 200, 700, "0.1.2", "0.1.2")], []), Readings("........"), @case: none);
         Assert.Equal(UpdateLabVerdict.Pass, UpdateLabCases.Standing(none, plain));
         Assert.Empty(UpdateLabCases.Unseen(none, plain));
     }
