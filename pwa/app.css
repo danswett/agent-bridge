@@ -1048,8 +1048,10 @@ html[data-touch-only-keys]:not([data-keyboard-seen]) .row-menu-key { display: no
 .row-lane[hidden] { display: none; }
 :is(.row-facts, .row-lane) > * { flex: none; }
 :is(.row-facts, .row-lane) > .sep { white-space: pre; }
-:is(.row-facts, .row-lane) > :not(.badge, .sep) { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-:is(.row-facts, .row-lane) > :last-child:not(.badge, .sep) { flex-shrink: 1000; }
+/* Strict order, not weighted shrinking: an earlier fact never shrinks (it is capped to the line), so only
+   the trailing one gives way. */
+:is(.row-facts, .row-lane) > :not(.badge, .sep) { flex: none; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:is(.row-facts, .row-lane) > :last-child:not(.badge, .sep) { flex: 0 1 auto; }
 .row-status[data-tone="needs"] { color: var(--ab-needs-text); }
 .row-status[data-tone="agent"] { color: var(--ab-agent-text); }
 .row-age {

@@ -62,10 +62,17 @@ test('a parked lane stays readable on a phone-width row whatever else the row ho
   }, id);
   const listed = row(page, id);
   await expect(listed.locator('.badge')).toHaveText('Lane parked');
+  // Whole means not shrunk at all: weighted shrinking takes a fraction of a pixel from an earlier
+  // fact, enough to draw an ellipsis while the integer scrollWidth/clientWidth still match.
   const whole = (el) => {
     const line = el.parentElement.getBoundingClientRect();
     const box = el.getBoundingClientRect();
-    return box.width > 0 && box.left >= line.left - 0.5 && box.right <= line.right + 0.5 && el.scrollWidth <= el.clientWidth;
+    const shrink = el.style.flexShrink;
+    el.style.flexShrink = '0';
+    const natural = el.getBoundingClientRect().width;
+    el.style.flexShrink = shrink;
+    return box.width > 0 && box.left >= line.left - 0.5 && box.right <= line.right + 0.5 && el.scrollWidth <= el.clientWidth
+      && Math.abs(box.width - natural) < 0.01;
   };
   expect(await listed.locator('.badge').evaluate(whole)).toBe(true);
   expect(await listed.locator('.row-status').evaluate(whole)).toBe(true);
