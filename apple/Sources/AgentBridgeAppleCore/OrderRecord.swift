@@ -12,7 +12,7 @@ struct OrderRecordError: Error, Equatable {
 
 /// The order record plaintext (order-records.md) as OrderRecord.cs, and its merge as OrderMerge.cs.
 enum OrderRecord {
-    /// OrderTransport.Id on Windows and the PWA's; the spec's table says `yours`.
+    /// OrderTransport.Id on Windows and the PWA's, and the spec's table (order-records.md §1).
     static let id = "p1"
     static let maxPlaintextBytes = RecordSeal.maximumSize - RecordSeal.overhead
     private static var maps: [(String, WritableKeyPath<OrderState, [String: GroupRegister]>)] {
