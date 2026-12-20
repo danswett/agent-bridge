@@ -342,7 +342,6 @@
                                                                         <Button
                                                                             HorizontalAlignment="Stretch"
                                                                             VerticalAlignment="Stretch"
-                                                                            MinHeight="44"
                                                                             BorderThickness="0"
                                                                             Background="{ThemeResource SubtleFillColorTransparentBrush}"
                                                                             CornerRadius="{StaticResource AbRadiusControl}"
