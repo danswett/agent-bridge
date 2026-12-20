@@ -1444,11 +1444,14 @@ public sealed class ConversationEndPinTests
     // and it stayed there. The list remeasures the grown reply and its own anchoring lands the view short of the new end
     // before our correction runs; that move came with no input, and as it wasn't a whole viewport short it was taken for a
     // screen reader's and let go of the end, so the correction then queued was dropped.
+    // A landing split over view changes (review on #8511: 47950 then 47930) is the same landing, bounded by the remeasure.
     [Theory]
-    [InlineData(48300.0, 47950.0)]
-    [InlineData(48400.0, 47700.0)]
-    [InlineData(49500.0, 47900.0)]
-    public void A_pinned_reader_is_kept_at_the_end_when_the_list_lands_a_growing_reply_short_of_it(double extent, double landed)
+    [InlineData(48300.0, 47950.0, 47950.0)]
+    [InlineData(48400.0, 47700.0, 47700.0)]
+    [InlineData(49500.0, 47900.0, 47900.0)]
+    [InlineData(48300.0, 47950.0, 47930.0)]
+    [InlineData(48400.0, 47900.0, 47700.0)]
+    public void A_pinned_reader_is_kept_at_the_end_when_the_list_lands_a_growing_reply_short_of_it(double extent, double first, double landed)
     {
         var view = new SessionView { MeasuredExtent = 48000 };
         (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
@@ -1456,7 +1459,7 @@ public sealed class ConversationEndPinTests
 
         view.MeasuredExtent = view.Scroller.ScrollableHeight = extent;
         view.ReplyForProbe();
-        view.Moved(landed, final: false); view.Moved(landed);
+        view.Moved(first, final: false); view.Moved(landed);
         view.DrainForProbe();
 
         Assert.True(view.Pinned, view.PinState());
@@ -1478,6 +1481,22 @@ public sealed class ConversationEndPinTests
         view.MeasuredExtent = view.Scroller.ScrollableHeight = grown;
         view.ReplyForProbe();
         view.Moved(47700);
+        view.DrainForProbe();
+
+        Assert.False(view.Pinned, view.PinState());
+        Assert.Empty(view.Scroller.Targets);
+    }
+    // Split over view changes, the landing is still bounded by the remeasure: a move past it is the reader's.
+    [Fact]
+    public void A_screen_readers_move_back_after_a_split_landing_still_lets_go_of_the_end()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300;
+        view.ReplyForProbe();
+        view.Moved(47950, final: false); view.Moved(47000);
         view.DrainForProbe();
 
         Assert.False(view.Pinned, view.PinState());
