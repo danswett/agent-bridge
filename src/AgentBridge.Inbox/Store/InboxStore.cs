@@ -347,7 +347,7 @@ public sealed partial class InboxStore : IDisposable
         List<(Guid Id, string Fingerprint, long Revision)> settled;
         lock (gate)
         {
-            settled = Rows($"SELECT o.id, o.fingerprint, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE r.acked = 0 AND r.state NOT IN ({Live})",
+            settled = Rows($"SELECT o.id, o.fingerprint, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE r.acked = 0 AND NOT {LiveRow()}",
                 r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)));
         }
         return settled.Count(s => AckOutcome(s.Id, s.Fingerprint, s.Revision));

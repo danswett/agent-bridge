@@ -87,6 +87,24 @@ public sealed partial class InboxStoreTests
         Assert.Equal(InboxStore.MetaPerOp, s.Usage().Metadata);
     }
 
+    // #8585 review (GwuvN): a settled steer stays provider-admitted but is final, so the host's sweep acknowledges and collects it too; a
+    // steer still dispatching is live and stays.
+    [Fact]
+    public void The_host_sweep_acks_a_settled_steer_and_leaves_a_live_one()
+    {
+        using var s = Open();
+        var (settled, live) = (E(1, session: "s1"), E(2, session: "s2"));
+        Assert.All(new[] { settled, live }, e => Assert.Equal("ok", R(s, e)));
+        foreach (var e in new[] { settled, live }) { Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted))); }
+        Assert.Null(s.Transition(settled.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted, false, AgentBridge.Inbox.Host.InboxHost.SteerSettled)));
+
+        Assert.Equal(1, s.AckAllSettled());
+        Assert.True(s.Outcome(settled.Fields.OperationId)!.Value.Acked);
+        Assert.False(s.Outcome(live.Fields.OperationId)!.Value.Acked);
+        now += InboxStore.Retention;
+        Assert.Equal(1, s.Collect());
+    }
+
     // #8568: a launch's first prompt is only held when the store has room for one new session's append (with the session's protected reserve),
     // so a host at its metadata cap refuses the launch instead of answering Started for a session whose instructions can never arrive.
     [Fact]

@@ -93,13 +93,13 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
     public InboxStore? OrCreate() => Open(account());
 
     // One sweep: ack every settled row, collect what retention permits, then check a new session's first append still fits. Every other
-    // account's store under root is swept too (#8585): each still charges the host-wide caps, and its keepers may be gone.
+    // account's store under root is swept too (#8585): each still charges the host-wide caps, and its keepers may be gone. The others go
+    // first, and a refused signed-in store only raises the stuck attention (#8585 GdKt2): sweeping the others is what frees the caps.
     internal void Sweep()
     {
         var now = account();
-        var store = Open(now);
         var mine = string.IsNullOrEmpty(now) ? null : Path.GetFileName(Path.GetDirectoryName(InboxStore.FileOf(root, now)));
-        var (acked, collected) = store is null ? (0, 0) : (store.AckAllSettled(), store.Collect());
+        var (acked, collected) = (0, 0);
         string[] others = [];
         try { others = [.. Directory.GetDirectories(root).Select(Path.GetFileName).OfType<string>().Where(InboxStore.IsStoreFolder)
             .Where(f => !string.Equals(f, mine, StringComparison.OrdinalIgnoreCase))]; }
@@ -109,8 +109,16 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
             try { var (a, c) = InboxStore.Maintain(root, folder, clock, Limits); (acked, collected) = (acked + a, collected + c); }
             catch (Exception e) when (e is not ObjectDisposedException) { log?.Invoke($"inbox: sweep of another account's store failed ({e.GetType().Name}: {e.Message})"); }
         }
+        InboxStore? store;
+        try { store = Open(now); }
+        catch (StoreBackpressureException e)
+        {
+            Raise(ref stuck, $"Inbox store for the signed-in account is refused at the host-wide cap ({e.Message}): inbox delivery is stuck");
+            store = null;
+        }
+        if (store is not null) { var (a, c) = (store.AckAllSettled(), store.Collect()); (acked, collected) = (acked + a, collected + c); }
         if (acked > 0 || collected > 0) { log?.Invoke($"inbox: sweep acknowledged {acked} settled and collected {collected} retained operations"); }
-        Restuck(store);
+        if (store is not null || string.IsNullOrEmpty(now)) { Restuck(store); }
     }
 
     // #8568 item 4, the person's `inbox clear-ended` (inbox.clear-ended): {} previews the signed-in store's sessions that have ended (live says

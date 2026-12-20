@@ -124,6 +124,33 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Null(inbox.OrCreate()!.Outcome(e.Fields.OperationId));
     }
 
+    // #8585 review (GdKt2): after a switch to an account whose store cannot be created at the host-wide cap, the sweep still maintains every
+    // other account's store (which is what frees the cap) and raises the stuck attention, instead of throwing before it reaches them.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void The_host_sweep_maintains_other_stores_when_the_signed_in_store_is_refused()
+    {
+        var e = Mail("s0", "other");
+        long db;
+        using (var first = new HostInbox(root, () => account, () => now))
+        {
+            account = "other";
+            var store = first.OrCreate()!;
+            Assert.Null(store.Admit(e).Refused);
+            Assert.Null(store.Transition(e.Fields.OperationId, 1, new Receipt(ReceiptState.Queued).Move(ReceiptState.Processed)));
+            db = store.Usage().Db;
+        }
+        using var inbox = new HostInbox(root, () => account, () => now) { Limits = StoreLimits.Default with { Db = db } };
+        account = "acct";
+        Assert.Throws<StoreBackpressureException>(() => inbox.OrCreate());
+
+        inbox.Sweep();
+        Assert.NotNull(inbox.Attention);
+        now += TimeSpan.FromHours(25);
+        inbox.Sweep();
+        account = "other";
+        Assert.Null(inbox.OrCreate()!.Outcome(e.Fields.OperationId));
+    }
+
     // Room for exactly one session's first append and the protected reserve it holds, as measured on a scratch store.
     StoreLimits OneSession
     {
