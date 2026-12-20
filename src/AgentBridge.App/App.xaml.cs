@@ -12,6 +12,15 @@ namespace AgentBridge.App;
 public partial class App : Application
 {
     public static int ExitCode { get; private set; }
+    // The app Main starts once this one has closed and let go of its single-instance lock (#8860), or null.
+    public static string? RestartWith { get; private set; }
+
+    string? MoveOnto(string exe, DispatcherQueue queue)
+    {
+        if (quitting) { return "it is already closing"; }
+        if (!queue.TryEnqueueGuarded(() => { RestartWith = exe; AppLog.Write($"slots off: restarting from {exe}"); Quit(); })) { return "it could not close"; }
+        return null;
+    }
 
     readonly AppOptions options;
     // The UI thread's watchdog (#2869, a hang takes one minidump): the real app only, never the self-test or the demo.
@@ -143,7 +152,7 @@ public partial class App : Application
         // does is what the account's other devices are told (#51).
         var updater = new ObservedUpdater(new VelopackUpdater(() => prefs.Prereleases, ui, options.Profile, manager.Layout.ProfileFolder, AppLog.Write));
         IAppAtSignIn atSignIn = installed ? new RunKey(Paths.Exe) : new NoRunKey();
-        var settings = new SettingsViewModel(connection, manager, updater, atSignIn, Prefs, SavePrefs, version, HostDefaults.Relay, relayEditable: !installed) { LogTo = AppLog.Write, OpenGuideAtFirstLaunch = installed && !options.Demo && options.SelfTest is null && !options.Background && !options.ToastActivated };
+        var settings = new SettingsViewModel(connection, manager, updater, atSignIn, Prefs, SavePrefs, version, HostDefaults.Relay, relayEditable: !installed) { LogTo = AppLog.Write, MoveApp = installed ? exe => MoveOnto(exe, queue) : null, OpenGuideAtFirstLaunch = installed && !options.Demo && options.SelfTest is null && !options.Background && !options.ToastActivated };
 
         Action? setUp = null;
         if (installed)

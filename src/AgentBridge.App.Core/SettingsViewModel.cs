@@ -713,8 +713,19 @@ public sealed partial class SettingsViewModel : Observable
     async Task TurnSlotsOffAsync()
     {
         var (_, notRestarted) = await manager.DeactivateSlotsAsync();
-        if (notRestarted.Count > 0)
-        { throw new InvalidOperationException($"Updates now replace the installed app, but a host was not restarted; it moves at its next restart: {string.Join("; ", notRestarted)}"); }
+        if (AfterSlotsOff(notRestarted, manager.LegacyAppToMoveTo, MoveApp) is { } why) { throw new InvalidOperationException(why); }
+    }
+    // Restarts this app from the given legacy app once this one has closed; null when under way, else why not (#8860).
+    public Func<string, string?>? MoveApp { get; init; }
+    // With slots off the hosts run from current\, where an older host admits only current\AgentBridge.exe: an app still
+    // in a slot moves onto it, or the person is told how. Null when nothing is left to say.
+    public static string? AfterSlotsOff(IReadOnlyList<string> notRestarted, string? appToMove, Func<string, string?>? moveApp)
+    {
+        var said = new List<string>();
+        if (notRestarted.Count > 0) { said.Add($"Updates now replace the installed app, but a host was not restarted; it moves at its next restart: {string.Join("; ", notRestarted)}"); }
+        if (appToMove is not null && (moveApp is null ? "this copy cannot restart itself" : moveApp(appToMove)) is { } why)
+        { said.Add($"{Product.Name} still runs from its slot and could not restart ({why}); quit {Product.Name} and start it from the Start menu before you update."); }
+        return said.Count > 0 ? string.Join(" ", said) : null;
     }
     public bool AutoSendCrashReports { get => prefs().AutoSendCrashReports; set { if (value != AutoSendCrashReports) { Save(prefs() with { AutoSendCrashReports = value }); } } }
     // When an update is ready (#689, 6674007815; Product's names, 6674016765): the options in the

@@ -166,6 +166,23 @@ public sealed partial class SlotPreparationTests
         Assert.Throws<FileNotFoundException>(() => SlotEntry.StablePath(Path.Combine(Root, "current"), "agent-bridge-hostw.exe"));
     }
 
+    // #8860: with slots off the hosts run from current\ and an older one there admits only current\AgentBridge.exe, so
+    // an app running from a slot moves onto current\; one already there, or not in an installation, has nowhere to go.
+    [Fact]
+    public void Only_an_app_running_from_a_slot_moves_onto_legacy_current()
+    {
+        var legacy = LegacyFile();
+        File.WriteAllText(Path.Combine(Root, "Update.exe"), "fixture");
+        var slot = Path.Combine(Root, "slots", "0.2.0-abc");
+        Directory.CreateDirectory(slot);
+
+        Assert.Equal(legacy, SlotEntry.LegacyAppFor(slot));
+        Assert.Null(SlotEntry.LegacyAppFor(Path.Combine(Root, "current")));
+        Assert.Null(SlotEntry.LegacyAppFor(Path.GetTempPath()));
+        File.Delete(legacy);
+        Assert.Null(SlotEntry.LegacyAppFor(slot));
+    }
+
     [Theory]
     [InlineData("fixture host launcher [coordinator-v1]")]
     [InlineData("fixture host launcher [slot-entry-v2] [coordinator-v1]")]

@@ -117,6 +117,18 @@ public static class SlotEntry
         return File.Exists(Path.Combine(root, "Update.exe")) ? root : null;
     }
 
+    // The legacy app an app running from a slot moves onto once slots are off (#8860): an older host in current\ admits only
+    // current\AgentBridge.exe. Null for an app already in current\, one outside an installation, or no legacy app to run.
+    public static string? LegacyAppFor(string appFolder)
+    {
+        if (RootForPayload(appFolder) is not { } root) { return null; }
+        var current = Path.Combine(root, "current");
+        if (string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)), current, StringComparison.OrdinalIgnoreCase)) { return null; }
+        var app = Path.Combine(current, "AgentBridge.exe");
+        SlotPointer.NoLinks(app);
+        return File.Exists(app) ? app : null;
+    }
+
     public static string? StablePath(string payload, string entry)
     {
         if (entry is not ("AgentBridge.exe" or "agent-bridge-hostw.exe"))

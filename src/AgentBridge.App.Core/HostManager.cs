@@ -362,6 +362,8 @@ public sealed partial class HostManager
 
     // Whether this installation installs updates into slots; false where the app is not an installation.
     public bool SlotsOn => SlotEntry.RootForPayload(layout.AppFolder) is { } root && SlotActivation.IsOn(root);
+    // Where this app must restart once slots are off (#8860), or null where it already runs from current\ or nowhere.
+    public string? LegacyAppToMoveTo => SlotEntry.LegacyAppFor(layout.AppFolder);
     // The unattended-start switch (#1624). Null where it is not offered, which refuses like a laptop.
     public IUnattendedStart? Unattended { get; init; }
     // Why this machine cannot start unattended (a laptop), or null; the default asks Windows.
