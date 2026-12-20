@@ -172,3 +172,34 @@ test('filling earlier is not asked for when the state rules it out, and not done
   idle();
   assert.deepEqual(filled, []);
 });
+
+test('a reply that goes back to the one drawn before its paced draw runs is not drawn, and does not hold back the next change', () => {
+  const c = clock();
+  const { pace, drawn } = paced(c);
+  pace.set('a');
+  c.advance(10);
+  pace.set('b');
+  pace.set('a');
+  assert.deepEqual([c.timers.length, c.frames.length], [0, 0], 'the waiting draw is dropped');
+  c.advance(140);
+  c.paint();
+  pace.set('c');
+  assert.deepEqual(drawn, [[0, 'a'], [150, 'c']]);
+});
+
+test('with no turn named, a new prompt keys a new reply turn, so the last prompt\'s reply is not left under it', async () => {
+  const { replyTurn } = await import('../../js/ui/draw-pace.js');
+  const s = (activity) => ({ id: 's1', activity });
+  assert.notEqual(replyTurn(s({ userMessage: 'one' })), replyTurn(s({ userMessage: 'two' })));
+  assert.notEqual(replyTurn(s({ userMessage: 'one', responseTurn: 'r' })), replyTurn(s({ userMessage: 'two', responseTurn: 'r' })));
+  assert.equal(replyTurn(s({ turn: 't', userMessage: 'one' })), replyTurn(s({ turn: 't', userMessage: 'one, edited' })), 'a named turn alone decides');
+  assert.notEqual(replyTurn(s({ turn: 't', responseTurn: 'r' })), replyTurn(s({ turn: 'u', responseTurn: 'r' })));
+});
+
+test('a session card brings a revealed question back into sight after a paced reply draw', async () => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../../js/ui/session-card.js', import.meta.url), 'utf8');
+  const draw = source.match(/\n {2}#response = new Coalesced\([\s\S]*?\r?\n {2}\}\);\r?\n/)?.[0] ?? '';
+  assert.match(draw, /this\.#keepRevealed\(\)/);
+  assert.match(source, /#drawResponse\(response, (?:false|true), replyTurn\(/);
+});
