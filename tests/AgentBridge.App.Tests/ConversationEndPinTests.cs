@@ -1561,6 +1561,42 @@ public sealed class ConversationEndPinTests
         Assert.Empty(view.Scroller.Targets);
     }
 
+    // The queued-correction window end to end (review on #8511, GueOJ): the window opens with the first queued
+    // correction and closes when the last one has run; a landing already under way when it closes is still the list's
+    // until its final view change, but a closed window's allowance never carries into the next one's.
+    // Steps: E = extent-only remeasure to 48300 with the view still, X = extent 48300, R = reply (queues a correction),
+    // D = drain the queue, m/f = an intermediate/final view change to that offset.
+    [Theory]
+    [InlineData("X R m47950 D f47930", true)]
+    [InlineData("X R m47950 f47930 D", true)]
+    [InlineData("E R f47900 D", true)]
+    [InlineData("X R m47950 D f47930 f47800", false)]
+    [InlineData("X R m47950 D f47000", false)]
+    [InlineData("X R m47950 D R f47700 D", false)]
+    [InlineData("E R D R f47900 D", false)]
+    [InlineData("X R f47950 f47800 D", false)]
+    [InlineData("X R m47950 f47000 D", false)]
+    public void A_queued_corrections_landing_allowance_lives_exactly_as_long_as_its_window(string steps, bool pinned)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        foreach (var step in steps.Split(' '))
+        {
+            switch (step[0])
+            {
+                case 'X': view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300; break;
+                case 'E': view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300; view.Moved(view.Scroller.VerticalOffset, final: false); break;
+                case 'R': view.ReplyForProbe(); break;
+                case 'D': view.DrainForProbe(); break;
+                case 'm': view.Moved(double.Parse(step[1..], System.Globalization.CultureInfo.InvariantCulture), final: false); break;
+                case 'f': view.Moved(double.Parse(step[1..], System.Globalization.CultureInfo.InvariantCulture)); break;
+            }
+        }
+
+        Assert.True(pinned == view.Pinned, $"{steps}: {view.PinState()}");
+    }
     // The same remeasure under a reader far back from the end, mid-notch down, is still #7943's shrink under them:
     // the end came to the view, the reader did not go to it, and they are not followed.
     [Fact]
