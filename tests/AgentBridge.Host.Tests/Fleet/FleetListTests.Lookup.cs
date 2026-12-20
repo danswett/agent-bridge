@@ -479,4 +479,27 @@ public sealed partial class FleetListTests
         Assert.Equal(["fleet.find outcome=registryIncomplete", "fleet.find outcome=unavailable"], lookupLines);
         Assert.Empty(lookupDelays);
     }
+
+    // #8965: a truncated assembly may complete with the next publication, so an opted-in wait re-reads until its deadline and
+    // gets the live row; only a wait that ends still truncated answers incomplete.
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task An_opted_in_wait_rereads_a_truncated_registry_until_the_row_arrives()
+    {
+        FleetMachine[] truncated = [new(Device, true, [], Truncated: true, Verified: true, HasRegistryRecord: true)];
+        roster.Machines = truncated;
+        var clock = new FakeTimeProvider(Started);
+        var op = Waiting(new LookupRoster(() => roster.ReadScopedAsync(default)), clock);
+        var caller = Hello(AgentProtocol.ScopeRead);
+        var find = op.FindAsync(caller, Body($$"""{"sessionId":"{{Node}}","waitMs":30000}"""));
+        await Until(() => Delays() == 1);
+        Assert.False(find.IsCompleted);
+        roster.Machines = [new(Device, true, [new(Node, "s", "idle", Started)], Verified: true, HasRegistryRecord: true)];
+        await Step(clock, 5, find);
+        Assert.Equal("found", JsonSerializer.SerializeToElement(await find.WaitAsync(TimeSpan.FromSeconds(5)), Web).GetProperty("result").GetString());
+        roster.Machines = truncated;
+        var held = op.FindAsync(caller, Body($$"""{"sessionId":"{{Node}}","waitMs":5000}"""));
+        for (var s = 0; s < 4 && !held.IsCompleted; s++) { await Step(clock, 5, held); }
+        Assert.Equal("incomplete", JsonSerializer.SerializeToElement(await held.WaitAsync(TimeSpan.FromSeconds(5)), Web).GetProperty("result").GetString());
+        Assert.Equal(["fleet.find outcome=found", "fleet.find outcome=registryIncomplete"], lookupLines);
+    }
 }

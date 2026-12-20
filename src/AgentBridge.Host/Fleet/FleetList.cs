@@ -673,11 +673,13 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                     if (seat is not null && JsonSerializer.SerializeToNode(result, ProtocolJson.Options) is System.Text.Json.Nodes.JsonObject answer)
                     {
                         answer["seat"] = new System.Text.Json.Nodes.JsonObject { ["roleId"] = seat.RoleId, ["epoch"] = seat.Epoch };
-                        return answer;
+                        result = answer;
                     }
+                    // #8965: a truncated assembly may complete with the next publication, so an opted-in wait re-reads until its deadline.
+                    if (outcome == FleetLookupOutcome.RegistryIncomplete && wait - clock.GetElapsedTime(started) > TimeSpan.Zero) { throw new TruncatedRead(result); }
                     return result;
                 }
-                catch (Exception e) when (sessionId is not null && TransientLookup(e))
+                catch (Exception e) when (sessionId is not null && (e is TruncatedRead || TransientLookup(e)))
                 {
                     var left = wait - clock.GetElapsedTime(started);
                     if (wait is null ? attempt < 3 : left > TimeSpan.Zero)
@@ -698,6 +700,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                         if (caller.Agent is { } agent && !credentials!.IsLive(agent)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
                         continue;
                     }
+                    if (e is TruncatedRead truncated) { outcome = FleetLookupOutcome.RegistryIncomplete; return truncated.Answer; }
                     if (discovery is null && seat is null && await LastKnownAsync(scoped, caller, sessionId, machine, gone.Token) is { } kept) { outcome = "stale"; return kept; }
                     outcome = e.Message switch
                     {
@@ -721,6 +724,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         }    }
 
     const string PublicationPending = "refused: local fleet registry update is still being published";
+
+    sealed class TruncatedRead(object answer) : Exception { public object Answer { get; } = answer; }
 
     // #6577: until a restarted host's registry is published again, an ID read that exhausts its retries answers from this account's
     // retained last-known rows (display-only, marked connectionUnavailable) as result "stale", one offline row that never routes.
