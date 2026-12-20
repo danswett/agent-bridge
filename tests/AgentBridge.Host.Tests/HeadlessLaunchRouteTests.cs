@@ -200,8 +200,10 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
 
     // Convert to headless: a typed session is resumed by a keeper in its own folder, with its model, Allow all only as asked, at the depth
     // it keeps (unknown, so 1). Nothing reaches its console unless headless and launching are on and the account passes; the exit adopts it; a console that stays is not resumed.
+    // A session that asks for permissions is refused before /exit (#8539): a headless session cannot answer its permission prompts yet.
     [Theory]
     [InlineData("resumed", null)]
+    [InlineData("ask", "a headless session cannot answer permission prompts yet; this session asks for permissions, so it was left as it is")]
     [InlineData("account", "no premium interactions left")]
     [InlineData("off", "headless-unavailable")]
     [InlineData("disabled", "kill-switch")]
@@ -223,7 +225,7 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             account: new Account(how == "account" ? LaunchAccount.Refuse("no premium interactions left") : LaunchAccount.Allowed("fake-pat-headless")));
         var exits = new List<Guid>();
 
-        var result = await launcher.ToHeadlessAsync(Typed, allowAll: false, (key, adopt) =>
+        var result = await launcher.ToHeadlessAsync(Typed, allowAll: how != "ask", (key, adopt) =>
         {
             exits.Add(key);
             if (how == "stays") { return Task.FromResult(new HeadlessExit(false, "console-did-not-exit")); }
@@ -234,14 +236,14 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         }, CancellationToken.None);
 
         Assert.Equal(expected, result);
-        Assert.Equal(how is "account" or "off" or "disabled" ? 0 : 1, exits.Count);
-        Assert.Equal(how is "account" or "off" or "disabled" or "stays" ? 0 : 1, converting.Adopted.Count);
-        if (converting.Adopted is [var adopted]) { Assert.Equal(new HeadlessSuspended(exits[0], Typed, app, "gpt-6.1-sol", false, 1), adopted); }
+        Assert.Equal(how is "account" or "off" or "disabled" or "ask" ? 0 : 1, exits.Count);
+        Assert.Equal(how is "account" or "off" or "disabled" or "stays" or "ask" ? 0 : 1, converting.Adopted.Count);
+        if (converting.Adopted is [var adopted]) { Assert.Equal(new HeadlessSuspended(exits[0], Typed, app, "gpt-6.1-sol", true, 1), adopted); }
         var resumes = how is "resumed" or "resume-fails" ? 1 : 0;
         Assert.Equal(resumes, converting.Resumed.Count);
         if (converting.Resumed is [var (start, session)])
         {
-            Assert.Equal((exits[0], Typed, app, "gpt-6.1-sol", false, 1), (start.Key, session, start.Directory, start.Model, start.AllowAll, start.Depth));
+            Assert.Equal((exits[0], Typed, app, "gpt-6.1-sol", true, 1), (start.Key, session, start.Directory, start.Model, start.AllowAll, start.Depth));
             Assert.Equal("fake-pat-headless", start.Environment["COPILOT_GITHUB_TOKEN"]);
         }
         Assert.Empty(starter.Specs);
