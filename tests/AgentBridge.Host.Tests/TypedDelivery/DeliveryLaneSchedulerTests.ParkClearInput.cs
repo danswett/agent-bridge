@@ -10,7 +10,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // on someone's draft. After the confirmed clear, the pump's next look (its backoff never waits past 2 s) unparks the lane
     // and the queued item is delivered, with no other step.
     [Fact]
-    public async Task Owner_clear_of_a_foreign_draft_unparks_the_lane_within_two_seconds_and_the_queued_item_delivers()
+    public async Task TypedDelivery_Owner_clear_of_a_foreign_draft_unparks_the_lane_within_two_seconds_and_the_queued_item_delivers()
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999998";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
