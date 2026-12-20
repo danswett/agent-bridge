@@ -720,6 +720,19 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.False(entered.Task.IsCompleted);
         Assert.IsType<TimeoutException>(error.InnerException);
     }
+    [Fact]
+    public async Task A_stop_that_finishes_before_its_wait_is_entered_fails_with_its_receipt_not_a_timeout()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var run = Task.FromResult(new FleetStopReceipt(Guid.NewGuid(), Guid.NewGuid(), 1, "refused", "fixture", null, null, null));
+
+        var error = await Assert.ThrowsAsync<Xunit.Sdk.XunitException>(() =>
+            ChangeAndRelease(entered.Task, release, () => { }, TimeSpan.FromMilliseconds(50), run));
+
+        Assert.Contains("refused/fixture", error.Message);
+        Assert.True(release.Task.IsCompletedSuccessfully);
+    }
     [Theory]
     [InlineData("working")]
     [InlineData("question")]
@@ -765,18 +778,25 @@ public sealed partial class FleetStopTests : IDisposable
                 case "policy": File.WriteAllText(Path.Combine(Folder, HostSettings.FileName), """{"agents":{"enabled":false}}"""); break;
                 case "workspace": Settings("other"); break;
             }
-        }, TimeSpan.FromSeconds(5));
+        }, TimeSpan.FromSeconds(30), run);
         var result = await run;
         Assert.Equal("refused", result.Outcome);
         if (change == "revoke") { Assert.Equal("grant-revoked", result.Reason); }
         Assert.Equal(0, injector.Calls);
         Assert.Equal(0, control.Terminations);
     }
-    static async Task ChangeAndRelease(Task entered, TaskCompletionSource release, Action change, TimeSpan timeout)
+    // Waits for the stop to enter its hook or to finish without it, whichever comes first: a slow runner
+    // gets the whole budget (#7500), and a stop that never reaches the hook fails with its receipt.
+    static async Task ChangeAndRelease(Task entered, TaskCompletionSource release, Action change, TimeSpan timeout, Task<FleetStopReceipt>? run = null)
     {
         try
         {
-            await TestTimeoutDiagnostics.WaitAsync(entered, timeout);
+            await TestTimeoutDiagnostics.WaitAsync(run is null ? entered : Task.WhenAny(entered, run), timeout);
+            if (!entered.IsCompleted && run is not null)
+            {
+                var done = await run;
+                throw new Xunit.Sdk.XunitException($"The stop finished before its wait was entered: {done.Outcome}/{done.Reason}");
+            }
             change();
         }
         finally { release.SetResult(); }
