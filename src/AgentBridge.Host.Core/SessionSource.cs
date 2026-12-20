@@ -18,6 +18,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     static readonly TimeSpan TranscriptSearchCache = TimeSpan.FromSeconds(30);
     static readonly TimeSpan WakeDebounce = TimeSpan.FromMilliseconds(50);
     static readonly TimeSpan IdleRecovery = TimeSpan.FromSeconds(15);
+    // #7705 (B9): settled discovery backs off from IdleRecovery to this; it bounds how late a session whose file event is lost is found.
+    static readonly TimeSpan SettledCap = TimeSpan.FromMinutes(1);
     static readonly TimeSpan ActiveAfterEvent = TimeSpan.FromSeconds(30);
 
     readonly SessionSourceOptions _options;
@@ -57,6 +59,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     volatile bool _discoverRequested;
     // Monotonic discovery and activity timestamps, under _gate.
     long? _lastDiscovery;
+    TimeSpan _settledWait = IdleRecovery;
     long? _lastActivity;
     // Under _gate.
     DiscoveryHeld? _held;
@@ -485,11 +488,15 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     TimeSpan DiscoveryDelay(long now)
     {
         if (_lastDiscovery is not { } last) { return TimeSpan.Zero; }
-        var active = _held is not null || _entries.Values.Any(e => !Settled(e)) ||
-            (_lastActivity is { } activity && _time.GetElapsedTime(activity, now) < ActiveAfterEvent);
-        var remaining = (active ? _options.PollInterval : IdleRecovery) - _time.GetElapsedTime(last, now);
+        var active = Active(now);
+        if (active) { _settledWait = IdleRecovery; }
+        var remaining = (active ? _options.PollInterval : _settledWait) - _time.GetElapsedTime(last, now);
         return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
     }
+
+    // Under _gate. A hold, a session not settled (SL's ending rows among them), or a file event within ActiveAfterEvent.
+    bool Active(long now) => _held is not null || _entries.Values.Any(e => !Settled(e)) ||
+        (_lastActivity is { } activity && _time.GetElapsedTime(activity, now) < ActiveAfterEvent);
 
     // Under _gate. A session nothing changes without a file event or its process's exit, both of
     // which wake the loop: one working (Not responding comes from the clock) or with background
@@ -541,8 +548,12 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         {
             var now = _time.GetTimestamp();
             if (woke) { _lastActivity = now; }
-            var due = _discoverRequested || DiscoveryDelay(now) == TimeSpan.Zero;
+            var requested = _discoverRequested;
+            var due = requested || DiscoveryDelay(now) == TimeSpan.Zero;
             _discoverRequested = false;
+            // #7705: a settled pass nothing asked for doubles the next settled wait, up to SettledCap; any wake starts it again.
+            if (woke || requested) { _settledWait = IdleRecovery; }
+            else if (due && !Active(now)) { _settledWait = _settledWait * 2 < SettledCap ? _settledWait * 2 : SettledCap; }
             if (due) { _lastDiscovery = now; }
             return due;
         }
