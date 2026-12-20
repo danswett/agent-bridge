@@ -385,9 +385,13 @@ public partial class App : Application
         tick.Tick += UiCallbacks.TimerTicks((_, _) =>
         {
             tick.Stop();
-            main.Tick();
-            window.TryShowRecovery();
-            Arm();
+            // Re-armed whatever the tick throws: the guard swallows it, and a stopped timer would stay stopped.
+            try
+            {
+                main.Tick();
+                window.TryShowRecovery();
+            }
+            finally { Arm(); }
         });
         main.DueChanged += Arm;
         // Back from sleep the timer's wait has not counted the time away: what fell due meanwhile goes now.
