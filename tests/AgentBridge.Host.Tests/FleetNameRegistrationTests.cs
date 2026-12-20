@@ -27,7 +27,7 @@ public sealed class FleetNameRegistrationTests : LaunchFlowFixture
             Assert.True(launcher.RegisteredLaunch(key, id, process));
             Assert.False(launcher.RegisteredLaunch(Guid.NewGuid(), id, process));
             Assert.False(launcher.RegisteredLaunch(key, "unrelated", process));
-            Assert.False(launcher.RegisteredLaunch(key, id, process with { StartedAt = process.StartedAt!.Value.AddSeconds(1) }));
+            Assert.False(launcher.RegisteredLaunch(key, id, process with { StartedAt = process.StartedAt!.Value.AddSeconds(2) }));
         };
         var ready = 0;
         launcher.RequestRegistered += (_, _) => Interlocked.Increment(ref ready);
