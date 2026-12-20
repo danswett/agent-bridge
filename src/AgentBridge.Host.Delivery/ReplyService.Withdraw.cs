@@ -63,7 +63,9 @@ public sealed partial class ReplyService
             ConsoleScreen screen;
             try { screen = await injector.ReadScreenAsync(t.Pid); }
             catch (Exception e) { log($"could not read the screen to take back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
-            if (screen.Rows is not { } rows || Find(t.Agent, rows, rows.Count, t.Owned, screen.Cursor) is not { } box) { return "composer-unverified"; }
+            // #9003: Claude's box is proven against what the sends provably wrote, so a dialog phrase inside it is its own words.
+            var reserved = t.Agent == AgentKind.Claude ? t.Owned[..Math.Clamp(t.Typed, 0, t.Owned.Length)] : t.Owned;
+            if (screen.Rows is not { } rows || Find(t.Agent, rows, rows.Count, reserved, screen.Cursor) is not { } box) { return "composer-unverified"; }
             if (box.Empty) { return !t.Pressed || t.Lost ? EmptiedUnpressed : t.Unchanged() ? null : TranscriptAdvanced; }
             // #8527: once the box held someone else's words it is never pressed on again, whatever it shows later.
             if (t.Lost) { return ForeignDraft; }
