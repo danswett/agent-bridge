@@ -147,11 +147,14 @@ public sealed class DelegateEvent : Observable
         }
         if (more > 0) { parts.AddRange([new("and"), new($"{more} more", more: more, label: $"Show {more} more ({tip})")]); }
         if (after.Length > 0) { parts.Add(new(after)); }
+        // A piece that stays is moved to its place, not replaced, so a name that shifts keeps its focus.
         for (var i = 0; i < parts.Count; i++)
         {
-            if (i >= Parts.Count) { Parts.Add(parts[i]); }
-            else if (!Parts[i].Same(parts[i])) { Parts[i] = parts[i]; }
-            else { Parts[i].Label = parts[i].Label; }
+            var j = i;
+            while (j < Parts.Count && !Parts[j].Same(parts[i])) { j++; }
+            if (j == Parts.Count) { Parts.Insert(i, parts[i]); continue; }
+            if (j != i) { Parts.Move(j, i); }
+            Parts[i].Label = parts[i].Label;
         }
         while (Parts.Count > parts.Count) { Parts.RemoveAt(Parts.Count - 1); }
         var text = string.Concat(parts.Select((p, i) => i == 0 || p.Glued ? p.Text : $" {p.Text}"));
@@ -629,8 +632,9 @@ public sealed class DelegatesViewModel : Observable
             var (age, tip) = ($"· {Words.Duration(at, now)}", $"Started {Clock(at)}");
             // Keyed by the batch, not by who is left in it, so it stays in place as they leave. One
             // that became shared as another started was its first delegate's own line: that is kept.
-            if (waiting.Count == 1) { Event(batch.Count > 1 ? $"b|{batch[0].Id}" : $"d|{waiting[0].Id}", null, null, DelegateLabel.SaysDelegate(NameOf(waiting[0])) ? "Started" : "Started delegate", waiting, age, tip, at); }
-            else { Event($"b|{batch[0].Id}", ReferenceEquals(waiting[0], batch[0]) ? $"d|{batch[0].Id}" : null, null, waiting.Count == 2 ? "Started" : $"Started {waiting.Count} delegates:", waiting, age, tip, at); }
+            var was = ReferenceEquals(waiting[0], batch[0]) ? $"d|{batch[0].Id}" : null;
+            if (waiting.Count == 1) { Event(batch.Count > 1 ? $"b|{batch[0].Id}" : $"d|{waiting[0].Id}", batch.Count > 1 ? was : null, null, DelegateLabel.SaysDelegate(NameOf(waiting[0])) ? "Started" : "Started delegate", waiting, age, tip, at); }
+            else { Event($"b|{batch[0].Id}", was, null, waiting.Count == 2 ? "Started" : $"Started {waiting.Count} delegates:", waiting, age, tip, at); }
         }
         // One that reported back with no start time the host knows: its report alone.
         foreach (var a in mine.Where(a => a.StartedAt is null))
