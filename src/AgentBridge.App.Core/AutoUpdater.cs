@@ -142,6 +142,9 @@ public sealed class AutoUpdater
     // in the log (#800). Set to Restart to update nothing is forced then; set to Install between
     // turns it is only a reminder for a held update, never an install deadline (#6500).
     public static readonly TimeSpan WaitAtMost = TimeSpan.FromHours(6);
+    // A host refusing every try's stop for a delivery or typing this long is "Needs you" without waiting out WaitAtMost:
+    // a session's unsent text or a stuck delivery can hold it forever (#9035).
+    public static readonly TimeSpan DeliveryHoldAtMost = TimeSpan.FromMinutes(30);
     // The owner is told again this often while it lasts; and an update made, or a press answered,
     // this recently is left for the devices to see, never replaced by a rate-limit hold's failure.
     public static readonly TimeSpan NeedsYouAgainAfter = TimeSpan.FromDays(1);
@@ -236,6 +239,11 @@ public sealed class AutoUpdater
     int rateLimited;
     string? lastProbe;
     string? deliveryHoldLoggedFor;
+    // #9035: the run of installs each held by a delivery or typing, for its bound.
+    string? deliveryHeldFor;
+    DateTimeOffset deliveryHeldSince;
+    int deliveryHeldCount;
+    bool deliveryHeldLast, deliveryHeldStreak;
     // Held by a tick, and by Restart to update from before it reads the release downloaded until
     // it has installed it or given up: neither changes what the other is working with.
     readonly SemaphoreSlim work = new(1, 1);
@@ -613,6 +621,12 @@ public sealed class AutoUpdater
     string? NeedsYouWhy(DateTimeOffset now)
     {
         if (statusReadRetryAt is not null) { return null; }
+        // #9035: every try's stop refused for a delivery or typing, past its own bound.
+        if (updater.InstalledVersion is not null && Held is not null && foundAt is not null && deliveryHeldLast
+            && deliveryHeldFor == Held && now - deliveryHeldSince >= DeliveryHoldAtMost)
+        {
+            return $"{DeliveryHold}{deliveryHoldDetail} on all {deliveryHeldCount} tries since {deliveryHeldSince.ToLocalTime():t}";
+        }
         if (updater.InstalledVersion is null || Held is null || foundAt is null || now - WaitFrom(now) < WaitAtMost) { return null; }
         if (lastWhyNot is { } why) { return Chosen(why) ? null : why; }
         if (Ready is not null)
@@ -2348,6 +2362,8 @@ public sealed class AutoUpdater
             installing = true;
             Changed();
             log($"auto-update: installing {to}, as {because}");
+            deliveryHeldStreak = deliveryHeldLast;
+            deliveryHeldLast = false;
             // CLI clients (a send, an inbox read) get a moment to finish before the package is ended under them.
             if (ClientsEnded is { } clients) { await clients(ClientsWait); }
             var abandonProbes = manager.InstallationOwnsProbes();
@@ -2453,6 +2469,7 @@ public sealed class AutoUpdater
             var p = prefs();
             var previous = p.UpdateDeliveryRetry;
             var attempts = previous?.Release == to && previous.Source == sourceKey ? Math.Clamp(previous.Attempts, 0, 3) + 1 : 1;
+            var retryAt = time.GetUtcNow().AddMinutes(Math.Min(1 << (attempts - 1), 5));
             save(p with
             {
                 UpdatedFrom = null,
@@ -2460,14 +2477,27 @@ public sealed class AutoUpdater
                 UpdateRequest = null,
                 UpdateWindowOpen = false,
                 UpdateHandedOver = false,
-                UpdateDeliveryRetry = new(to, sourceKey, attempts, time.GetUtcNow().AddMinutes(Math.Min(1 << (attempts - 1), 5))),
+                UpdateDeliveryRetry = new(to, sourceKey, attempts, retryAt),
             });
             installing = false;
             lastProbe = DeliveryHold;
+            if (!deliveryHeldStreak || deliveryHeldFor != to)
+            {
+                deliveryHeldFor = to;
+                deliveryHeldSince = time.GetUtcNow();
+                deliveryHeldCount = 0;
+            }
+            deliveryHeldCount++;
+            deliveryHeldLast = true;
+            // #9035: each later hold is logged too, so a stall that never reaches Update.exe is visible.
             if (deliveryHoldLoggedFor != to)
             {
                 log($"auto-update: waiting to install {to}: {hold}");
                 deliveryHoldLoggedFor = to;
+            }
+            else
+            {
+                log($"auto-update: still waiting to install {to} (held {deliveryHeldCount} times since {deliveryHeldSince.ToLocalTime():t}): {hold}; retrying at {retryAt.ToLocalTime():t}");
             }
             HoldOver(); Changed(); return local ? DeliveryHold : NotNow;
         }
