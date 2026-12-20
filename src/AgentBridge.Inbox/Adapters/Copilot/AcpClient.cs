@@ -51,8 +51,8 @@ public sealed class AcpClient(IAcpLines lines)
                 else if (hasId && id.ValueKind == JsonValueKind.Number && pending.TryRemove(id.GetInt64(), out var call))
                 {
                     // Removed from pending, so any decoding failure must fault the call rather than strand it.
-                    try { _ = m.TryGetProperty("error", out var e) ? call.TrySetException(new AcpException(e.GetProperty("code").GetInt32(), e.GetProperty("message").GetString() ?? ""))
-                        : call.TrySetResult(m.GetProperty("result").Clone()); }
+                    try { _ = m.TryGetProperty("error", out var e) == m.TryGetProperty("result", out var r) ? throw new FormatException() : e.ValueKind != JsonValueKind.Undefined ? call.TrySetException(new AcpException(e.GetProperty("code").GetInt32(), e.GetProperty("message").GetString() ?? ""))
+                        : call.TrySetResult(r.Clone()); }
                     catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException) { call.TrySetException(new AcpException(-32603, MalformedResponse)); }
                 }
             }
