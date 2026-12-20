@@ -102,9 +102,11 @@ internal sealed class MailboxReader
         var entries = journal.Mailbox(bound.Id);
         // A changed binding's message no page holds, whose incarnation is known and not newer than the reader's, is dropped once
         // and never shown to the new one: account-changed, else target-ended. An unknown pid or start stays held; nothing to drop writes nothing.
+        // The same pid and account on a start mismatch alone (any size, #8927) is held, never dropped: held mail is durable, a drop is permanent.
         var flight = InFlight(bound.Id);
         var moved = entries.Where(e => e.State == "mailboxed" && !e.Parts && !Owns(bound, e.Accepted.Mailbox!) && !flight.Contains(e.Id) &&
-                !store.Held(bound.Id, e.Id) && e.Accepted.Mailbox!.Pid is not null && e.Accepted.Mailbox.StartedAt <= bound.Process.StartedAt?.UtcTicks)
+                !store.Held(bound.Id, e.Id) && e.Accepted.Mailbox!.Pid is not null && e.Accepted.Mailbox.StartedAt <= bound.Process.StartedAt?.UtcTicks &&
+                !(e.Accepted.Mailbox.Pid == bound.Process.Id && e.Accepted.Mailbox.Account == bound.Account))
             .Select(e => (Entry: e, Reason: e.Accepted.Mailbox!.Account != bound.Account ? "account-changed" : "target-ended")).ToArray();
         if (moved.Length > 0)
         {
