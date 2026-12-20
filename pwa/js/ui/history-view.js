@@ -5,7 +5,7 @@ import { designIcon, drivenBadge, glyph } from './glyph.js';
 import { setFacts } from './meta.js';
 import { disclosureName, envelopeMachineName, historyPromptOrigin } from '../prompt-origin.js';
 import { renderMarkdown } from '../markdown.js';
-import { timeButton, timeRow, timeTicker } from './message-time-view.js';
+import { setTime, timeButton, timeRow, timeTicker } from './message-time-view.js';
 import { sentMessage } from './sent-message.js';
 import { renderResolved } from './question-view.js';
 import { closedQuestionIds } from '../history.js';
@@ -164,10 +164,30 @@ export function currentReplies(snapshot, session) {
 export const currentReply = (snapshot, session) => currentReplies(snapshot, session).map((r) => r.text).join('\n\n');
 
 // The live replies, each earlier one ended by its time and a rule (#4581): a turn the agent went on
-// with after a notice, which is no prompt, would otherwise read as one reply.
-export function repliesView(replies) {
-  return replies.flatMap((r, i) => [
-    ...(i ? [h('div', { class: 'reply-break msg-time-row' }, timeButton(replies[i - 1].at))] : []), renderMarkdown(r.text)]);
+// with after a notice, which is no prompt, would otherwise read as one reply. Drawn into parent in
+// place: a reply whose words are unchanged keeps its nodes, and a rule keeps its time button, so a
+// time the person focused while a later reply streams stays focused with its popover open.
+const drawnReplies = new WeakMap();
+export function drawReplies(parent, replies) {
+  const was = drawnReplies.get(parent) ?? [];
+  const now = replies.map((r, i) => {
+    const held = was[i];
+    const nodes = held?.text === r.text ? held.nodes : [...renderMarkdown(r.text).childNodes];
+    let rule = null;
+    if (i) {
+      rule = held?.rule ?? h('div', { class: 'reply-break msg-time-row' });
+      setTime(rule, replies[i - 1].at);
+    }
+    return { text: r.text, nodes, rule };
+  });
+  drawnReplies.set(parent, now);
+  const nodes = now.flatMap((r) => (r.rule ? [r.rule, ...r.nodes] : r.nodes));
+  const wanted = new Set(nodes);
+  for (const n of [...parent.childNodes]) { if (!wanted.has(n)) { n.remove(); } }
+  let at = parent.firstChild;
+  for (const n of nodes) {
+    if (n === at) { at = at.nextSibling; } else { parent.insertBefore(n, at); }
+  }
 }
 
 // The key PacedReplies holds a reply under: its turn and its part's id, or its place when it has none. Encoded

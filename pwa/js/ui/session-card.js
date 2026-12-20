@@ -54,7 +54,7 @@ import { UNSUPPORTED_SESSIONS } from '../brand.js';
 import { PromptMemory, disclosureName, promptOrigin } from '../prompt-origin.js';
 import { holdKey } from './hold.js';
 import { CONNECTION_CHANGED } from '../channels.js';
-import { HistoryView, currentReplies, liveMessageTimes, repliesView } from './history-view.js';
+import { HistoryView, currentReplies, drawReplies, liveMessageTimes } from './history-view.js';
 import { holdTimeFocus, setTime, timeRow, timeTicker } from './message-time-view.js';
 import { sentMessage, setSentMessage } from './sent-message.js';
 import { HISTORY, closedQuestionIds } from '../history.js';
@@ -1781,7 +1781,7 @@ export class SessionCard {
   #replies = { key: null, value: null };
   #response = new Coalesced((response) => {
     if (!this.#selected || !this.#changed('response', response)) { return; }
-    this.els.response.replaceChildren(...repliesView(response));
+    drawReplies(this.els.response, response);
     this.#messageTimes.refresh();
     // A paced draw can land after a question was revealed, and its taller reply push it back out of sight.
     this.#keepRevealed();

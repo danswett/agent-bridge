@@ -260,6 +260,38 @@ test('replies in the latest turn are kept apart by a rule with the time each was
   expect(await breaks.evaluate((n) => getComputedStyle(n).borderBottomStyle)).toBe('solid');
 });
 
+// #4581 review: a streaming reply redraws the live replies, and an earlier reply's time the person
+// has focused (its exact time showing) stays that same button, still focused, with its popover open.
+test('a focused earlier reply time keeps its focus and popover while a later reply streams', async ({ page }) => {
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const id = 'streaming-replies';
+  const stored = ['The watcher is running again.', 'Here is where things stand.'];
+  await page.evaluate(({ id, stored }) => {
+    const d = window.agentBridgeDemo;
+    const parts = stored.map((text, i) => ({ id: `r${i}`, kind: 'response', text, at: `2026-12-05T20:0${i * 5}:00Z` }));
+    d.host.historyTurns.set(id, [{ id: 't1', kind: 'person', at: '2026-12-05T19:59:00Z', prompt: { from: 'person', text: 'Watch it.' }, parts }]);
+    d.upsert({ id, agent: 'copilot', title: 'Streaming replies', status: 'running', updatedAt: parts[1].at,
+      activity: { turn: 't1', kind: 'person', responseTurn: 't1', responseId: 'r1', userMessage: 'Watch it.', response: stored[1], turnCount: 1 } });
+  }, { id, stored });
+  const v = await open(page, id);
+  const first = v.locator('.response .reply-break').first().locator('.msg-time');
+  await expect(v.locator('.response .reply-break')).toHaveCount(1);
+  await first.click();
+  await expect(first).toBeFocused();
+  await expect(page.locator('.msg-time-pop')).toBeVisible();
+  await first.evaluate((b) => { window.heldTime = b; });
+  for (const response of ['Still', 'Still streaming', 'Still streaming, nearly done.']) {
+    await page.evaluate(({ id, response }) => window.agentBridgeDemo.upsert({ id, agent: 'copilot', title: 'Streaming replies', status: 'running',
+      updatedAt: '2026-12-05T20:06:00Z', activity: { turn: 't1', kind: 'person', responseTurn: 't1', responseId: 'r2', userMessage: 'Watch it.', response, turnCount: 1 } }), { id, response });
+    await page.waitForTimeout(250);
+  }
+  await expect(v.locator('.response .reply-break')).toHaveCount(2);
+  await expect(v.locator('.response')).toContainText('Still streaming, nearly done.');
+  expect(await page.evaluate(() => window.heldTime.isConnected && document.activeElement === window.heldTime)).toBe(true);
+  await expect(page.locator('.msg-time-pop')).toBeVisible();
+});
+
 // #8869: the latest turn holds a question, so the history draws its streaming reply. Each update
 // is drawn through the card's pacing (#2736), and a draw still waiting is dropped with the view.
 test('the latest question turn\'s streaming reply is paced, and dropped with the view', async ({ page }) => {
