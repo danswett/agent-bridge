@@ -5,7 +5,7 @@ using Xunit;
 public sealed partial class MailboxDeliveryTests
 {
     [Theory, InlineData(false, false), InlineData(true, false), InlineData(true, true)]
-    public void A_mailbox_read_racing_dispatch_cannot_clear_revocation_of_direct_or_migrated_typed_work(bool migrate, bool restore)
+    public void TypedDelivery_A_mailbox_read_racing_dispatch_cannot_clear_revocation_of_direct_or_migrated_typed_work(bool migrate, bool restore)
     {
         mode = migrate ? MessageDeliverySettings.Off : MessageDeliverySettings.All;
         var rig = Open(); var (id, revoked, stalled) = (Guid.NewGuid(), false, -1);

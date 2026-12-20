@@ -7,7 +7,7 @@ namespace AgentBridge.Host.Tests;
 public sealed partial class AuditStorageBoundTests
 {
     [WindowsFact("priority run keys use DPAPI")]
-    public void Protected_priority_bytes_at_the_cap_refuse_normal_delivery_without_discarding_evidence()
+    public void TypedDelivery_Protected_priority_bytes_at_the_cap_refuse_normal_delivery_without_discarding_evidence()
     {
         var priority = Directory.CreateDirectory(Path.Combine(root, "priority")).FullName;
         var evidence = Path.Combine(priority, "unknown-evidence");

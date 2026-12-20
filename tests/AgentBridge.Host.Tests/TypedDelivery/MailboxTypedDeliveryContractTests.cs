@@ -9,7 +9,7 @@ using Xunit;
 public sealed partial class MailboxActivationTests
 {
     [Fact]
-    public async Task An_unproven_readers_agent_mail_is_held_never_typed_and_owner_words_are_typed_at_once()
+    public async Task TypedDelivery_An_unproven_readers_agent_mail_is_held_never_typed_and_owner_words_are_typed_at_once()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var (lane, pump) = Open(reader: false); using var owned = lane; await using var pumping = pump;
@@ -31,7 +31,7 @@ public sealed partial class MailboxActivationTests
     }
 
     [Theory, InlineData(false, false), InlineData(false, true), InlineData(true, false), InlineData(true, true)]
-    public async Task Journal_doubt_takes_precedence_over_a_missing_mailbox_or_an_older_doorbell_blocker(bool damaged, bool mailbox)
+    public async Task TypedDelivery_Journal_doubt_takes_precedence_over_a_missing_mailbox_or_an_older_doorbell_blocker(bool damaged, bool mailbox)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var records = new List<DeliveryJournalRecord>();
@@ -58,7 +58,7 @@ public sealed partial class MailboxActivationTests
     [Theory]
     [InlineData("transcript-unknown"), InlineData("composer-unknown"), InlineData("composer-not-empty")]
     [InlineData("idle-unknown"), InlineData("not-idle"), InlineData("binding-unknown"), InlineData("clear-window")]
-    public async Task A_parked_doorbell_names_its_exact_blocker_without_releasing_typed_work(string expected)
+    public async Task TypedDelivery_A_parked_doorbell_names_its_exact_blocker_without_releasing_typed_work(string expected)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
@@ -89,7 +89,7 @@ public sealed partial class MailboxActivationTests
     // Chief S54 (an idle lead 38 minutes behind "doorbell parked"): an unreadable box or a lost binding holds a ring no longer than the
     // park bound. The pump wakes itself at the bound with no other event, and the ring retires keyless.
     [Theory, InlineData("composer-unknown"), InlineData("binding-unknown")]
-    public async Task A_doorbell_parked_on_an_unknown_box_or_binding_retires_at_the_park_bound_on_the_pumps_own_wake(string blocker)
+    public async Task TypedDelivery_A_doorbell_parked_on_an_unknown_box_or_binding_retires_at_the_park_bound_on_the_pumps_own_wake(string blocker)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
@@ -116,7 +116,7 @@ public sealed partial class MailboxActivationTests
         Assert.Equal((blocker == "binding-unknown" ? 1 : 0, 2), (typed.Sent.Count, console.Sent.Count));
     }
     [Fact]
-    public async Task A_doorbell_blocker_refreshes_without_restarting_its_park_or_replaying_keys()
+    public async Task TypedDelivery_A_doorbell_blocker_refreshes_without_restarting_its_park_or_replaying_keys()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
@@ -146,7 +146,7 @@ public sealed partial class MailboxActivationTests
     }
 
     [Theory, InlineData("no-message"), InlineData("replaced")]
-    public async Task Typed_delivery_behind_a_doorbell_holds_on_unknown_evidence_and_goes_once_the_ring_retires(string then)
+    public async Task TypedDelivery_Typed_delivery_behind_a_doorbell_holds_on_unknown_evidence_and_goes_once_the_ring_retires(string then)
     {
         if (!OperatingSystem.IsWindows()) { return; } // the queue store keeps items under DPAPI
         var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;

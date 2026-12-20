@@ -24,7 +24,7 @@ public sealed partial class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task Files_go_to_an_inbox_owned_session_by_reference_under_the_senders_principal()
+    public async Task TypedDelivery_Files_go_to_an_inbox_owned_session_by_reference_under_the_senders_principal()
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f);
@@ -43,7 +43,7 @@ public sealed partial class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task Files_whose_metadata_the_envelope_did_not_sign_are_refused()
+    public async Task TypedDelivery_Files_whose_metadata_the_envelope_did_not_sign_are_refused()
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f);
@@ -56,7 +56,7 @@ public sealed partial class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task A_typed_session_refuses_files_before_anything_is_typed()
+    public async Task TypedDelivery_A_typed_session_refuses_files_before_anything_is_typed()
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         var routed = new List<(ReplyRequest Mail, string? Peer)>();

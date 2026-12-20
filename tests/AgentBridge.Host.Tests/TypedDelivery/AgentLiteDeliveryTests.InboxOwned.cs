@@ -43,7 +43,7 @@ public sealed partial class AgentLiteDeliveryTests
     [InlineData(AnswerOutcome.Stale, false)]
     [InlineData(AnswerOutcome.Busy, false)]
     [InlineData(AnswerOutcome.Refused, false)]
-    public async Task Inbox_mail_in_custody_is_expected_as_the_agents_prompt_by_its_framed_words(AnswerOutcome inboxSays, bool expected)
+    public async Task TypedDelivery_Inbox_mail_in_custody_is_expected_as_the_agents_prompt_by_its_framed_words(AnswerOutcome inboxSays, bool expected)
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f);
@@ -65,7 +65,7 @@ public sealed partial class AgentLiteDeliveryTests
     // gpt self-review: the inbox wakes the keeper before it answers, so the keeper can deliver (and the driver see the prompt) before the
     // inbox call returns. The expectation is in place before custody, so that prompt is still the agent's.
     [Fact]
-    public async Task Inbox_mail_the_keeper_delivers_before_the_inbox_answers_is_still_the_agents_prompt()
+    public async Task TypedDelivery_Inbox_mail_the_keeper_delivers_before_the_inbox_answers_is_still_the_agents_prompt()
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f);
@@ -86,7 +86,7 @@ public sealed partial class AgentLiteDeliveryTests
 
     // A retry of mail already in custody that the inbox now answers busy (its store briefly unavailable) leaves the first's expectation.
     [Fact]
-    public async Task A_busy_retry_of_mail_in_custody_leaves_it_expected()
+    public async Task TypedDelivery_A_busy_retry_of_mail_in_custody_leaves_it_expected()
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         using var lane = Composition(f);
@@ -119,7 +119,7 @@ public sealed partial class AgentLiteDeliveryTests
     [InlineData(AnswerOutcome.Busy, LiteKind.Pending)]
     [InlineData(AnswerOutcome.Unconfirmed, LiteKind.Unconfirmed)]
     [InlineData(AnswerOutcome.Refused, LiteKind.Refused)]
-    public async Task Mail_to_an_inbox_owned_session_is_one_inbox_append_and_never_typed_or_read(AnswerOutcome inboxSays, LiteKind senderHears)
+    public async Task TypedDelivery_Mail_to_an_inbox_owned_session_is_one_inbox_append_and_never_typed_or_read(AnswerOutcome inboxSays, LiteKind senderHears)
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         var reads = 0; f.OnReadScreen = () => reads++;
@@ -151,7 +151,7 @@ public sealed partial class AgentLiteDeliveryTests
     [InlineData("node-id")]
     [InlineData("not-listed")]
     [InlineData("lane-broken")]
-    public async Task Ownership_decides_whatever_the_address_discovery_or_typed_lane(string how)
+    public async Task TypedDelivery_Ownership_decides_whatever_the_address_discovery_or_typed_lane(string how)
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         var reads = 0; f.OnReadScreen = () => reads++;
@@ -179,7 +179,7 @@ public sealed partial class AgentLiteDeliveryTests
     [InlineData("account", LiteReceiver.NotSameAccount)]
     [InlineData("fence", LiteCodes.NotReplyTarget)]
     [InlineData("ownership", LiteCodes.NotReplyTarget)]
-    public async Task Inbox_mail_whose_authority_lapses_while_permission_is_decided_is_refused(string lapse, string code)
+    public async Task TypedDelivery_Inbox_mail_whose_authority_lapses_while_permission_is_decided_is_refused(string lapse, string code)
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         var reads = 0; f.OnReadScreen = () => reads++;
@@ -206,7 +206,7 @@ public sealed partial class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task A_session_that_becomes_inbox_owned_after_the_first_decision_is_never_typed()
+    public async Task TypedDelivery_A_session_that_becomes_inbox_owned_after_the_first_decision_is_never_typed()
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         var reads = 0; f.OnReadScreen = () => reads++;
@@ -224,7 +224,7 @@ public sealed partial class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task Ownership_that_moves_to_the_inbox_while_the_typing_slot_is_awaited_stops_the_keys()
+    public async Task TypedDelivery_Ownership_that_moves_to_the_inbox_while_the_typing_slot_is_awaited_stops_the_keys()
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         var owners = new InboxOwned("someone-else");
@@ -240,7 +240,7 @@ public sealed partial class AgentLiteDeliveryTests
     }
 
     [Fact]
-    public async Task A_session_the_gate_does_not_name_keeps_the_typed_path()
+    public async Task TypedDelivery_A_session_the_gate_does_not_name_keeps_the_typed_path()
     {
         var f = new Fixture(); f.Launch(LaunchProtocol.Ask);
         var routed = new List<(ReplyRequest Mail, string? Peer)>();

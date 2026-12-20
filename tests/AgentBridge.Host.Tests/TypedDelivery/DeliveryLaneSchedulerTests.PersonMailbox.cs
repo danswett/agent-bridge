@@ -6,7 +6,7 @@ public sealed partial class MailboxActivationTests
 {
     [Theory]
     [InlineData("mailbox"), InlineData("unproven"), InlineData("off"), InlineData("unwired"), InlineData("refused")]
-    public async Task Mailing_runs_once_before_filing_and_never_for_a_typed_route_or_refusal(string route)
+    public async Task TypedDelivery_Mailing_runs_once_before_filing_and_never_for_a_typed_route_or_refusal(string route)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         mode = route == "off" ? MessageDeliverySettings.Off : MessageDeliverySettings.All;

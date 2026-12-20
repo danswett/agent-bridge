@@ -9,7 +9,7 @@ public sealed partial class MailboxDeliveryTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task An_owner_reply_too_large_to_verify_is_filed_for_a_proven_reader_and_refused_once_without_one(bool proven)
+    public async Task TypedDelivery_An_owner_reply_too_large_to_verify_is_filed_for_a_proven_reader_and_refused_once_without_one(bool proven)
     {
         // The payload store protects each owner reply with DPAPI.
         if (!OperatingSystem.IsWindows()) { return; }

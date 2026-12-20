@@ -8,7 +8,7 @@ public sealed partial class MailboxDeliveryTests
     // delivery after it deferred on a box that was not empty. Its own words are cleared, with no Enter. Owner HOLD (Dec 13): the held
     // mail is never typed; the cleared probe is tried again at the next Reprobe. A clear that never reads empty is retried at most twice.
     [Fact]
-    public async Task A_probe_cut_short_is_cleared_and_the_held_mail_stays_held_until_the_next_probe()
+    public async Task TypedDelivery_A_probe_cut_short_is_cleared_and_the_held_mail_stays_held_until_the_next_probe()
     {
         doors.Close(target); bound = _ => target;
         var rig = Open();
@@ -28,7 +28,7 @@ public sealed partial class MailboxDeliveryTests
     }
 
     [Theory, InlineData(true), InlineData(null)]
-    public async Task A_probe_still_in_an_idle_box_after_its_window_is_cleared_at_most_twice(bool? clears)
+    public async Task TypedDelivery_A_probe_still_in_an_idle_box_after_its_window_is_cleared_at_most_twice(bool? clears)
     {
         doors.Close(target); bound = _ => target;
         var rig = Open();
@@ -51,7 +51,7 @@ public sealed partial class MailboxDeliveryTests
     // the lane (a pass while HasPending, else the clock jumps to WakeAt), a probe left in an idle box is cleared after its window, and the
     // next Reprobe probes fresh instead of an owed fresh probe shadowing the recovery forever.
     [Fact]
-    public async Task A_probe_left_in_an_idle_box_is_recovered_at_its_window_under_the_pump_not_shadowed_by_the_next_probe()
+    public async Task TypedDelivery_A_probe_left_in_an_idle_box_is_recovered_at_its_window_under_the_pump_not_shadowed_by_the_next_probe()
     {
         doors.Close(target); bound = _ => target;
         var rig = Open();
@@ -79,7 +79,7 @@ public sealed partial class MailboxDeliveryTests
     }
 
     [Fact]
-    public async Task A_probe_cut_short_whose_words_the_person_cleared_is_probed_fresh_and_never_strands_the_lane()
+    public async Task TypedDelivery_A_probe_cut_short_whose_words_the_person_cleared_is_probed_fresh_and_never_strands_the_lane()
     {
         doors.Close(target); bound = _ => target;
         var rig = Open();

@@ -53,11 +53,10 @@ public class CompletenessTests
     public void A_filter_that_drops_the_typed_delivery_guard_fails_check(string text, bool fails) =>
         Assert.Equal(fails, Completeness.ContractFilters([("quality/run.ps1", text)]).Any(p => p.Kind == "contract-guard"));
 
-    // The typed-delivery ring runs FullyQualifiedName~TypedDelivery over tests/AgentBridge.Host.Tests/TypedDelivery/**, and only
-    // TypedDeliveryContract[Guard]Tests are never retried or skipped (#4791): a case there in another class slips both (#9007).
-    // These classes ran there before the guard; the list only shrinks.
-    static readonly string[] OutsideTypedDeliveryFilter = ["AgentLiteDeliveryTests", "AuditStorageBoundTests", "DeliveryLaneSchedulerTests",
-        "MailboxActivationTests", "MailboxDeliveryTests", "PersonReplyMailboxTests"];
+    // The typed-delivery ring runs FullyQualifiedName~TypedDelivery over tests/AgentBridge.Host.Tests/TypedDelivery/**; each case
+    // the filter selects is never retried or skipped (#4791, #9008), so a case there whose name misses it slips all three (#9007).
+    // A root class's case there carries a TypedDelivery_ method name. These classes ran there before the guard; the list only shrinks.
+    static readonly string[] OutsideTypedDeliveryFilter = ["DeliveryLaneSchedulerTests"];
 
     [Fact]
     public void Every_typed_delivery_test_is_in_the_ring_filter_and_every_contract_case_is_never_retried()
@@ -68,10 +67,9 @@ public class CompletenessTests
         var files = Directory.EnumerateFiles(folder, "*.cs", SearchOption.AllDirectories)
             .Select(f => (Path.GetRelativePath(root, f).Replace('\\', '/'), File.ReadAllText(f))).ToList();
         Assert.Empty(TypedDeliveryEscapes(files));
-        // Each listed class still runs there and still misses the filter: one moved out or renamed in comes off the list.
+        // Each listed class still has a case there that misses the filter: once all are moved out or renamed in, it comes off the list.
         var tests = files.SelectMany(f => TypedDeliveryTests(f.Item2)).ToList();
-        Assert.All(OutsideTypedDeliveryFilter, c => Assert.Contains(tests, t => t.Class == c));
-        Assert.All(OutsideTypedDeliveryFilter, c => Assert.DoesNotContain(tests, t => t.Class == c && (t.Space + c).Contains("TypedDelivery", StringComparison.Ordinal)));
+        Assert.All(OutsideTypedDeliveryFilter, c => Assert.Contains(tests, t => t.Class == c && !TypedDeliveryRing.Selects($"{t.Space}{c}.{t.Method}")));
 
         Assert.Single(TypedDeliveryEscapes([("New.cs", "public sealed class NewTests\n{\n    [Fact]\n    public void Delivers() { }\n}\n")]));
         Assert.Single(TypedDeliveryEscapes([("New.cs", "public sealed partial class DeliveryLaneSchedulerTests\n{\n    [Theory, InlineData(1)]\n    public async Task Contract_holds(int n) { }\n}\n")]));
@@ -96,7 +94,7 @@ public class CompletenessTests
         foreach (var (path, text) in files)
             foreach (var (space, type, method) in TypedDeliveryTests(text))
             {
-                if (!(space + type).Contains("TypedDelivery", StringComparison.Ordinal) && !OutsideTypedDeliveryFilter.Contains(type))
+                if (!TypedDeliveryRing.Selects($"{space}{type}.{method}") && !OutsideTypedDeliveryFilter.Contains(type))
                     yield return $"{path}: {type}.{method} is outside the ring's FullyQualifiedName~TypedDelivery filter";
                 else if (method.StartsWith("Contract", StringComparison.Ordinal) && type is not ("TypedDeliveryContractTests" or "TypedDeliveryContractGuardTests"))
                     yield return $"{path}: {type}.{method} is a contract case outside TypedDeliveryContractTests, so it may be retried or skipped (#4791)";
