@@ -972,6 +972,8 @@ pipe timeout instead of 15 seconds. Neither door retries, changes policy or lift
 A lost or invalid resume answer is `unconfirmed`/`unavailable` with the original request,
 as on the CLI. A wait blocks the sequential MCP stdio connection (including inbox reads)
 until it returns; choose a short deadline. Longer pipe deadlines remain valid.
+`cancel_turn` (any accepted session principal; #8972) takes `session_id` and an optional
+`request_id` (a fresh UUID when absent) and sends `turn.cancel`; the host's lead gate decides.
 
 
 Local only: a relay channel answers each of these with `unknown op`. All but `host.status`

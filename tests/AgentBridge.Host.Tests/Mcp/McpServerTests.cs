@@ -114,10 +114,10 @@ public sealed class McpServerTests
         var unattributed = await RunAsync(With(new Conn(null, "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
         Assert.Equal(["list_agent_sessions", "read_agent_session"], Names(unattributed[0]));
         var agent = await RunAsync(With(new Conn("agent:m/s", "sessions.read", "sessions.reply", "sessions.launch", "launch.options", "usage")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "read_machine_load", "list_fleet_roles", "end_agent_session", "resume_agent_session", "wait_for_launch"], Names(agent[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "read_agent_usage", "read_machine_load", "list_fleet_roles", "end_agent_session", "resume_agent_session", "wait_for_launch", "cancel_turn"], Names(agent[0]));
         // agent.send needs no capability, only the accepted principal: a real agent's hello offers sessions.read and usage alone.
         var readOnly = await RunAsync(With(new Conn("agent:m/s", "sessions.read")), List);
-        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_machine_load", "list_fleet_roles"], Names(readOnly[0]));
+        Assert.Equal(["list_agent_sessions", "read_agent_session", "send_to_agent_session", "read_machine_load", "list_fleet_roles", "cancel_turn"], Names(readOnly[0]));
     }
 
     // #6401 (F05): agents message through one path, send_to_agent_session (agent.send). The legacy reply tool typed straight into a
@@ -565,6 +565,29 @@ public sealed class McpServerTests
         Assert.Empty(conn.Ops);
     }
 
+    // #8972: cancel_turn is turn.cancel {request, session} unchanged; the host's lead gate is the only gate (LocalApi), so a non-lead's
+    // call is the host's refusal, word for word. A caller's request UUID is kept for a retry; with none the tool makes one.
+    [Fact]
+    public async Task Cancel_turn_sends_turn_cancel_and_a_non_lead_gets_the_host_refusal()
+    {
+        const string Target = "11111111-1111-4111-8111-111111111111", Key = "22222222-2222-4222-8222-222222222222";
+        var lead = new Conn("agent:m/s", "sessions.read") { Answer = _ => new JsonObject { ["outcome"] = "queued", ["code"] = "inbox:cancel-requested" } };
+        var replies = await RunAsync(With(lead), Call(1, "cancel_turn", "{\"session_id\":\"" + Target + "\",\"request_id\":\"" + Key + "\"}"),
+            Call(2, "cancel_turn", "{\"session_id\":\"" + Target + "\"}"), Call(3, "cancel_turn", "{\"session_id\":\"0123456789abcdef\"}"),
+            Call(4, "cancel_turn", "{\"session_id\":\"" + Target + "\",\"request_id\":\"k1\"}"), Call(5, "cancel_turn", "{\"session_id\":\"" + Target + "\",\"turn\":\"t\"}"));
+        Assert.Equal("queued", (string?)replies[0]["result"]!["structuredContent"]!["outcome"]);
+        Assert.Equal(["turn.cancel", "turn.cancel"], lead.Ops);
+        Assert.Equal(Key, (string?)lead.Data[0]!["request"]);
+        Assert.Equal([Target, Target], lead.Data.Select(d => (string?)d!["session"]));
+        Assert.True(Guid.TryParseExact((string?)lead.Data[1]!["request"], "D", out var made) && made != Guid.Empty);
+        Assert.All(replies.Skip(2), r => Assert.True((bool?)r["result"]!["isError"]));
+
+        var worker = new Conn("agent:m/w", "sessions.read") { Answer = _ => throw new McpToolException("refused: cancelling another session's turn is for the person or a lead", McpFailure.Refused) };
+        var refused = await RunAsync(With(worker), Call(1, "cancel_turn", "{\"session_id\":\"" + Target + "\"}"));
+        Assert.True((bool?)refused[0]["result"]!["isError"]);
+        Assert.Contains("for the person or a lead", (string?)refused[0]["result"]!["content"]![0]!["text"]);
+    }
+
     [Fact]
     public async Task A_host_that_fails_a_call_gives_an_error_result_with_its_words_and_the_server_goes_on()
     {
@@ -657,7 +680,7 @@ public sealed class McpServerTests
             return Names(JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!);
         }
         Assert.Empty(await Listed());
-        await using (Serve()) { Assert.Equal(["send_to_agent_session", "read_machine_load", "list_fleet_roles"], await Listed()); }
+        await using (Serve()) { Assert.Equal(["send_to_agent_session", "read_machine_load", "list_fleet_roles", "cancel_turn"], await Listed()); }
         await using (Serve())
         {
             for (var i = 0; i < 100 && tokens.Count < 2; i++) { await Task.Delay(50); await Listed(); }
