@@ -235,6 +235,8 @@ public sealed partial class SessionView
     // A landing split over view changes while a correction is queued: its drop so far and the remeasure that allowed it.
     double queuedRemeasure;
     double queuedDrop;
+    // The last queued correction ran or was never queued: its window, and the landing it allowed, ends with it.
+    void EndKeepDone() { if (--endKeepsQueued == 0) { (queuedRemeasure, queuedDrop) = (0, 0); } }
 
     // Layout and stationary view events must not consume the evidence for the next anchored move.
     void RememberStillExtent(ScrollViewer scroll)
@@ -259,7 +261,6 @@ public sealed partial class SessionView
     {
         // The notch's own view changes have begun: `scrolling` holds the view from here until its final one.
         wheelStarting = false;
-        if (endKeepsQueued == 0) { (queuedRemeasure, queuedDrop) = (0, 0); }
         RememberStillExtent(scroll);
         var (offset, extent) = (scroll.VerticalOffset, scroll.ScrollableHeight);
         // The view was at the end and the extent was remeasured, and the view lands one viewport short of the new end: the

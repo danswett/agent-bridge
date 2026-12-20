@@ -99,6 +99,7 @@ public sealed class ConversationResponseTests
                 readonly Rows HistoryRows = new();
                 (string Id, double Top)? reading;
                 void SetEndPin(bool value) => pinEnd = value;
+                void EndKeepDone() => endKeepsQueued--;
                 bool UpdateConversationLayout(FrameworkElement content) { content.UpdateLayout(); return true; }
                 bool HistoryAtEnd() => atEnd;
                 (string Id, double Top)? ReadingHistory() => reading;
