@@ -69,6 +69,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             """{"type":"object","required":["version","request","session"],"properties":{"version":{"type":"integer","const":1},"request":{"type":"string"},"session":{"type":"string"}},"additionalProperties":false}"""),
         ("wait_for_launch", "sessions.launch", false, "Wait over launch.watch for your own request until terminal or the absolute deadline (timestamp with offset). Returns the host's state/code unchanged, possibly pending. Does not launch, cancel or repeat anything; no polling or local launch ledger. Blocks this stdio connection, including inbox reads: choose a short deadline.",
             """{"type":"object","required":["request","deadline"],"properties":{"request":{"type":"string"},"deadline":{"type":"string","format":"date-time"}},"additionalProperties":false}"""),
+        ("cancel_turn", null, false, "Cancel the open turn of another session on this machine, as turn.cancel: for a lead session only (the host refuses anyone else, and your own turn). outcome stale \"no-open-turn\" means there was no fresh open turn to cancel. Local only. Resend the same request_id after a lost answer.",
+            """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Full session UUID from list_agent_sessions."},"request_id":{"type":"string","description":"Optional UUID of your own; resend the same one after a lost answer. Omitted: the tool makes one."}},"additionalProperties":false}"""),
     ];
 
     readonly McpTools.LaunchLedger ledger = new();
@@ -96,7 +98,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     static bool Allowed(IMcpConnection conn, (string Name, string? Needs, bool Unattributed, string Description, string Schema) tool) =>
         (tool.Needs is null || conn.Has(tool.Needs) || tool.Needs == LaunchProtocol.Launch && conn.Has("sessions.launch"))
         && (conn.Principal is not null || tool.Unattributed)
-        && (tool.Name is not ("read_inbox" or "list_fleet_sessions" or "find_fleet_session" or "resume_agent_session" or "wait_for_launch") || McpInbox.SessionOf(conn.Principal) is not null);
+        && (tool.Name is not ("read_inbox" or "list_fleet_sessions" or "find_fleet_session" or "resume_agent_session" or "wait_for_launch" or "cancel_turn") || McpInbox.SessionOf(conn.Principal) is not null);
 
     public async Task RunAsync(Stream input, Stream output, CancellationToken ct = default)
     {
@@ -268,6 +270,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                     : await McpTools.PipeAsync(conn, "fleet.find", a, ct),
                 "resume_agent_session" => await McpTools.ResumeAsync(conn, a, ct),
                 "wait_for_launch" => await McpTools.PipeAsync(conn, LaunchWatch.Op, a, ct),
+                "cancel_turn" => await McpTools.PipeAsync(conn, TurnCancelOp.Op, new JsonObject { ["request"] = (string?)a["request_id"] ?? Guid.NewGuid().ToString("D"), ["session"] = (string)a["session_id"]! }, ct),
                 _ => await McpTools.LaunchOptionsAsync(conn, ct),
             };
             return new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) }), ["structuredContent"] = value };
@@ -367,6 +370,10 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 { throw new McpToolException($"Unknown argument {unknown}."); }
                 Uuid("session_id", false); Uuid("request", true); Machine();
                 if (a.ContainsKey("force") && !(a["force"] is JsonValue fv && fv.TryGetValue<bool>(out _))) { throw new McpToolException("force must be a boolean."); }
+                break;
+            case "cancel_turn":
+                if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("session_id" or "request_id")) is { } stray) { throw new McpToolException($"Unknown argument {stray}."); }
+                Uuid("session_id", false); Uuid("request_id", true);
                 break;
             case "read_agent_usage" when a.Count > 0: throw new McpToolException("read_agent_usage takes no arguments.");
             case "read_machine_load":
