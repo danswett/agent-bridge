@@ -83,6 +83,43 @@ test('flush draws now, the waiting draw is dropped, and the next change is not h
   assert.deepEqual(drawn, [[0, 'a'], [0, 'b'], [10, 'd']], 'the draw dropped by the flush stays dropped');
 });
 
+test('a value from another turn is drawn at once, and the earlier turn\'s waiting draw is dropped', () => {
+  for (const at of ['timer', 'frame']) {
+    const c = clock();
+    const { pace, drawn } = paced(c);
+    pace.set('A1', 'turn-a');
+    c.advance(10);
+    pace.set('A2', 'turn-a');
+    if (at === 'frame') { c.advance(140); }
+    pace.set('B1', 'turn-b');
+    assert.deepEqual(drawn, [[0, 'A1'], [at === 'frame' ? 150 : 10, 'B1']], `B is drawn at once while A's ${at} waits`);
+    assert.deepEqual([c.timers.length, c.frames.length], [0, 0], `A's ${at} is cleared`);
+    c.advance(10);
+    pace.set('B2', 'turn-b');
+    c.advance(150);
+    c.paint();
+    assert.deepEqual(drawn.slice(2), [[at === 'frame' ? 310 : 170, 'B2']], 'the same turn is paced again');
+  }
+});
+
+test('a value from the same turn, or with no turn named, is still paced', () => {
+  const c = clock();
+  const { pace, drawn } = paced(c);
+  pace.set('a', 't');
+  c.advance(10);
+  pace.set('b', 't');
+  pace.set('c');
+  assert.deepEqual(drawn, [[0, 'a']]);
+});
+
+test('a session card paces its reply by the turn it shows', async () => {
+  const { readFileSync } = await import('node:fs');
+  const source = readFileSync(new URL('../../js/ui/session-card.js', import.meta.url), 'utf8');
+  const draw = source.match(/\n {2}#drawResponse\([\s\S]*?\r?\n {2}\}\r?\n/)?.[0] ?? '';
+  assert.match(draw, /this\.#response\.set\(response, turn\)/);
+  assert.match(source, /#drawResponse\(response, (?:false|true), responseTurn\(/);
+});
+
 test('cancel clears a waiting timer or frame, so a removed card is not drawn again', () => {
   for (const at of ['timer', 'frame']) {
     const c = clock();
