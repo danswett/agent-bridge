@@ -86,10 +86,12 @@ public static class SlotPrune
         var packages = Path.Combine(root, "packages");
         if (!Directory.Exists(packages)) { return; }
         var ledger = Path.Combine(root, "stable-entry.json");
-        var named = new SlotPointer(root).Targets().Concat(File.Exists(ledger) ? [SlotMigration.Ledger(ledger)] : [])
-            .Select(target => Path.GetFileName(target.Package))
-            // #8768: a move stopped after its copy leaves them naming *.nupkg; the copy is what the next move names.
-            .SelectMany(name => new[] { name, Path.ChangeExtension(name, SlotMigration.Kept) }).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var targets = new SlotPointer(root).Targets().Concat(File.Exists(ledger) ? [SlotMigration.Ledger(ledger)] : []).ToArray();
+        var named = targets.Select(target => Path.GetFileName(target.Package)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // #8768: a move stopped after its copy leaves them naming *.nupkg; the copy is what the next move names. #8858:
+        // such a copy is named only by derivation, so it is kept only while its bytes are that slot's.
+        var derived = targets.Where(target => target.Package.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase))
+            .ToLookup(target => Path.ChangeExtension(Path.GetFileName(target.Package), SlotMigration.Kept), target => target.Slot.Digest, StringComparer.OrdinalIgnoreCase);
         var used = Directory.EnumerateDirectories(slots).Select(Path.GetFileName)
             .Where(name => SlotName.IsMatch(name!)).Select(name => name![^64..]).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var deleted = 0;
@@ -97,7 +99,18 @@ public static class SlotPrune
         {
             var name = Path.GetFileName(package);
             if (CachedPackage.Match(name) is not { Success: true } match || named.Contains(name) || used.Contains(match.Groups[1].Value)) { continue; }
-            try { SlotPreparation.NoLinks(package); File.Delete(package); deleted++; }
+            try
+            {
+                SlotPreparation.NoLinks(package);
+                if (derived[name].ToArray() is { Length: > 0 } digests)
+                {
+                    using (var bytes = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.Read))
+                    { if (digests.Any(digest => digest.Matches(bytes))) { continue; } }
+                    log($"slot prune: {name} is not its slot's bytes, so it is deleted");
+                }
+                File.Delete(package);
+                deleted++;
+            }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
             { log($"slot prune: {name} is left for the next start ({e.Message})"); }
         }

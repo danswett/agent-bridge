@@ -119,6 +119,24 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(target, launch.Target);
     }
 
+    // #8858: a copy kept only because its name is derived from a *.nupkg the pointer names is kept only while its bytes
+    // are that slot's; one that is not is no repair source, so it goes, said in the log.
+    [Fact]
+    public void Pruning_deletes_a_derived_copy_that_is_not_its_slots_bytes()
+    {
+        var target = Activated("first");
+        AsAnOlderReleaseLeftIt();
+        File.WriteAllText(Path.Combine(Root, target.Package), "corrupt");
+        Directory.Delete(Path.Combine(Root, target.Slot.RelativePath), recursive: true);
+        Assert.Null(SlotActivation.Set(Root, true, () => null));
+        AgentBridge.Host.Core.Updates.SlotPins.Pin(Root, Path.Combine(Root, "other"), [Path.Combine(Root, "missing.json")], _ => { });
+        var lines = new List<string>();
+        SlotPrune.Run(Root, lines.Add);
+        Assert.False(File.Exists(Path.Combine(Root, target.Package)));
+        Assert.True(File.Exists(Path.Combine(Root, Path.ChangeExtension(target.Package, ".nupkg"))));
+        Assert.Contains(lines, line => line.Contains(Path.GetFileName(target.Package), StringComparison.Ordinal) && line.Contains("not its slot's bytes", StringComparison.Ordinal));
+    }
+
     [Theory]
     [InlineData("migration"), InlineData("install"), InlineData("update")]
     public void Nothing_is_moved_and_no_download_is_allowed_while_a_migration_or_an_update_is_under_way(string busy)
