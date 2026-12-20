@@ -91,6 +91,16 @@ public sealed class AppHandoverTests
         Assert.True(AppHandover.Confirmed(ack, () => false, TimeSpan.FromSeconds(10)));
     }
     [Fact]
+    public void A_wait_that_runs_out_between_reads_is_not_confirmed_rather_than_thrown()
+    {
+        using var ack = new ManualResetEvent(false);
+        // #8974 (1): the deadline passes between the loop's check and the rest it waits for.
+        var reads = new Queue<TimeSpan>([TimeSpan.Zero, TimeSpan.FromMilliseconds(70)]);
+        TimeSpan Elapsed() => reads.Count > 0 ? reads.Dequeue() : TimeSpan.FromSeconds(1);
+
+        Assert.False(AppHandover.Confirmed(ack, () => false, TimeSpan.FromMilliseconds(50), Elapsed));
+    }
+    [Fact]
     public void The_new_app_waits_for_the_old_one_to_let_go_of_the_lock()
     {
         var name = $@"Local\AgentBridgeTest.{Guid.NewGuid():N}";
