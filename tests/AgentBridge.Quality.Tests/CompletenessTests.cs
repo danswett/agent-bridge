@@ -37,7 +37,7 @@ public class CompletenessTests
             guard.Replace("public sealed class", "[Xunit.TraitAttribute(\"Category\", \"Process\")]\npublic sealed class", StringComparison.Ordinal),
             guard.Replace("[Theory]", "[Theory(Skip = \"x\")]", StringComparison.Ordinal),
             guard.Replace("[Theory]", "[Xunit.TheoryAttribute(Skip = \"x\")]", StringComparison.Ordinal),
-            guard.Replace("var type = typeof", "Skip.If(true);\n        var type = typeof", StringComparison.Ordinal),
+            guard.Replace("Assert.NotEmpty(ContractMethods());", "Skip.If(true);\n        Assert.NotEmpty(ContractMethods());", StringComparison.Ordinal),
             guard.Replace("using Xunit;", "using Xunit;\nusing RingTag = Xunit.TraitAttribute;", StringComparison.Ordinal),
             fact.Replace(guard, "/* [Fact]").Replace("    [Theory]", "*/\n    [Theory]", StringComparison.Ordinal), null })
             Assert.Single(Completeness.ContractGuard(bad), p => p.Kind == "contract-guard");

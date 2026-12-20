@@ -1,4 +1,5 @@
 using System.Reflection;
+using AgentBridge.Quality;
 using System.Text.RegularExpressions;
 using Xunit;
 using Xunit.Sdk;
@@ -39,7 +40,7 @@ public sealed class TypedDeliveryContractGuardTests
         foreach (var type in types)
             foreach (var method in type.GetMethods(all).Where(m => m.GetCustomAttributes<FactAttribute>().Any()))
             {
-                if (type != typeof(TypedDeliveryContractTests)) continue;
+                if (!TypedDeliveryRing.Selects($"{type.FullName}.{method.Name}")) continue;
                 var name = $"{type.Name}.{method.Name}";
                 if (method.GetCustomAttributes<FactAttribute>().Any(a => !string.IsNullOrEmpty(a.Skip) && (OperatingSystem.IsWindows() || !PlatformGates.Contains(a.GetType().Name))))
                     yield return $"{name} is skipped";
@@ -71,7 +72,7 @@ public sealed class TypedDeliveryContractGuardTests
             for (var i = 0; i < tests.Count; i++)
             {
                 var owners = string.Join(".", classes.Where(c => c.Index < tests[i].Index).Select(c => c.Groups["c"].Value));
-                if (!Path.GetFileName(file).StartsWith("TypedDeliveryContractTests", StringComparison.Ordinal)) continue;
+                if (!TypedDeliveryRing.Selects($"{space}.{owners}.{tests[i].Groups["m"].Value}")) continue;
                 if (Regex.IsMatch(Body(text, tests[i].Index, tests[i].Index + tests[i].Length - 1), @"Assert\.Skip|SkipException|Skip\.(?:If|Unless)|\bSkip(?:When|Unless)\b"))
                     yield return $"{Path.GetFileName(file)}: {tests[i].Groups["m"].Value}";
             }

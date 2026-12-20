@@ -1450,7 +1450,8 @@ whole process tree; a forced termination of the parent cannot run that cleanup. 
 `TypedDelivery`, the same test the ring's `FullyQualifiedName~TypedDelivery` filter selects (#9008), keeps the job red with no retry, and main's known-flake rerun leaves it red
 even when a flake issue names it. A failed or timed-out job whose log is unreadable, or holds a `TypedDelivery` failure line
 the parser cannot read, also stays red, even beside a known flake. The `typed-delivery-contract` catalog suite
-names it, and its guard test fails if the contract class gains a Category trait or a Skip, or if a line naming it
+names it, and its guard test fails if any test the ring selects gains a Category trait, a Skip or a runtime skip (only a WindowsFact/WindowsTheory
+platform gate may skip, off Windows only; #9008), or if a line naming it
 in a workflow, or a `quality/` script or config file (never prose), holds a negated filter, a skip or a quarantine. Every negated test-name filter must
 resolve, through any same-file variable, to a literal naming no part of the contract; anything unresolved fails, as does negating one of its trait keys.
 A skipped guard cannot report itself, so `agent-bridge-quality check` (every PR) fails if the guard file is missing,
