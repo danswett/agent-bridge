@@ -57,3 +57,22 @@ test('delegates older than the oldest message shown fold into one Earlier line a
   await expect(earlier.locator('.delegate-fold-lines')).toContainText('Early run');
   await expect(v.locator('.agent-block .delegate-events')).toBeHidden();
 });
+
+test('a focused name keeps focus when a new message moves its line from under the latest reply into the gap after it', async ({ page }) => {
+  const v = await gapped(page, 3, [{ id: 'now', name: 'Now run', status: 'working', startedAt: 5 }]);
+  const live = v.locator('.agent-block .delegate-events li.delegate-event .delegate-link[data-id="now"]');
+  await live.focus();
+  await expect(live).toBeFocused();
+  await page.evaluate((id) => {
+    const d = window.agentBridgeDemo;
+    const at = new Date(Date.now() - 2 * 60000).toISOString();
+    const t = { id: 't3', kind: 'person', at, prompt: { from: 'person', text: 'Message 3' }, parts: [{ id: 't3-1', kind: 'response', text: 'Reply 3' }] };
+    d.host.historyTurns.set(id, [...d.host.historyTurns.get(id), t]);
+    d.upsert({ id, agent: 'copilot', title: 'Gapped', status: 'idle', updatedAt: at,
+      subagents: [{ kind: 'background', shells: 0, id: 'now', name: 'Now run', status: 'working', startedAt: new Date(Date.now() - 5 * 60000).toISOString() }],
+      activity: { turn: t.id, kind: t.kind, responseTurn: t.id, responseId: t.parts[0].id, userMessage: t.prompt.text, userMessageFrom: t.prompt.from, response: t.parts[0].text, turnCount: 4 } });
+  }, ID);
+  const moved = v.locator('.history > [data-turn="t2"] + .delegate-events .delegate-link[data-id="now"]');
+  await expect(moved).toBeVisible();
+  await expect(moved).toBeFocused();
+});
