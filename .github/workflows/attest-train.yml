@@ -1,0 +1,91 @@
+name: Attest train provenance
+# A release train's commit may be behind main's head, and the attestation API refuses provenance naming any commit but the
+# run's own OIDC sha (#9009). CI's attest job dispatches this on the release tag, which publish created at the train's
+# commit, so this run's sha, and so its default provenance's source, is that commit. CI still attests the SBOMs itself.
+# This only reads the release and attests: it holds no contents: write and no environment, so it cannot publish, upload
+# or re-tag anything.
+on:
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: The CI run that built and published this tag's release
+        required: true
+        type: string
+      commit:
+        description: The train commit that run built (this tag's commit)
+        required: true
+        type: string
+      digests:
+        description: That run's sha256sum of each asset it attests, as win-x64/<file> and win-arm64/<file>
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: attest-train-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  attest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # the release's assets
+      id-token: write
+      attestations: write
+    steps:
+      - name: Check this tag is the train commit's release
+        id: check
+        env:
+          RUN_ID: ${{ inputs.run-id }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::run-id is not a number: $RUN_ID"; exit 1; }
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit is not a 40-hex sha: $COMMIT"; exit 1; }
+          [[ "$COMMIT" == "$GITHUB_SHA" ]] || { echo "::error::$GITHUB_REF is at $GITHUB_SHA, not the train commit $COMMIT"; exit 1; }
+          [[ "$GITHUB_REF" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "::error::$GITHUB_REF is not a release tag"; exit 1; }
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+      - name: Download the packages publish uploaded
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          # Velopack's names (build/app-channels.ps1): x64's `win` channel has no suffix.
+          gh release download "$tag" -R "$REPO" -D "$RUNNER_TEMP/release/win-x64" \
+            -p "*-$VERSION-full.nupkg" -p "*-$VERSION-delta.nupkg" -p '*-win-Setup.exe' -p '*-win-Portable.zip'
+          gh release download "$tag" -R "$REPO" -D "$RUNNER_TEMP/release/win-arm64" \
+            -p "*-$VERSION-win-arm64-full.nupkg" -p "*-$VERSION-win-arm64-delta.nupkg" -p '*-win-arm64-Setup.exe' -p '*-win-arm64-Portable.zip'
+          ls -l "$RUNNER_TEMP"/release/*
+      # The same files, byte for byte, that the train's run downloaded back after publishing: one asset added, dropped or
+      # changed since then and nothing is attested.
+      - name: Check each asset against the train run's digests
+        env:
+          DIGESTS: ${{ inputs.digests }}
+        run: |
+          sums="$RUNNER_TEMP/train.sha256"
+          printf '%s\n' "$DIGESTS" | tr -d '\r' | sed '/^$/d' > "$sums"
+          if grep -Evx '[0-9a-f]{64} [ *]win-(x64|arm64)/[A-Za-z0-9._-]+' "$sums"; then echo "::error::digests has a line above that is not a sha256sum of win-x64/ or win-arm64/"; exit 1; fi
+          cd "$RUNNER_TEMP/release"
+          diff <(cut -c67- "$sums" | sort) <(ls -1 -- */* | sort) || { echo "::error::the release's assets are not the ones the train's run attested"; exit 1; }
+          sha256sum --check --strict -- "$sums"
+      - name: Build the predicate naming the train's run and commit
+        env:
+          RUN_ID: ${{ inputs.run-id }}
+          COMMIT: ${{ inputs.commit }}
+          REPO: ${{ github.repository }}
+        run: |
+          jq -n --arg server "$GITHUB_SERVER_URL" --arg repo "$REPO" --arg run "$RUN_ID" --arg commit "$COMMIT" --arg self "$GITHUB_RUN_ID" '{
+            train: {repository: "\($server)/\($repo)", commit: $commit, run: {id: $run, url: "\($server)/\($repo)/actions/runs/\($run)"}},
+            attestedBy: {url: "\($server)/\($repo)/actions/runs/\($self)"}}' > "$RUNNER_TEMP/train.json"
+          cat "$RUNNER_TEMP/train.json"
+      - name: Attest the packages' build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release/*/*
+      - name: Attest the train's run and commit
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/release/*/*
+          predicate-type: https://github.com/danswett/agent-bridge/attestations/train/v1
+          predicate-path: ${{ runner.temp }}/train.json
