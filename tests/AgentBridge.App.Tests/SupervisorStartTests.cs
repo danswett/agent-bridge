@@ -1,6 +1,7 @@
 using AgentBridge.App.Core;
 using AgentBridge.Local.Supervisor;
 using AgentBridge.Local.Updates;
+using System.Xml.Linq;
 using Xunit;
 
 public sealed class SupervisorStartTests : IDisposable
@@ -58,5 +59,43 @@ public sealed class SupervisorStartTests : IDisposable
         File.Delete(Path.Combine(root, SupervisorContract.Launcher));
         Assert.Contains("not there", Ensure(), StringComparison.Ordinal);
         Assert.Empty(tasks.Registered);
+    }
+
+    [Fact]
+    public void Its_task_is_verified_only_as_Ensure_registers_it()
+    {
+        bool Verified() => SupervisorStart.Verified(root, tasks, "S-1-5-21-1");
+        Assert.False(Verified());
+        File.WriteAllText(Path.Combine(root, UpdateOwner.FileName), """{"Owner":"supervisor"}""");
+        Ensure();
+        Assert.True(Verified());
+        Assert.False(SupervisorStart.Verified(root + "2", tasks, "S-1-5-21-1"));
+
+        var name = SupervisorStart.TaskName(root, "S-1-5-21-1");
+        var xml = tasks.Registered[name];
+        // The task and its sign-in trigger are disabled one at a time: either alone means no start at sign-in.
+        string DisableOnly(string parent)
+        {
+            var doc = XDocument.Parse(xml);
+            var enabled = doc.Descendants().Single(e => e.Name.LocalName == "Enabled" && e.Parent!.Name.LocalName == parent);
+            enabled.Value = "false";
+            return doc.ToString();
+        }
+        tasks.Registered[name] = XDocument.Parse(xml).ToString();
+        Assert.True(Verified());
+        foreach (var broken in new[]
+        {
+            DisableOnly("LogonTrigger"),
+            DisableOnly("Settings"),
+            xml.Replace("LogonTrigger", "BootTrigger", StringComparison.Ordinal),
+            xml.Replace("<Arguments>supervise</Arguments>", "<Arguments>serve</Arguments>", StringComparison.Ordinal),
+            xml.Replace(SupervisorContract.Launcher, "other.exe", StringComparison.Ordinal),
+            "not xml",
+        })
+        {
+            Assert.NotEqual(xml, broken);
+            tasks.Registered[name] = broken;
+            Assert.False(Verified());
+        }
     }
 }
