@@ -5798,7 +5798,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         if (betweenTurns) { InstallBetweenTurns(); }
         else { prefs = prefs with { AutoUpdate = false }; }
         await StartAsync();
-        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        // A press is refused past its turn wait (#8864) with how many sessions were still in a turn, and shows it.
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(betweenTurns ? HostStopRequest.DeliveryBusy : HostStopRequest.TurnsBusy(2, HostStopRequest.PersonTurnWait)));
 
         if (betweenTurns) { await TwoIdleTicksAsync(); }
         else { await AskedAsync(UpdateAskKind.Install); }
@@ -5811,6 +5812,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal((null, null, (string?)null), (prefs.UpdateRetryAt, prefs.UpdatedFrom, prefs.UpdateRequest));
         Assert.Contains(AutoUpdater.DeliveryHold, auto.State.Waiting);
         Assert.Contains(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
+        Assert.Equal(!betweenTurns, auto.State.Waiting!.Contains("(2 headless sessions still in a turn after 10 min; none was interrupted"));
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host still there");
 
         time.Advance(TimeSpan.FromSeconds(59));

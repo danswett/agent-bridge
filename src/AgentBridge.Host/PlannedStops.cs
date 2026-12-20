@@ -80,6 +80,22 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         }
     }
 
+    // An update's stop (#8864): a person's press first holds the headless sessions as their turns end (holdTurns, throwing past its bound),
+    // before the fence, so a turn still running can be delivered to and commit; then the fence, then the keepers are suspended. Null if busy.
+    public async Task<IDisposable?> PrepareUpdateStopAsync(Func<CancellationToken, Task<IDisposable>>? holdTurns,
+        Func<IDisposable?, CancellationToken, Task<IDisposable?>>? suspend, CancellationToken cancellation = default)
+    {
+        // Disposed on every path: a no-op once the suspension has taken the holds (TurnHold.Take), otherwise they are given back.
+        using var held = holdTurns is null ? null : await holdTurns(cancellation);
+        var fence = await PrepareStopAsync(Local.HostStopRequest.ReplacementFence, cancellation);
+        if (fence is null || suspend is null) { return fence; }
+        IDisposable? suspended;
+        try { suspended = await suspend(held, cancellation); }
+        catch { fence.Dispose(); throw; }
+        if (suspended is null) { fence.Dispose(); return null; }
+        return new Released(() => { suspended.Dispose(); fence.Dispose(); });
+    }
+
     void Release(bool abortPump = false)
     {
         lock (state)
