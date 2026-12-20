@@ -1446,9 +1446,9 @@ a next-free-worker queue (four hosted processes, the existing share cap self-hos
 must leave complete, correctly attributed TRX and coverage; project coverage merges into the shard's report. Explicit empty shards record no work.
 An empty ring/shard intersection is accepted only with complete zero-result TRX; missing or malformed evidence fails. Exception cleanup kills an owned worker's
 whole process tree; a forced termination of the parent cannot run that cleanup. Each child publishes its summary on completion with synchronized appends, preserving completed retry ledgers if another worker times out. Worker output reaches the job log as it is written, so a job timeout cannot hide a failure line from main's rerun. Native `ProductTestShardsTests` cover execution and refusal parity; the legacy source/offline checks remain for a separate deletion cut. `ProductShardGateCommandTests` cover the unchanged completeness gate and exact Arm64 waiver.
-**The typed-delivery contract is required and never retried (#4791).** A failed `TypedDeliveryContractTests` or
-`TypedDeliveryContractGuardTests` case keeps the job red with no retry, and main's known-flake rerun leaves it red
-even when a flake issue names it. A failed or timed-out job whose log is unreadable, or holds a contract failure line
+**The typed-delivery contract is required and never retried (#4791).** A failed test whose fully qualified name contains
+`TypedDelivery`, the same test the ring's `FullyQualifiedName~TypedDelivery` filter selects (#9008), keeps the job red with no retry, and main's known-flake rerun leaves it red
+even when a flake issue names it. A failed or timed-out job whose log is unreadable, or holds a `TypedDelivery` failure line
 the parser cannot read, also stays red, even beside a known flake. The `typed-delivery-contract` catalog suite
 names it, and its guard test fails if the contract class gains a Category trait or a Skip, or if a line naming it
 in a workflow, or a `quality/` script or config file (never prose), holds a negated filter, a skip or a quarantine. Every negated test-name filter must

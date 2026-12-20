@@ -16,9 +16,8 @@ static class RerunKnownFlakesCommand
     const int IssueLimit = 1000;
     static bool Same(string? left, string right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
     static bool Red(string conclusion) => Same(conclusion, "failure") || Same(conclusion, "timed_out");
-    // The typed-delivery contract stays red even with a flake issue (#4791); ProductTestRetry.cs holds the same list.
-    static readonly Regex NeverRerun = new(@"(?:^|[.+])TypedDeliveryContract(?:Guard)?Tests\.[^.]+$",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    // Every typed-delivery ring test stays red even with a flake issue (#4791, #9008); ProductTestRetry.cs uses the same predicate.
+    static bool NeverRerun(string test) => TypedDeliveryRing.Selects(test);
 
     internal static string Pacific(DateTime utc, string zone = "America/Los_Angeles")
     {
@@ -48,8 +47,8 @@ static class RerunKnownFlakesCommand
     {
         var plain = Regex.Replace(log, @"\x1b\[[0-9;]*[A-Za-z]", "");
         if (plain.Contains('\x1b')) return $"job '{job}' ended with an unreadable log; a never-retried contract failure cannot be ruled out";
-        if (FailedTests(plain).FirstOrDefault(NeverRerun.IsMatch) is { } held) return $"'{held}' (job '{job}') is a never-retried contract test";
-        return Regex.IsMatch(plain, @"(?im)^(?=.*TypedDeliveryContract)(?=.*\bfail).*$")
+        if (FailedTests(plain).FirstOrDefault(NeverRerun) is { } held) return $"'{held}' (job '{job}') is a never-retried contract test";
+        return Regex.IsMatch(plain, @"(?im)^(?=.*" + TypedDeliveryRing.Name + @")(?=.*\bfail).*$")
             ? $"job '{job}' has an unparsed typed-delivery contract failure line" : null;
     }
 
@@ -72,7 +71,7 @@ static class RerunKnownFlakesCommand
         {
             if (tests.Length == 0) why = $"job '{job}' failed with no failed test in its log";
             foreach (var test in tests)
-                if (NeverRerun.IsMatch(test)) why = $"'{test}' (job '{job}') is a never-retried contract test";
+                if (NeverRerun(test)) why = $"'{test}' (job '{job}') is a never-retried contract test";
                 else if (FindIssue(test, issues) is { } issue) matched.Add(new(job, test, issue.Number));
                 else why = $"'{test}' (job '{job}') has no open flake issue";
         }

@@ -67,8 +67,7 @@ internal static class ProductTestRetry
             Require(failed.All(test => rows.Count(row => Same(row.Assembly, test.Assembly) &&
                 Same(row.FullyQualifiedName, test.FullyQualifiedName) && Same(row.Name, test.Name)) == 1),
                 "A failed case has an ambiguous filter identity; refusing a broader retry.");
-            Require(!failed.Any(row => row.FullyQualifiedName.Split('.').Reverse().Skip(1).First() is
-                "TypedDeliveryContractTests" or "TypedDeliveryContractGuardTests"), "A never-retried contract test failed; the job stays red.");
+            Require(!failed.Any(row => TypedDeliveryRing.Selects(row.FullyQualifiedName)), "A never-retried typed-delivery test failed; the job stays red.");
             var summary = env("GITHUB_STEP_SUMMARY");
             Require(!string.IsNullOrEmpty(summary), "GITHUB_STEP_SUMMARY is required to record retries.");
             // Main's Linux shards retry only known flakes: at most five, every one named in an open flaky issue.
