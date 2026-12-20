@@ -528,17 +528,17 @@ public sealed partial class SessionView : UserControl
         if (e.ClickedItem is DelegateItem item) { layout?.OpenDelegate(item.Id); }
     }
 
-    void OnDelegateEvent(object sender, RoutedEventArgs e)
+    internal void OnDelegateEvent(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: string id } && id.Length > 0) { layout?.OpenDelegate(id); }
     }
 
-    // "N more" on a line of three or more started together: names them all in place, and focus goes
+    // "N more" on a line of three or more started together, in any gap: names them all in place, and focus goes
     // to the first name it brought, as the PWA's does.
-    void OnDelegateMore(object sender, RoutedEventArgs e)
+    internal void OnDelegateMore(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { DataContext: DelegateEventPart part } button
-            || Card?.Delegates.Events.FirstOrDefault(l => l.Parts.Contains(part)) is not { } line || line.Names.Count < 3) { return; }
+            || Card?.Delegates.LineOf(part) is not { } line || line.Names.Count < 3) { return; }
         DependencyObject? list = button;
         while (list is not null and not ItemsControl) { list = VisualTreeHelper.GetParent(list); }
         var first = line.Names[2].Id;

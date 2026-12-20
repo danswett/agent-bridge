@@ -303,6 +303,12 @@ namespace AgentBridge.App
             public bool ResponseTruncated => Session.Activity.ResponseTruncated == true;
             public string? MachineNameOf(string id) => null;
             public int MachineNames => 0;
+            public ProbeDelegates Delegates { get; } = new();
+        }
+        sealed class ProbeDelegates
+        {
+            public Core.DelegateLines? GapAfter(string id) => null;
+            public void Place(IReadOnlyList<Core.TurnMark> marks, string? liveTurn, bool start) { }
         }
         sealed record ProbeRow(string Key);
         sealed class ProbeList : Microsoft.UI.Xaml.FrameworkElement

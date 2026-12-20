@@ -84,7 +84,8 @@ public sealed partial class SessionView
         {
             for (var i = 0; i < from; i++) { if (turns[i].Id == first.Id) { from = i; break; } }
         }
-        var rows = HistoryDraw.Rows(turns.Skip(from).ToArray(), Card?.UserMessage, openPrompts, liveTurn: liveTurn, machineNameOf: Names());
+        var rows = WithGaps(HistoryDraw.Rows(turns.Skip(from).ToArray(), Card?.UserMessage, openPrompts, liveTurn: liveTurn, machineNameOf: Names()));
+        PlaceDelegates(turns, from);
         historyVisible = Math.Max(1, turns.Count - from);
         var scroll = ConversationScroll;
         // Measured before the rows change: the pane collapsing under the view must not read as scrolled back.
@@ -158,7 +159,7 @@ public sealed partial class SessionView
         while (first is not null && end < turns.Count && turns[end].Id != first.Id) { end++; }
         if (end <= 0 || end == turns.Count) { historyDraw?.Stop(); return true; }
         var from = Math.Max(0, end - 2);
-        var rows = HistoryDraw.Rows(turns.Skip(from).Take(end - from).ToArray(), null, openPrompts, machineNameOf: Names());
+        var rows = WithGaps(HistoryDraw.Rows(turns.Skip(from).Take(end - from).ToArray(), null, openPrompts, machineNameOf: Names()));
         var scroll = ConversationScroll;
         // Count from a settled layout: rows measured since the last prepend have moved the extent, and a stale read counts that drift as this prepend's height (#4500).
         if (scroll is not null && !UpdateConversationLayout(HistoryColumn))
@@ -182,6 +183,7 @@ public sealed partial class SessionView
             return 0;
         });
         historyVisible = turns.Count - from;
+        PlaceDelegates(turns, from);
         if (session == shownHistory && releases == pinReleases)
         {
             KeepPlace(atEnd, offset, reading, extent);
@@ -191,6 +193,19 @@ public sealed partial class SessionView
         return true;
     }
 
+    // Each turn drawn carries the delegate lines in the gap after it (ui.md §6.4, #661 D1): the card keeps one per turn, so a
+    // row drawn again keeps its fold as the person left it.
+    IReadOnlyList<HistoryRow> WithGaps(IReadOnlyList<HistoryRow> rows) =>
+        Card is { } card ? [.. rows.Select(r => r with { Gap = card.Delegates.GapAfter(r.Id) })] : rows;
+
+    // The delegate lines go between the turns drawn from `from` on, by when each was sent, the live turn's gap being the live
+    // exchange's lines. Those older than the oldest drawn are Earlier, until the session's start is drawn (D4).
+    void PlaceDelegates(IReadOnlyList<AgentBridge.Protocol.HistoryTurn> turns, int from)
+    {
+        if (Card is not { } card) { return; }
+        var marks = turns.Skip(from).Select(t => new TurnMark(t.Id, t.At == default ? null : t.At)).ToList();
+        card.Delegates.Place(marks, card.LiveTurn, start: from == 0 && history?.Start is not null);
+    }
     (string Id, double Top)? ReadingHistory()
     {
         if (ConversationScroll is not { } scroll) { return null; }

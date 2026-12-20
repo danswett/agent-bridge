@@ -253,13 +253,10 @@ public sealed class DelegatesViewModel : Observable
     // entry changes.
     static readonly TimeSpan Poll = TimeSpan.FromSeconds(10);
     static readonly TimeSpan OnChange = TimeSpan.FromSeconds(2);
-    // Starts this close together are one "Started N delegates" line.
-    static readonly TimeSpan Together = TimeSpan.FromSeconds(60);
 
     readonly CardContext ctx;
     readonly Func<ReplyViewModel?> reply;
     readonly Dictionary<string, DelegateItem> items = new(StringComparer.Ordinal);
-    readonly Dictionary<string, DelegateEvent> events = new(StringComparer.Ordinal);
     readonly DelegateItem fold = DelegateItem.Fold();
     Session session;
     DelegateGroups? groups;
@@ -288,6 +285,8 @@ public sealed class DelegatesViewModel : Observable
         this.session = session;
         this.ctx = ctx;
         this.reply = reply;
+        // The live gap's changes are the view model's, under the names the view has always bound.
+        live.PropertyChanged += (_, e) => Raise(e.PropertyName == nameof(DelegateLines.Open) ? nameof(EventsOpen) : e.PropertyName);
     }
 
     // At three panes, under the session header: one item per delegate the main agent started,
@@ -297,43 +296,30 @@ public sealed class DelegatesViewModel : Observable
     // ones folded under "N finished".
     public ObservableCollection<DelegateItem> Active { get; } = [];
     public ObservableCollection<DelegateItem> Finished { get; } = [];
-    public ObservableCollection<DelegateEvent> Events { get; } = [];
     public DelegateDetail Detail { get; } = new();
 
-    // Two or more event lines fold into one row (ui.md §6.4, "Runs fold"; #1063), drawn as the
-    // PWA's: "5 delegates · 4 reported back › 1 still working". The count is per delegate, not per
-    // line: a delegate that started and reported back has two lines here and is one delegate.
-    public const int FoldFrom = 2;
-    bool eventsOpen;
-    string foldText = "";
-    string foldLink = "";
-    string foldLinkName = "";
-    string foldName = "";
-    string? foldWorkingId;
+    // The live exchange's lines and their fold (ui.md §6.4): those after the latest message.
+    public const int FoldFrom = DelegateLines.FoldFrom;
+    readonly DelegateLines live = new();
+    readonly Dictionary<string, DelegateLines> gaps = new(StringComparer.Ordinal);
+    List<TurnMark> marks = [];
+    string? liveTurn;
+    bool start;
 
-    public bool HasFold => Events.Count >= FoldFrom;
+    public ObservableCollection<DelegateEvent> Events => live.Events;
+    // Those older than the oldest message shown (D4).
+    public DelegateLines Earlier { get; } = new(earlier: true);
+    public bool HasFold => live.HasFold;
     // Closed by default, and open or closed as the person left it for as long as the session's card
     // lives: not saved, so a new run of the app starts closed.
-    public bool EventsOpen
-    {
-        get => eventsOpen;
-        set
-        {
-            if (Set(ref eventsOpen, value)) { Raise(nameof(ShowLines)); }
-        }
-    }
-    // The lines themselves: all of them when there is no fold, else only while it is open.
-    public bool ShowLines => Events.Count > 0 && (!HasFold || eventsOpen);
-    // The button's words, then the link's after it as a target of its own, never inside the button.
-    public string FoldText { get => foldText; private set => Set(ref foldText, value); }
-    public string FoldLink { get => foldLink; private set { if (Set(ref foldLink, value)) { Raise(nameof(HasFoldLink)); } } }
-    public bool HasFoldLink => foldLink.Length > 0;
-    // The link opens the earliest started of those still working: said when it is not the only one.
-    public string FoldLinkName { get => foldLinkName; private set => Set(ref foldLinkName, value); }
-    // The button's name is the whole summary, in the order shown; whether it is open is the
-    // ExpandCollapse pattern's, never in the name.
-    public string FoldName { get => foldName; private set => Set(ref foldName, value); }
-    public string? FoldWorkingId { get => foldWorkingId; private set => Set(ref foldWorkingId, value); }
+    public bool EventsOpen { get => live.Open; set => live.Open = value; }
+    public bool ShowLines => live.ShowLines;
+    public string FoldText => live.FoldText;
+    public string FoldLink => live.FoldLink;
+    public bool HasFoldLink => live.HasFoldLink;
+    public string FoldLinkName => live.FoldLinkName;
+    public string FoldName => live.FoldName;
+    public string? FoldWorkingId => live.FoldWorkingId;
 
     // The host lists its delegates: Copilot today. Otherwise (Claude, Codex, an older host) there
     // is no strip or list, only the counts (status rule 8).
@@ -555,7 +541,7 @@ public sealed class DelegatesViewModel : Observable
 
     // Changed a move at a time, never rebuilt: a rebuilt list loses keyboard focus and the item
     // under the pointer.
-    static void Sync<T>(ObservableCollection<T> target, IEnumerable<T> wanted) where T : class
+    internal static void Sync<T>(ObservableCollection<T> target, IEnumerable<T> wanted) where T : class
     {
         var want = wanted.ToList();
         for (var i = target.Count - 1; i >= 0; i--)
@@ -571,107 +557,73 @@ public sealed class DelegatesViewModel : Observable
         }
     }
 
-    // The conversation's events (the PWA's delegateEvents): the main agent's own delegates, each on
-    // one line (D2) or sharing one with those started within a minute of it (D3), in start order.
-    // Nested ones report to their parent, not the main agent.
+    // The conversation's events (the PWA's delegateGaps): the main agent's own delegates, each on
+    // one line (D2) or sharing one with those started within a minute of it (D3), split between the
+    // messages shown (D1): a start goes into the gap after the last message sent at or before it, a
+    // report-back into the gap after the last sent before it. A message with no sent time takes no
+    // line (time is never guessed). Lines older than the oldest message shown are Earlier (D4),
+    // until the session's start is shown and they go after the first. With no message timed, every
+    // line is the live exchange's. Nested ones report to their parent, not the main agent.
     void SyncEvents(IReadOnlyList<Subagent> list, DateTimeOffset now)
     {
         // A delegate that names itself its parent (a broken host) is taken as having none, as the lists do.
         var mine = list.Where(a => a.Parent is null || a.Parent == a.Id).ToList();
-        var wanted = new List<DelegateEvent>();
-        static string Clock(DateTimeOffset at) => at.ToLocalTime().ToString("t", CultureInfo.CurrentCulture);
-        // A line keyed anew (a start another joined) is the line it was, under its new key.
-        void Event(string key, string? was, StatusGlyph? glyph, string before, IReadOnlyList<Subagent> named, string after, string tip, DateTimeOffset at)
+        var timed = marks.Where(m => m.At is not null).ToList();
+        if (timed.Count == 0)
         {
-            // A host that lists one id twice (a broken one) gets one line for it, not two.
-            if (wanted.Any(w => w.Key == key)) { return; }
-            if (!events.TryGetValue(key, out var e))
-            {
-                if (was is not null && events.TryGetValue(was, out var old) && !wanted.Contains(old)) { events.Remove(was); e = old; e.Key = key; }
-                else { e = new DelegateEvent(key); }
-                events[key] = e;
-            }
-            e.Glyph = glyph;
-            e.Before = before;
-            e.Names = [.. named.Select(a => new DelegateName(NameOf(a), a.Id))];
-            e.After = after;
-            e.Tip = tip;
-            e.At = at;
-            wanted.Add(e);
+            live.Sync(mine, now, _ => true, _ => true);
+            foreach (var g in gaps.Values) { g.Sync([], now, _ => false, _ => false); }
+            Earlier.Sync([], now, _ => false, _ => false);
+            return;
         }
-        // How it reported back, or null while it hasn't: only once the host says it stopped, and when.
-        static (StatusGlyph Glyph, string Said)? Report(Subagent a) => a.EndedAt is null || a.Status is not (SubagentStatus.Idle or SubagentStatus.Ended) ? null
-            : a.Outcome switch
-            {
-                SubagentOutcome.Failed => (StatusGlyph.Failed, "failed"),
-                SubagentOutcome.Done => (StatusGlyph.Done, "reported back"),
-                _ => (a.Status == SubagentStatus.Ended ? StatusGlyph.Ended : StatusGlyph.Idle, "ended"),
-            };
-        void Merged(Subagent a, (StatusGlyph Glyph, string Said) r)
+        // Null for Earlier.
+        string? GapOf(DateTimeOffset at, bool before)
         {
-            var ended = a.EndedAt!.Value;
-            var ran = a.StartedAt is { } s ? $"ran {Words.Duration(s, ended)}, " : "";
-            var tip = a.StartedAt is { } t ? $"Started {Clock(t)}, {r.Said} {Clock(ended)}" : $"{char.ToUpperInvariant(r.Said[0])}{r.Said[1..]} {Clock(ended)}";
-            Event($"d|{a.Id}", null, r.Glyph, DelegateLabel.SaysDelegate(NameOf(a)) ? "" : "Delegate", [a], $"· {ran}{r.Said} · {Words.Duration(ended, now)}", tip, a.StartedAt ?? ended);
+            var id = start ? timed[0].Id : null;
+            foreach (var m in timed) { if (before ? m.At < at : m.At <= at) { id = m.Id; } }
+            return id;
         }
-        var starts = mine.Where(a => a.StartedAt is not null).OrderBy(a => a.StartedAt).ToList();
-        for (var i = 0; i < starts.Count;)
+        var where = new Dictionary<Subagent, (string? Start, string? Report)>(ReferenceEqualityComparer.Instance);
+        foreach (var a in mine)
         {
-            var batch = new List<Subagent> { starts[i] };
-            while (++i < starts.Count && starts[i].StartedAt!.Value - batch[^1].StartedAt!.Value <= Together) { batch.Add(starts[i]); }
-            var waiting = new List<Subagent>();
-            foreach (var a in batch)
-            {
-                if (Report(a) is { } r) { Merged(a, r); } else { waiting.Add(a); }
-            }
-            if (waiting.Count == 0) { continue; }
-            var at = waiting[0].StartedAt!.Value;
-            var (age, tip) = ($"· {Words.Duration(at, now)}", $"Started {Clock(at)}");
-            // Keyed by the batch, not by who is left in it, so it stays in place as they leave. One
-            // that became shared as another started was its first delegate's own line: that is kept.
-            if (waiting.Count == 1) { Event(batch.Count > 1 ? $"b|{batch[0].Id}" : $"d|{waiting[0].Id}", null, null, DelegateLabel.SaysDelegate(NameOf(waiting[0])) ? "Started" : "Started delegate", waiting, age, tip, at); }
-            else { Event($"b|{batch[0].Id}", ReferenceEquals(waiting[0], batch[0]) ? $"d|{batch[0].Id}" : null, null, waiting.Count == 2 ? "Started" : $"Started {waiting.Count} delegates:", waiting, age, tip, at); }
+            where[a] = (a.StartedAt is { } s ? GapOf(s, false) : null, DelegateLines.Report(a) is not null ? GapOf(a.EndedAt!.Value, true) : null);
         }
-        // One that reported back with no start time the host knows: its report alone.
-        foreach (var a in mine.Where(a => a.StartedAt is null))
-        {
-            if (Report(a) is { } r) { Merged(a, r); }
-        }
-        foreach (var gone in events.Keys.Where(k => !wanted.Any(e => e.Key == k)).ToList()) { events.Remove(gone); }
-        // Stable, so events at the same moment keep the order they were built in.
-        Sync(Events, wanted.OrderBy(e => e.At));
-        // Every delegate with a line, once, in the order they started: those that reported back
-        // with no start time the host knows come last, as in the PWA.
-        SyncFold([.. starts, .. mine.Where(a => a.StartedAt is null && a.EndedAt is not null && a.Status is SubagentStatus.Idle or SubagentStatus.Ended)]);
-        Raise(nameof(HasEvents));
-        Raise(nameof(HasFold));
-        Raise(nameof(ShowLines));
+        // The live gap is the latest message's (the PWA's gaps.get(liveId)), or the last timed one's.
+        var liveId = liveTurn is not null && timed.Any(m => m.Id == liveTurn) ? liveTurn : timed[^1].Id;
+        void Fill(DelegateLines g, string? id) => g.Sync(mine, now, a => where[a].Start == id, a => where[a].Report == id);
+        Fill(live, liveId);
+        foreach (var (id, g) in gaps) { if (id == liveId) { g.Sync([], now, _ => false, _ => false); } else { Fill(g, id); } }
+        Fill(Earlier, null);
     }
 
-    // What the fold counts each delegate as (ui.md §6.4, D3), from its status and outcome alone:
-    // still working (a live entry wins over anything known before), reported back, failed, or
-    // ended when the host never saw it end. One neither working nor stopped is in the total only.
-    void SyncFold(List<Subagent> counted)
+    // The messages shown, in order, each with its sent time; the latest message, whose gap is the
+    // live exchange's lines; and whether the session's start is shown, so nothing is Earlier.
+    public void Place(IReadOnlyList<TurnMark> shown, string? liveTurn, bool start)
     {
-        string? Said(Subagent a) => a.Status switch
-        {
-            SubagentStatus.Working or SubagentStatus.Waiting => "working",
-            _ => a.Outcome switch { SubagentOutcome.Failed => "failed", SubagentOutcome.Done => "reported back", _ => "ended" },
-        };
-        var said = counted.Select(Said).ToList();
-        int Count(string s) => said.Count(x => x == s);
-        var parts = new[] { "reported back", "failed", "ended" }.Select(s => (N: Count(s), S: s)).Where(p => p.N > 0).Select(p => $"{p.N} {p.S}").ToList();
-        var working = Count("working");
-        var head = $"{Words.Plural(counted.Count, "delegate", "delegates")}{(parts.Count > 0 ? $" · {string.Join(", ", parts)}" : "")}";
-        var link = working > 0 ? $"{working} still working" : "";
-        FoldText = head;
-        FoldLink = link;
-        FoldName = link.Length == 0 ? head : $"{head}{(parts.Count > 0 ? "," : " ·")} {link}";
-        FoldLinkName = working > 1 ? $"{link}, opens the first" : link;
-        FoldWorkingId = working > 0 ? counted[said.IndexOf("working")].Id : null;
+        marks = [.. shown];
+        this.liveTurn = liveTurn;
+        this.start = start;
+        SyncEvents(session.Subagents ?? [], ctx.Time.GetUtcNow());
     }
 
-    static string NameOf(Subagent a) => DelegateLabel.For(a.Name, a.Id);
+    // The lines in the gap after a message: the same object for as long as the card lives, so the
+    // row that draws it keeps its fold open and its focus. The latest message's gap is empty: its
+    // lines are the live exchange's, in Events.
+    public DelegateLines GapAfter(string turnId)
+    {
+        if (!gaps.TryGetValue(turnId, out var g))
+        {
+            gaps[turnId] = g = new DelegateLines();
+            SyncEvents(session.Subagents ?? [], ctx.Time.GetUtcNow());
+        }
+        return g;
+    }
+
+    // The line a piece is in, wherever it is drawn: "N more" expands its own line.
+    public DelegateEvent? LineOf(DelegateEventPart part) =>
+        new[] { live, Earlier }.Concat(gaps.Values).SelectMany(g => g.Events).FirstOrDefault(l => l.Parts.Contains(part));
+
+    static string NameOf(Subagent a) => DelegateLines.NameOf(a);
 
     // The detail from the selected delegate's list entry, and its own words once fetched.
     void SyncDetail(DateTimeOffset now, bool loadingNote = false)

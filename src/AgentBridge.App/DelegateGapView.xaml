@@ -1,0 +1,125 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="AgentBridge.App.DelegateGapView"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:core="using:AgentBridge.App.Core"
+    xmlns:local="using:AgentBridge.App">
+    <!-- The delegate lines in a gap between earlier messages, or the Earlier line above the oldest one shown (ui.md §6.4, #661
+         D1/D4): drawn as the live exchange's in SessionView.xaml, each gap folding on its own. Earlier always folds, under its
+         counts, with no link. -->
+    <StackPanel Spacing="4" AutomationProperties.AutomationId="{x:Bind local:DelegateGapView.Id(Lines.IsEarlier), Mode=OneWay, FallbackValue=DelegateGap}" Visibility="{x:Bind local:Ui.Show(Lines.HasEvents), Mode=OneWay, FallbackValue=Collapsed}">
+        <local:FlowPanel Spacing="12" LineSpacing="0" Visibility="{x:Bind local:Ui.Show(Lines.HasFold), Mode=OneWay, FallbackValue=Collapsed}">
+            <Grid ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <ContentControl VerticalAlignment="Center" Style="{StaticResource AbIconDelegate}" Width="16" Height="16" Foreground="{ThemeResource AbText2}" IsTabStop="False" AutomationProperties.AccessibilityView="Raw" />
+                <local:DisclosureButton
+                    x:Name="Toggle"
+                    Grid.Column="1"
+                    HorizontalAlignment="Left"
+                    MinHeight="32"
+                    Padding="0,4"
+                    BorderThickness="0"
+                    Background="{ThemeResource SubtleFillColorTransparentBrush}"
+                    Foreground="{ThemeResource AbText2}"
+                    CornerRadius="{StaticResource AbRadiusControl}"
+                    AutomationProperties.Name="{x:Bind Lines.FoldName, Mode=OneWay}"
+                    IsExpanded="{x:Bind Lines.Open, Mode=TwoWay}">
+                    <Grid ColumnSpacing="4">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBlock VerticalAlignment="Center" TextWrapping="Wrap" Style="{StaticResource AbTypeMeta}" Text="{x:Bind Lines.FoldText, Mode=OneWay}" />
+                        <ContentControl
+                            x:Name="Chevron"
+                            Grid.Column="1"
+                            Style="{StaticResource AbIconChevron}"
+                            Width="16"
+                            Height="16"
+                            VerticalAlignment="Center"
+                            Foreground="{ThemeResource AbText2}"
+                            AutomationProperties.AccessibilityView="Raw" />
+                    </Grid>
+                </local:DisclosureButton>
+            </Grid>
+            <HyperlinkButton
+                VerticalAlignment="Center"
+                Padding="0"
+                MinHeight="32"
+                FontSize="12"
+                Tag="{x:Bind Lines.FoldWorkingId, Mode=OneWay}"
+                AutomationProperties.Name="{x:Bind Lines.FoldLinkName, Mode=OneWay}"
+                ToolTipService.ToolTip="Show this delegate"
+                Visibility="{x:Bind local:Ui.Show(Lines.HasFoldLink), Mode=OneWay, FallbackValue=Collapsed}"
+                Click="OnDelegateEvent">
+                <TextBlock Text="{x:Bind Lines.FoldLink, Mode=OneWay}" TextWrapping="Wrap" />
+            </HyperlinkButton>
+        </local:FlowPanel>
+        <Border
+            x:Name="Rule"
+            Margin="{x:Bind local:SessionView.RuleMargin(Lines.HasFold), Mode=OneWay}"
+            Padding="{x:Bind local:SessionView.RulePadding(Lines.HasFold), Mode=OneWay}"
+            BorderBrush="{ThemeResource AbStroke2}"
+            BorderThickness="{x:Bind local:SessionView.RuleThickness(Lines.HasFold), Mode=OneWay}"
+            Visibility="{x:Bind local:Ui.Show(Lines.ShowLines), Mode=OneWay, FallbackValue=Collapsed}">
+            <ItemsControl IsTabStop="False" ItemsSource="{x:Bind Lines.Events, Mode=OneWay}">
+                <ItemsControl.ItemsPanel>
+                    <ItemsPanelTemplate>
+                        <StackPanel Spacing="8" />
+                    </ItemsPanelTemplate>
+                </ItemsControl.ItemsPanel>
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="core:DelegateEvent">
+                        <Grid ToolTipService.ToolTip="{x:Bind Tip, Mode=OneWay}">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <ContentControl Margin="0,0,8,0" VerticalAlignment="Center" Style="{StaticResource AbIconDelegate}" Width="12" Height="12" Foreground="{ThemeResource AbText2}" IsTabStop="False" Visibility="{x:Bind local:Ui.Show(Started), Mode=OneWay}" />
+                            <local:StatusGlyphView Margin="0,0,8,0" VerticalAlignment="Center" Size="12" Glyph="{x:Bind GlyphShown, Mode=OneWay}" Visibility="{x:Bind local:Ui.Show(HasGlyph), Mode=OneWay}" />
+                            <ItemsControl Grid.Column="1" IsTabStop="False" ItemsSource="{x:Bind Parts}">
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <local:FlowPanel Spacing="4" LineSpacing="0" />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate x:DataType="core:DelegateEventPart">
+                                        <Grid VerticalAlignment="Center" Margin="{x:Bind local:SessionView.PartMargin(Text, Glued)}">
+                                            <TextBlock VerticalAlignment="Center" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind Text}" Visibility="{x:Bind local:Ui.Show(IsWords)}" />
+                                            <HyperlinkButton
+                                                VerticalAlignment="Center"
+                                                Padding="0"
+                                                MinHeight="0"
+                                                FontSize="12"
+                                                Tag="{x:Bind AgentId}"
+                                                AutomationProperties.Name="{x:Bind Label, Mode=OneWay}"
+                                                ToolTipService.ToolTip="Show this delegate"
+                                                Visibility="{x:Bind local:Ui.Show(IsName)}"
+                                                Click="OnDelegateEvent">
+                                                <TextBlock Text="{x:Bind Text}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                                            </HyperlinkButton>
+                                            <HyperlinkButton
+                                                VerticalAlignment="Center"
+                                                Padding="0"
+                                                MinHeight="0"
+                                                FontSize="12"
+                                                Content="{x:Bind Text}"
+                                                AutomationProperties.Name="{x:Bind Label, Mode=OneWay}"
+                                                Visibility="{x:Bind local:Ui.Show(IsMore)}"
+                                                Click="OnDelegateMore" />
+                                        </Grid>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </Grid>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </Border>
+    </StackPanel>
+</UserControl>

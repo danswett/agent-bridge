@@ -367,6 +367,8 @@
                         Visibility="Collapsed" />
                     <Button x:Name="HistoryRetry" Content="Try again" Click="OnHistoryRetry" AutomationProperties.AutomationId="HistoryRetry" Visibility="Collapsed" />
                     <Button x:Name="HistoryEarlier" Content="Load earlier messages" Click="OnHistoryEarlier" AutomationProperties.AutomationId="LoadEarlierMessages" Visibility="Collapsed" />
+                    <!-- Delegate lines older than the oldest turn drawn, folded under their counts (§6.4, #661 D4). -->
+                    <local:DelegateGapView Lines="{x:Bind Card.Delegates.Earlier, Mode=OneWay, FallbackValue={x:Null}}" />
                     <ItemsRepeater x:Name="HistoryRows" AutomationProperties.AutomationId="History">
                         <ItemsRepeater.Layout>
                             <StackLayout Orientation="Vertical" Spacing="16" />
@@ -484,6 +486,8 @@
                                         </ItemsControl.ItemTemplate>
                                     </ItemsControl>
                                     <TextBlock Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind Note}" Visibility="{x:Bind local:Ui.Some(Note)}" />
+                                    <!-- Delegates that started or reported back after this turn and before the next (§6.4, #661 D1). -->
+                                    <local:DelegateGapView Lines="{x:Bind Gap}" />
                                 </StackPanel>
                             </DataTemplate>
                         </ItemsRepeater.ItemTemplate>

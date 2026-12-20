@@ -1566,7 +1566,7 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
     "5 delegates · 4 reported back › 1 still working". It shows no working glyph. It is closed
     until opened, and expands in
     place to its lines, indented under a rule (Disclosure, §5.3), and is remembered open or
-    closed per session for the visit, never saved to disk. The PWA and the Windows app both
+    closed per gap for the visit, never saved to disk. The PWA and the Windows app both
     draw it, with the same words and counts.
     - **The count is live, and never guessed.** Each delegate in the run is in exactly one
       count, from its entry in `subagents` ([v1-sessions](../protocol/v1-sessions.md#subagent))
