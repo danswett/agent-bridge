@@ -158,6 +158,11 @@ export function currentReply(snapshot, session) {
   return live < 0 ? voice.response : turn.parts.slice(0, live + 1).filter((p) => p.kind === 'response' && p.text).map((p) => p.text).join('\n\n');
 }
 
+// The key PacedReplies holds a reply under: its turn and its part's id, or its place when it has none.
+export function replyKey(turnId, partId, index) {
+  return `${turnId}:${partId ?? index}`;
+}
+
 // machineName(id) -> a known machine's name, or null: an agent's prompt names the machine it came from.
 // reply(key, text): see part(); key names the reply within the turn.
 export function turnView(t, inline = null, machineName = null, reply = null) {
@@ -170,7 +175,7 @@ export function turnView(t, inline = null, machineName = null, reply = null) {
       : from === 'person'
         ? h('div', { class: 'history-prompt' }, sentMessage(t.prompt.text ?? '', 'history-bubble'), timeRow(t.at, 'msg-time-owner'))
         : null;
-  return h('section', { class: 'history-turn', dataset: { turn: t.id } }, prompt, shownParts(t).map((p, i) => part(p, inline, reply && ((text) => reply(`${t.id}:${p.id ?? i}`, text)))), t.truncated ? h('p', { class: 'history-meta history-cut' }, WORDS.cut) : null);
+  return h('section', { class: 'history-turn', dataset: { turn: t.id } }, prompt, shownParts(t).map((p, i) => part(p, inline, reply && ((text) => reply(replyKey(t.id, p.id, i), text)))), t.truncated ? h('p', { class: 'history-meta history-cut' }, WORDS.cut) : null);
 }
 
 // The replies of the latest turn, which the history draws when it holds a question (#8869). That

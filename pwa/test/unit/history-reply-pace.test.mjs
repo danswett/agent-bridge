@@ -2,7 +2,7 @@
 // parsed and drawn through the same pacing as the card's live reply (#2736), not on every update.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { PacedReplies } from '../../js/ui/history-view.js';
+import { PacedReplies, replyKey } from '../../js/ui/history-view.js';
 
 function clock() {
   const c = { now: 0, timers: [], frames: [], ids: 0 };
@@ -82,4 +82,11 @@ test('a reply let go draws its waiting words at once, since its turn may stay dr
   assert.deepEqual(drawn, [[0, 1, 'a'], [0, 2, 'x'], [10, 1, 'a b']]);
   paced.reply('r1', 'a b');
   assert.deepEqual(drawn.at(-1), [510, 3, 'a b'], 'shown again, it is drawn afresh');
+});
+
+// #8901 review: a turn or part id holding ':' and a part id '0' against an id-less part at 0 must not share a key.
+test('replies whose turn and part ids join alike, or an id against a place, keep distinct keys', () => {
+  assert.notEqual(replyKey('a:b', 'c', 0), replyKey('a', 'b:c', 0));
+  assert.notEqual(replyKey('t', '0', 1), replyKey('t', undefined, 0));
+  assert.equal(replyKey('t', 'p', 3), replyKey('t', 'p', 5));
 });
