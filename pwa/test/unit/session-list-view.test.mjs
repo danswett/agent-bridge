@@ -132,7 +132,20 @@ test('the Fleet Health line reads its band and how old it is, never a figure', (
   assert.deepEqual(said({ word: 'healthy', state: 'stale', measuredAt: now - 240000 }), ['Healthy', 'Last measured 4 min ago']);
   assert.deepEqual(said({ word: 'not-measured', state: null, measuredAt: null }), ['Not measured yet', '']);
   assert.deepEqual(said(null), ['Not measured yet', '']);
-  assert.equal(byClass(runningTile([], { health: { word: 'full' }, now }), 'machine-load').length, 0, 'no CPU or Memory figures');
+});
+
+test('the Fleet card draws CPU and Memory from the bridge load record, and none without one', () => {
+  const bars = { state: 'fresh', word: 'Fresh', icon: '\u25cf', ageMs: 2000,
+    cpu: { label: 'CPU (whole machine)', percent: 37.5, text: '37.5%' }, memory: { label: 'Memory used', percent: 62.5, text: '62.5%', free: '6 GB free' } };
+  const drawn = runningTile([], { bars });
+  const meters = byClass(drawn, 'machine-load-track');
+  assert.deepEqual(meters.map((m) => [m.props.role, m.props['aria-label'], m.props['aria-valuenow']]), [['meter', 'CPU', 37.5], ['meter', 'Memory', 62.5]]);
+  assert.deepEqual(byClass(drawn, 'machine-load-value').map(text), ['38%', '63%']);
+  assert.match(text(byClass(drawn, 'machine-load-note')[1]), /Fresh.*6 GB free/);
+  const none = { ...bars, state: 'stale', word: 'Stale', cpu: { ...bars.cpu, percent: null }, memory: { ...bars.memory, percent: null, free: null } };
+  assert.deepEqual(byClass(runningTile([], { bars: none }), 'machine-load-value').map(text), ['No figure', 'No figure']);
+  assert.equal(byClass(runningTile([], { bars: none }), 'machine-load-track').filter((m) => m.props.role === 'meter').length, 0);
+  assert.equal(byClass(runningTile([]), 'machine-load').length, 0, 'no load record, no bars');
 });
 
 test('Fleet keeps reported names during reconnect grace, then clears stale or unheld lists', () => {
