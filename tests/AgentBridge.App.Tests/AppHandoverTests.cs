@@ -17,14 +17,17 @@ public sealed class AppHandoverTests
     }
 
     [Fact]
-    public void A_restart_closes_this_app_only_after_the_new_one_started()
+    public void A_restart_closes_this_app_only_after_the_new_one_confirmed()
     {
         var order = new List<string>();
         ProcessStartInfo? started = null;
-        var why = AppHandover.Start(@"C:\root\current\AgentBridge.exe", "dev", s => { started = s; order.Add("start"); return null; }, () => { order.Add("close"); return true; }, () => { order.Add("close, then start"); return true; });
+        TimeSpan? waited = null;
+        var why = AppHandover.Start(@"C:\root\current\AgentBridge.exe", "dev", s => { started = s; order.Add("start"); return t => { waited = t; return true; }; },
+            () => { order.Add("close"); return true; }, () => { order.Add("close, then start"); return true; });
 
         Assert.Null(why);
         Assert.Equal(["start", "close"], order);
+        Assert.Equal(AppHandover.ConfirmWait, waited);
         Assert.Equal(["--profile", "dev", "--handover"], started!.ArgumentList);
         Assert.True(started.CreateNoWindow);
     }
@@ -32,37 +35,61 @@ public sealed class AppHandoverTests
     [Fact]
     public void A_restart_this_app_cannot_close_for_says_so()
     {
-        Assert.Equal("it could not close", AppHandover.Start(@"C:\root\current\AgentBridge.exe", "dev", _ => null, () => false, () => true));
+        Assert.Equal("it could not close", AppHandover.Start(@"C:\root\current\AgentBridge.exe", "dev", _ => _ => true, () => false, () => true));
     }
 
-    // Q12's P2: an app from before #8955 ignores --handover, finds this one's lock and leaves at once. Main's restart
-    // once this app has let go of the lock then starts it; only if that can't close this one is the person told.
+    // Q12's P2: an app from before #8955 ignores --handover and never confirms. Whether it left at once or is still
+    // starting (and will leave on finding this one's lock), main's restart once this app has let go of the lock starts it.
+    // Only if that can't close this one is the person told.
     [Theory]
     [InlineData(true, null)]
-    [InlineData(false, "it left at once and this app could not close")]
-    public void An_app_that_leaves_at_once_is_started_again_once_this_one_closed(bool canClose, string? said)
+    [InlineData(false, "it did not confirm and this app could not close")]
+    public void An_app_that_does_not_confirm_is_started_again_once_this_one_closed(bool canClose, string? said)
     {
         var order = new List<string>();
-        TimeSpan? waited = null;
-        var why = AppHandover.Start(@"C:\root\current\AgentBridge.exe", "dev", _ => { order.Add("start"); return t => { waited = t; return true; }; },
+        var why = AppHandover.Start(@"C:\root\current\AgentBridge.exe", "dev", _ => { order.Add("start"); return _ => false; },
             () => { order.Add("close"); return true; }, () => { order.Add("close, then start"); return canClose; });
 
         Assert.Equal(said, why);
         Assert.Equal(["start", "close, then start"], order);
-        Assert.Equal(AppHandover.LeftAtOnce, waited);
+    }
+
+    // Q12 R9: alive after the wait is not a handover; only the new app's confirmation is.
+    [Fact]
+    public void An_app_alive_after_the_wait_that_never_confirmed_is_started_again()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var profile = $"t{Guid.NewGuid():N}";
+        using var running = new ManualResetEventSlim();
+        var order = new List<string>();
+        var why = AppHandover.Start(@"C:\root\current\AgentBridge.exe", profile, _ =>
+            {
+                order.Add("start");
+                var ack = new EventWaitHandle(false, EventResetMode.ManualReset, AppHandover.Ack(profile));
+                return t => { using (ack) { return AppHandover.Confirmed(ack, () => running.IsSet, t); } };
+            },
+            () => { order.Add("close"); return true; }, () => { order.Add("close, then start"); return true; },
+            TimeSpan.FromMilliseconds(300));
+
+        Assert.Null(why);
+        Assert.Equal(["start", "close, then start"], order);
     }
 
     [Fact]
-    public void An_app_still_running_after_the_wait_takes_over()
+    public void The_new_app_confirms_before_it_waits_for_the_lock_and_one_that_left_is_not_waited_for()
     {
-        var order = new List<string>();
-        var why = AppHandover.Start(@"C:\root\current\AgentBridge.exe", "dev", _ => { order.Add("start"); return _ => false; },
-            () => { order.Add("close"); return true; }, () => { order.Add("close, then start"); return true; });
+        if (!OperatingSystem.IsWindows()) { return; }
+        var profile = $"t{Guid.NewGuid():N}";
+        using var ack = new EventWaitHandle(false, EventResetMode.ManualReset, AppHandover.Ack(profile));
 
-        Assert.Null(why);
-        Assert.Equal(["start", "close"], order);
+        var clock = Stopwatch.StartNew();
+        Assert.False(AppHandover.Confirmed(ack, () => true, TimeSpan.FromSeconds(10)));
+        Assert.True(clock.Elapsed < TimeSpan.FromSeconds(5));
+        Assert.False(AppHandover.Confirmed(ack, () => false, TimeSpan.FromMilliseconds(50)));
+
+        AppHandover.Confirm(profile);
+        Assert.True(AppHandover.Confirmed(ack, () => false, TimeSpan.FromSeconds(10)));
     }
-
     [Fact]
     public void The_new_app_waits_for_the_old_one_to_let_go_of_the_lock()
     {
