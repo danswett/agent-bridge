@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host;
@@ -73,6 +74,45 @@ public sealed class DeliveryJournalMailboxTests
         Assert.False(reopened.Proves(old.Request, signed));
         Assert.False(reopened.Proves(Guid.NewGuid(), signed));
         Assert.All(lines, line => Assert.DoesNotContain(signed, Encoding.UTF8.GetString(line)));
+    }
+
+    // #8780 Q16: proving a record's digest shares the journal's one HMAC with every write, so it must hold the journal's gate. Run against
+    // mailbox commits, an ungated proof corrupted the MACs being written (held out at restart) or its own answer.
+    [Fact]
+    public void Proving_a_record_while_mailbox_commits_run_corrupts_neither_the_proof_nor_the_persisted_records()
+    {
+        const string signed = "c2lnbmVkLXRleHQtaGFzaC1vZi10aGlydHktdHdvLWJ5dGU";
+        var proven = Item();
+        var items = Enumerable.Range(0, 400).Select(_ => Item()).ToArray();
+        using (var journal = Journal())
+        {
+            journal.Mailboxed(proven, "agent", "normal", 1000, dataSha256: signed);
+            var record = journal.Mailbox("s1").Single().Accepted;
+            var done = false; var wrong = 0;
+            var prover = new Thread(() =>
+            {
+                while (!Volatile.Read(ref done))
+                {
+                    try { if (!journal.Proves(record, signed)) { Interlocked.Increment(ref wrong); } }
+                    catch (CryptographicException) { Interlocked.Increment(ref wrong); }
+                }
+            }) { IsBackground = true };
+            prover.Start();
+            try
+            {
+                foreach (var item in items)
+                {
+                    Accept(journal, item);
+                    journal.CommitMailbox("s1", [new(item.Request, "read")]);
+                }
+            }
+            finally { Volatile.Write(ref done, true); prover.Join(); }
+            Assert.Equal(0, wrong);
+        }
+        using var reopened = Journal(lines.ToArray());
+        Assert.Equal(items.Length + 1, reopened.Mailbox("s1").Count());
+        Assert.All(items, item => Assert.Equal("read", reopened.Mailbox("s1").Single(e => e.Id == item.Request).State));
+        Assert.True(reopened.Proves(proven.Request, signed));
     }
 
     [Fact]

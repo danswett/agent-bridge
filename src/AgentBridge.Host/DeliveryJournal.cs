@@ -498,9 +498,17 @@ public sealed partial class DeliveryJournal : IDisposable
         lock (gate)
         {
             var id = request.ToString("D");
-            var r = Find(request) ?? (mailbox.TryGetValue(id, out var e) ? e.Accepted : null);
-            return r?.ReceiptDigest is { } held && CryptographicOperations.FixedTimeEquals(
-                Encoding.ASCII.GetBytes(held), Encoding.ASCII.GetBytes(Receipt(id, dataSha256)));
+            return (Find(request) ?? (mailbox.TryGetValue(id, out var e) ? e.Accepted : null)) is { } r && Proves(r, dataSha256);
+        }
+    }
+
+    // Holds the gate as every use of the one HMAC must (#8780 Q16): a caller under its own lock (the scheduler's) still shares it.
+    internal bool Proves(DeliveryJournalRecord record, string dataSha256)
+    {
+        lock (gate)
+        {
+            return record.ReceiptDigest is { } held && CryptographicOperations.FixedTimeEquals(
+                Encoding.ASCII.GetBytes(held), Encoding.ASCII.GetBytes(Receipt(record.Header.Id, dataSha256)));
         }
     }
 

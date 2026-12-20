@@ -416,7 +416,10 @@ refused), or one keyed to it (#8018): a new lane admission (typed journal record
 HMAC(journal key, `receipt-digest-v1\0<request>\0<dataSha256>`) inside the record's MAC, never the hash itself, and the probe may carry
 an optional unsigned `asks` (the digest of the text this send sealed, base64url, 43 chars). The receiver echoes `asks` as the answer's
 `dataSha256` only when the record's keyed digest matches it; a wrong or forged `asks` proves nothing, since the sender believes only its own
-digest. Older records carry no `receiptDigest` and prove nothing. Behind an inbox, refused or rate-limited attempt, or an old record
+digest. Older records carry no `receiptDigest` and prove nothing. The keyed digest proves a text only to the sender and target the
+record holds, the same binding as the state it answers (#8763). `receiptDigest` sits inside the record's MAC, so a build older than
+#8018 cannot verify a record written with it and treats that record as unverifiable evidence; rollback must not strip or rewrite it.
+Behind an inbox, refused or rate-limited attempt, or an old record
 after a restart, it carries none and the send stays `unconfirmed`. A receipt carries no reply marker, so a
 reply send (`replyTo`) is not looked up. The original is never sent again
 and never under a new id. Switched off or killed, nothing is asked. `agent.receipt` (`ILiteReceipts`) asks the same way later, one probe
