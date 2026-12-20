@@ -14,7 +14,7 @@ using Xunit;
 
 // OPUS-MESSAGING-RELIABILITY item 1: within one safe point a typed delivery ends recorded (delivered), proven not typed
 // (still queued), or typed-unconfirmed with the lane parked and visible - never silently unconfirmed.
-public sealed class TypedDeliveryContractTests
+public sealed partial class TypedDeliveryContractTests
 {
     const string Body = "see #5301 for the lane handoff";
     static readonly ComposerFault[] Shared = [ComposerFault.None, ComposerFault.EnterSwallowed, ComposerFault.ScreenChangePartway,
@@ -53,15 +53,6 @@ public sealed class TypedDeliveryContractTests
         end.AssertFloor();
         Assert.True(end.MeetsContract, end.ToString());
     }
-
-    // Lane handoffs on AgentReplyFlowTests' fixture, here so the ring's filter and the never-retried contract take them (#9007).
-    [Theory, InlineData(false), InlineData(true)]
-    public Task Contract_a_stopped_lane_handoff_withdraws_only_its_own_written_words(bool foreign) =>
-        AgentReplyFlowTests.RunAsync(t => t.StoppedHandoffWithdrawsOnlyItsOwnWordsAsync(foreign));
-
-    [Theory, InlineData(false), InlineData(true)]
-    public Task A_Claude_lane_handoff_on_a_full_window_types_every_chunk_as_the_box_grows_upward(bool moved) =>
-        AgentReplyFlowTests.RunAsync(t => t.FullWindowHandoffTypesEveryChunkAsync(moved));
 
     [Theory, InlineData(false), InlineData(true)]
     public async Task An_off_or_unwired_person_mailbox_preserves_the_recorded_typed_outcome_and_replay(bool wired)

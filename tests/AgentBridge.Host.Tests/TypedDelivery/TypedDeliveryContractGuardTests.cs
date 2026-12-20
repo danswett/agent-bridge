@@ -42,7 +42,7 @@ public sealed class TypedDeliveryContractGuardTests
 
     // The contract's cases may sit in partial files (#9007), each read for a runtime skip.
     static IEnumerable<string> RuntimeSkips(string folder) =>
-        Directory.EnumerateFiles(folder, "TypedDeliveryContractTests.cs")
+        Directory.EnumerateFiles(folder, "TypedDeliveryContractTests*.cs")
             .Where(f => Regex.IsMatch(File.ReadAllText(f), @"Assert\.Skip|SkipException|Skip\.(?:If|Unless)|\bSkip(?:When|Unless)\b"))
             .Select(f => Path.GetFileName(f));
 

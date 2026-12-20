@@ -6,7 +6,7 @@ public sealed partial class AgentReplyFlowTests
 {
     // Claude P0: on a full window Claude 2.1.334 grows its box upward as the words wrap, its bottom rule fixed, so every
     // chunk must still go; a box whose bottom rule moved too is not the box the last chunk went into, so nothing more goes.
-    // Run by TypedDeliveryContractTests (#9007).
+    // Run as a TypedDeliveryContractTests case (#9007).
     internal async Task FullWindowHandoffTypesEveryChunkAsync(bool moved)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
@@ -38,4 +38,11 @@ public sealed partial class AgentReplyFlowTests
         Assert.Equal(moved ? 2 : 3, console.Plans.Count);
         Assert.Equal(moved ? "" : frame, typed);
     }
+}
+
+public sealed partial class TypedDeliveryContractTests
+{
+    [Theory, InlineData(false), InlineData(true)]
+    public Task A_Claude_lane_handoff_on_a_full_window_types_every_chunk_as_the_box_grows_upward(bool moved) =>
+        AgentReplyFlowTests.RunAsync(t => t.FullWindowHandoffTypesEveryChunkAsync(moved));
 }
