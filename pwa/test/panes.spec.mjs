@@ -594,6 +594,32 @@ test('the inspector can be hidden at three panes, Tools then a tab, and it stays
   await expect(view(page, CLAUDE).locator('.view-tabs')).toBeHidden();
 });
 
+// #1247: at three panes one header control opens and closes the right pane, as the Windows app's
+// does, named for what it does and saying whether the pane is open. Details is in the pane, so no
+// second header button stands for it; below three panes Details keeps its own pressed button.
+test('at three panes one header control shows and hides the inspector, and no Details button beside it', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openDemo(page);
+  const v = await open(page, CLAUDE);
+  const toggle = v.locator('.inspector-button');
+  await expect(v.locator('.session-header .details-button')).toBeHidden();
+  await expect(toggle).toHaveAccessibleName('Hide the inspector');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+  await expect(toggle).toHaveAttribute('aria-controls', await v.locator('.inspector').getAttribute('id'));
+  await toggle.click();
+  await expect(v.locator('.inspector')).toBeHidden();
+  await expect(toggle).toHaveAccessibleName('Show the inspector');
+  await expect(toggle).toHaveAttribute('title', 'Show the inspector');
+  await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  await expect(v.locator('.session-header .details-button')).toBeHidden();
+  await toggle.click();
+  await expect(v.locator('.details')).toBeVisible();
+
+  await page.setViewportSize({ width: 900, height: 900 });
+  await expect(toggle).toBeHidden();
+  await expect(v.locator('.session-header .details-button')).toBeVisible();
+});
+
 test('a row is two lines: the title, then the status and the repository, never the model, SHA, counts or pid', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await openDemo(page);
