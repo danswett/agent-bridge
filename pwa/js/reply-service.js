@@ -163,7 +163,9 @@ export class ReplyService extends AnswerService {
   // returned as is, and nothing more is sent.
   submit({ hostId, sessionId, text, attachments = [] }) {
     if (this.#state) {
-      return this.#state.claim({ hostId, sessionId, text, attachments }, this.uuid).then((record) => {
+      const was = this.get(hostId, sessionId);
+      const replace = was?.state === 'done' && was.outcome === 'unconfirmed' ? was.request : null;
+      return this.#state.claim({ hostId, sessionId, text, attachments }, this.uuid, replace).then((record) => {
         if (!this.#state.active()) { throw new Error('The account changed. Nothing was sent.'); }
         if (this.#state.expired(record) || record.attachments.some((id, i) => attachments[i]?.id !== id) || record.attachments.length !== attachments.length) {
           return this.#recover(record, true);
