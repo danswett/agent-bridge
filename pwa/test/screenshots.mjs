@@ -128,6 +128,8 @@ try {
     });
     await page.waitForFunction(() => Number(document.querySelector('.needs-filter')?.getAttribute('aria-label')?.match(/\d+$/)?.[0]) >= 5);
     await page.locator('.needs-filter').click();
+    // The filtered list draws on a later frame: every row the count names, before the picture.
+    await page.waitForFunction(() => document.querySelectorAll('#session-list .session:not([hidden])').length === Number(document.querySelector('.needs-filter').getAttribute('aria-label').match(/\d+$/)[0]));
     await fixTimes(page);
     await hideBar(page);
     const [toggle, list] = await page.evaluate(() => [document.querySelector('.needs-filter'), document.getElementById('session-list')].map((el) => {

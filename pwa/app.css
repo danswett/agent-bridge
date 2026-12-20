@@ -350,7 +350,7 @@ body[data-signed-in="false"] .content { padding-bottom: max(var(--ab-space-6), v
   body[data-page] .sessions:not([hidden]) { --head-top: 0px; --head-bg: var(--ab-layer); }
   .sessions-head { margin-top: var(--ab-space-5); box-shadow: none; }
   .list-pane { min-height: 0; overflow: auto; padding: 0 var(--ab-space-2) var(--ab-space-4); border-right: 1px solid var(--ab-stroke2); }
-  .list-pane > :not(.session-list, .needs-you, .needs-filter) { margin-left: var(--ab-space-3); margin-right: var(--ab-space-3); }
+  .list-pane > :not(.session-list, .needs-filter) { margin-left: var(--ab-space-3); margin-right: var(--ab-space-3); }
   .session-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   .session-views { flex: 1; min-height: 0; }
   .session-header .icon-button { width: 32px; height: 32px; }
@@ -760,8 +760,6 @@ body[data-conn="busy"] .sessions, body[data-conn="warn"] .sessions, body[data-co
   border-radius: 2px; background: var(--ab-bridge);
 }
 .needs-filter-summary { margin-left: auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ab-text2); font-size: var(--type-meta); font-weight: 400; }
-/* Slice 1 retains the lane, unchanged, except while the filter is active (#2040). */
-.needs-filter[aria-pressed="true"] ~ .needs-you { display: none; }
 @media (min-width: 760px) and (any-pointer: fine) { .needs-filter { min-height: 36px; } }
 @media (forced-colors: active) { .needs-filter[aria-pressed="true"]::before { background: Highlight; forced-color-adjust: none; } }
 
@@ -785,47 +783,8 @@ body[data-conn="busy"] .sessions, body[data-conn="warn"] .sessions, body[data-co
 /* The "new activity" dot: 6 px, Bridge, at the title's trailing edge. */
 .unread-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ab-bridge); flex: none; }
 @media (forced-colors: active) { .unread-dot { background: Highlight; forced-color-adjust: none; } }
-/* Needs you · N (ui.md §6.1, #165): every pending question, above the list and apart from it, in
-   the Needs you role, each entry marked with its glyph (#178). */
-.needs-you { margin: 8px 0 14px; padding: 10px 12px; border: 1px solid var(--ab-needs); border-radius: var(--radius); background: var(--ab-needs-fill); }
-.needs-you-head { margin: 0 0 6px; font-size: .8125rem; line-height: 1.125rem; font-weight: 600; color: var(--ab-needs-head); }
-.needs-you-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
-/* align-content: an entry beside a taller one in the wide grid keeps its lines together. */
-.needs-entry { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 8px; align-items: start; align-content: start; }
-.needs-entry > :not(.needs-mark) { grid-column: 2; }
-.needs-mark { grid-row: 1; display: flex; margin-top: 8px; }
-@media (pointer: coarse) and (not (any-pointer: fine)) { .needs-mark { margin-top: 14px; } }
-.needs-title {
-  min-height: 32px; padding: 0; text-align: left; overflow-wrap: anywhere;
-  font: inherit; font-weight: 600; color: var(--ab-text); background: none; border: 0; cursor: pointer;
-}
-@media (pointer: coarse) and (not (any-pointer: fine)) { .needs-title { min-height: var(--tap); } }
-.needs-title:hover { text-decoration: underline; }
-.needs-line { margin: 0; font-size: .9rem; overflow-wrap: anywhere; }
-/* An approval answered here, its prompt whole: code literal, as on the card. */
-.needs-prompt { font-size: .9rem; }
-.needs-prompt > :first-child { margin-top: 0; }
-.needs-prompt > :last-child { margin-bottom: 4px; }
-/* Never a tint on a role fill, as in a question: a linked `code` would be bridge at 4.41:1 on
-   subtle over the light needs fill (design/tokens.json color.contrast.tints). */
-.needs-prompt.md .md-code, .needs-prompt.md :not(pre) > code { background: var(--ab-card); }
-/* The line reads in the order it runs: no surrounding direction reorders it (hidden characters are
-   refused or shown as escapes, js/needs-you.js). The prompt's code reads as all code does (below). */
-.needs-line { unicode-bidi: plaintext; direction: ltr; }
-.needs-meta { margin: 2px 0 0; font-size: .8rem; color: var(--ab-text2); overflow-wrap: anywhere; }
-.needs-delegate, .needs-at-machine { color: var(--ab-needs-text); font-weight: 600; }
-.needs-age { font-variant-numeric: tabular-nums; }
-.needs-at-machine { margin: 4px 0 0; font-size: .85rem; }
-.needs-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
-.button.needs-approve { background: var(--ab-bridge); border-color: var(--ab-bridge); color: var(--ab-bridge-on); }
-/* In the text colour, not the outcome's: the role colours are checked against the card, not the
-   Needs you fill, and the words say the outcome. */
-.needs-status { margin: 4px 0 0; font-size: .85rem; color: var(--ab-text); overflow-wrap: anywhere; }
-@media (forced-colors: active) {
-  .needs-you { border-color: Highlight; }
-}
 /* An agent that needs sign-in (#800): a banner per machine, agent and account, in the Needs you
-   role, above the lane. Its words aren't selected by a press (§9.1 A13); the code is, whole. */
+   role, above the list. Its words aren't selected by a press (§9.1 A13); the code is, whole. */
 .sign-in-banners { display: grid; gap: 8px; margin: 8px 0 0; }
 .sign-in-banner {
   display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 8px; align-items: start;
@@ -1814,9 +1773,6 @@ summary {
 .choices.approval .choice[aria-pressed="true"].tone-deny { background: var(--ab-danger); color: var(--ab-shell); }
 .toggle:disabled, .choice:disabled, .answer input:disabled, .text-input:disabled, .number-input:disabled { cursor: default; opacity: .6; }
 .choice[aria-pressed="true"]:disabled { opacity: 1; }
-/* Tap to answer (ui.md §6.5): the option or the Needs you button that sent stays pressed, at full
-   opacity, while the rest are disabled: an answer not confirmed or stale reads as the one that went. */
-.needs-actions .button[aria-pressed="true"]:disabled { opacity: 1; }
 
 .answer-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .answer-actions .button { min-width: 8em; }
@@ -1851,15 +1807,15 @@ summary {
 .answer-receipt:empty { padding: 0; }
 :is(.answer-status, .answer-receipt) .receipt-more { color: var(--ab-text2); }
 /* Send's own ring and check (ui.md §5.3, Send and Answer): on the control that sent (Send, the
-   option tapped, or Approve once or Deny in Needs you), the ring while the request is in flight
+   option tapped), the ring while the request is in flight
    (still while this device waits for a machine that isn't connected), then the check for about a
    second once it is delivered (holdCheck), cross-fading back to the button's own glyph. The
    button never changes size or fill: on an icon button they take the glyph's place, and on a
    button of words they sit at its inline end, in a slot kept for them at rest, so they never cover a
    label or a badge, and the button never resizes as they come. */
-.reply .button.send, .answer .button.send, .choice, .needs-actions .button { position: relative; }
+.reply .button.send, .answer .button.send, .choice { position: relative; }
 .choice { padding-inline-end: 30px; }
-.choices.approval .choice, .answer .button.send, .needs-actions .button { padding-inline: 30px; }
+.choices.approval .choice, .answer .button.send { padding-inline: 30px; }
 /* Its words keep their width beside the slots: Send answer is otherwise a fixed width (.button.send). */
 .answer .button.send { width: auto; }
 .reply .button.send > svg { transition: opacity var(--ab-motion-acknowledge-duration) var(--ab-motion-acknowledge-ease); }
@@ -1872,8 +1828,7 @@ summary {
    option alone, the control that sent, never on both (#616 review). */
 .reply .button.send[aria-busy="true"]::after,
 .answer[aria-busy="true"]:not(:has(.choice[aria-pressed="true"])) .button.send:not([hidden])::after,
-.answer[aria-busy="true"] .choice[aria-pressed="true"]::after,
-.needs-entry:is([data-answer="sending"], [data-answer="waiting"]) .button[aria-pressed="true"]::after {
+.answer[aria-busy="true"] .choice[aria-pressed="true"]::after {
   content: ""; position: absolute; inset-block: 0; inset-inline-end: 10px; margin-block: auto; width: 12px; height: 12px;
   border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin var(--ab-motion-progress-period) var(--ab-motion-ease-linear) infinite;
 }
@@ -1884,24 +1839,17 @@ summary {
 :is(.reply .button.send:is([aria-busy="true"], .checked), .answer[aria-busy="true"] .button.send, .answer .button.send.checked):is(:disabled, [aria-disabled="true"]) { opacity: 1; }
 /* Held for a machine that isn't connected, the ring stands still, in Send's ink at full opacity
    (#617): a paler ring fell under 3:1, and in forced colours GrayText on Highlight did too. */
-:is(.reply .button.send.still, .answer.still :is(.button, .choice), .needs-entry.still .button)::after { animation: none; }
+:is(.reply .button.send.still, .answer.still :is(.button, .choice))::after { animation: none; }
 /* Send answer's ring is drawn by a more specific rule than the one above, so it stands still on one
    of its own specificity: it kept turning. */
 .answer.still[aria-busy="true"]:not(:has(.choice[aria-pressed="true"])) .button.send:not([hidden])::after { animation: none; }
-/* The line's room keeps the Needs you entry from growing or shrinking as words come and go, whatever
-   the state: two lines in a phone's lane, where a wait or a busy outcome wraps. Its words stay in the
-   text colour (.needs-status): the role colours are checked against the card, not the Needs you fill. */
-.needs-status { min-height: 1lh; }
-@media (max-width: 759px) { .needs-status { min-height: 2lh; } }
-.needs-status.room { visibility: hidden; }
 @media (forced-colors: active) {
   /* Every word is CanvasText, so every failure says itself in words. Send's ring and check take
      Send's own colours (currentColor, as its arrow does), a still ring too: it stands still. */
-  :is(.answer-status, .answer-receipt, .needs-status):is(.progress, .done, .closed, .warn, .bad), :is(.answer-status, .answer-receipt, .needs-status) .receipt-more { color: CanvasText; }
+  :is(.answer-status, .answer-receipt):is(.progress, .done, .closed, .warn, .bad), :is(.answer-status, .answer-receipt) .receipt-more { color: CanvasText; }
   .reply .button.send[aria-busy="true"]::after,
   .answer[aria-busy="true"]:not(:has(.choice[aria-pressed="true"])) .button.send:not([hidden])::after,
-  .answer[aria-busy="true"] .choice[aria-pressed="true"]::after,
-  .needs-entry:is([data-answer="sending"], [data-answer="waiting"]) .button[aria-pressed="true"]::after { forced-color-adjust: none; border-color: currentColor; border-right-color: transparent; }
+  .answer[aria-busy="true"] .choice[aria-pressed="true"]::after { forced-color-adjust: none; border-color: currentColor; border-right-color: transparent; }
 }
 .question-changed { margin: 8px 0; padding: 4px 12px 10px; border: 1px dashed var(--ab-stroke2); border-radius: 10px; }
 .question-changed .button { margin-top: 8px; }
@@ -1910,8 +1858,7 @@ summary {
 @media (prefers-reduced-motion: reduce) {
   .reply .button.send[aria-busy="true"]::after,
   .answer[aria-busy="true"]:not(:has(.choice[aria-pressed="true"])) .button.send:not([hidden])::after,
-  .answer[aria-busy="true"] .choice[aria-pressed="true"]::after,
-  .needs-entry:is([data-answer="sending"], [data-answer="waiting"]) .button[aria-pressed="true"]::after { animation: none; }
+  .answer[aria-busy="true"] .choice[aria-pressed="true"]::after { animation: none; }
 }
 
 /* ---- ending a session ---- */
@@ -1978,7 +1925,7 @@ summary {
 /* ---- motion (ui.md §5.3) ----
    Only the generated tokens time anything here, and under prefers-reduced-motion they are 0, so
    no rule below needs a reduced-motion rule of its own. js/ui/motion.js draws the motions that
-   answer a change (push, a row arriving, the selection pill, a menu, the Needs you lane's mark);
+   answer a change (push, a row arriving, the selection pill, a menu);
    these are the ones CSS draws by itself.
 
    Press: the pressed fill shows at once on press, and eases back on release. Nothing scales.

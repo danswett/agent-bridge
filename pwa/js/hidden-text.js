@@ -1,6 +1,6 @@
 // Text that is not on screen as it runs (#165, #220): characters drawn as nothing or somewhere
 // other than where they run, and right-to-left letters, which reorder what is drawn around them.
-// The Needs you lane refuses a prompt with either (needs-you.js); every code block, every code
+// Needs you refuses a prompt with either (needs-you.js); every code block, every code
 // span, and all of an approval's card draw them as escapes and read left to right (markdown.js,
 // ui.md §6.4). The app's twin is src/AgentBridge.App.Core/HiddenText.cs: the same sets, the same
 // escapes, so the two never draw one command differently.
@@ -59,7 +59,7 @@ const escape = (c) => {
 };
 
 // Any such character drawn as a visible escape (\u202E), so a line reads in the order it runs:
-// the lane's line, and every code block (#220, #296), whose Copy takes the escapes as drawn.
+// a question's line, and every code block (#220, #296), whose Copy takes the escapes as drawn.
 // rightToLeft: right-to-left letters too. Even in a left-to-right line, punctuation between two
 // of them joins their run and is drawn reversed (bidi rules W6, N1, L2): `echo א#;ב;rm -rf ~`
 // draws as `echo ב;#א;rm -rf ~`, commented out, and runs `rm -rf ~`. The owner's rule (#253,
@@ -84,7 +84,7 @@ export const revealLineSeparators = (text) => String(text ?? '').replace(/\r(?!\
 
 // A host sends an approval's hidden characters and right-to-left letters as escapes (\u202E,
 // \u{E0041}; the host's ShownText.Reveal, #220). Each such escape read back as the character it
-// stands for, so what is said of a message a host escaped (its notes, the Needs you lane's refusal)
+// stands for, so what is said of a message a host escaped (its notes, Needs you's refusal)
 // is what would be said of it as the agent wrote it. Six characters an agent wrote itself count too;
 // an escape of anything else is left as it is. A pair of surrogate escapes is one character, as JSON
 // writes one past the first plane (`\uD83D\uDE00` in a tool's arguments): read as that character,

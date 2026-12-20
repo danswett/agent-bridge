@@ -792,7 +792,7 @@ export function textOf(node) {
 // letters it held, as a code block does. Its notes are read from the message as it came, not as it
 // is drawn: a CRLF is drawn as the line ending it is, but its CR is still in what runs. Bash fails
 // `cd /tmp/scratch\r` and runs the next line's `rm -rf ./*` where it is, and the card said nothing
-// (#423). The Needs you lane refuses the same message (needs-you.js). It has no Copy: it would take
+// (#423). Needs you refuses the same message (needs-you.js). It has no Copy: it would take
 // the whole message, prose and fence lines too, and pasted into bash a line of backticks runs as a
 // command substitution. The caller reads its container left to right.
 export function renderMarkdown(text, doc = document, { approval = false } = {}) {

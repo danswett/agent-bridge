@@ -63,43 +63,6 @@ export function scrollBehavior(doc = globalThis.document) {
   return timing('scroll', { doc }).duration > 0 ? 'smooth' : 'auto';
 }
 
-// The Needs you lane (#165): an entry that arrives once the app is running has its mark fade in,
-// and Approve once's or Deny's outcome rises in under the buttons. The entry, and the command an
-// approval shows, appear at once and never fade, slide or pass under anything.
-//
-// Watched from outside (needs-you-view.js stays as it is) and drawn with the Web Animations API,
-// not CSS: a CSS animation can't tell an entry drawn at start from one arriving, and replays
-// whenever a hidden lane shows again (Back on a phone), which an animation made here never does.
-// fresh(entry): whether an entry that has just appeared is news rather than the app starting.
-export function watchLane(list, { fresh = () => true } = {}) {
-  const Observer = list?.ownerDocument?.defaultView?.MutationObserver;
-  if (!Observer) { return () => {}; }
-  // Every entry ever in the list: an entry reordered, or redrawn in place, is not arriving.
-  const seen = new WeakSet([...list.children]);
-  const observer = new Observer((records) => {
-    const added = new Set();
-    const statuses = new Set();
-    for (const r of records) {
-      if (r.type === 'childList') {
-        for (const n of r.addedNodes) {
-          if (n.nodeType !== 1 || n.parentNode !== list || seen.has(n)) { continue; }
-          seen.add(n);
-          added.add(n);
-          if (fresh(n)) { enter(n.querySelector(':scope > .needs-mark'), 'listItem'); }
-        }
-      } else if (r.target.matches?.('.needs-status') && !r.target.hidden && r.oldValue !== r.target.getAttribute(r.attributeName)) {
-        statuses.add(r.target);
-      }
-    }
-    // An outcome shown or changed on an entry already there; one an entry arrives with is part of it.
-    for (const status of statuses) {
-      if (!added.has(status.closest('.needs-entry'))) { enter(status, 'acknowledge', { dy: 1 }); }
-    }
-  });
-  observer.observe(list, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'class'], attributeOldValue: true });
-  return () => observer.disconnect();
-}
-
 // A question attached inside content that is still sliding in on a push (ui.md §5.3: an
 // approval's command never slides): the push stops travelling and only finishes fading.
 export function stopTravel(el) {
