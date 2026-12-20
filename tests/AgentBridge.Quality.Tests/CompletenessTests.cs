@@ -53,6 +53,56 @@ public class CompletenessTests
     public void A_filter_that_drops_the_typed_delivery_guard_fails_check(string text, bool fails) =>
         Assert.Equal(fails, Completeness.ContractFilters([("quality/run.ps1", text)]).Any(p => p.Kind == "contract-guard"));
 
+    // The typed-delivery ring runs FullyQualifiedName~TypedDelivery over tests/AgentBridge.Host.Tests/TypedDelivery/**, and only
+    // TypedDeliveryContract[Guard]Tests are never retried or skipped (#4791): a case there in another class slips both (#9007).
+    // These classes ran there before the guard; the list only shrinks.
+    static readonly string[] OutsideTypedDeliveryFilter = ["AgentLiteDeliveryTests", "AuditStorageBoundTests", "DeliveryLaneSchedulerTests",
+        "LiteDurableQueuedContractTests", "MailboxActivationTests", "MailboxDeliveryTests", "OrphanPayloadCollisionTests", "OwnerPriorityTests",
+        "PersonReplyMailboxTests", "ReplyPatienceTests", "ResumedReplyTargetTests"];
+
+    [Fact]
+    public void Every_typed_delivery_test_is_in_the_ring_filter_and_every_contract_case_is_never_retried()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        Assert.Contains("--filter \"FullyQualifiedName~TypedDelivery\"", File.ReadAllText(Path.Combine(root, "quality", "catalog.yml")), StringComparison.Ordinal);
+        var folder = Path.Combine(root, "tests", "AgentBridge.Host.Tests", "TypedDelivery");
+        var files = Directory.EnumerateFiles(folder, "*.cs", SearchOption.AllDirectories)
+            .Select(f => (Path.GetRelativePath(root, f).Replace('\\', '/'), File.ReadAllText(f))).ToList();
+        Assert.Empty(TypedDeliveryEscapes(files));
+        // Each listed class still runs there and still misses the filter: one moved out or renamed in comes off the list.
+        var tests = files.SelectMany(f => TypedDeliveryTests(f.Item2)).ToList();
+        Assert.All(OutsideTypedDeliveryFilter, c => Assert.Contains(tests, t => t.Class == c));
+        Assert.All(OutsideTypedDeliveryFilter, c => Assert.DoesNotContain(tests, t => t.Class == c && (t.Space + c).Contains("TypedDelivery", StringComparison.Ordinal)));
+
+        Assert.Single(TypedDeliveryEscapes([("New.cs", "public sealed class NewTests\n{\n    [Fact]\n    public void Delivers() { }\n}\n")]));
+        Assert.Single(TypedDeliveryEscapes([("New.cs", "public sealed partial class DeliveryLaneSchedulerTests\n{\n    [Theory, InlineData(1)]\n    public async Task Contract_holds(int n) { }\n}\n")]));
+        Assert.Empty(TypedDeliveryEscapes([("New.cs", "namespace AgentBridge.Host.Tests.TypedDelivery;\n\npublic sealed class NewTests\n{\n    [Fact]\n    public void Delivers() { }\n}\n")]));
+    }
+
+    static IEnumerable<(string Space, string Class, string Method)> TypedDeliveryTests(string source)
+    {
+        var space = System.Text.RegularExpressions.Regex.Match(source, @"(?m)^namespace\s+(?<n>[\w.]+)\s*;") is { Success: true } n ? n.Groups["n"].Value + "." : "";
+        var classes = System.Text.RegularExpressions.Regex.Matches(source, @"(?m)^(?:\w+\s+)*class\s+(?<c>\w+)");
+        foreach (System.Text.RegularExpressions.Match test in System.Text.RegularExpressions.Regex.Matches(source,
+            @"\[\s*(?:Xunit\.)?\w*(?:Fact|Theory)(?:Attribute)?\b[^\]]*\](?:\s*\[[^\]]*\])*\s*(?:(?:public|internal|private|static|async)\s+)*[\w<>?]+\s+(?<m>\w+)\s*\("))
+        {
+            var owner = classes.LastOrDefault(c => c.Index < test.Index)?.Groups["c"].Value ?? "";
+            yield return (space, owner, test.Groups["m"].Value);
+        }
+    }
+
+    static IEnumerable<string> TypedDeliveryEscapes(IEnumerable<(string Path, string Text)> files)
+    {
+        foreach (var (path, text) in files)
+            foreach (var (space, type, method) in TypedDeliveryTests(text))
+            {
+                if (!(space + type).Contains("TypedDelivery", StringComparison.Ordinal) && !OutsideTypedDeliveryFilter.Contains(type))
+                    yield return $"{path}: {type}.{method} is outside the ring's FullyQualifiedName~TypedDelivery filter";
+                else if (method.StartsWith("Contract", StringComparison.Ordinal) && type is not ("TypedDeliveryContractTests" or "TypedDeliveryContractGuardTests"))
+                    yield return $"{path}: {type}.{method} is a contract case outside TypedDeliveryContractTests, so it may be retried or skipped (#4791)";
+            }
+    }
+
     // The merge waits on the FAST lane only (S2, #4104): main_green's jobs are ci.yml's, never a FULL-lane job of full.yml.
     static readonly IReadOnlyDictionary<string, IReadOnlyList<string>> TwoLanes = new Dictionary<string, IReadOnlyList<string>>
     {
