@@ -1506,6 +1506,26 @@ public sealed class ConversationEndPinTests
 
         Assert.False(view.Pinned, view.PinState());
     }
+    // The same for a remeasure seen with the view still (review on #8511: extent-only 48000 to 48300): it allowed the
+    // closed window's landing, not the next one's, so an unremeasured retreat under a new correction is the reader's.
+    [Fact]
+    public void A_still_remeasure_allowance_ends_with_its_correction_even_when_the_view_did_not_move()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300;
+        view.Moved(48000, final: false);
+        view.ReplyForProbe();
+        view.DrainForProbe();
+
+        view.ReplyForProbe();
+        view.Moved(47900);
+        view.DrainForProbe();
+
+        Assert.False(view.Pinned, view.PinState());
+    }
     // A landing ends with its final view change (review on #8511): a separate final move back before the correction
     // runs is a screen reader's, not more of the landing, and lets go of the end.
     [Fact]
