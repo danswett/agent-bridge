@@ -87,6 +87,56 @@ public sealed class FleetHealthTests
         watch.Dispose();
     }
 
+    // Which is newer is the wire's order, not the order the UI thread happens to run the two posts in: the subscribe's answer and a
+    // load.update arrive on different threads. An update sent before the answer is older than it, one sent after is newer, either way
+    // round on the dispatcher (#7768).
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task An_answer_and_an_update_are_taken_in_wire_order_whichever_the_dispatcher_runs_first(bool reversed, bool updateAfter)
+    {
+        var asked = 0;
+        var answer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var other = new FakeHost { Instance = "run-1" };
+        other.Capabilities.Add(Capabilities.SessionsPatch);
+        other.Capabilities.Add(Capabilities.Load);
+        other.Sessions.Add(Make.Session("a"));
+        other.OnAsync(FleetLoadWatch.Subscribe, async _ =>
+        {
+            if (Interlocked.Increment(ref asked) == 1) { return DemoHost.DemoLoad(); }
+            await answer.Task;
+            return DemoHost.DemoLoad() with { Cpu = new(70, 16) };
+        });
+        other.Start();
+        var ui = new HoldingDispatcher();
+        await using var host = other.Connect(ui);
+        await Wait.UntilAsync(() => host.Sessions.Complete, "the snapshot");
+        var watch = new FleetLoadWatch(host);
+        await Wait.UntilAsync(() => watch.Load?.Cpu?.Percent == 38, "the subscribe's record");
+
+        await other.SendAsync(Events.SessionPatch, new SessionPatch { Id = "a", Base = 9999, Set = JsonSerializer.SerializeToElement(new { status = "working" }) });
+        await Wait.UntilAsync(() => Volatile.Read(ref asked) == 2 && host.Sessions.Complete, "the record asked for again");
+        ui.Hold();
+        var update = DemoHost.DemoLoad() with { Cpu = new(50, 16) };
+        if (!updateAfter)
+        {
+            await other.SendAsync(FleetLoadWatch.UpdateEvent, update);
+            await Wait.UntilAsync(() => ui.QueuedCount == 1, "the update, held");
+        }
+        answer.SetResult();
+        await Wait.UntilAsync(() => ui.QueuedCount == (updateAfter ? 1 : 2), "the answer, held");
+        if (updateAfter) { await other.SendAsync(FleetLoadWatch.UpdateEvent, update); }
+        await Wait.UntilAsync(() => ui.QueuedCount == 2, "the answer and the update, held");
+
+        var held = ui.TakeHeld();
+        if (reversed) { held.Reverse(); }
+        foreach (var a in held) { ui.Post(a); }
+        Assert.Equal(updateAfter ? 50 : 70, watch.Load?.Cpu?.Percent);
+        watch.Dispose();
+    }
     [Fact]
     [Trait("Category", "Network")]
     public async Task The_watch_subscribes_takes_each_update_and_unsubscribes_when_the_card_goes()
