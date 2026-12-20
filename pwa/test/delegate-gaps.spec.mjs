@@ -76,3 +76,22 @@ test('a focused name keeps focus when a new message moves its line from under th
   await expect(moved).toBeVisible();
   await expect(moved).toBeFocused();
 });
+
+test('a focused name in the Earlier line keeps focus when loading earlier messages moves its line into a gap drawn in a later slice', async ({ page }) => {
+  const v = await gapped(page, 160, [{ id: 'old', name: 'Old run', status: 'idle', outcome: 'done', startedAt: 1545, endedAt: 1542 }]);
+  const earlier = v.locator('.history > .delegate-events').first();
+  await earlier.locator('.delegate-fold-toggle').click();
+  const name = earlier.locator('.delegate-fold-lines .delegate-link[data-id="old"]');
+  await name.focus();
+  await expect(name).toBeFocused();
+  const moved = v.locator('.history > [data-turn="t5"] + .delegate-events .delegate-link[data-id="old"]');
+  const load = v.locator('.history-top .history-load');
+  // Loaded without moving focus, page by page, until the turn the line goes after is drawn.
+  for (let i = 0; i < 10 && !(await moved.count()); i++) {
+    const n = await v.locator('.history-turn').count();
+    await load.evaluate((b) => b.click());
+    await expect.poll(async () => (await v.locator('.history-turn').count()) > n || (await moved.count()) > 0, { timeout: 15000 }).toBe(true);
+  }
+  await expect(moved).toBeVisible();
+  await expect(moved).toBeFocused();
+});
