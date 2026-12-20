@@ -1,6 +1,8 @@
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Host.Delivery.Launch;
 
@@ -52,21 +54,22 @@ internal static class SessionConsoleImage
                 var image = Get();
                 if (ReferenceEquals(held?.Image, image) && OperatingSystem.IsWindows())
                 {
-                    return new(image, SessionConsoleImage.Prepare(image, out _, trusted: true));
+                    return new(image, SessionConsoleImage.Prepare(image, out _, trusted: true), held!.Share());
                 }
                 held?.Dispose();
                 held = null;
                 var lease = SessionConsoleImage.Prepare(image, out var verified);
                 held = verified;
-                return new(image, lease);
+                return new(image, lease, verified.Share());
             }
         }
     }
 
-    internal sealed class Prepared(Snapshot image, FileStream lease) : IDisposable
+    // Shares the cache's hold, so a refresh that drops it cannot unpin a copy this start still uses.
+    internal sealed class Prepared(Snapshot image, FileStream lease, Held? verified = null) : IDisposable
     {
         public string Executable => image.Executable;
-        public void Dispose() => lease.Dispose();
+        public void Dispose() { lease.Dispose(); verified?.Dispose(); }
     }
 
     // Hashes: each file's SHA-256 in the package, in the order of Files.
@@ -77,10 +80,16 @@ internal static class SessionConsoleImage
 
     // Every file of a copy, open for reading and shared only for reading: on Windows none can then be written,
     // deleted or renamed, nor its folder moved, so a copy verified through these handles stays verified.
+    // Counted: the files close when the cache and every Prepared sharing it have let go.
     internal sealed class Held(Snapshot image, FileStream[] files) : IDisposable
     {
+        int owners = 1;
         public Snapshot Image => image;
-        public void Dispose() { foreach (var file in files) { file.Dispose(); } }
+        public Held Share() { Interlocked.Increment(ref owners); return this; }
+        public void Dispose()
+        {
+            if (Interlocked.Decrement(ref owners) == 0) { foreach (var file in files) { file.Dispose(); } }
+        }
     }
 
     public static string Executable => Current.Executable;
@@ -204,6 +213,8 @@ internal static class SessionConsoleImage
 
     // Holds every file of the copy, then hashes each through its handle: null when one is missing or differs from
     // its package, so a copy cut short, partly deleted or altered at the same length is never started.
+    // On Windows each handle must also resolve to its own path: a junction or symlink anywhere on it (#8751)
+    // could be swapped later, but with none, every folder above a held file is pinned until it closes.
     static Held? Hold(Snapshot image)
     {
         if (image.Hashes is not { } hashes || hashes.Length != image.Files.Length) { return image.Files.Length == 0 ? new(image, []) : null; }
@@ -212,16 +223,39 @@ internal static class SessionConsoleImage
         {
             for (var i = 0; i < image.Files.Length; i++)
             {
-                files.Add(new FileStream(Path.Combine(image.Folder, image.Files[i]), FileMode.Open, FileAccess.Read, FileShare.Read));
+                var path = Path.Combine(image.Folder, image.Files[i]);
+                files.Add(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read));
+                if (OperatingSystem.IsWindows() && !Unlinked(files[^1].SafeFileHandle, path)) { return null; }
                 if (!SHA256.HashData(files[^1]).AsSpan().SequenceEqual(hashes[i])) { return null; }
             }
             Held intact = new(image, [.. files]);
             files.Clear();
             return intact;
         }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        // A directory where a file belongs is denied: damaged, so copied again.
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException) { return null; }
         finally { foreach (var file in files) { file.Dispose(); } }
     }
+
+    // Whether the open file is the one its path names with no link followed: the handle's final path equals the
+    // path's long form, which keeps the link names a final path would replace by their targets.
+    static bool Unlinked(SafeFileHandle handle, string path)
+    {
+        var final = new char[1024];
+        var n = GetFinalPathNameByHandleW(handle, final, (uint)final.Length, 0);
+        var full = new char[1024];
+        var m = GetLongPathNameW(path, full, (uint)full.Length);
+        if (n == 0 || n >= final.Length || m == 0 || m >= full.Length) { return false; }
+        var real = new string(final, 0, (int)n);
+        real = real.StartsWith(@"\\?\UNC\", StringComparison.Ordinal) ? @"\\" + real[8..] : real.StartsWith(@"\\?\", StringComparison.Ordinal) ? real[4..] : real;
+        return string.Equals(real, new string(full, 0, (int)m), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(SafeFileHandle hFile, [Out] char[] lpszFilePath, uint cchFilePath, uint dwFlags);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetLongPathNameW(string lpszShortPath, [Out] char[] lpszLongPath, uint cchBuffer);
 
     internal static void Prune(Snapshot image)
     {

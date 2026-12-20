@@ -156,9 +156,11 @@ still waits for every headless keeper to be between turns, then suspends them an
 their sessions ([inbox-contract.md](protocol/inbox-contract.md) §7.6): a busy keeper delays it, never
 interrupted. A copy already in the cache is used only when every file matches its source's SHA-256 (#8717),
 so a copy cut short, partly deleted or altered at the same length is moved aside and copied again. The host
-hashes a copy once per process, then holds every file open shared only for reading until its package changes,
-so on Windows the verified copy cannot be written, deleted or moved while that host may start it; other
-platforms hash it at every start. When the copy cannot be prepared, a capped launch refuses,
+hashes a copy once per process, then holds every file open shared only for reading until its package changes
+and every start that used it has ended, so on Windows the verified copy cannot be written, deleted or moved
+while that host may start it; other platforms hash it at every start. On Windows a copy reached through a
+junction or symbolic link anywhere on its path is never trusted (#8751), so the held files pin the path
+the host starts from. When the copy cannot be prepared, a capped launch refuses,
 while an uncapped console or a keeper starts from the installation and logs one line, and then blocks app
 updates while it runs.
 Runtime copies contain no launch prompts or credentials. On Windows, preparing a new copy prunes idle versions;
