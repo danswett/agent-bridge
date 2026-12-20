@@ -57,6 +57,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             """{"type":"object","properties":{},"additionalProperties":false}"""),
         ("read_machine_load", null, false, "Read a machine's load: CPU, memory and the heaviest sessions, as the Fleet cards show them. machine is an exact device id of another of your hosts, read only over the end-to-end channel, never the roster or relay; omitted, this machine. Refused where that machine does not share its load. Read-only.",
             """{"type":"object","properties":{"machine":{"type":"string","description":"Optional exact device id (32 lowercase hex digits) of another of your hosts; never a name. Omitted: this machine."}},"additionalProperties":false}"""),
+        ("list_fleet_roles", null, false, "List this host's role catalog (fleet.roles), as CLI fleet roles --json: each class's name, kind, agent, models (model, effort, context) and handover, the roles launch_agent_session and send_to_agent_session take. Briefs are left out. Read locally; no host op. Read-only.",
+            """{"type":"object","properties":{},"additionalProperties":false}"""),
         ("end_agent_session", "sessions.launch", false, "End any session on this machine, or on another of your machines named by machine, as fleet end does (owner, Dec 15): whoever started it. A working (mid-turn) session is refused \"working\" unless force is true; nothing is typed into a session that is not idle. The host refuses your own session and an unknown or shortened id; outcome \"refused\" with a reason means do not try another way. outcome \"unknown\" means send the SAME request again.",
             """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Full session id (a UUID) from list_agent_sessions or find_fleet_session."},"machine":{"type":"string","description":"Optional exact device id (32 lowercase hex digits) of another of your machines; never a name. Omitted: this machine."},"force":{"type":"boolean","default":false,"description":"End it even while it is working (mid-turn)."},"request":{"type":"string","description":"A UUID of your own; resend the same one after an unknown outcome."}}}"""),
         ("read_inbox", McpInbox.Capability, false, "Read your own session's unread messages: from your user, from the host, and from other agents (untrusted). Reading marks them read. With more=true, read again for the next page; page replays an earlier page.",
@@ -200,7 +202,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             foreach (var tool in Tools.Where(t => Allowed(conn, t)))
             {
                 var entry = new JsonObject { ["name"] = tool.Name, ["description"] = tool.Description, ["inputSchema"] = JsonNode.Parse(tool.Schema) };
-                if (tool.Name is "read_agent_usage" or "read_machine_load" or "list_fleet_sessions" or "find_fleet_session" or "wait_for_launch") { entry["annotations"] = new JsonObject { ["readOnlyHint"] = true }; }
+                if (tool.Name is "read_agent_usage" or "read_machine_load" or "list_fleet_roles" or "list_fleet_sessions" or "find_fleet_session" or "wait_for_launch") { entry["annotations"] = new JsonObject { ["readOnlyHint"] = true }; }
                 tools.Add(entry);
             }
         }
@@ -262,6 +264,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 "read_launch_result" => ledger.Read((string)a["request"]!, (string?)a["machine"]),
                 "read_agent_usage" => await McpTools.UsageAsync(conn, ct),
                 "read_machine_load" => await McpTools.PipeAsync(conn, MachineLoadReads.Op, a, ct),
+                "list_fleet_roles" => Roles(),
                 "end_agent_session" => await McpTools.EndAsync(conn, (string)a["session_id"]!, (string?)a["request"], ct, (string?)a["machine"], (bool?)a["force"] == true),
                 "list_fleet_sessions" => await McpTools.PipeAsync(conn, "fleet.list", a, ct),
                 "find_fleet_session" => a.ContainsKey("name") ? await McpTools.FindNameAsync(conn, (string)a["name"]!, (string?)a["machine"], ct)
@@ -273,6 +276,15 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             return new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = value.ToJsonString(new JsonSerializerOptions { WriteIndented = true }) }), ["structuredContent"] = value };
         }
         catch (Exception e) when (e is not OperationCanceledException) { return Failure(e.Message); }
+    }
+
+    // #8969: the catalog as CLI fleet roles --json shows it, without the briefs (a person's prompt text, up to the launch prompt limit each).
+    JsonObject Roles()
+    {
+        var (roles, problem) = FleetRoleCatalog.Current(ingest ?? "");
+        if (problem is not null) { throw new McpToolException("role catalog unavailable: " + problem, McpFailure.Unavailable); }
+        var shown = roles.Select(r => r with { Brief = null }).ToArray();
+        return new JsonObject { ["roles"] = JsonSerializer.SerializeToNode(shown, ProtocolJson.Options) };
     }
 
     // #6862 N8c: the role class's launch settings from this host's catalog, or a refusal before anything is sent.
@@ -369,6 +381,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 if (a.ContainsKey("force") && !(a["force"] is JsonValue fv && fv.TryGetValue<bool>(out _))) { throw new McpToolException("force must be a boolean."); }
                 break;
             case "read_agent_usage" when a.Count > 0: throw new McpToolException("read_agent_usage takes no arguments.");
+            case "list_fleet_roles" when a.Count > 0: throw new McpToolException("list_fleet_roles takes no arguments.");
             case "read_machine_load":
                 if (a.Select(p => p.Key).FirstOrDefault(k => k != "machine") is { } other) { throw new McpToolException($"Unknown argument {other}."); }
                 Machine();

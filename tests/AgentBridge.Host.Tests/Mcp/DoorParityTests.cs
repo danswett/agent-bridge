@@ -35,6 +35,7 @@ public sealed partial class DoorParityTests
         ["get_launch_options"] = new("fleet options", "FleetOptionsCommands.cs", new() { ["machine"] = "--target" }),
         ["read_agent_usage"] = new("usage", "SessionCommands.cs", new()),
         ["read_machine_load"] = new(null, null, new() { ["machine"] = null }),
+        ["list_fleet_roles"] = new("fleet roles", "FleetRoleCatalog.cs", new()),
         ["end_agent_session"] = new("fleet end", "FleetEndCommands.cs", new()
         { ["session_id"] = "--session-id", ["machine"] = "--target", ["force"] = "--force", ["request"] = "--request" }),
         ["read_inbox"] = new("inbox read", "InboxReadCommand.cs", new() { ["through"] = "--through", ["page"] = "--page", ["session"] = "--session-id" }),
@@ -50,12 +51,12 @@ public sealed partial class DoorParityTests
     };
 
     // CLI verbs an agent may run that have no MCP tool. Person-only verbs (fleet flags, fleet headless, reply, history) are out of scope.
-    static readonly string[] CliOnlyVerbs = ["fleet roles", "agents claim-seat", "watch", "meter"];
+    static readonly string[] CliOnlyVerbs = ["agents claim-seat", "watch", "meter"];
 
     // Every CLI flag that is about the CLI itself, not the op.
     static readonly HashSet<string> CliPlumbing = ["--json", "--profile"];
 
-    const int Ceiling = 48;
+    const int Ceiling = 47;
     static readonly HashSet<string> Gaps =
     [
         "read_machine_load:no-cli",
@@ -72,7 +73,6 @@ public sealed partial class DoorParityTests
         "find_fleet_session.include:no-cli",
         "find_fleet_session.fresh:no-cli",
         "resume_agent_session.version:no-cli",
-        "fleet roles:no-mcp",
         "agents claim-seat:no-mcp",
         "watch:no-mcp",
         "meter:no-mcp",
