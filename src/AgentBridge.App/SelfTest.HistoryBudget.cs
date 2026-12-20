@@ -538,14 +538,14 @@ static partial class SelfTest
                 && growth.GetProperty("extent").GetDouble() == 100,
                 $"records all growing-reply values on {(atBottom ? "pass at the scroll tolerance" : "failure outside the scroll tolerance")}");
         }
-        foreach (var (followed, tabbed, arrived, offset, status, gates) in new[]
+        foreach (var (followed, tabbed, arrived, offset, gates) in new[]
         {
-            (true, true, true, 98.5, "INFO", true),
-            (true, true, true, 98.4, "WARN", true),
-            (false, true, true, 98.5, "INFO", false),
-            (true, false, true, 98.5, "INFO", false),
-            (true, true, false, 98.5, "INFO", false),
-            (false, false, false, 98.4, "WARN", false),
+            (true, true, true, 98.5, true),
+            (true, true, true, 98.4, false),
+            (false, true, true, 98.5, false),
+            (true, false, true, 98.5, false),
+            (true, true, false, 98.5, false),
+            (false, false, false, 98.4, false),
         })
         {
             var result = new Dictionary<string, object?>();
@@ -553,14 +553,12 @@ static partial class SelfTest
             var gated = new List<bool>();
             ReportHistoryHeaderGrowth(followed, tabbed, arrived, offset, 100, (ok, _) => gated.Add(ok), log.Add, result);
             var evidence = JsonSerializer.SerializeToElement(result);
-            var report = evidence.GetProperty("historyHeaderGrowthReport");
-            check(report.GetProperty("status").GetString() == status
-                && report.GetProperty("issue").GetString() == "https://github.com/danswett/agent-bridge/issues/2579"
-                && report.GetProperty("message").GetString() is { } message
-                && log.Count == 1 && log[0].Contains(status) && log[0].Contains(message)
-                && gated.Count == 1 && gated[0] == gates
-                && evidence.GetProperty("historyHeaderGrowth").GetProperty("atBottom").GetBoolean() == (status == "INFO"),
-                $"reports the growing-reply offset as {status} and preserves prerequisite gating");
+            check(gated.Count == 1 && gated[0] == gates
+                && !evidence.TryGetProperty("historyHeaderGrowthReport", out _)
+                && log.Count == 1 && log[0].Contains($"{offset:0.0} of 100.0", StringComparison.Ordinal)
+                && !log[0].Contains("WARN", StringComparison.Ordinal) && !log[0].Contains("/issues/", StringComparison.Ordinal)
+                && evidence.GetProperty("historyHeaderGrowth").GetProperty("atBottom").GetBoolean() == (offset >= 98.5),
+                $"gates the growing-reply offset at {offset:0.0} of 100 ({(gates ? "passes" : "fails")}) with no quarantine");
         }
     }
 
