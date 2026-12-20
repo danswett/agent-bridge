@@ -443,7 +443,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     // Resumable sessions left out because their folders were not checked in time.
-    internal sealed record Omission(int Count, string Reason);
+    internal sealed record Omission(int Count, string Reason, int Unreadable = 0);
 
     // The options, with what a launch needs that a client is not sent: each launcher's
     // executable and each resumable session's entry.

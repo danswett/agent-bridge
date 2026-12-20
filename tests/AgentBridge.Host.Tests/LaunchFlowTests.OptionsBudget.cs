@@ -23,7 +23,7 @@ public sealed partial class LaunchFlowTests
     }
 
     // newest first: App (checked), API (the stuck one when hold), App (older).
-    async Task<(LaunchService Service, FakeTimeProvider Time, Held Held)> BudgetedAsync(bool hold, Action? onHeld = null)
+    async Task<(LaunchService Service, FakeTimeProvider Time, Held Held)> BudgetedAsync(bool hold, Action? onHeld = null, IInputOwnership? ownership = null)
     {
         var now = DateTimeOffset.UtcNow;
         Resumable(Newest, app, "Newest", now.AddHours(-1));
@@ -41,6 +41,7 @@ public sealed partial class LaunchFlowTests
             Config = Config(),
             PlatformSupported = true,
             IsSystemDirectory = _ => false,
+            InputOwnership = ownership,
             PassEnded = () => held.Ended.TrySetResult(),
             BeforeFolderCheck = (folder, _) =>
             {
@@ -75,6 +76,26 @@ public sealed partial class LaunchFlowTests
             Assert.DoesNotContain("Stuck", System.Text.Json.JsonSerializer.Serialize(resolved.Options.ResumableIncomplete, AgentBridge.Protocol.ProtocolJson.Options));
             Assert.Equal(new LaunchService.Omission(2, "deadline"), resolved.Omitted);
             Assert.Contains("left out 2 resumable sessions", await held.Logged.Task.WaitAsync(Patience));
+        }
+        finally { held.Release.Set(); }
+    }
+
+    // #8484 review: sessions left out at the budget and ones whose ownership could not be read are counted apart, and the log names both.
+    [Fact]
+    public async Task A_budget_omission_and_an_unreadable_ownership_store_are_both_reported()
+    {
+        var (service, time, held) = await BudgetedAsync(hold: true, ownership: new AgentBridge.Host.InboxInputOwnership(() => throw new IOException("locked"), _ => { }));
+        try
+        {
+            var call = service.OptionsResolvedAsync();
+            await held.Reached.Task.WaitAsync(Patience);
+            time.Advance(TimeSpan.FromSeconds(60));
+            var resolved = await call.WaitAsync(Patience);
+
+            Assert.Equal(new LaunchService.Omission(3, "unreadable: IOException", 1), resolved.Omitted);
+            var line = await held.Logged.Task.WaitAsync(Patience);
+            Assert.Contains("1 whose input ownership could not be read (IOException)", line);
+            Assert.Contains("2 whose folders were not checked within 60 s", line);
         }
         finally { held.Release.Set(); }
     }

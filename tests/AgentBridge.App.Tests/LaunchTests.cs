@@ -438,7 +438,8 @@ public sealed class LaunchTests : IAsyncLifetime
     // Chief S54 (Dec 18, owner P1): plain words in place of the code, and the session to open; a host from before sends the code alone.
     [Theory]
     [InlineData(true, "This session is still running headless. Open it instead.")]
-    [InlineData(false, "This session is still running headless. Open it from the list instead.")]
+    // #8484 review: an older host sent the code alone for a stale row or an unreadable store too, so it does not say the session runs.
+    [InlineData(false, "Couldn't resume this session. If it's still in the session list, open it from there.")]
     public async Task A_resume_of_a_session_still_running_headless_says_so_and_offers_to_open_it(bool current, string expected)
     {
         outcome = _ => current
@@ -458,6 +459,19 @@ public sealed class LaunchTests : IAsyncLifetime
         var asked = Volatile.Read(ref optionsAsked);
         outcome = _ => new LaunchResult(LaunchOutcome.Refused, "This session is still running headless. Open it instead.") { Code = "unsupported:console-retired", Session = "headless-1" };
         ui.Post(launch.Launch);
+
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > asked, "choices reloaded");
+    }
+
+    // #8484 review: any refused resume may mean the list offered a session it should not have (an unreadable store, a stale keeper row).
+    [Fact]
+    public async Task A_refused_resume_reloads_the_choices()
+    {
+        await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > 0 && launch.CanReload, "first choices");
+        var asked = Volatile.Read(ref optionsAsked);
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "Can't check running sessions: IOException");
+        ui.Post(() => { launch.Resume = Pick(launch.Resumes, "old-1"); launch.Launch(); });
 
         await Wait.UntilAsync(() => launch.State == "refused", "refused");
         await Wait.UntilAsync(() => Volatile.Read(ref optionsAsked) > asked, "choices reloaded");
@@ -587,6 +601,8 @@ public sealed class LaunchTests : IAsyncLifetime
 
         Assert.True(launch.ShowResumeIncomplete);
         Assert.Equal("Can't check running sessions: IOException. Reload choices to try again.", launch.ResumeIncompleteText);
+        // #8484 review: a cause that is not a bare type name may carry a path or message, so it is never shown.
+        Assert.Equal(LaunchViewModel.ResumeIncomplete("deadline"), LaunchViewModel.ResumeIncomplete(@"unreadable: C:\Users\me\inbox.db is locked"));
     }
 
     [Fact]
