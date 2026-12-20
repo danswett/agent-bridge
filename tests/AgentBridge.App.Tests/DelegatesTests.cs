@@ -723,6 +723,43 @@ public sealed class DelegatesTests : IAsyncLifetime
         Assert.Empty(Lines(TestUi.Read(() => d.GapAfter("t1"))));
     }
 
+    // A new message moves the live exchange's lines into the gap after the message before it: they
+    // stay the same lines, open and expanded as the person left them, and the new live fold starts
+    // closed rather than taking the old one's state (#8934 review).
+    [Fact]
+    public async Task Lines_that_stop_being_live_keep_their_fold_and_expansion_and_the_new_live_fold_starts_closed()
+    {
+        var d = await Show(Of("move", 1, [.. new[] { "a", "b", "c" }.Select((id, i) => Delegate(id, "X" + i, started: -8 + i / 4.0)), Delegate("e", "Echo", started: -7)]));
+        ui.Post(() => d.Place([new("t1", Now.AddMinutes(-30)), new("t2", Now.AddMinutes(-10))], liveTurn: "t2", start: false));
+        var shared = TestUi.Read(() => d.Events[0]);
+        ui.Post(() => { d.EventsOpen = true; shared.Expanded = true; });
+
+        ui.Post(() => d.Place([new("t1", Now.AddMinutes(-30)), new("t2", Now.AddMinutes(-10)), new("t3", Now.AddMinutes(-1))], liveTurn: "t3", start: false));
+
+        var t2 = TestUi.Read(() => d.GapAfter("t2"));
+        Assert.Same(shared, TestUi.Read(() => t2.Events[0]));
+        Assert.True(TestUi.Read(() => (t2.Open, shared.Expanded)) == (true, true));
+        Assert.False(TestUi.Read(() => d.EventsOpen));
+    }
+    // A gap's "still working" link goes as its last working delegate finishes: focus on it goes to
+    // the same gap's fold button while the fold stays (§9.1 A4, ui.md §6.4), as the live fold's does.
+    [Fact]
+    public async Task Focus_on_a_gaps_still_working_link_goes_to_its_own_fold_button_when_the_link_goes()
+    {
+        Session Two(int rev, bool done) => Of("gf", rev, Delegate("a", "Alpha", status: SubagentStatus.Ended, started: -20) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-16) },
+            Delegate("b", "Bravo", status: SubagentStatus.Ended, started: -19) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-15) },
+            done ? Delegate("w", "Whiskey", status: SubagentStatus.Ended, started: -18) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-2) } : Delegate("w", "Whiskey", started: -18),
+            Delegate("e", "Echo", started: -3));
+        var d = await Show(Two(1, done: false));
+        ui.Post(() => d.Place([new("t1", Now.AddMinutes(-30)), new("t2", Now.AddMinutes(-10))], liveTurn: "t2", start: false));
+        var g = TestUi.Read(() => d.GapAfter("t1"));
+        Assert.Equal(FoldFocus.Stay, TestUi.Read(() => g.FocusAfterChange(fromToggle: false)));
+
+        await Show(Two(2, done: true));
+        Assert.Equal((true, false), TestUi.Read(() => (g.HasFold, g.HasFoldLink)));
+        Assert.Equal(FoldFocus.Toggle, TestUi.Read(() => g.FocusAfterChange(fromToggle: false)));
+        Assert.Equal(FoldFocus.Stay, TestUi.Read(() => g.FocusAfterChange(fromToggle: true)));
+    }
     // "N more" in a gap's line or in Earlier expands that line: LineOf finds it wherever it is drawn.
     [Fact]
     public async Task N_more_in_an_earlier_gap_is_found_in_its_own_line()
