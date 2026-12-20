@@ -62,7 +62,10 @@ public sealed class RelayMessageRecoveryFenceTests
         source.Process = new(42, DateTimeOffset.UnixEpoch.AddMilliseconds(400)); // #8927: a restart's re-estimate keeps it
         Assert.True(current());
         Assert.False(revoked());
-        source.Process = new(42, DateTimeOffset.UnixEpoch.AddSeconds(2));
+        source.Process = new(42, DateTimeOffset.UnixEpoch.AddSeconds(2)); // #8939: a same-pid start mismatch alone is held
+        Assert.False(current());
+        Assert.False(revoked());
+        source.Process = new(43, DateTimeOffset.UnixEpoch);
         Assert.False(current());
         Assert.True(revoked());
     }

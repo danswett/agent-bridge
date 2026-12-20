@@ -710,6 +710,7 @@ public sealed partial class AgentLiteDeliveryTests
     [InlineData("payload", false)]
     [InlineData("account", true)]
     [InlineData("process", true)]
+    [InlineData("start", false)]
     public async Task Restart_rechecks_current_authority_and_only_positive_revocation_drops(string change, bool dropped)
     {
         if (!OperatingSystem.IsWindows()) { return; }
@@ -724,7 +725,8 @@ public sealed partial class AgentLiteDeliveryTests
             if (change == "question") { f.Asking = true; }
             if (change == "payload") { File.WriteAllBytes(Path.Combine(folder, "delivery-queue", Guid.Parse(Req).ToString("N") + ".bin"), [1, 2, 3]); }
             if (change == "account") { f.Account = "other"; }
-            if (change == "process") { f.ProcessAt = f.ProcessAt.AddSeconds(2); }
+            if (change == "process") { f.ProcessId = 43; }
+            if (change == "start") { f.ProcessAt = f.ProcessAt.AddSeconds(2); } // #8939: same pid outside StartSlack is held, not dropped
             f.Status = SessionStatus.Idle;
             using var reopened = DurableComposition(f, folder);
             await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add);
@@ -732,7 +734,7 @@ public sealed partial class AgentLiteDeliveryTests
             Assert.Empty(f.Typed);
             Assert.Equal(change == "payload" ? DeliveryOfferState.Unconfirmed : dropped ? DeliveryOfferState.Dropped : DeliveryOfferState.Queued,
                 reopened.Status(Guid.Parse(Req), Target, new("SENDER/sess-9"))!.State);
-            f.Remote = AgentMessagingSettings.OwnAccount; f.ProcessKnown = true; f.Asking = false;
+            f.Remote = AgentMessagingSettings.OwnAccount; f.ProcessKnown = true; f.Asking = false; f.ProcessAt = DateTimeOffset.UnixEpoch;
             pump.Wake(Target); await pump.WhenIdleAsync();
             Assert.Equal(dropped || change == "payload" ? 0 : 1, f.Typed.Count);
         }
