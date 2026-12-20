@@ -17,6 +17,26 @@ public sealed class RegistryNegotiationTests
     public void A_reader_that_does_not_advertise_keeps_the_legacy_frame(string hello, int max) =>
         Assert.Equal(max, RosterFields.ReaderFrameMax(JsonSerializer.Deserialize<JsonElement>(hello)));
 
+    // #8996 N3: a host lists its metadata groups in every hello. A relay from before N2 reads hello.registry only by named
+    // member, so the list changes nothing it reads; this test compiles and passes unchanged against that relay.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_metadata_group_list_leaves_every_older_hello_reading_unchanged(bool shards)
+    {
+        JsonElement Hello(bool metadata) => JsonSerializer.SerializeToElement(new Dictionary<string, object>
+        {
+            ["t"] = "hello", ["kind"] = "host", ["start"] = "boot", ["releaseHint"] = true,
+            ["registry"] = new Dictionary<string, object> { ["maxFrameBytes"] = 131072, ["stale"] = true, ["pages"] = true, ["shards"] = shards }
+                .Concat(metadata ? [KeyValuePair.Create("metadata", (object)new[] { "displayRole", "name", "lifecycle", "launch", "assignment", "queue", "usage", "machine" })] : [])
+                .ToDictionary(),
+        });
+        static object Read(JsonElement h) => (RosterFields.ReaderFrameMax(h), RosterFields.ReaderHandlesStale(h), RosterFields.ReaderHandlesPages(h),
+            RosterFields.ReaderHandlesShards(h), AgentBridge.Protocol.ReleaseHints.IsCapable(h));
+        Assert.Equal((131072, true, true, shards, true), Read(Hello(metadata: true)));
+        Assert.Equal(Read(Hello(metadata: false)), Read(Hello(metadata: true)));
+    }
+
     [Theory]
     [InlineData(0, null)]
     [InlineData(1, "too-large")]

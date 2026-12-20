@@ -277,6 +277,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         Func<RosterVerifier?>? healthSource, Func<int, JsonElement, FleetSession?>? reuse)
     {
         var name = MachineName(header);
+        rec = TrustMetadata(rec, HostKey(healthSource is null ? healthRoster : healthSource(), id));
         var stale = header.TryGetProperty("stale", out var st) && st.ValueKind == JsonValueKind.True;
         var sessions = new List<FleetSession>();
         var truncated = false;
@@ -384,17 +385,26 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         s.TryGetProperty("startedAt", out var v) && v.ValueKind == JsonValueKind.String && v.GetString() is { Length: 20 } text
         && DateTimeOffset.TryParseExact(text, "yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out _) ? text : null;
 
-    static MachineHealth? ReadHealth(RosterVerifier? roster, string id, JsonElement record)
+    static MachineHealth? ReadHealth(RosterVerifier? roster, string id, JsonElement record) =>
+        record.TryGetProperty("health", out var health) && record.TryGetProperty("machine", out var machine) && machine.ValueKind == JsonValueKind.String
+        && machine.GetString() == id && HostKey(roster, id) is { } key && FleetRecordSigning.Verify(record, key) ? MachineHealth.Read(health) : null;
+
+    // The signing key of a host the pinned roster serves, or null when this reader can verify nothing from it.
+    internal static byte[]? HostKey(RosterVerifier? roster, string id)
     {
-        if (roster is null || !record.TryGetProperty("health", out var health)
-            || !record.TryGetProperty("machine", out var machine) || machine.ValueKind != JsonValueKind.String || machine.GetString() != id) { return null; }
+        if (roster is null) { return null; }
         lock (roster)
         {
             return roster.AcceptHostSign && roster.Serving.TryGetValue(id, out var add) && !roster.SignerKeyCollides(add)
-                && roster.Graph[add].Body.Device is { Kind: RosterKinds.Host, HostSign: { } key }
-                && FleetRecordSigning.Verify(record, key) ? MachineHealth.Read(health) : null;
+                && roster.Graph[add].Body.Device is { Kind: RosterKinds.Host, HostSign: { } key } ? key : null;
         }
     }
+
+    // #8996: with the host's key, metadata stands only when `sig` holds over the base and `msig` over the whole; otherwise, or for
+    // an assembled page set (whose msig is page 0's alone), the record reads as its base. Without a key nothing is verified and the record reads as it always has.
+    internal static JsonElement? TrustMetadata(JsonElement? rec, byte[]? key) =>
+        rec is { ValueKind: JsonValueKind.Object } r && key is not null && RosterMetadataSignature.Carries(r)
+        && (r.TryGetProperty("head", out _) || !FleetRecordSigning.Verify(r, key) || !FleetRecordSigning.VerifyMetadata(r, key)) ? RosterMetadataSignature.Base(r) : rec;
 
     static DateTimeOffset? LastSeen(JsonElement frame) =>
         frame.TryGetProperty("lastSeen", out var value) && value.ValueKind != JsonValueKind.Null ? value.GetDateTimeOffset() : null;

@@ -104,10 +104,12 @@ public sealed class FleetMetadataSizeTests(ITestOutputHelper output)
     {
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var q = key.ExportParameters(false).Q;
-        var signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(record), bytes =>
+        var signed = FleetRecordSigning.SignWithMetadata(JsonSerializer.SerializeToElement(record), bytes =>
             P256.FromRaw(key.SignData(bytes, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation)));
         Assert.True(FleetRecordSigning.Verify(signed, [4, .. q.X!, .. q.Y!]));
-        var reserve = 96 - signed.GetProperty("sig").GetString()!.Length;
+        // #8996: a record carrying metadata also carries `msig`; reserve both at maximum width.
+        var reserve = 96 - signed.GetProperty("sig").GetString()!.Length
+            + (signed.TryGetProperty(RosterMetadataSignature.Member, out var msig) ? 96 - msig.GetString()!.Length : 0);
         var size = Encoding.UTF8.GetByteCount(signed.GetRawText()) + reserve;
         var frame = JsonSerializer.SerializeToElement(new
         {
@@ -193,7 +195,7 @@ public sealed class FleetMetadataSizeTests(ITestOutputHelper output)
             row["state"] = "idle";
         }
         var size = SignedSize(record);
-        Assert.Equal(17_787, size);
+        Assert.Equal(17_893, size);
         Assert.True(size > RegistryStreamProtocol.LegacyMaxRecordBytes);
     }
 

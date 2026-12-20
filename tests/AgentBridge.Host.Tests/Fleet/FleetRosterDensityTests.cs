@@ -39,7 +39,7 @@ public sealed class FleetRosterDensityTests(ITestOutputHelper output)
         """)!;
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var q = key.ExportParameters(false).Q;
-        foreach (var (count, expected) in new[] { (13, 15481), (32, 37065), (57, 65465), (58, 66601), (64, 73417) })
+        foreach (var (count, expected) in new[] { (13, 15587), (32, 37171), (57, 65571), (58, 66707), (64, 73523) })
         {
             var rows = new JsonArray();
             for (var i = 0; i < count; i++)
@@ -51,11 +51,12 @@ public sealed class FleetRosterDensityTests(ITestOutputHelper output)
             var record = new JsonObject { ["v"] = 1, ["machine"] = new string('a', 32), ["epoch"] = new string('b', 16),
                 ["seq"] = 1, ["at"] = At, ["truncated"] = false, ["sessions"] = rows, ["machineMetadata"] = machine.DeepClone() };
             record["machineMetadata"]!["counts"]![1]!["working"] = count;
-            var signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(record), bytes =>
+            var signed = FleetRecordSigning.SignWithMetadata(JsonSerializer.SerializeToElement(record), bytes =>
                 P256.FromRaw(key.SignData(bytes, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation)));
             Assert.True(FleetRecordSigning.Verify(signed, [4, .. q.X!, .. q.Y!]));
             var bytes = Encoding.UTF8.GetByteCount(signed.GetRawText());
-            var reserved = bytes + 96 - signed.GetProperty("sig").GetString()!.Length;
+            // #8996: both `sig` and `msig` at maximum width.
+            var reserved = bytes + 192 - signed.GetProperty("sig").GetString()!.Length - signed.GetProperty(RosterMetadataSignature.Member).GetString()!.Length;
             Assert.Equal(expected, reserved);
             Assert.True(reserved <= RegistryStreamProtocol.MaxRecordBytes);
             output.WriteLine($"rows={count}; signed={bytes}; signed with maximum signature width={reserved}");

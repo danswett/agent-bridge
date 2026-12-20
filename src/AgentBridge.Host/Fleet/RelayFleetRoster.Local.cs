@@ -82,10 +82,11 @@ public sealed partial class RelayFleetRoster
                     if (members?.Contains(input.Id) == false) { continue; }
                     if (input.Source is not { } source) { parsed.AddRange(Parse([input.Frame()], healthSource: healthRoster)); continue; }
                     var last = reduced.GetValueOrDefault(input.Id);
+                    var key = HostKey(healthRoster?.Invoke(), input.Id);
                     // A shard revision is never reused: its revocation fence depends on the device roster, not only its bytes (cut 6).
                     var shard = input.Record is { ValueKind: JsonValueKind.Object } sr && sr.TryGetProperty("view", out _);
                     var memo = !shard && last is { } r && r.Name == input.Name && r.Live == input.Live && r.LastSeen == input.LastSeen && r.Start == input.Start && r.Present == input.Present
-                        && SameBytes(r.Source, source) ? r : Reduce(input, source, last);
+                        && SameBytes(r.Source, source) && SameKey(r.Key, key) ? r : Reduce(input, source, last, key);
                     next[input.Id] = memo;
                     parsed.Add(memo.Machine);
                 }
@@ -123,12 +124,15 @@ public sealed partial class RelayFleetRoster
     // index of the last parse keeps its FleetSession (ReadSession is pure). Rows are held from the registry
     // cache's own merged rows, which are never disposed; retained session fields own session-sized documents.
     // Membership is checked before the memo, so a roster change needs no reset. Guarded by the cache lock.
-    sealed record Reduced(JsonElement Source, string? Name, bool Live, DateTimeOffset? LastSeen, FleetMachine Machine, JsonElement[] Rows, string? Start = null, bool Present = false);
+    sealed record Reduced(JsonElement Source, string? Name, bool Live, DateTimeOffset? LastSeen, FleetMachine Machine, JsonElement[] Rows, string? Start = null, bool Present = false, byte[]? Key = null);
     Dictionary<string, Reduced> reduced = new(StringComparer.Ordinal);
 
-    Reduced Reduce(ReconciledFrame input, JsonElement source, Reduced? prior)
+    // Metadata trust follows the host key (#8996), so a key change rereads the row and its kept rows are the ones read.
+    static bool SameKey(byte[]? a, byte[]? b) => a is null ? b is null : b is not null && a.AsSpan().SequenceEqual(b);
+
+    Reduced Reduce(ReconciledFrame input, JsonElement source, Reduced? prior, byte[]? key)
     {
-        var rec = input.Record;
+        var rec = TrustMetadata(input.Record, key);
         var rows = rec is { ValueKind: JsonValueKind.Object } r && r.TryGetProperty("sessions", out var list)
             && list.ValueKind == JsonValueKind.Array ? list.EnumerateArray().ToArray() : [];
         // Clone() on the registry's non-disposable elements would retain the entire historical machine frame.
@@ -139,7 +143,7 @@ public sealed partial class RelayFleetRoster
         if (prior is not null && machine.Sessions.Count == prior.Machine.Sessions.Count
             && machine.Sessions.Zip(prior.Machine.Sessions).All(p => ReferenceEquals(p.First, p.Second)))
         { machine = machine with { Sessions = prior.Machine.Sessions }; }
-        return new(source, input.Name, input.Live, input.LastSeen, machine, rows, input.Start, input.Present);
+        return new(source, input.Name, input.Live, input.LastSeen, machine, rows, input.Start, input.Present, key);
     }
 
     static bool SameBytes(JsonElement a, JsonElement b)

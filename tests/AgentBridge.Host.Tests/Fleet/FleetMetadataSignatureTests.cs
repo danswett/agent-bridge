@@ -47,8 +47,8 @@ public sealed class FleetMetadataSignatureTests
             bytes => P256.FromRaw(key.SignData(bytes, HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))).GetRawText())!.AsObject();
         Assert.True(FleetRecordSigning.Verify(RosterMetadataSignature.Base(E(signed)), point));
         Assert.True(FleetRecordSigning.VerifyMetadata(E(signed), point));
-        // A reader that checks `sig` over the whole record fails: it must check the base (N3).
-        Assert.False(FleetRecordSigning.Verify(E(signed), point));
+        // N3: `sig` is checked over the base, so a whole record verifies too.
+        Assert.True(FleetRecordSigning.Verify(E(signed), point));
 
         var swapped = signed.DeepClone().AsObject();
         (swapped["sig"], swapped[RosterMetadataSignature.Member]) = (signed[RosterMetadataSignature.Member]!.DeepClone(), signed["sig"]!.DeepClone());

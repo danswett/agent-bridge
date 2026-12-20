@@ -8,11 +8,11 @@
   "machineAdded": 462,
   "typicalRoleOnlyAdded": 169,
   "cases": {
-    "enriched32": { "rows": 32, "signed": 37289, "frame": 37589, "page": 80836 },
-    "enrichedSupported": { "rows": 13, "signed": 15572, "frame": 15872, "page": 33583 },
-    "enrichedNext": { "rows": 14, "signed": 16715, "frame": 17015, "page": 36070 },
+    "enriched32": { "rows": 32, "signed": 37395, "frame": 37695, "page": 80942 },
+    "enrichedSupported": { "rows": 13, "signed": 15678, "frame": 15978, "page": 33689 },
+    "enrichedNext": { "rows": 14, "signed": 16821, "frame": 17121, "page": 36176 },
     "legacy64": { "rows": 64, "signed": 12283, "frame": 12583, "page": 37718 },
-    "legacyRole64": { "rows": 64, "signed": 23099, "frame": 23399, "page": 59350 },
-    "maximumNewBudgets": { "rows": 1, "signed": 1975, "frame": 2275, "page": 3927 }
+    "legacyRole64": { "rows": 64, "signed": 23205, "frame": 23505, "page": 59456 },
+    "maximumNewBudgets": { "rows": 1, "signed": 2081, "frame": 2381, "page": 4033 }
   }
 }
