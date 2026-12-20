@@ -155,6 +155,10 @@ Publish only the intersection advertised by `ready.capabilities` on THIS
 connection, with explicit producer sharing consent. Missing/malformed/unknown
 capabilities omit unsupported groups. The relay advertises every group (#4969 R2);
 no producer publishes them until reader negotiation and relay-side omission land (#8996).
+A signed record with metadata signs `sig` over its base (no session `metadata`,
+`machineMetadata` or `msig`) and `msig` over the whole record under
+`agent-bridge fleet registry metadata v1`; readers list the groups they take whole
+in `hello.registry.metadata` ([roster.md](roster.md)).
 Legacy `rosterSessionRole`, `rosterEvidence`, `rosterSessionId` stay independent;
 `rosterDisplayRole` retains the coexistence rule above.
 Readers must explicitly negotiate the same version/group projection before

@@ -519,6 +519,14 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   admits each group; a group the relay does not name still refuses the record
   ([roster-r2-transport.md](../design/roster-r2-transport.md)). No producer publishes R2 groups
   until reader negotiation and relay-side omission for old readers land (#8996).
+  A signed record that carries metadata (any session `metadata` or `machineMetadata`) signs `sig` over
+  its base, the record without that metadata or `msig`, and carries `msig` over the whole record minus
+  both signatures under the context `agent-bridge fleet registry metadata v1`, so a relay can serve the
+  base unchanged to a reader that did not take every group it carries. Ingress refuses signed metadata
+  without `msig`, and `msig` without `sig` or metadata (shard views carry none); unsigned metadata
+  carries neither. A reader lists the groups it takes whole in `hello.registry.metadata`, an array of
+  at most 16 unique strings drawn from the group names above; unknown names are ignored and anything
+  malformed counts as none. The relay does not project and no host advertises yet (#8996 N2, N3).
   `o` holds 1..7 `untrusted` observations, each used by at
   least one group; only `usage` takes a `partial` one. `displayRole` needs a person or
   launcher claim and a known value `{role,roleId?}` (including `manual`, with a canonical
