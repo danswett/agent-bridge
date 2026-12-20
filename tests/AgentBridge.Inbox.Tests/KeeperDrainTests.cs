@@ -540,6 +540,28 @@ public sealed class KeeperDrainTests : IDisposable
         keeper.Dispose();
     }
 
+    // #8088 Gq9i3: a steer whose admission receipt was never written (the keeper failed after the call) reads steer-settled when it is first
+    // reconciled after its turn ended, straight from its claim.
+    [Fact]
+    public async Task A_steer_reconciled_from_its_claim_once_its_turn_ended_is_settled()
+    {
+        using var host = Store();
+        var (a, b) = (Admit(host, P("a")), Admit(host, P("b", MessageClass.Urgent)));
+        var (agent, adapter, _, keeper) = await Acp(steering: true);
+        Assert.Equal(S.ProviderAdmitted, (await keeper.DispatchAsync(a)).Receipt!.State);
+        var running = await agent.Next();
+        keeper.Fault = p => { if (p == "after-call") { throw new IOException("store backpressure"); } };
+        var steered = keeper.DispatchAsync(b);
+        agent.Reply(await agent.Next(), """{"outcome":"injected"}""");
+        await Assert.ThrowsAsync<IOException>(() => steered);
+        keeper.Fault = null;
+        agent.Reply(running, """{"stopReason":"end_turn"}""");
+        await WaitUntil(() => adapter.Running is null);
+        Assert.True(await keeper.ReconcileAsync());
+        Assert.Equal(new Receipt(S.ProviderAdmitted, false, InboxHost.SteerSettled), host.Outcome(b)!.Value.Receipt);
+        keeper.Dispose();
+    }
+
     // A keeper's stack over the real ACP adapter and an in-memory agent, negotiated; its host does not dispatch at start.
     async Task<(CopilotAcpAdapterTests.FakeAgent Agent, CopilotAcpAdapter Adapter, KeeperJournal Journal, InboxHost Keeper)> Acp(bool steering = false, string session = "ls")
     {

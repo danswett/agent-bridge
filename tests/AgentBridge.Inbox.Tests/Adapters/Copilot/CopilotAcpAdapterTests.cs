@@ -186,7 +186,7 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(await agent.Silent());
     }
     [Fact]
-    public async Task Sends_while_a_turn_runs_are_held_never_refused_or_typed_then_submitted_in_fifo_order()
+    public async Task Sends_while_a_turn_runs_are_held_never_refused_or_typed_then_submitted_urgent_first_then_in_fifo_order()
     {
         await Ready();
         agent.Update("available_commands_update");
@@ -201,14 +201,15 @@ public sealed class CopilotAcpAdapterTests
         // And the keeper's report to its host counts the urgent one (KeeperTurnReport).
         Assert.Equal(("acp-turn-1", 2, 1), adapter.TurnReport is { } t1 ? (t1.Turn, t1.Held, t1.Urgent) : default);
         agent.Reply(first, """{"stopReason":"end_turn"}""");
-        var next = await Prompted("second");
-        Assert.Equal(Outcome.Admitted, (await second.WaitAsync(HangGuard)).Outcome);
-        Assert.Equal(("acp-turn-2", 1), adapter.Running is { } r2 ? (r2.Turn, r2.Held) : default);
-        Assert.Equal(1, adapter.TurnReport?.Urgent);
-        Assert.True(await agent.Silent() && !third.IsCompleted);
-        agent.Reply(next, """{"stopReason":"max_tokens"}""");
-        await Prompted("third");
+        // Urgent mail goes ahead of normal mail held before it (#8088 GlsQn).
+        var next = await Prompted("third");
         Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await third.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
+        Assert.Equal(("acp-turn-2", 1), adapter.Running is { } r2 ? (r2.Turn, r2.Held) : default);
+        Assert.Equal(0, adapter.TurnReport?.Urgent);
+        Assert.True(await agent.Silent() && !second.IsCompleted);
+        agent.Reply(next, """{"stopReason":"max_tokens"}""");
+        await Prompted("second");
+        Assert.Equal(Outcome.Admitted, (await second.WaitAsync(HangGuard)).Outcome);
         Assert.Equal<string>(["negotiated", "turn-start", "turn-end:end_turn", "turn-start", "turn-end:max_tokens", "turn-start"], await Events(6));
     }
     static Envelope Urgent(string text, OriginKind from = OriginKind.Agent) => Env(text) is var e
@@ -275,6 +276,218 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Admitted, (await adapter.SendAsync(Urgent("idle"), default).WaitAsync(HangGuard)).Outcome);
         await Prompted("idle");
     }
+    sealed class Ticks : TimeProvider
+    {
+        public long Now;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref Now);
+        public void Add(TimeSpan by) => Interlocked.Add(ref Now, by.Ticks);
+    }
+    async Task<JsonElement> Steered(string text, string answer = "injected")
+    {
+        var steer = await agent.Next();
+        Assert.Equal(("_session/steering", text), (steer.GetProperty("method").GetString(), steer.GetProperty("params").GetProperty("prompt")[0].GetProperty("text").GetString()));
+        agent.Reply(steer, $$"""{"outcome":"{{answer}}"}""");
+        return steer;
+    }
+    // Nothing waits on a turn held open by background agents: an agent's urgent mail limited inside the minute is steered once the minute is
+    // up, and normal mail once held HoldBound, each at most one a minute. A steer not injected is never tried again: it goes as the next prompt.
+    [Fact]
+    public async Task Held_mail_is_steered_into_a_running_turn_when_due_at_most_one_a_minute()
+    {
+        var time = new Ticks();
+        adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait, time: time);
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var a = adapter.SendAsync(Urgent("a"), default);
+        await Steered("a");
+        Assert.Equal(Outcome.Admitted, (await a.WaitAsync(HangGuard)).Outcome);
+        var b = adapter.SendAsync(Urgent("b"), default);
+        var minute = await clock.Pending(CopilotAcpAdapter.SteerEvery);
+        Assert.True(await agent.Silent() && !b.IsCompleted);
+        time.Add(CopilotAcpAdapter.SteerEvery);
+        minute.SetResult();
+        await Steered("b");
+        Assert.Equal((Outcome.Admitted, S.ProviderAdmitted), await b.WaitAsync(HangGuard) is var r ? (r.Outcome, r.State) : default);
+        var c = adapter.SendAsync(Env("c"), default);
+        var bound = await clock.Pending(CopilotAcpAdapter.HoldBound);
+        Assert.True(await agent.Silent() && !c.IsCompleted);
+        time.Add(CopilotAcpAdapter.HoldBound);
+        _ = adapter.SendAsync(Env("d"), default); // held after c: c's failed steer keeps c ahead of it (#8134 GrDJr)
+        bound.SetResult();
+        await Steered("c", "promptRequired");
+        Assert.True(await agent.Silent() && !c.IsCompleted);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("c");
+        Assert.Equal(Outcome.Admitted, (await c.WaitAsync(HangGuard)).Outcome);
+    }
+    // A turn the runtime started itself is a steering target too: held mail never waits on its idle, even once held HoldBound.
+    [Fact]
+    public async Task Held_mail_is_steered_into_a_turn_the_runtime_started()
+    {
+        var time = new Ticks();
+        adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait, time: time);
+        await Ready(meta: Steering);
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start").AsTask().WaitAsync(HangGuard);
+        _ = adapter.SendAsync(Urgent("/compact", OriginKind.Person), default); // a slash command is never steered: it waits for idle (#8134 GquGM)
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        await Steered("now");
+        Assert.Equal((Outcome.Admitted, "acp-run-1"), await urgent.WaitAsync(HangGuard) is var u ? (u.Outcome, u.NativeId) : default);
+        var c = adapter.SendAsync(Env("c"), default);
+        var bound = await clock.Pending(CopilotAcpAdapter.HoldBound);
+        Assert.True(await agent.Silent() && !c.IsCompleted);
+        time.Add(CopilotAcpAdapter.HoldBound);
+        bound.SetResult();
+        await Steered("c");
+        Assert.Equal((Outcome.Admitted, "acp-run-1"), await c.WaitAsync(HangGuard) is var r ? (r.Outcome, r.NativeId) : default);
+        Runtime("assistant.idle");
+        agent.Reply(await Prompted("/compact"), """{"stopReason":"end_turn"}""");
+        await adapter.SendAsync(Env("next"), default);
+        await Prompted("next");
+    }
+    // Q12 on #8134: a runtime turn that ends and is succeeded before the steer is written is never steered (the mail goes as the next prompt);
+    // one succeeded after it is written leaves the steer unknown, never credited to the old turn.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [InlineData(null)] // #8134 GquGS: answered as the transport closes, never settled by that close
+    public async Task A_steer_is_never_credited_to_a_runtime_turn_that_was_succeeded(bool? beforeWrite)
+    {
+        // Closed as the steer's answer is taken, before the adapter acts on it (cancelling its answer bound runs this inline).
+        if (beforeWrite is null) { adapter = new(new AcpClient(agent), @"C:\work", wait: (d, ct) => { if (d == CopilotAcpAdapter.SteerAnswerWithin) { ct.Register(() => { agent.Close(); SpinWait.SpinUntil(() => adapter.Running is null, HangGuard); }); } return Task.Delay(d, ct); }); }
+        await Ready(meta: Steering);
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start").AsTask().WaitAsync(HangGuard);
+        void Succeed() { Runtime("assistant.idle"); Runtime("assistant.turn_start", """{"turnId":"1"}"""); Assert.True(SpinWait.SpinUntil(() => adapter.Running?.Turn == "acp-run-2", HangGuard)); }
+        if (beforeWrite == true) { adapter.BeforeWrite = _ => { adapter.BeforeWrite = null; Succeed(); return true; }; }
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        if (beforeWrite == true)
+        {
+            Assert.True(await agent.Silent());
+            Runtime("assistant.idle");
+            agent.Reply(await Prompted("now"), """{"stopReason":"end_turn"}""");
+            Assert.Equal((Outcome.Admitted, "acp-turn-1"), await urgent.WaitAsync(HangGuard) is var p ? (p.Outcome, p.NativeId) : default);
+            return;
+        }
+        var steer = await agent.Next();
+        if (beforeWrite == false) { Succeed(); }
+        agent.Reply(steer, """{"outcome":"injected"}""");
+        Assert.Equal(Outcome.Unknown, (await urgent.WaitAsync(HangGuard)).Outcome);
+    }
+    // Quiesce pauses steering as it pauses prompts: mail due while quiesced keeps custody and is steered once resumed.
+    [Fact]
+    public async Task Nothing_is_steered_while_quiesced_and_held_mail_goes_on_resume()
+    {
+        var time = new Ticks();
+        adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait, time: time);
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var c = adapter.SendAsync(Env("c"), default);
+        var bound = await clock.Pending(CopilotAcpAdapter.HoldBound);
+        await adapter.QuiesceAsync(default);
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        time.Add(CopilotAcpAdapter.HoldBound);
+        bound.SetResult();
+        Assert.True(await agent.Silent() && !c.IsCompleted && !urgent.IsCompleted);
+        await adapter.ResumeAsync(adapter.RuntimeEpoch, default);
+        await Steered("now");
+        await Steered("c");
+        Assert.Equal(Outcome.Admitted, (await c.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+    }
+    // One steer is out at a time, so the first chosen (urgent before held) is the first written: a second waits for the first's answer.
+    [Fact]
+    public async Task A_second_steer_waits_for_the_first_steers_answer()
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var a = adapter.SendAsync(Urgent("a", OriginKind.Person), default);
+        var steer = await agent.Next();
+        Assert.Equal("a", steer.GetProperty("params").GetProperty("prompt")[0].GetProperty("text").GetString());
+        var b = adapter.SendAsync(Urgent("b", OriginKind.Person), default);
+        Assert.True(await agent.Silent() && !b.IsCompleted);
+        agent.Reply(steer, """{"outcome":"injected"}""");
+        Assert.Equal(Outcome.Admitted, (await a.WaitAsync(HangGuard)).Outcome);
+        await Steered("b");
+        Assert.Equal(Outcome.Admitted, (await b.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+    }
+    // Q16 #8134 P1: a steer never answered holds the one-steer guard only SteerAnswerWithin. It is then left reconciling, never sent again, and
+    // later urgent and held mail goes on; its late answer changes nothing.
+    [Fact]
+    public async Task A_steer_never_answered_releases_the_guard_after_its_bound_and_is_never_sent_again()
+    {
+        Clocked();
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var a = Urgent("a", OriginKind.Person);
+        var sentA = adapter.SendAsync(a, default);
+        var lostSteer = await agent.Next();
+        var b = adapter.SendAsync(Urgent("b", OriginKind.Person), default);
+        var held = adapter.SendAsync(Env("held"), default);
+        Assert.True(await agent.Silent() && !sentA.IsCompleted && !b.IsCompleted);
+        (await clock.Pending(CopilotAcpAdapter.SteerAnswerWithin)).SetResult();
+        Assert.Equal((Outcome.Unknown, "outcome-unknown:steer-unanswered"), await sentA.WaitAsync(HangGuard) is var r ? (r.Outcome, r.Reason) : default);
+        await Steered("b");
+        Assert.Equal(Outcome.Admitted, (await b.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(lostSteer, """{"outcome":"promptRequired"}""");
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("held");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
+        Assert.True(await agent.Silent());
+        Assert.Equal((Outcome.Unknown, "reconciling"), await adapter.QueryOutcomeAsync(a.Fields.OperationId, default) is var q ? (q.Outcome, q.Reason) : default);
+    }
+    // R10 P1: a turn whose prompt response was unreadable is lost (it stays current, never ended), so nothing is steered into it: no urgent
+    // mail, and no steer timer re-arming for held mail against a target that will never settle it.
+    [Fact]
+    public async Task Nothing_is_steered_into_a_lost_turn()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait, time: new Ticks());
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        agent.Reply(await Prompted("first"), """{"unexpected":true}""");
+        Assert.Equal<string>(["negotiated", "turn-start", "unknown"], await Events(3));
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        var normal = adapter.SendAsync(Env("later"), default);
+        Assert.True(await agent.Silent() && !urgent.IsCompleted && !normal.IsCompleted);
+        await Assert.ThrowsAsync<TimeoutException>(() => clock.Pending(CopilotAcpAdapter.HoldBound).WaitAsync(TimeSpan.FromMilliseconds(200)));
+    }
+    // R10 P3: mail cancelled while its steer is being answered is withdrawn when the steer is not taken, never sent later as a prompt.
+    [Theory]
+    [InlineData("promptRequired")]
+    [InlineData("error")]
+    public async Task A_steer_not_taken_after_its_mail_was_cancelled_is_withdrawn_never_prompted(string answer)
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        using var cts = new CancellationTokenSource();
+        var sent = adapter.SendAsync(Urgent("now"), cts.Token);
+        var steer = await agent.Next();
+        Assert.Equal("_session/steering", steer.GetProperty("method").GetString());
+        cts.Cancel();
+        if (answer == "error") { agent.Say("""{"jsonrpc":"2.0","id":ID,"error":{"code":-32601,"message":"no"}}""".Replace("ID", steer.GetProperty("id").GetInt64().ToString())); }
+        else { agent.Reply(steer, """{"outcome":"promptRequired"}"""); }
+        Assert.Equal((Outcome.Refused, "withdrawn-before-prompt", true), await sent.WaitAsync(HangGuard) is var r ? (r.Outcome, r.Reason, r.ProvenNoEffect) : default);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        Assert.True(await agent.Silent());
+        // Not cancelled, a steer not taken goes back to the FIFO with its withdrawal armed again: a cancel then still withdraws it.
+        await adapter.SendAsync(Env("second"), default);
+        var second = await Prompted("second");
+        using var later = new CancellationTokenSource();
+        var again = adapter.SendAsync(Urgent("again", OriginKind.Person), later.Token);
+        agent.Reply(await agent.Next(), """{"outcome":"promptRequired"}""");
+        Assert.True(await agent.Silent() && !again.IsCompleted);
+        later.Cancel();
+        Assert.Equal((Outcome.Refused, "withdrawn-before-prompt"), await again.WaitAsync(HangGuard) is var w ? (w.Outcome, w.Reason) : default);
+        agent.Reply(second, """{"stopReason":"end_turn"}""");
+        Assert.True(await agent.Silent());
+    }
     // Q2 #8088 P1: a steer is a write like a prompt. The keeper's mark (single-shot, as the journal's is) is asked before its first byte; a steer
     // it will not mark is refused unsent, and one that falls back to a prompt (promptRequired) was marked already, so it is not asked again.
     [Fact]
@@ -301,9 +514,10 @@ public sealed class CopilotAcpAdapterTests
     // Q2 #8088 P1: only promptRequired or a JSON-RPC error proves a steer was not taken. Any other answer may have injected it, so it stays
     // reconciling and is never sent again as a prompt.
     [Theory]
-    [InlineData("""{"outcome":"queued"}""")]
-    [InlineData("""{}""")]
-    [InlineData("""{"outcome":7}""")]
+    [InlineData("""{"result":{"outcome":"queued"}}""")]
+    [InlineData("""{"result":{}}""")]
+    [InlineData("""{"result":{"outcome":7}}""")]
+    [InlineData("""{"result":{"outcome":"injected"},"error":{"code":-32601,"message":"no"}}""")] // #8088 Gq9iZ: both is malformed, not an error
     public async Task An_unrecognised_steer_answer_leaves_it_reconciling_and_never_sends_it_again(string answer)
     {
         await Ready(meta: Steering);
@@ -311,11 +525,34 @@ public sealed class CopilotAcpAdapterTests
         var first = await Prompted("first");
         var urgent = Urgent("now", OriginKind.Person);
         var sent = adapter.SendAsync(urgent, default);
-        agent.Reply(await agent.Next(), answer);
+        agent.Say($$"""{"jsonrpc":"2.0","id":{{(await agent.Next()).GetProperty("id").GetInt64()}},{{answer[1..^1]}}}""");
         Assert.Equal(Outcome.Unknown, (await sent.WaitAsync(HangGuard)).Outcome);
         agent.Reply(first, """{"stopReason":"end_turn"}""");
         Assert.True(await agent.Silent());
         Assert.Equal((Outcome.Unknown, "reconciling"), await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default) is var q ? (q.Outcome, q.Reason) : default);
+    }
+    // #8088 GlsQn/GqoiO: urgent mail not steered (no steering, or a steer the agent declined) is held ahead of normal mail, and no prompt starts
+    // while a steer is out, so a steer meant for a turn that just ended is never injected into the next one.
+    [Theory]
+    [InlineData("{}")]
+    [InlineData(Steering)]
+    public async Task Urgent_mail_not_steered_goes_before_held_mail_and_no_prompt_starts_while_a_steer_is_out(string meta)
+    {
+        await Ready(meta: meta);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var normal = adapter.SendAsync(Env("normal"), default);
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        var steer = meta == Steering ? await agent.Next() : default;
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        if (meta == Steering)
+        {
+            Assert.True(await agent.Silent() && !normal.IsCompleted);
+            agent.Reply(steer, """{"outcome":"promptRequired"}""");
+        }
+        agent.Reply(await Prompted("now"), """{"stopReason":"end_turn"}""");
+        await Prompted("normal");
+        Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
     }
     // Q2 #8088 P1: a steered message is settled when its turn ends: still provider-admitted (never claimed ingested), and reported settled.
     [Fact]
