@@ -29,6 +29,8 @@ public static class RegistryStreamProtocol
     public const string UsageCapability = "rosterMetadataUsageV1";
     // ...and record-level machineMetadata: identity, load, connectivity and counts (#4969 R2e).
     public const string MachineCapability = "rosterMetadataMachineV1";
+    // #8996 N2: the relay serves a record whole only to a reader that advertised every metadata group it carries, else its base.
+    public const string MetadataProjectionCapability = "rosterMetadataProjectionV1";
     public const int LegacyMaxRecordBytes = 16 * 1024;
     public const int MaxRecordBytes = 96 * 1024;
     public const int MaxFrameBytes = 128 * 1024;

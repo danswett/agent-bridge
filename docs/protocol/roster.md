@@ -526,7 +526,9 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   without `msig`, and `msig` without `sig` or metadata (shard views carry none); unsigned metadata
   carries neither. A reader lists the groups it takes whole in `hello.registry.metadata`, an array of
   at most 16 unique strings drawn from the group names above; unknown names are ignored and anything
-  malformed counts as none. The relay does not project and no host advertises yet (#8996 N2, N3).
+  malformed counts as none. The relay (`rosterMetadataProjectionV1`) serves a record whole, on reads, the
+  stream and companions, only to a reader that listed every group it carries; any other reader gets its
+  base. No host advertises yet (#8996 N3).
   `o` holds 1..7 `untrusted` observations, each used by at
   least one group; only `usage` takes a `partial` one. `displayRole` needs a person or
   launcher claim and a known value `{role,roleId?}` (including `manual`, with a canonical
