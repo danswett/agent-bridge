@@ -342,7 +342,8 @@ public sealed partial class SessionView
             (stationaryRemeasure, stationaryChange) = (0, 0); stationaryFromEnd = false;
         }
         seen = (offset, extent);
-        if (final) { wheelAtEnd = false; }
+        // A landing ends with its final view change: a later move is judged on its own.
+        if (final) { wheelAtEnd = false; (queuedRemeasure, queuedDrop) = (0, 0); }
         SyncConversationAnchoring();
     }
     // A final event can belong to a correction queued before this navigation request.
