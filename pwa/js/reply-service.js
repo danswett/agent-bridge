@@ -111,9 +111,11 @@ export class ReplyService extends AnswerService {
     let reason = this.#state.expired(record) ? 'The first reply may have arrived. Check the conversation before sending again.'
       : record.attachments.length ? 'An attachment is missing after reload. The first reply may have arrived; attach it again before a new send.' : null;
     if (reason && late) { reason += ` Unconfirmed reply: ${record.text}`; }
+    // A reply the host said was not confirmed is shown so again, and nothing is sent (#5796).
+    const terminal = !reason && record.unconfirmed !== undefined;
     const entry = super.restore({
       ...record, answer: { text: record.text, attachments: [] },
-      outcome: reason ? 'unconfirmed' : null, reason,
+      outcome: reason || terminal ? 'unconfirmed' : null, reason: terminal ? record.unconfirmed : reason,
     });
     if (reason) { this.#restoring = this.#state.settle(entry, true); }
     else { this.#keep(record, entry); }
