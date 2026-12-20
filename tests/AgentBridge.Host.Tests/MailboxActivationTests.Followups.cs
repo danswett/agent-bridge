@@ -50,7 +50,8 @@ public sealed partial class MailboxActivationTests
         RegisterReader(replacement);
         await pump.WhenIdleAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Assert.NotEqual(version, readerProof.Version(First));
-        Assert.Equal(settled ? 1 : 0, wakes);
+        // #7838: closing a proof over settled unread mail looks once (it arms the stranded probe), typing nothing.
+        Assert.Equal(settled ? 2 : 0, wakes);
         Assert.Equal(settled ? 2 : 1, journal!.Rings(S).Length);
         Assert.Equal(settled ? 4 : 2, console.Sent.Count);
         Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
@@ -79,7 +80,9 @@ public sealed partial class MailboxActivationTests
         Assert.Equal(0, wakes); Assert.Single(journal!.Rings(S)); Assert.Equal(2, console.Sent.Count);
         var closed = ReaderClosed(); await second.DisposeAsync(); await closed;
         Assert.Null(readerProof.Version(First));
-        Assert.Equal(0, wakes);
+        // #7838: the close leaves settled unread mail unproven, so the lane looks once to arm its probe; nothing more is rung or typed.
+        await pump.WhenIdleAsync();
+        Assert.Equal(1, wakes); Assert.Single(journal!.Rings(S)); Assert.Equal(2, console.Sent.Count);
     }
 
     [Theory, InlineData("off"), InlineData("all"), InlineData("fleet")]

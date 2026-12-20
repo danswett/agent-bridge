@@ -486,7 +486,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     void ReaderChanged(string session)
     {
         bool owed; DeliveryLaneScheduler? lane;
-        lock (sync) { if (disposed || mailbox is null) { return; } (owed, lane) = (mailbox.Owed(session) is not null, scheduler); }
+        lock (sync) { if (disposed || mailbox is null) { return; } (owed, lane) = (mailbox.Owed(session) is not null || mailbox.Stranded(session) is not null, scheduler); }
         if (!owed && lane?.Probed(session) != true) { return; }
         Raise(Offered, session);
     }

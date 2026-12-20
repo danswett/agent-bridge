@@ -253,6 +253,14 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     internal DoorbellTarget? Owed(string session, bool rung = false) =>
         journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed")?.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } m && new DoorbellTarget(session, pid,
             start) is var target && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
+    // #7838: the live unproven Copilot incarnation (Unproven) whose own unread mail sits in the mailbox with no ring pending. No proof
+    // rings that mail, so the lane probes it as it probes held typed mail; another incarnation's mail ends as before.
+    internal DoorbellTarget? Stranded(string session) =>
+        Unproven(session) is { } target && !journal.RingsDamaged && !journal.Rings(session).Any(r => r.Pending) &&
+        journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed")?.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } &&
+        new DoorbellTarget(session, pid, start) == target ? target : null;
+    internal IEnumerable<string> Stranding() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Stranded(s) is not null).ToArray();
+    internal int Unread(string session) => journal.Mailbox(session).Count(e => e.State == "mailboxed");
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
     // #5984: sessions with a due look (a proof window or reminder), so a replaced pump re-arms it.
     internal IEnumerable<string> Waking() =>

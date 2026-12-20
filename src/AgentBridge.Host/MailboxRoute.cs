@@ -46,7 +46,8 @@ internal sealed class ProvenReaderGate
             if (a.Capability == Capability && a.Verbs.Contains("read") &&
                 proven.TryAdd(a.Incarnation, Interlocked.Increment(ref version))) { Changed?.Invoke(a.Incarnation.Session); }
         };
-        doors.Closed += t => proven.TryRemove(t, out _);
+        // #7838: a close wakes the lane too, so unread mail it leaves unproven is probed, never stranded.
+        doors.Closed += t => { if (proven.TryRemove(t, out _)) { Changed?.Invoke(t.Session); } };
         // A seed closed between the snapshots is removed again, unless a fresh advert replaced it; one closed later is removed by its event.
         var seeded = doors.Proven.Select(t => new KeyValuePair<DoorbellTarget, long>(t, Interlocked.Increment(ref version))).ToArray();
         var added = seeded.Where(s => proven.TryAdd(s.Key, s.Value)).ToArray();

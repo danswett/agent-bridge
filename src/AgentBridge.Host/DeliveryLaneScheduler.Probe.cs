@@ -16,6 +16,10 @@ internal sealed partial class DeliveryLaneScheduler
     internal static readonly TimeSpan Reprobe = TimeSpan.FromMinutes(10), StuckAfter = TimeSpan.FromMinutes(10), Refile = TimeSpan.FromMinutes(1);
     // Chief S54 P0: how long a probe whose Enter went may sit in an idle box before a bounded recovery submits or clears it.
     internal static readonly TimeSpan ProbeWindow = TimeSpan.FromMinutes(2);
+    // #7838: how long unread mailbox mail of a live incarnation may sit unproven, with nothing held in the typed lane, before it is
+    // probed: a reader that closes for a moment (its registration restarting) proves itself again first.
+    internal static readonly TimeSpan StrandedAfter = TimeSpan.FromMinutes(2);
+    readonly Dictionary<string, (DoorbellTarget Target, DateTimeOffset Since)> stranding = new(StringComparer.Ordinal);
     // When each incarnation's probe was typed (or found not to fit). In memory: a restarted host may probe once more.
     readonly Dictionary<DoorbellTarget, DateTimeOffset> probed = [];
     readonly HashSet<DoorbellTarget> unfit = [];
@@ -40,20 +44,26 @@ internal sealed partial class DeliveryLaneScheduler
     // Under sync: the incarnation whose head item is held, whether a probe is owed now, and when the lane looks again. Null: not held.
     (DoorbellTarget Target, bool Owed, DateTimeOffset? Wake)? Probing(string session)
     {
-        if (Mailbox is not { } mail || !sessions.TryGetValue(session, out var lanes) || !lanes.Urgent.Concat(lanes.Queueable).Any(i => i.Sender != DeliveryClass.Owner))
-        { holds.Remove(session); refile.Remove(session); return null; }
+        var held = Mailbox is not null && sessions.TryGetValue(session, out var lanes) && lanes.Urgent.Concat(lanes.Queueable).Any(i => i.Sender != DeliveryClass.Owner);
+        // #7838: unread mailbox mail whose reader closed, with nothing in the typed lane, is held and probed the same way.
+        var stranded = !held && Head(session) is null && Mailbox?.Stranded(session) is not null;
+        if (Mailbox is not { } mail || !held && !stranded) { holds.Remove(session); refile.Remove(session); stranding.Remove(session); return null; }
         // Owner words (or a granted urgent item) at the head go first; the hold behind them keeps its clock and flag.
-        if (Head(session) is not { Sender: not DeliveryClass.Owner, Receiver: null }) { return null; }
+        if (held && Head(session) is not { Sender: not DeliveryClass.Owner, Receiver: null }) { return null; }
         var now = time.GetUtcNow();
         if (mail.Unproven(session) is { } target)
         {
             refile.Remove(session); // an unfiled hold whose reader closed is now the probe's
+            if (!stranded) { stranding.Remove(session); }
+            else if (!stranding.TryGetValue(session, out var since) || since.Target != target) { stranding[session] = (target, now); }
+            if (stranded && now - stranding[session].Since < StrandedAfter) { return (target, false, stranding[session].Since + StrandedAfter); }
             Hold(session, target, unfit.Contains(target) ? "probe-unfit" : "reader-unproven", now);
             // #7243 review P1: the probe's recovery window wakes the lane before the next Reprobe, so a probe left in an idle box is
             // submitted or cleared after ProbeWindow and never shadowed by the owed fresh probe, which cannot paste into it.
             return probed.TryGetValue(target, out var at) && now - at < Reprobe
                 ? (target, false, Recoverable(target) && now < at + ProbeWindow ? at + ProbeWindow : at + Reprobe) : (target, true, null);
         }
+        stranding.Remove(session);
         if (!refile.ContainsKey(session)) { holds.Remove(session); }
         return null;
     }
@@ -80,6 +90,7 @@ internal sealed partial class DeliveryLaneScheduler
     void Hold(string session, DoorbellTarget target, string reason, DateTimeOffset now)
     {
         var count = sessions.TryGetValue(session, out var lanes) ? lanes.Urgent.Concat(lanes.Queueable).Count(i => i.Sender != DeliveryClass.Owner) : 0;
+        if (count == 0 && Mailbox is { } mail) { count = mail.Unread(session); } // #7838: a stranded hold counts its unread mail
         if (!holds.TryGetValue(session, out var hold) || hold.Target != target || hold.Reason != reason)
         {
             holds[session] = hold = (target, reason, now, false);
@@ -149,7 +160,8 @@ internal sealed partial class DeliveryLaneScheduler
                 if (held is { Target: var seen } && probed.TryGetValue(seen, out var at) && time.GetUtcNow() - at >= ProbeWindow) { looked.Add(seen); }
                 (DoorbellTarget Target, bool Fresh)? probe = Mailbox?.Current?.Invoke(session) is { } live && (leftover.Contains(live) || Unsubmitted(session, live)) ? (live, false)
                     : held is { Owed: true, Target: var owed } ? (owed, !leftover.Contains(owed)) : null;
-                if (probe is not { } p || p.Fresh && !ItemCurrent(session, Head(session)!) ||
+                // #7838: a stranded hold has no typed head, so its unread mail's own authority decides, as the doorbell's does.
+                if (probe is not { } p || p.Fresh && !(Head(session) is { } head ? ItemCurrent(session, head) : Mailbox!.Authorized(session)) ||
                     screen(session) is not { Idle: true }) { return null; }
                 dispatching.Add(session);
                 return p;
