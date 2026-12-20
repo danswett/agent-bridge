@@ -103,6 +103,8 @@ public struct BridgeQuestion: Identifiable, Sendable, Equatable {
     public let truncated: Bool
     public let answerAtMachine: Bool
     public let agent: String?
+    /// What the host escaped in this approval: nil when it escaped nothing.
+    public let escaped: BridgeEscaped?
 
     public init?(json: JSONValue) {
         guard let id = json["id"]?.string, !id.isEmpty else { return nil }
@@ -116,6 +118,19 @@ public struct BridgeQuestion: Identifiable, Sendable, Equatable {
         truncated = json["truncated"]?.bool == true
         answerAtMachine = json["answerAtMachine"]?.bool == true
         agent = json["agent"]?.string
+        escaped = isApproval ? BridgeEscaped.read(json["escaped"], message: message) : nil
+    }
+
+    /// How Approve is given here for an escaped approval; nil for any other question.
+    public func escapedApprove(capabilities: Set<String>) -> BridgeEscaped.Mode? {
+        guard let escaped else { return nil }
+        if escaped.approve == .tooMany { return .many }
+        guard escaped.approve == .confirm, escaped.shown != nil else { return .machine }
+        return capabilities.contains(BridgeEscaped.capability) ? .confirm : .device
+    }
+
+    public var escapedWarnings: [String] {
+        escaped?.warnings(in: message) ?? []
     }
 
     public func readOnlyReason(capabilities: Set<String>, sessionAgent: String) -> String? {
@@ -173,7 +188,32 @@ public struct BridgeQuestion: Identifiable, Sendable, Equatable {
             guard values.count == 1, let decision = values["decision"]?.string, ["approve", "deny"].contains(decision) else {
                 throw BridgeOperationError("A permission prompt accepts only Approve once or Deny.")
             }
+            if decision == "approve", escaped != nil {
+                throw BridgeOperationError("This approval has hidden characters. Approve it from the confirmation.")
+            }
         }
+        try BridgeAnswerJSONSize.validate(data)
+        return BridgeOperation(op: "session.answer", data: data, requestID: requestID)
+    }
+
+    /// Approve for an escaped approval: signed on the press, naming this question and the digest of the
+    /// message this device showed, which must be the one the host hashed.
+    public func confirmApproval(sessionID: String, currentQuestionID: String?, capabilities: Set<String>, sessionAgent: String,
+                                machinePublicKey: Data, signerPrivateKey: Data, requestID: UUID = UUID(), now: Date = Date()) throws -> BridgeOperation
+    {
+        guard escapedApprove(capabilities: capabilities) == .confirm, let shown = escaped?.shown else {
+            throw BridgeOperationError("Approve this at the machine.")
+        }
+        guard BridgeEscaped.digest(message) == shown else { throw BridgeOperationError("This approval's text changed on the way. Approve it at the machine.") }
+        let base = try answer(sessionID: sessionID, currentQuestionID: currentQuestionID, values: ["decision": .string("deny")],
+                              capabilities: capabilities, sessionAgent: sessionAgent, requestID: requestID)
+        let command = try BridgeSignedCommand.sign(action: .approveEscaped, targetMachinePublicKey: machinePublicKey, targetSession: sessionID,
+                                                   to: BridgeSignedCommand.deviceID(machinePublicKey), signerPrivateKey: signerPrivateKey,
+                                                   requestID: requestID, now: now, question: id, shown: shown)
+        // The same checks as any answer, then Approve in place of the Deny they were run with.
+        var data = base.data
+        data["fields"] = .object(["decision": .string("approve")])
+        data["confirm"] = command.json
         try BridgeAnswerJSONSize.validate(data)
         return BridgeOperation(op: "session.answer", data: data, requestID: requestID)
     }
