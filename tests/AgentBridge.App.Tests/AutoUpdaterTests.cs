@@ -6311,6 +6311,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     public async Task Only_a_departed_Update_now_stops_without_a_turn_wait(string kind)
     {
         prefs = prefs with { AutoUpdate = false };
+        // Restart to update installs what was downloaded; Update now and the press fetch it themselves.
+        if (kind == "local") { updater.Ready = "0.2.0"; }
         await StartAsync();
         Departs(Committed);
 
