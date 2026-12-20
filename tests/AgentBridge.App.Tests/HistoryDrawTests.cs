@@ -270,7 +270,7 @@ public sealed class HistoryDrawTests
     }
 
     // #4581: a stored turn's replies stay apart as the live turn's do (#8865): each earlier one ended by
-    // its own time, the latest reply's time on the label line; a reply with no time gets no end.
+    // its own time, the latest reply's time on the label line; a reply with no time ends in a bare rule.
     [Fact]
     public void A_stored_turns_replies_stay_apart_each_earlier_one_ended_by_its_time()
     {
@@ -280,8 +280,10 @@ public sealed class HistoryDrawTests
 
         var row = Assert.Single(HistoryDraw.Rows([turn], null, clock: clock));
 
-        Assert.Equal(["First.", clock.Stamp(T0.AddMinutes(2)).Exact, "Untimed.", "Last."], row.Blocks.Select(b => b.Text));
+        Assert.Equal(["First.", clock.Stamp(T0.AddMinutes(2)).Exact, "Untimed.", "Separator", "Last."], row.Blocks.Select(b => b.Text));
         Assert.True(row.Blocks[1].IsEnd);
+        Assert.True(row.Blocks[3].IsEnd);
+        Assert.Null(row.Blocks[3].End);
         Assert.Equal(row.Blocks.Select(b => b.Text), row.Items.Select(i => i.Response!.Text));
         Assert.Equal("21 min ago", row.Reply!.Text);
         var one = Assert.Single(HistoryDraw.Rows([Turn(1, "Only.", replyAt: T0.AddMinutes(5))], null, clock: clock));

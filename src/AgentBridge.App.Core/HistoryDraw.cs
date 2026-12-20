@@ -86,6 +86,7 @@ public static class HistoryDraw
         var cut = turn.Truncated == true || turn.Prompt?.Truncated == true;
         DateTimeOffset? replyAt = null;
         var endsAt = 0;
+        var replied = false;
         foreach (var part in turn.Parts)
         {
             if (closed is not null && part.Kind == HistoryPartKind.Question && part.Question is { } q && retained.Contains(q.Id) && drawn.Add(q.Id))
@@ -100,13 +101,15 @@ public static class HistoryDraw
             if (part.Kind != HistoryPartKind.Response || string.IsNullOrEmpty(part.Text)) { continue; }
             cut |= part.Truncated == true;
             // Replies stay apart as the live turn's do (#4581): an earlier one ends with its own time,
-            // straight after it and before any question asked between the two, as the PWA draws it.
-            if (replyAt is { } sent)
+            // straight after it and before any question asked between the two, as the PWA draws it;
+            // one with no time ends in a bare rule.
+            if (replied)
             {
-                var end = new ConversationBlock(new MdReplyEnd(clock.Stamp(sent)));
+                var end = new ConversationBlock(new MdReplyEnd(replyAt is { } sent ? clock.Stamp(sent) : null));
                 blocks.Add(end);
                 items.Insert(endsAt, new(end, null));
             }
+            replied = true;
             replyAt = part.At == default ? null : part.At;
             foreach (var block in MarkdownModel.Parse(part.Text).Select(b => new ConversationBlock(b)))
             {

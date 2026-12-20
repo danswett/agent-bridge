@@ -485,9 +485,9 @@
                                             <DataTemplate x:DataType="core:ConversationBlock">
                                                 <Grid>
                                                     <local:MarkdownView Reading="True" Block="{x:Bind Block}" Visibility="{x:Bind local:Ui.Hide(IsEnd)}" />
-                                                    <!-- An earlier reply of the stored turn ended by its time and a rule, as the live turn's is (#4581). -->
+                                                    <!-- An earlier reply of the stored turn ended by a rule, with its time when known, as the live turn's is (#4581). -->
                                                     <Border Padding="0,0,0,8" BorderBrush="{ThemeResource AbStroke2}" BorderThickness="0,0,0,1" Visibility="{x:Bind local:Ui.Show(IsEnd)}" AutomationProperties.AutomationId="HistoryReplyEnd">
-                                                        <ContentControl IsTabStop="False" HorizontalAlignment="Left" Content="{x:Bind End}" ContentTemplate="{StaticResource MessageTimeTemplate}" />
+                                                        <ContentControl IsTabStop="False" HorizontalAlignment="Left" Content="{x:Bind End}" ContentTemplate="{StaticResource MessageTimeTemplate}" Visibility="{x:Bind local:Ui.Show(HasEnd)}" />
                                                     </Border>
                                                 </Grid>
                                             </DataTemplate>
