@@ -48,6 +48,17 @@ export async function readManifest(bytes, account) {
   return { account, epoch: v.epoch, commitment: v.commitment, holders, pending: valid, dropped: pending.length - valid.length };
 }
 
+// Web Locks span tabs; without them, a per-name chain still orders the keyrings in this realm.
+const chains = new Map();
+const serial = (name, task) => {
+  if (globalThis.navigator?.locks?.request) { return navigator.locks.request(name, task); }
+  const run = (chains.get(name) ?? Promise.resolve()).then(task, task);
+  const tail = run.catch(() => {});
+  chains.set(name, tail);
+  tail.then(() => { if (chains.get(name) === tail) { chains.delete(name); } });
+  return run;
+};
+
 // records: { get(kind, id), put(kind, id, expectedVersion, bytes) } resolving to relay.js's
 // { error, version, body }. identity: { deviceId, key: { privateKey, public } } (identity.js).
 // store: { get(), put(value), delete() } for this account's kept key, in IndexedDB.
@@ -62,7 +73,11 @@ export class Keyring {
 
   // One pass: { state: 'ready', key } with key { epochKey, epoch }, or { state: 'waiting' } for a
   // device no holder has wrapped to yet, or { state: 'unavailable', reason }.
-  async pull() {
+  // Serialized per account across keyrings and tabs: two first pulls sharing a kept-key slot would
+  // otherwise each stage a candidate there, and the loser could discard the committed winner.
+  pull() { return serial(`account-key-p1:${this.account}`, () => this.#pull()); }
+
+  async #pull() {
     const got = await this.records.get('manifest', P1.id);
     if (got.error === 'not-found') { return this.#create(); }
     if (got.error) { return { state: 'unavailable', reason: got.error }; }
@@ -72,11 +87,15 @@ export class Keyring {
     m.version = got.version;
     const me = this.identity.deviceId;
     let key = await this.#kept(m);
-    if (!key && (m.holders.includes(me) || m.pending.some((p) => p.id === me))) { key = await this.#unwrap(m); }
+    if (!key && (m.holders.includes(me) || m.pending.some((p) => p.id === me))) {
+      key = await this.#unwrap(m);
+      if (key) { this.#selfWrapped = true; }
+    }
     if (!key) {
       if (!m.holders.includes(me) && !m.pending.some((p) => p.id === me)) { await this.#ask(m); }
       return { state: 'waiting' };
     }
+    if (m.holders.includes(me) && !this.#selfWrapped) { this.#selfWrapped = await this.#ensureSelfWrap(m, key.epochKey); }
     if (m.holders.includes(me) && (m.pending.length > 0 || m.dropped > 0)) { await this.#serve(m, key.epochKey); }
     return { state: 'ready', key };
   }
@@ -87,6 +106,7 @@ export class Keyring {
     if (!kept) { return null; }
     if (kept.epoch === m.epoch && kept.epochKey instanceof Uint8Array && kept.epochKey.length === 32
       && base64Url(await keyCommitment(kept.epochKey, { account: this.account, generation: P1.generation, epoch: m.epoch })) === m.commitment) {
+      if (kept.staged) { await this.store.put({ epoch: m.epoch, epochKey: kept.epochKey }); }
       return { epochKey: new Uint8Array(kept.epochKey), epoch: m.epoch };
     }
     await this.store.delete();
@@ -106,19 +126,45 @@ export class Keyring {
   }
 
   async #create() {
-    const epochKey = crypto.getRandomValues(new Uint8Array(32));
-    const epoch = hex(crypto.getRandomValues(new Uint8Array(16)));
+    // A candidate staged by an earlier attempt is reused: that attempt's write may still commit
+    // after this one found no manifest, and a fresh candidate would then replace the only copy of
+    // the committed key. The same key and epoch make the same manifest, so whichever write lands,
+    // the key kept is the one it commits.
+    const staged = await this.store.get();
+    const reuse = staged?.staged === true && typeof staged.epoch === 'string' && /^[0-9a-f]{32}$/.test(staged.epoch)
+      && staged.epochKey instanceof Uint8Array && staged.epochKey.length === 32;
+    const epochKey = reuse ? new Uint8Array(staged.epochKey) : crypto.getRandomValues(new Uint8Array(32));
+    const epoch = reuse ? staged.epoch : hex(crypto.getRandomValues(new Uint8Array(16)));
     const commitment = base64Url(await keyCommitment(epochKey, { account: this.account, generation: P1.generation, epoch }));
     const m = { account: this.account, epoch, commitment, holders: [this.identity.deviceId], pending: [] };
+    // Staged before it is published: if the relay commits but the reply is lost, the next pull
+    // keeps it because it matches the manifest's commitment, and discards it if another won.
+    if (!reuse) { await this.store.put({ epoch, epochKey, staged: true }); }
     const put = await this.records.put('manifest', P1.id, 0, encodeManifest(m));
     // Another device created it first: its key is the account's, so this candidate goes unused.
-    if (put.error === 'conflict') { return this.pull(); }
+    if (put.error === 'conflict') { return this.#pull(); }
     if (put.error) { return { state: 'unavailable', reason: put.error }; }
     await this.store.put({ epoch, epochKey });
     // Its own wrap (§4), so it can recover the key if this browser's storage is cleared.
     m.hash = await manifestHash(m);
-    await this.#wrapTo(m, epochKey, { id: this.identity.deviceId, point: this.identity.key.public }).catch(() => false);
+    this.#selfWrapped = await this.#wrapTo(m, epochKey, { id: this.identity.deviceId, point: this.identity.key.public }).catch(() => false);
     return { state: 'ready', key: { epochKey, epoch } };
+  }
+
+  // A holder's own wrap, checked once per keyring and repaired until it is in place, so a failed
+  // first wrap does not leave the only holder unable to recover after its kept key goes.
+  #selfWrapped = false;
+  async #ensureSelfWrap(m, epochKey) {
+    const me = this.identity.deviceId, point = this.identity.key.public;
+    const wrap = await this.records.get('keywrap', me);
+    if (wrap.error && wrap.error !== 'not-found') { return false; }
+    if (!wrap.error && wrap.body?.length === 163) {
+      try {
+        await unwrapEpochKey(this.identity.key.privateKey, this.#context(m, me, await addHash(point)), wrap.body, tryBase64Url(m.commitment));
+        return true;
+      } catch { /* not this key's wrap: replace it */ }
+    }
+    return this.#wrapTo(m, epochKey, { id: me, point }).catch(() => false);
   }
 
   async #ask(m) {
