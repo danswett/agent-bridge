@@ -5,7 +5,7 @@ namespace AgentBridge.Host;
 // One doorbell's durable state (docs/design/doorbell-mailbox-delivery.md, section 1). Ring records never change
 // message state, and they hold ids only: the exact text is rebuilt from these fields and the session id.
 internal sealed record DoorbellRing(string Id, int Tag, int N, long First, long Last, long Position, int Pid, long StartedAt,
-    DateTimeOffset At, string State = "ring", string? Reason = null, DateTimeOffset? Closed = null)
+    DateTimeOffset At, string State = "ring", string? Reason = null, DateTimeOffset? Closed = null, long Order = 0)
 { public bool Pending => State == "ring"; }
 
 public sealed partial class DeliveryJournal
@@ -39,11 +39,15 @@ public sealed partial class DeliveryJournal
     {
         lock (gate)
         {
-            if (unrung.GetValueOrDefault(session) is [.., var u] && (u.First, u.Last) == (first, last) && !Rung(session, u.At, DateTimeOffset.MaxValue, null)) { return; }
+            if (unrung.GetValueOrDefault(session)?.Any(u => (u.First, u.Last) == (first, last) && !Rung(session, u.At)) == true) { return; }
             var now = Now();
             UnrungFor(session).Add((first, last, now));
-            // Past the 7-day blob retention no expired mail is shown, so older ranges are forgotten.
-            foreach (var l in unrung.Values) { l.RemoveAll(x => x.At < now - TimeSpan.FromDays(8)); }
+            // Past the 7-day blob retention no expired mail is shown, so older ranges are forgotten, unless they cover mail still
+            // unread: owner, system and normal agent mail never expire.
+            foreach (var (s, l) in unrung)
+            {
+                l.RemoveAll(x => x.At < now - TimeSpan.FromDays(8) && !mailbox.Values.Any(e => e.Accepted.Session == s && e.State == "mailboxed" && x.First <= e.M && e.M <= x.Last));
+            }
             var body = string.Concat(unrung.SelectMany(p => p.Value.Select(x =>
                 string.Create(CultureInfo.InvariantCulture, $"{p.Key} {x.First} {x.Last} {x.At.ToUnixTimeMilliseconds()}\n"))));
             saveUnrung?.Invoke(body + "mac " + UnrungMac(body) + "\n");
@@ -54,14 +58,15 @@ public sealed partial class DeliveryJournal
 
     string UnrungMac(string body) => Convert.ToHexStringLower(hmac.ComputeHash(StrictUtf8.GetBytes("mailbox-unrung\n" + body)));
 
-    // Open at until: a width refusal covered m by then, and no ring covering it after was confirmed (sighted) by then.
-    bool Unrung(string session, long m, DateTimeOffset until) => unrung.GetValueOrDefault(session)?.Any(u => u.First <= m && m <= u.Last &&
-        u.At <= until && !Rung(session, u.At, until, m)) == true;
+    // A width refusal covered m by until, and no ring covering m was sighted before journal order `before` (its closing record; journal
+    // times are only milliseconds). A ring sighted before the refusal announced m too.
+    bool Unrung(string session, long m, DateTimeOffset until, long before) =>
+        unrung.GetValueOrDefault(session)?.Any(u => u.First <= m && m <= u.Last && u.At <= until) == true &&
+        rings.GetValueOrDefault(session)?.Any(r => r.State == "ring-settled" && r.Order < before && r.First <= m && m <= r.Last) != true;
 
     // Q12 P2 (#8814): a ring record is intent, flushed before any key; a crash or uncertain keys leave it pending though nothing
     // may have shown. Only its sighting (ring-settled: the agent took the pointer) is notification.
-    bool Rung(string session, DateTimeOffset since, DateTimeOffset until, long? m) => rings.GetValueOrDefault(session)?.Any(r => r.State == "ring-settled" &&
-        r.At >= since && (r.Closed ?? r.At) <= until && (m is not { } x || r.First <= x && x <= r.Last)) == true;
+    bool Rung(string session, DateTimeOffset since) => rings.GetValueOrDefault(session)?.Any(r => r.State == "ring-settled" && r.At >= since) == true;
 
     internal DoorbellRing[] Rings(string session) { lock (gate) { return rings.TryGetValue(session, out var list) ? [.. list] : []; } }
     internal string[] RingingSessions() { lock (gate) { return [.. rings.Where(p => p.Value.Any(r => r.Pending)).Select(p => p.Key)]; } }
@@ -117,6 +122,7 @@ public sealed partial class DeliveryJournal
             return;
         }
         var i = list.FindIndex(x => x.Id == r.Header.Id);
-        list[i] = list[i] with { State = r.State, Reason = r.Reason, Closed = r.RecordedAt };
+        // Shares the mailbox order, so a sighting orders against an expiry in the same millisecond, live and on replay.
+        list[i] = list[i] with { State = r.State, Reason = r.Reason, Closed = r.RecordedAt, Order = ++mailboxOrder };
     }
 }
