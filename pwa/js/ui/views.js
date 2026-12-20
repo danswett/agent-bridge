@@ -1411,7 +1411,6 @@ function announceUpdates(list, updates, hosts) {
 }
 
 const drawnMachineHealth = new WeakMap();
-
 // A machine's health band: its word, each with a shape-distinct icon, and how old it is.
 const HEALTH_WORDS = {
   healthy: ['\u25cf', 'Healthy'], tight: ['\u25d0', 'Tight'], full: ['\u25a0', 'Full'],
@@ -1611,14 +1610,16 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // update of every machine shown, and a button replaced between a tap's touch and its release
   // takes no click: a tap at startup, with every machine sending its sessions, was lost.
   const key = JSON.stringify([current, together, allSaid, updates?.updatingAll === true, hosts.map((d) => [d.id, d.name, lines.get(d.id).key, rows.get(d.id).key, signInRows.get(d.id).key, diagnoses.get(d.id).key,
-    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context]), healths.get(d.id)?.word ?? null, loads.get(d.id) != null]),
+    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context]), loads.get(d.id) != null]),
     // lastSeen itself, not only how it reads: Forget sends it, to tell a machine that came back.
     offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null, rows.get(k.id).key]), !!forget, [...restarting], leftNow.map((id) => [id, rows.get(id).key])]);
-  const ageKey = JSON.stringify(hosts.map((d) => { const b = loads.get(d.id); return [d.id, measurementAge(healths.get(d.id), now), b?.state, b?.cpu, b?.memory]; }));
+  const ageKey = JSON.stringify(hosts.map((d) => { const b = loads.get(d.id); return [d.id, healths.get(d.id)?.word ?? null, measurementAge(healths.get(d.id), now), b?.state, b?.cpu, b?.memory]; }));
   if (drawnAs.get(list) === key) {
     if (drawnMachineHealth.get(list) !== ageKey) {
-      // An age or load change must not remove a button between pointer down and release.
+      // A band, age or load change must not remove a button between pointer down and release.
       for (const row of list.children) {
+        const id = row.dataset.deviceId;
+        if (healths.has(id)) { row.querySelector('.tile-health')?.replaceWith(machineHealth(healths.get(id))); }
         const age = row.querySelector('.tile-measured');
         if (age) { age.textContent = measurementAge(healths.get(row.dataset.deviceId), now); }
         const bars = loads.get(row.dataset.deviceId), tracks = row.querySelectorAll('.machine-load');
