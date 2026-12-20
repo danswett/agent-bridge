@@ -194,9 +194,13 @@ public sealed class FleetStartedAtTests
             var after = restarted[0];
             var startedAt = before.GetProperty("sessions")[0].GetProperty("startedAt").GetString();
             // Each process on Linux estimates boot time from its own wall clock (.NET caches it once), so
-            // this test's Process.StartTime and the host's can straddle a second (#7779).
+            // this test's Process.StartTime and the host's can straddle a second (#7779). The host publishes
+            // its estimate floored to the second, so this floors the test's too: two estimates under a
+            // second apart floor at most one second apart.
             var reported = DateTimeOffset.ParseExact(startedAt!, "yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal);
-            Assert.InRange((reported - new DateTimeOffset(agent.StartTime.ToUniversalTime())).Duration(), TimeSpan.Zero, TimeSpan.FromSeconds(1));
+            var own = new DateTimeOffset(agent.StartTime.ToUniversalTime());
+            own = own.AddTicks(-(own.UtcTicks % TimeSpan.TicksPerSecond));
+            Assert.InRange((reported - own).Duration(), TimeSpan.Zero, TimeSpan.FromSeconds(1));
             Assert.Equal(startedAt, after.GetProperty("sessions")[0].GetProperty("startedAt").GetString());
             Assert.NotEqual(before.GetProperty("epoch").GetString(), after.GetProperty("epoch").GetString());
             Assert.Equal(2, before.GetProperty("seq").GetInt64());
