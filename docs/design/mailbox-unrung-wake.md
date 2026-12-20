@@ -11,13 +11,16 @@ Sensitive: it changes what is typed into sessions, so it gets two-family review.
 - The doorbell is the only way a console session learns of mail. It is typed into the composer and
   submitted, and Submit proves only one composer row, so the pointer plus cursor must fit that row
   ([doorbell design](doorbell-mailbox-delivery.md), "Narrow consoles").
-- Since December 13 the pointer names the 16-hex short id. Its worst case is 129 characters, so a
-  120-column console rings (`MailboxActivationTests.NarrowConsole`, the 120 case). The issue's
-  120-column case is met.
+- Since December 13 the pointer names the 16-hex short id. Its worst case is 129 characters, and
+  `Fits` needs the text plus 5 columns (`text.Length + 5`), so the worst case needs 134 columns. A
+  120-column console rings while the pointer fits, which holds for small sequence values
+  (`MailboxActivationTests.NarrowConsole`, the 120 case), but not at larger ones. The issue's
+  120-column case is therefore met only in part; slice 2 closes the rest.
 - A console narrower than the pointer is still never rung. `Doorbell.RingHeld` returns
   `doorbell-width`, logs `doorbell refused: reason=width` once per pointer, and journals nothing.
-  The mail is accepted and readable, but nobody is told. At the mailbox TTL it is dropped with
-  reason `ttl`, exactly as mail that was rung and ignored. The sender cannot tell the two apart.
+  The mail is accepted and readable, but nobody is told. Reliable mail waits unread with no sign it
+  was never rung, and an agent's `fyi` notice is dropped at its 30-minute TTL (`MessageRetention`)
+  with reason `ttl`, exactly as one that was rung and ignored. The sender cannot tell the two apart.
 
 The one-row check stays exactly as it is. Neither slice relaxes it, adds a second row, or
 presses Enter for text that does not fit.
@@ -27,16 +30,24 @@ presses Enter for text that does not fit.
 A sender must be able to tell accepted-but-never-rung mail from mail that was rung.
 
 1. **Record.** When `RingHeld` returns `doorbell-width`, the host keeps the pointer's `m` range and
-   the time as unrung. It is kept once per new range, as the log line is now, so a waiting narrow
-   session adds one entry per new message, not one per pass.
+   the time as unrung, minus any part already covered by a sighted ring. Mail a ring already told
+   the agent about is never labelled "never rung", even when new mail extends the pointer's range
+   back over it (a console that narrows after a successful ring records only the new messages).
+   It is kept once per new range, as the log line is now, so a waiting narrow session adds one
+   entry per new message, not one per pass.
 2. **Where it is kept: a sidecar, never the journal.** The ranges live in `mailbox\unrung.txt`,
    MACed with the journal's HMAC key. The journal gains no record type and no drop reason, so an
    older host replaying this journal parses only what it already knows. A new journal record
    would read as mailbox damage there, and its dispatch would then drop other sessions' restored
    typed payloads; the sidecar avoids that by construction. An unreadable or altered sidecar names
-   no mail unrung (status only), and ranges older than eight days are forgotten.
-3. **What closes it.** Only notification closes it: a later ring covering the range that was
-   sighted (`ring-settled`, the agent took the pointer). A ring record is intent, written before
+   no mail unrung (status only). A range is kept while any message in it is still in the mailbox,
+   however long that is (`MailboxStore.Trim` keeps unread mail, and the TTL expires only agent
+   `fyi` notices); a message is dropped from its range once it is read or removed, so the sidecar
+   never outgrows the mailbox.
+3. **What closes it.** Only notification closes it: a later ring that was sighted (`ring-settled`,
+   the agent took the pointer). Each sighted ring removes the messages it covers from every open
+   range, so a partial overlap closes only what it covers: if m1-m2 was recorded, m1 is read, and
+   a later ring for m2 is sighted, nothing stays open. A ring record is intent, written before
    any key, so a ring that parks, is recovered pending after a crash, or retires unsighted leaves
    the range open. A committed read needs no closure: read mail is no longer queued or
    TTL-dropped, which is all the status describes.
@@ -52,10 +63,12 @@ Size: the sidecar and its MAC, the closure rule, three readers of it, and tests.
 260 WHOLE.
 
 Tests (fakes only, no live inbox.db): a narrow console keeps one range per new range and none per
-pass, across a restart, with no journal line; an altered sidecar names nothing; a later ring
-closes it only once sighted, and a parked or recovered-pending ring leaves it open; a reader
-without the sidecar (a downgrade) sees no damage and another session's typed enqueue still
-delivers; the sender's status says `not rung` while open.
+pass, across a restart, with no journal line; a console that narrows after a sighted ring records
+only the newer messages; an altered sidecar names nothing; a later ring closes it only once
+sighted, and a parked or recovered-pending ring leaves it open; a sighted ring overlapping part of
+a range after a partial read leaves nothing open; a range outlives eight days while its mail is
+unread; a reader without the sidecar (a downgrade) sees no damage and another session's typed
+enqueue still delivers; the sender's status says `not rung` while open.
 
 ## Slice 2: a compact pointer (wake-up)
 
@@ -77,7 +90,15 @@ against the bound target (doorbell design, section 3), and the id "grants nothin
 4. **Parsing and sightings.** The ring tag, range and ring record are the same, so a sighting of
    the compact text settles its ring as the full one does. `Parse` accepts both forms. Body text
    still cannot form either, because of the existing `[` escape.
-5. **Below the compact width** (about 100 columns, with the cursor), slice 1's status is the answer.
+5. **Recovery.** `DoorbellRinger.Check` rebuilds the ring's text for `SubmitOwnPrefix`,
+   `ReenterOwn` and `ClearOwn`, and today rebuilds only the id-bearing form. It rebuilds both forms
+   from the ring record's tag and range (the compact form needs no id) and offers each under the
+   same exact-text fences; only the text the box holds exactly can match, so no key ever goes to
+   other words. The journal is unchanged, so this also holds after a restart. An older host
+   rebuilds only the full form: compact text left in its box reads as words that are not its own,
+   so it parks and keys nothing, as it does now for any foreign text.
+6. **Below the compact width** (99 characters plus 5, about 104 columns), slice 1's status is the
+   answer.
 
 ### Threat note: reading by ancestry alone
 
@@ -122,7 +143,9 @@ Tests (fakes): a 105-column console rings the compact form and the full form is 
 reader without an id resolves its own session; two bound targets in the ancestry refuse; a
 peer at another integrity level refuses; a chain step owned by another user refuses
 `ancestry-foreign`; a nested session is never rung the compact form; a sighting of the compact
-text settles the ring; a 120-column console still types the full form.
+text settles the ring; a compact paste interrupted before its Enter is submitted by its own exact
+text and the full form is never typed; a 120-column console types the full form while it fits and
+falls back to the compact form at larger sequence values.
 
 ## Rejected
 
