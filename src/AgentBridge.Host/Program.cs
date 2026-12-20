@@ -1135,8 +1135,12 @@ async Task<int> ServeAsync(HostHandover handover)
         try { agentSetup.MessagingMcp(AgentBridge.Host.Lite.LiteKill.IsOn(identity.Folder), ownedOnly: true); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         { Log($"Owned Copilot MCP registration could not be refreshed: {e.Message}"); }
+        // Every agent's own entry, each on its own (#8397): the refresh above is Copilot's alone and stops at its first refusal.
+        try { foreach (var line in agentSetup.ReconcileMcp()) { Log(line); } }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
+        { Log($"[{StandaloneHooks.ReconcileMcpCode}] agents' MCP entries were not checked: {e.Message}"); }
     }
-    // Slot pruning keeps every slot an agent's MCP entry still runs; Claude's and Codex's are refreshed only at setup.
+    // Slot pruning keeps every slot an agent's MCP entry still runs; Codex's is refreshed only at setup.
     if (AgentBridge.Host.Core.Updates.SlotPins.RootFor(AppContext.BaseDirectory) is { } slotRoot)
     {
         AgentBridge.Host.Core.Updates.SlotPins.Pin(slotRoot, identity.Folder, [Path.Combine(agentHomes.Copilot, "mcp-config.json"),
