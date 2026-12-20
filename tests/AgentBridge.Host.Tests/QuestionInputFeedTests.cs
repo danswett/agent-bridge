@@ -22,6 +22,7 @@ public sealed class QuestionInputFeedTests
         var line = SessionCommands.OfflineWatchJson(new SessionEvent(Events.SessionUpsert, Waiting()));
         Assert.Contains("\"question\"", line);
         Assert.DoesNotContain(Secret, line);
+        Assert.Contains($"\"inputLength\":{Waiting().Question!.Input!.Length}", line);
     }
 
     sealed class Capture : IProtocolChannel

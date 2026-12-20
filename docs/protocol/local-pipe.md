@@ -15,6 +15,8 @@ connection reaches. Implemented by `AgentBridge.Local` (server and client) and
 They say `hello`, then use `sessions.list`, `session.get`, `sessions.subscribe`,
 `usage.get`, `session.history` and `session.reply` on that profile's pipe.
 Reads print the host's JSON (`--compact` for one line); list/history return one page.
+In all of this JSON, offline too, a question's `input` is replaced by `inputLength`, its
+length in UTF-16 code units: only `approve` shows the person an approval's input.
 Watch keeps its event-per-line output and exits nonzero on disconnect or an event gap.
 Reply returns 0 only for `delivered`, 4 for refused/stale/busy, and 3 for unconfirmed;
 retain the request UUID when checking an uncertain reply, never retry with a new UUID.

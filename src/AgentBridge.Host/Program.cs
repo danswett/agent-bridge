@@ -283,8 +283,8 @@ switch (command)
         {
             await using var source = new SessionSource(options);
             await source.RefreshAsync();
-            // A debug dump: question.input (sensitive) is never in it, whoever runs it.
-            Console.WriteLine(JsonSerializer.Serialize(SensitiveFields.ForOthers(new SessionList(source.Snapshot(), source.Revision, null, source.Held)), pretty));
+            // A debug dump: question.input (sensitive) is never in it, whoever runs it, only its length (SessionCommands.CliJson).
+            Console.WriteLine(SessionCommands.CliJson(new SessionList(source.Snapshot(), source.Revision, null, source.Held), pretty));
             return 0;
         }
     case "get" when arguments.Count > 1:
@@ -292,7 +292,7 @@ switch (command)
             await using var source = new SessionSource(options);
             await source.RefreshAsync();
             var session = source.Get(arguments[1]);
-            Console.WriteLine(session is null ? "{\"missing\":true}" : JsonSerializer.Serialize(SensitiveFields.ForOthers(session), pretty));
+            Console.WriteLine(session is null ? "{\"missing\":true}" : SessionCommands.CliJson(session, pretty));
             if (session is null) { Console.Error.WriteLine("agent-bridge-host get: session not found."); }
             return session is null ? 1 : 0;
         }
