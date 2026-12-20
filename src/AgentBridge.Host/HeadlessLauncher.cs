@@ -515,15 +515,15 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (held is null)
             {
                 if (keepers.Count == 0) { return new([], true); }
-                var (busy, all) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
-                if (busy is not null) { log($"not stopping for the update yet: headless session {busy[..Math.Min(8, busy.Length)]} is in a turn"); return null; }
+                var (busy, all) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))], Settled);
+                if (busy is not null) { log($"not stopping for the update yet: headless session {busy[..Math.Min(8, busy.Length)]} {InTurn(busy)}"); return null; }
                 suspended = all;
             }
             else
             {
                 // #8864: the sessions a person's update held before the fence, and any launched since, idle now or the stop is refused.
                 holds.AddRange(held.Take());
-                var (busy, late) = current.SuspendIdle([.. keepers.Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
+                var (busy, late) = current.SuspendIdle([.. keepers.Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))], Settled);
                 holds.AddRange(late);
                 Holding(late);
                 if (busy.Count > 0)
@@ -555,6 +555,15 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
     }
 
+    // #8991: work in flight no longer holds an update once the session's keeper has said, after that work last moved, that it is between
+    // turns, and has kept saying so for SettledAfter (a receipt may trail the keeper's report that its turn ended).
+    public static readonly TimeSpan SettledAfter = KeeperTurnReport.Stale;
+    bool Settled(Guid request, string session, DateTimeOffset moved) => Channels.BetweenSince(request) is { } since && since >= moved && clock() - since >= SettledAfter;
+
+    // Why a session holds an update, for the log the owner reads: its keeper's open turn, or work in flight its keeper has not said is done.
+    string InTurn(string session) => Channels.TurnOf(session, clock()) is { } open
+        ? $"is in a turn (open since {open.Turn.Since.UtcDateTime:HH:mm:ss}Z)"
+        : $"has work in flight its keeper has not reported finished (let go {SettledAfter.TotalMinutes:0} min after its keeper says it is between turns)";
     Dictionary<Guid, string> Connected(InboxStore current) => Channels.Connected()
         .Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)
         .Where(k => k.k is not null).ToDictionary(k => k.r, k => k.k);
@@ -577,7 +586,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                     log($"not stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted");
                     throw new TurnsBusyException(busy, wait);
                 }
-                var (inTurn, held) = current.SuspendIdle([.. Connected(current).Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
+                var (inTurn, held) = current.SuspendIdle([.. Connected(current).Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))], Settled);
                 holds.AddRange(held);
                 Holding(held);
                 busy = inTurn.Count;

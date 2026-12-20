@@ -15,11 +15,14 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     readonly ConcurrentDictionary<Guid, IProtocolChannel> channels = new();
     // Each connected keeper's last turn report (keeper.turn), with when it came; forgotten with its connection or when its turn ends.
     readonly ConcurrentDictionary<Guid, (KeeperTurn Turn, DateTimeOffset At)> turns = new();
+    // #8991: since when each keeper has said, over its current connection, that its session is between turns; forgotten when a turn opens.
+    readonly ConcurrentDictionary<Guid, DateTimeOffset> between = new();
     public Action<string> Log { get; init; } = _ => { };
 
     public void Registered(Guid request, IProtocolChannel channel)
     {
         channels[request] = channel;
+        between.TryRemove(request, out _);
         _ = channel.Closed.ContinueWith(_ => { if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); } }, CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
@@ -51,10 +54,12 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
         {
             if (turns.TryRemove(request, out var ended)) { Log($"[keeper-turn] launch {request:D} turn {ended.Turn.Turn} ended"); }
+            between.TryAdd(request, now);
             return new { result = "reported" };
         }
         var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch);
         turns[request] = (turn, now);
+        between.TryRemove(request, out _);
         if (was.Turn?.Turn != id)
         {
             if (was.Turn is { } previous) { Log($"[keeper-turn] launch {request:D} turn {previous.Turn} ended"); }
@@ -68,6 +73,11 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     // older than KeeperTurnReport.Stale (a keeper that stopped reporting is not believed).
     public (KeeperTurn Turn, DateTimeOffset At)? TurnOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
+
+    // #8991: since when a connected keeper has said its session is between turns (InboxStore.Settled); null while a turn is open, before it
+    // has said so over its current connection, or with no keeper connected.
+    public DateTimeOffset? BetweenSince(Guid request) =>
+        between.TryGetValue(request, out var since) && channels.TryGetValue(request, out var c) && c.IsOpen && !turns.ContainsKey(request) ? since : null;
 
     // StopOptions.InboxEnd: true once the keeper was asked to end its runtime.
     public Task<bool> EndAsync(string session, CancellationToken ct) => SendAsync(session, KeeperServe.End, ct);

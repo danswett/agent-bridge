@@ -20,7 +20,8 @@ public sealed class HeadlessLauncherTests : IDisposable
 
     public void Dispose() { store?.Dispose(); if (Directory.Exists(root)) { Directory.Delete(root, true); } }
 
-    InboxStore? Store() => account is null ? null : store ??= InboxStore.Open(root, account, () => DateTimeOffset.UtcNow);
+    DateTimeOffset? storeNow;
+    InboxStore? Store() => account is null ? null : store ??= InboxStore.Open(root, account, () => storeNow ?? DateTimeOffset.UtcNow);
 
     HeadlessLauncher Open(TimeSpan? wait = null, Func<KeeperProcess, bool>? alive = null, Func<int, AgentBridge.Local.ProcessAncestry>? ancestry = null,
         Func<KeeperProcess>? starts = null, bool composed = true, Func<DateTimeOffset>? clock = null) => Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
@@ -561,6 +562,42 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(closed.Sent);
         Assert.Equal((true, true), (Store()!.Launch(connected)!.Suspended, Store()!.Launch(gone)!.Registered));
         Assert.Equal(new[] { connected, broken }.Order(), headless.Suspended().Select(s => s.Key).Order());
+    }
+
+    // #8991: an automatic update waited forever on work left in flight (a receipt no turn will finish) though the session's keeper was between
+    // turns. Once its keeper has said so after that work last moved, and kept saying so for SettledAfter, the update goes on; a turn its
+    // keeper reports open still holds it. The log names the session holding the update and why.
+    [Fact]
+    public async Task An_update_is_not_held_forever_by_work_left_in_flight_once_its_keeper_is_between_turns()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = DateTimeOffset.UtcNow;
+        storeNow = now;
+        var lines = new List<string>();
+        var headless = Watch(new(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe", (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now, log: lines.Add)
+            { CommitWait = TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10) }, true);
+        var (key, session, channel) = await Named(headless);
+        Turn(session);
+        void Report(string? turn) => Assert.NotNull(headless.Channels.Report(channel, System.Text.Json.JsonDocument.Parse(turn is null
+            ? $"{{\"request\":\"{key:D}\",\"held\":0,\"urgent\":0}}"
+            : $"{{\"request\":\"{key:D}\",\"turn\":\"{turn}\",\"since\":\"{now:O}\",\"held\":0,\"urgent\":0}}").RootElement, now));
+
+        Assert.Null(await headless.SuspendForUpdateAsync());
+        Assert.Contains(lines, l => l.Contains($"headless session {session[..8]} has work in flight its keeper has not reported finished"));
+        Report("t1");
+        storeNow = now = now.AddHours(9);
+        Report("t1");
+        Assert.Null(await headless.SuspendForUpdateAsync()); // a turn its keeper reports open is never cut
+        Assert.Contains(lines, l => l.Contains($"headless session {session[..8]} is in a turn (open since"));
+
+        Report(null);
+        now = now.Add(HeadlessLauncher.SettledAfter).AddSeconds(-1);
+        Assert.Null(await headless.SuspendForUpdateAsync()); // a receipt may still trail the turn's end
+        now = now.AddSeconds(1);
+        var suspension = (await headless.SuspendForUpdateAsync())!;
+        Assert.Equal([Keeper], suspension.Ended);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+        Assert.Equal(["keeper.end"], channel.Sent);
     }
 
     // #8864: a person's update waits out a turn up to its bound, holding each keeper already between turns so no new turn starts there, and

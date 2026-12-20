@@ -216,6 +216,34 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal((S.Queued, false), (store.Outcome(waiting)!.Value.Receipt.State, store.Outcome(waiting)!.Value.Receipt.Reconciling));
     }
 
+    // #8991: work left in flight holds an update unless settled (asked with when that work last moved) says its keeper has been between
+    // turns since; nothing asked, it holds it as before. A person's update (SuspendIdle) asks the same.
+    [Fact]
+    public void Work_left_in_flight_holds_an_update_only_until_its_keeper_is_settled_between_turns_since_it_last_moved()
+    {
+        using var store = Store();
+        var (request, nonce, session) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        Assert.Null(store.BeginLaunch(request, nonce));
+        Assert.Null(store.Register(request, nonce, "keeper-a"));
+        Assert.Null(store.NameSession(request, "keeper-a", session));
+        var op = Admit(store, E(session));
+        var moved = now = now.AddMinutes(1);
+        Assert.Null(store.Transition(op, store.Outcome(op)!.Value.Revision, store.Outcome(op)!.Value.Receipt.Uncertain(InboxHost.Dispatching)));
+        now = now.AddHours(9);
+        var (settled, asked) = (false, new List<(Guid, string, DateTimeOffset)>());
+        bool Settled(Guid r, string s, DateTimeOffset m) { asked.Add((r, s, m)); return settled; }
+
+        Assert.Equal(session, store.SuspendAll([(request, "keeper-a")]).Busy);
+        Assert.Equal(session, store.SuspendAll([(request, "keeper-a")], Settled).Busy);
+        Assert.Equal((IReadOnlyList<string>)[session], store.SuspendIdle([(request, "keeper-a")], Settled).Busy);
+        Assert.Equal([(request, session, moved), (request, session, moved)], asked);
+
+        settled = true;
+        var (busy, suspended) = store.SuspendAll([(request, "keeper-a")], Settled);
+        Assert.Null(busy);
+        Assert.Equal(request, Assert.Single(suspended));
+    }
+
     // #8864: a person's update waiting out a turn suspends each keeper already between turns (holding its claims, so no new turn starts
     // there) and names the rest busy; given back, a held keeper is registered again at its own nonce and its queued operation may be claimed.
     [Fact]
