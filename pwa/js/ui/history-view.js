@@ -158,9 +158,10 @@ export function currentReply(snapshot, session) {
   return live < 0 ? voice.response : turn.parts.slice(0, live + 1).filter((p) => p.kind === 'response' && p.text).map((p) => p.text).join('\n\n');
 }
 
-// The key PacedReplies holds a reply under: its turn and its part's id, or its place when it has none.
+// The key PacedReplies holds a reply under: its turn and its part's id, or its place when it has none. Encoded
+// whole, so an id holding ':' or a string id '0' never meets another pair's key (#8901 review).
 export function replyKey(turnId, partId, index) {
-  return `${turnId}:${partId ?? index}`;
+  return JSON.stringify([turnId, partId ?? index]);
 }
 
 // machineName(id) -> a known machine's name, or null: an agent's prompt names the machine it came from.
