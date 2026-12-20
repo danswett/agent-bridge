@@ -275,6 +275,65 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal(Outcome.Admitted, (await adapter.SendAsync(Urgent("idle"), default).WaitAsync(HangGuard)).Outcome);
         await Prompted("idle");
     }
+    // Q2 #8088 P1: a steer is a write like a prompt. The keeper's mark (single-shot, as the journal's is) is asked before its first byte; a steer
+    // it will not mark is refused unsent, and one that falls back to a prompt (promptRequired) was marked already, so it is not asked again.
+    [Fact]
+    public async Task A_steer_is_written_only_after_its_mark_and_its_prompt_fallback_keeps_that_mark()
+    {
+        await Ready(meta: Steering);
+        var (refused, marks) = (Urgent("refused", OriginKind.Person), new Dictionary<Guid, int>());
+        adapter.BeforeWrite = id => { lock (marks) { marks[id] = marks.GetValueOrDefault(id) + 1; return marks[id] == 1 && id != refused.Fields.OperationId; } };
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        Assert.Equal(new AdapterResult(Outcome.Refused, Reason: "acp:unmarked-before-write", ProvenNoEffect: true),
+            await adapter.SendAsync(refused, default).WaitAsync(HangGuard));
+        Assert.True(await agent.Silent());
+        var now = Urgent("now", OriginKind.Person);
+        var sent = adapter.SendAsync(now, default);
+        var steer = await agent.Next();
+        Assert.Equal("_session/steering", steer.GetProperty("method").GetString());
+        agent.Reply(steer, """{"outcome":"promptRequired"}""");
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Prompted("now");
+        Assert.Equal(Outcome.Admitted, (await sent.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal(1, marks[now.Fields.OperationId]);
+    }
+    // Q2 #8088 P1: only promptRequired or a JSON-RPC error proves a steer was not taken. Any other answer may have injected it, so it stays
+    // reconciling and is never sent again as a prompt.
+    [Theory]
+    [InlineData("""{"outcome":"queued"}""")]
+    [InlineData("""{}""")]
+    [InlineData("""{"outcome":7}""")]
+    public async Task An_unrecognised_steer_answer_leaves_it_reconciling_and_never_sends_it_again(string answer)
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var urgent = Urgent("now", OriginKind.Person);
+        var sent = adapter.SendAsync(urgent, default);
+        agent.Reply(await agent.Next(), answer);
+        Assert.Equal(Outcome.Unknown, (await sent.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        Assert.True(await agent.Silent());
+        Assert.Equal((Outcome.Unknown, "reconciling"), await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default) is var q ? (q.Outcome, q.Reason) : default);
+    }
+    // Q2 #8088 P1: a steered message is settled when its turn ends: still provider-admitted (never claimed ingested), and reported settled.
+    [Fact]
+    public async Task A_steered_message_is_reported_settled_once_its_turn_ends()
+    {
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var urgent = Urgent("now", OriginKind.Person);
+        var sent = adapter.SendAsync(urgent, default);
+        agent.Reply(await agent.Next(), """{"outcome":"injected"}""");
+        await sent.WaitAsync(HangGuard);
+        Assert.Null((await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default)).Reason);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+        await Events(4);
+        Assert.Equal((Outcome.Evidence, S.ProviderAdmitted, AgentBridge.Inbox.Host.InboxHost.SteerSettled),
+            await adapter.QueryOutcomeAsync(urgent.Fields.OperationId, default) is var q ? (q.Outcome, q.State, q.Reason) : default);
+    }
     // #7800: one line on the runtime's stdout that was not a message ended the reader, and every later prompt read as transport-closed.
     [Theory]
     [InlineData("copilot 1.0.125 starting"), InlineData(""), InlineData("[1,2]"), InlineData("{\"jsonrpc\":")]

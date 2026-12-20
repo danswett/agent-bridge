@@ -34,6 +34,9 @@ public sealed class InboxHost : IDisposable
     // "unknown:written-unconfirmed" and is never sent again.
     public const string Resent = "resent:held-unwritten", Unconfirmed = "unknown:written-unconfirmed";
     public const int MaxResends = 1;
+    // Steered mail (an urgent append injected into a running turn) stays provider-admitted for good, as the runtime never shows it ingested; once
+    // that turn has ended its receipt says so, and it no longer holds an update (InboxStore.InFlight) or asks the runtime again.
+    public const string SteerSettled = "steer-settled";
     public static readonly TimeSpan CancelWait = TimeSpan.FromSeconds(60);
 
     readonly InboxStore store;
@@ -222,17 +225,21 @@ public sealed class InboxHost : IDisposable
         finally { lock (gate) { live.Remove(id); } }
     }
 
-    bool Reconcilable(Guid id) => !Live(id) && store.Outcome(id) is { Receipt: { IsTerminal: false } r }
+    bool Reconcilable(Guid id) => !Live(id) && store.Outcome(id) is { Receipt: { IsTerminal: false } r } && !SteerDone(r)
         && (r.Reconciling || r.State is ProviderAdmitted or RuntimeIngested or Applied);
+
+    static bool SteerDone(Receipt r) => r is { State: ProviderAdmitted, Reconciling: false, Reason: SteerSettled };
 
     async Task<bool> ReconcileOwned(Guid id, CancellationToken ct)
     {
-        if (store.Outcome(id) is not { Receipt: { IsTerminal: false } r, Revision: var revision }
+        if (store.Outcome(id) is not { Receipt: { IsTerminal: false } r, Revision: var revision } || SteerDone(r)
             || !r.Reconciling && r.State is not (ProviderAdmitted or RuntimeIngested or Applied)) { return true; }
         AdapterResult q;
         try { q = await adapter.QueryOutcomeAsync(id, ct); }
         catch (Exception error) when (error is not OutOfMemoryException) { return false; }
-        var next = q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
+        var next = q is { Outcome: Outcome.Evidence, State: ProviderAdmitted, Reason: SteerSettled } && r.State is ProviderAdmitted && !r.Reconciling
+                ? r with { Reason = SteerSettled }
+            : q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
             : q.ProvenNoEffect && r.State is Queued or CancelRequested ? q.Reason == Resent ? Again(id, r) : new Receipt(r.State)
             : q is { Outcome: Outcome.Unknown, Reason: Unconfirmed } && r.Reason == PossibleEffect ? r with { Reason = Unconfirmed } : null;
         if (next is not null) { store.Transition(id, revision, next, q.ProvenNoEffect); }

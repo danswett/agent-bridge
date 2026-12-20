@@ -53,6 +53,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         // The caller's withdrawal while held; released (never waited on, as its callback takes the gate) once the op leaves the FIFO.
         public CancellationTokenRegistration Withdrawal;
         public bool Urgent;
+        // Marked: the keeper's written mark was taken before a steer, so its prompt fallback is not asked again. Steered: injected into a turn.
+        public bool Marked, Steered;
         public readonly TaskCompletionSource<AdapterResult> Admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
     }
@@ -249,11 +251,20 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     public Task<AdapterResult> SteerAsync(Envelope envelope, CancellationToken ct) => Done(Outcome.Unsupported, Capabilities.Unsupported(Cap.Steer));
     // Urgent mail during a running turn: _session/steering adds it to that turn without cancelling it (a background agent keeps running, a
     // foreground tool is moved to the background). "injected" is provider admission on that turn. The CLI never echoes steered text, so no turn
-    // content is correlated to it: it stays provider-admitted, never claimed ingested or processed (§ Copilot steer). Any other answer
-    // ("promptRequired": the turn already ended) or a JSON-RPC error sends it the usual way, as the next prompt; a failed write or an
-    // unreadable answer leaves it reconciling, never sent again. Urgent grants priority, not an abort: nothing is cancelled.
+    // content is correlated to it: it stays provider-admitted, never claimed ingested or processed (§ Copilot steer), and reads steer-settled
+    // once that turn ends. Only "promptRequired" (the turn already ended) or a JSON-RPC error sends it the usual way, as the next prompt; a failed
+    // write, an unreadable answer or any other outcome leaves it reconciling, never sent again. Like a prompt it is written only after the keeper's
+    // mark. Urgent grants priority, not an abort: nothing is cancelled.
     async Task SteerUrgent(Op op, Turn turn)
     {
+        await Task.Yield(); // the caller holds the gate; the mark is a store write
+        if (BeforeWrite?.Invoke(op.Key.Id) == false)
+        {
+            lock (gate) { op.Prompt = null; ops.Remove(op.Key.Id); }
+            op.Admission.TrySetResult(new(Outcome.Refused, Reason: "acp:unmarked-before-write", ProvenNoEffect: true));
+            return;
+        }
+        op.Marked = true;
         var (body, session) = (op.Prompt!, sessionId!);
         string? outcome;
         try
@@ -262,13 +273,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 AcpJson.Default.AcpSteering, default);
             outcome = Text(answer, "outcome");
         }
-        catch (AcpException e) when (e.Message != AcpClient.MalformedResponse) { outcome = null; }
-        catch (Exception e) when (e is not OutOfMemoryException)
-        {
-            lock (gate) { (op.Prompt, op.Now) = (null, (ProviderAdmitted, true, false, turn.Id)); }
-            op.Admission.TrySetResult(new(Outcome.Unknown, turn.Id, "outcome-unknown:steer-" + e.GetType().Name));
-            return;
-        }
+        catch (AcpException e) when (e.Message != AcpClient.MalformedResponse) { outcome = "promptRequired"; }
+        catch (Exception e) when (e is not OutOfMemoryException) { Unknown(e.GetType().Name); return; }
+        if (outcome is not ("injected" or "promptRequired")) { Unknown("answer"); return; }
         lock (gate)
         {
             if (outcome != "injected")
@@ -280,7 +287,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             {
                 // A turn that ended while this was answered settles it now; a running one settles it at its end.
                 var over = current != turn;
-                (op.Prompt, op.Now) = (null, (ProviderAdmitted, false, over, turn.Id));
+                (op.Prompt, op.Now, op.Steered) = (null, (ProviderAdmitted, false, over, turn.Id), true);
                 if (!over) { turn.Steered.Add(op); }
                 Emit("steered", turn, ProviderAdmitted, op: op.Key.Id);
             }
@@ -292,6 +299,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             return;
         }
         op.Admission.TrySetResult(new(Outcome.Admitted, turn.Id, State: ProviderAdmitted));
+
+        void Unknown(string why)
+        {
+            lock (gate) { (op.Prompt, op.Now) = (null, (ProviderAdmitted, true, false, turn.Id)); }
+            op.Admission.TrySetResult(new(Outcome.Unknown, turn.Id, "outcome-unknown:steer-" + why));
+        }
     }
     // An answer selects one option the agent offered for that open question (the payload is its optionId), or for a form gives its fields
     // (the payload is a JSON object of the form's own field names to values, sent as the elicitation's content). Writing it is provider admission
@@ -385,7 +398,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         // #8397: the keeper commits this prompt's written mark here, before its first byte. Without the mark nothing is written and the prompt
         // is refused as never sent. One going again after an error answer was marked at its first write.
-        if (!turn.Op.Admission.Task.IsCompleted && BeforeWrite?.Invoke(turn.Op.Key.Id) == false)
+        if (!turn.Op.Admission.Task.IsCompleted && !turn.Op.Marked && BeforeWrite?.Invoke(turn.Op.Key.Id) == false)
         {
             lock (gate) { writing = null; ops.Remove(turn.Op.Key.Id); }
             turn.Op.Admission.TrySetResult(new(Outcome.Refused, Reason: "acp:unmarked-before-write", ProvenNoEffect: true));
@@ -580,7 +593,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // An answer operation is known by its one written attempt: admitted, then answer-resolved once its correlated evidence is seen; its NativeId is
     // the answered one, so the keeper journal matches it to the admission it recorded.
     public Task<AdapterResult> QueryOutcomeAsync(Guid operationId, CancellationToken ct) { lock (gate) { return Task.FromResult(ops.TryGetValue(operationId, out var op)
-        ? new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : null, State: op.Now.State)
+        ? new(op.Now.Reconciling ? Outcome.Unknown : Outcome.Evidence, op.Now.Turn, op.Now.Reconciling ? "reconciling" : op.Steered && op.Now.Settled ? Host.InboxHost.SteerSettled : null, State: op.Now.State)
         : answers.TryGetValue(operationId, out var a) && a.Result is { IsCompletedSuccessfully: true, Result: { Outcome: Outcome.Answered } answered }
             ? new AdapterResult(Outcome.Evidence, answered.NativeId, State: answerResolved.Contains(operationId) ? AnswerResolved : ProviderAdmitted)
         : new AdapterResult(Outcome.Unknown, Reason: "unknown-operation")); } }
