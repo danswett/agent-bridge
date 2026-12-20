@@ -394,6 +394,51 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("c");
         Assert.Equal(Outcome.Admitted, (await c.WaitAsync(HangGuard)).Outcome);
     }
+    // A turn the runtime started itself is a steering target too: held mail never waits on its idle, even once held HoldBound.
+    [Fact]
+    public async Task Held_mail_is_steered_into_a_turn_the_runtime_started()
+    {
+        var time = new Ticks();
+        adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait, time: time);
+        await Ready(meta: Steering);
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start").AsTask().WaitAsync(HangGuard);
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        await Steered("now");
+        Assert.Equal((Outcome.Admitted, "acp-run-1"), await urgent.WaitAsync(HangGuard) is var u ? (u.Outcome, u.NativeId) : default);
+        var c = adapter.SendAsync(Env("c"), default);
+        var bound = await clock.Pending(CopilotAcpAdapter.HoldBound);
+        Assert.True(await agent.Silent() && !c.IsCompleted);
+        time.Add(CopilotAcpAdapter.HoldBound);
+        bound.SetResult();
+        await Steered("c");
+        Assert.Equal((Outcome.Admitted, "acp-run-1"), await c.WaitAsync(HangGuard) is var r ? (r.Outcome, r.NativeId) : default);
+        Runtime("assistant.idle");
+        await adapter.SendAsync(Env("next"), default);
+        await Prompted("next");
+    }
+    // Quiesce pauses steering as it pauses prompts: mail due while quiesced keeps custody and is steered once resumed.
+    [Fact]
+    public async Task Nothing_is_steered_while_quiesced_and_held_mail_goes_on_resume()
+    {
+        var time = new Ticks();
+        adapter = new(new AcpClient(agent), @"C:\work", wait: clock.Wait, time: time);
+        await Ready(meta: Steering);
+        await adapter.SendAsync(Env("first"), default);
+        var first = await Prompted("first");
+        var c = adapter.SendAsync(Env("c"), default);
+        var bound = await clock.Pending(CopilotAcpAdapter.HoldBound, latest: true);
+        await adapter.QuiesceAsync(default);
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        time.Add(CopilotAcpAdapter.HoldBound);
+        bound.SetResult();
+        Assert.True(await agent.Silent() && !c.IsCompleted && !urgent.IsCompleted);
+        await adapter.ResumeAsync(adapter.RuntimeEpoch, default);
+        await Steered("now");
+        await Steered("c");
+        Assert.Equal(Outcome.Admitted, (await c.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(first, """{"stopReason":"end_turn"}""");
+    }
     // R10 P1: a turn whose prompt response was unreadable is lost (it stays current, never ended), so nothing is steered into it: no urgent
     // mail, and no steer timer re-arming for held mail against a target that will never settle it.
     [Fact]
@@ -467,6 +512,27 @@ public sealed class CopilotAcpAdapterTests
         agent.Close();
         Assert.Equal((Outcome.Refused, true, "acp:transport-closed"), await held.WaitAsync(HangGuard) is var h ? (h.Outcome, h.ProvenNoEffect, h.Reason) : default);
         Assert.Equal((Outcome.Unknown, S.ProviderAdmitted), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
+    }
+    // #8397: the keeper's mark is asked before a prompt's first byte, never after. A prompt it will not mark is not written and is refused as
+    // never sent (the keeper journals it not-submitted), and the session takes its next prompt.
+    [Fact]
+    public async Task A_prompt_is_written_only_after_its_mark_and_an_unmarked_one_is_refused_unsent()
+    {
+        await Ready();
+        var order = new List<string>();
+        adapter.BeforeWrite = _ => { order.Add("mark"); return true; };
+        agent.OnPrompt = () => order.Add("write");
+        await adapter.SendAsync(Env("one"), default);
+        var prompt = await Prompted("one");
+        Assert.Equal<string>(["mark", "write"], order);
+        adapter.BeforeWrite = _ => false;
+        var held = adapter.SendAsync(Env("two"), default);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal(new AdapterResult(Outcome.Refused, Reason: "acp:unmarked-before-write", ProvenNoEffect: true), await held.WaitAsync(HangGuard));
+        Assert.True(await agent.Silent());
+        adapter.BeforeWrite = null;
+        _ = adapter.SendAsync(Env("three"), default);
+        await Prompted("three");
     }
     [Fact]
     public async Task Cancel_sends_session_cancel_and_a_cancelled_stop_stays_cancel_unknown_and_replays()

@@ -63,7 +63,8 @@ internal static partial class FeedbackIssueSummary
         }
         var reported = Time(root, "createdAt");
         var lines = new List<string>();
-        string kind, version, detail = "";
+        string kind, version, detail = "", at = "";
+        IReadOnlyList<string>? frames = null;
         if (root.TryGetProperty("recovery", out var r) && r.ValueKind == JsonValueKind.Object)
         {
             kind = Text(r, "Stage") is "crash" or "hang" or "unclean-exit" or "clean-exit" ? Text(r, "Stage")! : "unknown";
@@ -82,6 +83,16 @@ internal static partial class FeedbackIssueSummary
             { lines.Add($"**Unclean exits in a row:** {exits}"); }
             detail = exception is { } shown ? " · " + shown[(shown.LastIndexOf('.') + 1)..] + (hresult is { } hr2 ? $" 0x{hr2:X8}" : "")
                 : hresult is { } hr3 ? $" · 0x{hr3:X8}" : "";
+            // #7765: the app's own methods the crash passed through. Two crashes of one type and code used to read the same here,
+            // with the one thing that tells them apart a page down in the record. The first named method goes in the title when
+            // it is plain letters; the list goes under the bullets, fenced.
+            if (r.TryGetProperty("Frames", out var listed))
+            {
+                frames = Frames(listed);
+                lines.Add(frames is null ? "**Frames:** present but not in the shape the app sends; see the record"
+                    : $"**Frames:** {frames.Count(f => f[0] != '[')} of the app's own methods, listed below");
+                if (frames?.FirstOrDefault(f => f[0] != '[') is { } first && TitleFramePattern().Match(first) is { Success: true } method) { at = " · at " + method.Groups[1].Value; }
+            }
         }
         else
         {
@@ -96,11 +107,25 @@ internal static partial class FeedbackIssueSummary
         }
         var note = Text(root, "note");
         var body = string.Join("\n", lines.Select(line => "- " + line)) + "\n\n"
+            + (frames is null ? "" : "**Frames** (outermost first; `[external]` is code that is not the app's, `[app]` a method of the app's whose name is not sent):\n\n" + Fenced(string.Join("\n", frames)) + "\n\n")
             + (string.IsNullOrWhiteSpace(note) ? "**Note:** none" : "**Note** (paths, names, emails, addresses, ids and secrets masked):\n\n" + Fenced(Masked(note, users, machines)))
             + "\n\nThe full record is in the comments below.";
-        var at = reported is { } when ? " · " + when.ToString("yyyy-MM-dd HH:mm'Z'", CultureInfo.InvariantCulture) : "";
+        var when = reported is { } stamp ? " · " + stamp.ToString("yyyy-MM-dd HH:mm'Z'", CultureInfo.InvariantCulture) : "";
         // The known names are masked across everything rendered, not only the note (Eng ruling m242).
-        try { return (PublicFeedbackCheck.MaskNames($"[{kind}] {version}{at}{detail}", users, machines), PublicFeedbackCheck.MaskNames(body, users, machines)); }
+        try
+        {
+            // GitHub refuses an issue whose title is over 256 characters, which would leave the report unfiled: the method is dropped first.
+            var title = PublicFeedbackCheck.MaskNames($"[{kind}] {version}{when}{detail}{at}", users, machines);
+            if (title.Length > MaxTitle) { title = PublicFeedbackCheck.MaskNames($"[{kind}] {version}{when}{detail}", users, machines); }
+            // Masking a name can lengthen the title (a short machine name becomes <machine>), so whatever was chosen is capped last.
+            if (title.Length > MaxTitle)
+            {
+                var keep = MaxTitle - 1;
+                if (char.IsHighSurrogate(title[keep - 1])) { keep--; }
+                title = title[..keep] + "…";
+            }
+            return (title, PublicFeedbackCheck.MaskNames(body, users, machines));
+        }
         catch (Exception e) { throw new FeedbackRedactionException(e.GetType().Name); }
     }
 
@@ -120,6 +145,27 @@ internal static partial class FeedbackIssueSummary
     }
 
     static string Version(string? value) => value is not null && VersionPattern().IsMatch(value) ? value : "unknown";
+
+    // The bundle's Frames exactly as the app writes them (CrashFrames.Kept): at most 20 strings, each "[external]", "[app]" or
+    // one of our own type-and-method names in the journal's identifier grammar. Checked again here, by grammar, because the
+    // inbox trusts nothing a sender wrote: one entry out of shape and none is shown.
+    const int MaxFrames = 20;
+    internal const int MaxTitle = 256;
+    static IReadOnlyList<string>? Frames(JsonElement listed)
+    {
+        if (listed.ValueKind != JsonValueKind.Array || listed.GetArrayLength() is 0 or > MaxFrames) { return null; }
+        var frames = new List<string>();
+        foreach (var entry in listed.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.String) { return null; }
+            string? name;
+            try { name = entry.GetString(); }
+            catch (InvalidOperationException) { return null; }
+            if (name is not ("[external]" or "[app]") && (name is not { Length: > 0 and <= 400 } || !FramePattern().IsMatch(name))) { return null; }
+            frames.Add(name);
+        }
+        return frames;
+    }
 
     // UTC, and the owner's Pacific time when the machine knows the zone.
     static string Show(DateTimeOffset? at)
@@ -158,6 +204,13 @@ internal static partial class FeedbackIssueSummary
     private static partial Regex TypePattern();
     [GeneratedRegex(@"\A[a-z0-9][a-z0-9-]{0,47}\z", RegexOptions.CultureInvariant)]
     private static partial Regex CodePattern();
+    // As CrashFrames.NamePattern in the app: our namespaces only, no space, slash, backslash, colon, quote or backtick.
+    [GeneratedRegex(@"\AAgentBridge(\.[A-Za-z0-9_<>|$]+)+(\.\.c?ctor)?\z", RegexOptions.CultureInvariant)]
+    private static partial Regex FramePattern();
+    // The last type and method of a frame, for the title, only when both are plain: a compiler-made name (a lambda, an
+    // async state machine) is left to the list.
+    [GeneratedRegex(@"\.([A-Za-z][A-Za-z0-9_]{0,63}\.[A-Za-z][A-Za-z0-9_]{0,63})\z", RegexOptions.CultureInvariant)]
+    private static partial Regex TitleFramePattern();
     [GeneratedRegex(@"\A(Microsoft )?(Windows|macOS|Linux|iOS|Android)( [0-9][0-9.]{0,30})?( (x64|arm64|x86|arm))?\z", RegexOptions.CultureInvariant)]
     private static partial Regex OsPattern();
 }

@@ -29,6 +29,11 @@ public sealed class InboxHost : IDisposable
     public const string Dispatching = "dispatching", PossibleEffect = "reconciling:host-restart";
     public const string Updating = "pending: host-updating", Overdue = "pending: host-updating-overdue", Held = "held: ";
     public const int MaxNoEffectRetries = 3;
+    // #8397: a prompt its dead keeper held unwritten is put back as queued with "resent:held-unwritten 1/1", once (MaxResends); after
+    // that it is held visibly, as an exhausted refusal is, so keepers that keep dying on it cannot loop. One whose write had begun shows
+    // "unknown:written-unconfirmed" and is never sent again.
+    public const string Resent = "resent:held-unwritten", Unconfirmed = "unknown:written-unconfirmed";
+    public const int MaxResends = 1;
     public static readonly TimeSpan CancelWait = TimeSpan.FromSeconds(60);
     // Normal mail this old is steered like urgent mail (contract §5a, owner decision): nothing waits on a turn held open by background agents.
     public static readonly TimeSpan SteerAfter = TimeSpan.FromMinutes(2);
@@ -246,10 +251,16 @@ public sealed class InboxHost : IDisposable
         try { q = await adapter.QueryOutcomeAsync(id, ct); }
         catch (Exception error) when (error is not OutOfMemoryException) { return false; }
         var next = q is { Outcome: Outcome.Evidence, State: { } state } ? Forward(r, state)
-            : q.ProvenNoEffect && r.State is Queued or CancelRequested ? new Receipt(r.State) : null;
+            : q.ProvenNoEffect && r.State is Queued or CancelRequested ? q.Reason == Resent ? Again(id, r) : new Receipt(r.State)
+            : q is { Outcome: Outcome.Unknown, Reason: Unconfirmed } && r.Reason == PossibleEffect ? r with { Reason = Unconfirmed } : null;
         if (next is not null) { store.Transition(id, revision, next, q.ProvenNoEffect); }
         return true;
     }
+
+    // The count is the receipt's own history, so it survives every keeper and is not one of the three no-effect tries: a keeper's death is
+    // not the runtime refusing the prompt.
+    Receipt Again(Guid id, Receipt r) => store.Resends(id, Resent) is var done && done >= MaxResends
+        ? new(r.State, false, $"{Held}resent-exhausted: held-unwritten") : new(r.State, false, $"{Resent} {done + 1}/{MaxResends}");
 
     static Receipt? Forward(Receipt r, ReceiptState state)
     {
