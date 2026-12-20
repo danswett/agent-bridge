@@ -229,7 +229,7 @@ public sealed class LocalFleetRegistryTests
         connection.RegistrySnapshot = cache.Snapshot;
         Assert.Null(Record.Exception(connection.Registry));
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadAsync(default));
-        Assert.Equal("refused: local fleet registry unavailable: invalid role observation", error.Message);
+        Assert.Equal("refused: local fleet registry unavailable: invalid metadata observation", error.Message);
         connection.RegistrySnapshot = new(Generation, 2, [Frame(3)]);
         connection.Registry();
         Assert.Single(Assert.Single(await reader.ReadAsync(default)).Sessions);

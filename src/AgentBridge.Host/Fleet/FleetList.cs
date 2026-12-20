@@ -327,7 +327,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             s.TryGetProperty("sessionId", out var fullId) && fullId.ValueKind == JsonValueKind.String ? fullId.GetString() : null,
             s.TryGetProperty("sessionRole", out var role) && role.ValueKind == JsonValueKind.String ? SessionRoles.Known(role.GetString()) : null,
             s.TryGetProperty("displayRole", out var display) && display.ValueKind == JsonValueKind.String ? DisplayRoles.Known(display.GetString()) : null,
-            s.TryGetProperty("metadata", out var metadata) ? RosterRoleMetadata.Read(metadata) : null, RosterFieldObservedAt.Read(s), StartedAt(s))
+            s.TryGetProperty("metadata", out var metadata) ? RosterRoleMetadata.Read(metadata, s.TryGetProperty("name", out _)) : null, RosterFieldObservedAt.Read(s), StartedAt(s))
         { Decisions = FleetDecisionFields.Read(s, seq), HealthData = RosterSessionHealth.Read(s), ContextUse = ReadContextUse(s), Wait = wait,
             LaneHold = RosterLaneHold.Read(s) is { } hold ? new FleetLaneHold(hold.Kind, hold.Since) : null,
             LastTool = RosterLastTool.Read(s) is { } tool ? new FleetLastTool(tool.Kind, tool.State, tool.StartedAt, tool.EndedAt) : null,
