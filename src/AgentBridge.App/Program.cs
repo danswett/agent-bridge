@@ -98,6 +98,18 @@ public static class Program
             new App(options, single, installed);
         });
         ToastActivator.Stop();
+        // Slots off, an app from before #8955 that left at once (#8945 d): the lock let go first, then it starts.
+        if (App.RestartWith is { } restart)
+        {
+            single.Dispose();
+            try
+            {
+                var start = new System.Diagnostics.ProcessStartInfo(restart) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(restart)! };
+                foreach (var a in new[] { "--profile", options.Profile }) { start.ArgumentList.Add(a); }
+                System.Diagnostics.Process.Start(start)?.Dispose();
+            }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException) { AppLog.Write($"slots off: {restart} did not start: {e.Message}"); }
+        }
         // Said in the self-test's log: on CI, a run whose result showed no failure once ended with
         // exit code 1, and this tells the app's own code from what happened after it.
         if (options.SelfTest is not null) { AppLog.Write($"self-test: the app ends with exit code {App.ExitCode}"); }
