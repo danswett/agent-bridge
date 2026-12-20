@@ -289,7 +289,11 @@ test.describe('live load wiring', () => {
       if (!m.op.startsWith('load.')) { return receive(t, m); }
       window.loadOps.push(m.op);
       if (m.op === hold) { window.heldLoad = () => t.deliver({ re: m.id, ok: true, result: window.loadRecord }); return undefined; }
-      if (m.op === refuse) { return t.deliver({ re: m.id, ok: false, error: 'unknown op' }); }
+      if (m.op === refuse) {
+        const no = () => t.deliver({ re: m.id, ok: false, error: 'unknown op' });
+        if (hold) { window.refuseLoad = no; return undefined; }
+        return no();
+      }
       if (m.op === 'load.subscribe') { t.loadSubscribed = true; }
       if (m.op === 'load.unsubscribe') { t.loadSubscribed = false; }
       t.deliver({ re: m.id, ok: true, result: window.loadRecord });
@@ -408,6 +412,7 @@ test.describe('live load wiring', () => {
     await expect(tile(page).getByRole('meter', { includeHidden: true })).toHaveCount(2);
     expect(await held.evaluate((el) => el.isConnected)).toBe(true);
     await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe']);
+    await page.evaluate(() => window.refuseLoad());
     await expect(tile(page).locator('.machine-load')).toHaveCount(0);
     expect(await held.evaluate((el) => el.isConnected)).toBe(true);
     await page.mouse.up();
