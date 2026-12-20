@@ -218,6 +218,7 @@ public sealed partial class SessionView
         scrollbarPointers.Clear();
         (stationaryRemeasure, stationaryChange) = (0, 0);
         stationaryFromEnd = false;
+        (queuedRemeasure, queuedDrop) = (0, 0);
         endLost = false;
         wheelAtEnd = false;
         // An unfinished notch belongs to the input that was reset: kept, a later view change at the old end re-pinned a
@@ -231,6 +232,9 @@ public sealed partial class SessionView
     double stationaryRemeasure;
     double stationaryChange;
     bool stationaryFromEnd;
+    // A landing split over view changes while a correction is queued: its drop so far and the remeasure that allowed it.
+    double queuedRemeasure;
+    double queuedDrop;
 
     // Layout and stationary view events must not consume the evidence for the next anchored move.
     void RememberStillExtent(ScrollViewer scroll)
@@ -255,6 +259,7 @@ public sealed partial class SessionView
     {
         // The notch's own view changes have begun: `scrolling` holds the view from here until its final one.
         wheelStarting = false;
+        if (endKeepsQueued == 0) { (queuedRemeasure, queuedDrop) = (0, 0); }
         RememberStillExtent(scroll);
         var (offset, extent) = (scroll.VerticalOffset, scroll.ScrollableHeight);
         // The view was at the end and the extent was remeasured, and the view lands one viewport short of the new end: the
@@ -263,7 +268,7 @@ public sealed partial class SessionView
         if (seen is { } at && (at.Offset >= at.Extent - ConversationFollow.EndFollowSlack || stationaryFromEnd) && offset < at.Offset - 8
             && Math.Max(Math.Abs(extent - at.Extent), stationaryRemeasure) > 8 && Math.Abs(extent - offset - scroll.ViewportHeight) <= 8
             && keyTarget is null && scrollbarPointers.Count == 0 && navigationPending is null) { endLost = true; }
-        if (offset >= extent - 0.5) { endLost = false; }
+        if (offset >= extent - 0.5) { endLost = false; (queuedRemeasure, queuedDrop) = (0, 0); }
         // Native measure/arrange can coerce the offset before returning to the UI dispatcher.
         // Only that synchronous layout owns these moves; reader input still releases directly.
         if (conversationLayoutDepth == 0 && (pinEnd || anchoring is { } pending && Math.Abs(pending - extent) <= ConversationFollow.EndFollowSlack) && seen is { } was && offset < was.Offset - 0.5 && extent - offset > was.Extent - was.Offset + 0.5)
@@ -271,6 +276,7 @@ public sealed partial class SessionView
             var (change, drop, gap) = (was.Extent - extent, was.Offset - offset, extent - offset);
             var remeasure = Math.Max(Math.Abs(change), stationaryRemeasure);
             var shrink = Math.Abs(change) >= 0.5 ? change : stationaryChange;
+            var (keptRemeasure, keptDrop) = (remeasure + queuedRemeasure, drop + queuedDrop);
             // A shrink above moves the view by at most the extent delta, and a real remeasure (seen before or
             // with this move) can shift the virtualised anchor to one viewport short of the end. A drop under a
             // text line is layout rounding. Anything else, such as a reader stepping or paging back, is the person's move.
@@ -279,7 +285,8 @@ public sealed partial class SessionView
             // left a pinned view a little short of the end, and never followed again).
             var layoutOnly = wheelAtEnd || gap <= 1.5 || drop <= 8 || shrink >= 0.5 && drop <= shrink + 1.5
                 || Math.Max(remeasure, was.Offset - was.Extent) > 8 && Math.Abs(gap - scroll.ViewportHeight) <= 8
-                || endKeepsQueued > 0 && remeasure >= 0.5 && drop <= remeasure + 8;
+                || endKeepsQueued > 0 && keptRemeasure >= 0.5 && keptDrop <= keptRemeasure + 8;
+            if (layoutOnly && endKeepsQueued > 0) { (queuedRemeasure, queuedDrop) = (keptRemeasure, keptDrop); }
             if (!layoutOnly && (anchoring is not { } asked || Math.Abs(offset - asked) >= 0.5)) { ReleasePin(); }
         }
         if (anchoring is { } target && Math.Abs(target - extent) <= ConversationFollow.EndFollowSlack && Math.Abs(offset - extent) <= ConversationFollow.EndFollowSlack)
@@ -344,7 +351,7 @@ public sealed partial class SessionView
     internal void ReleasePin([System.Runtime.CompilerServices.CallerMemberName] string by = "", [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
     {
         var followed = pinEnd;
-        restoreReading = null; pinEnd = false; clampedToEnd = false; pinCoerced = false; endLost = false; wheelAtEnd = false; wheelEnd = null; navigationPending = null; anchoring = null; stationaryRemeasure = stationaryChange = 0; stationaryFromEnd = false; pinReleases++;
+        restoreReading = null; pinEnd = false; clampedToEnd = false; pinCoerced = false; endLost = false; wheelAtEnd = false; wheelEnd = null; navigationPending = null; anchoring = null; stationaryRemeasure = stationaryChange = 0; stationaryFromEnd = false; queuedRemeasure = queuedDrop = 0; pinReleases++;
         RecordPin(pinReleased, $"{by}:{line} at ({ConversationScroll?.VerticalOffset}, {ConversationScroll?.ScrollableHeight}) seen={seen} layoutDepth={conversationLayoutDepth}");
         if (followed) { TracePin($"end let go by {by}:{line}"); }
         SyncConversationAnchoring();
