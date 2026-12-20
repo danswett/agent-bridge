@@ -289,6 +289,11 @@ sensitive_paths:
   - src/AgentBridge.Host/HostControl.cs # applies folder trust, approved devices, remote approval
   - src/AgentBridge.Host/HostConfigFile.cs # persists them
   - src/AgentBridge.App.Core/Transfers.cs # signs commands
+  # The launch surface: the MCP shim and its registration decide what each agent session
+  # starts with.
+  - src/AgentBridge.Host/McpShimStage.cs
+  - src/AgentBridge.Host/CopilotMcpRegistration.cs
+  - src/AgentBridge.McpShim/**
   # The Windows app's remote actions: connections, signed transfers and trust, launch
   # permissions, delivery, answers, replies and ending a session.
   - src/AgentBridge.App.Core/Machines.cs
