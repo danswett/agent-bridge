@@ -98,7 +98,33 @@ public sealed partial class SessionCardViewModel : Observable
         Delegates = new DelegatesViewModel(session, ctx, () => reply);
         ctx.Deliveries.Changed += OnDelivery;
         Update(session);
+        PropertyChanged += OnDrawn;
+        OnDrawn(this, new System.ComponentModel.PropertyChangedEventArgs(string.Empty));
     }
+
+    // What the clock-read words last told the screen, by any path (#2311). Their getters read the
+    // clock, so a sweep holds them to what was last raised, not to themselves a moment before.
+    readonly Dictionary<string, string> drawn = [];
+    static readonly string[] ClockRead = [nameof(ResponseAgeText), nameof(PromptAgeText), nameof(StatusText), nameof(HeaderStatusText), nameof(RowFacts)];
+
+    string ClockReadText(string name) => name switch
+    {
+        nameof(ResponseAgeText) => ResponseAgeText,
+        nameof(PromptAgeText) => PromptAgeText,
+        nameof(StatusText) => StatusText,
+        nameof(HeaderStatusText) => HeaderStatusText,
+        _ => RowFacts,
+    };
+
+    void OnDrawn(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        foreach (var name in ClockRead)
+        {
+            if (string.IsNullOrEmpty(e.PropertyName) || e.PropertyName == name) { drawn[name] = ClockReadText(name); }
+        }
+    }
+
+    bool Moved(string name) => !drawn.TryGetValue(name, out var was) || was != ClockReadText(name);
 
     public Session Session => session;
     public SessionQueueViewModel Queue { get; }
@@ -733,8 +759,7 @@ public sealed partial class SessionCardViewModel : Observable
         Queue.RefreshAvailability();
         var now = ctx.Time.GetUtcNow();
         // Only words that moved are redrawn (#2311): most sweeps change none.
-        var was = (SinceText, UpdatedText, AgeText, RowLabel, ResponseAgeText, PromptAgeText);
-        var status = Away ? (StatusText, HeaderStatusText, RowFacts) : default;
+        var was = (SinceText, UpdatedText, AgeText, RowLabel);
         // Idle needs no clock; delegating does, since it is waiting on something.
         SinceText = View == "idle" ? "" : $"for {Words.Duration(session.StatusSince, now)}";
         UpdatedText = $"updated {Words.Ago(session.UpdatedAt, now)}";
@@ -743,12 +768,12 @@ public sealed partial class SessionCardViewModel : Observable
         if (UpdatedText != was.UpdatedText) { Raise(nameof(UpdatedText)); }
         if (AgeText != was.AgeText) { Raise(nameof(AgeText)); }
         // "last seen 2m ago" moves on with the clock too.
-        if (Away && (StatusText, HeaderStatusText, RowFacts) != status) { RaiseStatus(); }
+        if (Away && (Moved(nameof(StatusText)) || Moved(nameof(HeaderStatusText)) || Moved(nameof(RowFacts)))) { RaiseStatus(); }
         // The row's name says its age (ui.md §9.1 A1). The row sets it only when its words change,
         // once a minute at most, and it is no live region: Narrator reads it when the row is reached.
         else if (RowLabel != was.RowLabel) { Raise(nameof(RowLabel)); }
-        if (ResponseAgeText != was.ResponseAgeText) { Raise(nameof(ResponseAgeText)); }
-        if (PromptAgeText != was.PromptAgeText) { Raise(nameof(PromptAgeText)); }
+        if (Moved(nameof(ResponseAgeText))) { Raise(nameof(ResponseAgeText)); }
+        if (Moved(nameof(PromptAgeText))) { Raise(nameof(PromptAgeText)); }
         SyncDetails();
         Delegates.RefreshTimes(now);
     }
