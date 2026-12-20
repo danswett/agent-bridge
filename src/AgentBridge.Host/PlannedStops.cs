@@ -47,15 +47,22 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         }
     }
 
-    public async Task<IDisposable?> PrepareStopAsync(TimeSpan? wait = null, CancellationToken cancellation = default)
+    public Task<IDisposable?> PrepareStopAsync(TimeSpan? wait = null, CancellationToken cancellation = default) =>
+        Reserve() is { } interrupt ? FenceAsync(interrupt, wait, cancellation) : Task.FromResult<IDisposable?>(null);
+
+    // The stop's ownership, taken before anything else: another stop, or a restart's commit, is refused until Release.
+    CancellationTokenSource? Reserve()
     {
-        CancellationTokenSource interrupt;
         lock (state)
         {
             if (stopping) { return null; }
             stopping = true;
-            interrupt = restart;
+            return restart;
         }
+    }
+
+    async Task<IDisposable?> FenceAsync(CancellationTokenSource interrupt, TimeSpan? wait, CancellationToken cancellation)
+    {
         try
         {
             // The restart is interrupted only once this stop holds the fence: a stop that is then
@@ -85,9 +92,14 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
     public async Task<IDisposable?> PrepareUpdateStopAsync(Func<CancellationToken, Task<IDisposable>>? holdTurns,
         Func<IDisposable?, CancellationToken, Task<IDisposable?>>? suspend, CancellationToken cancellation = default)
     {
+        // The stop is owned before the holds are taken (#8945 b), so no other stop or restart races them; the fence is taken after.
+        if (Reserve() is not { } interrupt) { return null; }
+        IDisposable? taken;
+        try { taken = holdTurns is null ? null : await holdTurns(cancellation); }
+        catch { Release(); throw; }
         // Disposed on every path: a no-op once the suspension has taken the holds (TurnHold.Take), otherwise they are given back.
-        using var held = holdTurns is null ? null : await holdTurns(cancellation);
-        var fence = await PrepareStopAsync(Local.HostStopRequest.ReplacementFence, cancellation);
+        using var held = taken;
+        var fence = await FenceAsync(interrupt, Local.HostStopRequest.ReplacementFence, cancellation);
         if (fence is null || suspend is null) { return fence; }
         IDisposable? suspended;
         try { suspended = await suspend(held, cancellation); }
