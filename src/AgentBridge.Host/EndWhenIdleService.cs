@@ -31,6 +31,9 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
     public static readonly TimeSpan Grace = TimeSpan.FromSeconds(30);
     public static readonly TimeSpan ReviewerGrace = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan Poll = TimeSpan.FromSeconds(5);
+    // #7705 (B9): with no grace running the loop waits for a session change; Bound catches what raises none (the switch, a launch
+    // binding its process, a discovery hold clearing). Poll stays the floor between passes, so a change is seen no later than before.
+    public static readonly TimeSpan Bound = TimeSpan.FromMinutes(1);
 
     sealed class Watch
     {
@@ -50,15 +53,43 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
     // Chief S54 (Dec 16): an end that never runs is said once per off spell, so a session left running is never a silent mystery.
     bool offSaid;
 
+    // #7705: what the last pass left to wake for: the nearest grace still running, or an end it just tried (read again after Poll).
+    TimeSpan? due;
+    bool tried;
+    TaskCompletionSource changed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
     public async Task RunAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
+        void Nudge(object? sender, SessionChange change) => Volatile.Read(ref changed).TrySetResult();
+        source.Changed += Nudge;
+        try
         {
-            try { await PassAsync(); }
-            catch (Exception e) when (e is not OperationCanceledException) { log($"end when idle: pass failed: {e.GetType().Name}"); }
-            try { await Task.Delay(Poll, time, ct); }
-            catch (OperationCanceledException) { return; }
+            while (!ct.IsCancellationRequested)
+            {
+                var began = time.GetTimestamp();
+                var signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                Volatile.Write(ref changed, signal);
+                (due, tried) = (null, false);
+                try { await PassAsync(); }
+                catch (Exception e) when (e is not OperationCanceledException) { log($"end when idle: pass failed: {e.GetType().Name}"); tried = true; }
+                var wait = tried ? Poll : due is { } d && d < Bound ? d : Bound;
+                if (wait > Poll && !signal.Task.IsCompleted)
+                {
+                    using var cut = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    await Task.WhenAny(signal.Task, Task.Delay(wait, time, cut.Token));
+                    await cut.CancelAsync();
+                    if (ct.IsCancellationRequested) { return; }
+                }
+                // Poll stays the floor between passes: a burst of changes is read once per Poll, never sooner.
+                var rest = Poll - time.GetElapsedTime(began);
+                if (rest > TimeSpan.Zero)
+                {
+                    try { await Task.Delay(rest, time, ct); }
+                    catch (OperationCanceledException) { return; }
+                }
+            }
         }
+        finally { source.Changed -= Nudge; }
     }
 
     internal async Task PassAsync()
@@ -93,10 +124,12 @@ internal sealed class EndWhenIdleService(ISessionSource source, Func<string, boo
             if (moved || !Quiet(session)) { watch.QuietFrom = null; watch.Asked = false; }
             if (!Quiet(session) || !watch.Worked || watch.Asked) { continue; }
             watch.QuietFrom ??= now;
-            if (time.GetElapsedTime(watch.QuietFrom.Value, now) < HeldFor(session, grace)) { continue; }
+            var left = HeldFor(session, grace) - time.GetElapsedTime(watch.QuietFrom.Value, now);
+            if (left > TimeSpan.Zero) { due = due is { } d && d < left ? d : left; continue; }
             watch.Asked = true;
             if (veto(session) is { } kept) { log($"end when idle: {Short(session.Id)} kept ({kept})"); continue; }
             await EndAsync(session.Id, watch, Errored(session));
+            tried = true;
         }
         foreach (var gone in watched.Keys.Where(id => !seen.Contains(id)).ToList()) { watched.Remove(gone); }
     }
