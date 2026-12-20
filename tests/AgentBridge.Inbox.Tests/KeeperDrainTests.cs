@@ -305,7 +305,7 @@ public sealed class KeeperDrainTests : IDisposable
 
     // #8600: a pass waiting on one admission (ACP holds it until the running turn ends) leaves the rest of the session's mail undispatched, so
     // the runtime's own FIFO holds one prompt while the inbox holds them all. The backlog counts the one in flight and every one behind it;
-    // mail held for good is not behind the turn.
+    // mail held for good is not behind the turn; urgent mail is counted until it is steered in or sent.
     [Fact]
     public async Task The_backlog_counts_all_mail_behind_a_held_admission_not_only_the_runtimes_one()
     {
@@ -320,7 +320,8 @@ public sealed class KeeperDrainTests : IDisposable
         var revision = host.Outcome(c)!.Value.Revision;
         Assert.Null(host.Transition(c, revision, host.Outcome(c)!.Value.Receipt with { Reason = InboxHost.Held + "no-effect-retries-exhausted: busy" }));
         Admit(host, E());
-        Assert.Equal<(int, Guid?)>((3, a), (drain.Backlog.Count, drain.Backlog.Oldest)); // a, in flight, is the oldest waiting
+        Admit(host, E(cls: MessageClass.Urgent)); // urgent mail not yet steered in waits too
+        Assert.Equal<(int, Guid?)>((4, a), (drain.Backlog.Count, drain.Backlog.Oldest)); // a, in flight, is the oldest waiting
         held.SetResult(new(Outcome.Admitted, "native"));
         await pass.WaitAsync(TimeSpan.FromSeconds(5));
         await drain.DrainAsync(); // mail admitted mid-pass goes on the next one

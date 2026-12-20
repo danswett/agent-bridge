@@ -52,7 +52,7 @@ public sealed class KeeperDrain : IDisposable
     {
         get
         {
-            var behind = Queued(controls: false).Where(op => store.Outcome(op)?.Receipt.Reason is not { } why
+            var behind = Queued(Kind.Ordered, Kind.Urgent).Where(op => store.Outcome(op)?.Receipt.Reason is not { } why
                 || !why.StartsWith(InboxHost.Held, StringComparison.Ordinal) && !why.StartsWith("unsupported:", StringComparison.Ordinal)).ToList();
             return behind is [var first, ..] ? (behind.Count, first, store.Load(first)?.AcceptedAt) : (0, null, null);
         }
@@ -183,7 +183,7 @@ public sealed class KeeperDrain : IDisposable
     }
 
     // Controls are answers at queued and turn cancels at cancel-requested (FABLE step 7): both must reach a turn the ordered pass waits behind.
-    IEnumerable<Guid> Queued(Kind kind)
+    IEnumerable<Guid> Queued(params Kind[] kinds)
     {
         var latest = new Dictionary<Guid, ReceiptState>();
         var order = new List<Guid>();
@@ -192,7 +192,7 @@ public sealed class KeeperDrain : IDisposable
             if (!latest.ContainsKey(op)) { order.Add(op); }
             latest[op] = state;
         }
-        return order.Where(op => latest[op] is ReceiptState.Queued or ReceiptState.CancelRequested && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session && Of(env.Fields, latest[op]) == kind).ToList();
+        return order.Where(op => latest[op] is ReceiptState.Queued or ReceiptState.CancelRequested && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session && Of(env.Fields, latest[op]) is { } kind && kinds.Contains(kind)).ToList();
     }
     static Kind? Of(EnvelopeFields f, ReceiptState state) => state switch
     {
