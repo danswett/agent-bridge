@@ -144,6 +144,14 @@ public sealed partial class InboxStore : IDisposable
             Commit();
         }
         else if (version != 6) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
+        // #8397: the journal's `hold` column (InboxStore.Keeper.cs), added in place with NO new user_version. Keepers of several releases
+        // share this store and every release refuses any version but 6, so a bump would shut the older ones out. They name their columns, so
+        // they neither read this one nor write it: a row of theirs has it NULL, which reads as before (unknown). Open holds the host gate,
+        // so two processes never both add it; it is a small progress write (one schema row), so it waits for WAL headroom, never refuses.
+        if (Scalar<long>("SELECT count(*) FROM pragma_table_info('keeper_submissions') WHERE name = 'hold'") == 0)
+        {
+            Progress(() => { using var t = Begin(); Exec("ALTER TABLE keeper_submissions ADD COLUMN hold INTEGER"); Commit(); return 0; });
+        }
         Exec("INSERT OR IGNORE INTO meta VALUES('body-key', $0)", protect(RandomNumberGenerator.GetBytes(32), false));
         key = protect(Scalar<byte[]>("SELECT value FROM meta WHERE name = 'body-key'")!, true);
     }
@@ -234,7 +242,7 @@ public sealed partial class InboxStore : IDisposable
         {
             if (origin != e.Origin || epoch > f.StreamEpoch) { return "foreign-or-stale-stream"; }
             if (epoch < f.StreamEpoch && (Scalar<long>("SELECT count(*) FROM ahead WHERE stream = $0 AND epoch = $1", f.StreamId, epoch) > 0
-                || Scalar<long>("SELECT count(*) FROM operations o JOIN receipts r ON r.op = o.id WHERE o.stream = $0 AND r.state IN (" + Live + ")", f.StreamId) > 0))
+                || Scalar<long>("SELECT count(*) FROM operations o JOIN receipts r ON r.op = o.id WHERE o.stream = $0 AND " + LiveRow(), f.StreamId) > 0))
             { return "stream-epoch-open"; }
         }
         return f.SenderSequence <= Watermark(f.StreamId, f.StreamEpoch) || Scalar<long>("SELECT count(*) FROM ahead WHERE stream = $0 AND epoch = $1 AND seq = $2",
@@ -242,6 +250,8 @@ public sealed partial class InboxStore : IDisposable
     }
 
     static readonly string Live = string.Join(", ", Enum.GetValues<ReceiptState>().Where(s => !new Receipt(s).IsTerminal).Select(s => (int)s));
+    // A receipt still live (not final), as Receipt.IsTerminal: a settled steer stays provider-admitted but is final.
+    static string LiveRow(string r = "r.") => $"({r}state IN ({Live}) AND NOT ({r}state = {(int)ProviderAdmitted} AND {r}reconciling = 0 AND {r}reason IS '{Receipt.SteerSettled}'))";
 
     // §3 compare-and-set: the expected revision and the move's legality are checked against the persisted receipt inside the transaction,
     // so a stale writer can neither overwrite a newer (e.g. reconciling) receipt nor delete its body. Only a keeper's proof that every
@@ -309,7 +319,7 @@ public sealed partial class InboxStore : IDisposable
         lock (gate)
         {
             settled = Rows("SELECT o.id, o.fingerprint, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE o.session = $0 AND o.verb = $1" +
-                $" AND r.acked = 0 AND r.state NOT IN ({Live})", r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)), session, (int)verb);
+                $" AND r.acked = 0 AND NOT {LiveRow()}", r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)), session, (int)verb);
         }
         return settled.Count(s => AckOutcome(s.Id, s.Fingerprint, s.Revision));
     }
