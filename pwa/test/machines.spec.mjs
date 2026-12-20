@@ -469,6 +469,43 @@ test.describe('approved Fleet card structure', () => {
       await expect(current.locator('.machine-button')).not.toHaveCSS('background-color', transparent);
     });
   }
+  // #8910: a Tight or Full card names the heaviest of all sessions by memory, from the load feed.
+  test('only a Tight or Full card names its heaviest session, updated in place', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    await page.evaluate(async () => {
+      const { renderMachines } = await import('/js/ui/views.js');
+      document.getElementById('machine-list').hidden = true;
+      const list = document.createElement('ul');
+      list.id = 'heaviest-fixture'; list.className = 'machines';
+      document.getElementById('machines').append(list);
+      const words = ['healthy', 'tight', 'full', null];
+      const hosts = words.map((word, i) => ({ id: `heavy-${i}`, name: word ?? 'unmeasured', kind: 'host' }));
+      const held = [{ id: 'big', title: 'Test run #1622', status: 'working' }, { id: 'small', title: 'Docs', status: 'idle' }];
+      window.heaviest = { session: 'big', cpuPercent: 44.4, workingSetBytes: 1.4e9, processes: 14 };
+      window.drawHeaviest = (now = Date.now()) => renderMachines(list, {
+        presence: hosts, current: null, me: 'phone', now, sessions: () => held,
+        health: (id) => { const word = words[hosts.findIndex((d) => d.id === id)]; return word && { word, state: 'fresh', measuredAt: now - 2000 }; },
+        load: () => ({ state: 'fresh', ageMs: 2000, staleAfterMs: 15000, cpu: { percent: 50 },
+          memory: { totalBytes: 32e9, availableBytes: 2e9 }, heaviest: window.heaviest }),
+        onSelect() {}, onLaunch() {},
+      });
+      window.drawHeaviest();
+    });
+    const card = (i) => page.locator(`#heaviest-fixture [data-device-id="heavy-${i}"]`);
+    for (const i of [0, 3]) { await expect(card(i).locator('.tile-heaviest')).toHaveCount(0); }
+    for (const i of [1, 2]) {
+      await expect(card(i).locator('.tile-heaviest')).toHaveText('Heaviest session: Test run #1622 \u00b7 CPU 44% \u00b7 approx. 1.4 GB \u00b7 14 processes');
+    }
+    // Later figures change the line where it is, so a button being pressed is not replaced.
+    await page.evaluate(() => { document.querySelector('#heaviest-fixture [data-device-id="heavy-1"] .machine-launch').dataset.kept = 'yes'; });
+    await page.evaluate(() => { window.heaviest = { session: 'big', workingSetBytes: 2.06e9, processes: 1 }; window.drawHeaviest(); });
+    await expect(card(1).locator('.tile-heaviest')).toHaveText('Heaviest session: Test run #1622 \u00b7 approx. 2.1 GB \u00b7 1 process');
+    await expect(card(1).locator('.machine-launch')).toHaveAttribute('data-kept', 'yes');
+    // A session this page does not hold has no title to show, so no line is drawn.
+    await page.evaluate(() => { window.heaviest = { session: 'elsewhere', workingSetBytes: 3e9 }; window.drawHeaviest(); });
+    await expect(page.locator('#heaviest-fixture .tile-heaviest')).toHaveCount(0);
+  });
   for (const [width, scale] of [[390, 100], [390, 200], [768, 100], [1024, 100]]) {
     test(`cards keep their hierarchy, disclosures and health at ${width}px and ${scale}% text`, async ({ page }) => {
       await page.setViewportSize({ width, height: 1000 });

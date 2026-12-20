@@ -25,7 +25,7 @@ async function fake(t, { capabilities = ['load'], hold = [], result = sample() }
     update: (data) => transport.onmessage({ ev: 'load.update', seq: ++seq, data }) };
 }
 const flush = () => new Promise((resolve) => setImmediate(resolve));
-test('the shared capped MachineLoad vector feeds partial bars without exposing session rows', async (t) => {
+test('the shared capped MachineLoad vector feeds partial bars and only its heaviest session', async (t) => {
   const vectors = JSON.parse(readFileSync(new URL('../../../docs/protocol/vectors/machine-load.json', import.meta.url), 'utf8'));
   const vector = vectors.records.MachineLoad.valid.find((v) => v.name === 'over-200-sessions');
   assert.ok(vector, 'the shared 201-session vector exists');
@@ -34,7 +34,8 @@ test('the shared capped MachineLoad vector feeds partial bars without exposing s
   const raw = vector.reads, a = await fake(t, { result: raw }), feed = new LoadFeed();
   await feed.attach('a', a.client);
   assert.deepEqual(feed.load('a'), { state: 'partial', ageMs: raw.ageMs, staleAfterMs: raw.staleAfterMs,
-    cpu: { percent: raw.cpu.percent }, memory: { totalBytes: raw.memory.totalBytes, availableBytes: raw.memory.availableBytes } });
+    cpu: { percent: raw.cpu.percent }, memory: { totalBytes: raw.memory.totalBytes, availableBytes: raw.memory.availableBytes },
+    heaviest: { session: 's-200', workingSetBytes: 200 } });
   const bars = loadBars(feed.load('a'));
   assert.equal(bars.state, 'partial');
   assert.equal(bars.cpu.percent, raw.cpu.percent);
@@ -151,15 +152,35 @@ test('the bars-only feed preserves finite fractional and huge memory figures as 
   }
 });
 
-test('the bars-only feed ignores 201 sessions without changing the host freshness state', async (t) => {
+test('the feed keeps one heaviest of 201 sessions without changing the host freshness state', async (t) => {
   const vectors = JSON.parse(readFileSync(new URL('../../../docs/protocol/vectors/machine-load.json', import.meta.url), 'utf8'));
   const sessions = vectors.records.MachineLoad.valid.find((v) => v.name === 'over-200-sessions').json.sessions;
-  const raw = sample({ sessions });
+  const raw = sample({ sessions }), heaviest = { session: 's-200', workingSetBytes: 200 };
   const a = await fake(t, { result: raw }), feed = new LoadFeed();
   await feed.attach('a', a.client);
-  assert.deepEqual(feed.load('a'), sample());
+  assert.deepEqual(feed.load('a'), sample({ heaviest }));
   a.update({ ...raw, cpu: { percent: 12.5 } });
-  assert.deepEqual(feed.load('a'), sample({ cpu: { percent: 12.5 } }));
+  assert.deepEqual(feed.load('a'), sample({ cpu: { percent: 12.5 }, heaviest }));
+});
+
+// #8910: a Tight or Full card names the heaviest of all sessions by memory, pausable or not.
+test('the feed keeps only the heaviest session by memory, with its CPU and processes', async (t) => {
+  const raw = sample({ sessions: [
+    { session: 'light', agent: 'copilot', state: 'fresh', workingSetBytes: 5e8, cpuPercent: 80, processes: 3, handles: 9, pausable: true },
+    { session: 'heavy', agent: 'claude', state: 'fresh', workingSetBytes: 1.4e9, cpuPercent: 44.4, processes: 14 },
+    { session: 'unmeasured', cpuPercent: 99, processes: 40 }, { session: 7, workingSetBytes: 9e9 },
+    { session: 'odd', workingSetBytes: 1e9, cpuPercent: -1, processes: 'many' },
+  ] });
+  let now = 0;
+  const a = await fake(t, { result: raw }), feed = new LoadFeed({ now: () => now });
+  await feed.attach('a', a.client);
+  assert.deepEqual(feed.load('a'), sample({ heaviest: { session: 'heavy', workingSetBytes: 1.4e9, cpuPercent: 44.4, processes: 14 } }));
+  now += 1000;
+  a.update(sample({ sessions: [{ session: 'odd', workingSetBytes: 1e9, cpuPercent: -1, processes: 'many' }] }));
+  assert.deepEqual(feed.load('a'), sample({ heaviest: { session: 'odd', workingSetBytes: 1e9 } }));
+  now += 1000;
+  a.update(sample({ sessions: [{ session: 'unmeasured', cpuPercent: 99 }] }));
+  assert.deepEqual(feed.load('a'), sample());
 });
 
 test('get, subscribe and updates all retain the malformed and oversized record guards', async (t) => {
