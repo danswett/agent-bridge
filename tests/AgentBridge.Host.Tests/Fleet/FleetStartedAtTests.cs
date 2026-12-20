@@ -193,7 +193,10 @@ public sealed class FleetStartedAtTests
             var before = first[^1];
             var after = restarted[0];
             var startedAt = before.GetProperty("sessions")[0].GetProperty("startedAt").GetString();
-            Assert.Equal(agent.StartTime.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture), startedAt);
+            // Each process on Linux estimates boot time from its own wall clock (.NET caches it once), so
+            // this test's Process.StartTime and the host's can straddle a second (#7779).
+            var reported = DateTimeOffset.ParseExact(startedAt!, "yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal);
+            Assert.InRange((reported - new DateTimeOffset(agent.StartTime.ToUniversalTime())).Duration(), TimeSpan.Zero, TimeSpan.FromSeconds(1));
             Assert.Equal(startedAt, after.GetProperty("sessions")[0].GetProperty("startedAt").GetString());
             Assert.NotEqual(before.GetProperty("epoch").GetString(), after.GetProperty("epoch").GetString());
             Assert.Equal(2, before.GetProperty("seq").GetInt64());
