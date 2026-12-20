@@ -54,6 +54,15 @@ public sealed class TypedDeliveryContractTests
         Assert.True(end.MeetsContract, end.ToString());
     }
 
+    // Lane handoffs on AgentReplyFlowTests' fixture, here so the ring's filter and the never-retried contract take them (#9007).
+    [Theory, InlineData(false), InlineData(true)]
+    public Task Contract_a_stopped_lane_handoff_withdraws_only_its_own_written_words(bool foreign) =>
+        AgentReplyFlowTests.RunAsync(t => t.StoppedHandoffWithdrawsOnlyItsOwnWordsAsync(foreign));
+
+    [Theory, InlineData(false), InlineData(true)]
+    public Task A_Claude_lane_handoff_on_a_full_window_types_every_chunk_as_the_box_grows_upward(bool moved) =>
+        AgentReplyFlowTests.RunAsync(t => t.FullWindowHandoffTypesEveryChunkAsync(moved));
+
     [Theory, InlineData(false), InlineData(true)]
     public async Task An_off_or_unwired_person_mailbox_preserves_the_recorded_typed_outcome_and_replay(bool wired)
     {

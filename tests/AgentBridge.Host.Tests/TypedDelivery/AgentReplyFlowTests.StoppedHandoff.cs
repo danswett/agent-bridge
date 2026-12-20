@@ -6,11 +6,9 @@ public sealed partial class AgentReplyFlowTests
 {
     // Typed-delivery contract (#8527): a stopped lane handoff takes back out only the words its sends provably wrote. A box
     // holding exactly those is cleared (Ctrl+E Ctrl+U) and reported cleared; one character more is not the host's, so the box
-    // is never pressed on, the handoff is parked as a foreign draft, and the next reply finds the box occupied.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Contract_a_stopped_lane_handoff_withdraws_only_its_own_written_words(bool foreign)
+    // is never pressed on, the handoff is parked as a foreign draft, and the next reply finds the box occupied. Run by
+    // TypedDeliveryContractTests, so the ring's filter and the never-retried contract take it (#9007).
+    internal async Task StoppedHandoffWithdrawsOnlyItsOwnWordsAsync(bool foreign)
     {
         var frame = await IdleClaudeLaneAsync();
         var injects = 0;
@@ -36,5 +34,14 @@ public sealed partial class AgentReplyFlowTests
         console.Result = null;
         var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+    }
+
+    // A case on this fixture, set up and torn down as xUnit does for one of its own.
+    internal static async Task RunAsync(Func<AgentReplyFlowTests, Task> test)
+    {
+        var flow = new AgentReplyFlowTests();
+        await flow.InitializeAsync();
+        try { await test(flow); }
+        finally { await flow.DisposeAsync(); }
     }
 }
