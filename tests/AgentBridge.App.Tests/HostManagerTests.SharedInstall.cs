@@ -1,6 +1,7 @@
 using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // #6497: one shared installation's update is one transaction for its same-account profiles.
@@ -117,6 +118,44 @@ public sealed partial class HostManagerTests
             data.TryGetProperty("turnWait", out var w) && w.ValueKind == System.Text.Json.JsonValueKind.String ? w.GetString() : null;
         Assert.Equal(person ? "00:10:00" : null, Wait(Assert.Single(host.Sent(HostOps.Stop))));
         Assert.Equal(person ? "00:10:00" : null, Wait(Assert.Single(other.Sent(HostOps.Stop))));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_participant_whose_turns_outlast_the_plain_stop_call_is_still_waited_for_and_the_update_applies()
+    {
+        // #8888: its stop answers only once its turns end, past the 115 s a plain stop waits; a person's Update still waits for it.
+        await using var other = new FakeHost();
+        TwoProfileHosts(other, new HostAccount("octo", "1"));
+        var (calls, turns) = (new StopCallClock(), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+        other.OnAsync(HostOps.Stop, async _ => { await turns.Task; processes.Alive.Remove(4343); return new { stopping = true }; });
+        var m = SharedInstall(async (_, ct) =>
+        {
+            var ch = await LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct);
+            typeof(LocalChannel).GetProperty("Time", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.SetValue(ch, calls);
+            return ch;
+        });
+        var applied = 0;
+        var update = m.StopAndApplyAsync(() => { }, () => applied++, waitForFiles: false, turnWait: HostStopRequest.PersonTurnWait);
+
+        var call = await calls.Out.Task.WaitAsync(TimeSpan.FromSeconds(30));
+        calls.Advance(HostStopRequest.ReplacementCall + TimeSpan.FromSeconds(1));
+        Assert.False(call.IsCompleted, "the participant's stop was given up while its turns were still running");
+        turns.SetResult();
+        await update.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(1, applied);
+    }
+
+    // The participant's stop call: its reply wait arms a timer at least as long as a plain stop's, whose state is that wait.
+    sealed class StopCallClock() : FakeTimeProvider(Make.T0)
+    {
+        public readonly TaskCompletionSource<Task> Out = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime >= HostStopRequest.ReplacementCall && state is Task wait) { Out.TrySetResult(wait); }
+            return timer;
+        }
     }
 
     [Fact]
