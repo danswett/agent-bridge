@@ -307,6 +307,8 @@ public sealed class DelegatesViewModel : Observable
     readonly Dictionary<string, DelegateLines> gaps = new(StringComparer.Ordinal);
     List<TurnMark> marks = [];
     string? liveTurn;
+    // The gap whose lines are the live exchange's, as last drawn.
+    string? liveGap;
     bool start;
 
     public ObservableCollection<DelegateEvent> Events => live.Events;
@@ -574,6 +576,7 @@ public sealed class DelegatesViewModel : Observable
         var timed = marks.Where(m => m.At is not null).ToList();
         if (timed.Count == 0)
         {
+            liveGap = null;
             live.Sync(mine, now, _ => true, _ => true);
             foreach (var g in gaps.Values) { g.Sync([], now, _ => false, _ => false); }
             Earlier.Sync([], now, _ => false, _ => false);
@@ -593,6 +596,12 @@ public sealed class DelegatesViewModel : Observable
         }
         // The live gap is the latest message's (the PWA's gaps.get(liveId)), or the last timed one's.
         var liveId = liveTurn is not null && timed.Any(m => m.Id == liveTurn) ? liveTurn : timed[^1].Id;
+        if (liveGap is not null && liveGap != liveId)
+        {
+            if (!gaps.TryGetValue(liveGap, out var was)) { gaps[liveGap] = was = new DelegateLines(); }
+            live.HandTo(was);
+        }
+        liveGap = liveId;
         void Fill(DelegateLines g, string? id) => g.Sync(mine, now, a => where[a].Start == id, a => where[a].Report == id);
         Fill(live, liveId);
         foreach (var (id, g) in gaps) { if (id == liveId) { g.Sync([], now, _ => false, _ => false); } else { Fill(g, id); } }

@@ -8,6 +8,9 @@ namespace AgentBridge.App.Core;
 // said (§6.4: time is never guessed).
 public sealed record TurnMark(string Id, DateTimeOffset? At);
 
+// Where focus on a fold's button or its "still working" link goes as the fold changes (§9.1 A4).
+public enum FoldFocus { Stay, Toggle, FirstName }
+
 // The delegate lines in one gap between messages (ui.md §6.4, #661 D1), the PWA's eventLines and
 // delegateFold: the live exchange's, an earlier message's, or the Earlier line above the oldest
 // message shown (D4). Each folds on its own (D3); Earlier always folds, under its counts, and its
@@ -54,6 +57,20 @@ public sealed class DelegateLines : Observable
     // ExpandCollapse pattern's, never in the name.
     public string FoldName { get => foldName; private set => Set(ref foldName, value); }
     public string? FoldWorkingId { get => foldWorkingId; private set => Set(ref foldWorkingId, value); }
+
+    // Focus stays while what holds it is drawn; else it goes to the fold's button while the fold
+    // stays, else to the first delegate's name.
+    public FoldFocus FocusAfterChange(bool fromToggle) => HasFold && (HasFoldLink || fromToggle) ? FoldFocus.Stay : HasFold ? FoldFocus.Toggle : FoldFocus.FirstName;
+
+    // The live exchange's lines becoming a history gap's, as a new message is sent: the same lines,
+    // open and expanded as the person left them. This one starts again closed.
+    internal void HandTo(DelegateLines to)
+    {
+        foreach (var (key, e) in events) { to.events[key] = e; }
+        events.Clear();
+        to.Open = open;
+        Open = false;
+    }
 
     // How it reported back, or null while it hasn't: only once the host says it stopped, and when.
     internal static (StatusGlyph Glyph, string Said)? Report(Subagent a) => a.EndedAt is null || a.Status is not (SubagentStatus.Idle or SubagentStatus.Ended) ? null

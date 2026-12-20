@@ -641,6 +641,10 @@ public sealed partial class SessionView : UserControl
     {
         if (Card is not { } c) { return false; }
         var from = e.OldFocusedElement;
+        for (var node = from as DependencyObject; node is not null and not SessionView; node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is DelegateGapView gap) { return gap.Redirect(e); }
+        }
         var onFold = ReferenceEquals(from, EventsToggle) || ReferenceEquals(from, EventsWorking);
         var d = c.Delegates;
         if (!onFold || (d.HasFold && (d.HasFoldLink || ReferenceEquals(from, EventsToggle)))) { return false; }
@@ -651,7 +655,7 @@ public sealed partial class SessionView : UserControl
         return false;
     }
 
-    static HyperlinkButton? FirstDelegateLink(DependencyObject root)
+    internal static HyperlinkButton? FirstDelegateLink(DependencyObject root)
     {
         for (var i = 0; i < VisualTreeHelper.GetChildrenCount(root); i++)
         {

@@ -47,6 +47,7 @@
                 </local:DisclosureButton>
             </Grid>
             <HyperlinkButton
+                x:Name="Working"
                 VerticalAlignment="Center"
                 Padding="0"
                 MinHeight="32"
