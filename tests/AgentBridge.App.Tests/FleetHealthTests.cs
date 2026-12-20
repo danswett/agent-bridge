@@ -52,6 +52,17 @@ public sealed class FleetHealthTests
     }
 
     [Fact]
+    public void The_reserve_is_as_wide_as_any_figures_and_note_so_a_refresh_never_grows_the_card()
+    {
+        var reserve = FleetHealth.Reserve(CultureInfo.InvariantCulture).Split('\n');
+        var widest = Lines(Load(MachineLoadState.Partial, age: 400L * 86_400_000, cpu: 100, free: 888 * Gb + 8 * Gb / 10, total: 888 * Gb + 8 * Gb / 10,
+            sessions: [.. Enumerable.Repeat(SessionLoadState.Partial, 999)]) with { StaleAfterMs = long.MaxValue });
+        Assert.Equal(widest.Figures!.Length, reserve[0].Length);
+        Assert.All(new[] { widest.Note, Lines(Load(MachineLoadState.Stale, age: 400L * 86_400_000)).Note, Lines(Load(MachineLoadState.Unavailable)).Note },
+            n => Assert.True(n!.Length <= reserve[1].Length, n));
+    }
+
+    [Fact]
     public void The_figures_are_in_the_culture_asked_for_not_the_threads()
     {
         var was = CultureInfo.CurrentCulture;

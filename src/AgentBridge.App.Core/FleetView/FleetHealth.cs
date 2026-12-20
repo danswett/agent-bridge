@@ -36,6 +36,17 @@ public static class FleetHealth
         return new(figures, updated is null ? partial : $"{partial} · {updated}", false);
     }
 
+    // The widest figures and note a card can show, one under the other: kept, unseen, under the lines so the card is that tall from
+    // the first frame, wrapping as they would, and a refresh moves nothing (rule 14).
+    public static string Reserve(CultureInfo? culture = null)
+    {
+        culture ??= CultureInfo.CurrentCulture;
+        var at = new DateTime(2026, 12, 28, 22, 58, 0);
+        var most = Size((long)(888.8 * Gb), culture);
+        return $"CPU 100% · {most} free of {most}\n"
+            + $"Partial · 999 of 999 sessions measured · Updated {at.ToString("MMM d, yyyy", culture)}, {at.ToString("t", culture)}";
+    }
+
     static string? Figures(MachineLoad load, CultureInfo culture)
     {
         var parts = new List<string>(2);

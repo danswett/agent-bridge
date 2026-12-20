@@ -36,6 +36,7 @@ namespace AgentBridge.App.Core.FleetView
         }
         public string? HealthFigures => health.Figures;
         public string? HealthNote => health.Note;
+        public string HealthReserve => FleetHealth.Reserve();
         public bool FiguresShown => health.Figures is not null && !health.Greyed;
         public bool FiguresGreyed => health.Figures is not null && health.Greyed;
         public bool HasRunning => card.Running is not null;
