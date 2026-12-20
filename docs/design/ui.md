@@ -2400,7 +2400,7 @@ machine, online ones first, then the account's offline machines (#213):
        - A change of the Health word is announced once, politely; refreshed figures are not announced.
        - **PWA card (#7658, #8903):** Health is the roster's word and its age, "Updated 12 s ago" or
          "Last measured 4 min ago", from `measuredAt`, never a new timer. Until the roster publishes the
-         band, Health says "Not measured yet"; offline says "Offline". The owner's Dec 19 ask (#8903)
+         band, Health says "Not measured yet"; offline says "Offline". The owner's decision (2026-12-19 15:58 PT, #8903)
          brings CPU and Memory back beside it, from each online host's own load channel (`load.get`
          and `load.subscribe`, as `read_machine_load` reads it), never the roster or Home Assistant:
          fixed label/bar/value columns, whole percentages, free GB on Memory, and each bar's own

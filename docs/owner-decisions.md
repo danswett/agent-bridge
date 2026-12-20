@@ -3,6 +3,14 @@
 Dated product decisions, Pacific time. Standing pipeline rules remain in the
 [Fleet register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md).
 
+## Dec 19, 2026
+
+**15:58 PT (relayed by Chief S55): CPU and Memory bars return to the PWA Fleet cards.**
+The PWA card again draws CPU and Memory bars from each online host's own live load
+feed (`load.get` and `load.subscribe`), beside the roster Health word. This overrides
+the Dec 15 roster-only rule (#7658) for those figures only; they never come from the
+roster or from Home Assistant. Applied in #8903.
+
 ## Dec 14, 2026
 
 **Relayed by the Chief: a launch is never refused for the host's own bookkeeping.**
