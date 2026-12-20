@@ -123,7 +123,18 @@ public interface ISessionSource : IAsyncDisposable
     string? OtherHolder(string id, ISet<SessionProcess> console) => "holders-unknown";
 }
 
-public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt);
+public sealed record SessionProcess(int Id, DateTimeOffset? StartedAt)
+{
+    // Reads of one process's start differ by a rounding; a restarted Linux host re-estimates it up to about a second off (#8927).
+    // A pid reused by another process inside this window of the original's start is the residual risk ancestry auth accepts.
+    public static readonly TimeSpan StartSlack = TimeSpan.FromSeconds(1);
+
+    public static bool SameStart(long startedTicks, long otherTicks) => Math.Abs(startedTicks - otherTicks) <= StartSlack.Ticks;
+
+    // A stored incarnation (pid, start ticks) is this process: an equal pid and an equal start, or both starts known and within StartSlack.
+    public bool Is(int? pid, long? startedTicks) => pid == Id && (startedTicks == StartedAt?.UtcTicks
+        || StartedAt is { } started && startedTicks is { } ticks && SameStart(started.UtcTicks, ticks));
+}
 
 public sealed record SessionStopSafety(Session Session, SessionProcess? Process, bool TranscriptRead, bool TranscriptComplete);
 public sealed record SessionStopSafetySnapshot(long Generation, DiscoveryHeld? Held, IReadOnlyList<SessionStopSafety> Sessions);

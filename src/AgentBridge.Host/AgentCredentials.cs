@@ -72,7 +72,7 @@ public sealed partial class AgentCredentials : AgentBridge.Host.Delivery.ILaunch
     };
 
     // A start time read from two sources of the same process can differ by a rounding.
-    static readonly TimeSpan StartSlack = TimeSpan.FromSeconds(1);
+    static readonly TimeSpan StartSlack = SessionProcess.StartSlack;
 
     readonly object gate = new();
     readonly string path;

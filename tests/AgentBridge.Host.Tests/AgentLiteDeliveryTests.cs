@@ -724,7 +724,7 @@ public sealed partial class AgentLiteDeliveryTests
             if (change == "question") { f.Asking = true; }
             if (change == "payload") { File.WriteAllBytes(Path.Combine(folder, "delivery-queue", Guid.Parse(Req).ToString("N") + ".bin"), [1, 2, 3]); }
             if (change == "account") { f.Account = "other"; }
-            if (change == "process") { f.ProcessAt = f.ProcessAt.AddSeconds(1); }
+            if (change == "process") { f.ProcessAt = f.ProcessAt.AddSeconds(2); }
             f.Status = SessionStatus.Idle;
             using var reopened = DurableComposition(f, folder);
             await using var pump = new DeliveryDispatchPump(reopened, f, f.Log.Add);

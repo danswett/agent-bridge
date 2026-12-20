@@ -332,8 +332,9 @@ internal sealed class MailboxReader
         return [.. ends];
     }
 
-    // The journal record's authenticated account, pid and exact start: a message or expiry is only its own binding's.
-    static bool Owns(InboxSession b, MailboxFields f) => f.Account == b.Account && f.Pid == b.Process.Id && f.StartedAt == b.Process.StartedAt?.UtcTicks;
+    // The journal record's authenticated account, pid and start (within SessionProcess.StartSlack, #8927): a message or expiry is only its own
+    // binding's. A restart's re-estimated start is the same binding, so a start mismatch inside the slack never drops mail as target-ended.
+    static bool Owns(InboxSession b, MailboxFields f) => f.Account == b.Account && b.Process.Is(f.Pid, f.StartedAt);
     // Counted per class and complete sender id (clipped only as a label), largest first; reported once, on commit.
     static string Summary(MailboxEntry[] expired)
     {
