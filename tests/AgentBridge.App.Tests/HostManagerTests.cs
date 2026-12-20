@@ -289,6 +289,69 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(await manager.IsRunningAsync());
     }
 
+    // #8401 S3b: once the supervisor owns the root, sign-in runs this profile's logon task and the supervisor's bring-up
+    // starts the host through that same task. Whichever comes second runs nothing more and waits for the one host.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_supervisors_start_during_sign_in_runs_no_second_host()
+    {
+        manager.SetStartAtSignIn(true);
+        tasks.StillRunningWhile = () => true;
+        tasks.OnRun = () => host.Start();
+        var signIn = Task.Run(async () => { await Task.Delay(1500); host.Start(); });
+
+        await manager.StartUnlessStoppedAsync();
+        await signIn;
+        await manager.StartUnlessStoppedAsync();
+
+        Assert.Empty(tasks.Ran);
+        Assert.Empty(tasks.Ignored);
+        Assert.Empty(processes.Started);
+        Assert.True(await manager.IsRunningAsync());
+    }
+
+    // #8401 S3c: once the supervisor owns the root and its own sign-in task is verified registered, that task starts the
+    // hosts, so a profile's task keeps no sign-in trigger (cut over once, and registered so after), yet stays for the
+    // supervisor to run. Until it is verified (none, or a registration not as expected), the trigger stays (#8804 Q12).
+    [Fact]
+    public void Once_the_supervisor_owns_the_root_a_profiles_task_no_longer_starts_its_host_at_sign_in()
+    {
+        var root = Path.Combine(app, "root");
+        var slot = Directory.CreateDirectory(Path.Combine(root, "slots", "a")).FullName;
+        foreach (var file in new[] { Path.Combine(root, "Update.exe"), Path.Combine(root, "agent-bridge-hostw.exe"), Path.Combine(slot, "agent-bridge-host.exe"), Path.Combine(slot, "agent-bridge-hostw.exe") })
+        {
+            File.WriteAllText(file, "");
+        }
+        var m = new HostManager(new InstallLayout(slot, host.Folder, "test"), tasks, processes, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001");
+        m.SetStartAtSignIn(true);
+        Assert.False(m.CutOver());
+        Assert.Contains("<LogonTrigger>", tasks.Xml(m.TaskName));
+
+        File.WriteAllText(Path.Combine(root, AgentBridge.Local.Updates.UpdateOwner.FileName), """{"Owner":"supervisor"}""");
+        var signIn = tasks.Xml(m.TaskName)!;
+        Assert.False(m.CutOver());
+        m.SetStartAtSignIn(true);
+        Assert.Contains("<LogonTrigger>", tasks.Xml(m.TaskName));
+        var supervise = SupervisorStart.TaskName(root, "S-1-5-21-1-2-3-1001");
+        tasks.Registered[supervise] = "<Task/>";
+        Assert.False(m.CutOver());
+        m.SetStartAtSignIn(true);
+        Assert.Contains("<LogonTrigger>", tasks.Xml(m.TaskName));
+        tasks.Registered.Remove(supervise);
+        Assert.Equal("supervisor: started", SupervisorStart.Ensure(root, tasks, @"PC\dana", "S-1-5-21-1-2-3-1001", running: _ => false));
+        Assert.True(m.CutOver());
+        Assert.False(m.CutOver());
+        var cut = tasks.Xml(m.TaskName)!;
+        Assert.DoesNotContain("LogonTrigger", cut);
+        Assert.Contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>", cut);
+        Assert.Equal(XDocument.Parse(signIn).Descendants().Single(e => e.Name.LocalName == "Actions").ToString(),
+            XDocument.Parse(cut).Descendants().Single(e => e.Name.LocalName == "Actions").ToString());
+
+        m.SetStartAtSignIn(true);
+        Assert.DoesNotContain("LogonTrigger", tasks.Xml(m.TaskName));
+        Assert.True(m.StartsAtSignIn);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task Without_a_task_starting_runs_the_launcher_with_the_profile()

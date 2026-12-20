@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
 using AgentBridge.App.Core;
+using AgentBridge.Host.Core.Processes;
 using AgentBridge.Local;
 using AgentBridge.Local.Supervisor;
 using AgentBridge.Local.Updates;
@@ -17,6 +18,10 @@ namespace AgentBridge.HostLauncher;
 internal static class SupervisorMode
 {
     static readonly TimeSpan Every = TimeSpan.FromSeconds(2);
+    // Not a pipe op: the supervisor's own start of a host found down when it starts (at sign-in, by its logon task).
+    internal const string AtStart = "start-at-sign-in";
+    // Nor this (S3c): a profile's own logon task losing its sign-in trigger, since the supervisor starts its host now.
+    internal const string CutOver = "cut-over";
 
     internal static bool Requested(string[] args) => args is ["supervise", ..];
 
@@ -29,9 +34,11 @@ internal static class SupervisorMode
         return await RunAsync(root, ProfileFolders.DefaultRoot, LauncherLog.For(Path.Combine(ProfileFolders.DefaultRoot, "default")), stop.Token);
     }
 
-    // hosts: what a host op does (Hosts, unless a test names its own); refusal: who may ask (SupervisorCallers, likewise).
+    // hosts: what a host op does (Hosts, unless a test names its own); refusal: who may ask (SupervisorCallers, likewise);
+    // superviseTask: whether this supervisor's own sign-in task is registered and verified (SupervisorStart.Verified).
     internal static async Task<int> RunAsync(string root, string profiles, Action<string> log, CancellationToken stop,
-        Func<string, string, CancellationToken, Task>? hosts = null, Func<string, PipePeer, string?>? refusal = null)
+        Func<string, string, CancellationToken, Task>? hosts = null, Func<string, PipePeer, string?>? refusal = null,
+        Func<bool>? superviseTask = null)
     {
         if (!UpdateOwner.Supervisor(root))
         {
@@ -50,7 +57,7 @@ internal static class SupervisorMode
             return 0;
         }
         var state = new Watchers(profiles, hosts ?? ((op, profile, ct) => Hosts(root, profiles, log, op, profile, ct)),
-            refusal ?? ((op, peer) => SupervisorCallers.Refusal(op, peer, root, InstallStateFile.NamedFolders(root), () => [])));
+            refusal ?? Callers(root), superviseTask ?? (() => OperatingSystem.IsWindows() && SupervisorStart.Verified(root)));
         LocalServer server;
         try { server = LocalServer.Start(SupervisorContract.Endpoint(root), state.HandleAsync, log); }
         catch (EndpointInUseException e)
@@ -63,6 +70,7 @@ internal static class SupervisorMode
             log($"supervise: serving {root}");
             try
             {
+                await state.BringUpAsync(log, stop);
                 using var tick = new PeriodicTimer(Every);
                 while (await tick.WaitForNextTickAsync(stop)) { await state.TickAsync(); }
             }
@@ -70,6 +78,37 @@ internal static class SupervisorMode
         }
         log("supervise: stopped");
         return 0;
+    }
+
+    // Who may ask (#8775 review): the supervisor has no sessions of its own, so it knows agents the way the app's
+    // LifecycleGuard does, from every agent CLI running now, besides AgentAncestry's names. A scan that could not list
+    // them in full (null) refuses every control op, failing closed; reads still answer (#8783 review).
+    internal static Func<string, PipePeer, string?> Callers(string root, Func<IReadOnlyList<KnownProcess>?>? agents = null) =>
+        (op, peer) =>
+        {
+            if (!SupervisorContract.ControlOps.Contains(op)) { return SupervisorCallers.Refusal(op, peer, root, [], () => []); }
+            var known = (agents ?? (() => LifecycleGuard.Scan(new SystemProcessInspector())))();
+            return known is null
+                ? $"{op} is refused: the running agents could not be listed in full"
+                : SupervisorCallers.Refusal(op, peer, root, InstallStateFile.NamedFolders(root), () => known);
+        };
+
+    // #8401 S3c: whether the launcher ties its host to its kill-on-close job (HostJob). Not once the supervisor owns the
+    // root, so neither a launcher ended nor a supervisor replacing itself ever ends a host; the host then looks for the
+    // app's Stop itself and starts its own replacement on host.restart, as an untied host always has.
+    internal static bool TiesHost(string payload) => !(SlotEntry.RootForPayload(payload) is { } root && UpdateOwner.Supervisor(root));
+
+    // #8401 S3c: a host started any other way (the app, a person's own hostw serve, a slot switch) also brings up the
+    // root's supervisor if it is down, so no host runs on a supervisor-owned root without one. ensure: SupervisorStart's,
+    // which does nothing until the owner is the supervisor; never a reason not to start the host.
+    internal static void EnsureSupervisor(string payload, string[] args, Action<string> log, Func<string, string>? ensure = null)
+    {
+        if (args is not ["serve", ..] || SlotEntry.RootForPayload(payload) is not { } root || !UpdateOwner.Supervisor(root)) { return; }
+        try { log((ensure ?? (r => OperatingSystem.IsWindows() ? SupervisorStart.Ensure(r) : "supervisor: not on Windows"))(root)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            log($"supervisor: not started: {e.Message}");
+        }
     }
 
     // Reads each profile's host as the app does: its Stop marker, then its launcher's record of itself
@@ -120,7 +159,18 @@ internal static class SupervisorMode
         var folder = AppContext.BaseDirectory;
         if (SlotEntry.RootForPayload(folder) is null) { folder = Path.Combine(root, "current"); }
         var manager = new HostManager(new InstallLayout(folder, profiles, profile), new WindowsLogonTasks(), new SystemProcesses()) { Log = log };
+        if (op == CutOver)
+        {
+            manager.CutOver();
+            return;
+        }
         log($"supervise: {op} {profile}");
+        if (op == AtStart)
+        {
+            // Only a host the person set to start at sign-in, and never over their Stop (as the app's own start, #7795).
+            if (manager.StartsAtSignIn) { await manager.StartUnlessStoppedAsync(ct); }
+            return;
+        }
         await (op switch
         {
             SupervisorContract.HostStart => manager.StartAsync(ct),
@@ -129,7 +179,8 @@ internal static class SupervisorMode
         });
     }
 
-    sealed class Watchers(string profiles, Func<string, string, CancellationToken, Task> hosts, Func<string, PipePeer, string?> refusal)
+    sealed class Watchers(string profiles, Func<string, string, CancellationToken, Task> hosts, Func<string, PipePeer, string?> refusal,
+        Func<bool> superviseTask)
     {
         static readonly IReadOnlySet<string> HostOps = new HashSet<string>(StringComparer.Ordinal)
             { SupervisorContract.HostStart, SupervisorContract.HostStop, SupervisorContract.HostRestart };
@@ -138,6 +189,36 @@ internal static class SupervisorMode
         readonly Lock gate = new();
         readonly List<IProtocolChannel> watching = [];
         string? last;
+
+        // Once, as it starts: each profile's host that is neither running nor stopped by the person, in turn with the
+        // pipe's presses. A host that fails to start is said in the log and left to the next press.
+        internal async Task BringUpAsync(Action<string> log, CancellationToken stop)
+        {
+            var all = Snapshot(profiles).Hosts;
+            // First every profile's own task, running or stopped, so that no later sign-in starts a host twice; but only
+            // once the supervisor's own sign-in task is there to start them instead, or no sign-in would start any.
+            if (!superviseTask())
+            {
+                log("supervise: the profiles' sign-in tasks keep their triggers, since the supervisor's own sign-in task is not registered as expected");
+            }
+            else
+            {
+                foreach (var host in all)
+                {
+                    try { await hosts(CutOver, host.Profile, stop); }
+                    catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException)) { log($"supervise: {host.Profile}'s sign-in task was not cut over: {e.Message}"); }
+                }
+            }
+            foreach (var host in all.Where(h => h.State == SupervisorHostState.NotRunning))
+            {
+                await pressing.WaitAsync(stop);
+                try { await hosts(AtStart, host.Profile, stop); }
+                // Only the supervisor's own stop ends bring-up; a cancel from inside one host's start is that host's failure.
+                catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException)
+                    && !(e is OperationCanceledException && stop.IsCancellationRequested)) { log($"supervise: {host.Profile}'s host was not started: {e.Message}"); }
+                finally { pressing.Release(); }
+            }
+        }
 
         internal async Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data)
         {

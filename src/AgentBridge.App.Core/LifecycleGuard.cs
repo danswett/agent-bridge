@@ -25,4 +25,18 @@ public static class LifecycleGuard
     // gives its own command line.
     public static IReadOnlyList<KnownProcess> Running(IProcessInspector inspector) =>
         [.. new[] { AgentKind.Copilot, AgentKind.Claude, AgentKind.Codex }.SelectMany(k => inspector.GetAgentProcesses(k).Select(p => new KnownProcess(p.Id, p.StartedAt, $"a {k.ToString().ToLowerInvariant()} process")))];
+
+    // The same, or null when any agent's processes could not be listed in full (Listed or Known false): for a caller
+    // that must fail closed on doubt, as the supervisor's host ops do (#8783 review).
+    public static IReadOnlyList<KnownProcess>? Scan(IProcessInspector inspector)
+    {
+        var found = new List<KnownProcess>();
+        foreach (var k in new[] { AgentKind.Copilot, AgentKind.Claude, AgentKind.Codex })
+        {
+            var seen = inspector.Observe(k);
+            if (!seen.Listed || !seen.Known) { return null; }
+            found.AddRange(seen.Processes.Select(p => new KnownProcess(p.Id, p.StartedAt, $"a {k.ToString().ToLowerInvariant()} process")));
+        }
+        return found;
+    }
 }

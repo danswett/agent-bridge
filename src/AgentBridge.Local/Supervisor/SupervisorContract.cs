@@ -68,7 +68,8 @@ public static class SupervisorContract
             var status = json.Deserialize<SupervisorStatus>(ProtocolJson.Options);
             return status is null ? null : status with { Hosts = [.. (status.Hosts ?? []).Where(h => h is { Profile.Length: > 0 })] };
         }
-        catch (Exception e) when (e is JsonException or InvalidOperationException or NotSupportedException) { return null; }
+        // A malformed time throws FormatException from the protocol's date converter (#8752 review).
+        catch (Exception e) when (e is JsonException or FormatException or InvalidOperationException or NotSupportedException) { return null; }
     }
 
     static string Folder(string root) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
