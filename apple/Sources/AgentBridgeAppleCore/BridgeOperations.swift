@@ -50,7 +50,8 @@ public struct BridgeDeliveryResult: Sendable, Equatable {
 
 public enum BridgeSessionOperations {
     public static func reply(sessionID: String, text: String, attachments: [UUID] = [],
-                             hasQuestion: Bool, capabilities: Set<String>, requestID: UUID = UUID()) throws -> BridgeOperation
+                             hasQuestion: Bool, capabilities: Set<String>, requestID: UUID = UUID(),
+                             clear: BridgeSignedCommand? = nil) throws -> BridgeOperation
     {
         try BridgeOperationValidation.require("sessions.reply", in: capabilities)
         guard !sessionID.isEmpty else { throw BridgeOperationError("The session is missing.") }
@@ -60,6 +61,12 @@ public enum BridgeSessionOperations {
         var data: [String: JSONValue] = ["id": .string(sessionID), "request": .string(requestID.uuidString.lowercased()), "text": .string(text)]
         if !attachments.isEmpty {
             data["attachments"] = BridgeOperationValidation.attachmentReferences(attachments)
+        }
+        // A clear (#804) goes only with words, on the request it was signed for; the host refuses it beside attachments.
+        if let clear {
+            try BridgeOperationValidation.require(BridgeReplyBox.capability, in: capabilities)
+            guard attachments.isEmpty, clear.requestID == requestID else { throw BridgeOperationError("Clear and send goes only with a message, on its own request.") }
+            data["clear"] = clear.json
         }
         // Reserve the longest channel ID before HostStore records a mutation. A local
         // encoding failure must not become an uncertain, possibly delivered reply.

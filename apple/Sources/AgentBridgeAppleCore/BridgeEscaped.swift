@@ -31,14 +31,20 @@ public struct BridgeEscaped: Sendable, Equatable {
         guard let json, json != .null else { return nil }
         guard let shown = json["shown"]?.string, shown.utf8.count == 64,
               shown.utf8.allSatisfy({ (48 ... 57).contains($0) || (97 ... 102).contains($0) }),
-              let rawMarks = json["marks"]?.array, let approve = Approve(rawValue: json["approve"]?.string ?? "") else { return held }
-        var marks: [Mark] = []
-        for raw in rawMarks {
-            guard let pair = raw.array, pair.count == 2, let start = whole(pair[0]), let length = whole(pair[1]), length > 0 else { return held }
-            marks.append(Mark(start: start, length: length))
-        }
+              let marks = Self.marks(json["marks"]), let approve = Approve(rawValue: json["approve"]?.string ?? "") else { return held }
         let escaped = Self(shown: shown, marks: marks, approve: approve)
         return escaped.exact(in: message) ? escaped : held
+    }
+
+    /// The host's `[start, length]` pairs, or nil when any is not two whole numbers with a length.
+    static func marks(_ json: JSONValue?) -> [Mark]? {
+        guard let rawMarks = json?.array else { return nil }
+        var marks: [Mark] = []
+        for raw in rawMarks {
+            guard let pair = raw.array, pair.count == 2, let start = whole(pair[0]), let length = whole(pair[1]), length > 0 else { return nil }
+            marks.append(Mark(start: start, length: length))
+        }
+        return marks
     }
 
     private static func whole(_ value: JSONValue) -> Int? {
@@ -47,7 +53,9 @@ public struct BridgeEscaped: Sendable, Equatable {
     }
 
     /// Every mark lies in the message (UTF-16, as the host counts), in order, apart, and covers one escape and nothing beside it.
-    func exact(in message: String) -> Bool {
+    func exact(in message: String) -> Bool { Self.exact(marks, in: message) }
+
+    static func exact(_ marks: [Mark], in message: String) -> Bool {
         let text = Array(message.utf16)
         var at = 0
         for mark in marks {
