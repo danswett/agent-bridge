@@ -100,6 +100,25 @@ public sealed partial class HostManagerTests
         Assert.Empty(processes.Killed);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [Trait("Category", "Network")]
+    public async Task A_participant_stop_lets_turns_finish_for_a_persons_update_as_this_profiles_does(bool person)
+    {
+        // #8888: a participant mid-turn is given the same bounded wait as this profile's host, not refused at once.
+        await using var other = new FakeHost();
+        TwoProfileHosts(other, new HostAccount("octo", "1"));
+        var m = SharedInstall((_, ct) => LocalClient.ConnectAsync(other.Endpoint, TimeSpan.FromMilliseconds(300), ct));
+
+        await m.StopAndApplyAsync(() => { }, () => { }, waitForFiles: false, turnWait: person ? HostStopRequest.PersonTurnWait : null);
+
+        static string? Wait(System.Text.Json.JsonElement data) =>
+            data.TryGetProperty("turnWait", out var w) && w.ValueKind == System.Text.Json.JsonValueKind.String ? w.GetString() : null;
+        Assert.Equal(person ? "00:10:00" : null, Wait(Assert.Single(host.Sent(HostOps.Stop))));
+        Assert.Equal(person ? "00:10:00" : null, Wait(Assert.Single(other.Sent(HostOps.Stop))));
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task A_participant_whose_delivery_outlasts_its_fence_keeps_the_update_back_and_is_never_cut()
