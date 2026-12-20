@@ -141,16 +141,17 @@ public sealed class DelegateEvent : Observable
         var last = more > 0 ? shown.Count : shown.Count - 1;
         for (var i = 0; i < shown.Count; i++)
         {
-            if (i > 0) { parts.Add(i == last ? new("and") : new(",", Glued: true)); }
+            if (i > 0) { parts.Add(i == last ? new("and") : new(",", glued: true)); }
             var label = shown.Count == 1 && more == 0 ? $"{Join(before, shown[i].Name, after)} ({tip})" : $"{shown[i].Name} ({tip})";
-            parts.Add(new(shown[i].Name, shown[i].Id, Label: label));
+            parts.Add(new(shown[i].Name, shown[i].Id, label: label));
         }
-        if (more > 0) { parts.AddRange([new("and"), new($"{more} more", More: more, Label: $"Show {more} more ({tip})")]); }
+        if (more > 0) { parts.AddRange([new("and"), new($"{more} more", more: more, label: $"Show {more} more ({tip})")]); }
         if (after.Length > 0) { parts.Add(new(after)); }
         for (var i = 0; i < parts.Count; i++)
         {
             if (i >= Parts.Count) { Parts.Add(parts[i]); }
-            else if (Parts[i] != parts[i]) { Parts[i] = parts[i]; }
+            else if (!Parts[i].Same(parts[i])) { Parts[i] = parts[i]; }
+            else { Parts[i].Label = parts[i].Label; }
         }
         while (Parts.Count > parts.Count) { Parts.RemoveAt(Parts.Count - 1); }
         var text = string.Concat(parts.Select((p, i) => i == 0 || p.Glued ? p.Text : $" {p.Text}"));
@@ -166,12 +167,24 @@ public sealed record DelegateName(string Name, string Id);
 
 // A piece of a delegate line: words; a name, linking to its delegate (AgentId); or "N more" (More),
 // which names the rest. Glued words follow the piece before with no space (a comma). Label is a
-// link's accessible name, with the line's absolute time.
-public sealed record DelegateEventPart(string Text, string? AgentId = null, int More = 0, bool Glued = false, string? Label = null)
+// link's accessible name, with the line's absolute time; it alone changes in place, so a link keeps its focus. A
+// class, not a record: "N more" is found by identity in its own line, never in another that reads the same.
+public sealed class DelegateEventPart(string text, string? agentId = null, int more = 0, bool glued = false, string? label = null) : Observable
 {
+    string? shownLabel = label;
+
+    public string Text { get; } = text;
+    public string? AgentId { get; } = agentId;
+    public int More { get; } = more;
+    public bool Glued { get; } = glued;
+    public string? Label { get => shownLabel; internal set => Set(ref shownLabel, value); }
     public bool IsName => AgentId is not null;
     public bool IsMore => More > 0;
     public bool IsWords => !IsName && !IsMore;
+
+    internal bool Same(DelegateEventPart o) => Text == o.Text && AgentId == o.AgentId && More == o.More && Glued == o.Glued;
+
+    public override string ToString() => Text;
 }
 
 // The delegate the inspector shows (§6.3), or the Delegates tab's pushed view: its name and glyph;

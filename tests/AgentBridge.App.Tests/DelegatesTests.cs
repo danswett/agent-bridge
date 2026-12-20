@@ -615,6 +615,36 @@ public sealed class DelegatesTests : IAsyncLifetime
         Assert.Equal(["a", "b", "c", "d"], TestUi.Read(() => line.Parts.Where(p => p.IsName).Select(p => p.AgentId!).ToList()));
     }
 
+    // A name's link stays the same piece while its line's words change (its age, how long it ran), so keyboard focus on
+    // it is not lost; only its accessible name follows the words.
+    [Fact]
+    public async Task A_name_link_is_kept_in_place_when_its_lines_words_change()
+    {
+        var d = await Show(Of("keep", 1, Delegate("k", "Keep focus", started: -9)));
+        var line = TestUi.Read(() => d.Events.Single());
+        var name = TestUi.Read(() => line.Parts.Single(p => p.IsName));
+        var label = TestUi.Read(() => name.Label);
+
+        await Show(Of("keep", 2, Delegate("k", "Keep focus", status: SubagentStatus.Ended, started: -9) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-2) }));
+        Assert.Same(name, TestUi.Read(() => line.Parts.Single(p => p.IsName)));
+        Assert.NotEqual(label, TestUi.Read(() => name.Label));
+        Assert.StartsWith("Delegate Keep focus · ran 7m, reported back", TestUi.Read(() => name.Label));
+    }
+
+    // Two batches started at the same clock time on different days draw the same words; "N more" on one is never
+    // found in the other's line.
+    [Fact]
+    public async Task N_more_belongs_only_to_its_own_line_when_another_days_batch_reads_the_same()
+    {
+        var d = await Show(Of("days", 1, [.. new[] { "a", "b", "c" }.Select((id, i) => Delegate(id, "X" + i, started: -9 - 1440 + i / 4.0)),
+            .. new[] { "d", "e", "f" }.Select((id, i) => Delegate(id, "X" + i, started: -9 + i / 4.0))]));
+        var (earlier, later) = TestUi.Read(() => (d.Events.Single(e => e.Key == "b|a"), d.Events.Single(e => e.Key == "b|d")));
+        var more = TestUi.Read(() => later.Parts.Single(p => p.IsMore));
+        Assert.Equal(TestUi.Read(() => earlier.Parts.Single(p => p.IsMore).Label), TestUi.Read(() => more.Label));
+        Assert.False(TestUi.Read(() => earlier.Parts.Contains(more)));
+        Assert.True(TestUi.Read(() => later.Parts.Contains(more)));
+    }
+
     [Fact]
     public async Task One_that_reports_back_leaves_the_shared_line_for_its_own_and_the_shared_line_keeps_its_place_until_one_is_left()
     {

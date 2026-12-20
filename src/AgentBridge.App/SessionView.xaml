@@ -841,7 +841,7 @@
                                                         MinHeight="0"
                                                         FontSize="12"
                                                         Tag="{x:Bind AgentId}"
-                                                        AutomationProperties.Name="{x:Bind Label}"
+                                                        AutomationProperties.Name="{x:Bind Label, Mode=OneWay}"
                                                         ToolTipService.ToolTip="Show this delegate"
                                                         Visibility="{x:Bind local:Ui.Show(IsName)}"
                                                         Click="OnDelegateEvent">
@@ -853,7 +853,7 @@
                                                         MinHeight="0"
                                                         FontSize="12"
                                                         Content="{x:Bind Text}"
-                                                        AutomationProperties.Name="{x:Bind Label}"
+                                                        AutomationProperties.Name="{x:Bind Label, Mode=OneWay}"
                                                         Visibility="{x:Bind local:Ui.Show(IsMore)}"
                                                         Click="OnDelegateMore" />
                                                 </Grid>
