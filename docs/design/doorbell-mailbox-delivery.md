@@ -229,7 +229,12 @@ Rules:
   again wakes the pump and bypasses the settled backoff.
   Production `inbox.register` adverts and last-pipe closure feed the same proof source as
   successful inbox reads, so a same-incarnation MCP reconnect renews that proof.
-  Repeating an already-live reader advert does neither. These are attempts at the next eligible
+  Repeating an already-live reader advert does neither. A reader that closes and stays closed
+  (#7838, Fable G15) would strand the unread mail it leaves when nothing is held in the typed lane:
+  the close wakes the pump, and after 2 minutes still unproven, the live Copilot incarnation whose
+  own unread mail sits in the mailbox is probed as held typed mail is (section 5): again every
+  10 minutes, its hold logged and flagged with the unread count, never typed. A Claude reader has
+  no probe, so its stranded mail waits for its reader to register again. These are attempts at the next eligible
   safe point, not delivery deadlines: every authority, incarnation, composer and key fence stays.
   The pump retains one timer for unchanged unread state, without refreshing the console before due.
 - No message is inside a doorbell, so a later doorbell is a new pointer, never a resend of a
