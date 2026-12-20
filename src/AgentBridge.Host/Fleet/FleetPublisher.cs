@@ -3,7 +3,9 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using AgentBridge.HomeAssistant;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
+using AgentBridge.Roster;
 
 namespace AgentBridge.Host.Fleet;
 
@@ -14,7 +16,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     Func<DateTimeOffset, MachineHealth>? health = null, Func<string, SessionProcess?, RosterScreenProof?>? screen = null,
     FleetActivations? activations = null, DurableSessionErrors? errors = null, Func<string, SessionProcess?, string?>? cliVersion = null,
     Func<string, (DateTimeOffset Since, int Held, int Urgent)?>? turnHold = null,
-    Func<string, SessionProcess?, string?>? replaces = null)
+    Func<string, SessionProcess?, string?>? replaces = null, Func<string, SessionProcess?, LaunchOrigin?>? launchOrigin = null,
+    Func<bool>? shareMetadata = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
@@ -36,7 +39,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false, bool relaySupportsTurnHold = false, bool relaySupportsRosterStats = false, bool relaySupportsReplaces = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false, bool relaySupportsTurnHold = false, bool relaySupportsRosterStats = false, bool relaySupportsReplaces = false, bool relaySupportsMetadataLaunch = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -91,6 +94,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
             var healthReading = relaySupportsExecutionIdentity || share && relaySupportsHealth ? health?.Invoke(clock.GetUtcNow()) : null;
             var hostVersion = relaySupportsExecutionIdentity ? RosterExecutionIdentity.Clean(healthReading?.HostVersion?.Value) : null;
             var proofs = ordered.ToDictionary(e => e.Session.Id, e => relaySupportsScreenProof ? screen?.Invoke(e.Session.Id, captured[e.Session.Id].Process) : null, StringComparer.Ordinal);
+            // #4972 R4a: the person's consent is read on every publish, so turning it off withdraws the group from the next record.
+            var launchShared = share && relaySupportsMetadataLaunch && launchOrigin is not null && shareMetadata?.Invoke() == true;
             // observedAt is the publish time, so it is left out of the content compared for the 20 s republish and set only on what is sent.
             JsonElement Project((Session Session, string Node, Question? Form, string State, DateTimeOffset Since) entry, string? observedAt, ISet<string> omitted, string? stamp = null)
                 {
@@ -134,6 +139,9 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                         owner = Outcome("owner", s.Owner), pr = Outcome("pr", s.Pr), finished = Outcome("finished", s.Finished),
                         attention = evidence?.Attention, openAsks = evidence?.OpenAsks, observedAt = evidence is null ? null : observedAt,
                         screenIdle = proof?.ScreenIdle, mainInputReady = proof?.MainInputReady, screenObservedAt = proof?.Stamp,
+                        // The compared content carries a fixed time, so only a changed launch, not the clock, wakes a publish.
+                        metadata = launchShared && launchOrigin!(s.Id, fields.Process) is { } origin
+                            ? RosterRoleMetadata.Launch(origin.Request, origin.LauncherKind, observedAt ?? "2000-01-01T00:00:00Z") : (JsonElement?)null,
                     }, ProtocolJson.Options), omitted);
                     return relaySupportsFieldObservedAtV2 && stamp is not null ? Stamped(row, stamp) : row;
                 }

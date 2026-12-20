@@ -8,6 +8,9 @@ namespace AgentBridge.Host.Delivery.Launch;
 // The fleet route's admission limits: launches an hour and workers running at once (#2770).
 public readonly record struct FleetLimits(int PerHour, int Live, string? Note = null);
 
+// The roster launch group's source (#4972 R4a): the request a running process was launched by, and whether a person or an agent asked.
+public readonly record struct LaunchOrigin(Guid Request, string LauncherKind);
+
 internal sealed class LaunchProvenance
 {
     const int MaxBytes = 4 * 1024 * 1024;
@@ -25,7 +28,7 @@ internal sealed class LaunchProvenance
     readonly TimeProvider time;
     bool unavailable;
     // Role: the launch's own role name (a coordinator's role, #4318), kept so a later caller is judged by what was recorded, never by a name.
-    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, string? Scope = null, bool RecoveryPending = false, bool AgentOrigin = false, bool Headless = false, string? Replaces = null);
+    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, string? Scope = null, bool RecoveryPending = false, bool AgentOrigin = false, bool Headless = false, string? Replaces = null, string? LauncherKind = null);
 
     // How long a fleet reservation that never got a process counts against the caps: the longest follow window (a folder-trust question waits up to 30 minutes)
     // plus 10 minutes. After it the row stays (so an unregistered process that is still running is never adoptable) but no longer counts, which is also how a restart
@@ -54,7 +57,7 @@ internal sealed class LaunchProvenance
             if (stream.Length > MaxBytes) { throw new InvalidDataException(); }
             var stored = JsonSerializer.Deserialize<Dictionary<Guid, Origin>>(stream, Json)
                 ?? throw new InvalidDataException();
-            if (stored.Values.Any(o => o is null || o.Grant is not (null or "fleet") || o.Role is { } role && !RoleName.IsMatch(role) || o.Scope is not (null or "read+reply+launch") || o.Session is not { Length: <= 1024 } || o.Replaces is { } old && !FleetSessionId.IsCanonical(old) ||
+            if (stored.Values.Any(o => o is null || o.Grant is not (null or "fleet") || o.Role is { } role && !RoleName.IsMatch(role) || o.Scope is not (null or "read+reply+launch") || o.Session is not { Length: <= 1024 } || o.Replaces is { } old && !FleetSessionId.IsCanonical(old) || o.LauncherKind is not (null or "person" or "agent") ||
                 (o.Process is not null && (o.Session.Length == 0 || o.Process is not { Id: > 0, StartedAt: not null }
                     || o.Process.StartedAt == default(DateTimeOffset)))))
             { throw new InvalidDataException(); }
@@ -92,7 +95,7 @@ internal sealed class LaunchProvenance
                 && origins.Where(o => o.Key != request && string.Equals(o.Value.Session, session, StringComparison.OrdinalIgnoreCase)).Select(o => o.Value).ToArray() is { Length: > 0 } fleetEarlier
                 && fleetEarlier.All(o => o.Grant == "fleet" && o.Process is not null && !o.RecoveryPending))
             { superseding.Add(request); }
-            origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet", Headless: headless, Replaces: replaces);
+            origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet", Headless: headless, Replaces: replaces, LauncherKind: agentOrigin || grant == "fleet" ? "agent" : "person");
             Save();
             prepared[request] = time.GetTimestamp();
         }
@@ -114,7 +117,7 @@ internal sealed class LaunchProvenance
             { return $"fleet launch limit: {limits.PerHour} an hour on this machine; the next slot opens when the oldest of them is an hour old (limits in force: {limits.PerHour} an hour, {limits.Live} live{(limits.Note is null ? "" : "; " + limits.Note)})"; }
             if (fleet.Count(o => o.RecoveryPending || o.Process is null || o.Session.Length > 0 && processOf(o.Session) == o.Process) >= limits.Live)
             { return $"fleet launch limit: {limits.Live} live fleet workers on this machine; one must end first (limits in force: {limits.PerHour} an hour, {limits.Live} live{(limits.Note is null ? "" : "; " + limits.Note)})"; }
-            origins[request] = new(session, null, "fleet", role, now, Depth: 1, SessionRole: sessionRole, DisplayRole: displayRole, AgentOrigin: true, Replaces: replaces);
+            origins[request] = new(session, null, "fleet", role, now, Depth: 1, SessionRole: sessionRole, DisplayRole: displayRole, AgentOrigin: true, Replaces: replaces, LauncherKind: "agent");
             Save();
             prepared[request] = time.GetTimestamp();
             return null;
@@ -196,7 +199,7 @@ internal sealed class LaunchProvenance
         {
             Check();
             var earlier = origins.GetValueOrDefault(request);
-            var origin = new Origin(session, process, earlier?.Grant, earlier?.Role, Depth: earlier?.Depth, SessionRole: earlier?.SessionRole, DisplayRole: earlier?.DisplayRole, Scope: earlier?.Scope, RecoveryPending: earlier?.RecoveryPending ?? false, AgentOrigin: earlier?.AgentOrigin ?? false, Headless: earlier?.Headless ?? false, Replaces: earlier?.Replaces);
+            var origin = new Origin(session, process, earlier?.Grant, earlier?.Role, Depth: earlier?.Depth, SessionRole: earlier?.SessionRole, DisplayRole: earlier?.DisplayRole, Scope: earlier?.Scope, RecoveryPending: earlier?.RecoveryPending ?? false, AgentOrigin: earlier?.AgentOrigin ?? false, Headless: earlier?.Headless ?? false, Replaces: earlier?.Replaces, LauncherKind: earlier?.LauncherKind);
             if (origins.GetValueOrDefault(request) == origin) { return; }
             origins[request] = origin;
             prepared.Remove(request);
@@ -370,6 +373,18 @@ internal sealed class LaunchProvenance
     // The exact session id the running process's launch said it replaces, on the same terms; anything not canonical is unknown.
     public string? ReplacesOf(string session, SessionProcess? process) =>
         RecordedWord(session, process, o => o.Replaces) is { } id && FleetSessionId.IsCanonical(id) ? id : null;
+
+    // The launch group's source, on the same terms: an older host's record (no launcher kind) is unknown, never read as a person's.
+    public LaunchOrigin? LaunchOf(string session, SessionProcess? process)
+    {
+        lock (gate)
+        {
+            if (unavailable || process is not { Id: > 0, StartedAt: not null }) { return null; }
+            var mine = origins.Where(e => string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (mine.Any(e => e.Value.Process is null)) { return null; }
+            return mine.Where(e => e.Value.Process == process).ToArray() is [{ Value.LauncherKind: { } kind } only] ? new(only.Key, kind) : null;
+        }
+    }
 
     string? RecordedWord(string session, SessionProcess? process, Func<Origin, string?> word)
     {
