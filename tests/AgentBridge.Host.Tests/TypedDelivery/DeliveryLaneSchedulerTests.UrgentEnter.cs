@@ -31,7 +31,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData("budget-unknown")]
     [InlineData("budget-partial")]
     [InlineData("budget-nonqueued")]
-    public async Task An_owner_paste_waiting_for_a_redraw_submits_once_without_waiting_for_the_busy_turn(string mode)
+    public async Task TypedDelivery_An_owner_paste_waiting_for_a_redraw_submits_once_without_waiting_for_the_busy_turn(string mode)
     {
         using var fixture = new Fixture();
         const string id = "77777777-7777-4777-8777-777777777777";
@@ -176,7 +176,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData("revoked")]
     [InlineData("attach-revoked")]
     [InlineData("attach-person")]
-    public async Task An_owner_can_reach_a_busy_session_past_bridge_owned_unsent_text_but_never_a_persons_draft(string mode)
+    public async Task TypedDelivery_An_owner_can_reach_a_busy_session_past_bridge_owned_unsent_text_but_never_a_persons_draft(string mode)
     {
         using var fixture = new Fixture();
         const string id = "77777777-7777-4777-8777-777777777777";

@@ -22,7 +22,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData(true, "off")]
     [InlineData(true, "off-at-restart")]
     [InlineData(false, "delivered-off")]
-    public async Task An_owner_reply_to_an_unreadable_working_box_is_durable_and_types_once_only_when_safe(bool restart, string revoke)
+    public async Task TypedDelivery_An_owner_reply_to_an_unreadable_working_box_is_durable_and_types_once_only_when_safe(bool restart, string revoke)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         using var fixture = new Fixture();
@@ -132,7 +132,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData("off")]
     [InlineData("kill")]
     [InlineData("stopped")]
-    public async Task Owner_queueing_does_not_accept_a_draft_invalid_text_or_unproven_authority(string failure)
+    public async Task TypedDelivery_Owner_queueing_does_not_accept_a_draft_invalid_text_or_unproven_authority(string failure)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
@@ -172,7 +172,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData(AgentKind.Claude, "claude.exe")]
     [InlineData(AgentKind.Copilot, "copilot")]
-    public async Task An_owner_reply_is_queued_and_typed_while_discovery_is_held(AgentKind heldKind, string exe)
+    public async Task TypedDelivery_An_owner_reply_is_queued_and_typed_while_discovery_is_held(AgentKind heldKind, string exe)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
@@ -203,7 +203,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // L5 (gpt G1 on #7317): a person's reply to an inbox-owned session, through the production ingress (SessionService offers it to the owner
     // queue and gives the replier what the queue declines), is one inbox append: the fenced console can never type a queued reply.
     [Fact]
-    public async Task An_owner_reply_to_an_inbox_owned_session_is_one_inbox_append_and_never_a_lane_entry()
+    public async Task TypedDelivery_An_owner_reply_to_an_inbox_owned_session_is_one_inbox_append_and_never_a_lane_entry()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
@@ -241,7 +241,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_direct_person_reply_retried_after_a_restart_into_a_ready_lane_is_not_typed_again()
+    public async Task TypedDelivery_A_direct_person_reply_retried_after_a_restart_into_a_ready_lane_is_not_typed_again()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
@@ -285,7 +285,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task Concurrent_direct_and_owner_lane_routes_share_one_person_claim(bool directFirst)
+    public async Task TypedDelivery_Concurrent_direct_and_owner_lane_routes_share_one_person_claim(bool directFirst)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
@@ -325,7 +325,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData("delivered")]
     [InlineData("uncertain")]
     [InlineData("dropped")]
-    public async Task Queued_person_claims_reclaim_capacity_only_after_durable_terminal_retention(string outcome)
+    public async Task TypedDelivery_Queued_person_claims_reclaim_capacity_only_after_durable_terminal_retention(string outcome)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
@@ -382,7 +382,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData("revoke")]
     [InlineData("expiry")]
     [InlineData("reset")]
-    public void Queued_owner_authority_does_not_reacquire_a_changed_pin(string change)
+    public void TypedDelivery_Queued_owner_authority_does_not_reacquire_a_changed_pin(string change)
     {
         using var fixture = new Fixture();
         using var host = P256KeyPair.Generate(); using var person = P256KeyPair.Generate();
@@ -402,7 +402,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // #6215: an owner reply the app queues is sized against the composer OfferAsync read, so one a short window cannot show is
     // refused at offer by name (no mailbox covers this session), never queued to fail at its turn; a short one is queued.
     [Fact]
-    public async Task A_queued_owner_reply_too_large_for_the_composer_read_at_offer_is_refused_by_name_and_a_short_one_is_queued()
+    public async Task TypedDelivery_A_queued_owner_reply_too_large_for_the_composer_read_at_offer_is_refused_by_name_and_a_short_one_is_queued()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888888";
@@ -430,7 +430,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // #6215: a typed offer the composer cannot show is refused at offer by name, telling the sender about how much fits now
     // (always less than the body, never the documented limit), and a body of emoji is sized between scalars, never thrown on.
     [Fact]
-    public void A_typed_offer_too_large_for_the_composer_names_about_how_much_fits_now()
+    public void TypedDelivery_A_typed_offer_too_large_for_the_composer_names_about_how_much_fits_now()
     {
         using var f = new Fake(dispatch: true);
         foreach (var sender in new[] { new DeliverySender("agent"), new DeliverySender("me", Owner: true) })

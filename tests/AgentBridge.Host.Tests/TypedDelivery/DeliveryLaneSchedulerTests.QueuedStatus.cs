@@ -14,7 +14,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public Task An_offer_to_an_idle_target_reads_accepted_typing_at_next_safe_point_with_no_deferral() =>
+    public Task TypedDelivery_An_offer_to_an_idle_target_reads_accepted_typing_at_next_safe_point_with_no_deferral() =>
         !OperatingSystem.IsWindows() ? Task.CompletedTask : InQueueFolder("queued-idle", async store =>
         {
             using var f = new Fake(dispatch: true, store: store);
@@ -31,7 +31,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData(false, true, "busy")]
     [InlineData(true, false, "composerNotEmpty")]
     [InlineData(null, null, "screenUnreadable")]
-    public Task A_queued_item_older_than_30_seconds_names_the_lane_deferral_and_since_when(bool? idle, bool? empty, string reason) =>
+    public Task TypedDelivery_A_queued_item_older_than_30_seconds_names_the_lane_deferral_and_since_when(bool? idle, bool? empty, string reason) =>
         !OperatingSystem.IsWindows() ? Task.CompletedTask : InQueueFolder("queued-deferred", async store =>
         {
             using var f = new Fake(dispatch: true, store: store) { Screen = (idle, empty) };
@@ -50,7 +50,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         });
 
     [Fact]
-    public Task A_queued_item_behind_a_parked_lane_names_lane_parked_since_the_park() =>
+    public Task TypedDelivery_A_queued_item_behind_a_parked_lane_names_lane_parked_since_the_park() =>
         !OperatingSystem.IsWindows() ? Task.CompletedTask : InQueueFolder("queued-parked", async store =>
         {
             using var f = new Fake(dispatch: true, store: store) { DispatchResult = new(AnswerOutcome.Unconfirmed, "typed unknown") };
@@ -68,7 +68,7 @@ public sealed partial class DeliveryLaneSchedulerTests
 
     // R7: a draft holding the lane two minutes reads held, for the waiting send and a new one, not "accepted"; an empty box clears it.
     [Fact]
-    public Task A_lane_held_two_minutes_by_a_draft_reads_held_input_box_not_empty_to_its_senders() =>
+    public Task TypedDelivery_A_lane_held_two_minutes_by_a_draft_reads_held_input_box_not_empty_to_its_senders() =>
         !OperatingSystem.IsWindows() ? Task.CompletedTask : InQueueFolder("queued-held", async store =>
         {
             using var f = new Fake(dispatch: true, store: store) { Screen = (true, false) };
@@ -87,7 +87,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         });
 
     [Fact]
-    public void An_overdue_memory_only_item_with_no_observed_cause_carries_no_deferral()
+    public void TypedDelivery_An_overdue_memory_only_item_with_no_observed_cause_carries_no_deferral()
     {
         using var f = new Fake(dispatch: true);
         var id = Guid.NewGuid();

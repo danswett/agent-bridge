@@ -12,7 +12,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData("lingering")]
     [InlineData("never")]
     [InlineData("other")]
-    public async Task A_typed_send_the_agent_submits_later_is_upgraded_to_delivered_and_one_never_submitted_stays_unconfirmed(string when)
+    public async Task TypedDelivery_A_typed_send_the_agent_submits_later_is_upgraded_to_delivered_and_one_never_submitted_stays_unconfirmed(string when)
     {
         bool? taken = null;
         using var f = new Fake(dispatch: true)
@@ -56,7 +56,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task A_typed_send_recorded_while_still_parked_is_delivered_without_waiting_for_an_empty_box_unless_first_read_never(bool never)
+    public async Task TypedDelivery_A_typed_send_recorded_while_still_parked_is_delivered_without_waiting_for_an_empty_box_unless_first_read_never(bool never)
     {
         bool? taken = null;
         using var f = new Fake(dispatch: true) { DispatchResult = new(AnswerOutcome.Unconfirmed, "unrecorded") { Recorded = () => taken } };

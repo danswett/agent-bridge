@@ -14,7 +14,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task A_snapshot_aged_before_the_typing_turn_is_read_again_rather_than_read_as_stale(bool refresh)
+    public async Task TypedDelivery_A_snapshot_aged_before_the_typing_turn_is_read_again_rather_than_read_as_stale(bool refresh)
     {
         using var fixture = new Fixture();
         const string id = "99999999-9999-4999-8999-999999999999";

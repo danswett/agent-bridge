@@ -7,7 +7,7 @@ public sealed partial class DeliveryLaneSchedulerTests
 {
     // #7798: a reserved send whose handoff proves no key went is offered again under a fresh id, never left a dead unconfirmed.
     [Fact]
-    public async Task A_reserved_send_that_typed_nothing_is_offered_again_and_delivered()
+    public async Task TypedDelivery_A_reserved_send_that_typed_nothing_is_offered_again_and_delivered()
     {
         using var f = new Fake(dispatch: true)
         { DispatchResult = new(AnswerOutcome.Refused, "the screen changed before typing") { KeyDisposition = ReplyKeyDisposition.NoKeysSent } };
@@ -31,7 +31,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_send_that_keeps_typing_nothing_is_offered_again_at_most_three_times()
+    public async Task TypedDelivery_A_send_that_keeps_typing_nothing_is_offered_again_at_most_three_times()
     {
         using var f = new Fake(dispatch: true)
         { DispatchResult = new(AnswerOutcome.Unconfirmed, "refused before keys") { KeyDisposition = ReplyKeyDisposition.NoKeysSent } };
@@ -51,7 +51,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // #7939: a full count map once cleared itself, so with more senders typing nothing than it holds, each count started again and
     // the sends were offered again forever. A full map of live counts now offers nothing more: that send ends unconfirmed.
     [Fact]
-    public async Task A_full_count_map_never_resets_a_live_count_and_offers_no_send_again_uncounted()
+    public async Task TypedDelivery_A_full_count_map_never_resets_a_live_count_and_offers_no_send_again_uncounted()
     {
         using var f = new Fake(dispatch: true)
         { DispatchResult = new(AnswerOutcome.Unconfirmed, "refused before keys") { KeyDisposition = ReplyKeyDisposition.NoKeysSent } };

@@ -13,7 +13,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData("kept")]
     [InlineData("unwritable")]
     [InlineData("odd-transcript")]
-    public async Task A_Copilot_box_the_host_cannot_check_keeps_a_sample_and_the_typed_delivery_is_unchanged(string sample)
+    public async Task TypedDelivery_A_Copilot_box_the_host_cannot_check_keeps_a_sample_and_the_typed_delivery_is_unchanged(string sample)
     {
         using var fixture = new Fixture();
         const string id = "99999999-9999-4999-8999-999999999999";
@@ -75,7 +75,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData("one whole message")]
     [InlineData("Ask anything you like")]
-    public async Task An_idle_Copilot_box_drawing_its_hint_reads_empty_keeps_a_sample_and_takes_the_reply(string text)
+    public async Task TypedDelivery_An_idle_Copilot_box_drawing_its_hint_reads_empty_keeps_a_sample_and_takes_the_reply(string text)
     {
         using var fixture = new Fixture();
         const string id = "99999999-9999-4999-8999-999999999998";

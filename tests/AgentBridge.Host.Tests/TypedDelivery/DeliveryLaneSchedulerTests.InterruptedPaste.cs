@@ -24,7 +24,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData("background"), InlineData("busy"), InlineData("turn"), InlineData("typed"), InlineData("idle"), InlineData("narrow"), InlineData("refused")]
     [InlineData("wrapped"), InlineData("incident"), InlineData("authority"), InlineData("question"), InlineData("uncertain"), InlineData("sent"), InlineData("spaced")]
     [InlineData("capped"), InlineData("unreadable"), InlineData("lapsed"), InlineData("lapsed-foreign")]
-    public async Task An_interrupted_paste_is_removed_or_completed_and_a_persons_words_are_never_touched(string mode)
+    public async Task TypedDelivery_An_interrupted_paste_is_removed_or_completed_and_a_persons_words_are_never_touched(string mode)
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999999";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
@@ -127,7 +127,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // again. The empty read under a turn no longer spends the proof, so once the turn ends and ours is drawn again, it is taken
     // back out and the lane is freed, rather than left as composerNotEmpty for good. Nothing is typed or submitted.
     [Fact]
-    public async Task A_box_read_empty_under_a_turn_keeps_ours_owned_so_ours_drawn_again_is_taken_back_out()
+    public async Task TypedDelivery_A_box_read_empty_under_a_turn_keeps_ours_owned_so_ours_drawn_again_is_taken_back_out()
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999996";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
@@ -176,7 +176,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // seen yet keeps its record for a later look. "raced": the process changes between the look's checks and the clear's keys, and the
     // recovery's own target fence stops the clear with nothing typed.
     [Theory, InlineData("same"), InlineData("other"), InlineData("changed"), InlineData("raced"), InlineData("unseen")]
-    public async Task After_a_host_restart_the_kept_proof_takes_the_hosts_words_back_out_of_the_same_process_only(string mode)
+    public async Task TypedDelivery_After_a_host_restart_the_kept_proof_takes_the_hosts_words_back_out_of_the_same_process_only(string mode)
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999995";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));

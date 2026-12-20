@@ -15,7 +15,7 @@ public sealed partial class DeliveryLaneSchedulerTests : IDisposable
     [Theory]
     [InlineData(false, "signed"), InlineData(true, "signed")]
     [InlineData(false, "legacy"), InlineData(true, "legacy"), InlineData(true, "unsigned-terminal")]
-    public async Task Restart_reconciles_possible_sends_before_recovering_marked_work_or_collecting_orphans(bool deliveredBodyPresent, string history)
+    public async Task TypedDelivery_Restart_reconciles_possible_sends_before_recovering_marked_work_or_collecting_orphans(bool deliveredBodyPresent, string history)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var store = new DeliveryQueueStore(folder);
@@ -70,7 +70,7 @@ public sealed partial class DeliveryLaneSchedulerTests : IDisposable
     [InlineData("parked", true)]
     [InlineData("watched", false)]
     [InlineData("watched", true)]
-    public async Task A_payload_is_collected_only_after_its_terminal_write_succeeds(string path, bool fail)
+    public async Task TypedDelivery_A_payload_is_collected_only_after_its_terminal_write_succeeds(string path, bool fail)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var store = new DeliveryQueueStore(folder);
@@ -106,7 +106,7 @@ public sealed partial class DeliveryLaneSchedulerTests : IDisposable
     }
 
     [Fact]
-    public async Task A_failed_orphan_delete_never_collects_the_same_UUID_readmitted_while_busy()
+    public async Task TypedDelivery_A_failed_orphan_delete_never_collects_the_same_UUID_readmitted_while_busy()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var store = new DeliveryQueueStore(folder);
@@ -151,7 +151,7 @@ public sealed partial class DeliveryLaneSchedulerTests : IDisposable
     [InlineData("sender")]
     [InlineData("mac")]
     [InlineData("priority-uuid")]
-    public async Task Restart_keeps_unmatched_payloads_when_pending_history_cannot_be_authenticated(string damage)
+    public async Task TypedDelivery_Restart_keeps_unmatched_payloads_when_pending_history_cannot_be_authenticated(string damage)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var store = new DeliveryQueueStore(folder);
@@ -185,7 +185,7 @@ public sealed partial class DeliveryLaneSchedulerTests : IDisposable
     }
 
     [Fact]
-    public void Overwritten_or_suppressed_damaged_UUID_history_never_makes_the_original_body_an_orphan()
+    public void TypedDelivery_Overwritten_or_suppressed_damaged_UUID_history_never_makes_the_original_body_an_orphan()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var store = new DeliveryQueueStore(folder);
@@ -217,7 +217,7 @@ public sealed partial class DeliveryLaneSchedulerTests : IDisposable
     [InlineData("handoff", true, true)]
     [InlineData("legacy-handoff", true, false)]
     [InlineData("forged-dropped", true, false)]
-    public async Task Restart_collects_a_body_the_journal_is_done_with_but_keeps_legacy_replay_evidence(string history, bool aged, bool collected)
+    public async Task TypedDelivery_Restart_collects_a_body_the_journal_is_done_with_but_keeps_legacy_replay_evidence(string history, bool aged, bool collected)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var store = new DeliveryQueueStore(folder);

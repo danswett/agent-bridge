@@ -31,7 +31,7 @@ public sealed partial class DeliveryLaneSchedulerTests
 {
     [Theory]
     [InlineData(null), InlineData(true), InlineData(false)]
-    public Task Typed_recovery_can_be_disabled_without_changing_the_default_durable_acceptance(bool? recover) =>
+    public Task TypedDelivery_Typed_recovery_can_be_disabled_without_changing_the_default_durable_acceptance(bool? recover) =>
         !OperatingSystem.IsWindows() ? Task.CompletedTask : InQueueFolder("person-typed-recovery", store =>
         {
             using var f = new Fake(dispatch: true, store: store);

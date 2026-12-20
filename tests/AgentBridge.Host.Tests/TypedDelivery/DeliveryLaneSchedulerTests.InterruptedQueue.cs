@@ -15,7 +15,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData(true, "attached")]
     [InlineData(true, "unknown")]
     [InlineData(true, "hash")]
-    public async Task An_interrupted_handoff_clears_only_its_proven_text_without_submitting_a_prefix_or_blocking_the_next_person_reply(bool queue, string mode)
+    public async Task TypedDelivery_An_interrupted_handoff_clears_only_its_proven_text_without_submitting_a_prefix_or_blocking_the_next_person_reply(bool queue, string mode)
     {
         using var fixture = new Fixture(); const string id = "77777777-7777-4777-8777-777777777777";
         var events = fixture.CopilotSession(id, 100);

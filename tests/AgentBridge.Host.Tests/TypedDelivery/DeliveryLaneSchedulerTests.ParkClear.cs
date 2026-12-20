@@ -10,7 +10,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // target's turn runs the queue waits for idle as any queue does, but the lane is no longer parked, so it must not go on
     // reporting lane-parked/foreign-draft over an empty box; once the turn ends the queued typed item delivers.
     [Fact]
-    public async Task Foreign_draft_park_freed_by_an_empty_box_mid_turn_stops_reporting_a_foreign_draft_and_delivers_when_idle()
+    public async Task TypedDelivery_Foreign_draft_park_freed_by_an_empty_box_mid_turn_stops_reporting_a_foreign_draft_and_delivers_when_idle()
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999999";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));

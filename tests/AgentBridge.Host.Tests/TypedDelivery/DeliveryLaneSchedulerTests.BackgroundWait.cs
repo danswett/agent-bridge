@@ -10,7 +10,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData("Waiting for background agents", 1, 0)]
     [InlineData("Waiting for background commands", 0, 1)]
-    public void An_idle_Copilot_background_wait_is_not_ready_for_default_typed_delivery(string label, int agents, int shells)
+    public void TypedDelivery_An_idle_Copilot_background_wait_is_not_ready_for_default_typed_delivery(string label, int agents, int shells)
     {
         var session = new Session
         {
@@ -30,7 +30,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData(null)]
     [InlineData("Waiting for background agents")]
     [InlineData("Waiting for background commands")]
-    public async Task An_idle_lane_types_once_unless_background_work_resumes_before_the_keys(string? wait)
+    public async Task TypedDelivery_An_idle_lane_types_once_unless_background_work_resumes_before_the_keys(string? wait)
     {
         using var fixture = new Fixture();
         const string id = "99999999-9999-4999-8999-999999999999";

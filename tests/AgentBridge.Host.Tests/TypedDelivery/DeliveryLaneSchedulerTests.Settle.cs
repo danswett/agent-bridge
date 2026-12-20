@@ -34,7 +34,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_whole_paste_whose_read_back_gave_up_gets_its_recovery_Enter_only_once_the_same_whole_box_shows_a_second_later()
+    public async Task TypedDelivery_A_whole_paste_whose_read_back_gave_up_gets_its_recovery_Enter_only_once_the_same_whole_box_shows_a_second_later()
     {
         const string id = "99999999-9999-4999-8999-999999999990";
         var (console, scheduler, logs, fixture, screens, _) = WholePasteWithheld(id, TimeSpan.FromHours(1));
@@ -52,7 +52,7 @@ public sealed partial class DeliveryLaneSchedulerTests
 
     // A frame still drawing between two whole looks starts the settle window over: the whole words must hold again from there.
     [Fact]
-    public async Task A_redraw_between_whole_looks_starts_the_settle_window_over()
+    public async Task TypedDelivery_A_redraw_between_whole_looks_starts_the_settle_window_over()
     {
         const string id = "99999999-9999-4999-8999-999999999992";
         var (console, scheduler, logs, fixture, screens, _) = WholePasteWithheld(id, TimeSpan.Zero);
@@ -77,7 +77,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task An_absorbed_recovery_Enter_keeps_ours_for_one_fenced_clear_at_idle_never_a_second_Enter(bool ownerUrgent)
+    public async Task TypedDelivery_An_absorbed_recovery_Enter_keeps_ours_for_one_fenced_clear_at_idle_never_a_second_Enter(bool ownerUrgent)
     {
         const string id = "99999999-9999-4999-8999-999999999991";
         var (console, scheduler, logs, fixture, screens, _) = WholePasteWithheld(id, TimeSpan.Zero, ownerUrgent
@@ -101,7 +101,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // #7261 reads (P1): an owner's recovery Enter let go under a turn and absorbed keeps ours too, but takes it back out only once no turn
     // runs: a steer Copilot took is recorded only at its next model round, so not even an owner waiting for the box clears it under the turn.
     [Fact]
-    public async Task An_owner_recovery_Enter_absorbed_under_a_turn_is_taken_back_out_only_once_no_turn_runs()
+    public async Task TypedDelivery_An_owner_recovery_Enter_absorbed_under_a_turn_is_taken_back_out_only_once_no_turn_runs()
     {
         const string id = "99999999-9999-4999-8999-999999999994";
         var (console, scheduler, logs, fixture, screens, turn) = WholePasteWithheld(id, TimeSpan.Zero, r => r with
@@ -129,7 +129,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task An_absorbed_owner_steer_cleared_at_a_background_footer_keeps_its_idle_checks(bool turnStarts)
+    public async Task TypedDelivery_An_absorbed_owner_steer_cleared_at_a_background_footer_keeps_its_idle_checks(bool turnStarts)
     {
         const string id = "99999999-9999-4999-8999-999999999995";
         var (console, scheduler, logs, fixture, screens, turn) = WholePasteWithheld(id, TimeSpan.Zero, r => r with
@@ -155,7 +155,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // #7261 reads (P1): without a lane, Lite makes the one recovery's two looks itself, so a whole paste whose Enter was withheld is
     // still entered once, after it settles, instead of staying in the box.
     [Fact]
-    public async Task Without_a_lane_a_whole_paste_whose_Enter_was_withheld_is_entered_once_after_it_settles()
+    public async Task TypedDelivery_Without_a_lane_a_whole_paste_whose_Enter_was_withheld_is_entered_once_after_it_settles()
     {
         using var fixture = new Fixture();
         const string id = "99999999-9999-4999-8999-999999999993";

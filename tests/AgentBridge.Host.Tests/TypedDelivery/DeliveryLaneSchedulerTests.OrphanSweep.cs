@@ -10,7 +10,7 @@ public sealed partial class DeliveryLaneSchedulerTests
 
     [Theory]
     [InlineData("count"), InlineData("bytes")]
-    public void Restore_keeps_never_routed_bodies_under_the_cap_and_drops_the_oldest_first(string cap)
+    public void TypedDelivery_Restore_keeps_never_routed_bodies_under_the_cap_and_drops_the_oldest_first(string cap)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var store = new DeliveryQueueStore(folder);
@@ -26,7 +26,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public void A_running_host_collects_a_kept_body_after_7_days_but_never_one_held_or_offered_again()
+    public void TypedDelivery_A_running_host_collects_a_kept_body_after_7_days_but_never_one_held_or_offered_again()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var store = new DeliveryQueueStore(folder);

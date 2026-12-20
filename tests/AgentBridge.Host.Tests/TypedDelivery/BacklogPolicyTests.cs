@@ -9,7 +9,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     static readonly DeliverySender Quality = new("m/quality", "Quality"), Sre = new("m/sre", "SRE");
 
     [Fact]
-    public async Task A_queued_fyi_notice_expires_at_its_ttl_even_while_the_target_is_busy_and_owner_and_system_words_never_do()
+    public async Task TypedDelivery_A_queued_fyi_notice_expires_at_its_ttl_even_while_the_target_is_busy_and_owner_and_system_words_never_do()
     {
         using var f = new Fake(dispatch: true);
         var id = Guid.NewGuid();
@@ -30,7 +30,7 @@ public sealed partial class DeliveryLaneSchedulerTests
 
     // #6415: reliable accepted work never silently expires; only an explicit fyi notice does.
     [Fact]
-    public async Task A_queued_normal_agent_item_never_expires_however_long_the_target_stays_busy()
+    public async Task TypedDelivery_A_queued_normal_agent_item_never_expires_however_long_the_target_stays_busy()
     {
         using var f = new Fake(dispatch: true);
         var normal = Guid.NewGuid();
@@ -51,7 +51,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_190_item_backlog_types_the_live_items_with_one_expired_count_per_sender_never_190_turns()
+    public async Task TypedDelivery_A_190_item_backlog_types_the_live_items_with_one_expired_count_per_sender_never_190_turns()
     {
         using var f = new Fake(dispatch: true, batch: true)
         { DispatchResult = new(AnswerOutcome.Unconfirmed, "refused before keys") { KeyDisposition = ReplyKeyDisposition.NoKeysSent } };
@@ -80,7 +80,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_parked_lane_still_expires_its_queued_fyi_notices_and_keeps_its_reliable_items()
+    public async Task TypedDelivery_A_parked_lane_still_expires_its_queued_fyi_notices_and_keeps_its_reliable_items()
     {
         using var f = new Fake(dispatch: true) { DispatchResult = new(AnswerOutcome.Unconfirmed, "typed unknown") };
         f.Scheduler.Offer(Guid.NewGuid(), "target", Quality, "typed", () => true);
@@ -98,7 +98,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_newer_offer_on_the_same_sender_and_topic_replaces_the_unsent_one_in_its_queue_place()
+    public async Task TypedDelivery_A_newer_offer_on_the_same_sender_and_topic_replaces_the_unsent_one_in_its_queue_place()
     {
         using var f = new Fake(dispatch: true, batch: true);
         Guid[] ids = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
@@ -116,7 +116,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task Offers_during_a_dispatch_still_supersede_queued_items_but_never_the_in_flight_one()
+    public async Task TypedDelivery_Offers_during_a_dispatch_still_supersede_queued_items_but_never_the_in_flight_one()
     {
         using var f = new Fake(dispatch: true, batch: true);
         Guid[] ids = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
@@ -136,7 +136,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_summary_too_long_for_every_sender_keeps_whole_parts_and_owes_the_rest_to_the_next_handoff()
+    public async Task TypedDelivery_A_summary_too_long_for_every_sender_keeps_whole_parts_and_owes_the_rest_to_the_next_handoff()
     {
         using var f = new Fake(dispatch: true, batch: true);
         var senders = "ABCD".Select(c => new DeliverySender("m/" + c, new string(c, 24))).ToArray();
@@ -156,7 +156,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task A_member_trimmed_from_the_batch_is_still_replaced_by_a_newer_offer_on_its_topic(bool third)
+    public async Task TypedDelivery_A_member_trimmed_from_the_batch_is_still_replaced_by_a_newer_offer_on_its_topic(bool third)
     {
         using var f = new Fake(dispatch: true, batch: true) { ComposerFit = t => !t.Contains("ci v1", StringComparison.Ordinal) };
         Guid[] ids = [Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid()];
@@ -174,7 +174,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task Senders_sharing_a_label_keep_their_own_counts()
+    public async Task TypedDelivery_Senders_sharing_a_label_keep_their_own_counts()
     {
         using var f = new Fake(dispatch: true, batch: true);
         DeliverySender[] senders = [new("m/x", "build"), new("m/y", "build")];
@@ -189,7 +189,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     }
 
     [Fact]
-    public async Task A_claude_lane_never_refuses_its_head_as_too_large_from_the_advisory_fit()
+    public async Task TypedDelivery_A_claude_lane_never_refuses_its_head_as_too_large_from_the_advisory_fit()
     {
         using var f = new Fake(dispatch: true) { Adapter = AgentKind.Claude, ComposerFit = _ => false };
         var id = Guid.NewGuid();

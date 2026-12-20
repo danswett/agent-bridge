@@ -12,7 +12,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     [InlineData("authority-before-paste"), InlineData("question-before-paste")]
     [InlineData("unchanged"), InlineData("soft-wrap"), InlineData("column-wrap")]
     [InlineData("plain-unchanged"), InlineData("plain-soft-wrap"), InlineData("plain-hard-break"), InlineData("plain-leading-space")]
-    public async Task A_Copilot_handoff_checks_whole_text_and_attach_time_authority_without_retyping(string variant)
+    public async Task TypedDelivery_A_Copilot_handoff_checks_whole_text_and_attach_time_authority_without_retyping(string variant)
     {
         using var fixture = new Fixture();
         const string id = "77777777-7777-4777-8777-777777777777";
@@ -90,7 +90,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // looks is not drawing: exactly that prefix is taken back out, no Enter, and the words are never typed again.
     [Theory]
     [InlineData(false), InlineData(true)]
-    public async Task A_whole_write_the_composer_cut_short_is_removed_not_left_or_retyped(bool wrapped)
+    public async Task TypedDelivery_A_whole_write_the_composer_cut_short_is_removed_not_left_or_retyped(bool wrapped)
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999998";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
@@ -133,7 +133,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // still ours: one recovery Enter, never a foreign draft.
     [Theory]
     [InlineData("busy"), InlineData("fence")]
-    public async Task A_cut_start_whose_clear_did_not_happen_keeps_the_whole_words_owned(string mode)
+    public async Task TypedDelivery_A_cut_start_whose_clear_did_not_happen_keeps_the_whole_words_owned(string mode)
     {
         using var fixture = new Fixture(); const string id = "99999999-9999-4999-8999-999999999997";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
@@ -173,7 +173,7 @@ public sealed partial class DeliveryLaneSchedulerTests
     // #6436 review r4854293571: an unrecorded whole handoff owns only its whole words, so a start held over two looks is never
     // cut down to; when the whole words show again, its one recovery Enter still goes.
     [Fact]
-    public async Task An_unrecorded_whole_handoff_shown_cut_then_whole_gets_its_one_recovery_Enter()
+    public async Task TypedDelivery_An_unrecorded_whole_handoff_shown_cut_then_whole_gets_its_one_recovery_Enter()
     {
         using var fixture = new Fixture(); const string id = "88888888-8888-4888-8888-888888888887";
         var events = fixture.CopilotSession(id, 100); Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("done", 3), Copilot.TurnEnd(4));
