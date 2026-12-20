@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Host.Core;
+using AgentBridge.Host.Core.Processes;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Inbox.Keeper;
 using AgentBridge.Inbox.Launch;
@@ -198,14 +199,42 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     // The registered process runs under this launch's keeper: the keeper this host started, or, after a restart, the one its launch row
     // holds. Start times are compared within a second (discovery and the process table read them separately); anything unread is no.
-    public bool Owns(Guid key, SessionProcess process)
-    {
-        if ((keepers.GetValueOrDefault(key) ?? Stored(key)) is not { } keeper || process.StartedAt is not { } at) { return false; }
-        static bool Near(DateTimeOffset a, DateTimeOffset b) => (a - b).Duration() <= TimeSpan.FromSeconds(1);
-        var chain = ancestry(process.Id).Processes;
-        return chain is [var self, ..] && self.Id == process.Id && self.StartedAt is { } own && Near(own, at)
+    public bool Owns(Guid key, SessionProcess process) =>
+        (keepers.GetValueOrDefault(key) ?? Stored(key)) is { } keeper && process.StartedAt is { } at && Under(ancestry(process.Id).Processes, process.Id, at, keeper);
+
+    static bool Near(DateTimeOffset a, DateTimeOffset b) => (a - b).Duration() <= TimeSpan.FromSeconds(1);
+
+    static bool Under(IReadOnlyList<PeerProcess> chain, int pid, DateTimeOffset at, KeeperProcess keeper) =>
+        chain is [var self, ..] && self.Id == pid && self.StartedAt is { } own && Near(own, at)
             && chain.Skip(1).Any(p => p.Id == keeper.Pid && p.StartedAt is { } started && Near(started, keeper.StartedAt));
+
+    // #8665: each `copilot --acp` runtime discovery lists that runs under a registered keeper (as Owns reads it), with the session that keeper
+    // named. A resumed keeper's runtime takes no lock and names no session, so without this its session left the registry and the runtime
+    // was logged unaccounted. A store that cannot be read names none (said once until it reads again).
+    public IReadOnlyDictionary<int, string> SessionsOf(IReadOnlyList<AgentProcess> runtimes)
+    {
+        var found = new Dictionary<int, string>();
+        try
+        {
+            if (Existing()?.NamedKeepers() is not { Count: > 0 } named) { sessionsUnread = false; return found; }
+            var kept = named.Select(n => (Keeper: Process(n.Keeper), n.Session)).Where(n => n.Keeper is not null).ToList();
+            foreach (var runtime in runtimes)
+            {
+                if (runtime.StartedAt is not { } at) { continue; }
+                var chain = ancestry(runtime.Id).Processes;
+                if (kept.FirstOrDefault(n => Under(chain, runtime.Id, at, n.Keeper!)) is { Session: { } session }) { found[runtime.Id] = session; }
+            }
+            sessionsUnread = false;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            if (!sessionsUnread) { log($"headless: the keepers' sessions could not be read for discovery ({e.GetType().Name})"); }
+            sessionsUnread = true;
+        }
+        return found;
     }
+
+    volatile bool sessionsUnread;
 
     public bool KeeperAlive(Guid key) => alive is not null && Stored(key) is { } keeper && alive(keeper);
 

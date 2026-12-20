@@ -778,6 +778,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // A Codex's registration that names no process is told to be a launch's by what the launch knows (#3644).
     source.PendingCodexLaunches = launcher.PendingCodexLaunches;
     source.PendingCopilotLaunches = launcher.PendingCopilotLaunches;
+    // #8665: a headless keeper's `copilot --acp` runtime is its named session's process (a resume takes no lock to find it by).
+    source.HeadlessSessions = headless.SessionsOf;
     // Who launched each session, from the authenticated launch principal, for the session watch (#4262); kept 7 days past the last live look.
     var launchOwners = new LaunchOwnerLog(identity.Folder, identity.Key, Log);
     launchOwners.Prune(id => source.Get(id) is not null, DateTimeOffset.UtcNow);
