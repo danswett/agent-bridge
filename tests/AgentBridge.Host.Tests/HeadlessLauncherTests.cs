@@ -681,6 +681,28 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal([left.Key], headless.Suspended().Select(s => s.Key));
     }
 
+    // #8974 (2): an earlier update's recovery does not resume a later update's sessions while their keepers still run: neither those the
+    // update suspended and asked to end, nor a held one whose link ended. Each is resumed once its keeper has exited.
+    [Fact]
+    public async Task Recovery_leaves_an_updates_sessions_until_their_keepers_have_exited()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var running = true;
+        var headless = Open(alive: _ => Volatile.Read(ref running));
+        var (lost, moved) = (await Named(headless), await Named(headless));
+        using (await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10))) { lost.Channel.Closing.SetResult(); }
+        Assert.True(Store()!.Launch(lost.Key)!.Suspended);
+        Assert.Empty(headless.Suspended());
+
+        var suspension = (await headless.SuspendForUpdateAsync(await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10))))!;
+        Assert.True(suspension.Complete);
+        Assert.Equal(["keeper.end"], moved.Channel.Sent);
+        Assert.Empty(headless.Suspended());
+
+        Volatile.Write(ref running, false);
+        Assert.Equal(new[] { lost.Key, moved.Key }.Order(), headless.Suspended().Select(s => s.Key).Order());
+    }
+
     async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless)
     {
         var (key, _, launching) = await Begin(headless);
