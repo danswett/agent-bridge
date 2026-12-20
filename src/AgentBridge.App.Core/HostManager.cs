@@ -295,8 +295,9 @@ public sealed partial class HostManager
     // the logon tasks and the Run entry already go through resolve legacy current again, which a legacy install replaces.
     // The bootstrap ledger and the aliases stay for a later activation: a native install is no longer refused for the
     // ledger alone (SlotLayout.RefusesNativeApply). Last, each profile's running host is restarted through the root alias
-    // onto current. Returns how many were restarted and, for each that was not, why: those move at their next restart.
-    public async Task<(int Restarted, IReadOnlyList<string> NotRestarted)> DeactivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
+    // onto current. Returns how many were restarted and, for each that was not, why: those move at their next restart. OwnStayed: this
+    // profile's own running host was not restarted, so it still runs from its slot (#8945 e).
+    public async Task<(int Restarted, IReadOnlyList<string> NotRestarted, bool OwnStayed)> DeactivateSlotsAsync(Func<string?>? guard = null, CancellationToken ct = default)
     {
         SwitchSlots(false, guard, root =>
         {
@@ -306,6 +307,7 @@ public sealed partial class HostManager
         Log("slots turned off: the stable entry runs legacy current again");
         var restarted = 0;
         var notRestarted = new List<string>();
+        var ownStayed = false;
         foreach (var owner in ProfileManagers())
         {
             try
@@ -318,10 +320,11 @@ public sealed partial class HostManager
             catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException))
             {
                 notRestarted.Add($"{owner.layout.Profile}: {e.Message}");
+                ownStayed |= owner == this;
                 Log($"slots turned off: the {owner.layout.Profile} host was not restarted onto current ({e.Message})");
             }
         }
-        return (restarted, notRestarted);
+        return (restarted, notRestarted, ownStayed);
     }
 
     // The person-facing switch turning slot installs on (C6): the same person-only guard, install lock and update-record

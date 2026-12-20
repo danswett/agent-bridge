@@ -2375,8 +2375,10 @@ public sealed class AutoUpdater
                 JournalWrites.Wait(JournalFlushAtMost);
                 updater.ApplyAndRestart(to, HandedOver(prefs, save), mode);
             }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes, keepsHostRunning: keep,
-                // A person's press (here or an Update now) lets headless turns finish rather than refusing at once (#8864).
-                turnWait: local || asked ? HostStopRequest.PersonTurnWait : null);
+                // A person's press lets headless turns finish rather than refusing at once (#8864); not once the host has
+                // committed an Update now's departure, which closed delivery, so no turn needing one could finish and the
+                // wait would only outlast the departure watchdog (#8945 a).
+                turnWait: (local || asked) && departed is null ? HostStopRequest.PersonTurnWait : null);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What

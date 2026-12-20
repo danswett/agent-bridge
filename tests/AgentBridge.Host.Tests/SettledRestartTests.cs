@@ -275,6 +275,31 @@ public sealed class SettledRestartTests
         using (var after = gate.TryEnterDelivery()) { Assert.NotNull(after); }
     }
 
+    // #8945 (b): the update's stop owns the host's stop while it holds turns, before any fence: another stop, update or restart is refused,
+    // while delivery stays open; given back if the hold throws.
+    [Fact]
+    public async Task An_update_owns_the_stop_while_it_holds_turns()
+    {
+        var gate = new DeliveryGate();
+        var stops = new PlannedStops(gate, Bound, _ => { });
+        var restart = stops.RestartToken();
+        var seen = new List<string>();
+        async Task<IDisposable> HoldTurns(CancellationToken _)
+        {
+            seen.Add(await stops.PrepareStopAsync() is null ? "stop refused" : "stopped");
+            seen.Add(await stops.PrepareUpdateStopAsync(null, null) is null ? "update refused" : "updated");
+            seen.Add(stops.TryCommitRestart(restart, () => { }) ? "restarted" : "restart refused");
+            using (var open = gate.TryEnterDelivery()) { seen.Add(open is null ? "fenced" : "delivered"); }
+            return new Released(() => { });
+        }
+        using (var stop = await stops.PrepareUpdateStopAsync(HoldTurns, null)) { Assert.NotNull(stop); }
+        Assert.Equal(["stop refused", "update refused", "restart refused", "delivered"], seen);
+
+        await Assert.ThrowsAsync<TurnsBusyException>(() => stops.PrepareUpdateStopAsync(_ => throw new TurnsBusyException(2, Bound), null));
+        using var after = await stops.PrepareStopAsync();
+        Assert.NotNull(after);
+    }
+
     [Fact]
     public async Task Without_a_usage_monitor_a_restart_hands_over_then_stops_unless_already_stopping()
     {

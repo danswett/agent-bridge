@@ -52,7 +52,7 @@ internal static class SlotsMode
                     output.WriteLine("slots: on. The next update installs beside running hosts and sessions, which move at their next start.");
                     return 0;
                 case ["slots", "off"]:
-                    var (restarted, notRestarted) = await manager.DeactivateSlotsAsync(guard).ConfigureAwait(false);
+                    var (restarted, notRestarted, _) = await manager.DeactivateSlotsAsync(guard).ConfigureAwait(false);
                     output.WriteLine($"slots: off. Updates replace the installed app again; {restarted} host(s) restarted onto current.");
                     // #8860: an older host in current\ admits only current\AgentBridge.exe; an app still in a slot is refused.
                     output.WriteLine($"If {Product.Name} is open, quit {Product.Name} and start it from the Start menu before you update, so it runs from current.");

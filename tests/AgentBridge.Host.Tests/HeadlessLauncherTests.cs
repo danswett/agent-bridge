@@ -662,6 +662,25 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.True(Store()!.Launch(kept.Key)!.Suspended);
     }
 
+    // #8945 (c): recovery from an earlier update resumes what that update left suspended, never a later update's live holds (a second keeper
+    // beside the held one, and the hold's nonce turned over under it).
+    [Fact]
+    public async Task Recovery_resumes_an_earlier_updates_sessions_but_not_a_later_updates_live_holds()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (left, later) = (await Named(headless), await Named(headless));
+        using (await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10))) { left.Channel.Closing.SetResult(); }
+        Assert.Equal((true, true), (Store()!.Launch(left.Key)!.Suspended, Store()!.Launch(later.Key)!.Registered));
+        using (await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10)))
+        {
+            Assert.True(Store()!.Launch(later.Key)!.Suspended);
+            Assert.Equal([left.Key], headless.Suspended().Select(s => s.Key));
+        }
+        Assert.True(Store()!.Launch(later.Key)!.Registered);
+        Assert.Equal([left.Key], headless.Suspended().Select(s => s.Key));
+    }
+
     async Task<(Guid Key, string Session, KeeperChannelsTests.Chan Channel)> Named(HeadlessLauncher headless)
     {
         var (key, _, launching) = await Begin(headless);
