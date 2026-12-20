@@ -503,6 +503,16 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   unescaped. Its budget charges 12 bytes for the canonical key/colon/comma
   plus the raw value's UTF-8 bytes, including value whitespace; surrounding
   formatting whitespace is excluded, but still counts against the raw record cap.
+  Record-level `machineMetadata` uses the same envelope with 1..4 observations and
+  the `identity`, `load`, `connectivity` and `counts` groups: `identity` is a person
+  claim `{role,hostVersion}` (`general`/`agents`/`coordinators`/`ci-only`/`control-plane`,
+  1..64 of `[A-Za-z0-9_.+-]`); the rest are host observations: `load`
+  `{cpuPercent 0..100,cores 1..65535,availableMemoryMiB,totalMemoryMiB}` with available
+  no more than total, `connectivity` `{hostOnline,relayOnline,lastSeen}` with lastSeen no
+  later than the observation, and `counts` `{working,waiting,idle,ending,complete}`. The
+  unescaped key is charged 19 bytes against a 512-byte budget. Machine metadata never
+  overrides relay presence or decides placement. It lands dark too: until the activation
+  slice advertises `rosterMetadataMachineV1`, a record carrying it is refused.
   Existing displayRole/sessionRole stay independent; negotiated readers follow
   the extension's legacy/metadata role conflict rule. No metadata establishes
   routing, holder, grant or action authority.

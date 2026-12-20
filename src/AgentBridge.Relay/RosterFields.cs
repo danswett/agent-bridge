@@ -44,7 +44,7 @@ public static class RosterFields
     // a half-open socket is the case this covers.
     public static readonly TimeSpan HeartbeatWindow = TimeSpan.FromSeconds(60);
 
-    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health", "page", "pages", "view", "groups", "manifest", "shards"];
+    static readonly HashSet<string> RecordMembers = ["v", "machine", "epoch", "seq", "at", "truncated", "total", "sessions", "sig", "launch", "health", "page", "pages", "view", "groups", "manifest", "shards", RosterMachineMetadata.Member];
     // Every session member is a field catalog entry (RosterFieldCatalog); a new field is one entry there.
     internal static readonly HashSet<string> SessionMembers = [.. RosterFieldCatalog.Fields.Select(f => f.Name)];
 
@@ -59,6 +59,8 @@ public static class RosterFields
         foreach (var p in record.EnumerateObject())
         {
             if (!RecordMembers.Contains(p.Name) || !seen.Add(p.Name)) { return "bad-record"; }
+            // The machine metadata budget reserves the canonical key width, not an escaped spelling.
+            if (p.NameEquals(RosterMachineMetadata.Member) && (!RosterMachineMetadata.Advertised || !p.ToString().StartsWith($"\"{RosterMachineMetadata.Member}\"", StringComparison.Ordinal))) { return "bad-record"; }
         }
         var shard = seen.Contains("view");
         if (!seen.IsSupersetOf(["v", "machine", "epoch", "seq", "at", "truncated"])
@@ -72,6 +74,7 @@ public static class RosterFields
         if (!TryTime(record.GetProperty("at"), out at)) { return "bad-record"; }
         if (seen.Contains("launch") && !FleetLaunchOffers.Valid(record.GetProperty("launch"))) { return "bad-record"; }
         if (seen.Contains("health") && MachineHealth.Read(record.GetProperty("health")) is null) { return "bad-record"; }
+        if (seen.Contains(RosterMachineMetadata.Member) && !MachineMetadataOk(record.GetProperty(RosterMachineMetadata.Member))) { return "bad-record"; }
         var truncated = record.GetProperty("truncated");
         if (truncated.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) { return "bad-record"; }
         if (seen.Contains("sig") && (!Is(record.GetProperty("sig"), JsonValueKind.String) || record.GetProperty("sig").GetString() is not { Length: > 0 and <= 256 } sig || !sig.All(IsBase64Url))) { return "bad-record"; }
@@ -89,6 +92,13 @@ public static class RosterFields
             if (!SessionOk(s)) { return "bad-record"; }
         }
         return null;
+    }
+
+    static bool MachineMetadataOk(JsonElement m)
+    {
+        try { RosterMachineMetadata.Read(m); return true; }
+        catch (InvalidDataException) { return false; }
+        catch (InvalidOperationException) { return false; }
     }
 
     static bool SessionOk(JsonElement s)

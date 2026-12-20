@@ -194,8 +194,10 @@ public sealed class RegistryRoleMetadataTests
         string[] projects = ["AgentBridge.Host", "AgentBridge.Host.Core", "AgentBridge.Relay", "AgentBridge.Protocol", "AgentBridge.Roster"];
         var files = projects.SelectMany(p => Directory.EnumerateFiles(Path.Combine(root.FullName, "src", p), "*.cs", SearchOption.AllDirectories))
             .Select(f => (Name: Path.GetFileName(f), Text: File.ReadAllText(f))).ToArray();
-        Assert.Equal(["FleetList.cs", "RosterFieldCatalog.cs", "RosterRoleMetadata.cs"],
+        Assert.Equal(["FleetList.cs", "RosterFieldCatalog.cs", "RosterMachineMetadata.cs", "RosterRoleMetadata.cs"],
             files.Where(f => f.Text.Contains("RosterRoleMetadata", StringComparison.Ordinal)).Select(f => f.Name).Order().ToArray());
+        Assert.Equal(["RosterFields.cs", "RosterMachineMetadata.cs"],
+            files.Where(f => f.Text.Contains("RosterMachineMetadata", StringComparison.Ordinal)).Select(f => f.Name).Order().ToArray());
         Assert.Empty(files.Where(f => System.Text.RegularExpressions.Regex.IsMatch(f.Text, @"(?<!GetEndpoint\(\)\?|Serialization)\.Metadata\b")).Select(f => f.Name));
     }
 

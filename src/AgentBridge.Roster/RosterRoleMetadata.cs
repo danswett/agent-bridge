@@ -26,18 +26,23 @@ public static class RosterRoleMetadata
     public static IReadOnlySet<string> Advertised { get; } = new HashSet<string>(["displayRole"], StringComparer.Ordinal);
 
     // `named`: the row carries a top-level name, which a known name group describes.
-    public static JsonElement Read(JsonElement value, bool named, IReadOnlySet<string>? groups = null)
+    public static JsonElement Read(JsonElement value, bool named, IReadOnlySet<string>? groups = null) =>
+        Envelope(value, "session", 1 + "\"metadata\":".Length, 1024, 7, Sources, (groups ?? Advertised).Contains, (group, payload, o) => Payload(group, payload, named, o));
+
+    // The shared envelope: `o` plus closed groups, each [index, value] using an observation from that group's sources.
+    // `charged` is the key, its colon and the comma before it; `admitted` filters the groups this caller accepts.
+    internal static JsonElement Envelope(JsonElement value, string what, int charged, int budget, int maxObservations,
+        Dictionary<string, string[]> sources, Func<string, bool> admitted, Action<string, JsonElement, JsonElement> payload)
     {
-        groups ??= Advertised;
         var raw = value.GetRawText();
-        if (Encoding.UTF8.GetByteCount(raw) + 12 > 1024) { throw new InvalidDataException("session metadata exceeds its byte budget"); }
+        if (Encoding.UTF8.GetByteCount(raw) + charged > budget) { throw new InvalidDataException($"{what} metadata exceeds its byte budget"); }
         try
         {
             using var doc = StrictJson.Parse(Encoding.UTF8.GetBytes(raw), "metadata");
             var m = StrictJson.Object(doc.RootElement, "metadata");
-            StrictJson.Members(m, ["o", .. Sources.Keys.Where(groups.Contains)], ["o"], "metadata");
+            StrictJson.Members(m, ["o", .. sources.Keys.Where(admitted)], ["o"], "metadata");
             var observations = m.GetProperty("o");
-            if (observations.ValueKind != JsonValueKind.Array || observations.GetArrayLength() is < 1 or > 7)
+            if (observations.ValueKind != JsonValueKind.Array || observations.GetArrayLength() < 1 || observations.GetArrayLength() > maxObservations)
             { throw new InvalidDataException("invalid metadata observations"); }
             var used = new bool[observations.GetArrayLength()];
             foreach (var g in m.EnumerateObject())
@@ -50,22 +55,21 @@ public static class RosterRoleMetadata
                 used[index] = true;
                 var o = observations[index];
                 if (o.ValueKind != JsonValueKind.Array || o.GetArrayLength() != 5
-                    || o[2].ValueKind != JsonValueKind.String || !Sources[g.Name].Contains(o[2].GetString()))
+                    || o[2].ValueKind != JsonValueKind.String || !sources[g.Name].Contains(o[2].GetString()))
                 { throw new InvalidDataException("invalid metadata observation"); }
                 Observation(o);
-                var payload = group[1];
                 if (o[4].GetString() == "unknown")
                 {
-                    if (payload.ValueKind != JsonValueKind.Null) { throw new InvalidDataException("unknown group has a value"); }
+                    if (group[1].ValueKind != JsonValueKind.Null) { throw new InvalidDataException("unknown group has a value"); }
                 }
                 else if (o[4].GetString() == "partial" && g.Name != "usage") { throw new InvalidDataException("only usage may be partial"); }
-                else { Payload(g.Name, payload, named, o); }
+                else { payload(g.Name, StrictJson.Object(group[1], g.Name), o); }
             }
             foreach (var o in observations.EnumerateArray()) { Observation(o); }
             if (used.Contains(false)) { throw new InvalidDataException("unused metadata observation"); }
             return value.Clone();
         }
-        catch (RosterFormatException e) { throw new InvalidDataException("invalid session metadata", e); }
+        catch (RosterFormatException e) { throw new InvalidDataException($"invalid {what} metadata", e); }
     }
 
     static void Observation(JsonElement o)
@@ -78,10 +82,10 @@ public static class RosterRoleMetadata
     }
 
     // An integer 0..2^53-1 in plain digits.
-    static bool IsCount(JsonElement e) => e.ValueKind == JsonValueKind.Number && e.GetRawText().All(c => c is >= '0' and <= '9')
+    internal static bool IsCount(JsonElement e) => e.ValueKind == JsonValueKind.Number && e.GetRawText().All(c => c is >= '0' and <= '9')
         && e.TryGetInt64(out var n) && n <= 9007199254740991;
 
-    static bool IsTime(JsonElement e, out DateTimeOffset at)
+    internal static bool IsTime(JsonElement e, out DateTimeOffset at)
     {
         at = default;
         return e.ValueKind == JsonValueKind.String && e.GetString() is { Length: 20 } s
@@ -91,7 +95,6 @@ public static class RosterRoleMetadata
 
     static void Payload(string group, JsonElement payload, bool named, JsonElement o)
     {
-        StrictJson.Object(payload, group);
         switch (group)
         {
             case "displayRole":
@@ -195,5 +198,5 @@ public static class RosterRoleMetadata
     static bool IsBranch(string s) => s.Length is >= 1 and <= 128 && s.Split('/').All(seg => seg.Length > 0 && seg is not ("." or "..")
         && seg.All(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '.' or '-'));
 
-    static bool IsId(string s) => s.Length is >= 1 and <= 128 && s.All(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '-');
+    internal static bool IsId(string s) => s.Length is >= 1 and <= 128 && s.All(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '-');
 }

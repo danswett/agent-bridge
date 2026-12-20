@@ -48,6 +48,7 @@ public sealed partial class FleetListTests
         ["manifest"] = "R2 shard envelope; no FleetPublisher producer (roster-r2-transport.md)",
         ["shards"] = "R2 shard envelope; no FleetPublisher producer (roster-r2-transport.md)",
         ["health"] = "listed only from a pinned serving host's verified signature (MachineHealthTests)",
+        ["machineMetadata"] = "TODO #6398: no FleetPublisher producer for the R2 machine-metadata groups (#4969)",
     };
 
     static HashSet<string> Admitted(string field) =>
