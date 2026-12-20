@@ -64,7 +64,18 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
 
     // #8527: whether the box shows, character for character, the start of the first `typed` characters of these words (the
     // most the sends so far put there), under the same wrap rules as HoldsExactly; a box whose spacing differs does not.
-    internal bool BeginsExactly(AgentKind agent, string words, int typed) => Consumed(agent, words[..Math.Clamp(typed, 0, words.Length)]) > 0;
+    // #8840: rows are read with their padding trimmed, so a space typed after the words reads as none. For Claude only the
+    // console's cursor proves where the box ends: just past the last row's words, plus at most the spaces the host typed next.
+    internal bool BeginsExactly(AgentKind agent, string words, int typed, ScreenCell? cursor)
+    {
+        var mine = words[..Math.Clamp(typed, 0, words.Length)];
+        if (Consumed(agent, mine) is not (var at and > 0)) { return false; }
+        if (agent != AgentKind.Claude) { return true; }
+        var last = Rows[^2];
+        var drawn = Cells(last.Text[Math.Min(2, last.Text.Length)..]);
+        var spaces = mine.Length - at - mine.AsSpan(at).TrimStart(' ').Length;
+        return drawn >= 0 && cursor is { } c && c.Row == last.Row && c.Column >= 2 + drawn && c.Column <= 2 + drawn + spaces;
+    }
 
     // How many characters of `words` the box's rows read back as, from the start; -1 when any row does not.
     int Consumed(AgentKind agent, string words)
