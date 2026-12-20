@@ -25,11 +25,15 @@ public sealed class CopilotLaunchAccountTests
     static Http Answers(string login, string quota) =>
         new(uri => uri == Who ? Json($$"""{"login":"{{login}}"}""") : Json(quota));
 
-    static CopilotLaunchAccount Account(Http http, string? token = Token, List<string>? log = null, string? cli = null, string? host = "https://github.com") =>
-        new(http, () => token, log is null ? null : log.Add, () => cli is null ? null : (cli, host));
+    const string Stored = "fake-cli-sign-in-not-a-secret";
 
-    // #6893: auto spends the PAT when it is set and the CLI's own sign-in when it is not; cli ignores the PAT. On the
-    // sign-in the host holds no token and asks GitHub nothing.
+    // cli is the CLI's lastLoggedInUser login; stored is the token its /login stored, under that login only.
+    static CopilotLaunchAccount Account(Http http, string? token = Token, List<string>? log = null, string? cli = null, string? host = "https://github.com",
+        string? stored = Stored, Func<string?>? read = null) =>
+        new(http, read ?? (() => token), log is null ? null : log.Add, () => cli is null ? null : (cli, host), login => login == cli ? stored : null);
+
+    // #6893: auto spends the PAT when it is set and the CLI's own sign-in when it is not; cli ignores the PAT. Either token
+    // is checked with GitHub the same way and handed to the child as COPILOT_GITHUB_TOKEN; neither is logged.
     [Theory]
     [InlineData(CopilotAuth.Auto, Token, true)]
     [InlineData(CopilotAuth.Auto, null, false)]
@@ -42,11 +46,24 @@ public sealed class CopilotLaunchAccountTests
 
         var result = await Account(http, pat, log, cli: "octo-pat").CheckAsync("octo-pat", auth, CancellationToken.None);
 
-        Assert.Null(result.Refusal);
-        Assert.Equal((spendsPat ? Token : null, !spendsPat), (result.Token, result.CliSignIn));
-        Assert.Equal(spendsPat ? 2 : 0, http.Calls.Count);
-        Assert.Contains(spendsPat ? "octo-pat from COPILOT_GITHUB_TOKEN" : "octo-pat from the Copilot CLI's sign-in", Assert.Single(log));
-        Assert.DoesNotContain(Token, Assert.Single(log));
+        var spent = spendsPat ? Token : Stored;
+        Assert.Equal((spent, (string?)null), (result.Token, result.Refusal));
+        Assert.Equal(2, http.Calls.Count);
+        Assert.All(http.Calls, c => Assert.Equal($"token {spent}", c.Authorization));
+        var said = Assert.Single(log);
+        Assert.Contains(spendsPat ? "octo-pat from COPILOT_GITHUB_TOKEN" : "octo-pat from the Copilot CLI's sign-in", said);
+        Assert.DoesNotContain(Token, said);
+        Assert.DoesNotContain(Stored, said);
+    }
+
+    // cli mode never reads the PAT: one that cannot be read does not refuse a good sign-in.
+    [Fact]
+    public async Task Cli_mode_never_reads_the_PAT()
+    {
+        var result = await Account(Answers("octo-pat", "{}"), cli: "octo-pat", read: () => throw new InvalidOperationException("read"))
+            .CheckAsync(null, CopilotAuth.Cli, CancellationToken.None);
+
+        Assert.Equal(Stored, result.Token);
     }
 
     [Fact]
@@ -57,38 +74,68 @@ public sealed class CopilotLaunchAccountTests
         var result = await Account(http, cli: "octo-pat").CheckAsync(null, CopilotAuth.Auto, CancellationToken.None);
 
         Assert.Contains("GitHub refused COPILOT_GITHUB_TOKEN (401)", result.Refusal);
-        Assert.False(result.CliSignIn);
+        Assert.All(http.Calls, c => Assert.Equal($"token {Token}", c.Authorization));
     }
 
-    // The launch.copilotAccount pin is checked against the CLI's lastLoggedInUser: a match launches, another login or
-    // none refuses and names the fix.
+    // The launch.copilotAccount pin is checked against the CLI's lastLoggedInUser before its token is read: another login
+    // or none refuses, names the fix and asks GitHub nothing.
     [Theory]
     [InlineData(CopilotAuth.Cli, "OCTO-PAT", null)]
     [InlineData(CopilotAuth.Cli, "danswett", "the Copilot CLI is signed in as danswett, not the account this host is set to launch with (octo-pat); no Copilot session was started; run copilot and /login as octo-pat")]
     [InlineData(CopilotAuth.Auto, "danswett", "the Copilot CLI is signed in as danswett, not the account this host is set to launch with (octo-pat)")]
     [InlineData(CopilotAuth.Cli, null, "the Copilot CLI is not signed in on this machine (its config.json names no lastLoggedInUser), so no Copilot session was started; run copilot and /login as octo-pat")]
     [InlineData(CopilotAuth.Auto, null, "COPILOT_GITHUB_TOKEN is not set and the Copilot CLI is not signed in, so no Copilot session was started; run copilot and /login as octo-pat, or set COPILOT_GITHUB_TOKEN to a token")]
-    public async Task The_CLI_sign_in_is_pinned_by_its_login_alone(CopilotAuth auth, string? signedIn, string? said)
+    public async Task The_CLI_sign_in_is_pinned_by_its_login(CopilotAuth auth, string? signedIn, string? said)
     {
         var http = Answers("octo-pat", "{}");
 
         var result = await Account(http, token: null, cli: signedIn).CheckAsync("octo-pat", auth, CancellationToken.None);
 
-        if (said is null) { Assert.True(result is { Refusal: null, Token: null, CliSignIn: true }); }
-        else { Assert.Contains(said, result.Refusal); Assert.False(result.CliSignIn); }
-        Assert.Empty(http.Calls);
+        if (said is null) { Assert.Equal((Stored, (string?)null), (result.Token, result.Refusal)); }
+        else { Assert.Contains(said, result.Refusal); Assert.Empty(http.Calls); }
     }
 
-    // Q6: the pin names a github.com account. A GHE sign-in with the same login, or one whose host is not named, is refused.
+    // The stored token's owner, as GitHub says, must be the login it is stored under and the pin: a mismatch refuses.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("octo-pat")]
+    public async Task A_CLI_sign_in_whose_token_GitHub_says_is_another_account_is_refused(string? pin)
+    {
+        var result = await Account(Answers("someone-else", "{}"), token: null, cli: "octo-pat").CheckAsync(pin, CopilotAuth.Cli, CancellationToken.None);
+
+        Assert.Equal("the Copilot CLI's sign-in belongs to someone-else, not the account this host is set to launch with (octo-pat); no Copilot session was started", result.Refusal);
+    }
+
+    // A stored sign-in that is missing or not a token refuses, never falls back to the PAT, and asks GitHub nothing; one
+    // GitHub refuses is named as the sign-in.
+    [Theory]
+    [InlineData(null, "the Copilot CLI is signed in as octo-pat, but its stored sign-in cannot be read here, so no Copilot session was started; run copilot and /login")]
+    [InlineData("not a token", "the Copilot CLI is signed in as octo-pat, but its stored sign-in cannot be read here")]
+    public async Task A_CLI_sign_in_whose_token_cannot_be_read_is_refused(string? stored, string said)
+    {
+        var http = Answers("octo-pat", "{}");
+
+        var result = await Account(http, cli: "octo-pat", stored: stored).CheckAsync(null, CopilotAuth.Cli, CancellationToken.None);
+
+        Assert.Contains(said, result.Refusal);
+        Assert.Empty(http.Calls);
+        var refused = await Account(new Http(_ => new(401, "{}")), token: null, cli: "octo-pat").CheckAsync(null, CopilotAuth.Auto, CancellationToken.None);
+        Assert.Contains("GitHub refused the Copilot CLI's sign-in (401)", refused.Refusal);
+    }
+
+    // Q6: the pin names a github.com account. A GHE sign-in with the same login, or one whose host is not named, is refused
+    // before any stored token is read.
     [Theory]
     [InlineData("https://ghe.example", "signed in as octo-pat on https://ghe.example, not github.com")]
     [InlineData(null, "signed in as octo-pat on a host its config.json does not name, not github.com")]
     public async Task A_CLI_sign_in_not_on_github_com_is_refused_whatever_its_login(string? host, string said)
     {
-        var result = await Account(Answers("octo-pat", "{}"), token: null, cli: "octo-pat", host: host).CheckAsync("octo-pat", CopilotAuth.Cli, CancellationToken.None);
+        var http = Answers("octo-pat", "{}");
+
+        var result = await Account(http, token: null, cli: "octo-pat", host: host).CheckAsync("octo-pat", CopilotAuth.Cli, CancellationToken.None);
 
         Assert.Contains(said, result.Refusal);
-        Assert.False(result.CliSignIn);
+        Assert.Empty(http.Calls);
     }
 
     [Fact]
@@ -97,20 +144,6 @@ public sealed class CopilotLaunchAccountTests
         var result = await Account(Answers("octo-pat", "{}"), token: null, cli: "octo-pat").CheckAsync(null, CopilotAuth.Pat, CancellationToken.None);
 
         Assert.Contains("COPILOT_GITHUB_TOKEN is not set in this user's environment and launch.copilotAuth is pat", result.Refusal);
-    }
-
-    // What the child is given: the token over COPILOT_GITHUB_TOKEN alone, or on the sign-in all three token variables removed.
-    [Fact]
-    public void The_child_gets_the_token_or_on_the_CLI_sign_in_no_token_variable_at_all()
-    {
-        var pat = new Dictionary<string, string?>();
-        LaunchAccount.Allowed(Token).Hand(pat);
-        Assert.Equal([new("COPILOT_GITHUB_TOKEN", Token)], pat);
-
-        var cli = new Dictionary<string, string?> { ["GH_TOKEN"] = "x" };
-        LaunchAccount.SignedIn().Hand(cli);
-        Assert.Equal(["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"], cli.Keys.Order());
-        Assert.All(cli.Values, Assert.Null);
     }
 
     [Fact]

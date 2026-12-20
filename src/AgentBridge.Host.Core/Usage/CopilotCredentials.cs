@@ -92,18 +92,22 @@ public sealed class CopilotCredentials(UsageOptions options, ICommandRunner comm
             var value = env(name)?.Trim();
             if (LooksLikeToken(value)) { return value; }
         }
-        if (store is not null)
+        // Stored under the account it belongs to, so a machine signed in to two accounts
+        // hands back this one's. A store that cannot be read leaves gh to try.
+        return StoredToken(store, hostUrl, login) ?? await FromGhAsync(login, hostUrl, cancellationToken);
+    }
+
+    // The token the Copilot CLI's own /login stored for exactly this host and login: null when the store holds none this
+    // host can read. Never GH_TOKEN, GITHUB_TOKEN or gh's (#6893 launches on it).
+    public static string? StoredToken(ICredentialStore? store, string hostUrl, string login)
+    {
+        if (store is null) { return null; }
+        try
         {
-            // Stored under the account it belongs to, so a machine signed in to two accounts
-            // hands back this one's. A store that cannot be read leaves gh to try.
-            try
-            {
-                var stored = store.Read($"{hostUrl.TrimEnd('/')}:{login}.copilot-cli")?.Trim();
-                if (LooksLikeToken(stored)) { return stored; }
-            }
-            catch (Exception e) when (e is ExternalException or DllNotFoundException or EntryPointNotFoundException or InvalidOperationException) { }
+            var stored = store.Read($"{hostUrl.TrimEnd('/')}:{login}.copilot-cli")?.Trim();
+            return LooksLikeToken(stored) ? stored : null;
         }
-        return await FromGhAsync(login, hostUrl, cancellationToken);
+        catch (Exception e) when (e is ExternalException or DllNotFoundException or EntryPointNotFoundException or InvalidOperationException) { return null; }
     }
 
     // The token gh holds for exactly this github.com login, and nothing else: for a further account

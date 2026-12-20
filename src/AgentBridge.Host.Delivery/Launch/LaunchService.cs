@@ -1326,7 +1326,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
-        account.Hand(environment);
+        if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
         if (dispatch is not null && Unsettled(plan) is { } unsettled) { return Refused(unsettled); }
         if (ct.IsCancellationRequested) { return Refused(Withdrawn); }
         Action<string>? auditRegistered = null;
@@ -1479,7 +1479,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             locator.ChildPath(), ReplyUrl());
         environment[Launchers.SessionVariable] = "launched";
         environment[Launchers.TokenVariable] = null;
-        account.Hand(environment);
+        if (account.Token is not null) { environment[CopilotLaunchAccount.Variable] = account.Token; }
         var provisional = Provisional(Guid.NewGuid());
         if (credentials is not null && options.AgentsOn?.Invoke() == true)
         {
@@ -2029,12 +2029,12 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // token it is handed, so one that is missing, rejected or the wrong account is refused here and
             // never falls back to a stored login. Agency wraps the Copilot CLI and gets the same account; a profile
             // is not an account and never picks or implies one (owner P0, Dec 13 19:33).
-            LaunchAccount? copilotAccount = null;
+            string? copilotToken = null;
             if (plan.Launcher.Kind == AgentKind.Copilot)
             {
                 var account = await CheckAccount(key, ct);
                 if (account.Refusal is { } why) { return Refused(why); }
-                copilotAccount = account;
+                copilotToken = account.Token;
             }
 
             // A worker launched for a role keeps only the MCP servers launch.workerMcp lists for it
@@ -2141,9 +2141,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             environment[Launchers.SessionVariable] = sessionId.Length > 0 ? sessionId : "launched";
             // Set to nothing when none is issued, so a token of the host's own is never inherited.
             environment[Launchers.TokenVariable] = null;
-            // With a token, GH_TOKEN and GITHUB_TOKEN are left alone: the CLI prefers this one, and the session's
-            // own gh work needs them. On the CLI's own sign-in all three are removed (#6893).
-            copilotAccount?.Hand(environment);
+            // GH_TOKEN and GITHUB_TOKEN are left alone: the CLI prefers this one, and the session's
+            // own gh work needs them.
+            if (copilotToken is not null) { environment[CopilotLaunchAccount.Variable] = copilotToken; }
             var spec = new StartSpec(plan.Executable, args, directory, environment);
             if (starter.CommandLine(spec, out var tooLong) is null)
             {

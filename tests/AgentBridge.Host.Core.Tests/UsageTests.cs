@@ -182,7 +182,7 @@ public sealed class UsageTests : IDisposable
         Assert.Equal(UsageSource.None, usage!.Source);
     }
 
-    // #6893: a launch on the CLI's own sign-in is pinned by config.json's lastLoggedInUser alone, with no token read.
+    // #6893: a launch on the CLI's own sign-in is pinned by config.json's lastLoggedInUser, its login and host.
     [Fact]
     public void The_CLI_sign_in_is_the_last_login_config_json_names()
     {
