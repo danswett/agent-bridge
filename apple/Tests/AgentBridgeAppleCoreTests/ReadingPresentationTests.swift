@@ -24,6 +24,36 @@ import Testing
     }
 }
 
+@Test func automaticPromptsAreLabelledNeverDrawnAsThePersons() throws {
+    func prompt(_ fields: [String: String]) throws -> SessionPresentation.AgentPrompt? {
+        var activity: [String: JSONValue] = ["userMessage": .string("run the nightly check")]
+        for (key, value) in fields {
+            activity[key] = .string(value)
+        }
+        let session = try #require(BridgeSession(json: .object(["id": .string("s"), "activity": .object(activity)])))
+        return SessionPresentation.automaticPrompt(session: session)
+    }
+    let cases: [([String: String], String?)] = [
+        (["userMessageFrom": "schedule", "userMessageLabel": "4"], "Scheduled · #4"),
+        (["userMessageFrom": "schedule", "userMessageLabel": "nightly “check”"], "Scheduled · “nightly 'check'”"),
+        (["userMessageFrom": "schedule"], "Scheduled"),
+        (["kind": "scheduled"], "Scheduled"),
+        (["userMessageFrom": "notification"], "Notification"),
+        (["kind": "notification", "userMessageFrom": "person"], "Notification"),
+        (["userMessageFrom": "other"], "Automatic prompt"),
+        (["userMessageFrom": "person"], nil),
+        ([:], nil),
+        (["userMessageFrom": "agent", "userMessageLabel": "s-9"], nil),
+    ]
+    for (fields, label) in cases {
+        let result = try prompt(fields)
+        #expect(result?.label == label, "\(fields)")
+        if label != nil {
+            #expect(result?.text == "run the nightly check")
+        }
+    }
+}
+
 @Test func markdownKeepsNestedListsTablesAndRulesStructured() {
     let document = BridgeMarkdownDocument("""
     # Title
