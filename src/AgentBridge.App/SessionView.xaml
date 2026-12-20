@@ -345,9 +345,9 @@
                     <DataTemplate x:DataType="core:ConversationBlock">
                         <local:ReadingColumn MaxWidth="{StaticResource AbLayoutReadingMax}" HorizontalAlignment="Center" Padding="24,8,24,0">
                             <local:MarkdownView Reading="True" AutomationProperties.AutomationId="ResponseBlock" Block="{x:Bind Block}" Visibility="{x:Bind local:Ui.Hide(IsEnd)}" />
-                            <!-- An earlier reply of the turn ended by its time and a rule (#4581), as the PWA draws it. -->
+                            <!-- An earlier reply of the turn ended by a rule and, once known, its time (#4581), as the PWA draws it. -->
                             <Border Padding="0,0,0,8" BorderBrush="{ThemeResource AbStroke2}" BorderThickness="0,0,0,1" Visibility="{x:Bind local:Ui.Show(IsEnd)}" AutomationProperties.AutomationId="ReplyEnd">
-                                <ContentControl IsTabStop="False" HorizontalAlignment="Left" Content="{x:Bind End}" ContentTemplate="{StaticResource MessageTimeTemplate}" />
+                                <ContentControl IsTabStop="False" HorizontalAlignment="Left" Visibility="{x:Bind local:Ui.Show(HasEnd)}" Content="{x:Bind End}" ContentTemplate="{StaticResource MessageTimeTemplate}" />
                             </Border>
                         </local:ReadingColumn>
                     </DataTemplate>

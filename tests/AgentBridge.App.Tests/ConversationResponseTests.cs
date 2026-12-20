@@ -166,10 +166,18 @@ public sealed class ConversationResponseTests
                     pane.Card.Response = "First.\n\nSecond.";
                     pane.Card.Parts = [("First.", null), ("Second.", null)];
                     pane.ShowResponse(reset: false);
-                    if (pane.blocks.Any(b => b.IsEnd)) throw new InvalidOperationException("An earlier reply with no time was ended.");
-                    pane.Card.Parts = [("First.", new DateTimeOffset(2026, 12, 19, 9, 0, 0, TimeSpan.Zero)), ("Second.", null)];
+                    if (pane.blocks.Single(b => b.IsEnd).End is not null) throw new InvalidOperationException("An earlier reply with no time was not ended by a bare rule.");
+                    var sent = new DateTimeOffset(2026, 12, 19, 9, 0, 0, TimeSpan.Zero);
+                    pane.Card.Parts = [("First.", sent), ("Second.", null)];
                     pane.ShowResponse(reset: false);
-                    if (!pane.blocks.Any(b => b.IsEnd)) throw new InvalidOperationException("The earlier reply's time, once known, was never drawn.");
+                    if (pane.blocks.Single(b => b.IsEnd).End is null) throw new InvalidOperationException("The earlier reply's time, once known, was never drawn.");
+                    // The same words split elsewhere (count, times and joined text unchanged) move the end.
+                    pane.Card.Response = "First.\n\nMore.\n\nSecond.";
+                    pane.Card.Parts = [("First.\n\nMore.", sent), ("Second.", null)];
+                    pane.ShowResponse(reset: false);
+                    pane.Card.Parts = [("First.", sent), ("More.\n\nSecond.", null)];
+                    pane.ShowResponse(reset: false);
+                    if (pane.blocks.IndexOf(pane.blocks.Single(b => b.IsEnd)) != 1) throw new InvalidOperationException("A reply boundary moving within the same words was not redrawn.");
                 }
                 public static void Run() {
                     var pane = new Probe();
