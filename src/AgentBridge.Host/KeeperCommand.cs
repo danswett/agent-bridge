@@ -169,22 +169,25 @@ public static class KeeperCommand
     internal static System.Diagnostics.ProcessStartInfo Runtime(KeeperArguments launch, KeeperHostDetails host, string? claudeSession = null) =>
         launch.Agent == KeeperArguments.Claude
             ? host.Claude is { } claude
-                ? AcpRuntime.Claude(claude, launch.WorkingDirectory, claudeSession ?? throw new ArgumentNullException(nameof(claudeSession)), launch.Model)
+                ? AcpRuntime.Claude(claude, launch.WorkingDirectory, claudeSession ?? throw new ArgumentNullException(nameof(claudeSession)), launch.Model, host.ClaudeMcp)
                 : throw new InvalidOperationException(NoClaude)
             : AcpRuntime.Copilot(host.Copilot, launch.WorkingDirectory, launch.Model);
 
     // The registration's answer: the host's details on registered, otherwise the refusal reason (null details). The claude path is
     // there only on a host that serves Claude keepers; one that is there and is not a full path to an executable a keeper can start
-    // (a script shim) is a bad ack, never ignored. Whether a Claude keeper's claude was named is Runtime's to say (NoClaude).
+    // (a script shim) is a bad ack, never ignored. Whether a Claude keeper's claude was named is Runtime's to say (NoClaude). So is
+    // the MCP server named beside it (mcp, #8542): absent, Claude reads the person's own config as before; there and not a server
+    // ClaudePermissions.McpConfig writes, a bad ack.
     internal static (KeeperHostDetails? Host, string? Refused) ReadAck(JsonElement reply)
     {
         if (Refusal(reply, "registered") is { } refused) { return (null, refused); }
         string? claude = !reply.TryGetProperty("claude", out var named) ? null
             : named.ValueKind == JsonValueKind.String && named.GetString() is { Length: > 0 } path && ClaudePermissions.Executable(path) ? path : "";
-        return claude != "" && Text(reply, "account") is { Length: > 0 } account
+        string? mcp = !reply.TryGetProperty("mcp", out var server) ? null : claude is null ? "" : ClaudePermissions.McpConfig(server) ?? "";
+        return claude != "" && mcp != "" && Text(reply, "account") is { Length: > 0 } account
             && Text(reply, "store") is { Length: > 0 } store && Path.IsPathFullyQualified(store)
             && Text(reply, "copilot") is { Length: > 0 } copilot && Path.IsPathFullyQualified(copilot)
-            ? (new KeeperHostDetails(account, store, copilot, claude), null) : (null, "bad-ack");
+            ? (new KeeperHostDetails(account, store, copilot, claude, mcp), null) : (null, "bad-ack");
     }
 
     // Null only when the host answered the op's own success; a refusal's reason; "bad-ack" for anything else, never read as success.
