@@ -557,7 +557,7 @@ static partial class SelfTest
             var evidence = JsonSerializer.SerializeToElement(result);
             check(gated.Count == 1 && gated[0] == gates
                 && !evidence.TryGetProperty("historyHeaderGrowthReport", out _)
-                && log.Count == 1 && log[0].Contains($"{offset:0.0} of 100.0", StringComparison.Ordinal)
+                && log.Count == 1 && log[0].Contains($"{offset:0.0} of {100.0:0.0}", StringComparison.Ordinal)
                 && !log[0].Contains("WARN", StringComparison.Ordinal) && !log[0].Contains("/issues/", StringComparison.Ordinal)
                 && evidence.GetProperty("historyHeaderGrowth").GetProperty("atBottom").GetBoolean() == (offset >= 98.5),
                 $"gates the growing-reply offset at {offset:0.0} of 100 ({(gates ? "passes" : "fails")}) with no quarantine");
