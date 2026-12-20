@@ -87,7 +87,9 @@ public static class SlotPrune
         if (!Directory.Exists(packages)) { return; }
         var ledger = Path.Combine(root, "stable-entry.json");
         var named = new SlotPointer(root).Targets().Concat(File.Exists(ledger) ? [SlotMigration.Ledger(ledger)] : [])
-            .Select(target => Path.GetFileName(target.Package)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            .Select(target => Path.GetFileName(target.Package))
+            // #8768: a move stopped after its copy leaves them naming *.nupkg; the copy is what the next move names.
+            .SelectMany(name => new[] { name, Path.ChangeExtension(name, SlotMigration.Kept) }).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var used = Directory.EnumerateDirectories(slots).Select(Path.GetFileName)
             .Where(name => SlotName.IsMatch(name!)).Select(name => name![^64..]).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var deleted = 0;

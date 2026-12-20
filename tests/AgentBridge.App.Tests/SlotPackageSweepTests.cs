@@ -98,6 +98,27 @@ public sealed partial class SlotPreparationTests
         Assert.Equal(target, read!.Target);
     }
 
+    // #8768: a move stopped after the copy leaves the pointer naming *.nupkg; pruning keeps the copy, which is then the
+    // slot's only repair source once its folder and the old file are gone.
+    [Fact]
+    public void Pruning_after_a_stopped_move_keeps_the_copy_the_pointer_will_name()
+    {
+        var target = Activated("first");
+        AsAnOlderReleaseLeftIt();
+        Assert.Throws<Stopped>(() => SlotMigration.Relocate(Root, checkpoint: step => { if (step == "copied") { throw new Stopped(); } }));
+        Directory.Delete(Path.Combine(Root, target.Slot.RelativePath), recursive: true);
+        Assert.Null(SlotActivation.Set(Root, true, () => null));
+        AgentBridge.Host.Core.Updates.SlotPins.Pin(Root, Path.Combine(Root, "other"), [Path.Combine(Root, "missing.json")], _ => { });
+        var lines = new List<string>();
+        SlotPrune.Run(Root, lines.Add);
+        Assert.Empty(lines);
+        Assert.True(File.Exists(Path.Combine(Root, target.Package)));
+        Sweep();
+        Assert.Null(SlotMigration.Relocate(Root));
+        using var launch = SlotEntry.Resolve(Root, "AgentBridge.exe", _ => { });
+        Assert.Equal(target, launch.Target);
+    }
+
     [Theory]
     [InlineData("migration"), InlineData("install"), InlineData("update")]
     public void Nothing_is_moved_and_no_download_is_allowed_while_a_migration_or_an_update_is_under_way(string busy)
