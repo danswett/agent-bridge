@@ -186,12 +186,13 @@ public sealed partial class LaunchViewModel : Observable
     // Another machine's catalog changed (a session ended there), or its events gapped: what it hands on is read again.
     void OnSourceNotice() => ui.Post(() => { sourceNotices++; Rediscover(); });
 
-    // The machines a session may be brought to m from (#7708): every other machine of the account online, and this one, through its
-    // loopback (as a transfer to this one goes), when m is another and the relay lists this one's host.
-    List<(string HostId, Machine Machine)> SourcesFor(Fleet f, Machine m)
+    // The machines a session may be brought to m from (#7708): every other machine of the account, and this one, through its loopback
+    // (as a transfer to this one goes), when m is another. One offline, or this one unlisted by the relay, goes in away: named, never unsaid.
+    List<(string HostId, Machine Machine)> SourcesFor(Fleet f, Machine m, List<(string HostId, string Name)> away)
     {
-        List<(string, Machine)> list = [.. main.AllMachines.Where(o => !o.IsLocal && o != m && !o.Offline).Select(o => (o.Key, o))];
-        if (!m.IsLocal && main.LocalMachineId is { } id && f.Presence.Split(',').Contains(id) && f.Loopback() is { } lb) { list.Add((id, lb)); }
+        List<(string, Machine)> list = [];
+        foreach (var o in main.AllMachines.Where(o => !o.IsLocal && o != m)) { if (o.Offline) { away.Add((o.Key, o.Name)); } else { list.Add((o.Key, o)); } }
+        if (!m.IsLocal && main.LocalMachineId is { } id) { if (f.Presence.Split(',').Contains(id) && f.Loopback() is { } lb) { list.Add((id, lb)); } else { away.Add((id, main.Local.Name)); } }
         return list;
     }
 
@@ -549,6 +550,7 @@ public sealed partial class LaunchViewModel : Observable
         // drop a session picked to bring over; it is asked again once they are back.
         var definitive = false;
         List<(string, Machine)> from = [];
+        List<(string, string)> away = [];
         if (main.Fleet is { } f && DeviceOf(m) is not null)
         {
             if (m.IsLocal)
@@ -567,10 +569,10 @@ public sealed partial class LaunchViewModel : Observable
             {
                 key = SourcesKey(m);
                 definitive = f.State == FleetState.Connected && (m.IsLocal ? watchedLoopback : m)?.Host.State == LinkState.Connected;
-                from = SourcesFor(f, m);
+                from = SourcesFor(f, m, away);
                 takes.SetResult(TakesTransfers(m));
             });
-            if (await takes.Task) { got = await Transfers.FromCachesAsync(f, from, SourcesDeadline, main.Time); }
+            if (await takes.Task) { got = await Transfers.FromCachesAsync(f, from, SourcesDeadline, main.Time); got = got with { Missing = [.. away, .. got.Missing] }; }
         }
         ui.Post(() =>
         {

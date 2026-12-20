@@ -46,7 +46,7 @@ own, newest first by `updatedAt`. Those are exactly the sessions the source woul
 ended, never live, in a folder approved at it ([v1-launch.md](v1-launch.md#launchoptions)). One
 whose link is not up, proved no key or lacks `serve` is asked over a short channel of its own under
 the same deadline, as the PWA does. A machine whose read fails there or over its link, or that has
-not answered within 15 seconds on the page's clock, is named as not listed, never left out unsaid.
+not answered within 15 seconds on the page's clock, is named as not listed, as is one offline: never left out unsaid.
 The key a command is signed for is the one that link's or channel's handshake proved for that machine.
 
 ## `session.launch` with a transfer

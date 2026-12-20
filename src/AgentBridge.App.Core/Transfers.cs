@@ -114,7 +114,7 @@ public static class Transfers
                     options = await h.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: deadline).WaitAsync(deadline, time);
                     cache.Offer(options, asked);
                 }
-                catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException)
+                catch (Exception e) when (e is IOException or HostErrorException or TimeoutException or JsonException or OperationCanceledException)
                 {
                     cache.Failed();
                     lock (missing) { missing.Add((p.HostId, p.Machine.Name)); }

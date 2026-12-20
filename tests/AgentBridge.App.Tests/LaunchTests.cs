@@ -1066,6 +1066,8 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         laptopHost.Start();
         link.Endpoints["remote-id"] = remoteHost.Endpoint;
         link.Endpoints[LaptopId] = laptopHost.Endpoint;
+        link.Endpoints["host-id"] = localHost.Endpoint;
+        link.Always.Add(("host-id", "Test PC"));
         local = localHost.Connect(ui);
         await Wait.UntilAsync(() => local.State == LinkState.Connected, "this machine's host");
         main = new MainViewModel(Build(Machine.LocalKey, local), new UsageViewModel()) { Time = clock };
@@ -1298,10 +1300,11 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     {
         var hold = Hold();
         await LaptopOnlineAsync();
+        localHost.Capabilities.Add(TransferProtocol.ServeCapability);
         var launch = LaunchPage.Open(main, ui);
         await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
-        await Wait.UntilAsync(() => laptopHost.Sent(LaunchProtocol.Options).Count > 0, "the laptop asked");
+        await Wait.UntilAsync(() => laptopHost.Sent(LaunchProtocol.Options).Count > 0 && fleet.Loopback()!.Host.LaunchOptionsCache.Options is not null, "the laptop asked, this machine answered");
         Assert.False(launch.ShowSourcesIncomplete);
 
         clock.Advance(LaunchViewModel.SourcesDeadline);
@@ -1345,6 +1348,21 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
         Assert.False(launch.ShowSourcesIncomplete);
+    }
+
+    [Fact]
+    public async Task A_machine_offline_is_named_as_not_listed()
+    {
+        await LaptopOnlineAsync();
+        link.Always.Remove((LaptopId, "Laptop"));
+        link.Set(FleetState.Connected, ("remote-id", "Build server"));
+        await Wait.UntilAsync(() => main.MachineOf(LaptopId)?.Offline == true, "the laptop offline");
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count >= 2 && launch.ShowForm, "the machines");
+
+        ui.Post(() => launch.SelectedMachine = launch.Machines.Single(x => x.Value == "remote-id"));
+
+        await Wait.UntilAsync(() => launch.SourcesIncompleteText.Contains("Laptop"), "the laptop named");
     }
 
     // One that does not serve offers nothing, whatever its key: it answered, so it is not named as one that failed.
@@ -1607,10 +1625,12 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     [Fact]
     public async Task Discovery_asks_again_when_this_machines_host_comes_online_as_a_source_for_another()
     {
+        link.Always.Remove(("host-id", "Test PC"));
+        link.Set(FleetState.Connected, ("remote-id", "Build server"));
         var launch = LaunchPage.Open(main, ui);
         await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
-        await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there" && launch.SourcesIncompleteText.Contains(main.Local.Name), "the other machine's choices, this one named");
         await Task.Delay(300);
         var asked = localHost.Sent(LaunchProtocol.Options).Count;
 
