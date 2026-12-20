@@ -126,14 +126,22 @@ public sealed class ConversationBlocksTests
     }
 
     // #4581: one reply is drawn as it always was; an earlier reply with no time yet (words only the live
-    // session holds) is drawn with no end rather than an empty one.
+    // session holds) still ends in a rule, so the two never run together, but with no time on it.
     [Fact]
-    public void One_reply_has_no_end_and_an_earlier_reply_with_no_time_gets_none()
+    public void One_reply_has_no_end_and_an_earlier_reply_with_no_time_ends_in_a_bare_rule()
     {
         var clock = MessageClock.Local;
         var one = MarkdownModel.Parse("Only.");
         Assert.Same(one, ConversationBlocks.Replies([one], [null], clock));
-        Assert.DoesNotContain(ConversationBlocks.Replies([MarkdownModel.Parse("First."), MarkdownModel.Parse("Second.")], [null, null], clock), b => b is MdReplyEnd);
+        var two = ConversationBlocks.Replies([MarkdownModel.Parse("First."), MarkdownModel.Parse("Second.")], [null, null], clock);
+        var end = Assert.IsType<MdReplyEnd>(Assert.Single(two, b => b is MdReplyEnd));
+        Assert.Null(end.Stamp);
+        Assert.Same(end, two[1]);
+        var drawn = new ConversationBlock(end);
+        Assert.True(drawn.IsEnd);
+        Assert.Null(drawn.End);
+        Assert.False(drawn.Focusable);
+        Assert.False(ConversationBlocks.Same(end, ConversationBlocks.Replies([[], []], [DateTimeOffset.UnixEpoch, null], clock)[0]));
     }
 
     [Fact]

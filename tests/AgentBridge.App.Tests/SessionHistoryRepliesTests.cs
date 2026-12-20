@@ -525,6 +525,7 @@ public sealed class SessionHistoryRepliesTests
     // #4581: a turn's replies (one after a notice the agent woke to, which is no prompt) stay apart in the
     // live exchange as on the PWA, each earlier one ended by the time it was sent, where they ran together.
     [Fact]
+    [Trait("Category", "Network")]
     public async Task The_live_turns_replies_are_kept_apart_each_earlier_one_ended_by_its_time()
     {
         await using var host = Serving(() => 0);
@@ -551,7 +552,7 @@ public sealed class SessionHistoryRepliesTests
             var clock = new MessageClock(T0.AddMinutes(6), TimeZoneInfo.Utc, System.Globalization.CultureInfo.InvariantCulture);
             var drawn = ConversationBlocks.Replies([.. card.Replies.Select(r => MarkdownModel.Parse(r.Text))], [.. card.Replies.Select(r => r.At)], clock);
             Assert.Equal(["The watcher is running again.", clock.Stamp(T0.AddSeconds(1)).Exact, "Here is where things stand."], drawn.Select(ConversationBlocks.TextOf));
-            Assert.Equal(T0.AddSeconds(1), Assert.IsType<MdReplyEnd>(drawn[1]).Stamp.At);
+            Assert.Equal(T0.AddSeconds(1), Assert.IsType<MdReplyEnd>(drawn[1]).Stamp?.At);
             Assert.True(ConversationBlocks.Same(drawn[1], ConversationBlocks.Replies([[], []], [T0.AddSeconds(1), null], MessageClock.Local)[0]));
             Assert.Equal(["Only reply."], ConversationBlocks.Replies([MarkdownModel.Parse("Only reply.")], [null], clock).Select(ConversationBlocks.TextOf));
         }
@@ -560,6 +561,7 @@ public sealed class SessionHistoryRepliesTests
 
     // #4581: a reply part held with no time yet (a provisional one) has none, never the year 1 drawn as its time.
     [Fact]
+    [Trait("Category", "Network")]
     public async Task A_live_reply_with_no_time_yet_has_none()
     {
         await using var host = Serving(() => 0);

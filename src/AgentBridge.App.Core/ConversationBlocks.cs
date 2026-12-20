@@ -26,28 +26,30 @@ public sealed class ConversationBlock(MdBlock block)
     // Whether Tab stops in it (a link, a Copy button), so Tab can bring it in unrealised.
     public bool Focusable { get; } = ConversationKeyboard.Focusable(block);
 
-    // The time drawn when the block ends a reply another follows (#4581), else null.
+    // The time drawn when the block ends a reply another follows and its time is known (#4581), else null.
     public MessageStamp? End => (Block as MdReplyEnd)?.Stamp;
     public bool IsEnd => Block is MdReplyEnd;
+    public bool HasEnd => End is not null;
 
     public override string ToString() => Name;
 }
 
-// The end of one of a turn's replies that another follows, drawn as a rule with the time it was sent
-// (#4581): an item of the conversation's list, as its blocks are, so the list's diff keeps it too.
-public sealed record MdReplyEnd(MessageStamp Stamp) : MdBlock;
+// The end of one of a turn's replies that another follows, drawn as a rule with the time it was sent, or a
+// bare rule while that is not known (#4581): an item of the conversation's list, as its blocks are, so the
+// list's diff keeps it too.
+public sealed record MdReplyEnd(MessageStamp? Stamp) : MdBlock;
 
 public static class ConversationBlocks
 {
     // A turn's replies as the list draws them: each reply's blocks, and between two, the end of the
-    // first with its time (none for a reply with no time yet).
+    // first with its time (a bare rule for a reply with no time yet).
     public static IReadOnlyList<MdBlock> Replies(IReadOnlyList<IReadOnlyList<MdBlock>> replies, IReadOnlyList<DateTimeOffset?> at, MessageClock clock)
     {
         if (replies.Count == 1) { return replies[0]; }
         var blocks = new List<MdBlock>();
         for (var i = 0; i < replies.Count; i++)
         {
-            if (i > 0 && at[i - 1] is { } sent) { blocks.Add(new MdReplyEnd(clock.Stamp(sent))); }
+            if (i > 0) { blocks.Add(new MdReplyEnd(at[i - 1] is { } sent ? clock.Stamp(sent) : null)); }
             blocks.AddRange(replies[i]);
         }
         return blocks;
@@ -145,7 +147,7 @@ public static class ConversationBlocks
         (MdList x, MdList y) => x.Ordered == y.Ordered && x.Start == y.Start && x.Items.Count == y.Items.Count && x.Items.Zip(y.Items).All(p => SameBlocks(p.First, p.Second)),
         (MdRule, MdRule) => true,
         // Its time as sent, not as it reads now: "2 min ago" turning to "3 min ago" is the same end.
-        (MdReplyEnd x, MdReplyEnd y) => x.Stamp.At == y.Stamp.At,
+        (MdReplyEnd x, MdReplyEnd y) => x.Stamp?.At == y.Stamp?.At,
         (MdTable x, MdTable y) => x.HasHeader == y.HasHeader && x.Rows.Count == y.Rows.Count
             && x.Rows.Zip(y.Rows).All(r => r.First.Count == r.Second.Count && r.First.Zip(r.Second).All(c => c.First.SequenceEqual(c.Second))),
         _ => false,
@@ -180,7 +182,7 @@ public static class ConversationBlocks
                 }
                 break;
             case MdRule: text.Append("Separator"); break;
-            case MdReplyEnd end: text.Append(end.Stamp.Exact); break;
+            case MdReplyEnd end: text.Append(end.Stamp?.Exact ?? "Separator"); break;
             case MdTable t:
                 foreach (var row in t.Rows)
                 {
