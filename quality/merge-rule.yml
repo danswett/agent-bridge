@@ -293,6 +293,7 @@ sensitive_paths:
   # starts with.
   - src/AgentBridge.Host/McpShimStage.cs
   - src/AgentBridge.Host/CopilotMcpRegistration.cs
+  - src/AgentBridge.McpShim/**
   # The Windows app's remote actions: connections, signed transfers and trust, launch
   # permissions, delivery, answers, replies and ending a session.
   - src/AgentBridge.App.Core/Machines.cs
