@@ -242,7 +242,7 @@ public sealed partial class InboxStore : IDisposable
         {
             if (origin != e.Origin || epoch > f.StreamEpoch) { return "foreign-or-stale-stream"; }
             if (epoch < f.StreamEpoch && (Scalar<long>("SELECT count(*) FROM ahead WHERE stream = $0 AND epoch = $1", f.StreamId, epoch) > 0
-                || Scalar<long>("SELECT count(*) FROM operations o JOIN receipts r ON r.op = o.id WHERE o.stream = $0 AND r.state IN (" + Live + ")", f.StreamId) > 0))
+                || Scalar<long>("SELECT count(*) FROM operations o JOIN receipts r ON r.op = o.id WHERE o.stream = $0 AND " + LiveRow(), f.StreamId) > 0))
             { return "stream-epoch-open"; }
         }
         return f.SenderSequence <= Watermark(f.StreamId, f.StreamEpoch) || Scalar<long>("SELECT count(*) FROM ahead WHERE stream = $0 AND epoch = $1 AND seq = $2",
@@ -250,6 +250,8 @@ public sealed partial class InboxStore : IDisposable
     }
 
     static readonly string Live = string.Join(", ", Enum.GetValues<ReceiptState>().Where(s => !new Receipt(s).IsTerminal).Select(s => (int)s));
+    // A receipt still live (not final), as Receipt.IsTerminal: a settled steer stays provider-admitted but is final.
+    static string LiveRow(string r = "r.") => $"({r}state IN ({Live}) AND NOT ({r}state = {(int)ProviderAdmitted} AND {r}reconciling = 0 AND {r}reason IS '{Receipt.SteerSettled}'))";
 
     // §3 compare-and-set: the expected revision and the move's legality are checked against the persisted receipt inside the transaction,
     // so a stale writer can neither overwrite a newer (e.g. reconciling) receipt nor delete its body. Only a keeper's proof that every
@@ -317,9 +319,25 @@ public sealed partial class InboxStore : IDisposable
         lock (gate)
         {
             settled = Rows("SELECT o.id, o.fingerprint, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE o.session = $0 AND o.verb = $1" +
-                $" AND r.acked = 0 AND r.state NOT IN ({Live})", r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)), session, (int)verb);
+                $" AND r.acked = 0 AND NOT {LiveRow()}", r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)), session, (int)verb);
         }
         return settled.Count(s => AckOutcome(s.Id, s.Fingerprint, s.Revision));
+    }
+
+    // #8586, as ReferenceInbox.EndTarget: a proven end of the target settles its never-dispatched work (Queued or CancelRequested, not
+    // reconciling) TargetEnded, so it no longer holds live metadata and its sender can acknowledge it. A null epoch is the logical session's
+    // end and settles all of its work, successor-allowed included; an epoch settles only work addressed to that runtime. Dispatching work stays
+    // reconciling until evidence settles it. A row the dispatcher claims meanwhile fails the revision check and is left to it. Returns the count.
+    public int EndTarget(string session, Guid? runtimeEpoch, string reason)
+    {
+        List<(Guid Id, ReceiptState State, long Revision)> queued;
+        lock (gate)
+        {
+            queued = Rows("SELECT o.id, r.state, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE o.session = $0 AND r.reconciling = 0" +
+                " AND r.state IN ($1, $2)", r => (r.GetGuid(0), (ReceiptState)r.GetInt32(1), r.GetInt64(2)), session, (int)Queued, (int)CancelRequested);
+        }
+        return queued.Count(q => (runtimeEpoch is null || Load(q.Id)?.Fields.Destination.RuntimeEpoch == runtimeEpoch)
+            && Transition(q.Id, q.Revision, new Receipt(q.State).Move(TargetEnded, reason)) is null);
     }
 
     public (Receipt Receipt, long Revision, bool Acked)? Outcome(Guid operationId) => Rows<(Receipt, long, bool)?>("SELECT state, reconciling, reason," +
