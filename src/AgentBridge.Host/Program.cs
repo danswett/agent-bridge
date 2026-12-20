@@ -194,7 +194,8 @@ if (command == "host-sign")
 {
     if (Refused("initialize host signing", stateOnly: true)) { return 4; }
     var callers = new CallerGuard(() => KnownAgents.Running(new SystemProcessInspector()), null,
-        hostImage: OperatingSystem.IsWindows() ? Environment.ProcessPath : null);
+        hostImage: OperatingSystem.IsWindows() ? Environment.ProcessPath : null,
+        sessionOf: OperatingSystem.IsWindows() ? CallerGuard.SessionOf : null, scheduler: CallerGuard.SchedulerProcess);
     return HostSignCommands.Run(arguments, Identity.DefaultRoot,
         () => callers.Classify(ProcessChain.Read(Environment.ProcessId)),
         !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AGENT_BRIDGE_TOKEN")), Console.Out, Console.Error);
@@ -1070,7 +1071,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var inspector = new SystemProcessInspector();
     var callers = new CallerGuard(() => KnownAgents.Of(source, launcher, inspector), OperatingSystem.IsWindows() ? Path.Combine(AppContext.BaseDirectory, CallerGuard.AppExecutable) : null,
         hostImage: OperatingSystem.IsWindows() ? Environment.ProcessPath : null,
-        activeApp: OperatingSystem.IsWindows() ? () => SlotLayout.ActiveEntry(AppContext.BaseDirectory, CallerGuard.AppExecutable) : null);
+        activeApp: OperatingSystem.IsWindows() ? () => SlotLayout.ActiveEntry(AppContext.BaseDirectory, CallerGuard.AppExecutable) : null,
+        sessionOf: OperatingSystem.IsWindows() ? CallerGuard.SessionOf : null, scheduler: CallerGuard.SchedulerProcess);
     // On a machine migrated from agent-ha-bridge, the hooks hand their events to this host
     // (docs/host-hooks.md). Its notices are there for the Home Assistant connector to subscribe to.
     // Migrated agents run a copy of the hook beside this host; an app update brings a new one.
