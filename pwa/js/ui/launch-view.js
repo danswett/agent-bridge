@@ -249,7 +249,7 @@ export class LaunchPanel {
     e.model = h('select', { name: 'model' });
     e.effort = h('select', { name: 'effort' });
     e.context = h('select', { name: 'context' });
-    e.permissions = h('select', { name: 'permissions' },
+    e.permissions = h('select', { name: 'permissions', onchange: () => this.#drawHeadless() },
       h('option', { value: ASK }, 'Ask permission'),
       h('option', { value: ALLOW_ALL }, 'Allow all'));
     // The Headless tick (session-adoption.md section 4), as the desktop Launch form has it: no console, its input its inbox. It reads the
@@ -272,6 +272,7 @@ export class LaunchPanel {
       context: field('Context', e.context),
       permissions: field('Permissions', e.permissions),
       headless: h('label', { class: 'check launch-headless', hidden: true }, e.headless, ' Headless (no console: messages go to its inbox)'),
+      headlessNeeds: h('p', { class: 'note launch-headless-needs', hidden: true }, 'Headless needs Allow all: a headless session cannot answer permission prompts, so with Ask it starts in a console.'),
       plan: h('label', { class: 'check launch-plan', hidden: true }, e.plan, ' Plan mode (Codex plans before it acts)'),
       prompt: field('First message', e.prompt, e.count),
       fleetName: field('Fleet name', e.fleetName),
@@ -292,7 +293,7 @@ export class LaunchPanel {
       h('summary', { 'aria-describedby': 'launch-more-description' }, h('span', { class: 'launch-more-title' }, 'More options'), e.moreSummary),
       e.moreDescription,
       h('div', { class: 'launch-more-body' },
-        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete, e.unlisted] : [e.fields[name]])));
+        ['resume', 'profile', 'model', 'effort', 'context', 'permissions', 'headless', 'headlessNeeds', 'plan'].flatMap((name) => name === 'resume' ? [e.fields.resume, e.incomplete, e.unlisted] : [e.fields[name]])));
     e.more.open = this.#readMoreOpen();
     e.form = h('form', { class: 'launch-form', novalidate: true, onsubmit: (ev) => { ev.preventDefault(); this.#press(); } },
       e.fields.agent, e.fields.workspace, e.resumeLink, e.fields.prompt, e.fields.fleetName, e.more,
@@ -598,7 +599,12 @@ export class LaunchPanel {
     const worktree = o?.workspaces.find((w) => w.label === e.workspace.value)?.isolate === true;
     const agent = this.#agent(e.agent.value);
     const offered = agent?.id === 'copilot' ? (o?.headless ?? agent.headless) === true : agent?.id === 'codex' && agent.headless;
-    e.fields.headless.hidden = !(offered && !this.#resumable() && !worktree);
+    // #8558: only with the permissions a headless launch needs (a headless session cannot answer permission prompts): the machine's for
+    // Copilot, and Allow all for Codex, whose approval requests nothing answers yet. With others it hides and says so.
+    const needs = agent?.id === 'codex' ? ALLOW_ALL : o?.headlessPermissions;
+    const shown = offered && !this.#resumable() && !worktree;
+    e.fields.headless.hidden = !(shown && (!needs || e.permissions.value === needs));
+    e.fields.headlessNeeds.hidden = !(shown && e.fields.headless.hidden);
     e.headless.checked = this.#headlessFor[agent?.id] === true;
     // Effort and context hide, and are not sent, while Headless is ticked: its runtime applies only the model (fleet launch --headless
     // refuses them), so the form shows what the session gets; unticking shows them again with what was picked.

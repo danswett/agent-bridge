@@ -242,7 +242,7 @@ public sealed partial class InboxStore : IDisposable
         {
             if (origin != e.Origin || epoch > f.StreamEpoch) { return "foreign-or-stale-stream"; }
             if (epoch < f.StreamEpoch && (Scalar<long>("SELECT count(*) FROM ahead WHERE stream = $0 AND epoch = $1", f.StreamId, epoch) > 0
-                || Scalar<long>("SELECT count(*) FROM operations o JOIN receipts r ON r.op = o.id WHERE o.stream = $0 AND r.state IN (" + Live + ")", f.StreamId) > 0))
+                || Scalar<long>("SELECT count(*) FROM operations o JOIN receipts r ON r.op = o.id WHERE o.stream = $0 AND " + LiveRow(), f.StreamId) > 0))
             { return "stream-epoch-open"; }
         }
         return f.SenderSequence <= Watermark(f.StreamId, f.StreamEpoch) || Scalar<long>("SELECT count(*) FROM ahead WHERE stream = $0 AND epoch = $1 AND seq = $2",
@@ -250,6 +250,8 @@ public sealed partial class InboxStore : IDisposable
     }
 
     static readonly string Live = string.Join(", ", Enum.GetValues<ReceiptState>().Where(s => !new Receipt(s).IsTerminal).Select(s => (int)s));
+    // A receipt still live (not final), as Receipt.IsTerminal: a settled steer stays provider-admitted but is final.
+    static string LiveRow(string r = "r.") => $"({r}state IN ({Live}) AND NOT ({r}state = {(int)ProviderAdmitted} AND {r}reconciling = 0 AND {r}reason IS '{Receipt.SteerSettled}'))";
 
     // §3 compare-and-set: the expected revision and the move's legality are checked against the persisted receipt inside the transaction,
     // so a stale writer can neither overwrite a newer (e.g. reconciling) receipt nor delete its body. Only a keeper's proof that every
@@ -317,7 +319,7 @@ public sealed partial class InboxStore : IDisposable
         lock (gate)
         {
             settled = Rows("SELECT o.id, o.fingerprint, r.revision FROM operations o JOIN receipts r ON r.op = o.id WHERE o.session = $0 AND o.verb = $1" +
-                $" AND r.acked = 0 AND r.state NOT IN ({Live})", r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)), session, (int)verb);
+                $" AND r.acked = 0 AND NOT {LiveRow()}", r => (r.GetGuid(0), r.GetString(1), r.GetInt64(2)), session, (int)verb);
         }
         return settled.Count(s => AckOutcome(s.Id, s.Fingerprint, s.Revision));
     }
