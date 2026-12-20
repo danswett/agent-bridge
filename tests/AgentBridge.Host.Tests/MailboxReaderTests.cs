@@ -499,7 +499,7 @@ public sealed class MailboxReaderTests : IDisposable
         var newerOther = Offer("agent", "newer other words", account: "other", at: started.AddSeconds(4));
         var reply = reader.Read("s1", InS1);
         Assert.Contains("good words", reply.Text); Assert.DoesNotContain("newer words", reply.Text);
-        foreach (var (item, reason) in new[] { (account, "account-changed"), (incarnation, "target-ended"), (pid, "target-ended") })
+        foreach (var (item, reason) in new[] { (account, "account-changed"), (pid, "target-ended") })
         {
             var e = journal.Mailbox("s1").Single(x => x.Id == item.Request);
             Assert.Equal(("dropped", reason), (e.State, e.Reason));
@@ -511,13 +511,16 @@ public sealed class MailboxReaderTests : IDisposable
         var count = lines.Count;
         reader.Read("s1", InS1);
         Assert.Equal((count, false), (lines.Count, journal.Uncertain));
+        // The same pid on a start mismatch alone is held, never dropped (#8927): no second signal says the process ended.
+        Assert.Equal("mailboxed", journal.Mailbox("s1").Single(e => e.Id == incarnation.Request).State);
         // A new incarnation: the old one's served page keeps its message in flight until that binding's grace ends.
         live[0] = live[0] with { Process = new(42, started.AddSeconds(2)) }; var later = Caller(new PeerProcess(42, started.AddSeconds(2), "node.exe"));
         Assert.DoesNotContain("good words", reader.Read("s1", later).Text);
         Assert.Equal([good.Request], reader.InFlight("s1"));
         Assert.Equal(count, lines.Count);
         time.Advance(TimeSpan.FromSeconds(31)); reader.Read("s1", later);
-        Assert.Equal(("dropped", "target-ended"), journal.Mailbox("s1").Where(e => e.Id == good.Request).Select(e => (e.State, e.Reason)).Single());
+        Assert.Equal("mailboxed", journal.Mailbox("s1").Single(e => e.Id == good.Request).State);
+        Assert.DoesNotContain("good words", reader.Read("s1", later).Text);
         // A message bound to an incarnation newer than the reader's is held, never dropped, whatever its account.
         Assert.All([newer, newerOther], i => Assert.Equal("mailboxed", journal.Mailbox("s1").Single(e => e.Id == i.Request).State));
     }
@@ -539,10 +542,10 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Contains("same process words", reply.Text);
     }
 
-    // #8927: outside StartSlack the same pid is another process (pid reuse) and stays rejected: a later start drops the
-    // older binding's mail, an earlier one holds it as a newer incarnation's.
+    // #8927: outside StartSlack the same pid may be another process (pid reuse), so the old binding's mail is never served;
+    // on a start mismatch alone it is held, never dropped, in either direction: a drop is permanent loss.
     [Theory]
-    [InlineData(1500, "dropped")]
+    [InlineData(1500, "mailboxed")]
     [InlineData(-1500, "mailboxed")]
     public void A_reused_pid_whose_start_is_outside_the_slack_is_never_served_the_old_process_s_mail(int offsetMs, string state)
     {
