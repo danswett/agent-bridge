@@ -111,7 +111,7 @@ public sealed class ReleaseNotesWorkflowTests
         var digests = steps.FindIndex(s => Field(s, "run")?.Contains("sha256sum --check --strict", StringComparison.Ordinal) == true);
         var download = steps.FindIndex(s => Field(s, "run")?.Contains("gh release download", StringComparison.Ordinal) == true);
         var digestRun = Field(steps[digests], "run")!;
-        Assert.Contains("diff <(cut -c67- \"$sums\" | sort) <(ls -1 -- */* | sort)", digestRun);
+        Assert.Contains("diff <(cut -c67- \"$sums\" | sort) <(printf '%s\\n' */* | sort)", digestRun);
         Assert.Equal("${{ inputs.digests }}", Field((YamlMappingNode)steps[digests].Children[new YamlScalarNode("env")], "DIGESTS"));
         var attests = steps.Select((s, i) => (s, i)).Where(p => Field(p.s, "uses")?.StartsWith("actions/attest@", StringComparison.Ordinal) == true).ToList();
         Assert.Equal(2, attests.Count);

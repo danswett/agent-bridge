@@ -67,7 +67,7 @@ jobs:
           printf '%s\n' "$DIGESTS" | tr -d '\r' | sed '/^$/d' > "$sums"
           if grep -Evx '[0-9a-f]{64} [ *]win-(x64|arm64)/[A-Za-z0-9._-]+' "$sums"; then echo "::error::digests has a line above that is not a sha256sum of win-x64/ or win-arm64/"; exit 1; fi
           cd "$RUNNER_TEMP/release"
-          diff <(cut -c67- "$sums" | sort) <(ls -1 -- */* | sort) || { echo "::error::the release's assets are not the ones the train's run attested"; exit 1; }
+          diff <(cut -c67- "$sums" | sort) <(printf '%s\n' */* | sort) || { echo "::error::the release's assets are not the ones the train's run attested"; exit 1; }
           sha256sum --check --strict -- "$sums"
       - name: Build the predicate naming the train's run and commit
         env:
