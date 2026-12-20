@@ -61,7 +61,8 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         }
     }
 
-    async Task<IDisposable?> FenceAsync(CancellationTokenSource interrupt, TimeSpan? wait, CancellationToken cancellation)
+    // giveBack (an update's holds, #8974) is disposed before the stop's ownership is released when the fence is not taken.
+    async Task<IDisposable?> FenceAsync(CancellationTokenSource interrupt, TimeSpan? wait, CancellationToken cancellation, IDisposable? giveBack = null)
     {
         try
         {
@@ -77,12 +78,12 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
                 return new StopLease(this, lease);
             }
             log("the host was not stopped: a delivery or typing is still in progress");
-            Release();
+            GiveBackThenRelease(giveBack);
             return null;
         }
         catch
         {
-            Release();
+            GiveBackThenRelease(giveBack);
             throw;
         }
     }
@@ -97,15 +98,24 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         IDisposable? taken;
         try { taken = holdTurns is null ? null : await holdTurns(cancellation); }
         catch { Release(); throw; }
-        // Disposed on every path: a no-op once the suspension has taken the holds (TurnHold.Take), otherwise they are given back.
-        using var held = taken;
-        var fence = await FenceAsync(interrupt, Local.HostStopRequest.ReplacementFence, cancellation);
-        if (fence is null || suspend is null) { return fence; }
+        // The holds are given back on every path before the stop is (#8974), so no restart or other stop takes the host meanwhile;
+        // a no-op once the suspension has taken them (TurnHold.Take).
+        var fence = await FenceAsync(interrupt, Local.HostStopRequest.ReplacementFence, cancellation, taken);
+        if (fence is null) { return null; }
+        void Close() { try { taken?.Dispose(); } finally { fence.Dispose(); } }
+        if (suspend is null) { taken?.Dispose(); return fence; }
         IDisposable? suspended;
-        try { suspended = await suspend(held, cancellation); }
-        catch { fence.Dispose(); throw; }
-        if (suspended is null) { fence.Dispose(); return null; }
+        try { suspended = await suspend(taken, cancellation); }
+        catch { Close(); throw; }
+        if (suspended is null) { Close(); return null; }
+        taken?.Dispose();
         return new Released(() => { suspended.Dispose(); fence.Dispose(); });
+    }
+
+    void GiveBackThenRelease(IDisposable? giveBack)
+    {
+        try { giveBack?.Dispose(); }
+        finally { Release(); }
     }
 
     void Release(bool abortPump = false)

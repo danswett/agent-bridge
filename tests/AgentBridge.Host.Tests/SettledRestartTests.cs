@@ -300,6 +300,32 @@ public sealed class SettledRestartTests
         Assert.NotNull(after);
     }
 
+    // #8974 (3): an update's stop that does not go on gives its holds back before it gives up the stop, so no restart or other stop takes
+    // the host meanwhile: neither when the suspension refuses or throws, nor when the fence is not taken.
+    [Fact]
+    public async Task An_update_that_does_not_stop_gives_its_holds_back_before_the_stop()
+    {
+        var gate = new DeliveryGate();
+        var stops = new PlannedStops(gate, Bound, _ => { });
+        var seen = new List<string>();
+        Task<IDisposable> HoldTurns(CancellationToken _) => Task.FromResult<IDisposable>(new Released(() =>
+            seen.Add(stops.TryCommitRestart(stops.RestartToken(), () => { }) ? "restarted during the give-back" : "given back")));
+
+        Assert.Null(await stops.PrepareUpdateStopAsync(HoldTurns, (_, _) => Task.FromResult<IDisposable?>(null)));
+        await Assert.ThrowsAsync<IOException>(() => stops.PrepareUpdateStopAsync(HoldTurns, (_, _) => throw new IOException()));
+        using var cancel = new CancellationTokenSource();
+        Task<IDisposable?> fencing;
+        using (gate.TryEnterDelivery())
+        {
+            fencing = stops.PrepareUpdateStopAsync(HoldTurns, null, cancel.Token);
+            await cancel.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fencing);
+        }
+        Assert.Equal(["given back", "given back", "given back"], seen);
+        using var after = await stops.PrepareStopAsync();
+        Assert.NotNull(after);
+    }
+
     [Fact]
     public async Task Without_a_usage_monitor_a_restart_hands_over_then_stops_unless_already_stopping()
     {

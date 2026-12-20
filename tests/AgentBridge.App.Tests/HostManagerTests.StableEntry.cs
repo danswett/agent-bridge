@@ -75,6 +75,37 @@ public sealed partial class HostManagerTests
         Assert.Equal(Path.Combine(root, "agent-bridge-hostw.exe"), Assert.Single(processes.Started).Path);
     }
 
+    // #8974 (4): a host that is there but does not answer (its sign-in task still runs) is not taken for an absent one: it was not
+    // restarted, so this profile's own stays in its slot. One whose stop went through but whose replacement did not start no longer
+    // runs from the slot, so the app may move.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [Trait("Category", "Network")]
+    public async Task Turning_slots_off_keeps_the_app_only_while_its_own_host_still_runs_from_the_slot(bool unresponsive)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(app, "install");
+        var m = ActivatedInstall(root);
+        if (unresponsive)
+        {
+            m.SetStartAtSignIn(true);
+            tasks.StillRunningWhile = () => true;
+        }
+        else
+        {
+            host.Start();
+            File.Delete(Path.Combine(root, "agent-bridge-hostw.exe"));
+            File.Delete(Path.Combine(root, "current", "agent-bridge-hostw.exe"));
+        }
+
+        var (restarted, notRestarted, ownStayed) = await m.DeactivateSlotsAsync(() => null);
+
+        Assert.Equal(0, restarted);
+        Assert.StartsWith("test: ", Assert.Single(notRestarted));
+        Assert.Equal(unresponsive, ownStayed);
+    }
+
     // Only a person turns slots off, and never during an update: refused, nothing changes and no host is touched.
     [Theory]
     [InlineData(false)]

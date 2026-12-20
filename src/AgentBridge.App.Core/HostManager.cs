@@ -310,17 +310,24 @@ public sealed partial class HostManager
         var ownStayed = false;
         foreach (var owner in ProfileManagers())
         {
+            var stopped = false;
             try
             {
-                // AnswersAsync, not IsRunningAsync: a host that refuses this app's connection is running and reported.
-                if (!await owner.AnswersAsync(ct)) { continue; }
-                await owner.RestartAsync(ct);
+                // AnswersAsync, not IsRunningAsync: a host that refuses this app's connection is running and reported. One that is
+                // there but does not answer (#8974) was not restarted either, unlike one confirmed gone.
+                if (!await owner.AnswersAsync(ct))
+                {
+                    if (!await owner.StillThereAsync()) { continue; }
+                    throw new TimeoutException("its host is running but did not answer");
+                }
+                await owner.RestartAsync(() => stopped = true, ct);
                 restarted++;
             }
             catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException or StackOverflowException))
             {
                 notRestarted.Add($"{owner.layout.Profile}: {e.Message}");
-                ownStayed |= owner == this;
+                // Only a host whose stop did not go through still runs from its slot: one stopped whose replacement failed does not.
+                ownStayed |= owner == this && !stopped;
                 Log($"slots turned off: the {owner.layout.Profile} host was not restarted onto current ({e.Message})");
             }
         }
@@ -1367,16 +1374,20 @@ public sealed partial class HostManager
 
     // Restarting is stopping first, so a refused stop starts nothing either. One refusal is not left at that (#8338): an
     // older host that does not take this app for its own, after a slot switch, is moved through its sign-in task.
-    public async Task RestartAsync(CancellationToken ct = default)
+    public Task RestartAsync(CancellationToken ct = default) => RestartAsync(null, ct);
+
+    // stopped: told once the old host is gone (stopped, or handed over), before its replacement starts (#8974).
+    async Task RestartAsync(Action? stopped, CancellationToken ct)
     {
         try { await StopAsync(ct); }
         catch (HostRefusedException e) when (RefusedTheCaller(e.Message))
         {
             var (outcome, detail) = await HandOverAsync(e.Message, ct: ct);
-            if (outcome == SlotHandover.Done) { return; }
+            if (outcome == SlotHandover.Done) { stopped?.Invoke(); return; }
             if (outcome is SlotHandover.NeedsYou or SlotHandover.HostDown) { throw new HostRefusedException(detail); }
             throw;
         }
+        stopped?.Invoke();
         await StartAsync(ct);
     }
 
