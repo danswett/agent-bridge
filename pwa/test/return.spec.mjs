@@ -399,7 +399,13 @@ test('held_question_setup_refuses_to_advance_before_grace_starts', async ({ page
 test(HELD_QUESTION_RETURN, async ({ page, browserName }) => {
   // Quarantined on webkit (#1693, #1692): failed on a PR with no pwa/ change; restore by 2026-11-13.
   test.skip(browserName === 'webkit', 'flaky on webkit, #1693');
+  await page.addInitScript(() => {
+    window.__badge = [];
+    navigator.setAppBadge = (n) => { window.__badge.push(n); return Promise.resolve(); };
+    navigator.clearAppBadge = () => { window.__badge.push(0); return Promise.resolve(); };
+  });
   await openDemo(page);
+  const badge = () => page.evaluate(() => window.__badge.at(-1));
   const needs = page.locator('.needs-filter');
   await expect(needs).toHaveAccessibleName(/^Needs you \u00b7 \d+$/);
   const head = await needs.getAttribute('aria-label');
@@ -409,6 +415,9 @@ test(HELD_QUESTION_RETURN, async ({ page, browserName }) => {
   await advanceHeldQuestionClock(page, 1500);
   await expect(needs).toHaveAttribute('aria-label', head);
   await expect(card(page, ASK)).not.toHaveAttribute('data-stale', /./);
+  // The app's badge keeps the count through the grace too.
+  expect(await badge()).toBe(counted);
   await advanceHeldQuestionClock(page, 1600);
   await expect(needs).toHaveAttribute('aria-label', `Needs you \u00b7 ${counted - 1}`);
+  await expect.poll(badge).toBe(counted - 1);
 });

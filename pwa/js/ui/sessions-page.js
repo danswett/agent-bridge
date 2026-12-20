@@ -30,11 +30,9 @@ import { maxPlain } from '../blobs.js';
 import { UNSUPPORTED_SESSIONS } from '../brand.js';
 import { SessionOrder, SORTS, SORT_LABELS, YOUR_ORDER_NAME } from '../session-order.js';
 import { countLine, countSessions } from '../session-count.js';
-import { NeedsYouLane } from './needs-you-view.js';
 import { SignInBanners } from './sign-in-view.js';
-import { AppBadge } from '../needs-you.js';
-import { enter, scrollBehavior, watchLane } from './motion.js';
-import { QUESTION_ARRIVAL_GUARD_MS, watchMoves } from './session-card.js';
+import { AppBadge, needsYou } from '../needs-you.js';
+import { enter, scrollBehavior } from './motion.js';
 import { stopReceipts } from './receipt.js';
 import { CUE_MS } from '../return-grace.js';
 import { PaneDividers } from './pane-dividers.js';
@@ -45,73 +43,6 @@ import { phoneMedia } from '../phone-viewport.js';
 import { INBOX } from '../inbox.js';
 import { glyph } from './glyph.js';
 import { whileVisible } from './ticker.js';
-
-// Needs you's answers (Approve once, Deny, Resend) wait as a question's do (ui.md §5.3): any
-// change to the lane can put Approve once under a pointer aimed at something else (an entry
-// appearing, the entries moving, those after a removed one shifting up into its place), and so
-// can the lane coming back on screen. For QUESTION_ARRIVAL_GUARD_MS after either, a pointer's
-// click on them is dropped before any handler sees it; a key's (detail 0) goes through. The lane
-// says so (data-arriving) while it lasts. The Windows app's lane does the same (GuardLane).
-// scroller: what the lane scrolls in. While the guard runs, its scrolling (a row brought into
-// sight, smoothly) moves the lane under the pointer too, so each step runs the wait again from
-// there; once it has run out, the person's own scrolling holds nothing back.
-const LANE_ANSWERS = '.needs-approve, .needs-deny, .needs-resend';
-function guardLane(list, scroller = null) {
-  const now = () => globalThis.performance?.now() ?? Date.now();
-  let until = 0;
-  let timer = 0;
-  const arm = () => {
-    until = now() + QUESTION_ARRIVAL_GUARD_MS;
-    list.setAttribute('data-arriving', '');
-    clearTimeout(timer);
-    timer = setTimeout(() => list.removeAttribute('data-arriving'), QUESTION_ARRIVAL_GUARD_MS);
-  };
-  // The entries themselves coming, going or moving; and anything that moves their answers without
-  // that (watchMoves, #491): an answer's status appearing or wrapping in an entry above, the note
-  // or machine tabs above the lane changing height, a banner or the app bar above the list
-  // appearing, the window's width, and the rows below getting shorter or going while the list is
-  // scrolled to its end, where the browser pulls the scroll back and the lane slides down with
-  // it. Where they sit is read on screen; a scroll alone moves nothing under a pointer.
-  const lane = list.parentElement ?? list;
-  const moves = watchMoves({
-    holder: lane,
-    controls: () => [...list.querySelectorAll(LANE_ANSWERS)],
-    also: [...list.children],
-    moved: arm,
-  });
-  const changes = typeof MutationObserver === 'function' ? new MutationObserver((records) => {
-    for (const r of records) {
-      for (const n of r.removedNodes) { if (n.nodeType === 1) { moves.unobserve(n); } }
-      for (const n of r.addedNodes) { if (n.nodeType === 1) { moves.observe(n); } }
-    }
-    arm();
-    moves.settle();
-  }) : null;
-  changes?.observe(list, { childList: true });
-  const click = (e) => {
-    if (e.detail === 0 || !e.target.closest?.(LANE_ANSWERS)) { return; }
-    // Moved since the last frame was read: found now, before the click is let through (#491). A
-    // read that fails can't say the answers stayed put, so that click is dropped too (#642).
-    let read = true;
-    try { moves.check(); } catch { read = false; }
-    if (read && now() >= until) { return; }
-    e.preventDefault();
-    e.stopImmediatePropagation();
-  };
-  list.addEventListener('click', click, true);
-  const scrolled = () => { if (now() < until) { arm(); } };
-  scroller?.addEventListener('scroll', scrolled, { passive: true });
-  return {
-    arm,
-    stop() {
-      changes?.disconnect();
-      moves.stop();
-      clearTimeout(timer);
-      list.removeEventListener('click', click, true);
-      scroller?.removeEventListener('scroll', scrolled);
-    },
-  };
-}
 
 // The machine last launched on, or picked to launch on, with every machine shown.
 export const LAUNCH_HOST = 'agent-bridge.app.launchHost';
@@ -160,7 +91,6 @@ export class SessionsPage {
   #navigating = false;
   #painted = false;
   #frame = 0;
-  #unwatchLane = null;
   #unwatchNews = null;
   #inspectorHidden = false;
   // What had focus in the list when a session was opened on a phone.
@@ -173,7 +103,7 @@ export class SessionsPage {
   #delegateShown = null;
   #listening = null;
   #shown = null;
-  #laneGuard = null;
+  #badgeScheduled = false;
   #stepping = false;
   // While a popstate brings the delegates in line with the entry gone to: their own open and close
   // would otherwise step the history from inside the browser's own step.
@@ -288,14 +218,8 @@ export class SessionsPage {
         onChange: () => { this.view.layoutChanged(); this.view.selected?.reshow(); },
       })
       : null;
-    // Needs you · N (#165): above the list, and apart from it. Its count is the app's badge.
-    this.lane = new NeedsYouLane($('needs-you'), hosts.sessions, {
-      answering: (hostId) => this.answering(hostId),
-      machine: (hostId) => ({ name: hosts.nameOf(hostId) ?? 'another machine' }),
-      labelled: () => this.#several(),
-      open: (hostId, id) => this.showSession(id, hostId),
-      badge,
-    });
+    // The app's badge (#165) counts every pending question on connected machines.
+    this.badge = badge;
     this.needsMark = h('span', { 'aria-hidden': 'true' });
     this.needsLabel = h('span');
     this.needsSummary = h('span', { class: 'needs-filter-summary' });
@@ -304,27 +228,17 @@ export class SessionsPage {
       'aria-controls': 'session-list', title: 'Pending questions on connected machines',
       onclick: () => this.view.setNeedsOnly(!this.view.needsOnly),
     }, this.needsMark, this.needsLabel, this.needsSummary);
-    $('needs-you').before(this.needsToggle);
+    $('session-list').before(this.needsToggle);
     this.needsEmpty = h('p', { class: 'note', hidden: true }, 'Nothing else needs you on connected machines.');
     this.view.said.after(this.needsEmpty);
-    // An agent that needs sign-in (#800): a banner for each machine, agent and account, above the lane.
+    // An agent that needs sign-in (#800): a banner for each machine, agent and account, above the list.
     this.signIns = $('sign-in-banners') ? new SignInBanners($('sign-in-banners'), hosts, {
       live: $('sign-in-said'),
       open: (hostId, id) => this.showSession(id, hostId),
       fallback: () => $('sessions-h'),
     }) : null;
-    // An entry is news, and its mark fades in, as a row is (views.js): once the list was drawn
-    // before the change that brought it, and its machine has sent its whole list. Read as the
-    // change comes, since the list draws before the lane does. A machine whose list is current
-    // again (#269: back, and its snapshot whole) brings back questions that were there all along,
-    // hidden while it was stale: they show at once, as a machine's first list does, until the
-    // next change to the sessions.
-    let news = false;
-    let listed = new Set();
-    let returned = new Set();
     const unwatchSessions = hosts.sessions.onChange((c) => {
-      news = this.view.drawn;
-      returned = new Set();
+      this.#scheduleBadge();
       if (c?.type === 'remove') { this.turns.dropped(c.hostId, c.id); }
       if (c?.type === 'upsert') { this.turns.seen(c.hostId, c.id, hosts.sessions.get(c.hostId, c.id)?.status); }
       // A session registered may be the one a launch's machine was busy with, or the one a launch
@@ -334,15 +248,8 @@ export class SessionsPage {
       // A question that came or went in the session shown is said again (sessions.focus).
       if (c?.type === 'upsert') { this.#reportOpen(); }
     });
-    const unwatchHosts = hosts.onChange(() => {
-      const now = new Set((hosts.shownIds?.() ?? []).filter((id) => !hosts.staleOf?.(id)));
-      returned = new Set([...returned, ...[...now].filter((id) => !listed.has(id))]);
-      listed = now;
-    });
-    this.#unwatchNews = () => { unwatchSessions(); unwatchHosts?.(); };
-    this.#unwatchLane = watchLane(this.lane.list, { fresh: (el) => news && this.view.settled(el.dataset.hostId) && !returned.has(el.dataset.hostId) });
-    this.#laneGuard = this.lane.list ? guardLane(this.lane.list, $('list-pane')) : null;
-    this.view.onAnchor = () => this.#laneGuard?.arm();
+    this.#unwatchNews = unwatchSessions;
+    this.#countBadge();
     this.#sortMenu($('session-sort'));
     // A new channel to a machine: what waits to be resent to it goes now, and only to it.
     hosts.onOpen((id) => {
@@ -385,19 +292,18 @@ export class SessionsPage {
           this.view.schedule();
           this.view.layoutChanged();
           // Back from another page: a question that came meanwhile is in sight now, where a
-          // click may already be headed, the same wait as a question arriving; so is the lane.
+          // click may already be headed, the same wait as a question arriving.
           // Not a move within Sessions (a row chosen), which brings its own wait where it does.
           if (back) {
             // The session it shows is shown again: its header whole, as a row chosen brings it.
             this.view.selected?.collapse?.shown();
             this.view.selected?.reshow();
-            this.#laneGuard?.arm();
           }
         }
       });
       // Back from the background (another tab, the app switcher, the back-forward cache, another
       // window over a browser still partly in sight, which leaves it visible): what Sessions
-      // shows is seen now, and a question in sight waits as one arriving does, as does the lane.
+      // shows is seen now, and a question in sight waits as one arriving does.
       const doc = globalThis.document;
       if (doc) {
         this.#shown = new AbortController();
@@ -405,7 +311,6 @@ export class SessionsPage {
           if (doc.visibilityState === 'hidden' || shell.route !== 'sessions') { return; }
           this.view.schedule();
           this.view.selected?.reshow();
-          this.#laneGuard?.arm();
         };
         doc.addEventListener('visibilitychange', back, { signal: this.#shown.signal });
         globalThis.addEventListener?.('pageshow', (e) => { if (e.persisted) { back(); } }, { signal: this.#shown.signal });
@@ -590,9 +495,6 @@ export class SessionsPage {
     }
     // Scroll to a question (ui.md §5.3): smoothly, or at once under reduced motion.
     const behavior = scrollBehavior();
-    // The list scrolling to its row slides Needs you under a pointer still on the entry clicked:
-    // the lane waits from now, and from each step of that scroll.
-    if (this.$('list-pane')?.getClientRects().length) { this.#laneGuard?.arm(); }
     card.element.scrollIntoView({ block: 'nearest', behavior });
     card.els.titleText.tabIndex = -1;
     // Focus lands for a screen reader; js/ui/focus.js draws a ring only if a key brought it (A12).
@@ -668,8 +570,6 @@ export class SessionsPage {
       const was = this.#open;
       this.#want = null;
       this.#open = false;
-      // On a phone the list, and its lane, are back under a pointer that was on the session.
-      if (was && this.phone.matches) { this.#laneGuard?.arm(); }
       this.#settleSelection();
       this.#drawPanes();
       // On a phone the view that had focus went: focus goes back where it came from in the list,
@@ -830,10 +730,9 @@ export class SessionsPage {
         // or starts partly off the screen.
         enter(content, 'push', { dx: content?.querySelector('.question-slot > *') ? 0 : 1 });
       } else {
-        // The list's content comes back from the leading side, all but Needs you, which is there
-        // at once: its commands never move.
+        // The list's content comes back from the leading side.
         for (const part of this.$('list-pane')?.children ?? []) {
-          if (!part.matches('.needs-you') && part.getClientRects().length) { enter(part, 'push', { dx: -1 }); }
+          if (part.getClientRects().length) { enter(part, 'push', { dx: -1 }); }
         }
       }
     }
@@ -860,10 +759,6 @@ export class SessionsPage {
     this.#listening = null;
     this.#shown?.abort();
     this.#shown = null;
-    this.#laneGuard?.stop();
-    this.#laneGuard = null;
-    this.#unwatchLane?.();
-    this.#unwatchLane = null;
     this.#unwatchNews?.();
     this.#unwatchNews = null;
     this.signIns?.stop();
@@ -916,6 +811,22 @@ export class SessionsPage {
     this.#drawCount(this.hosts.sessions.size);
   }
 
+  #scheduleBadge() {
+    if (this.#badgeScheduled) { return; }
+    this.#badgeScheduled = true;
+    queueMicrotask(() => { this.#badgeScheduled = false; this.#countBadge(); });
+  }
+
+  // A question held through a return's grace (#950) keeps its count. While any machine is stale
+  // only from a rest (#610), what those machines last asked is counted too: the app rests out of
+  // sight, when the badge is all there is to see, and nothing is known to have changed.
+  #countBadge() {
+    const list = this.hosts.sessions.list();
+    const stale = (hostId) => this.answering(hostId)?.stale;
+    const rested = list.some(({ hostId }) => stale(hostId)?.rested === true);
+    this.badge.set(needsYou(list, { current: (hostId) => !stale(hostId) || (rested ? stale(hostId).rested === true : stale(hostId).grace === true) }).length);
+  }
+
   refresh() {
     const { hosts } = this;
     const links = hosts.links();
@@ -924,8 +835,8 @@ export class SessionsPage {
       const caps = `${link.capabilities.join(' ')}:${link.machine?.readOnly ?? ''}:${hosts.staleOf(link.id)?.reason ?? ''}`;
       if (this.#shownCaps.get(link.id) !== caps) { this.#shownCaps.set(link.id, caps); this.view.refreshQuestions(link.id); }
     }
-    // What a machine takes may have changed, and machine names with it: the lane says so too.
-    this.lane.render();
+    // A machine gone stale or back changes what the badge counts.
+    this.#countBadge();
     this.view.refreshMachines();
     this.view.refreshStale();
     this.$('sessions').hidden = hosts.selection === null;

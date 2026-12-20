@@ -576,7 +576,7 @@ export class SessionListView {
       hold('touch', true);
     }, { passive: true, signal });
     const focus = (target) => {
-      this.#recentFocus = target && (c.contains(target) || target.closest?.('#needs-you, .needs-filter, .reply, .question')) ? target : null;
+      this.#recentFocus = target && (c.contains(target) || target.closest?.('.needs-filter, .reply, .question')) ? target : null;
       if (this.order.sort === 'recent') { this.schedule(); }
     };
     focus(doc.activeElement);
