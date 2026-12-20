@@ -86,13 +86,15 @@ the caller's process ancestry (section 3). **Q2** keeps the id in the doorbell.
 fit that row. When a fresh read shows it cannot, the host types nothing, returns `doorbell-width`
 and logs `doorbell refused: reason=width` once per pointer text; the mail stays readable. A wider
 console or the next pointer rings as usual. Since #6669 slice 1 it also records the pointer's `m`
-range as unrung, once per new range, in `mailbox\unrung.txt`, a sidecar keyed with the journal's
+range as unrung, once while that range is open, in `mailbox\unrung.txt`, a sidecar keyed with the journal's
 HMAC key; a later covering ring closes it only once it is sighted (settled): its record is intent, written before any
-key, so a ring that parks, is recovered pending or retires unsighted leaves it open. While open, the sender's status reads
-`Mailbox: queued; not rung, console too narrow.` (or `expired; ...`), except while a ring is still in flight, `inbox show` adds
+key, so a ring that parks, is recovered pending or retires unsighted leaves it open. A ring sighted
+before the refusal announced the mail too; for expired mail only a sighting earlier in journal order
+than the expiry counts. While open, the sender's status reads
+`Mailbox: queued; not rung, console too narrow.` (or `expired; ...`; queued mail omits it while a ring is still in flight), `inbox show` adds
 `unrung=width`, and the expiry log adds `unrung=<count>`. The journal gains no record, so an older
 host reads it unchanged; an altered or unreadable sidecar is ignored (status only), and ranges older
-than eight days are dropped.
+than eight days are dropped unless they cover mail still unread.
 
 **Ring tag.** The tag makes each ring's text distinct, so a consumed sighting settles only its own
 ring, even when a replacement covers the same range. The host takes the next value, mod 100, that
