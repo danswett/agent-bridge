@@ -57,8 +57,8 @@ async function typeAndMeasure(page, input, text) {
 }
 
 for (const profile of [
-  { name: 'windows', viewport: { width: 1280, height: 800 }, hasTouch: false },
-  { name: 'ipad', viewport: { width: 1024, height: 1366 }, hasTouch: true },
+  { name: 'windows', platform: 'windows', viewport: { width: 1280, height: 800 }, hasTouch: false },
+  { name: 'ipad', platform: 'ipados', viewport: { width: 1024, height: 1366 }, hasTouch: true },
 ]) {
   test.describe(`typing performance ${profile.name}`, () => {
     test.use({ viewport: profile.viewport, hasTouch: profile.hasTouch, deviceScaleFactor: 1 });
@@ -88,6 +88,8 @@ for (const profile of [
         const errors = [];
         page.on('pageerror', (error) => errors.push(error.message));
         const { input, fixture } = await prepare(page, scenario);
+        // The report is labelled by the profile: the page must have taken that platform's path.
+        await expect(page.locator('html')).toHaveAttribute('data-platform', profile.platform);
         await page.evaluate((streaming) => {
           window.__typingStream = { ticks: 0 };
           if (!streaming) { return; }
