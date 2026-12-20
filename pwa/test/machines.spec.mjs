@@ -468,6 +468,27 @@ test.describe('one truthful update line', () => {
     await set(page, { current: '0.1.4415', available: null, checkedAt: '2026-11-10T17:12:00Z', last: null, ...change });
   }
 
+  // #5752: show() must not wait on a page request's answer once the clock is paused. One that
+  // never comes (a channel the pause left reconnecting) was waited out 1 ms per round trip, its
+  // 15 s timeout 15,000 of them, past the test's own on a loaded WebKit runner (machines:467).
+  test('the update block is shown though no update.get is ever answered', async ({ page }) => {
+    test.setTimeout(20_000);
+    await page.addInitScript(() => {
+      let demo;
+      Object.defineProperty(window, 'agentBridgeDemo', {
+        configurable: true,
+        get: () => demo,
+        set: (d) => {
+          demo = d;
+          const receive = d.host.receive.bind(d.host);
+          d.host.receive = (t, m) => (m.op === 'update.get' ? undefined : receive(t, m));
+        },
+      });
+    });
+    await show(page, { available: '0.1.4448' });
+    await expect(update(page).locator('.machine-update-line')).toHaveText('Update available \u00b7 0.1.4448 (running 0.1.4415)');
+  });
+
   for (const [kind, waiting] of [
     ['Needs you', 'Needs you: restart the app to finish its update.'],
     ['Update ready', 'Update ready \u00b7 waiting for a question to be answered'],
