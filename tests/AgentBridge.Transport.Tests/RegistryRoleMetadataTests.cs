@@ -14,7 +14,7 @@ public sealed class RegistryRoleMetadataTests
 
     const string At = "2026-12-01T20:00:00Z";
     const string Life = """{"class":"builder-assignment","policyRef":"policy_1","protected":false,"keepAlive":true,"endWhenIdle":false}""";
-    const string Shared = $$"""{"o":[[2,"{{At}}","launcher-claim","untrusted","known"],[3,"{{At}}","person-claim","untrusted","known"]],"displayRole":[0,{"role":"builder"}],"lifecycle":[0,{{Life}}],"name":[1,{"source":"person"}]}""";
+    public const string Shared = $$"""{"o":[[2,"{{At}}","launcher-claim","untrusted","known"],[3,"{{At}}","person-claim","untrusted","known"]],"displayRole":[0,{"role":"builder"}],"lifecycle":[0,{{Life}}],"name":[1,{"source":"person"}]}""";
 
     // R2 groups land dark (roster-r2-transport.md): fixtures run the validator with every group, as the relay will once it advertises them.
     static string? Direct(string metadata, bool named = true)
@@ -78,7 +78,7 @@ public sealed class RegistryRoleMetadataTests
     const string U1 = "00000000-0000-4000-8000-000000000001", U2 = "00000000-0000-4000-8000-000000000002", Sha = "0123456789abcdef0123456789abcdef01234567";
     const string Launch = $$"""{"requestId":"{{U1}}","launcherKind":"agent","launcherSessionId":"{{U2}}","launcherActivationId":"{{U1}}","leadSessionId":"{{U2}}","leadActivationId":"{{U1}}"}""";
     const string Work = $$"""{"project":"agent-bridge","provider":"github","repository":"danswett_agent-bridge","refs":[{"kind":"pr","id":"8837","head":"{{Sha}}"},{"kind":"issue","id":"4969"}],"branch":"builder/roster-4969","head":"{{Sha}}","worktreeId":"wt_1","statusRef":"s1"}""";
-    const string Provenance = $$"""{"o":[[4,"{{At}}","host-observed","untrusted","known"],[5,"{{At}}","launcher-claim","untrusted","known"]],"launch":[0,{{Launch}}],"assignment":[1,{{Work}}]}""";
+    public const string Provenance = $$"""{"o":[[4,"{{At}}","host-observed","untrusted","known"],[5,"{{At}}","launcher-claim","untrusted","known"]],"launch":[0,{{Launch}}],"assignment":[1,{{Work}}]}""";
 
     // R2c (#4969): launch provenance and the work assignment, each exactly as the contract types them.
     [Theory]
@@ -128,7 +128,7 @@ public sealed class RegistryRoleMetadataTests
     const string Queue = """{"depth":3,"oldestAt":"2026-12-01T19:59:00Z"}""";
     const string Bucket = """{"provider":"copilot","unit":"tokens","used":12345,"scale":0,"windowId":"w1"}""";
     const string Usage = $$"""{"buckets":[{{Bucket}},{"provider":"copilot","unit":"credits","used":125,"scale":2,"windowId":"w1"}],"coverage":"complete"}""";
-    const string Meter = $$"""{"o":[[6,"{{At}}","host-observed","untrusted","known"],[7,"{{At}}","host-observed","untrusted","known"]],"queue":[0,{{Queue}}],"usage":[1,{{Usage}}]}""";
+    public const string Meter = $$"""{"o":[[6,"{{At}}","host-observed","untrusted","known"],[7,"{{At}}","host-observed","untrusted","known"]],"queue":[0,{{Queue}}],"usage":[1,{{Usage}}]}""";
 
     // R2d (#4969): the recipient's queue and measured usage, host-observed only; partial quality is usage's alone.
     [Theory]
@@ -196,7 +196,7 @@ public sealed class RegistryRoleMetadataTests
             .Select(f => (Name: Path.GetFileName(f), Text: File.ReadAllText(f))).ToArray();
         Assert.Equal(["FleetList.cs", "RosterFieldCatalog.cs", "RosterMachineMetadata.cs", "RosterRoleMetadata.cs"],
             files.Where(f => f.Text.Contains("RosterRoleMetadata", StringComparison.Ordinal)).Select(f => f.Name).Order().ToArray());
-        Assert.Equal(["RosterFields.cs", "RosterMachineMetadata.cs"],
+        Assert.Equal(["FleetList.cs", "RosterFields.cs", "RosterMachineMetadata.cs"],
             files.Where(f => f.Text.Contains("RosterMachineMetadata", StringComparison.Ordinal)).Select(f => f.Name).Order().ToArray());
         Assert.Empty(files.Where(f => System.Text.RegularExpressions.Regex.IsMatch(f.Text, @"(?<!GetEndpoint\(\)\?|Serialization)\.Metadata\b")).Select(f => f.Name));
     }

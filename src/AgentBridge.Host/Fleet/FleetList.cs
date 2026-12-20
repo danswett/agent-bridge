@@ -32,6 +32,8 @@ public sealed record FleetMachine(string Id, bool Online, IReadOnlyList<FleetSes
     MachineHealth? health;
     [JsonIgnore] internal Func<MachineHealth?>? HealthReader { get; init; }
     [JsonIgnore] public MachineHealth? Health { get => HealthReader is { } read ? read() : health; init => health = value; }
+    // The record's validated machineMetadata (#4969 R2), retained internally and untrusted; no legacy reply carries it (R8 owns projection).
+    [JsonIgnore] public JsonElement? MachineMetadata { get; init; }
 }
 
 // Where a lookup row came from when no roster record says (Decision 4): it may route a send, which re-fences, but never counts
@@ -273,6 +275,8 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
         JsonElement? launch = null;
         JsonElement? healthRecord = null;
         IReadOnlyList<bool>? pageComplete = null;
+        // Malformed machine metadata refuses the publication (InvalidDataException), never a partial view.
+        JsonElement? machineMetadata = rec is { ValueKind: JsonValueKind.Object } mr && mr.TryGetProperty(RosterMachineMetadata.Member, out var mm) ? RosterMachineMetadata.Read(mm) : null;
         if (rec is { ValueKind: JsonValueKind.Object } sr && sr.TryGetProperty("view", out _))
         {
             // Cut 6 (#6121): a shard-carrier revision, assembled whole or not at all; incomplete is never a negative answer.
@@ -303,7 +307,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
                 && new[] { "epoch", "seq", "at" }.All(k => head.TryGetProperty(k, out var x) && r.TryGetProperty(k, out var y) && x.GetRawText() == y.GetRawText()) ? head : r).Clone() : null;
         }
         return new FleetMachine(id, !stale && header.TryGetProperty("online", out var on) && on.ValueKind == JsonValueKind.True, sessions.ToImmutableList(), truncated, Name: name, LastSeen: LastSeen(header), HasRegistryRecord: hasRegistryRecord, Order: order)
-        { Rehydrated = stale, InPresence = header.TryGetProperty("present", out var present) && present.ValueKind == JsonValueKind.True, Start = header.TryGetProperty("start", out var start) && start.ValueKind == JsonValueKind.String ? StartModes.Clean(start.GetString()) : null, Launch = launch, HealthReader = healthRecord is { } record ? () => ReadHealth(healthSource is null ? healthRoster : healthSource(), id, record) : null, PageComplete = pageComplete };
+        { Rehydrated = stale, InPresence = header.TryGetProperty("present", out var present) && present.ValueKind == JsonValueKind.True, Start = header.TryGetProperty("start", out var start) && start.ValueKind == JsonValueKind.String ? StartModes.Clean(start.GetString()) : null, Launch = launch, HealthReader = healthRecord is { } record ? () => ReadHealth(healthSource is null ? healthRoster : healthSource(), id, record) : null, PageComplete = pageComplete, MachineMetadata = machineMetadata };
     }
 
     // The relay's own format (RosterFields): a 16-digit lowercase hex epoch and seq from 1.
@@ -314,6 +318,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             ? (epoch, seq, stamp) : null;
 
     // A pure function of the row's bytes, so the reducer may reuse it for an identical row.
+    // Relay ingress gates metadata groups by advertisement; the host retains every group it validates (#4969 R2).
     static FleetSession ReadSession(JsonElement s, long seq = 0)
     {
         var since = s.GetProperty("since").GetDateTimeOffset();
@@ -327,7 +332,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             s.TryGetProperty("sessionId", out var fullId) && fullId.ValueKind == JsonValueKind.String ? fullId.GetString() : null,
             s.TryGetProperty("sessionRole", out var role) && role.ValueKind == JsonValueKind.String ? SessionRoles.Known(role.GetString()) : null,
             s.TryGetProperty("displayRole", out var display) && display.ValueKind == JsonValueKind.String ? DisplayRoles.Known(display.GetString()) : null,
-            s.TryGetProperty("metadata", out var metadata) ? RosterRoleMetadata.Read(metadata, s.TryGetProperty("name", out _)) : null, RosterFieldObservedAt.Read(s), StartedAt(s))
+            s.TryGetProperty("metadata", out var metadata) ? RosterRoleMetadata.Read(metadata, s.TryGetProperty("name", out _), RosterRoleMetadata.Groups) : null, RosterFieldObservedAt.Read(s), StartedAt(s))
         { Decisions = FleetDecisionFields.Read(s, seq), HealthData = RosterSessionHealth.Read(s), ContextUse = ReadContextUse(s), Wait = wait,
             LaneHold = RosterLaneHold.Read(s) is { } hold ? new FleetLaneHold(hold.Kind, hold.Since) : null,
             LastTool = RosterLastTool.Read(s) is { } tool ? new FleetLastTool(tool.Kind, tool.State, tool.StartedAt, tool.EndedAt) : null,

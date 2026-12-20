@@ -517,7 +517,10 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   the extension's legacy/metadata role conflict rule. No metadata establishes
   routing, holder, grant or action authority.
   This ingress slice preserves metadata internally, but does not publish or
-  expose it to legacy consumers. Negotiated record/frame/session limits are unchanged.
+  expose it to legacy consumers. A host retains every session and machine group it
+  validates, untrusted, on its internal rows; malformed metadata in a baseline or
+  delta refuses that publication until a valid replacement, which never merges an
+  omitted group back from an earlier revision. Negotiated record/frame/session limits are unchanged.
   The signed size test measures even 64 nameless rows with the shortest role
   and a canonical role ID at 17,787 bytes (96-character signature reserve);
   maximum names/roles need 23,099. Neither fits the legacy 16 KiB budget.
