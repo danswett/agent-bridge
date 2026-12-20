@@ -220,6 +220,8 @@ internal sealed record CopilotMcpRegistration(string Path, byte[]? Before, byte[
     }
 
     bool Changed => Before == null ? After != null : After == null || !Before.AsSpan().SequenceEqual(After);
+    // The entry is current and ours, but nothing records it: applying writes only the record, so messaging off can remove it.
+    internal bool RecordOnly => !Changed && OwnerBefore == null && OwnerAfter != null;
     string BackupPath => Path + ".slipgates-" + MigrationRecord.Hash(Before!) + ".bak";
     public AgentMcpRegistrationNotice? Notice => OwnerAfter != null && Changed
         ? new(Path, Before == null ? null : BackupPath, Migrating) : null;

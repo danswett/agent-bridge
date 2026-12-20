@@ -521,7 +521,12 @@ public sealed partial class StandaloneHooks(
                     CopilotMcpRegistration Planned() => CopilotMcpRegistration.Plan(Home(agent), profile, command.Command, true,
                         configPath: agent == "copilot" ? null : config, args: command.Args, direct: host, repairOnly: true);
                     var plan = Planned();
-                    if (plan.Notice is null) { break; }
+                    if (plan.Notice is null)
+                    {
+                        // Nothing to repair or say, but a current entry ours by shape still gets its ownership record.
+                        if (plan.RecordOnly) { plan.Apply(); }
+                        break;
+                    }
                     plan.Apply();
                     // Read again: a writer that replaced the file between the write and now would have put the old entry back.
                     if (Planned().Notice is not null) { throw new DurableFile.ChangedMeanwhileException(config); }

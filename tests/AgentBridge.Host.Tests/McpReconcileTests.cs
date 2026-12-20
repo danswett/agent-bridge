@@ -103,6 +103,21 @@ public sealed class McpReconcileTests : IDisposable
     }
 
     [WindowsFact("the MCP shim is registered only on Windows")]
+    public void A_current_entry_ours_by_shape_without_a_record_is_recorded_so_messaging_off_removes_it()
+    {
+        Assert.NotNull(Host().MessagingMcp(true));
+        File.Delete(Path.Combine(root, "copilot", "agent-bridge-mcp.json"));
+        var bytes = File.ReadAllBytes(Copilot);
+
+        // Before, a current entry had no notice, so its record was never written and messaging off left the entry installed.
+        Assert.Empty(Host().ReconcileMcp());
+        Assert.Equal(bytes, File.ReadAllBytes(Copilot));
+        Assert.True(File.Exists(Path.Combine(root, "copilot", "agent-bridge-mcp.json")));
+        Host().MessagingMcp(false, ownedOnly: true);
+        Assert.False(JsonNode.Parse(File.ReadAllText(Copilot))!["mcpServers"]?.AsObject().ContainsKey("slipgates") ?? false);
+    }
+
+    [WindowsFact("the MCP shim is registered only on Windows")]
     public void An_entry_repaired_to_the_host_itself_keeps_the_keys_someone_added_on_every_later_pass()
     {
         File.WriteAllText(Path.Combine(Profile, "config.json"), """{"mcp":{"shim":false}}""");
