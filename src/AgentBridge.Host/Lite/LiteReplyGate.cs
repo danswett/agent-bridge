@@ -234,8 +234,9 @@ public static class LiteComposition
         ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account, Func<DeliveryQueueItem, bool>? relayTrusted = null, bool admission = false) => saved =>
     {
         bool Revoked() => account() is { Length: > 0 } signedIn && signedIn != saved.Account ||
-            source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && !Same(process);
+            source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process.Id != saved.Process.Id;
         // #8927: the saved process is the live one within SessionProcess.StartSlack, so a restarted host's re-estimated start keeps it.
+        // #8939: a same-pid start mismatch alone is held (never Current), not revoked.
         bool Same(SessionProcess? now) => now is not null && now.Is(saved.Process.Id, saved.Process.StartedAt?.UtcTicks);
         // #5672: a relay item needs the kill and messaging trust switches, not launch records, and stays Copilot-only until the
         // Claude/Codex adapter owners land; without relayTrusted it never types. Its admission takes a question (and the Waiting

@@ -904,6 +904,38 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         return id;
     }
 
+    // #8939: a restarted host re-estimates the start up to about a second off; a same-pid start mismatch alone is held, never revoked.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_recovered_item_survives_a_restarted_hosts_start_estimate_and_only_another_pid_revokes_it(bool owner)
+    {
+        var rig = Open();
+        using var lane = PersonLane(rig);
+        var saved = new SessionProcess(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero));
+        var sender = new DeliverySender(owner ? "owner" : "agent", Owner: owner);
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, sender, "words", "account", saved, time.GetUtcNow())
+            { Owner = owner ? new(sender.Id, Local: true) : null };
+        (Func<bool> Current, Func<bool> Revoked) Fence(SessionProcess live)
+        {
+            var sessions = new NoSessions(live);
+            var replies = new NoReplies();
+            return owner ? new OwnerReplyQueue(lane, sessions, replies, replies, () => "account", _ => true, () => null, _ => null).Recovery(item)
+                : LiteComposition.RecoveryFence(sessions, _ => () => true, () => "account")(item);
+        }
+        foreach (var ms in new[] { 400, -400 })
+        {
+            var fence = Fence(saved with { StartedAt = saved.StartedAt!.Value.AddMilliseconds(ms) });
+            Assert.True(fence.Current()); Assert.False(fence.Revoked());
+        }
+        foreach (var ms in new[] { 1500, -1500 })
+        {
+            var fence = Fence(saved with { StartedAt = saved.StartedAt!.Value.AddMilliseconds(ms) });
+            Assert.False(fence.Current()); Assert.False(fence.Revoked());
+        }
+        var other = Fence(saved with { Id = 43 });
+        Assert.False(other.Current()); Assert.True(other.Revoked());
+    }
     Guid FilePersonReply(LaneComposition lane, NoSessions sessions)
     {
         var id = Guid.NewGuid();
