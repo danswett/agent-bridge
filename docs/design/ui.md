@@ -2405,7 +2405,11 @@ machine, online ones first, then the account's offline machines (#213):
          and `load.subscribe`, as `read_machine_load` reads it), never the roster or Home Assistant:
          fixed label/bar/value columns, whole percentages, free GB on Memory, and each bar's own
          freshness mark and word. A host without the load capability, or that refuses it, draws no
-         bars; an offline machine draws none. No heaviest sessions.
+         bars; an offline machine draws none. A Tight or Full card adds one line from the same record
+         (#8910): "Heaviest session: Test run #1622 · CPU 44% · approx. 1.4 GB · 14 processes", the
+         heaviest of all sessions by the host's memory figure, any figure not sent left out, changed in
+         place as figures arrive. A session this page does not hold has no title to show, so no line is
+         drawn. No heaviest-processes line (the protocol names no processes) and no Relieve here (#8911).
     4. **Can run.** Collapsed line "2 agents · 6 models". Open: each agent with its models, efforts and
        contexts exactly as the host lists them. Not reported: the section is hidden.
     5. **Running.** Collapsed line with counts by state, "3 working · 5 idle · 1 needs you", zero

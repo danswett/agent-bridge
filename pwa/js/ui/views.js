@@ -1445,6 +1445,17 @@ function machineLoadBar(bar, label, bars) {
       bar?.free ? h('span', null, ` ${bar.free}`) : null));
 }
 
+// "Test run #1622 · CPU 44% · approx. 1.4 GB · 14 processes" (#8910): the heaviest session by memory
+// on a Tight or Full card, figures not sent left out; null when the page holds no session of that id.
+function heaviestText(heaviest, sessions) {
+  const session = heaviest && sessions.find((s) => s.id === heaviest.session);
+  if (!session) { return null; }
+  const { cpuPercent: cpu, workingSetBytes: bytes, processes: n } = heaviest;
+  const size = bytes >= 1e9 ? `${(bytes / 1e9).toLocaleString(undefined, { maximumFractionDigits: 1 })} GB` : `${Math.round(bytes / 1e6)} MB`;
+  return [displayName(session), cpu == null ? null : `CPU ${Math.round(cpu)}%`, `approx. ${size}`,
+    n == null ? null : `${n} process${n === 1 ? '' : 'es'}`].filter(Boolean).join(' \u00b7 ');
+}
+
 function machineHealth(health) {
   const [mark, word] = HEALTH_WORDS[health?.word] ?? HEALTH_WORDS['not-measured'];
   return h('p', { class: 'tile-health' },
@@ -1486,7 +1497,7 @@ function runningRow(session, hidden) {
 // A machine's tile (#1147 S1), its sections in one order: Header, Health, Can run, Running, Actions.
 // Only what a host reports is shown; freshness is not a health diagnosis. Can run is not reported to
 // this page yet, so it is hidden (rule 4).
-function machineTile({ name, header = null, raw, health, now, bars = null, sessions = [], onSelect, onLaunch, more, expanded = false, showAll = false }) {
+function machineTile({ name, header = null, raw, health, now, bars = null, heaviest = null, sessions = [], onSelect, onLaunch, more, expanded = false, showAll = false }) {
   const why = raw?.held ? `Discovery is held: ${raw.held}` : raw?.readOnly ? `This machine is view only: ${raw.readOnly}` : null;
   const running = runningCounts(sessions) ?? (!raw?.sessions ? 'Not reported yet' : raw.sessions.startsWith('0 ') ? 'No sessions running' : raw.sessions);
   const folded = showAll ? 0 : Math.max(0, sessions.length - RUNNING_SHOWN);
@@ -1511,6 +1522,7 @@ function machineTile({ name, header = null, raw, health, now, bars = null, sessi
     machineHealth(health),
     h('p', { class: 'tile-measured' }, measurementAge(health, now)),
     bars ? machineLoadBar(bars.cpu, 'CPU', bars) : null, bars ? machineLoadBar(bars.memory, 'Memory', bars) : null,
+    heaviest ? h('p', { class: 'tile-heaviest' }, h('span', { class: 'tile-label' }, 'Heaviest session: '), h('span', { class: 'tile-heaviest-value' }, heaviest)) : null,
     h('div', { class: 'tile-running' }, toggle, contents),
     h('div', { class: 'tile-actions' },
       why ? h('p', { class: 'tile-actions-note' }, why)
@@ -1560,11 +1572,15 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // Presence, not the record, is online truth: an offline machine reads Offline whatever it last sent.
   const healths = new Map([...hosts.map((d) => [d.id, health(d.id)]), ...offline.map((k) => [k.id, { word: 'offline' }])]);
   // CPU and Memory come from each online host's own load feed (#8903); a host without one draws no bars.
+  const records = new Map(hosts.map((d) => [d.id, load(d.id)]));
   const loads = new Map(hosts.map((d) => {
-    const record = load(d.id), bars = record == null ? null : loadBars(record, { online: true });
+    const record = records.get(d.id), bars = record == null ? null : loadBars(record, { online: true });
     const free = bars?.memory.percent == null ? null : `${(record.memory.availableBytes / 1e9).toLocaleString(undefined, { maximumFractionDigits: 1 })} GB free`;
     return [d.id, bars ? { ...bars, memory: { ...bars.memory, free } } : null];
   }));
+  // The heaviest session shows only while the roster's band is Tight or Full (#8910).
+  const heaviests = new Map(hosts.map((d) => [d.id, ['tight', 'full'].includes(healths.get(d.id)?.word)
+    ? heaviestText(records.get(d.id)?.heaviest, runningSessions.get(d.id)) : null]));
   // Update all machines (#6365): where two or more can take Update now, and while a run goes.
   const together = updates?.signs === true && (updates.updatingAll === true || (updates.canUpdateAll?.(hosts.map((d) => d.id)) ?? false));
   const allSaid = updates?.allSummary?.() ?? null;
@@ -1599,10 +1615,10 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // update of every machine shown, and a button replaced between a tap's touch and its release
   // takes no click: a tap at startup, with every machine sending its sessions, was lost.
   const key = JSON.stringify([current, together, allSaid, updates?.updatingAll === true, hosts.map((d) => [d.id, d.name, lines.get(d.id).key, rows.get(d.id).key, signInRows.get(d.id).key, diagnoses.get(d.id).key,
-    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context]), healths.get(d.id)?.word ?? null, loads.get(d.id) != null]),
+    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context]), healths.get(d.id)?.word ?? null, loads.get(d.id) != null, heaviests.get(d.id) != null]),
     // lastSeen itself, not only how it reads: Forget sends it, to tell a machine that came back.
     offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null, rows.get(k.id).key]), !!forget, [...restarting], leftNow.map((id) => [id, rows.get(id).key])]);
-  const ageKey = JSON.stringify(hosts.map((d) => { const b = loads.get(d.id); return [d.id, measurementAge(healths.get(d.id), now), b?.state, b?.cpu, b?.memory]; }));
+  const ageKey = JSON.stringify(hosts.map((d) => { const b = loads.get(d.id); return [d.id, measurementAge(healths.get(d.id), now), b?.state, b?.cpu, b?.memory, heaviests.get(d.id)]; }));
   if (drawnAs.get(list) === key) {
     if (drawnMachineHealth.get(list) !== ageKey) {
       // An age or load change must not remove a button between pointer down and release.
@@ -1614,6 +1630,8 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
           tracks[0]?.replaceWith(machineLoadBar(bars.cpu, 'CPU', bars));
           tracks[1]?.replaceWith(machineLoadBar(bars.memory, 'Memory', bars));
         }
+        const heaviest = row.querySelector('.tile-heaviest-value');
+        if (heaviest) { heaviest.textContent = heaviests.get(row.dataset.deviceId); }
       }
       drawnMachineHealth.set(list, ageKey);
     }
@@ -1633,7 +1651,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
       id: d.id, name: d.name, select: () => onSelect(d.id), selected,
       facts: lines.get(d.id).el, state: selected ? 'Viewing' : 'Online',
       tile: (header) => machineTile({
-        name: d.name, header, raw: facts?.(d.id) ?? null, health: healths.get(d.id), now, bars: loads.get(d.id), sessions: runningSessions.get(d.id), onSelect: () => onSelect(d.id), onLaunch: () => onLaunch(d.id),
+        name: d.name, header, raw: facts?.(d.id) ?? null, health: healths.get(d.id), now, bars: loads.get(d.id), heaviest: heaviests.get(d.id), sessions: runningSessions.get(d.id), onSelect: () => onSelect(d.id), onLaunch: () => onLaunch(d.id),
         more: [rows.get(d.id).el, signInRows.get(d.id).el, diagnoses.get(d.id).el], expanded: expanded.has(d.id), showAll: showingAll.has(d.id),
       }),
     });

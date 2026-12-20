@@ -30,7 +30,7 @@ export function readSessionLoad(raw) {
   return read;
 }
 
-// Complete record reading is separate from the feed's guarded bars-only projection.
+// Complete record reading is separate from the feed's guarded projection: bars and one heaviest session.
 export function readMachineLoad(raw) {
   const data = members(raw);
   if (!data) { return null; }
@@ -66,8 +66,18 @@ function readLoad(raw) {
   const { state, ageMs, staleAfterMs } = raw;
   const cpu = numbers(raw.cpu, ['percent']), memory = numbers(raw.memory, ['totalBytes', 'availableBytes']);
   if (cpu.percent > 100) { delete cpu.percent; }
+  const heaviest = heaviestSession(raw.sessions);
   return { state, ageMs, staleAfterMs, ...(Object.keys(cpu).length ? { cpu } : {}),
-    ...(Object.keys(memory).length ? { memory } : {}) };
+    ...(Object.keys(memory).length ? { memory } : {}), ...(heaviest ? { heaviest } : {}) };
+}
+
+// The heaviest of all sessions by the host's memory figure, for a Tight or Full card (#8910).
+function heaviestSession(raw) {
+  let top = null;
+  for (const s of Array.isArray(raw) ? raw.map(readSessionLoad) : []) {
+    if (nonnegative(s?.workingSetBytes) && !(top?.workingSetBytes >= s.workingSetBytes)) { top = s; }
+  }
+  return top && { session: top.session, workingSetBytes: top.workingSetBytes, ...numbers(top, ['cpuPercent', 'processes']) };
 }
 
 // Attach to a machine's existing HostClient after hello; wiring belongs to the tile slice.
