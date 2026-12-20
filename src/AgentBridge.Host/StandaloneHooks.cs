@@ -361,6 +361,7 @@ public sealed partial class StandaloneHooks(
         }
         var instructions = ManagedInstructions.Plan(Instructions(agent), profile, removing: true);
         var mcp = agent == "copilot" ? McpPlan(false) : null;
+        var otherMcp = agent == "copilot" ? null : await PlanMcpRemovalAsync(agent, executable, output, ct);
         var original = agent == "claude" && root is not null ? ClaudeOriginal(root, output) : null;
         Preflight(agent, removing: true);
         output.WriteLine($"{(dryRun ? "Would remove" : "Removing")} only {agent} hooks owned by {profile}.");
@@ -375,6 +376,7 @@ public sealed partial class StandaloneHooks(
         // A person removing Copilot's setup removes slipgates with it; a later setup without the MCP tick must not bring it back at serve start.
         if (agent == "copilot") { SetMcpOptOut("the person removed Copilot's setup"); }
         mcp?.Apply(output);
+        if (otherMcp is not null) { await otherMcp(ct); }
         if (agent == "codex")
         {
             if (present)

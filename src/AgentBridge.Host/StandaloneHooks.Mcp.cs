@@ -39,14 +39,7 @@ public sealed partial class StandaloneHooks
         var transport = JsonSerializer.SerializeToNode(new { type = "stdio", command = command.Command, args = command.Args,
             env = new Dictionary<string, string> { ["AGENT_BRIDGE_ROOT"] = Path.GetDirectoryName(profile)!, ["AGENT_BRIDGE_PROFILE"] = Path.GetFileName(profile) },
             env_vars = Array.Empty<string>(), cwd = (string?)null })!;
-        async Task<JsonObject[]> Entries(CancellationToken token)
-        {
-            var text = await RunCodexAsync(executable, ["mcp", "list", "--json"], token);
-            if (JsonNode.Parse(text) is not JsonArray list || list.Any(n => n is not JsonObject || n["name"] is not JsonValue)
-                || list.Select(n => (string?)n!["name"]).Distinct(StringComparer.Ordinal).Count() != list.Count)
-                throw new InvalidDataException("Codex MCP inventory is unreadable; no changes made.");
-            return list.OfType<JsonObject>().Where(n => (string?)n["name"] is "slipgates" or "agent-bridge").ToArray();
-        }
+        Task<JsonObject[]> Entries(CancellationToken token) => CodexMcpEntriesAsync(executable, token);
         var entries = Directory.Exists(homes.Codex) ? await Entries(ct) : [];
         if (entries.Length > 1) { throw new InvalidOperationException("Both MCP names exist in Codex; inspect them before setup."); }
         var current = entries.SingleOrDefault();
@@ -101,6 +94,53 @@ public sealed partial class StandaloneHooks
             var saved = new JsonObject { ["profile"] = profile, ["transport"] = transport.DeepClone() };
             if (ownerBefore != MigrationRecord.Hash(Bytes(saved))) { DurableFile.Replace(ownerPath, Bytes(saved), ownerBefore); }
             else if (MigrationRecord.Hash(ownerPath) != ownerBefore) { throw new DurableFile.ChangedMeanwhileException(ownerPath); }
+        };
+    }
+
+    async Task<JsonObject[]> CodexMcpEntriesAsync(string executable, CancellationToken token)
+    {
+        var text = await RunCodexAsync(executable, ["mcp", "list", "--json"], token);
+        if (JsonNode.Parse(text) is not JsonArray list || list.Any(n => n is not JsonObject || n["name"] is not JsonValue)
+            || list.Select(n => (string?)n!["name"]).Distinct(StringComparer.Ordinal).Count() != list.Count)
+            throw new InvalidDataException("Codex MCP inventory is unreadable; no changes made.");
+        return list.OfType<JsonObject>().Where(n => (string?)n["name"] is "slipgates" or "agent-bridge").ToArray();
+    }
+
+    // #9015: removing Claude's or Codex's setup takes this profile's MCP entry with it, as Copilot's McpPlan(false) does, so
+    // uninstall can delete the shim that entry names. Planned before any change: without an ownership record nothing is
+    // touched; a foreign record, or an owned entry someone edited, refuses the whole removal with nothing changed.
+    async Task<Func<CancellationToken, Task>?> PlanMcpRemovalAsync(string agent, string? executable, TextWriter output, CancellationToken ct)
+    {
+        if (agent == "claude")
+        {
+            var host = McpCommand.Direct(Path.Combine(Path.GetDirectoryName(hookSource)!, "agent-bridge-host.exe"));
+            var plan = CopilotMcpRegistration.Plan(Home(agent), profile, host.Command, false,
+                configPath: UsageOptions.ClaudeAccountFor(homes.Claude, homes.ClaudeConfigDirExplicit), args: host.Args, direct: host.Command);
+            return _ => { plan.Apply(output); return Task.CompletedTask; };
+        }
+        if (agent != "codex") { return null; }
+        var ownerPath = Path.Combine(homes.Codex, "agent-bridge-mcp.json");
+        var ownerBefore = MigrationRecord.Hash(ownerPath);
+        if (ownerBefore == null) { return null; }
+        var owner = Read(ownerPath);
+        if ((string?)owner["profile"] is not { } owned || !Same(owned, profile) || owner["transport"] is not JsonObject recorded)
+            throw new InvalidOperationException("Foreign Codex MCP ownership record; no changes made.");
+        var entries = await CodexMcpEntriesAsync(executable!, ct);
+        if (entries.Length > 1 || entries.Length == 1 && !JsonNode.DeepEquals(entries[0]["transport"], recorded))
+            throw new InvalidOperationException("Codex MCP entry is foreign or edited, so it is not this profile's MCP server; no changes made.");
+        var current = entries.SingleOrDefault();
+        return async token =>
+        {
+            if (current != null)
+            {
+                var config = Path.Combine(homes.Codex, "config.toml");
+                if (File.Exists(config)) { output.WriteLine($"Prior Codex config backup: {CopilotMcpRegistration.Backup(config, File.ReadAllBytes(config))}."); }
+                await RunCodexAsync(executable!, ["mcp", "remove", (string)current["name"]!], token);
+                if ((await CodexMcpEntriesAsync(executable!, token)).Length != 0)
+                    throw new InvalidOperationException("Codex did not remove its slipgates MCP entry; inspect its config and backup before retrying.");
+                output.WriteLine($"Removed slipgates MCP server from {config}.");
+            }
+            DurableFile.Remove(ownerPath, ownerBefore);
         };
     }
 }
