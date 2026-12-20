@@ -95,6 +95,9 @@ public sealed class UpdateObserverTests : IDisposable
         GC.WaitForPendingFinalizers();
         end.Set();
         first.Join();
+        // Nor may one after the first thread has ended, before the replacement takes it (#8769).
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
         var replacement = RunOnThread(() =>
         {
             using var singleton = observers.Take(TimeSpan.FromSeconds(5));
