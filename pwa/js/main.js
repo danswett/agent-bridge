@@ -1062,6 +1062,7 @@ function begin(account) {
     forgets.reconcile(now ?? []);
   });
   connection.on('presence', () => page.drawMachines());
+  connection.on('registry', () => page.drawMachines());
   connection.on('log', (line) => {
     const code = line.startsWith('relay message: ') ? 'relay-message-error' : line.startsWith('undeliverable to ') ? 'relay-undeliverable' : 'transport-error';
     feedbackDiagnostics.recordLog(code);

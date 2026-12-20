@@ -1418,6 +1418,18 @@ const HEALTH_WORDS = {
   'not-measured': ['\u25cb', 'Not measured yet'], offline: ['\u2298', 'Offline'],
 };
 
+// A live roster record's health band (roster.md `health.load`), or null: never a figure.
+export function rosterHealth(record) {
+  const load = record?.health?.load;
+  if (load == null || typeof load !== 'object') { return null; }
+  const measuredAt = typeof load.measuredAt === 'string' ? Date.parse(load.measuredAt) : NaN;
+  return {
+    word: ['healthy', 'tight', 'full'].includes(load.value) ? load.value : 'not-measured',
+    state: ['fresh', 'partial', 'stale', 'unavailable'].includes(load.state) ? load.state : null,
+    measuredAt: Number.isFinite(measuredAt) ? measuredAt : null,
+  };
+}
+
 // "Updated 12 s ago" or "Last measured 4 min ago", from the record's time (ui.md §6.6.1 rule 3).
 function measurementAge(health, now) {
   if (health?.measuredAt == null) { return ''; }

@@ -10,7 +10,7 @@
 //   * a machine that can't be reached says so in a line of its own, and the others go on;
 //   * the launch panel asks which machine to launch on, starting from the one last used.
 import { h } from './dom.js';
-import { SessionListView, renderMachines, renderMachineTabs } from './views.js';
+import { SessionListView, renderMachines, renderMachineTabs, rosterHealth } from './views.js';
 import { LaunchPanel } from './launch-view.js';
 import { AnswerService } from '../answer-service.js';
 import { TurnClock } from '../turn-clock.js';
@@ -1194,6 +1194,8 @@ export class SessionsPage {
   drawMachines() {
     const { hosts, connection, $ } = this;
     const presence = connection.presence;
+    // Health is each machine's band from its live roster record (#8913); a stale copy is not now.
+    const bands = new Map((connection.registry?.snapshot() ?? []).filter((m) => m.live).map((m) => [m.id, rosterHealth(m.record)]));
     // A machine picked on the Machines page shows its sessions.
     const n = renderMachines($('machine-list'), {
       presence, me: this.me, current: hosts.selection,
@@ -1212,6 +1214,7 @@ export class SessionsPage {
         return stale && !stale.grace ? [] : hosts.link(id)?.store.list() ?? [];
       },
       load: (id) => this.#loads?.load(id) ?? null,
+      health: (id) => bands.get(id) ?? null,
       known: connection.known ?? null,
       forget: this.forget,
       updates: this.updates,
