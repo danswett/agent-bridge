@@ -57,11 +57,18 @@ async function typeAndMeasure(page, input, text) {
 }
 
 for (const profile of [
-  { name: 'windows', platform: 'windows', viewport: { width: 1280, height: 800 }, hasTouch: false },
-  { name: 'ipad', platform: 'ipados', viewport: { width: 1024, height: 1366 }, hasTouch: true },
+  // readPlatform reads the user agent: a desktop browser's, and an iPad's, which asks for pages as a Mac.
+  {
+    name: 'windows', platform: 'windows', viewport: { width: 1280, height: 800 }, hasTouch: false,
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  },
+  {
+    name: 'ipad', platform: 'ipados', viewport: { width: 1024, height: 1366 }, hasTouch: true,
+    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+  },
 ]) {
   test.describe(`typing performance ${profile.name}`, () => {
-    test.use({ viewport: profile.viewport, hasTouch: profile.hasTouch, deviceScaleFactor: 1 });
+    test.use({ viewport: profile.viewport, hasTouch: profile.hasTouch, userAgent: profile.userAgent, deviceScaleFactor: 1 });
     test.beforeEach(async ({ page, context }) => {
       await context.route('**/*', (route) => {
         const url = new URL(route.request().url());
