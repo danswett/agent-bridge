@@ -6301,25 +6301,29 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     }
 
     // #8945 (a): a host that committed its departure has already closed delivery, so a turn wait could only
-    // outlast the departure watchdog; that stop asks for none. A device's Install press still lets turns finish (#8864).
+    // outlast the departure watchdog; that stop asks for none. Only that press skips it: a device's Install press and the
+    // person's own Restart to update still let turns finish (#8864), with the same wait.
     [Theory]
     [Trait("Category", "Network")]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task A_departed_Update_now_stops_without_a_turn_wait_and_a_device_press_keeps_it(bool now)
+    [InlineData("now")]
+    [InlineData("press")]
+    [InlineData("local")]
+    public async Task Only_a_departed_Update_now_stops_without_a_turn_wait(string kind)
     {
         prefs = prefs with { AutoUpdate = false };
         await StartAsync();
         Departs(Committed);
 
-        if (now) { await NowAsync(); }
-        else { await PressAsync(); }
+        if (kind == "now") { await NowAsync(); }
+        else if (kind == "press") { await PressAsync(); }
+        else { Assert.Null(await auto.RestartToUpdateAsync(_ => Task.FromResult(true))); }
         await Wait.UntilAsync(() => updater.Applied, "the install", FakeHost.Patience);
 
         var stop = Assert.Single(host.Sent(HostOps.Stop));
         var wait = stop.TryGetProperty("turnWait", out var w) && w.ValueKind == System.Text.Json.JsonValueKind.String ? w.GetString() : null;
-        Assert.Equal(now, wait is null);
-        if (now) { Assert.Equal([Press], Departed()); }
+        if (kind == "now") { Assert.Null(wait); }
+        else { Assert.Equal(HostStopRequest.PersonTurnWait, TimeSpan.Parse(wait!, System.Globalization.CultureInfo.InvariantCulture)); }
+        if (kind == "now") { Assert.Equal([Press], Departed()); }
         else { Assert.Empty(Departed()); }
     }
 
