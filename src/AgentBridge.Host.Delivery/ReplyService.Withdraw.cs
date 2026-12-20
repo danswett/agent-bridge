@@ -16,6 +16,10 @@ public sealed partial class ReplyService
     // P1: the box read empty before the host pressed anything, so its words may have been sent (a person's Enter, or the
     // agent taking the prompt): nothing was taken out, so the send is never offered again.
     internal const string EmptiedUnpressed = "emptied-unpressed";
+    // #8527: the transcript moved past the handoff's boundary while it was being taken out, so an empty box no longer proves
+    // the host's press emptied it (a queued Enter may have sent the words): nothing more is pressed or offered again.
+    internal const string TranscriptAdvanced = "transcript-advanced";
+    internal const string ForeignDraft = "foreign-draft";
     // Sessions whose box may still hold words of a stopped handoff that could not be taken out, with the process they
     // were typed into: every later send to that process is refused as occupied until its box reads empty.
     readonly ConcurrentDictionary<string, (int Pid, string Words)> fragments = new(StringComparer.Ordinal);
@@ -26,14 +30,16 @@ public sealed partial class ReplyService
     // stopped handoff back out. Both are one fenced send held to the pinned box (#6337 ratchet: no new sites).
     Task<InjectionResult> ResumeKeysAsync(int pid, KeyPlan plan) => injector.InjectAsync(pid, plan);
 
-    // One stopped handoff's take-back, shared by the first try and every resume: Owned is only what the host proved it
-    // typed; Unchanged holds the transcript to where the handoff began; Pressed survives a failed look after a clear; Lost,
-    // once the box showed anything else or the transcript moved, means nothing is ever pressed for it again.
-    internal sealed class Taking(AgentKind agent, int pid, string owned, Func<string?> fence, Func<bool> unchanged, bool requireIdle, IReadOnlyList<ScreenRow> was)
+    // One stopped handoff's take-back, shared by the first try and every resume: Owned is what the handoff planned and
+    // Typed how many of its characters the sends provably put there; Unchanged holds the transcript to where the handoff
+    // began; Pressed survives a failed look after a clear; Lost, once the box showed anything else, means nothing is ever
+    // pressed for it again.
+    internal sealed class Taking(AgentKind agent, int pid, string owned, int typed, Func<string?> fence, Func<bool> unchanged, bool requireIdle, IReadOnlyList<ScreenRow> was)
     {
         public AgentKind Agent { get; } = agent;
         public int Pid { get; } = pid;
         public string Owned { get; } = owned;
+        public int Typed { get; } = typed;
         public Func<string?> Fence { get; } = fence;
         public Func<bool> Unchanged { get; } = unchanged;
         public bool RequireIdle { get; } = requireIdle;
@@ -42,26 +48,14 @@ public sealed partial class ReplyService
         public bool Lost;
     }
 
-    // Whether the box shows exactly a start of `owned`, spaces and wraps as typed (Claude). Codex is never pressed.
-    static bool OwnsStart(AgentKind agent, Composer box, string owned)
-    {
-        if (agent != AgentKind.Claude) { return box.Holds(owned) || box.Begins(owned); }
-        static int Dense(string text) => text.Count(c => !char.IsWhiteSpace(c));
-        var dense = Dense(box.Content);
-        for (int n = owned.Length, seen = Dense(owned); n > 0 && seen >= dense; seen -= char.IsWhiteSpace(owned[--n]) ? 0 : 1)
-        {
-            if (seen == dense && box.HoldsExactly(agent, owned[..n])) { return true; }
-        }
-        return false;
-    }
-
     // Takes the typed start of `Owned` back out of the box with end-of-line then clear-to-start, read back before
-    // every press and after it (a last look follows the last press), under the fence, the transcript boundary and the
-    // screen checks the handoff was typed under, until the box reads empty. Null when it does after a press of the host's
-    // and the transcript has not moved; EmptiedUnpressed when it empties otherwise, so its words may have been sent;
-    // "foreign-draft" when the box holds anything but a start of these words, or did once; "transcript-advanced" when the
-    // transcript moved; "composer-unverified" when it cannot be shown either way. Codex is never pressed: it ignores control
-    // characters sent as characters (only real key events edit its box), so its words are left marked instead.
+    // every press and after it (a last look follows the last press), under the fence and screen checks the handoff was
+    // typed under, until the box reads empty. Null when it does after a press of the host's; EmptiedUnpressed when it was
+    // empty before any; ForeignDraft when the box holds anything that is not, character for character, the start of the
+    // `Typed` characters of these words the sends put there (or ever did); TranscriptAdvanced when the transcript moved past
+    // the handoff's boundary before a press or before an empty box could be credited to one; "composer-unverified" when it
+    // cannot be shown either way. Codex is never pressed: it ignores control characters sent as characters (only real key
+    // events edit its box), so its words are left marked instead.
     async Task<string?> WithdrawAsync(Taking t)
     {
         for (var round = 0; round <= WithdrawRounds; round++)
@@ -70,10 +64,14 @@ public sealed partial class ReplyService
             try { screen = await injector.ReadScreenAsync(t.Pid); }
             catch (Exception e) { log($"could not read the screen to take back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
             if (screen.Rows is not { } rows || Find(t.Agent, rows, rows.Count, t.Owned, screen.Cursor) is not { } box) { return "composer-unverified"; }
-            if (box.Empty) { return t.Pressed && !t.Lost && t.Unchanged() ? null : EmptiedUnpressed; }
-            if (t.Lost) { return "foreign-draft"; }
-            if (!t.Unchanged()) { t.Lost = true; return "transcript-advanced"; }
-            if (!OwnsStart(t.Agent, box, t.Owned)) { t.Lost = true; return "foreign-draft"; }
+            if (box.Empty) { return !t.Pressed || t.Lost ? EmptiedUnpressed : t.Unchanged() ? null : TranscriptAdvanced; }
+            // #8527: once the box held someone else's words it is never pressed on again, whatever it shows later.
+            if (t.Lost) { return ForeignDraft; }
+            // #8527 review (r4987542642): a box showing every planned word still claims only what was provably written.
+            if (t.Agent == AgentKind.Claude ? !box.BeginsExactly(t.Agent, t.Owned, t.Typed) : !box.Holds(t.Owned) && !box.Begins(t.Owned)) { t.Lost = true; return ForeignDraft; }
+            // #8527 review (GsvUR): read before any reason not to press (Codex, a moved fence, the last round), so words
+            // that may have been sent are never parked as unverified and offered again.
+            if (!t.Unchanged()) { return TranscriptAdvanced; }
             // Codex draws no rules round its box, so one that moved may have taken in rows above it: it is left alone.
             if (t.Agent == AgentKind.Codex && t.Was.Count > 0 && box.Rows[0].Row != t.Was[0].Row) { return "composer-unverified"; }
             if (round == WithdrawRounds || t.Agent == AgentKind.Codex || t.Fence() is not null) { return "composer-unverified"; }
@@ -114,6 +112,12 @@ public sealed partial class ReplyService
                     {
                         fragments.TryRemove(session.Id, out _);
                         log($"a stopped lane handoff {requestId} left {Short(session.Id)}'s box without the host taking it out; not offered again");
+                        return null;
+                    }
+                    // #8527: the transcript moved, so what is or was in the box may have been sent: it stays marked, never offered again.
+                    if (left == TranscriptAdvanced)
+                    {
+                        log($"a stopped lane handoff {requestId} for {Short(session.Id)} met a transcript that moved on; not offered again");
                         return null;
                     }
                     if (left is not null) { return left; }
