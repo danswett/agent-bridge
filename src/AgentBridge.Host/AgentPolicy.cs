@@ -37,6 +37,9 @@ public sealed record AgentPolicy
     // Copilot launches and adoptions on this host. On unless stated false (owner, Dec 15: headless is the default); turning it
     // off never strands an inbox-owned or adopting session.
     public bool HeadlessCopilot { get; init; }
+    // agents.roster.shareMetadata (#4972 R4a-0; docs/protocol/fleet-registry-extension.md, consent): the person's consent to publish
+    // session metadata groups. Off unless stated true, whatever agents.restrictions says; read fresh for each publish.
+    public bool RosterShareMetadata { get; init; }
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -106,6 +109,14 @@ public sealed record AgentPolicy
                     {
                         if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; headlessStated = true; }
                         else { Unknown($"agents.headless.{h.Name}", problems); }
+                    }
+                    break;
+                case "roster":
+                    if (!Object(p.Value, "agents.roster", problems, out var roster)) { return Denied(problems); }
+                    foreach (var r in roster.EnumerateObject())
+                    {
+                        if (r.Name == "shareMetadata") { policy = policy with { RosterShareMetadata = Bool(r.Value, "agents.roster.shareMetadata", problems) }; }
+                        else { Unknown($"agents.roster.{r.Name}", problems); }
                     }
                     break;
                 case "endWhenIdle":
