@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { cpSync, existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildSite, builtAt, contentSecurityPolicy, shellFiles } from '../../tools/build-site.mjs';
+import { FILES, buildSite, builtAt, contentSecurityPolicy, shellFiles } from '../../tools/build-site.mjs';
 
 const pwa = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const scratch = path.join(pwa, '.site', 'unit-build');
@@ -13,7 +13,7 @@ const sw = (dir) => readFileSync(path.join(dir, 'sw.js'), 'utf8');
 // A copy of the app to change, so the real one is never touched.
 function appCopy(name) {
   const root = out(name);
-  for (const f of ['index.html', 'app.css', 'text-size-boot.js', 'design', 'sw.js', 'manifest.webmanifest', 'icon.svg', 'icons', 'js', 'fixtures']) {
+  for (const f of FILES) {
     cpSync(path.join(pwa, f), path.join(root, f), { recursive: true });
   }
   return root;
