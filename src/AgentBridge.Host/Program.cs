@@ -573,14 +573,11 @@ async Task<int> ServeAsync(HostHandover handover)
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
     // An update's stop also suspends the headless keepers (HeadlessLauncher.SuspendForUpdate), composed once they exist: null while one is in a
     // turn, so the stop is refused busy and the updater tries again; given back (the update not stopping the host after all), they are resumed.
-    Func<Task<IDisposable?>>? suspendKeepers = null;
-    async Task<IDisposable?> PrepareUpdateStop(CancellationToken cancellation)
-    {
-        var fence = await plannedStops.PrepareStopAsync(HostStopRequest.ReplacementFence, cancellation);
-        if (fence is null || suspendKeepers is not { } suspend) { return fence; }
-        if (await suspend() is not { } suspended) { fence.Dispose(); return null; }
-        return new Released(() => { suspended.Dispose(); fence.Dispose(); });
-    }
+    // A person's press first holds them as their turns end, before the fence (holdTurns, #8864).
+    Func<TimeSpan, CancellationToken, Task<IDisposable>>? holdTurns = null;
+    Func<IDisposable?, CancellationToken, Task<IDisposable?>>? suspendKeepers = null;
+    Task<IDisposable?> PrepareUpdateStop(TimeSpan? turnWait, CancellationToken cancellation) => plannedStops.PrepareUpdateStopAsync(
+        turnWait is { } wait && holdTurns is { } hold ? ct => hold(wait, ct) : null, suspendKeepers, cancellation);
     async Task StopOnCancelAsync()
     {
         try { if (await PrepareStop() is not null) { stop.Cancel(); } }
@@ -868,7 +865,7 @@ async Task<int> ServeAsync(HostHandover handover)
         () => new VelopackHostUpdates(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, profile, VelopackHostUpdates.StopForUpdate(() => usageMonitor?.AbandonProbesForUpdate(), stop.Cancel), Log,
             ready: ct => HostUpdateGate.ReadyAsync(HostUpdateGate.OtherHosts, usageMonitor is null ? null : usageMonitor.SettleProbesAsync, ct,
                 ownsProbes: HostUpdateGate.OwnsProbes(Identity.DefaultRoot, identity.Folder, Log)),
-            prepareStop: () => PrepareUpdateStop(default)));
+            prepareStop: () => PrepareUpdateStop(null, default)));
     // Home Assistant's refusals of this machine, counted with every other process of this user so a
     // rejected token is never repeated into a ban (#227); the app shows what it says.
     var haAuth = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(identity.Folder), log: Log);
@@ -1002,7 +999,9 @@ async Task<int> ServeAsync(HostHandover handover)
         activations: new AgentBridge.Host.Fleet.FleetActivations(identity.Folder, hostMeter.Time.For("FleetActivations"), Log),
         errors: new AgentBridge.Host.Fleet.DurableSessionErrors(identity.Folder, hostMeter.Time.For("DurableSessionErrors"), Log),
         // Roster cut 7b (#6122): a Copilot execution's CLI version, used only with rosterExecutionIdentityV1 (off today).
-        cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of);
+        cliVersion: new AgentBridge.Host.Fleet.FleetCliVersions(options.CopilotHome, hostMeter.Time.For("FleetCliVersions")).Of,
+        // FABLE-TURNS-REVIEW step 2: mail a headless keeper holds behind its open turn, from its fresh turn report.
+        turnHold: id => headless.Channels.TurnOf(id, DateTimeOffset.UtcNow) is { Turn: var t } ? (t.Since, t.Held, t.Urgent) : null);
     if (laneComposition is not null) { laneComposition.Screens.Observed += fleetPublication.MetadataCommitted; }
     fleetPublication.Published = rosterStats.Published;
     fleetNames.Committed += fleetPublication.MetadataCommitted;
@@ -1468,15 +1467,18 @@ async Task<int> ServeAsync(HostHandover handover)
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
     if (local is not null) { launcher.ResumeSuspended(stop.Token); }
-    suspendKeepers = async () =>
+    void ResumeAfter(IReadOnlyList<AgentBridge.Inbox.Launch.KeeperProcess> ended) => _ = Task.Run(async () =>
     {
-        if (await headless.SuspendForUpdateAsync() is not { } suspension) { return null; }
-        var resume = new Released(() => _ = Task.Run(async () =>
-        {
-            try { await headless.KeepersEndedAsync(suspension.Ended, stop.Token); }
-            catch (OperationCanceledException) { return; }
-            if (local is not null) { launcher.ResumeSuspended(stop.Token); }
-        }));
+        try { await headless.KeepersEndedAsync(ended, stop.Token); }
+        catch (OperationCanceledException) { return; }
+        if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+    });
+    headless.LinkLost = ResumeAfter;
+    holdTurns = async (wait, ct) => await headless.HoldTurnsAsync(wait, ct);
+    suspendKeepers = async (held, ct) =>
+    {
+        if (await headless.SuspendForUpdateAsync(held as HeadlessLauncher.TurnHold, ct) is not { } suspension) { return null; }
+        var resume = new Released(() => ResumeAfter(suspension.Ended));
         if (suspension.Complete) { return resume; }
         resume.Dispose();
         return null;
@@ -1594,6 +1596,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 // Cut 14 (#5728): same reader floor as laneHold.
                 relaySupportsLastTool: relay.Capabilities.Contains(RosterLastTool.RelayCapability),
                 relaySupportsTurn: relay.Capabilities.Contains(RosterTurn.RelayCapability),
+                relaySupportsTurnHold: relay.Capabilities.Contains(RosterTurnHold.RelayCapability),
                 relaySupportsReplaces: relay.Capabilities.Contains(RosterReplaces.RelayCapability),
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
