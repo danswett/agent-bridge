@@ -273,6 +273,8 @@ export class HistoryView {
   // turns are put in above it. onSettled(): the older turns held are all drawn.
   anchor = (change) => change();
   onSettled = () => {};
+  // onSliced(): a slice of older turns, and their gaps, was just put in place.
+  onSliced = () => {};
 
   // True while older turns held are waiting to be drawn.
   get pending() { return this.#backlog.length > 0; }
@@ -410,6 +412,7 @@ export class HistoryView {
       const top = this.element.querySelector(':scope > .history-turn');
       this.anchor(() => { if (top) { top.before(...nodes); } else { this.element.append(...nodes); } this.element.hidden = false; });
             this.#ticker.refresh();
+      this.onSliced();
     }
     if (this.#backlog.length) { this.#schedule(); } else { this.onSettled(); }
   }

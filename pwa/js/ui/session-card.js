@@ -741,6 +741,7 @@ export class SessionCard {
       }
     };
     this.turns.onSettled = () => this.#wantEarlier();
+    this.turns.onSliced = () => this.#retryLostFocus();
     this.turns.onLoadEarlier = () => this.#loadEarlier();
     this.turns.gapNode = (id) => { const g = this.#gapGroups.get(id); return g && !g.events.hidden ? g.events : null; };
     this.turns.leadNode = () => (this.#earlier.events.hidden ? null : this.#earlier.events);
