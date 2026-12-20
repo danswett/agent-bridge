@@ -29,8 +29,7 @@ public sealed class TypedDeliveryContractGuardTests
         var root = new DirectoryInfo(AppContext.BaseDirectory);
         while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
         // A runtime skip passes in the log like a test that ran.
-        var contract = File.ReadAllText(Path.Combine(root.FullName, "tests", "AgentBridge.Host.Tests", "TypedDelivery", "TypedDeliveryContractTests.cs"));
-        Assert.DoesNotMatch(@"Assert\.Skip|SkipException|Skip\.(?:If|Unless)|\bSkip(?:When|Unless)\b", contract);
+        Assert.Empty(RuntimeSkips(Path.Combine(root.FullName, "tests", "AgentBridge.Host.Tests", "TypedDelivery")));
         // quality/README.md states this policy in prose that names the guard and Skip; prose never filters a test run.
         var sources = Directory.EnumerateFiles(Path.Combine(root.FullName, ".github"), "*", SearchOption.AllDirectories)
             .Concat(Directory.EnumerateFiles(Path.Combine(root.FullName, "quality"), "*", SearchOption.AllDirectories))
@@ -39,6 +38,26 @@ public sealed class TypedDeliveryContractGuardTests
         Assert.DoesNotContain(sources, f => f.EndsWith(".md", StringComparison.OrdinalIgnoreCase));
         foreach (var file in sources)
             Assert.Empty(Exclusions(File.ReadAllText(file)).Select(e => $"{Path.GetRelativePath(root.FullName, file)}: {e}"));
+    }
+
+    // The contract's cases may sit in partial files (#9007), each read for a runtime skip.
+    static IEnumerable<string> RuntimeSkips(string folder) =>
+        Directory.EnumerateFiles(folder, "TypedDeliveryContractTests.cs")
+            .Where(f => Regex.IsMatch(File.ReadAllText(f), @"Assert\.Skip|SkipException|Skip\.(?:If|Unless)|\bSkip(?:When|Unless)\b"))
+            .Select(f => Path.GetFileName(f));
+
+    [Fact]
+    public void A_runtime_skip_in_a_partial_file_of_the_contract_is_caught()
+    {
+        var folder = Directory.CreateTempSubdirectory("typed-contract-").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(folder, "TypedDeliveryContractTests.cs"), "public sealed partial class TypedDeliveryContractTests { }");
+            File.WriteAllText(Path.Combine(folder, "TypedDeliveryContractTests.Probe.cs"),
+                "public sealed partial class TypedDeliveryContractTests\n{\n    [Fact]\n    public void Contract_probe() => Assert" + ".Skip(\"later\");\n}\n");
+            Assert.Equal(["TypedDeliveryContractTests.Probe.cs"], RuntimeSkips(folder));
+        }
+        finally { Directory.Delete(folder, true); }
     }
 
     static List<MethodInfo> ContractMethods() =>
