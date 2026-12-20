@@ -9,7 +9,8 @@
 // does. The model, SHA and pid are in Details.
 //
 // The view: a header (title; one meta line of glyph · status · machine · repository; Pin,
-// Details, and the inspector's toggle, or on a phone Back and an overflow menu), then the
+// Details, or at three panes the inspector's toggle in its place (#1247), or on a phone Back and
+// an overflow menu), then the
 // conversation (your last message as a bubble, or a prompt you didn't type as a collapsed line in
 // agent colour (#489), the main agent's label and reply with its
 // reasoning behind "Show reasoning", the question as a Needs you card) over the reply box; and
@@ -558,7 +559,7 @@ export class SessionCard {
     Object.assign(this, { hostId, historyStore: history, fetchDetail, fetchDelegate, machineName, machineNameOf, labelled, answering, onSelect, onPin, onBack, layout, viewing });
     this.#stale = stale;
     const n = ++seq;
-    this.ids = { row: `s${n}-row`, glyph: `s${n}-glyph`, unread: `s${n}-unread`, title: `s${n}-title`, conversation: `s${n}-conversation`, tools: `s${n}-tools`, details: `s${n}-details`, tabC: `s${n}-tab-c`, tabD: `s${n}-tab-d`, tabT: `s${n}-tab-t`, delegates: `s${n}-delegates`, delegate: `s${n}-delegate`, prompt: `s${n}-prompt`, events: `s${n}-events` };
+    this.ids = { row: `s${n}-row`, glyph: `s${n}-glyph`, unread: `s${n}-unread`, title: `s${n}-title`, conversation: `s${n}-conversation`, tools: `s${n}-tools`, details: `s${n}-details`, tabC: `s${n}-tab-c`, tabD: `s${n}-tab-d`, tabT: `s${n}-tab-t`, delegates: `s${n}-delegates`, delegate: `s${n}-delegate`, inspector: `s${n}-inspector`, prompt: `s${n}-prompt`, events: `s${n}-events` };
     this.#buildRow();
     this.#buildView();
     this.#stopSpinners = pauseCardSpinners(this.view.ownerDocument, [this.element, this.view]);
@@ -603,7 +604,7 @@ export class SessionCard {
     e.statusLine = h('p', { class: 'status-line' }, e.glyph, e.meta);
     e.pin = h('button', { type: 'button', class: 'icon-button pin', 'aria-pressed': 'false', 'aria-label': 'Pin', title: 'Pin', onclick: () => this.onPin(this, !this.#pinned) }, designIcon('pin', { cls: 'ab-icon-20' }));
     e.detailsButton = h('button', { type: 'button', class: 'icon-button details-button', 'aria-pressed': 'false', 'aria-controls': this.ids.details, 'aria-label': 'Details', title: 'Details', onclick: () => this.showDetails() }, designIcon('inspector', { cls: 'ab-icon-20' }));
-    e.inspectorButton = h('button', { type: 'button', class: 'icon-button inspector-button', 'aria-label': 'Hide inspector', title: 'Hide inspector', onclick: () => this.onInspector?.() }, designIcon('sidebar', { cls: 'ab-icon-20' }));
+    e.inspectorButton = h('button', { type: 'button', class: 'icon-button inspector-button', 'aria-label': 'Hide the inspector', title: 'Hide the inspector', 'aria-expanded': 'true', 'aria-controls': this.ids.inspector, onclick: () => this.onInspector?.() }, designIcon('sidebar', { cls: 'ab-icon-20' }));
     e.more = h('button', { type: 'button', class: 'icon-button more', 'aria-haspopup': 'menu', 'aria-label': 'More', title: 'More', onclick: () => this.#openMore() }, designIcon('more', { cls: 'ab-icon-20' }));
     e.actions = h('div', { class: 'header-actions' }, e.pin, e.detailsButton, e.inspectorButton);
     e.header = h('header', { class: 'session-header' }, h('div', { class: 'header-main' }, e.titleText, e.statusLine), e.actions);
@@ -815,7 +816,7 @@ export class SessionCard {
       idBase: this.ids.delegate,
     });
     // The delegate's pane is in the document only while one is open.
-    e.inspector = h('aside', { class: 'inspector', 'aria-label': 'Inspector' }, e.details, e.delegates, e.tools);
+    e.inspector = h('aside', { class: 'inspector', id: this.ids.inspector, 'aria-label': 'Inspector' }, e.details, e.delegates, e.tools);
 
     // The header floats over the conversation on a phone (CollapsingHeader); the bar first, so Back and
     // More come before the tabs.
@@ -1501,8 +1502,11 @@ export class SessionCard {
     if (this.#delegate && this.#wasInspector && !inspector && !this.layout().wide && this.#tab !== 'delegates') { this.setTab('delegates'); }
     this.#wasInspector = inspector;
     this.#linkDelegatesTab();
-    this.els.inspectorButton.setAttribute('aria-label', inspector ? 'Hide inspector' : 'Show inspector');
-    this.els.inspectorButton.title = this.els.inspectorButton.getAttribute('aria-label');
+    // Named for what it does, as the Windows app's is; expanded says whether the pane is open.
+    const toggle = this.els.inspectorButton;
+    toggle.setAttribute('aria-label', inspector ? 'Hide the inspector' : 'Show the inspector');
+    toggle.title = toggle.getAttribute('aria-label');
+    toggle.setAttribute('aria-expanded', inspector ? 'true' : 'false');
     this.#revealTools();
     this.detail.shown();
   }
@@ -1548,16 +1552,9 @@ export class SessionCard {
     this.collapse?.setPaused(this.#tab !== 'conversation');
   }
 
-  // Details: in the inspector, where it is a pane (shown, if it was hidden); otherwise in place
-  // of the conversation, and the button again goes back.
+  // Details in place of the conversation, and the button again goes back. Only below three panes:
+  // there Details is in the inspector, and the header has only its toggle (#1247).
   showDetails() {
-    if (this.layout().inspector) {
-      // A delegate open holds the inspector in Details' place: it gives way.
-      if (this.#delegate) { this.closeDelegate(); }
-      this.els.details.scrollIntoView({ block: 'nearest' });
-      this.focusDetails();
-      return;
-    }
     const opening = this.#tab !== 'details';
     this.setTab(opening ? 'details' : 'conversation');
     if (opening) { this.focusDetails(); }

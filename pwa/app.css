@@ -358,6 +358,8 @@ body[data-signed-in="false"] .content { padding-bottom: max(var(--ab-space-6), v
 }
 @media (min-width: 1280px) {
   .session-header .inspector-button { display: inline-grid; }
+  /* One control for the right pane (#1247): Details is in it, shown with the toggle. */
+  .session-header .details-button { display: none; }
   body[data-inspector="shown"] .view-tabs { display: none; }
   body[data-inspector="shown"] .view-body { grid-template-columns: minmax(0, 1fr) var(--inspector-w); }
   body[data-inspector="shown"] .session-view .conversation { display: flex; }

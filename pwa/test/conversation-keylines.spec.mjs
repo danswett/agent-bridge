@@ -78,7 +78,7 @@ for (const { width, scrollbars } of cases) {
 }
 
 for (const width of [1440, 1920]) {
-  test(`Tools and Details keep the header's reading column at ${width}px (#2339)`, async ({ page, browserName }) => {
+  test(`Tools keeps the header's reading column at ${width}px, and Details the inspector's (#2339)`, async ({ page, browserName }) => {
     await page.setViewportSize({ width, height: 900 });
     await page.goto('?demo=1&static=1');
     await page.waitForSelector('html[data-demo-ready]');
@@ -100,13 +100,8 @@ for (const width of [1440, 1920]) {
     expect(tools.right - tools.left).toBeCloseTo(column.right - column.left, 1);
     await sameEdges(view.locator('.session-header'), tools, true);
     await sameEdges(view.locator('.view-tabs'), tools, true);
-    await view.locator('.details-button').click();
-    await expect(view.locator('.details')).toBeVisible();
-    await motionsDone(page);
-    const details = await edges(view.locator('.details'));
-    expect(details.right - details.left).toBeCloseTo(column.right - column.left, 1);
-    await sameEdges(view.locator('.session-header'), details, true);
-    await sameEdges(view.locator('.view-tabs'), details, true);
+    // No Details button here: Details is in the inspector, shown with its toggle (#1247).
+    await expect(view.locator('.details-button')).toBeHidden();
     await view.locator('.inspector-button').click();
     await expect(view.locator('.conversation')).toBeVisible();
     await motionsDone(page);

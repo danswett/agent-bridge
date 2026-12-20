@@ -751,7 +751,7 @@ test.describe('at three panes', () => {
   test('a delegate chosen with the inspector hidden brings the inspector back to show it', async ({ page }) => {
     await openDemo(page);
     const c = card(page);
-    await c.getByRole('button', { name: 'Hide inspector' }).click();
+    await c.getByRole('button', { name: 'Hide the inspector' }).click();
     await expect(c.locator('.inspector')).toBeHidden();
     await c.locator('.strip-item[data-id="demo-agent-witness"]').click();
     await expect(c.locator('.inspector')).toBeVisible();
@@ -924,7 +924,7 @@ test.describe('at three panes', () => {
     const c = card(page);
     const suite = c.locator('.strip-item[data-id="demo-agent-suite"]');
     await suite.click();
-    await c.getByRole('button', { name: 'Hide inspector' }).click();
+    await c.getByRole('button', { name: 'Hide the inspector' }).click();
     await expect(c.locator('.inspector')).toBeHidden();
     await suite.click();
     await expect(c.locator('.inspector')).toBeVisible();
@@ -936,15 +936,14 @@ test.describe('at three panes', () => {
     await expect(pane(page)).toHaveAttribute('data-id', 'demo-agent-suite');
   });
 
-  test('Details from the header at three panes lets the open delegate go, and shows the session\'s Details, focused', async ({ page }) => {
+  test('the open delegate\'s item pressed again at three panes lets it go, and shows the session\'s Details', async ({ page }) => {
     await openDemo(page);
     const c = card(page);
     await c.locator('.strip-item[data-id="demo-agent-suite"]').click();
     await expect(pane(page)).toBeVisible();
-    await c.locator('.session-header .details-button').click();
+    await c.locator('.strip-item[data-id="demo-agent-suite"]').click();
     await expect(pane(page)).toHaveCount(0);
     await expect(c.locator('.details .section-head')).toBeVisible();
-    await expect(c.locator('.details .section-head')).toBeFocused();
     await expect(c.locator('.strip-item[data-id="demo-agent-suite"]')).toHaveAttribute('aria-pressed', 'false');
   });
 

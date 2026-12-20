@@ -576,11 +576,11 @@ test('the inspector can be hidden at three panes, Tools then a tab, and it stays
   await openDemo(page);
   const v = await open(page, CLAUDE);
   const toggle = v.locator('.inspector-button');
-  await expect(toggle).toHaveAccessibleName('Hide inspector');
+  await expect(toggle).toHaveAccessibleName('Hide the inspector');
   await toggle.click();
   await expect(v.locator('.inspector')).toBeHidden();
   await expect(v.getByRole('tab', { name: 'Tools' })).toBeVisible();
-  await expect(toggle).toHaveAccessibleName('Show inspector');
+  await expect(toggle).toHaveAccessibleName('Show the inspector');
   const conversation = await box(v.locator('.conversation'));
   const pane = await box(page.locator('#session-pane'));
   expect(Math.abs(conversation.width - pane.width)).toBeLessThan(1);
@@ -950,7 +950,7 @@ test.describe('the session pane after #221\'s review', () => {
     await expect(row(page, 'demo-delegates').locator('.row-age')).toHaveText('just now');
   });
 
-  for (const [width, how] of [[1440, 'the inspector'], [900, 'the Details button'], [390, 'the More menu']]) {
+  for (const [width, how] of [[900, 'the Details button'], [390, 'the More menu']]) {
     test(`Details opened from ${how} at ${width} px puts focus on its heading, never in the question`, async ({ page }) => {
       await page.setViewportSize({ width, height: 900 });
       await openDemo(page);
