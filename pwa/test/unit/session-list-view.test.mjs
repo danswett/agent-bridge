@@ -148,6 +148,36 @@ test('the Fleet card draws CPU and Memory from the bridge load record, and none 
   assert.equal(byClass(runningTile([]), 'machine-load').length, 0, 'no load record, no bars');
 });
 
+test('Fleet Health reads each machine\'s band from its live roster record, and nothing else (#8913)', () => {
+  const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
+    .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
+  const rosterHealth = vm.runInNewContext(`${source}\nrosterHealth`, {}, { filename: 'views.js' });
+  let options;
+  const draw = vm.runInNewContext(`${pageSource}\nSessionsPage.prototype.drawMachines`, {
+    renderMachines: (_list, o) => { options = o; return 1; }, renderMachineTabs() {}, rosterHealth,
+  }, { filename: 'sessions-page.js' });
+  const sampled = '2026-12-19T23:00:00Z';
+  const entry = (id, load, live = true) => ({ id, live, record: { machine: id, ...(load ? { health: { load } } : {}) } });
+  const snapshot = [
+    entry('tight', { value: 'tight', state: 'fresh', measuredAt: sampled, observedAt: sampled }),
+    entry('stale', { value: 'not-measured', state: 'stale', measuredAt: sampled, observedAt: sampled }),
+    entry('bogus', { value: '93%', state: 'odd', observedAt: sampled }),
+    entry('none', null),
+    entry('old', { value: 'full', state: 'fresh', measuredAt: sampled, observedAt: sampled }, false),
+  ];
+  const page = (registry) => ({ hosts: { staleOf: () => null, link: () => null, away: () => [] }, connection: { presence: [], registry }, $: () => ({}) });
+  const band = (id) => { const v = options.health(id); return v && { ...v }; };
+  draw.call(page({ snapshot: () => snapshot }));
+  assert.deepEqual(band('tight'), { word: 'tight', state: 'fresh', measuredAt: Date.parse(sampled) });
+  assert.deepEqual(band('stale'), { word: 'not-measured', state: 'stale', measuredAt: Date.parse(sampled) });
+  assert.deepEqual(band('bogus'), { word: 'not-measured', state: null, measuredAt: null }, 'never a figure');
+  assert.equal(options.health('none'), null, 'no band: not measured');
+  assert.equal(options.health('old'), null, 'a stale roster copy is not this machine\'s health now');
+  assert.equal(options.health('missing'), null);
+  draw.call(page(undefined));
+  assert.equal(options.health('tight'), null, 'no registry, no health');
+});
+
 test('Fleet keeps reported names during reconnect grace, then clears stale or unheld lists', () => {
   const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
     .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
