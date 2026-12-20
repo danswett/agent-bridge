@@ -494,6 +494,21 @@ public sealed class HostSettingsTests : IDisposable
         Assert.DoesNotContain("Warning", Said);
     }
 
+    // #8632 review: an app workspace approval cannot show a warning, so it keeps refusing over an invalid retention value and says why.
+    [Fact]
+    public void An_app_workspace_approval_still_refuses_over_an_invalid_retention_value_and_names_it()
+    {
+        With("""{"push":{"enabled":false},"launch":{"resumableKeep":10}}""");
+        var path = Path.Combine(folder, HostSettings.FileName);
+        var before = File.ReadAllBytes(path);
+        var work = Directory.CreateDirectory(Path.Combine(folder, "work")).FullName;
+
+        var added = WorkspaceApproval.Add(folder, work, "work", false, _ => false);
+        Assert.Equal(WorkspaceApproval.Unwritable, added.Code);
+        Assert.Contains("launch.resumableKeep", added.Detail);
+        Assert.Equal(before, File.ReadAllBytes(path));
+    }
+
     [Fact]
     public void The_home_assistant_connector_is_off_by_default_and_a_wrong_section_turns_off_only_it()
     {

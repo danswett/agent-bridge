@@ -170,7 +170,7 @@ public static class ConfigCommands
             }
         }
         if (removed == 0) { error.WriteLine($"no approved workspace is labelled or found at '{which}'"); return 1; }
-        if (!Save(path, root, error)) { return 1; }
+        if (!Save(path, root, error, "launch.workspaces")) { return 1; }
         output.WriteLine($"Removed {removed} workspace(s). The running host applies it to the next launch.");
         return 0;
     }
@@ -229,7 +229,8 @@ public static class ConfigCommands
 
     // Checked as serve would read it, in memory, so a change that is refused is never written
     // anywhere; then written in one step.
-    // key: the setting this change sets, if any.
+    // key: the setting this change sets; null for a writer with no way to show a warning (an app's workspace approval), which
+    // keeps refusing over every invalid retention value (#8632 review).
     internal static bool Save(string path, JsonObject root, TextWriter error, string? key = null)
     {
         root["version"] ??= HostSettings.Version;
@@ -238,9 +239,9 @@ public static class ConfigCommands
         var (settings, problem) = HostSettings.Parse(text, path);
         // #8629: a retention value already invalid in the file (serve ignores it, as before) is warned about, not a reason to refuse an
         // unrelated change; one this change introduces, or one under the key it sets, is refused.
-        var already = File.Exists(path) ? HostSettings.Parse(File.ReadAllText(path), path).Settings.Launch.RetentionWarnings : [];
+        var already = key is not null && File.Exists(path) ? HostSettings.Parse(File.ReadAllText(path), path).Settings.Launch.RetentionWarnings : [];
         var kept = settings.Launch.RetentionWarnings
-            .Where(w => already.Contains(w) && (key is null || !w.StartsWith(key + " ", StringComparison.Ordinal))).ToList();
+            .Where(w => already.Contains(w) && !w.StartsWith(key + " ", StringComparison.Ordinal)).ToList();
         var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings.Except(kept)).ToList();
         if (problems.Count > 0)
         {
