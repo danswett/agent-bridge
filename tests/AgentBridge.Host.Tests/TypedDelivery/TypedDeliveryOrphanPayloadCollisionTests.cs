@@ -8,7 +8,7 @@ using Xunit;
 // #5673 S8: a host that died between saving a payload and its Enqueued record left the payload as the original's only proof.
 // A colliding offer that a recording exit turned away (a stopped lane, a composer it would not fit) once journaled a Refused
 // record bound to itself first, so the original's reoffer was answered as another offer and was never typed.
-public sealed class OrphanPayloadCollisionTests : IDisposable
+public sealed class TypedDeliveryOrphanPayloadCollisionTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "orphan-collision-" + Guid.NewGuid().ToString("N"));
 

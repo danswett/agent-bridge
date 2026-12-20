@@ -1,7 +1,8 @@
 using AgentBridge.Protocol;
 using Xunit;
+using static ReplyPatienceTests;
 
-public sealed partial class ReplyPatienceTests
+public sealed class TypedDeliveryReplyPatienceTests
 {
     [Fact]
     public async Task A_briefly_hintless_footer_waits_without_keys_then_delivers_once()

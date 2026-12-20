@@ -2365,9 +2365,9 @@ public sealed partial class ReplyFlowTests : IAsyncLifetime
 // Direct fake-only replies: no relay, host process, real console or wall-clock patience.
 public sealed partial class ReplyPatienceTests
 {
-    static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(250);
+    internal static readonly TimeSpan Poll = TimeSpan.FromMilliseconds(250);
     static readonly TimeSpan Patience = TimeSpan.FromSeconds(2);
-    static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
+    internal static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
 
     [Fact]
     public async Task A_permanently_hintless_footer_exhausts_patience_without_typing()
@@ -2423,7 +2423,7 @@ public sealed partial class ReplyPatienceTests
         Assert.Empty(h.Console.Recorded);
     }
 
-    sealed class PatienceClock : FakeTimeProvider
+    internal sealed class PatienceClock : FakeTimeProvider
     {
         readonly Channel<bool> timers = Channel.CreateUnbounded<bool>();
         public async Task NextTimer() => await timers.Reader.ReadAsync().AsTask().WaitAsync(Watchdog);
@@ -2435,7 +2435,7 @@ public sealed partial class ReplyPatienceTests
         }
     }
 
-    sealed class Harness : IConsoleInjector, IAsyncDisposable
+    internal sealed class Harness : IConsoleInjector, IAsyncDisposable
     {
         const string Id = "99999999-9999-4999-8999-999999999999";
         readonly Fixture f = new();
