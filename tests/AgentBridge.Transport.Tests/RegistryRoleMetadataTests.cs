@@ -33,6 +33,8 @@ public sealed class RegistryRoleMetadataTests
         Assert.Equal("bad-record", RosterFields.Check(Record($$"""{"o":[[2,"{{At}}","launcher-claim","untrusted","known"]],"lifecycle":[0,{{Life}}]}"""), "machine", out _, out _, out _));
         Assert.Null(Direct(Provenance));
         Assert.Equal("bad-record", RosterFields.Check(Record(Provenance), "machine", out _, out _, out _));
+        Assert.Null(Direct(Meter));
+        Assert.Equal("bad-record", RosterFields.Check(Record(Meter), "machine", out _, out _, out _));
     }
 
     // R2 (#4969): the name and lifecycle groups ride the same envelope as displayRole, observations shared or separate.
@@ -122,6 +124,65 @@ public sealed class RegistryRoleMetadataTests
         Assert.NotEqual(Provenance, changed);
         Assert.Equal("bad-record", Direct(changed));
     }
+
+    const string Queue = """{"depth":3,"oldestAt":"2026-12-01T19:59:00Z"}""";
+    const string Bucket = """{"provider":"copilot","unit":"tokens","used":12345,"scale":0,"windowId":"w1"}""";
+    const string Usage = $$"""{"buckets":[{{Bucket}},{"provider":"copilot","unit":"credits","used":125,"scale":2,"windowId":"w1"}],"coverage":"complete"}""";
+    const string Meter = $$"""{"o":[[6,"{{At}}","host-observed","untrusted","known"],[7,"{{At}}","host-observed","untrusted","known"]],"queue":[0,{{Queue}}],"usage":[1,{{Usage}}]}""";
+
+    // R2d (#4969): the recipient's queue and measured usage, host-observed only; partial quality is usage's alone.
+    [Theory]
+    [InlineData(Meter)]
+    [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"queue":[0,{"depth":0,"oldestAt":null}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"queue":[0,{"depth":2147483647,"oldestAt":"{{At}}"}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","partial"]],"usage":[0,{"buckets":[{{Bucket}}],"coverage":"partial"}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"usage":[0,{"buckets":[],"coverage":"complete"}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","unknown"]],"usage":[0,null]}""")]
+    public void Queue_and_usage_metadata_is_retained_losslessly(string metadata)
+    {
+        using var doc = JsonDocument.Parse(metadata);
+        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: false, RosterRoleMetadata.Groups).GetRawText());
+    }
+
+    [Theory]
+    [InlineData("\"depth\":3", "\"depth\":0")]
+    [InlineData("\"oldestAt\":\"2026-12-01T19:59:00Z\"", "\"oldestAt\":null")]
+    [InlineData("\"oldestAt\":\"2026-12-01T19:59:00Z\"", "\"oldestAt\":\"2026-12-01T20:00:01Z\"")]
+    [InlineData("\"oldestAt\":\"2026-12-01T19:59:00Z\"", "\"oldestAt\":\"2026-12-01 19:59:00Z\"")]
+    [InlineData("\"depth\":3", "\"depth\":2147483648")]
+    [InlineData("\"depth\":3", "\"depth\":-1")]
+    [InlineData("\"depth\":3", "\"depth\":3,\"lanes\":1")]
+    [InlineData("\"unit\":\"tokens\"", "\"unit\":\"dollars\"")]
+    [InlineData("\"scale\":2", "\"scale\":10")]
+    [InlineData("\"used\":12345", "\"used\":9007199254740992")]
+    [InlineData("\"used\":12345", "\"used\":1.5")]
+    [InlineData("\"used\":12345", "\"used\":\"12345\"")]
+    [InlineData("\"windowId\":\"w1\"}]", "\"windowId\":\"w/1\"}]")]
+    [InlineData("\"provider\":\"copilot\",\"unit\":\"tokens\"", "\"provider\":\"\",\"unit\":\"tokens\"")]
+    [InlineData("\"windowId\":\"w1\"}]", "\"windowId\":\"w1\",\"usd\":1}]")]
+    [InlineData("\"coverage\":\"complete\"", "\"coverage\":\"mostly\"")]
+    [InlineData("\"coverage\":\"complete\"", "\"coverage\":\"partial\"")]
+    [InlineData("\"buckets\":[", "\"buckets\":[" + Bucket + "," + Bucket + "," + Bucket + ",")]
+    [InlineData("[6,\"2026-12-01T20:00:00Z\",\"host-observed\"", "[6,\"2026-12-01T20:00:00Z\",\"launcher-claim\"")]
+    [InlineData("[7,\"2026-12-01T20:00:00Z\",\"host-observed\"", "[7,\"2026-12-01T20:00:00Z\",\"person-claim\"")]
+    [InlineData("[6,\"2026-12-01T20:00:00Z\",\"host-observed\",\"untrusted\",\"known\"", "[6,\"2026-12-01T20:00:00Z\",\"host-observed\",\"untrusted\",\"partial\"")]
+    [InlineData("[7,\"2026-12-01T20:00:00Z\",\"host-observed\",\"untrusted\",\"known\"", "[7,\"2026-12-01T20:00:00Z\",\"host-observed\",\"untrusted\",\"partial\"")]
+    public void Malformed_queue_or_usage_metadata_refuses_the_whole_record(string before, string after)
+    {
+        Assert.Null(Direct(Meter));
+        var changed = Meter.Replace(before, after);
+        Assert.NotEqual(Meter, changed);
+        Assert.Equal("bad-record", Direct(changed));
+    }
+
+    // Known empty usage needs affirmative complete coverage; partial quality needs partial coverage, and only usage takes it.
+    [Theory]
+    [InlineData("known", """{"buckets":[],"coverage":"unknown"}""")]
+    [InlineData("known", """{"buckets":[],"coverage":"partial"}""")]
+    [InlineData("partial", """{"buckets":[],"coverage":"complete"}""")]
+    [InlineData("partial", """{"buckets":[],"coverage":"partial"}""")]
+    public void Usage_coverage_must_match_its_quality(string quality, string usage) =>
+        Assert.Equal("bad-record", Direct($$"""{"o":[[1,"{{At}}","host-observed","untrusted","{{quality}}"]],"usage":[0,{{usage}}]}"""));
 
     // Metadata is untrusted description: only the relay's validator and the host's fleet list touch it, and no
     // host, relay or protocol code reads the parsed value, so no claim can authorize, route or seat anything (#4969).

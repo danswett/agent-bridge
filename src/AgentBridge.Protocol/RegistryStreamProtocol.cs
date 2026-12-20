@@ -24,6 +24,9 @@ public static class RegistryStreamProtocol
     // ...and the launch and assignment groups (#4969 R2c), dark likewise.
     public const string LaunchCapability = "rosterMetadataLaunchV1";
     public const string AssignmentCapability = "rosterMetadataAssignmentV1";
+    // ...and the queue and usage groups (#4969 R2d), dark likewise.
+    public const string QueueCapability = "rosterMetadataQueueV1";
+    public const string UsageCapability = "rosterMetadataUsageV1";
     public const int LegacyMaxRecordBytes = 16 * 1024;
     public const int MaxRecordBytes = 96 * 1024;
     public const int MaxFrameBytes = 128 * 1024;
