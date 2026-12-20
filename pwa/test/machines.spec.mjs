@@ -280,7 +280,7 @@ test.describe('live load wiring', () => {
     cpu: { percent: 37.5 }, memory: { totalBytes: 16000, availableBytes: 10000 } };
   const tile = (page, id = LAPTOP) => page.locator(`#machine-list [data-device-id="${id}"]`);
   const ops = (page) => page.evaluate(() => window.loadOps);
-  const attach = (page, refuse = null) => page.evaluate(async ({ sample, refuse, id }) => {
+  const attach = (page, refuse = null, hold = null) => page.evaluate(async ({ sample, refuse, hold, id }) => {
     const { hosts, machines } = window.agentBridgeDemo, host = machines[id];
     const receive = host.receive.bind(host);
     window.loadOps = [];
@@ -288,6 +288,7 @@ test.describe('live load wiring', () => {
     host.receive = (t, m) => {
       if (!m.op.startsWith('load.')) { return receive(t, m); }
       window.loadOps.push(m.op);
+      if (m.op === hold) { window.heldLoad = () => t.deliver({ re: m.id, ok: true, result: window.loadRecord }); return undefined; }
       if (m.op === refuse) { return t.deliver({ re: m.id, ok: false, error: 'unknown op' }); }
       if (m.op === 'load.subscribe') { t.loadSubscribed = true; }
       if (m.op === 'load.unsubscribe') { t.loadSubscribed = false; }
@@ -295,7 +296,7 @@ test.describe('live load wiring', () => {
     };
     host.capabilities.push('load');
     await hosts.refresh(id);
-  }, { sample, refuse, id: LAPTOP });
+  }, { sample, refuse, hold, id: LAPTOP });
 
   test('hello attaches one feed and host-declared stale updates remove exact figures', async ({ page }) => {
     await openDemo(page);
@@ -391,6 +392,27 @@ test.describe('live load wiring', () => {
       expect(await page.evaluate(() => window.agentBridgeDemo.hosts.selection)).toBe(target);
     });
   }
+
+  test('a press survives the first load record arriving and then going on a refused subscription', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await openDemo(page);
+    await go(page, 'machines');
+    await attach(page, 'load.subscribe', 'load.get');
+    await expect.poll(() => ops(page)).toEqual(['load.get']);
+    const action = tile(page).locator('.machine-view');
+    await action.scrollIntoViewIfNeeded();
+    const held = await action.elementHandle(), box = await action.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.evaluate(() => window.heldLoad());
+    await expect(tile(page).getByRole('meter', { includeHidden: true })).toHaveCount(2);
+    expect(await held.evaluate((el) => el.isConnected)).toBe(true);
+    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe']);
+    await expect(tile(page).locator('.machine-load')).toHaveCount(0);
+    expect(await held.evaluate((el) => el.isConnected)).toBe(true);
+    await page.mouse.up();
+    await expect(page).toHaveURL(/#\/sessions$/);
+  });
 
   for (const refuse of ['load.get', 'load.subscribe']) {
     test(`a host answering unknown op to ${refuse} draws no bars without retrying or breaking sessions`, async ({ page }) => {
