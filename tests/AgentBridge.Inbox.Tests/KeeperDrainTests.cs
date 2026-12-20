@@ -24,10 +24,10 @@ public sealed class KeeperDrainTests : IDisposable
     KeeperDrain? Drain(InboxStore store, string session = "ls", IInboxAdapter? runtime = null) =>
         KeeperDrain.TryOpen(Path.Combine(root, "locks"), store, "acct", session, runtime ?? this.runtime, () => now);
 
-    Envelope E(string session = "ls", Schedule schedule = Schedule.NextEligibleBoundary)
+    Envelope E(string session = "ls", Schedule schedule = Schedule.NextEligibleBoundary, MessageClass cls = MessageClass.Normal)
     {
         var bytes = Encoding.UTF8.GetBytes("hi " + ++seq);
-        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), stream, 1, seq, Verb.Append, MessageClass.Normal,
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), stream, 1, seq, Verb.Append, cls,
             schedule, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
             new(OriginKind.Agent, "pc", "s1"));
     }
@@ -125,6 +125,44 @@ public sealed class KeeperDrainTests : IDisposable
         await pass.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(S.ProviderAdmitted, host.Outcome(a)!.Value.Receipt.State);
         Assert.Equal([answer], runtime.Answered); // never sent twice
+    }
+
+    // Urgent mail is dispatched outside the ordered pass too, so an adapter that can steer (ACP) takes it into the running turn while the pass
+    // waits on a held prompt; normal mail behind that prompt still waits its turn.
+    [Fact]
+    public async Task Urgent_mail_is_dispatched_while_the_pass_waits_on_a_held_append_and_normal_mail_still_waits()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        runtime.Boundary = false;
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var a = Admit(host, E(schedule: Schedule.NextTurn));
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var (normal, urgent) = (Admit(host, E(schedule: Schedule.NextTurn)), Admit(host, E(schedule: Schedule.NextTurn, cls: MessageClass.Urgent)));
+        await drain.DrainAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await WaitUntil(() => host.Outcome(urgent)!.Value.Receipt.State == S.ProviderAdmitted);
+        Assert.Equal((false, 0), (pass.IsCompleted, runtime.Sends(normal)));
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal([a, urgent, normal], runtime.Order);
+    }
+
+    // The urgent sweep keeps the ordered pass's retry barrier: urgent mail queued for a retry is not overtaken by the next urgent mail.
+    [Fact]
+    public async Task Urgent_mail_waiting_for_a_retry_is_not_overtaken_by_later_urgent_mail()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var (a, b) = (Admit(host, E(cls: MessageClass.Urgent)), Admit(host, E(cls: MessageClass.Urgent)));
+        runtime.RefuseOnce.Add(a);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Order.Count >= 1);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Order.Count >= 3);
+        Assert.Equal([a, a, b], runtime.Order);
     }
 
     [Fact]
@@ -451,33 +489,84 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal([d], runtime.Order);
     }
 
+    // Q2 #8088 P1: steered mail is marked written before its first byte, as a prompt is. A keeper killed with the steer's answer outstanding
+    // leaves the row marked, so its successor reconciles it as possibly written and never sends it again.
+    [Fact]
+    public async Task A_killed_keepers_successor_never_resends_mail_it_steered()
+    {
+        using var host = Store();
+        var (a, b) = (Admit(host, P("a")), Admit(host, P("b", MessageClass.Urgent)));
+        var (agent, _, _, keeper) = await Acp(steering: true);
+        Assert.Equal(S.ProviderAdmitted, (await keeper.DispatchAsync(a)).Receipt!.State);
+        await agent.Next();
+        var steered = keeper.DispatchAsync(b);
+        Assert.Equal("_session/steering", (await agent.Next()).GetProperty("method").GetString());
+        keeper.Dispose(); // the keeper dies with the steer's answer outstanding
+
+        var next = new CopilotAcpAdapterTests.FakeAgent();
+        using var successor = Drain(Store(), runtime: new CopilotAcpAdapter(new AcpClient(next), @"C:\work"))!;
+        var resumed = successor.StartAsync();
+        await Ready(next);
+        await resumed.WaitAsync(CopilotAcpAdapterTests.HangGuard);
+        await successor.DrainAsync();
+        Assert.True(await next.Silent());
+        Assert.Equal(new Receipt(S.Queued, true, "unknown:written-unconfirmed"), host.Outcome(b)!.Value.Receipt);
+        _ = steered.ContinueWith(_ => { }, TaskScheduler.Default);
+    }
+
+    // Q2 #8088 P1: steered mail stays provider-admitted (never claimed ingested or processed), but once its turn ends the durable receipt says
+    // it settled, so an app update is no longer held by it.
+    [Fact]
+    public async Task Steered_mail_stops_holding_an_update_once_its_turn_ends_and_is_never_claimed_processed()
+    {
+        using var host = Store();
+        var (request, nonce, session) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        Assert.Null(host.BeginLaunch(request, nonce));
+        Assert.Null(host.Register(request, nonce, "keeper-a"));
+        Assert.Null(host.NameSession(request, "keeper-a", session));
+        var (a, b) = (Admit(host, P("a", session: session)), Admit(host, P("b", MessageClass.Urgent, session)));
+        var (agent, adapter, _, keeper) = await Acp(steering: true, session);
+        Assert.Equal(S.ProviderAdmitted, (await keeper.DispatchAsync(a)).Receipt!.State);
+        var running = await agent.Next();
+        var steered = keeper.DispatchAsync(b);
+        agent.Reply(await agent.Next(), """{"outcome":"injected"}""");
+        Assert.Equal(S.ProviderAdmitted, (await steered).Receipt!.State);
+        Assert.Equal(session, host.SuspendAll([(request, "keeper-a")]).Busy);
+        agent.Reply(running, """{"stopReason":"end_turn"}""");
+        await WaitUntil(() => adapter.Running is null);
+        Assert.True(await keeper.ReconcileAsync());
+        Assert.Equal(new Receipt(S.ProviderAdmitted, false, InboxHost.SteerSettled), host.Outcome(b)!.Value.Receipt);
+        Assert.Null(host.SuspendAll([(request, "keeper-a")]).Busy);
+        keeper.Dispose();
+    }
+
     // A keeper's stack over the real ACP adapter and an in-memory agent, negotiated; its host does not dispatch at start.
-    async Task<(CopilotAcpAdapterTests.FakeAgent Agent, CopilotAcpAdapter Adapter, KeeperJournal Journal, InboxHost Keeper)> Acp()
+    async Task<(CopilotAcpAdapterTests.FakeAgent Agent, CopilotAcpAdapter Adapter, KeeperJournal Journal, InboxHost Keeper)> Acp(bool steering = false, string session = "ls")
     {
         var agent = new CopilotAcpAdapterTests.FakeAgent();
         var adapter = new CopilotAcpAdapter(new AcpClient(agent), @"C:\work");
         var store = Store();
         var journal = new KeeperJournal(store, adapter);
-        var keeper = new InboxHost(store, "acct", journal, () => now, "ls");
+        var keeper = new InboxHost(store, "acct", journal, () => now, session);
         var start = keeper.StartAsync();
-        await Ready(agent);
+        await Ready(agent, steering);
         await start;
         return (agent, adapter, journal, keeper);
     }
 
     // A prompt as ACP takes it (next turn), addressed to whichever runtime holds the session, as a resumed session's mail is.
-    Envelope P(string text)
+    Envelope P(string text, MessageClass cls = MessageClass.Normal, string session = "ls")
     {
         var bytes = Encoding.UTF8.GetBytes(text);
-        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new("ls", AddressMode.SuccessorAllowed, null), stream, 1, ++seq, Verb.Append, MessageClass.Normal,
+        return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.SuccessorAllowed, null), stream, 1, ++seq, Verb.Append, cls,
             Schedule.NextTurn, null, null, null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null),
             new(OriginKind.Agent, "pc", "s1"));
     }
 
     // The agent's side of the adapter's negotiation: initialize, then session/new.
-    static async Task Ready(CopilotAcpAdapterTests.FakeAgent agent)
+    static async Task Ready(CopilotAcpAdapterTests.FakeAgent agent, bool steering = false)
     {
-        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}""");
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]""" + (steering ? ""","_meta":{"steering":{"supported":true}}}""" : "}"));
         agent.Reply(await agent.Next(), """{"sessionId":"sess_1"}""");
     }
 
