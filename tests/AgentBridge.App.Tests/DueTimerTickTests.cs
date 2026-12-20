@@ -22,6 +22,35 @@ public sealed class DueTimerTickTests
         Assert.Single(calls, "arm");
     }
 
+    // The timer waits on the monotonic clock, but a toast's due time is on the wall clock: set forward, a toast
+    // that is now due would wait out the old interval (up to LongestSleep, 30 s). Windows' clock change re-arms it.
+    [Fact]
+    public void A_wall_clock_change_rearms_the_timer_on_the_ui_thread()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (root is not null && !File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent; }
+        Assert.NotNull(root);
+        var app = CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.App", "App.xaml.cs"))).GetRoot();
+        var wiring = app.DescendantNodes().OfType<AssignmentExpressionSyntax>().SingleOrDefault(a => a.Left.ToString() == "tray.ClockChanged");
+        Assert.True(wiring is not null, "App does not re-arm the due timer when Windows' clock changes (tray.ClockChanged)");
+        var source = $$"""
+            using System;
+            using System.Collections.Generic;
+            public static class Harness {
+                sealed class Queue(List<string> calls) { public bool TryEnqueueGuarded(Action a) { calls.Add("queued"); a(); return true; } }
+                public static string[] Run() {
+                    var calls = new List<string>();
+                    var queue = new Queue(calls);
+                    void Arm() => calls.Add("arm");
+                    Action changed = {{wiring!.Right}};
+                    changed();
+                    return calls.ToArray();
+                }
+            }
+            """;
+        Assert.Equal(["queued", "arm"], (string[])Emit(source).GetMethod("Run")!.Invoke(null, null)!);
+    }
+
     static Type Compile()
     {
         var root = new DirectoryInfo(AppContext.BaseDirectory);
@@ -49,6 +78,11 @@ public sealed class DueTimerTickTests
                 }
             }
             """;
+        return Emit(source);
+    }
+
+    static Type Emit(string source)
+    {
         var references = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator)
             .Distinct().Select(path => MetadataReference.CreateFromFile(path));
         using var output = new MemoryStream();
