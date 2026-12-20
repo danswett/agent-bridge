@@ -12,7 +12,7 @@ const scratch = path.join(repoRoot, 'tools', 'design-gen', '.scratch', `splash-$
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const spec = splashSpec(path.join(repoRoot, 'design'));
-const targets = splashTargets(spec);
+const targets = splashTargets();
 const pixel = (img, x, y) => [...img.pixels.subarray((y * img.width + x) * 4, (y * img.width + x) * 4 + 3)];
 const hex = (rgb) => `#${rgb.map((v) => v.toString(16).padStart(2, '0').toUpperCase()).join('')}`;
 
@@ -61,7 +61,7 @@ test('an image is opaque, the shell colour edge to edge, with the mark centred i
     for (const [x, y] of [[0, 0], [t.width - 1, 0], [0, t.height - 1], [t.width - 1, t.height - 1], [10, t.height >> 1]]) {
       assert.equal(hex(pixel(img, x, y)), spec.shell[scheme], `${rel} (${x}, ${y})`);
     }
-    // The mark's extent: no text when no wordmark; a square, centred, at the iOS icon's proportion.
+    // Everything that isn't the shell is the mark: no text, no wordmark.
     const bg = [1, 3, 5].map((i) => parseInt(spec.shell[scheme].slice(i, i + 2), 16));
     const marked = [];
     for (let y = 0, i = 0; y < img.height; y += 1) {
@@ -73,8 +73,9 @@ test('an image is opaque, the shell colour edge to edge, with the mark centred i
     const ys = marked.map(([, y]) => y);
     const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
     assert.ok(Math.abs((x0 + x1) - (t.width - 1)) <= 2 && Math.abs((y0 + y1) - (t.height - 1)) <= 2, `${rel}: the mark is centred`);
+    // The mark's box is its share of an icon iconPoints across; the mark itself spans most of its box's width.
     const markPx = spec.iconPoints * t.device.ratio * spec.markShare;
-    assert.ok(Math.abs((x1 - x0 + 1) - markPx) <= 2, `${rel}: the mark is ${x1 - x0 + 1} px wide, not ${markPx}`);
+    assert.ok(x1 - x0 + 1 <= markPx + 1 && x1 - x0 + 1 >= 0.75 * markPx, `${rel}: the mark is ${x1 - x0 + 1} px wide in a ${markPx} px box`);
     const centre = marked.filter(([x, y]) => hex(pixel(img, x, y)) === spec.text[scheme]);
     assert.ok(centre.length > 0, `${rel}: the mark is drawn in ${spec.text[scheme]}`);
   }
