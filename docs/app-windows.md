@@ -1531,8 +1531,9 @@ connector's Install button on a machine the dashboard drives.
   (then with `--wait-minutes 16`: it waits for the window to open, then checks once more) and on a 5-minute schedule (one check; GitHub
   can delay that schedule by hours on a busy repository). On the release train (`AB_CI_RELEASE_TRAIN`, with
   `--release-train true`; Full finishing on main wakes it too) a push publishes nothing, so it instead dispatches `ci.yml`
-  with `release=train` and `use_ab_ci` (the release pool) at main's head once the newest release is 4 hours old, that head's R0 and R1 passed, the daily
-  ring isn't red, the head isn't the latest release, no release run is going and no train for that head got past
+  with `release=train` and `use_ab_ci` (the release pool) for the newest fully green main commit (its R0 and R1 passed; up to 8 hours behind
+  the head on main's first-parent line, with no revert after it; named in the `commit` input when it isn't the head) once the newest
+  release is 4 hours old, the daily ring isn't red, that commit follows the latest release, no release run is going and no train for it got past
   the plan guard (one the guard refused may go again after an hour). Otherwise
   it takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
@@ -1547,7 +1548,7 @@ connector's Install button on a machine the dashboard drives.
   `critical-release` box and `critical-reason` text, which only someone with write access can run (never a label or
   anything a pull request sets); the plan job lets it through only on `main` with a reason, at once, before any build.
   Only Quality runs it, on an owner or Chief call; `use_ab_ci` (on by default) runs its plan, Windows product shards,
-  product-complete and light jobs on the release pool, `ab-ci-release`, instead of waiting for hosted runners (quality/README.md,
+  product-complete and light jobs (and, with `AB_CI_RELEASE_RUNNER` `true`, its gates) on the release pool, `ab-ci-release`, instead of waiting for hosted runners (quality/README.md,
   routing guard; docs/design/ci-runners.md). A `release=dev` or `release=train` dispatch on `main` also releases
   (only once main's R0 and R1 passed that commit, quality/README.md), but keeps the spacing. (The workflow parts are Quality's to apply; until then there is no
   override, and a deferred run waits for main's next run that passes.)

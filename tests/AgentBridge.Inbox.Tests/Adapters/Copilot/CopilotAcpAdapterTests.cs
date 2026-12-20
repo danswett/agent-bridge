@@ -303,6 +303,27 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal((Outcome.Refused, true, "acp:transport-closed"), await held.WaitAsync(HangGuard) is var h ? (h.Outcome, h.ProvenNoEffect, h.Reason) : default);
         Assert.Equal((Outcome.Unknown, S.ProviderAdmitted), await adapter.QueryOutcomeAsync(env.Fields.OperationId, default) is var q ? (q.Outcome, q.State) : default);
     }
+    // #8397: the keeper's mark is asked before a prompt's first byte, never after. A prompt it will not mark is not written and is refused as
+    // never sent (the keeper journals it not-submitted), and the session takes its next prompt.
+    [Fact]
+    public async Task A_prompt_is_written_only_after_its_mark_and_an_unmarked_one_is_refused_unsent()
+    {
+        await Ready();
+        var order = new List<string>();
+        adapter.BeforeWrite = _ => { order.Add("mark"); return true; };
+        agent.OnPrompt = () => order.Add("write");
+        await adapter.SendAsync(Env("one"), default);
+        var prompt = await Prompted("one");
+        Assert.Equal<string>(["mark", "write"], order);
+        adapter.BeforeWrite = _ => false;
+        var held = adapter.SendAsync(Env("two"), default);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal(new AdapterResult(Outcome.Refused, Reason: "acp:unmarked-before-write", ProvenNoEffect: true), await held.WaitAsync(HangGuard));
+        Assert.True(await agent.Silent());
+        adapter.BeforeWrite = null;
+        _ = adapter.SendAsync(Env("three"), default);
+        await Prompted("three");
+    }
     [Fact]
     public async Task Cancel_sends_session_cancel_and_a_cancelled_stop_stays_cancel_unknown_and_replays()
     {

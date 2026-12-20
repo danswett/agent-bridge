@@ -16,8 +16,9 @@ namespace AgentBridge.Inbox.Adapters.Copilot;
 // forms: offer elicitation forms (clientCapabilities.elicitation.form), which is what makes Copilot give its model ask_user; each
 // elicitation/create is then an open question, answered with its fields. Off, the agent has no ask_user and never sends one.
 public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = CopilotAcpAdapter.Capacity, string? resume = null, bool forms = false,
-    Func<TimeSpan, CancellationToken, Task>? wait = null, TimeProvider? time = null) : IInboxAdapter
+    Func<TimeSpan, CancellationToken, Task>? wait = null, TimeProvider? time = null) : IInboxAdapter, IWriteMarked
 {
+    public Func<Guid, bool>? BeforeWrite { get; set; }
     public const int MaxInputBytes = 256 * 1024, Capacity = 1024;
     // Prompt errors in a row that fault the session, and how long a written prompt may show no turn content before it is stalled.
     public const int FaultAfter = 3;
@@ -168,7 +169,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 try { await acp.RequestAsync("session/load", new(resume, cwd, []), AcpJson.Default.AcpLoadSession, default); }
                 catch (Exception e) when (e is not OutOfMemoryException) { failure = $"acp:load-failed: {e.GetType().Name}: {e.Message}"; }
             }
-            lock (gate) { if (failure is null) { sessionId = resume; } else { resumeFailure = failure; } Emit("negotiated", null, null); }
+            // A failed load leaves no session, so the runtime is never reported up.
+            lock (gate) { if (failure is null) { sessionId = resume; Emit("negotiated", null, null); } else { resumeFailure = failure; } }
             return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
         }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
@@ -380,6 +382,15 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             (turn.Op.Now.Turn, body, session, turn.Op.Prompt) = (turn.Id, turn.Op.Prompt!, sessionId!, null);
             var old = $"acp-turn-{turns - capacity}"; // bounded per-turn history
             ended.Remove(old); cancels.Remove(old);
+        }
+        // #8397: the keeper commits this prompt's written mark here, before its first byte. Without the mark nothing is written and the prompt
+        // is refused as never sent. One going again after an error answer was marked at its first write.
+        if (!turn.Op.Admission.Task.IsCompleted && BeforeWrite?.Invoke(turn.Op.Key.Id) == false)
+        {
+            lock (gate) { writing = null; ops.Remove(turn.Op.Key.Id); }
+            turn.Op.Admission.TrySetResult(new(Outcome.Refused, Reason: "acp:unmarked-before-write", ProvenNoEffect: true));
+            _ = Task.Run(PumpAsync);
+            return;
         }
         Task<JsonElement> response;
         // Built outside the gate (it may read images); `writing` holds dispatch meanwhile.
