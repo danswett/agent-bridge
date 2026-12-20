@@ -1411,6 +1411,26 @@ function announceUpdates(list, updates, hosts) {
 }
 
 const drawnMachineHealth = new WeakMap();
+const saidMachineHealth = new WeakMap();
+
+// A Health word that changes is said once, politely, with its machine (ui.md a11y); the first draw
+// and age refreshes say nothing. Like announceUpdates, the region sits beside the redrawn list.
+function announceHealth(list, machines, healths) {
+  const words = new Map(machines.map((d) => [d.id, healths.get(d.id)?.word ?? 'not-measured']));
+  const before = saidMachineHealth.get(list);
+  saidMachineHealth.set(list, words);
+  if (!before || !list.parentElement) { return; }
+  const said = machines.filter((d) => before.has(d.id) && before.get(d.id) !== words.get(d.id))
+    .map((d) => `${d.name ?? d.id}: Health ${(HEALTH_WORDS[words.get(d.id)] ?? HEALTH_WORDS['not-measured'])[1]}`);
+  if (!said.length) { return; }
+  let region = list.parentElement.querySelector(':scope > .machine-health-announce');
+  if (!region) {
+    region = h('p', { class: 'sr-only machine-health-announce', 'aria-live': 'polite' });
+    list.after(region);
+  }
+  region.textContent = said.join('. ');
+}
+
 // A machine's health band: its word, each with a shape-distinct icon, and how old it is.
 const HEALTH_WORDS = {
   healthy: ['\u25cf', 'Healthy'], tight: ['\u25d0', 'Tight'], full: ['\u25a0', 'Full'],
@@ -1590,6 +1610,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   const leftNow = [...restarting].filter((id) => !offline.some((k) => k.id === id));
   const rows = new Map([...hosts, ...offline, ...leftNow.map((id) => ({ id }))].map((d) => [d.id, updateRow(updates, d.id, d.name, now, together, hosts.some((host) => host.id === d.id))]));
   announceUpdates(list, updates, hosts);
+  announceHealth(list, [...hosts, ...offline], healths);
   const signInRows = new Map(hosts.map((d) => [d.id, signInRow(signInDevices?.(d.id))]));
   const diagnoses = new Map(hosts.map((d) => [d.id, diagnoseRow(diagnose, d.id, d.name)]));
   const updating = hosts.filter((d) => rows.get(d.id).el);
