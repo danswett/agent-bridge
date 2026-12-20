@@ -36,12 +36,12 @@ sealed class DiscoveredGithubSource(string repository, bool prereleases, Release
     protected override async Task<GithubRelease[]> GetReleases(bool includePrereleases)
     {
         // Read through discovery, so a list this can't read is its failure, backed off, never kept.
-        var releases = await discovery.ReleasesAsync(ReleaseDiscovery.ReleasesUrl(RepoUri.ToString()),
-            json =>
-            {
-                Skipped = includePrereleases || channel.Value is not { } named ? null : ReleaseDiscovery.SkippedPrerelease(json, named, installed?.Invoke());
-                return JsonSerializer.Deserialize<GithubRelease?[]>(json) ?? [];
-            }, CancellationToken.None, installed?.Invoke(), channel.Value, includePrereleases, Pressed.Value);
+        // Discovery may read lists it then refuses (a stale or rejected copy), so Skipped is only what it accepted.
+        var (releases, skipped) = await discovery.ReleasesAsync(ReleaseDiscovery.ReleasesUrl(RepoUri.ToString()),
+            json => (JsonSerializer.Deserialize<GithubRelease?[]>(json) ?? [],
+                includePrereleases || channel.Value is not { } named ? null : ReleaseDiscovery.SkippedPrerelease(json, named, installed?.Invoke())),
+            CancellationToken.None, installed?.Invoke(), channel.Value, includePrereleases, Pressed.Value);
+        Skipped = skipped;
         // As GithubSource orders and filters its own.
         return [.. releases.OfType<GithubRelease>().OrderByDescending(r => r.PublishedAt).Where(r => includePrereleases || !r.Prerelease)];
     }

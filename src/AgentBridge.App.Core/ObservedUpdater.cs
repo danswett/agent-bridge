@@ -89,7 +89,8 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
     public DateTimeOffset? FoundAsOf { get; private set; }
     public string? CheckSource { get; private set; }
     public int? GitHubRemaining => inner.GitHubRemaining;
-    public string? SkippedPrerelease => inner.SkippedPrerelease;
+    // As Found: what the last check that finished said, kept when a later one fails.
+    public string? SkippedPrerelease { get; private set; }
     public DateTimeOffset? GitHubQuotaAt => inner.GitHubQuotaAt;
     public DateTimeOffset? DiscoveredAt => inner.DiscoveredAt;
     public HaltPolicySnapshot? HaltPolicy => inner.HaltPolicy;
@@ -147,6 +148,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
             }
             if (Found != found) { (Bytes, Total) = (null, null); }
             Found = found;
+            SkippedPrerelease = inner.SkippedPrerelease;
             CheckedAt = time.GetUtcNow();
             var asOf = CheckedAsOf = inner.DiscoveredAt is { } at && at < CheckedAt ? at : CheckedAt;
             // A check answered from the kept copy a probe has confirmed since keeps that confirmation.
@@ -357,6 +359,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
         changes++;
         (confirmable, confirmed, CheckedAsOf) = (false, null, null);
         Found = null;
+        SkippedPrerelease = null;
         CheckedAt = null;
         FoundAsOf = null;
         CheckSource = null;
@@ -381,7 +384,7 @@ public sealed class ObservedUpdater(IUpdater inner, TimeProvider? time = null) :
         if (bound is not null && bound != now)
         {
             (Found, CheckedAt, FoundAsOf, CheckSource, failed, Bytes, Total, confirmable, confirmed, CheckedAsOf) = (null, null, null, null, null, null, null, false, null, null);
-            acceptedTarget = null;
+            (acceptedTarget, SkippedPrerelease) = (null, null);
         }
         bound = now;
         return now;
