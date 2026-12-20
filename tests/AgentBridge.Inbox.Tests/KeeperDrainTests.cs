@@ -149,6 +149,22 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal([a, urgent, normal], runtime.Order);
     }
 
+    // The urgent sweep keeps the ordered pass's retry barrier: urgent mail queued for a retry is not overtaken by the next urgent mail.
+    [Fact]
+    public async Task Urgent_mail_waiting_for_a_retry_is_not_overtaken_by_later_urgent_mail()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var (a, b) = (Admit(host, E(cls: MessageClass.Urgent)), Admit(host, E(cls: MessageClass.Urgent)));
+        runtime.RefuseOnce.Add(a);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Order.Count >= 1);
+        await drain.DrainAsync();
+        await WaitUntil(() => runtime.Order.Count >= 3);
+        Assert.Equal([a, a, b], runtime.Order);
+    }
+
     [Fact]
     public async Task A_keeper_drains_only_its_own_session_and_never_marks_another_keepers_live_claim()
     {

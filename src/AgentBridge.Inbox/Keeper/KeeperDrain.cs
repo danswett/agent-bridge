@@ -115,7 +115,8 @@ public sealed class KeeperDrain : IDisposable
                 foreach (var id in Queued(sweep.Kind))
                 {
                     ct.ThrowIfCancellationRequested();
-                    await host.DispatchAsync(id, ct);
+                    // Urgent mail keeps the ordered pass's retry barrier among itself; each answer or cancel is fenced alone, so none waits.
+                    if (Waiting((await host.DispatchAsync(id, ct)).Receipt) && sweep.Kind == Kind.Urgent) { break; }
                 }
             }
             finally { sweep.Gate.Release(); }

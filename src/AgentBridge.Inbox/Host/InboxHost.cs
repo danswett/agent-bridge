@@ -35,8 +35,8 @@ public sealed class InboxHost : IDisposable
     public const string Resent = "resent:held-unwritten", Unconfirmed = "unknown:written-unconfirmed";
     public const int MaxResends = 1;
     // Steered mail (an urgent append injected into a running turn) stays provider-admitted for good, as the runtime never shows it ingested; once
-    // that turn has ended its receipt says so, and it no longer holds an update (InboxStore.InFlight) or asks the runtime again.
-    public const string SteerSettled = "steer-settled";
+    // that turn has ended its receipt says so and is final (Receipt.IsTerminal): it holds no update or quota and is never asked about again.
+    public const string SteerSettled = Receipt.SteerSettled;
     public static readonly TimeSpan CancelWait = TimeSpan.FromSeconds(60);
 
     readonly InboxStore store;
@@ -225,14 +225,12 @@ public sealed class InboxHost : IDisposable
         finally { lock (gate) { live.Remove(id); } }
     }
 
-    bool Reconcilable(Guid id) => !Live(id) && store.Outcome(id) is { Receipt: { IsTerminal: false } r } && !SteerDone(r)
+    bool Reconcilable(Guid id) => !Live(id) && store.Outcome(id) is { Receipt: { IsTerminal: false } r }
         && (r.Reconciling || r.State is ProviderAdmitted or RuntimeIngested or Applied);
-
-    static bool SteerDone(Receipt r) => r is { State: ProviderAdmitted, Reconciling: false, Reason: SteerSettled };
 
     async Task<bool> ReconcileOwned(Guid id, CancellationToken ct)
     {
-        if (store.Outcome(id) is not { Receipt: { IsTerminal: false } r, Revision: var revision } || SteerDone(r)
+        if (store.Outcome(id) is not { Receipt: { IsTerminal: false } r, Revision: var revision }
             || !r.Reconciling && r.State is not (ProviderAdmitted or RuntimeIngested or Applied)) { return true; }
         AdapterResult q;
         try { q = await adapter.QueryOutcomeAsync(id, ct); }
