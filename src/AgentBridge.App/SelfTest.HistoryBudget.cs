@@ -214,7 +214,13 @@ static partial class SelfTest
             }
             // Choose changes selection, not focus. Replacing history under inherited MessageTime
             // focus asks WinUI to bring it into view and releases the end pin (#2018).
-            var laneFocusedBeforeReopen = window.Sessions.Rows.Focus(FocusState.Programmatic) && FocusInLane();
+            // The list's own Focus keeps focus anywhere inside it, the Needs you lane in its header
+            // among them, and from a lane link the switch can leave focus on the conversation's
+            // MessageTime (#8973). So focus starts on the chosen row's own item.
+            bool FocusOnRow() => Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(window.RootElement.XamlRoot) is ListViewItem { Content: SessionCardViewModel c } item
+                && ReferenceEquals(window.Sessions.Rows.ContainerFromItem(c), item);
+            var laneFocusedBeforeReopen = window.Sessions.Rows.ContainerFromItem(window.Sessions.Rows.SelectedItem) is ListViewItem chosenRow
+                && chosenRow.Focus(FocusState.Programmatic) && FocusOnRow();
             var focusBeforeReopen = FocusedName(window);
             Away(window, main);
             var pinnedView = await Choose(window, main, id, "Response");
