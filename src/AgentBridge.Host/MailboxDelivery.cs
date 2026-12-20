@@ -135,8 +135,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var setting = mode(); var kind = agent(session);
         if (Current?.Invoke(session) is not { } target ||
             !MailboxRouting.MayMigrate(setting, kind, Fleet(session, setting, kind), Health, readers, target)) { return false; }
-        lane.MigrateToMailbox(session, store, id => load(id) is { } item && item.Process.Id == target.Pid &&
-            item.Process.StartedAt?.UtcTicks == target.StartedAt && Current(session) == target ? item : null, out var deferred);
+        lane.MigrateToMailbox(session, store, id => load(id) is { } item && item.Process.Is(target.Pid, target.StartedAt) && Current(session) == target ? item : null, out var deferred);
         return deferred;
     }
 
@@ -150,7 +149,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var rung = new DoorbellTarget(session, ring.Pid, ring.StartedAt);
         var current = Current is null ? rung : Current(session);
         // A replacement incarnation is positive evidence the rung one ended: retire it without keys or its evidence.
-        if (current is not null && current != rung)
+        if (current is not null && !rung.Same(current))
         { clearSince.TryRemove(session, out _); parkedBlockers.TryRemove(session, out _); return ringer.Check(rung, new(true, idle, empty, null, Time.GetUtcNow())); }
         // #6191: unknown breaks the window. Chief S54: but it holds the ring no longer than the park bound.
         if (current is null && !ended)
@@ -170,7 +169,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         var clear = !ended && idle == true && empty == true && unconsumed == true;
         var since = clear ? clearSince.AddOrUpdate(session, (ring.Id, now), (_, o) => o.Ring == ring.Id ? o : (ring.Id, now)).Since : now;
         if (!clear) { clearSince.TryRemove(session, out _); }
-        var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || Current(session) == target)
+        var result = ringer.Check(target, new(ended, idle, empty, unconsumed, since), () => (enter?.Invoke() ?? true) && (Current is null || target.Same(Current(session)))
             && (Seen is null || Seen(target) is { Text: { } fresh } again && fresh != rang && Owned(again))); // #6191: and its transcript, read again, shows it not taken
         if (result == "doorbell-parked")
         {

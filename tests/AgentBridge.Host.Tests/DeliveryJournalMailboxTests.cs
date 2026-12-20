@@ -38,7 +38,8 @@ public sealed class DeliveryJournalMailboxTests
         Assert.False(journal.SameOffer(agent with { Account = "other" }, "agent"));
         Assert.False(journal.SameOffer(agent, "owner"));
         Assert.False(journal.SameOffer(agent with { Process = agent.Process with { Id = 43 } }, "agent"));
-        Assert.False(journal.SameOffer(agent with { Process = agent.Process with { StartedAt = agent.Process.StartedAt!.Value.AddTicks(1) } }, "agent"));
+        Assert.False(journal.SameOffer(agent with { Process = agent.Process with { StartedAt = agent.Process.StartedAt!.Value.AddSeconds(2) } }, "agent"));
+        Assert.True(journal.SameOffer(agent with { Process = agent.Process with { StartedAt = agent.Process.StartedAt!.Value.AddMilliseconds(400) } }, "agent")); // #8927: a restart's re-estimate
         Assert.Null(journal.SameOffer(Item(), "agent"));
         Assert.Throws<InvalidOperationException>(() => Accept(journal, agent));
         Assert.Equal(2, lines.Count);

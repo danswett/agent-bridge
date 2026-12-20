@@ -409,12 +409,12 @@ public sealed class MailboxReaderTests : IDisposable
     [Fact]
     public void Expiries_are_summarized_and_acknowledged_only_by_the_account_and_incarnation_they_were_sent_to()
     {
-        Offer("agent", "x", sender: "a"); Offer("agent", "x", sender: "b", account: "other"); Offer("agent", "x", sender: "c", at: started.AddTicks(1));
+        Offer("agent", "x", sender: "a"); Offer("agent", "x", sender: "b", account: "other"); Offer("agent", "x", sender: "c", at: started.AddSeconds(2));
         var mine = live[0]; store.Commit("s1", journal.Mailbox("s1").Select(e => new MailboxChange(e.Id, "dropped", "ttl")).ToArray());
-        string Expired(InboxSession bound) { live[0] = bound; var page = reader.Read("s1", InS1); Assert.Null(reader.Commit("s1", InS1, page.Page!).Refused);
+        string Expired(InboxSession bound) { live[0] = bound; var at = Caller(new PeerProcess(42, bound.Process.StartedAt, "node.exe")); var page = reader.Read("s1", at); Assert.Null(reader.Commit("s1", at, page.Page!).Refused);
             return string.Concat(Regex.Matches(page.Text!, "expired from=(.)").Select(m => m.Groups[1].Value)); }
         // Committing the other account's and incarnation's pages leaves this binding's own expiry unreported.
-        Assert.Equal(("b", "c"), (Expired(mine with { Account = "other" }), Expired(mine with { Process = new(42, started.AddTicks(1)) })));
+        Assert.Equal(("b", "c"), (Expired(mine with { Account = "other" }), Expired(mine with { Process = new(42, started.AddSeconds(2)) })));
         Assert.Equal(("a", ""), (Expired(mine), Expired(mine)));
     }
 
@@ -449,7 +449,7 @@ public sealed class MailboxReaderTests : IDisposable
         // Blob-only mutations: the journal record still names the bound process and sender.
         DeliveryQueueItem[] blobs3 = [Offer("agent", "w"), Offer("agent", "w"), Offer("agent", "w")];
         blobs[blobs3[0].Request] = blobs3[0] with { Process = new(41, started) };
-        blobs[blobs3[1].Request] = blobs3[1] with { Process = new(42, started.AddTicks(1)) };
+        blobs[blobs3[1].Request] = blobs3[1] with { Process = new(42, started.AddSeconds(2)) };
         blobs[blobs3[2].Request] = blobs3[2] with { Sender = new("forged") };
         var count = lines.Count;
         var reply = reader.Read("s1", InS1);
@@ -494,9 +494,9 @@ public sealed class MailboxReaderTests : IDisposable
     public void A_changed_binding_drops_its_unread_messages_once_with_a_closed_reason_after_its_pages_grace_and_a_retry_writes_nothing()
     {
         var good = Offer("agent", "good words"); var account = Offer("owner", "account words", account: "other");
-        var incarnation = Offer("system", "incarnation words", at: started.AddTicks(-1)); var pid = Offer("agent", "pid words", pid: 41);
-        var newer = Offer("agent", "newer words", at: started.AddTicks(5));
-        var newerOther = Offer("agent", "newer other words", account: "other", at: started.AddTicks(5));
+        var incarnation = Offer("system", "incarnation words", at: started.AddSeconds(-2)); var pid = Offer("agent", "pid words", pid: 41);
+        var newer = Offer("agent", "newer words", at: started.AddSeconds(4));
+        var newerOther = Offer("agent", "newer other words", account: "other", at: started.AddSeconds(4));
         var reply = reader.Read("s1", InS1);
         Assert.Contains("good words", reply.Text); Assert.DoesNotContain("newer words", reply.Text);
         foreach (var (item, reason) in new[] { (account, "account-changed"), (incarnation, "target-ended"), (pid, "target-ended") })
@@ -512,11 +512,11 @@ public sealed class MailboxReaderTests : IDisposable
         reader.Read("s1", InS1);
         Assert.Equal((count, false), (lines.Count, journal.Uncertain));
         // A new incarnation: the old one's served page keeps its message in flight until that binding's grace ends.
-        live[0] = live[0] with { Process = new(42, started.AddTicks(1)) };
-        Assert.DoesNotContain("good words", reader.Read("s1", InS1).Text);
+        live[0] = live[0] with { Process = new(42, started.AddSeconds(2)) }; var later = Caller(new PeerProcess(42, started.AddSeconds(2), "node.exe"));
+        Assert.DoesNotContain("good words", reader.Read("s1", later).Text);
         Assert.Equal([good.Request], reader.InFlight("s1"));
         Assert.Equal(count, lines.Count);
-        time.Advance(TimeSpan.FromSeconds(31)); reader.Read("s1", InS1);
+        time.Advance(TimeSpan.FromSeconds(31)); reader.Read("s1", later);
         Assert.Equal(("dropped", "target-ended"), journal.Mailbox("s1").Where(e => e.Id == good.Request).Select(e => (e.State, e.Reason)).Single());
         // A message bound to an incarnation newer than the reader's is held, never dropped, whatever its account.
         Assert.All([newer, newerOther], i => Assert.Equal("mailboxed", journal.Mailbox("s1").Single(e => e.Id == i.Request).State));

@@ -157,9 +157,9 @@ public static class LiteComposition
                 store, ringer, journal, s => { var now = source.Get(s); if (now?.Activity?.Turn is { } turn) { turns[s] = turn; } else { turns.TryRemove(s, out _); } return now is null ? 0 : Consumed(now); },
                 e => queue.TryLoad(e.Id) is { } item ? recovery(item) : null, s => store.Served?.Invoke(s) ?? new HashSet<Guid>())
             {
-                // #6191: one capture whose transcript is read (a cold skim still parses the latest turns) and whose process is the ring's.
-                Seen = t => source.CaptureStopSafety()?.Sessions.FirstOrDefault(e => e.Session.Id == t.Session) is { TranscriptRead: true, Process: { StartedAt: { } at } p, Session: { Activity: { } a } s }
-                    && p.Id == t.Pid && at.UtcTicks == t.StartedAt ? (a.UserMessage, Consumed(s, a.Turn is { } turn && turns.TryGetValue(t.Session, out var before) && turn != before)) : null,
+                // #6191: one capture whose transcript is read (a cold skim still parses the latest turns) and whose process is the ring's (#8927: within StartSlack).
+                Seen = t => source.CaptureStopSafety()?.Sessions.FirstOrDefault(e => e.Session.Id == t.Session) is { TranscriptRead: true, Process: { StartedAt: { } } p, Session: { Activity: { } a } s }
+                    && p.Is(t.Pid, t.StartedAt) ? (a.UserMessage, Consumed(s, a.Turn is { } turn && turns.TryGetValue(t.Session, out var before) && turn != before)) : null,
                 Time = time, Current = adverts.Incarnation, Log = log,
             };
             opened(new MailboxReader(store, journal, queue, item => Writable() && delivery.Readable(item.Request, () => recovery(item).Current()), () => source.Snapshot()
@@ -234,14 +234,16 @@ public static class LiteComposition
         ISessionSource source, Func<string, Func<bool>> targetFence, Func<string?> account, Func<DeliveryQueueItem, bool>? relayTrusted = null, bool admission = false) => saved =>
     {
         bool Revoked() => account() is { Length: > 0 } signedIn && signedIn != saved.Account ||
-            source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && process != saved.Process;
+            source.ProcessOf(saved.Target) is { Id: > 0, StartedAt: not null } process && !Same(process);
+        // #8927: the saved process is the live one within SessionProcess.StartSlack, so a restarted host's re-estimated start keeps it.
+        bool Same(SessionProcess? now) => now is not null && now.Is(saved.Process.Id, saved.Process.StartedAt?.UtcTicks);
         // #5672: a relay item needs the kill and messaging trust switches, not launch records, and stays Copilot-only until the
         // Claude/Codex adapter owners land; without relayTrusted it never types. Its admission takes a question (and the Waiting
         // status a question sets), which defers typing.
         var asking = admission && saved.Relay == true;
         bool Trusted() => saved.Relay == true ? relayTrusted?.Invoke(saved) == true : targetFence(saved.Target)();
         bool Current() => account() == saved.Account && Trusted() &&
-            source.ProcessOf(saved.Target) == saved.Process &&
+            Same(source.ProcessOf(saved.Target)) &&
             source.GetForDelivery(saved.Target) is { } live && (asking || live.Question is null) &&
             SubmitGuard.Supports(live.Agent) && (saved.Relay != true || live.Agent == AgentKind.Copilot) && live.ProcessId == saved.Process.Id &&
             (live.Status is SessionStatus.Idle or SessionStatus.Working || asking && live.Status == SessionStatus.Waiting) &&

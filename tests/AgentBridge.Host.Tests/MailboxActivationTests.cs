@@ -177,7 +177,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         var composer = Composer();
         var mine = (42, Started.UtcTicks);
         console.Rows = Box(Ring);
-        Assert.False(composer.ReenterOwn(S, Ring, () => true, (42, Started.AddSeconds(1).UtcTicks))); // another incarnation's ring
+        Assert.False(composer.ReenterOwn(S, Ring, () => true, (42, Started.AddSeconds(2).UtcTicks))); // another incarnation's ring
         Assert.False(composer.ReenterOwn(S, Ring, () => true, (43, Started.UtcTicks)));
         console.Rows = Box(Ring + " and more"); Assert.False(composer.ReenterOwn(S, Ring, () => true, mine));
         console.Rows = Box("a person's words"); Assert.False(composer.ReenterOwn(S, Ring, () => true, mine));
@@ -225,7 +225,7 @@ public sealed partial class MailboxActivationTests : IDisposable
         console.Rows = Box(Ring + " and more"); Assert.False(composer.ClearOwn(S, Ring, () => true));
         console.Rows = Box(Ring, 60); Assert.False(composer.ClearOwn(S, Ring, () => true)); // two rows: Ctrl+U takes only one
         console.Rows = Box(start);
-        Assert.False(composer.ClearOwn(S, Ring, () => true, (42, Started.AddSeconds(1).UtcTicks))); // another incarnation's ring
+        Assert.False(composer.ClearOwn(S, Ring, () => true, (42, Started.AddSeconds(2).UtcTicks))); // another incarnation's ring
         Assert.False(composer.ClearOwn(S, Ring, () => false, mine));
         source.DeliveryStatus = SessionStatus.Working; Assert.False(composer.ClearOwn(S, Ring, () => true, mine)); source.DeliveryStatus = null;
         Assert.Empty(console.Sent);
