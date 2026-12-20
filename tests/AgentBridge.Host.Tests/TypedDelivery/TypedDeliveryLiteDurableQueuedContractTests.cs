@@ -3,7 +3,7 @@ using AgentBridge.Host.Lite;
 using Xunit;
 
 // #6809 A2 typed-delivery outcome: only a lane `queued` (payload and journal saved before the answer) tells the sender its custody may release.
-public sealed class LiteDurableQueuedContractTests
+public sealed class TypedDeliveryLiteDurableQueuedContractTests
 {
     [Theory]
     [InlineData((int)DeliveryOfferState.Queued, true)]

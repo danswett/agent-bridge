@@ -5,7 +5,7 @@ using Xunit;
 
 // m125: the owner's reply has priority over agent mail into the same session, and a collision with words a delivery left in
 // Claude's box does not leave the owner's reply unconfirmed.
-public sealed class OwnerPriorityTests
+public sealed class TypedDeliveryOwnerPriorityTests
 {
     static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(10);
 
