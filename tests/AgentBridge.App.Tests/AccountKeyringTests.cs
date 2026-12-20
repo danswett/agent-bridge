@@ -13,21 +13,32 @@ public sealed class AccountKeyringTests
     {
         public readonly Dictionary<string, (long Version, byte[] Body)> Rows = [];
         public Func<string, string, RecordResult?>? Intercept;
+        // (kind, commit): a test may lose the reply after committing, or refuse without committing.
+        public Func<string, Func<RecordResult>, RecordResult>? OnPut;
         public Task<RecordResult> GetAsync(string kind, string id) => Task.FromResult(Intercept?.Invoke(kind, id)
             ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, [.. r.Body]) : new("not-found", 0, null)));
-        public Task<RecordResult> PutAsync(string kind, string id, long expected, byte[] body)
+        public Task<RecordResult> PutAsync(string kind, string id, long expected, byte[] body) =>
+            Task.FromResult(OnPut is { } on ? on(kind, () => Put(kind, id, expected, body)) : Put(kind, id, expected, body));
+        RecordResult Put(string kind, string id, long expected, byte[] body)
         {
             var version = Rows.TryGetValue($"{kind}/{id}", out var r) ? r.Version : 0;
-            if (version != expected) return Task.FromResult(new RecordResult("conflict", version, null));
+            if (version != expected) return new RecordResult("conflict", version, null);
             Rows[$"{kind}/{id}"] = (version + 1, [.. body]);
-            return Task.FromResult(new RecordResult(null, version + 1, null));
+            return new RecordResult(null, version + 1, null);
         }
     }
 
     sealed class Store : IKeyValueStore
     {
         public readonly Dictionary<string, byte[]> Values = [];
-        public Task<byte[]?> GetAsync(string key) => Task.FromResult(Values.GetValueOrDefault(key));
+        // Holds the next read's answer, as read, until the task completes.
+        public Func<Task>? HoldNextRead;
+        public async Task<byte[]?> GetAsync(string key)
+        {
+            var value = Values.GetValueOrDefault(key);
+            if (HoldNextRead is { } hold) { HoldNextRead = null; await hold(); }
+            return value;
+        }
         public Task PutAsync(string key, byte[] value) { Values[key] = value; return Task.CompletedTask; }
         public Task DeleteAsync(string key) { Values.Remove(key); return Task.CompletedTask; }
     }
@@ -123,6 +134,57 @@ public sealed class AccountKeyringTests
         Assert.Equal([AccountKeyringState.Ready, AccountKeyringState.Waiting], new[] { ra.State, rb.State });
         Assert.Single(ManifestOf(records).Holders);
         Assert.Empty(b.Store.Values);
+    }
+
+    static readonly RecordResult Lost = new("disconnected", 0, null);
+
+    [Fact]
+    public async Task A_creator_whose_manifest_write_committed_but_lost_its_reply_still_holds_and_wraps_the_key()
+    {
+        var records = new Records(); var lose = true;
+        records.OnPut = (kind, commit) => { var r = commit(); if (kind == "manifest" && lose) { lose = false; return Lost; } return r; };
+        var a = Make(records);
+        Assert.Equal(new AccountKeyringPull(AccountKeyringState.Unavailable, Reason: "disconnected"), await a.Ring.PullAsync());
+        var again = await a.Ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, again.State);
+        Assert.True(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        a.Store.Values.Clear();
+        Assert.Equal(again.Key!.EpochKey, (await a.Ring.PullAsync()).Key!.EpochKey);
+    }
+
+    [Fact]
+    public async Task A_creator_whose_self_wrap_failed_retries_it_so_clearing_its_storage_later_still_recovers_the_key()
+    {
+        var records = new Records(); var fail = true;
+        records.OnPut = (kind, commit) => { if (kind == "keywrap" && fail) { fail = false; return Lost; } return commit(); };
+        var a = Make(records);
+        var key = (await a.Ring.PullAsync()).Key!;
+        Assert.False(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        Assert.Equal(AccountKeyringState.Ready, (await a.Ring.PullAsync()).State);
+        Assert.True(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        a.Store.Values.Clear();
+        Assert.Equal(key.EpochKey, (await a.Ring.PullAsync()).Key!.EpochKey);
+    }
+
+    [Fact]
+    public async Task Two_first_pulls_sharing_one_store_whose_winning_manifest_write_lost_its_reply_keep_the_winning_key()
+    {
+        var records = new Records(); var lose = true;
+        records.OnPut = (kind, commit) => { var r = commit(); if (kind == "manifest" && lose && r.Error is null) { lose = false; return Lost; } return r; };
+        var a = Make(records);
+        var tab = new AccountKeyring(records, new(a.Id, a.Key), Account, a.Store);
+        // The first pull's first store read is held, so an unserialized second pull stages and commits its own
+        // candidate meanwhile, and the first then stages over it with the empty slot it read.
+        var gate = new TaskCompletionSource();
+        a.Store.HoldNextRead = () => gate.Task;
+        var first = a.Ring.PullAsync(); var second = tab.PullAsync();
+        gate.SetResult();
+        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(10));
+        var again = await a.Ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, again.State);
+        Assert.True(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        a.Store.Values.Clear();
+        Assert.Equal(again.Key!.EpochKey, (await tab.PullAsync()).Key!.EpochKey);
     }
 
     [Fact]
