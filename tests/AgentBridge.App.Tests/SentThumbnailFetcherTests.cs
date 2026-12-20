@@ -147,6 +147,29 @@ public sealed class SentThumbnailFetcherTests
     }
 
     [Fact]
+    public async Task A_part_in_flight_survives_a_prune_however_long_the_machine_slept_before_its_move()
+    {
+        // A sleep past PartGrace between write and move must not let a prune on resume delete this save's part.
+        var folder = Directory.CreateTempSubdirectory("sent-thumbs-").FullName;
+        try
+        {
+            var path = Path.Combine(folder, "a.png");
+            var stale = Path.Combine(folder, "b.png.0123456789abcdef0123456789abcdef.part");
+            await File.WriteAllBytesAsync(stale, [9]);
+
+            await SentThumbnailFetcher.WriteAtomicAsync(path, [1, 2], (from, to) =>
+            {
+                var later = DateTime.UtcNow + SentThumbnailFetcher.PartGrace + TimeSpan.FromMinutes(1);
+                Assert.Equal(1, SentThumbnailFetcher.Prune(folder, later, 200, TimeSpan.FromDays(30)));
+                File.Move(from, to, overwrite: true);
+            });
+
+            Assert.Equal([path], Directory.GetFiles(folder));
+            Assert.Equal([1, 2], await File.ReadAllBytesAsync(path));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+    [Fact]
     public async Task A_prune_keeps_the_newest_thumbnails_up_to_the_limit_without_counting_parts_in_flight()
     {
         var folder = Directory.CreateTempSubdirectory("sent-thumbs-").FullName;

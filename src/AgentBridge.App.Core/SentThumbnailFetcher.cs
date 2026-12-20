@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using AgentBridge.Protocol;
@@ -99,7 +100,8 @@ public sealed class SentThumbnailFetcher
     // Written beside the target and moved over it, so a reader never sees half a file; a failed write leaves no part behind.
     public static async Task WriteAtomicAsync(string path, byte[] bytes, Action<string, string>? move = null)
     {
-        var part = $"{path}.{Guid.NewGuid():N}.part";
+        var part = Path.GetFullPath($"{path}.{Guid.NewGuid():N}.part");
+        InFlight.TryAdd(part, 0);
         try
         {
             await File.WriteAllBytesAsync(part, bytes).ConfigureAwait(false);
@@ -110,9 +112,13 @@ public sealed class SentThumbnailFetcher
             try { File.Delete(part); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             throw;
         }
+        finally { InFlight.TryRemove(part, out _); }
     }
 
-    // A part younger than this may be another save's, written and not yet moved; older, an interrupted write's leftover.
+    // Parts this process is writing and has not moved yet: never pruned, however old (a machine may sleep between).
+    static readonly ConcurrentDictionary<string, byte> InFlight = new(StringComparer.OrdinalIgnoreCase);
+
+    // A part no save here owns, younger than this, may be another app instance's in flight; older, a leftover.
     public static readonly TimeSpan PartGrace = TimeSpan.FromMinutes(10);
 
     // At most keep thumbnails, none older than keepFor; leftovers of an interrupted write go too, never a part still
@@ -126,7 +132,7 @@ public sealed class SentThumbnailFetcher
         var kept = 0;
         foreach (var file in files)
         {
-            if (file.Extension == ".png" ? kept++ < keep && file.LastWriteTimeUtc >= cutoff : file.LastWriteTimeUtc >= nowUtc - PartGrace) { continue; }
+            if (file.Extension == ".png" ? kept++ < keep && file.LastWriteTimeUtc >= cutoff : InFlight.ContainsKey(file.FullName) || file.LastWriteTimeUtc >= nowUtc - PartGrace) { continue; }
             try { file.Delete(); removed++; } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
         return removed;
