@@ -435,6 +435,25 @@ test.describe('roster health band', () => {
     await expect(page).toHaveURL(/#\/sessions$/);
     expect(await page.evaluate(() => window.agentBridgeDemo.hosts.selection)).toBe(SHADOW);
   });
+
+  test('a band change is said once, politely, with its machine, and a refresh is not', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    const band = (value) => page.evaluate(({ value, id }) => {
+      const { connection, page: p } = window.agentBridgeDemo;
+      const at = new Date().toISOString();
+      connection.registry = { snapshot: () => [{ id, live: true, record: { machine: id, health: { load: { value, state: 'fresh', measuredAt: at } } } }], nextExpiry: () => Infinity };
+      p.drawMachines();
+    }, { value, id: LAPTOP });
+    const region = page.locator('#machine-list ~ .machine-health-announce');
+    await band('healthy');
+    await band('full');
+    await expect(region).toHaveAttribute('aria-live', 'polite');
+    await expect(region).toHaveText(/^.+: Health Full$/);
+    await region.evaluate((el) => { el.textContent = ''; });
+    await band('full');
+    await expect(region).toHaveText('');
+  });
 });
 
 test.describe('held update clocks', () => {
