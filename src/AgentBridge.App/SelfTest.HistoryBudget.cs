@@ -346,6 +346,8 @@ static partial class SelfTest
                     var arrived = await Until(() => card.Response == response, TimeSpan.FromSeconds(3));
                     observer.Observe(GrowthStage.AfterArrival);
                     await Task.Delay(350);
+                    // Follow lands one layout pass behind each growth step (#1981); sample once it settles.
+                    await Still(scroll);
                     var offset = scroll.VerticalOffset;
                     var extent = scroll.ScrollableHeight;
                     observer.Observe(GrowthStage.Sample, offset, extent);
@@ -949,18 +951,8 @@ static partial class SelfTest
     static void ReportHistoryHeaderGrowth(bool followed, bool tabbed, bool arrived, double offset, double extent,
         Action<bool, string> check, Action<string> log, Dictionary<string, object?> result)
     {
-        // Quarantined while the real fix is tracked in #2579.
-        const string issue = "https://github.com/danswett/agent-bridge/issues/2579";
-        CheckHistoryHeaderGrowth(followed, tabbed, arrived, offset, extent, (_, message) =>
-        {
-            var prerequisitesPassed = followed && tabbed && arrived;
-            check(prerequisitesPassed, prerequisitesPassed
-                ? "follows the growing reply and receives Tab and response arrival"
-                : message);
-            var status = offset >= extent - 1.5 ? "INFO" : "WARN";
-            result["historyHeaderGrowthReport"] = new { status, issue, message };
-            log($"self-test: {status}: growing-reply scroll offset; {message}; {issue}");
-        }, result);
+        log($"self-test: growing-reply scroll offset {offset:0.0} of {extent:0.0}");
+        CheckHistoryHeaderGrowth(followed, tabbed, arrived, offset, extent, check, result);
     }
 
     static void Wheel(MainWindow window, ListView list)
