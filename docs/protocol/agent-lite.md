@@ -424,8 +424,9 @@ A channel that finishes opening after cancellation must close without sending th
 
 **Slices** (each at most 400 lines, tests first): (1) receiver journal, the probe check and the answer, with spy tests that a probe never
 reaches delivery, a reply is not accepted as a probe and the reverse, and a tampered action fails the signature (an empty reply is
-also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merged; (2B) sender lookup is a separate slice;
-(3) `reply-session` remains DEFERRED. This documentation prerequisite enables no lookup, rollout or full receipt-feature completion.
+also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merged; (2B) sender lookup is built (`AgentLiteSender` implements `ILiteReceipts`, #5315; a send that took the
+relay message route keeps no record, so its lookup is refused `unknownRequest`);
+(3) `reply-session` remains DEFERRED. This enables no rollout of the deferred fleet tool.
 
 **Decided (owner; recorded by the Chief on #3875).** (a) A **strict probe**: a lookup only reads the outcome and never types; an
 unseen id answers `unknown`. Exactly-once resend (a re-offer that delivers an unseen id late) is not part of this design. (b) The
@@ -434,8 +435,8 @@ journal is **memory only, 150 s**: a restart forgets it, and a lookup after one 
 ### Durable lane terminal prerequisite
 
 [Terminal outcomes](https://github.com/danswett/agent-bridge/issues/5315) add a **host-store prerequisite only**,
-separate from the 150-second receiver replay memory above. Production `AgentLiteSender` still does not
-implement `ILiteReceipts`; `agent.receipt` remains unavailable. This is not end-to-end sender status support.
+separate from the 150-second receiver replay memory above. Production `AgentLiteSender` implements `ILiteReceipts` (sender B
+above), but its `agent.receipt` reply does not carry this `At` yet.
 
 The existing lane `delivery.jsonl` records the first terminal fact for a request UUID in the same flushed
 append as its delivery transition: `delivered`, `targetEnded`, or `refused` with a named cause.
@@ -464,8 +465,7 @@ same UUID cannot renew authority, alter priority or enqueue it. A cold unavailab
 Pending/queued/busy are interim. A possibly submitted request stays `unconfirmed` if confirmation cannot
 be durably written; it is never fabricated as delivered or as a safe-to-resend refusal.
 
-**Next sender-adapter slice, not emitted today:** retain credential/account/target ownership of the original
-request, implement `ILiteReceipts`, and extend its reply additively with `at`. Reuse the existing authenticated
+**Next sender-adapter slice, not emitted today:** extend the `agent.receipt` reply additively with `at`. Reuse the existing authenticated
 pipe call (lowercase canonical UUID), never a new channel:
 
 ```json

@@ -6,6 +6,7 @@ using AgentBridge.Host.Lite;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 public sealed class UnconfirmedSendBoundaryTests : IDisposable
@@ -28,6 +29,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
     readonly List<string> calls = [];
     string? receiverRequest;
     AgentLiteSender? sender;
+    TimeProvider? clock;
     TimeSpan ackTimeout = TimeSpan.FromSeconds(30);
 
     public UnconfirmedSendBoundaryTests()
@@ -121,6 +123,22 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         Assert.Equal(1, link.Sends);
     }
 
+    [Fact]
+    public async Task A_lookup_after_the_send_s_120_seconds_is_refused_as_unknown_and_sends_nothing()
+    {
+        var fake = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        clock = fake;
+        ReceiveThen("lost-before");
+        var result = await RunAsync();
+        Assert.Equal("unconfirmed", result.Reply.Outcome);
+
+        fake.Advance(TimeSpan.FromSeconds(121));
+
+        var refused = await Assert.ThrowsAsync<ArgumentException>(() => ReceiptAsync(result.Reply.Request));
+        Assert.StartsWith("refused: unknownRequest", refused.Message);
+        Assert.Equal(1, link.Sends);
+    }
+
     async Task<LiteReceiptReply> ReceiptAsync(string request) =>
         Assert.IsType<LiteReceiptReply>(await LiteAgentReceipt.HandleAsync(credentials, (object?)sender as ILiteReceipts, channel,
             JsonSerializer.SerializeToElement(new { request }), windows: true, appendAttempt: audit.Append));
@@ -154,7 +172,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         var point = key.ExportParameters(false).Q;
         sender = new AgentLiteSender(mode, link, credentials.IsLive,
             () => (new EcdsaEnvelopeSigner(key), [0x04, .. point.X!, .. point.Y!]), StaticKey,
-            ackTimeout: ackTimeout, watchEvery: TimeSpan.FromMilliseconds(1));
+            time: clock, ackTimeout: ackTimeout, watchEvery: TimeSpan.FromMilliseconds(1));
         using var output = new StringWriter();
         using var error = new StringWriter();
         var exit = await SendCommands.RunAsync(

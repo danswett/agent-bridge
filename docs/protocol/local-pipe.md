@@ -722,8 +722,8 @@ See [the audit log](../host-config.md#the-agent-audit-log).
 
 ### `agent.receipt` (AP5-lite)
 
-Pipe foundation A is merged; sender B is **NOT YET BUILT**, so normal hosts refuse this op as unavailable.
-The lookup/result contract below specifies the separate sender slice, not rollout clearance.
+Pipe foundation A and sender B are merged (#5315): a Windows host answers this op for its own direct lite
+send that ended `unconfirmed` within 120 s. A send that took the relay message route keeps no record (`refused: unknownRequest`).
 
 Windows only, pipe only, after `agent.hello` with a live session credential;
 script credentials are refused. The connection alone selects the principal:
