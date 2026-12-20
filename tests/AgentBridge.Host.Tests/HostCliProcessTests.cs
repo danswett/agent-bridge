@@ -92,9 +92,11 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
     [InlineData("--codex-home")]
     [InlineData("--profile")]
     [InlineData("command")]
-    public async Task Cli_read_root_refuses_ambiguous_roots_before_reading_sessions(string refusal)
+    public void Cli_read_root_refuses_ambiguous_roots_before_reading_sessions(string refusal)
     {
+        // In-process: these refusals are decided before any read, so they need no CLI process start (#6320-#6322).
         using var fixture = new Fixture();
+        Directory.CreateDirectory(Path.Combine(fixture.Root, "home"));
         string[] arguments = refusal switch
         {
             "missing" => ["sessions", "--read-root"],
@@ -104,7 +106,18 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
                 ["sessions", "--read-root", Path.Combine(fixture.Root, "home"), refusal, "conflict"],
             _ => ["usage", "--read-root", Path.Combine(fixture.Root, "home")],
         };
-        var result = await RunCli(fixture, arguments, addRoot: false);
+        var before = fixture.Listing();
+        var refused = Assert.Throws<ArgumentException>(() => ReadCommandRoots.Resolve(arguments,
+            () => throw new InvalidOperationException("A refused read must not consult current-user roots.")));
+        Assert.Contains("--read-root", refused.Message, StringComparison.Ordinal);
+        Assert.Equal(before, fixture.Listing());
+    }
+
+    [Fact]
+    public async Task Cli_read_root_refusal_exits_2_with_the_reason_on_stderr_and_nothing_on_stdout()
+    {
+        using var fixture = new Fixture();
+        var result = await RunCli(fixture, ["sessions", "--read-root", "relative-home"], addRoot: false);
         Assert.Equal(2, result.ExitCode);
         Assert.Empty(result.Output);
         Assert.Contains("--read-root", result.Error, StringComparison.Ordinal);
