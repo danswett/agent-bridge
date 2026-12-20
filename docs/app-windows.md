@@ -195,7 +195,9 @@ If the previous run still ended in a layout cycle, startup sets `<profile>-windo
 `-panes.json` aside as `*.layout-reset` before loading them and logs the reset, so saved layout cannot crash every start (#3782).
 A cycle is either code (`0x802B0014`, or `0x88000FA8` from a queued callback's layout pass), and the run marker keeps
 that a cycle was seen even when a later error replaces its recorded crash, so a run that dies afterwards, in another
-exception or a CoreMessaging fail-fast, still resets the next start. The first cycle in a run also places the window
+exception or a CoreMessaging fail-fast, still resets the next start. A run that survived a cycle and then quit cleanly
+resets only `<profile>-window.json` at the next start, once: the reading place and pane widths stay (#8724, #8779).
+The first cycle in a run also places the window
 at the first start's size on its display, once, from a low-priority callback (the owner's desktop P0, Dec 14).
 The first three cycles of a run also ask, from one low-priority callback, for the whole window to be measured and arranged again: a
 cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529); never more, so a cycle that recurs cannot keep handing the guard new passes to fail in.
