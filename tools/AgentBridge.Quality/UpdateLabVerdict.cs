@@ -50,6 +50,8 @@ internal static class UpdateLabVerdict
     public const long LimitMs = 5000;
     // The probe reads every 100 ms. One that went this long without a reading saw too little.
     public const long StallMs = 2000;
+    // How far the wall clock may drift from the probe's own between two readings before neither can be trusted (#8522).
+    public const long ClockSkewMs = 1000;
     // The after-phase in which the harness says the probe was still reading at the end.
     public const string ProbeAlive = "probe-alive";
 
@@ -85,6 +87,11 @@ internal static class UpdateLabVerdict
                 unwatched.Add($"the lab did not watch the whole update: the readings stopped {Math.Max(settled, 0)} ms after {last.Name} arrived (at least {coverage.SettleMs} ms)");
             if (!run.After.Any(p => p.Name == ProbeAlive)) unwatched.Add("the lab did not watch the whole update: the probe was not seen alive at the end");
         }
+        // #8522: offers, arrivals and the settle time are placed by the wall clock; if it jumped against the
+        // probe's own clock, no stretch it places was watched, so nothing it places can pass.
+        var skew = Enumerable.Range(1, samples.Count - 1)
+            .Select(k => Math.Abs((long)(samples[k].Utc - samples[k - 1].Utc).TotalMilliseconds - (samples[k].T - samples[k - 1].T))).DefaultIfEmpty(0).Max();
+        if (skew > ClockSkewMs) unwatched.Add($"the wall clock moved {skew} ms apart from the probe's own clock between two readings (at most {ClockSkewMs} ms)");
         var labFault = stalled || unwatched.Count > 0 || run.After.Any(p => p.Outcome == "invalid");
         // A stretch was watched when the probe never went longer than the stall limit across it.
         bool Watched(DateTimeOffset from, DateTimeOffset to)

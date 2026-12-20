@@ -235,6 +235,13 @@ public sealed class UpdateLabVerdictTests
         Assert.Equal(UpdateLabVerdict.Invalid, gap.Verdict);
         Assert.Equal(["the outside probe went 2800 ms without a reading (at most 2000 ms)"], gap.Reasons);
 
+        // A wall clock that jumps is not time watched: 300 ms of readings and a 30 s jump is never a pass (#8522).
+        var readings = Readings(".......");
+        UpdateLabSample[] jumped = [.. readings[..^1], readings[^1] with { Utc = readings[^1].Utc.AddSeconds(30) }];
+        var jump = UpdateLabVerdict.Judge(alive, jumped, coverage: coverage);
+        Assert.Equal(UpdateLabVerdict.Invalid, jump.Verdict);
+        Assert.Equal(["the wall clock moved 30000 ms apart from the probe's own clock between two readings (at most 1000 ms)"], jump.Reasons);
+
         var failed = UpdateLabVerdict.Judge(Run(Update("n", "0.1.2", 100, null)), Readings("..."), coverage: coverage);
         Assert.Equal(UpdateLabVerdict.Fail, failed.Verdict);
         Assert.Equal(["n: never reached 0.1.2 within 1200 s (last read: app 0.1.2, host 0.1.2)",
