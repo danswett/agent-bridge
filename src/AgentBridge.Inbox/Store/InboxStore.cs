@@ -340,6 +340,17 @@ public sealed partial class InboxStore : IDisposable
             && Transition(q.Id, q.Revision, new Receipt(q.State).Move(TargetEnded, reason)) is null);
     }
 
+    // #8600: a session's operations still Queued, in admission order, read off the plaintext columns only (no envelope or body is decrypted).
+    public IReadOnlyList<(Guid Op, Verb Verb, string? Reason, DateTimeOffset AcceptedAt)> Waiting(string session)
+    {
+        lock (gate)
+        {
+            return Rows("SELECT o.id, o.verb, r.reason, o.accepted_at FROM operations o JOIN receipts r ON r.op = o.id WHERE o.session = $0 AND r.state = $1" +
+                " ORDER BY o.rowid", r => (r.GetGuid(0), (Verb)r.GetInt32(1), r.IsDBNull(2) ? null : r.GetString(2), new DateTimeOffset(r.GetInt64(3), TimeSpan.Zero)),
+                session, (int)Queued);
+        }
+    }
+
     public (Receipt Receipt, long Revision, bool Acked)? Outcome(Guid operationId) => Rows<(Receipt, long, bool)?>("SELECT state, reconciling, reason," +
         " revision, acked FROM receipts WHERE op = $0", r => (new((ReceiptState)r.GetInt32(0), r.GetBoolean(1), r.IsDBNull(2) ? null : r.GetString(2)),
         r.GetInt64(3), r.GetBoolean(4)), operationId).SingleOrDefault();

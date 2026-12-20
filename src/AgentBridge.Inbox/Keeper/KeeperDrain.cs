@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Security.Cryptography;
 using System.Text;
 using AgentBridge.Inbox.Contract;
@@ -46,17 +47,21 @@ public sealed class KeeperDrain : IDisposable
     public HostPhase Phase => host.Phase;
 
     // #8600: the session's mail not yet admitted by the runtime: the one a pass is waiting on and every one behind it, not the runtime's own
-    // FIFO alone (ACP holds one there while the turn runs), with the oldest of them and when it was admitted. Mail held for good is skipped by
-    // the pass, so it is not behind anything.
-    public (int Count, Guid? Oldest, DateTimeOffset? Since) Backlog
+    // FIFO alone (ACP holds one there while the turn runs), with how many are urgent, the oldest of them and when it was admitted. Mail held
+    // for good is skipped by the pass, so it is not behind anything. Read every 15s while a turn holds mail, so it reads only this session's
+    // rows off the plaintext columns; an append's class is in its sealed envelope, opened once per operation and kept while it waits.
+    public (int Count, int Urgent, Guid? Oldest, DateTimeOffset? Since) Backlog
     {
         get
         {
-            var behind = Queued(Kind.Ordered, Kind.Urgent).Where(op => store.Outcome(op)?.Receipt.Reason is not { } why
-                || !why.StartsWith(InboxHost.Held, StringComparison.Ordinal) && !why.StartsWith("unsupported:", StringComparison.Ordinal)).ToList();
-            return behind is [var first, ..] ? (behind.Count, first, store.Load(first)?.AcceptedAt) : (0, null, null);
+            var behind = store.Waiting(session).Where(w => w.Verb != Verb.Answer && (w.Reason is not { } why
+                || !why.StartsWith(InboxHost.Held, StringComparison.Ordinal) && !why.StartsWith("unsupported:", StringComparison.Ordinal))).ToList();
+            foreach (var gone in urgent.Keys.Except(behind.Select(w => w.Op))) { urgent.TryRemove(gone, out _); }
+            var count = behind.Count(w => w.Verb == Verb.Append && urgent.GetOrAdd(w.Op, op => store.Sent(op)?.Fields.Class == MessageClass.Urgent));
+            return behind is [var first, ..] ? (behind.Count, count, first.Op, first.AcceptedAt) : (0, 0, null, null);
         }
     }
+    readonly ConcurrentDictionary<Guid, bool> urgent = new();
 
     // Test-only: runs at the start of each pass; internal, visible only to AgentBridge.Inbox.Tests.
     internal Action? Fault { get; set; }
@@ -183,7 +188,7 @@ public sealed class KeeperDrain : IDisposable
     }
 
     // Controls are answers at queued and turn cancels at cancel-requested (FABLE step 7): both must reach a turn the ordered pass waits behind.
-    IEnumerable<Guid> Queued(params Kind[] kinds)
+    IEnumerable<Guid> Queued(Kind kind)
     {
         var latest = new Dictionary<Guid, ReceiptState>();
         var order = new List<Guid>();
@@ -192,7 +197,7 @@ public sealed class KeeperDrain : IDisposable
             if (!latest.ContainsKey(op)) { order.Add(op); }
             latest[op] = state;
         }
-        return order.Where(op => latest[op] is ReceiptState.Queued or ReceiptState.CancelRequested && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session && Of(env.Fields, latest[op]) is { } kind && kinds.Contains(kind)).ToList();
+        return order.Where(op => latest[op] is ReceiptState.Queued or ReceiptState.CancelRequested && store.Load(op) is { } env && env.Fields.Destination.LogicalSessionId == session && Of(env.Fields, latest[op]) == kind).ToList();
     }
     static Kind? Of(EnvelopeFields f, ReceiptState state) => state switch
     {
