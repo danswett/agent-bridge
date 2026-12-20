@@ -97,7 +97,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     Turn? current, writing; // writing: its prompt write has started; current: written, awaiting its stopReason
     // #8288 row 1: a turn the runtime started itself (a scheduled prompt, background work), from its assistant.turn_start to its assistant.idle.
     // It holds prompts as our own turn does, and its questions bind to it. Never one while ours is writing or running.
-    sealed record RuntimeTurn(string Id, DateTimeOffset Since);
+    sealed record RuntimeTurn(string Id, DateTimeOffset Since) { public readonly List<Op> Steered = []; }
     RuntimeTurn? runtime;
     long runs;
     string? Live => (current ?? writing)?.Id ?? runtime?.Id; // under gate: the turn a question or tool call now belongs to
@@ -232,13 +232,16 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     }
     // Under gate. Never a prompt waiting to go again after an error, nor one whose steer was already tried (an unknown steer is never retried).
     static bool Steerable(Op op) => op.Prompt is not null && op.Now.Turn is null && !op.Tried;
-    bool CanSteer(out Turn running)
+    // Under gate: the running turn to steer into, ours or one the runtime started (its idle settles what was steered). Never while quiesced, as
+    // no prompt goes then either, and never into a turn already lost (no definitive end: it stays current, so dispatch stays blocked): nothing
+    // would ever settle the steer.
+    bool CanSteer(out (string Id, List<Op> Steered) running)
     {
-        running = current!;
-        // Never into a turn already lost (no definitive end: it stays current, so dispatch stays blocked): nothing would ever settle the steer.
-        return Steers && !lost && current is not null && !current.Op.Now.Reconciling && cancelling != current.Id;
+        running = current is { } t ? (t.Id, t.Steered) : runtime is { } r ? (r.Id, r.Steered) : default;
+        if (!Steers || lost || quiesced || running.Id is null || cancelling == running.Id) { return false; }
+        return current is null || !current.Op.Now.Reconciling;
     }
-    void Steer(Op op, Turn running)
+    void Steer(Op op, (string Id, List<Op> Steered) running)
     {
         op.Tried = true;
         if (!op.Person) { steeredAt = clock.GetTimestamp(); }
@@ -309,7 +312,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // content is correlated to it: it stays provider-admitted, never claimed ingested or processed (§ Copilot steer). Any other answer
     // ("promptRequired": the turn already ended) or a JSON-RPC error sends it the usual way, as the next prompt; a failed write or an
     // unreadable answer leaves it reconciling, never sent again. Urgent grants priority, not an abort: nothing is cancelled.
-    async Task SteerUrgent(Op op, Turn turn)
+    async Task SteerUrgent(Op op, (string Id, List<Op> Steered) turn)
     {
         var (body, session) = (op.Prompt!, sessionId!);
         string? outcome;
@@ -339,10 +342,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             else
             {
                 // A turn that ended while this was answered settles it now; a running one settles it at its end.
-                var over = current != turn;
+                var over = (current?.Id ?? runtime?.Id) != turn.Id;
                 (op.Prompt, op.Now, op.Cancel) = (null, (ProviderAdmitted, false, over, turn.Id), default);
                 if (!over) { turn.Steered.Add(op); }
-                Emit("steered", turn, ProviderAdmitted, op: op.Key.Id);
+                Emit("steered", null, ProviderAdmitted, op: op.Key.Id, turnId: turn.Id);
             }
         }
         if (outcome != "injected")
@@ -648,7 +651,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Quiesce stops new prompts; held work keeps custody. Resume only for this runtime incarnation.
     public Task QuiesceAsync(CancellationToken ct) { lock (gate) { quiesced = true; } return Task.CompletedTask; }
     public Task ResumeAsync(Guid runtimeEpoch, CancellationToken ct) => runtimeEpoch != RuntimeEpoch ? throw new InvalidOperationException("stale:runtime-epoch") : Resume();
-    Task Resume() { lock (gate) { quiesced = false; } return PumpAsync(); }
+    Task Resume() { lock (gate) { quiesced = false; ArmSteer(); } return PumpAsync(); }
     // §6: ended needs keeper-observed process exit; a closed stream alone is unknown.
     public void ProcessExited() { lock (gate) { Emit("ended", null, null); } }
     // Turn content for our session after the prompt was written is turn activity correlated to it: runtime-ingested.
@@ -691,8 +694,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 case "assistant.turn_start" when runtime is null:
                     runtime = new($"acp-run-{++runs}", Clock());
                     Emit("turn-start", null, null, turnId: runtime.Id);
+                    ArmSteer();
                     return;
                 case "assistant.idle" when runtime is { } r:
+                    foreach (var steered in r.Steered) { steered.Now.Settled = true; }
                     orphaned = EndUnderGate(r.Id);
                     var aborted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("aborted", out var a) && a.ValueKind == JsonValueKind.True;
                     Emit("turn-end:" + (aborted ? "aborted" : "idle"), null, null, turnId: r.Id);
