@@ -46,7 +46,7 @@ public sealed class ClearInputViewModel(Func<string?, Task<JsonElement>> clear, 
             if (Text(result, "outcome") == "confirm" && Text(result, "confirm") is { } digest
                 && result.TryGetProperty("chars", out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetInt32(out var chars))
             {
-                if (!await confirm(ConfirmWords(chars, MachineName))) { return Show(Tone.Ok, "Not cleared."); }
+                if (!await Confirmed(confirm, ConfirmWords(chars, MachineName))) { return Show(Tone.Ok, "Not cleared."); }
                 if (disposed || !current()) { return Show(Tone.Bad, "Not cleared: the session is no longer current or connected."); }
                 Show(Tone.Progress, $"Clearing on {MachineName}...");
                 result = await clear(digest);
@@ -64,6 +64,13 @@ public sealed class ClearInputViewModel(Func<string?, Task<JsonElement>> clear, 
         catch (Exception e) when (e is IOException or TimeoutException or OperationCanceledException or ObjectDisposedException or InvalidOperationException or JsonException)
         { return Show(Tone.Warn, $"Not confirmed: {e.Message.TrimEnd('.')}; the input box may have been cleared."); }
         finally { pending = false; Refresh(); }
+    }
+
+    // A dialog that can't open (another one already is) is Cancel, as RestartDialog does, not an unknown clear.
+    static async Task<bool> Confirmed(Func<string, Task<bool>> confirm, string words)
+    {
+        try { return await confirm(words); }
+        catch (Exception e) when (e is System.Runtime.InteropServices.COMException or InvalidOperationException) { return false; }
     }
 
     static string? Text(JsonElement e, string name) =>

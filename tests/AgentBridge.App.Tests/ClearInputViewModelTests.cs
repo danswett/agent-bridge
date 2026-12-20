@@ -45,6 +45,25 @@ public sealed class ClearInputViewModelTests
         Assert.Contains("holds 1 character that", ClearInputViewModel.ConfirmWords(1, "Test PC"));
     }
 
+    // A confirmation that can't open (another dialog already is) is Cancel: nothing is cleared, and the status says so.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_confirmation_that_cannot_open_clears_nothing(bool com)
+    {
+        var asked = new List<string?>();
+        using var model = new ClearInputViewModel(confirm =>
+        {
+            asked.Add(confirm);
+            return Answer(new { outcome = "confirm", confirm = "digest-1", chars = 12 });
+        }, () => true, () => "Test PC");
+        Exception busy = com ? new System.Runtime.InteropServices.COMException("only one dialog can be open") : new InvalidOperationException("only one dialog can be open");
+        Assert.Equal("Not cleared.", await model.PressAsync(_ => Task.FromException<bool>(busy)));
+        Assert.Equal([null], asked);
+        Assert.Equal(Tone.Ok, model.StatusTone);
+        Assert.True(model.CanPress);
+    }
+
     [Fact]
     public async Task A_lost_answer_may_have_cleared_the_box_and_a_host_refusal_did_not()
     {
