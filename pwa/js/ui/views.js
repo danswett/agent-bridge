@@ -1599,7 +1599,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // update of every machine shown, and a button replaced between a tap's touch and its release
   // takes no click: a tap at startup, with every machine sending its sessions, was lost.
   const key = JSON.stringify([current, together, allSaid, updates?.updatingAll === true, hosts.map((d) => [d.id, d.name, lines.get(d.id).key, rows.get(d.id).key, signInRows.get(d.id).key, diagnoses.get(d.id).key,
-    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context]), healths.get(d.id)?.word ?? null, loads.get(d.id) != null]),
+    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context]), healths.get(d.id)?.word ?? null]),
     // lastSeen itself, not only how it reads: Forget sends it, to tell a machine that came back.
     offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null, rows.get(k.id).key]), !!forget, [...restarting], leftNow.map((id) => [id, rows.get(id).key])]);
   const ageKey = JSON.stringify(hosts.map((d) => { const b = loads.get(d.id); return [d.id, measurementAge(healths.get(d.id), now), b?.state, b?.cpu, b?.memory]; }));
@@ -1609,11 +1609,10 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
       for (const row of list.children) {
         const age = row.querySelector('.tile-measured');
         if (age) { age.textContent = measurementAge(healths.get(row.dataset.deviceId), now); }
-        const bars = loads.get(row.dataset.deviceId), tracks = row.querySelectorAll('.machine-load');
-        if (bars) {
-          tracks[0]?.replaceWith(machineLoadBar(bars.cpu, 'CPU', bars));
-          tracks[1]?.replaceWith(machineLoadBar(bars.memory, 'Memory', bars));
-        }
+        // Bars come, change and go here too: a first record or a refused feed keeps the controls.
+        const bars = loads.get(row.dataset.deviceId);
+        for (const track of row.querySelectorAll('.machine-load')) { track.remove(); }
+        if (bars) { age?.after(machineLoadBar(bars.cpu, 'CPU', bars), machineLoadBar(bars.memory, 'Memory', bars)); }
       }
       drawnMachineHealth.set(list, ageKey);
     }
