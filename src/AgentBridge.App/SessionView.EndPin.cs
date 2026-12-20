@@ -236,7 +236,7 @@ public sealed partial class SessionView
     double queuedRemeasure;
     double queuedDrop;
     // The last queued correction ran or was never queued: its window, and the landing it allowed, ends with it.
-    void EndKeepDone() { if (--endKeepsQueued == 0) { (queuedRemeasure, queuedDrop) = (0, 0); } }
+    void EndKeepDone() { if (--endKeepsQueued == 0) { (queuedRemeasure, queuedDrop, stationaryRemeasure, stationaryChange) = (0, 0, 0, 0); stationaryFromEnd = false; } }
 
     // Layout and stationary view events must not consume the evidence for the next anchored move.
     void RememberStillExtent(ScrollViewer scroll)
