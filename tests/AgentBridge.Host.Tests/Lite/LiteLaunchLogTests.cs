@@ -128,7 +128,7 @@ public sealed class LiteLaunchLogTests : IDisposable
         process = original with { StartedAt = original.StartedAt!.Value.AddMilliseconds(ms) };
         var reopened = Open(); reopened.Prune();
         Assert.Null(reopened.PermissionsOf(Id));
-        Assert.False((await All(reopened, Enabled)).Allowed);
+        Assert.Equal(GateDecision.Refuse("the session is not a live launch here with an enabled grant"), await All(reopened, Enabled));
         Assert.Equal(evidence, File.ReadAllBytes(Path.Combine(root, LiteLaunchLog.FileName)));
         process = original;
         Assert.Equal(LaunchProtocol.AllowAll, Open().PermissionsOf(Id));
