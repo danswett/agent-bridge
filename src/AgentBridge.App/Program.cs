@@ -104,7 +104,7 @@ public static class Program
             single.Dispose();
             try
             {
-                var start = new System.Diagnostics.ProcessStartInfo(restart) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(restart)! };
+                var start = new System.Diagnostics.ProcessStartInfo(restart) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(restart)! };
                 foreach (var a in new[] { "--profile", options.Profile }) { start.ArgumentList.Add(a); }
                 System.Diagnostics.Process.Start(start)?.Dispose();
             }
