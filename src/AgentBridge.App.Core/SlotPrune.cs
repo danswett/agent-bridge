@@ -102,14 +102,17 @@ public static class SlotPrune
             try
             {
                 SlotPreparation.NoLinks(package);
-                if (derived[name].ToArray() is { Length: > 0 } digests)
+                var digests = derived[name].ToArray();
+                var foreign = digests.Length > 0;
+                if (foreign)
                 {
-                    using (var bytes = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.Read))
-                    { if (digests.Any(digest => digest.Matches(bytes))) { continue; } }
-                    log($"slot prune: {name} is not its slot's bytes, so it is deleted");
+                    using var bytes = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    if (digests.Any(digest => digest.Matches(bytes))) { continue; }
                 }
                 File.Delete(package);
                 deleted++;
+                // Said only once it is gone: a reader sharing read access passes the check but blocks the delete.
+                if (foreign) { log($"slot prune: {name} is not its slot's bytes, so it was deleted"); }
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
             { log($"slot prune: {name} is left for the next start ({e.Message})"); }
