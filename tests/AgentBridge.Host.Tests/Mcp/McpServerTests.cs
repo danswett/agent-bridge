@@ -392,6 +392,42 @@ public sealed class McpServerTests
         Assert.Equal(new string('界', 256), (string?)conn.Data[0]!["reason"]);
     }
 
+    // #8970: request_id (the retry key) and reply_to (the thread) reach agent.send as CLI send --request-id/--reply-to send them.
+    [Fact]
+    public async Task A_send_passes_request_id_and_reply_to_through_to_agent_send()
+    {
+        var request = Guid.NewGuid().ToString("D");
+        var replyTo = Guid.NewGuid().ToString("D");
+        var conn = new Conn("agent:m/s") { Answer = _ => new JsonObject { ["outcome"] = "delivered", ["code"] = null, ["request"] = request, ["replyTo"] = replyTo } };
+        var replies = await RunAsync(With(conn), Call(1, "send_to_agent_session",
+            $$"""{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":"x","request_id":"{{request}}","reply_to":"{{replyTo}}"}"""));
+        Assert.Equal(["agent.send"], conn.Ops);
+        Assert.Equal(request, (string?)conn.Data[0]!["request"]);
+        Assert.Equal(replyTo, (string?)conn.Data[0]!["replyTo"]);
+        var sent = JsonNode.Parse((string)replies[0]["result"]!["content"]![0]!["text"]!)!;
+        Assert.Equal("delivered", (string?)sent["outcome"]);
+        Assert.Equal(request, (string?)sent["request"]);
+    }
+
+    // The CLI's rule for both: a nonzero UUID in its canonical lowercase form; anything else is refused invalidArgument with nothing sent.
+    [Theory]
+    [InlineData("request_id", "not-a-uuid")]
+    [InlineData("request_id", "00000000-0000-0000-0000-000000000000")]
+    [InlineData("request_id", "0123456789ABCDEF0123456789ABCDEF")]
+    [InlineData("reply_to", "not-a-uuid")]
+    [InlineData("reply_to", "00000000-0000-0000-0000-000000000000")]
+    [InlineData("reply_to", "{01234567-89ab-cdef-0123-456789abcdef}")]
+    public async Task A_send_with_a_request_id_or_reply_to_the_CLI_refuses_is_refused_invalidArgument_with_nothing_sent(string key, string value)
+    {
+        var conn = new Conn("agent:m/s");
+        var replies = await RunAsync(With(conn), Call(1, "send_to_agent_session",
+            $$"""{"machine":"0123456789abcdef0123456789abcdef","session_id":"agent_bridge_0123456789abcdef","text":"x","{{key}}":"{{value}}"}"""));
+        var sent = JsonNode.Parse((string)replies[0]["result"]!["content"]![0]!["text"]!)!;
+        Assert.Equal("refused", (string?)sent["outcome"]);
+        Assert.Equal("invalidArgument", (string?)sent["code"]);
+        Assert.Empty(conn.Ops);
+    }
+
     [Fact]
     public async Task A_send_without_an_accepted_principal_is_not_listed_and_is_refused_before_anything_is_sent()
     {
