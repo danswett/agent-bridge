@@ -2,12 +2,14 @@
 // markdown and lays the view out again; drawn on every upsert, typing in the same view stalls.
 
 // Draws a value at most once per `gap` ms: a change after a quiet spell is drawn at once, and changes
-// inside the gap are drawn once, with the latest value, on the first frame after it ends.
+// inside the gap are drawn once, with the latest value, on the first frame after it ends. A value
+// naming another turn than the one drawn is drawn at once, and the last turn's waiting draw dropped.
 export class Coalesced {
   #draw; #gap; #now; #later; #frame; #clearLater; #clearFrame;
   #last = -Infinity;
   #value;
   #drawn;
+  #turn;
   #waiting = false;
   #generation = 0;
   #timer = null;
@@ -28,9 +30,15 @@ export class Coalesced {
     this.#clearFrame = clearFrame;
   }
 
-  set(value) {
+  set(value, turn) {
     if (this.#cancelled) { return; }
     this.#value = value;
+    if (turn !== undefined && turn !== this.#turn) {
+      this.#turn = turn;
+      this.#drop();
+      this.#run();
+      return;
+    }
     if (this.#waiting || value === this.#drawn) { return; }
     const wait = this.#last + this.#gap - this.#now();
     if (wait <= 0) { this.#run(); return; }
@@ -49,9 +57,10 @@ export class Coalesced {
 
   // Drawn now (for example the view just shown); a draw still waiting is dropped. A one-off, it
   // does not hold back the next change.
-  flush(value) {
+  flush(value, turn) {
     if (this.#cancelled) { return; }
     this.#drop();
+    if (turn !== undefined) { this.#turn = turn; }
     this.#value = value;
     this.#drawn = value;
     this.#draw(value);

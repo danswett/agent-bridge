@@ -63,6 +63,9 @@ import { moveView, moves } from '../move.js';
 import { ScrollFollow } from './scroll-follow.js';
 import { Coalesced, idleFill } from './draw-pace.js';
 
+// The turn a shown reply belongs to: the session, its latest turn and the turn the reply is from.
+const responseTurn = (s) => JSON.stringify([s.id, s.activity.turn ?? null, s.activity.responseTurn ?? null]);
+
 const AGENT_NAME = { copilot: 'Copilot', claude: 'Claude', codex: 'Codex', unknown: 'Agent' };
 // The original agent-ha-bridge card's list; selection survives redraws and reopening a session.
 const SPINNER_VERBS = [
@@ -992,7 +995,7 @@ export class SessionCard {
     // The main agent's own words only (ui.md §1 principle 3); a delegate's are on its own row.
     const voice = liveVoice(displayed);
     const response = currentReply(this.historyStore?.get(this.hostId, displayed.id), displayed);
-    this.#drawResponse(response);
+    this.#drawResponse(response, false, responseTurn(displayed));
     e.response.hidden = !voice.response;
     e.truncated.hidden = !voice.responseTruncated;
     e.dropped.hidden = !voice.responseDropped;
@@ -1431,7 +1434,7 @@ export class SessionCard {
     this.view.hidden = !selected;
     if (selected && this.#s) {
       const s = this.#follow.shown ?? this.#s;
-      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s), true);
+      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s), true, responseTurn(s));
     }
     if (selected) {
       if (this.#fromRow) {
@@ -1764,10 +1767,11 @@ export class SessionCard {
 
   // Its words drawn only while its view shows (#7703 P12): a hidden card's reply streams in
   // without being parsed, and is drawn as it stands when the view is chosen. While it streams the
-  // whole reply is parsed again, so it is drawn at most once per 150 ms (#2736).
-  #drawResponse(response, now = false) {
+  // whole reply is parsed again, so it is drawn at most once per 150 ms (#2736); a new turn's reply is
+  // drawn at once, so its prompt is never shown beside the last turn's reply.
+  #drawResponse(response, now, turn) {
     if (!this.#selected) { return; }
-    if (now) { this.#response.flush(response); } else { this.#response.set(response); }
+    if (now) { this.#response.flush(response, turn); } else { this.#response.set(response, turn); }
   }
   #response = new Coalesced((response) => {
     if (this.#selected && this.#changed('response', response)) { this.els.response.replaceChildren(renderMarkdown(response)); }
@@ -1782,7 +1786,7 @@ export class SessionCard {
     const focus = [e.userTime, e.promptAge, e.agentAge].map(holdTimeFocus);
     const voice = liveVoice(s);
     const response = currentReply(this.historyStore?.get(this.hostId, s.id), s);
-    this.#drawResponse(response);
+    this.#drawResponse(response, false, responseTurn(s));
     const recorded = (kind) => t?.parts.filter((p) => p.kind === kind && p.text).at(-1)?.text;
     e.user.hidden = !!t || !s.activity.userMessage || !!promptOrigin(s);
     e.prompt.hidden = !!t || !promptOrigin(s);
