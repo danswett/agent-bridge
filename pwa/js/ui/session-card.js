@@ -61,10 +61,7 @@ import { HISTORY, closedQuestionIds } from '../history.js';
 import { MoveStrip } from './move-view.js';
 import { moveView, moves } from '../move.js';
 import { ScrollFollow } from './scroll-follow.js';
-import { Coalesced, idleFill } from './draw-pace.js';
-
-// The turn a shown reply belongs to: the session, its latest turn and the turn the reply is from.
-const responseTurn = (s) => JSON.stringify([s.id, s.activity.turn ?? null, s.activity.responseTurn ?? null]);
+import { Coalesced, idleFill, replyTurn } from './draw-pace.js';
 
 const AGENT_NAME = { copilot: 'Copilot', claude: 'Claude', codex: 'Codex', unknown: 'Agent' };
 // The original agent-ha-bridge card's list; selection survives redraws and reopening a session.
@@ -995,7 +992,7 @@ export class SessionCard {
     // The main agent's own words only (ui.md §1 principle 3); a delegate's are on its own row.
     const voice = liveVoice(displayed);
     const response = currentReply(this.historyStore?.get(this.hostId, displayed.id), displayed);
-    this.#drawResponse(response, false, responseTurn(displayed));
+    this.#drawResponse(response, false, replyTurn(displayed));
     e.response.hidden = !voice.response;
     e.truncated.hidden = !voice.responseTruncated;
     e.dropped.hidden = !voice.responseDropped;
@@ -1434,7 +1431,7 @@ export class SessionCard {
     this.view.hidden = !selected;
     if (selected && this.#s) {
       const s = this.#follow.shown ?? this.#s;
-      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s), true, responseTurn(s));
+      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s), true, replyTurn(s));
     }
     if (selected) {
       if (this.#fromRow) {
@@ -1761,6 +1758,11 @@ export class SessionCard {
       if (full.phase !== 'loading' || full.turns.length) { this.#placed = true; }
     }
     // Replacement can move the question after the history anchor aimed its smooth scroll.
+    this.#keepRevealed();
+  }
+
+  // A question being brought into sight stays there, until the reader takes over, whatever is drawn after it.
+  #keepRevealed() {
     const reveal = this.#revealing;
     if (reveal?.view.isConnected) { reveal.view.scrollIntoView({ block: 'nearest', behavior: reveal.behavior }); }
   }
@@ -1774,7 +1776,10 @@ export class SessionCard {
     if (now) { this.#response.flush(response, turn); } else { this.#response.set(response, turn); }
   }
   #response = new Coalesced((response) => {
-    if (this.#selected && this.#changed('response', response)) { this.els.response.replaceChildren(renderMarkdown(response)); }
+    if (!this.#selected || !this.#changed('response', response)) { return; }
+    this.els.response.replaceChildren(renderMarkdown(response));
+    // A paced draw can land after a question was revealed, and its taller reply push it back out of sight.
+    this.#keepRevealed();
   });
 
   // A stored latest turn with questions supplies their order, including after reload. Only words
@@ -1786,7 +1791,7 @@ export class SessionCard {
     const focus = [e.userTime, e.promptAge, e.agentAge].map(holdTimeFocus);
     const voice = liveVoice(s);
     const response = currentReply(this.historyStore?.get(this.hostId, s.id), s);
-    this.#drawResponse(response, false, responseTurn(s));
+    this.#drawResponse(response, false, replyTurn(s));
     const recorded = (kind) => t?.parts.filter((p) => p.kind === kind && p.text).at(-1)?.text;
     e.user.hidden = !!t || !s.activity.userMessage || !!promptOrigin(s);
     e.prompt.hidden = !!t || !promptOrigin(s);

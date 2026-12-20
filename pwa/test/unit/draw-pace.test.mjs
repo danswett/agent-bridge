@@ -117,7 +117,7 @@ test('a session card paces its reply by the turn it shows', async () => {
   const source = readFileSync(new URL('../../js/ui/session-card.js', import.meta.url), 'utf8');
   const draw = source.match(/\n {2}#drawResponse\([\s\S]*?\r?\n {2}\}\r?\n/)?.[0] ?? '';
   assert.match(draw, /this\.#response\.set\(response, turn\)/);
-  assert.match(source, /#drawResponse\(response, (?:false|true), responseTurn\(/);
+  assert.match(source, /#drawResponse\(response, (?:false|true), replyTurn\(/);
 });
 
 test('cancel clears a waiting timer or frame, so a removed card is not drawn again', () => {

@@ -1,6 +1,13 @@
 // Pacing for work a keystroke may wait behind (#2736). A streaming reply re-renders its whole
 // markdown and lays the view out again; drawn on every upsert, typing in the same view stalls.
 
+// The turn a shown reply belongs to: the session, its latest turn and the turn the reply is from.
+// `turn` may be absent (v1-sessions), and then the prompt shown stands in for it, so a new prompt
+// never keeps the last one's reply under it.
+export const replyTurn = (s) => JSON.stringify(s.activity.turn != null
+  ? [s.id, s.activity.turn, s.activity.responseTurn ?? null]
+  : [s.id, null, s.activity.responseTurn ?? null, s.activity.userMessage ?? null]);
+
 // Draws a value at most once per `gap` ms: a change after a quiet spell is drawn at once, and changes
 // inside the gap are drawn once, with the latest value, on the first frame after it ends. A value
 // naming another turn than the one drawn is drawn at once, and the last turn's waiting draw dropped.
@@ -39,7 +46,9 @@ export class Coalesced {
       this.#run();
       return;
     }
-    if (this.#waiting || value === this.#drawn) { return; }
+    // Back to the value on screen before the paced draw ran: nothing to draw, nor to wait for.
+    if (this.#waiting) { if (value === this.#drawn) { this.#drop(); } return; }
+    if (value === this.#drawn) { return; }
     const wait = this.#last + this.#gap - this.#now();
     if (wait <= 0) { this.#run(); return; }
     this.#waiting = true;
