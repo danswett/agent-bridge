@@ -1486,6 +1486,26 @@ public sealed class ConversationEndPinTests
         Assert.False(view.Pinned, view.PinState());
         Assert.Empty(view.Scroller.Targets);
     }
+    // A correction that ran without moving the view (review on #8511: ChangeView rejected) closes its window: the next
+    // reply's correction does not inherit its landing allowance, so an unremeasured move back is the reader's.
+    [Fact]
+    public void A_split_landing_allowance_ends_with_its_correction_even_when_the_view_did_not_move()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300;
+        view.ReplyForProbe();
+        view.Moved(47950, final: false);
+        view.DrainForProbe();
+
+        view.ReplyForProbe();
+        view.Moved(47700);
+        view.DrainForProbe();
+
+        Assert.False(view.Pinned, view.PinState());
+    }
     // Split over view changes, the landing is still bounded by the remeasure: a move past it is the reader's.
     [Fact]
     public void A_screen_readers_move_back_after_a_split_landing_still_lets_go_of_the_end()
