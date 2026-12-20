@@ -6,11 +6,11 @@ using AgentBridge.Protocol;
 using Xunit;
 using Xunit.Abstractions;
 
-[Trait("Category", "Process")]
 public sealed class HostCliProcessTests(ITestOutputHelper output)
 {
     const string Id = "88888888-8888-4888-8888-888888888888";
 
+    [Trait("Category", "Process")]
     [Fact]
     public async Task Cli_sessions_command_prints_fixture_sessions_and_leaves_roots_unchanged()
     {
@@ -44,6 +44,7 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
         }
     }
 
+    [Trait("Category", "Process")]
     [Fact]
     public async Task Cli_get_without_a_known_session_exits_nonzero_with_the_reason_on_stderr()
     {
@@ -55,6 +56,7 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
         Assert.Contains("not found", result.Error, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Trait("Category", "Process")]
     [Theory]
     [InlineData("launch")]
     [InlineData("end")]
@@ -68,6 +70,7 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
         Assert.Contains($"fleet {verb}:", result.Error, StringComparison.Ordinal);
     }
 
+    [Trait("Category", "Process")]
     [Fact]
     public async Task Cli_process_tests_start_the_product_host_executable_not_the_rehearsal_parser()
     {
@@ -111,6 +114,7 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
         Assert.Equal(before, fixture.Listing());
     }
 
+    [Trait("Category", "Process")]
     [Fact]
     public async Task Cli_read_root_refusal_exits_2_with_the_reason_on_stderr_and_nothing_on_stdout()
     {
