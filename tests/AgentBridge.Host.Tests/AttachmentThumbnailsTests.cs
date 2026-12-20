@@ -174,10 +174,13 @@ public sealed class AttachmentThumbnailsTests : IDisposable
         codec.Next = () => { Interlocked.Increment(ref running); release.Wait(TimeSpan.FromMinutes(2)); return null; };
         var held = Enumerable.Range(0, AttachmentThumbnails.Decodes).Select(_ => Get(Stage())).ToList();
         var deadline = DateTime.UtcNow.AddMinutes(1);
-        while (Volatile.Read(ref running) < AttachmentThumbnails.Decodes && DateTime.UtcNow < deadline) { await Task.Delay(10); }
-        Assert.Equal(AttachmentThumbnails.Decodes, Volatile.Read(ref running));
-        Assert.Equal(ThumbnailProtocol.Busy, (await Get(Stage())).Outcome);
-        release.Set();
+        try
+        {
+            while (Volatile.Read(ref running) < AttachmentThumbnails.Decodes && DateTime.UtcNow < deadline) { await Task.Delay(10); }
+            Assert.Equal(AttachmentThumbnails.Decodes, Volatile.Read(ref running));
+            Assert.Equal(ThumbnailProtocol.Busy, (await Get(Stage())).Outcome);
+        }
+        finally { release.Set(); }
         Assert.All(await Task.WhenAll(held), r => Assert.Equal(ThumbnailProtocol.TooLarge, r.Outcome));
     }
 
