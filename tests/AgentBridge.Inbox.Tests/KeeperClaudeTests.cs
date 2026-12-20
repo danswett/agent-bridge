@@ -253,16 +253,18 @@ public sealed class KeeperClaudeTests
     // --mcp-config, starts the named server instead of a stale one of the same name in the person's config, and every other
     // server there still starts. Without --mcp-config the stale one starts (the red). No model is reached: the API key is a dummy.
     [Fact]
+    [Trait("Category", "Process")]
     public void Live_the_named_server_wins_over_a_stale_one_of_the_same_name_and_drops_nothing_else()
     {
         if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("AGENT_BRIDGE_LIVE_CLAUDE") is not { Length: > 0 } claude) { return; }
-        var dir = Path.Combine(Path.GetTempPath(), "keeper-mcp-live", Guid.NewGuid().ToString("N"));
+        // The markers are relative to the servers' working directory (work), so a space in the temp path cannot split them.
+        var dir = Path.Combine(Path.GetTempPath(), "keeper mcp live", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path.Combine(dir, "cfg"));
         Directory.CreateDirectory(Path.Combine(dir, "work"));
         var cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
-        object Marker(string name) => new { type = "stdio", command = cmd, args = new[] { "/c", $"echo x>{Path.Combine(dir, name)}" } };
+        object Marker(string name) => new { type = "stdio", command = cmd, args = new[] { "/c", $"echo x>..\\{name}" } };
         File.WriteAllText(Path.Combine(dir, "cfg", ".claude.json"), JsonSerializer.Serialize(new { mcpServers = new { slipgates = Marker("stale"), other = Marker("other") } }));
-        var ours = ClaudePermissions.McpConfig(JsonSerializer.SerializeToElement(new { command = cmd, args = new[] { "/c", $"echo x>{Path.Combine(dir, "ours")}" }, env = new { } }));
+        var ours = ClaudePermissions.McpConfig(JsonSerializer.SerializeToElement(new { command = cmd, args = new[] { "/c", "echo x>..\\ours" }, env = new { } }));
         try
         {
             (bool Ours, bool Stale, bool Other) Run(string? mcp)
@@ -278,7 +280,7 @@ public sealed class KeeperClaudeTests
                 _ = p.StandardOutput.ReadToEndAsync();
                 _ = p.StandardError.ReadToEndAsync();
                 
-                if (!p.WaitForExit(TimeSpan.FromSeconds(90))) { p.Kill(true); }
+                if (!p.WaitForExit(TimeSpan.FromSeconds(90))) { p.Kill(true); p.WaitForExit(TimeSpan.FromSeconds(30)); }
                 return (File.Exists(Path.Combine(dir, "ours")), File.Exists(Path.Combine(dir, "stale")), File.Exists(Path.Combine(dir, "other")));
             }
             Assert.Equal((false, true, true), Run(null));
