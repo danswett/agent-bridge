@@ -645,6 +645,65 @@ public sealed class DelegatesTests : IAsyncLifetime
         Assert.True(TestUi.Read(() => later.Parts.Contains(more)));
     }
 
+    static List<(string Key, string Text)> Lines(DelegateLines g) => TestUi.Read(() => g.Events.Select(e => (e.Key, e.Text)).ToList());
+
+    // Gaps between the messages shown (#661 D1/D4), as the PWA's delegateGaps: a start goes after the last message sent at or
+    // before it, a report-back after the last sent before it, so one that ran across a message has its start above that
+    // message and its merged line below. The latest message's gap is the live exchange's lines; those older than the oldest
+    // message shown are the Earlier line, which folds them under its counts.
+    static Session Across(int rev) => Of("gaps", rev,
+        Delegate("a", "Alpha", started: -40),
+        Delegate("b", "Bravo", status: SubagentStatus.Ended, started: -25) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-12) },
+        Delegate("c", "Charlie", status: SubagentStatus.Ended, started: -20) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-5) },
+        Delegate("e", "Echo", started: -3));
+
+    [Fact]
+    public async Task Each_line_goes_in_the_gap_after_the_message_before_it_and_older_ones_in_Earlier()
+    {
+        var d = await Show(Across(1));
+        ui.Post(() => d.Place([new("t1", Now.AddMinutes(-30)), new("t2", Now.AddMinutes(-10))], liveTurn: "t2", start: false));
+
+        Assert.Equal([("d|a", "Started delegate Alpha · 40m")], Lines(TestUi.Read(() => d.Earlier)));
+        Assert.Equal(("Earlier · 1 delegate started", true, false), TestUi.Read(() => (d.Earlier.FoldText, d.Earlier.HasFold, d.Earlier.ShowLines)));
+        var t1 = TestUi.Read(() => d.GapAfter("t1"));
+        Assert.Equal([("d|b", "Delegate Bravo · ran 13m, reported back · 12m"), ("d|c", "Started delegate Charlie · 20m")], Lines(t1));
+        Assert.Equal("2 delegates · 2 reported back", TestUi.Read(() => t1.FoldText));
+        Assert.Equal([("d|c", "Delegate Charlie · ran 15m, reported back · 5m"), ("d|e", "Started delegate Echo · 3m")], Lines(d).Select(l => (l.Key, l.Text)));
+        Assert.Empty(Lines(TestUi.Read(() => d.GapAfter("t2"))));
+
+        // Opened, Earlier shows its lines and they don't fold again.
+        ui.Post(() => d.Earlier.Open = true);
+        Assert.True(TestUi.Read(() => d.Earlier.ShowLines));
+    }
+
+    [Fact]
+    public async Task With_the_sessions_start_shown_nothing_is_Earlier_and_a_message_with_no_time_takes_no_line()
+    {
+        var d = await Show(Across(1));
+        ui.Post(() => d.Place([new("t1", Now.AddMinutes(-30)), new("tx", null), new("t2", Now.AddMinutes(-10))], liveTurn: "t2", start: true));
+
+        Assert.Empty(Lines(TestUi.Read(() => d.Earlier)));
+        Assert.False(TestUi.Read(() => d.Earlier.HasEvents));
+        Assert.Equal(["d|a", "d|b", "d|c"], Lines(TestUi.Read(() => d.GapAfter("t1"))).Select(l => l.Key));
+        Assert.Empty(Lines(TestUi.Read(() => d.GapAfter("tx"))));
+
+        // No message timed: every line is the live exchange's, as before history loads.
+        ui.Post(() => d.Place([new("tx", null)], liveTurn: null, start: false));
+        Assert.Equal(["d|a", "d|b", "d|c", "d|e"], Lines(d).Select(l => l.Key));
+        Assert.Empty(Lines(TestUi.Read(() => d.GapAfter("t1"))));
+    }
+
+    // "N more" in a gap's line or in Earlier expands that line: LineOf finds it wherever it is drawn.
+    [Fact]
+    public async Task N_more_in_an_earlier_gap_is_found_in_its_own_line()
+    {
+        var d = await Show(Of("gm", 1, [.. new[] { "a", "b", "c" }.Select((id, i) => Delegate(id, "X" + i, started: -20 + i / 4.0)), Delegate("e", "Echo", started: -3)]));
+        ui.Post(() => d.Place([new("t1", Now.AddMinutes(-30)), new("t2", Now.AddMinutes(-10))], liveTurn: "t2", start: false));
+        var line = TestUi.Read(() => d.GapAfter("t1").Events.Single());
+        var more = TestUi.Read(() => line.Parts.Single(p => p.IsMore));
+        Assert.Same(line, TestUi.Read(() => d.LineOf(more)));
+    }
+
     [Fact]
     public async Task One_that_reports_back_leaves_the_shared_line_for_its_own_and_the_shared_line_keeps_its_place_until_one_is_left()
     {
