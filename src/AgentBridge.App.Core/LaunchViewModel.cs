@@ -290,10 +290,13 @@ public sealed partial class LaunchViewModel : Observable
     public string ResumeIncompleteText => ResumeIncomplete(options?.ResumableIncomplete?.Reason);
 
     // Eng R5 (Dec 18): a host that could not read which sessions are running says so; any other reason reads as the deadline notice.
+    // Copilot review (#8484): the cause is shown only as a bare type name; one that could carry a path or message is not.
     public static string ResumeIncomplete(string? reason) =>
-        reason is not null && reason.StartsWith("unreadable: ", StringComparison.Ordinal) && reason.Length > "unreadable: ".Length
+        reason is not null && reason.StartsWith("unreadable: ", StringComparison.Ordinal) && BareTypeName().IsMatch(reason["unreadable: ".Length..])
             ? $"Can't check running sessions: {reason["unreadable: ".Length..]}. Reload choices to try again."
             : ResumeIncompleteNotice;
+    [System.Text.RegularExpressions.GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]{0,99}$")]
+    private static partial System.Text.RegularExpressions.Regex BareTypeName();
     public bool ShowWorkspace { get; private set; }
     public bool ShowProfile { get; private set; }
     public bool ShowModel { get; private set; }
@@ -871,8 +874,8 @@ public sealed partial class LaunchViewModel : Observable
         // What it offers has changed: a resumed session is no longer resumable, a worktree counts.
         // An outcome naming a folder-trust question (a busy one, say) is listed again too: whether
         // this app may answer it is the machine's listing's word, for this machine through the relay.
-        // A still-headless refusal means the Resume list offered a session it should not have.
-        if (m == machine && shown && (outcome is "started" or "unconfirmed" || Result(d)?.Trust is not null || outcome == "refused" && StillHeadless(d) is not null)) { _ = RefreshAsync(); }
+        // A refused resume may mean the Resume list offered a session it should not have (Copilot review, #8484).
+        if (m == machine && shown && (outcome is "started" or "unconfirmed" || Result(d)?.Trust is not null || outcome == "refused" && (StillHeadless(d) is not null || d.Payload is LaunchRequest { Resume: not null }))) { _ = RefreshAsync(); }
     }
 
     // An outcome this app does not know may still mean a session started, so it reads as
@@ -950,7 +953,8 @@ public sealed partial class LaunchViewModel : Observable
     {
         var r = Result(e);
         if (r?.Code != ConsoleRetired && e.Reason != ConsoleRetired) { return null; }
-        return r?.Session is not null ? "This session is still running headless. Open it instead." : "This session is still running headless. Open it from the list instead.";
+        // Copilot review (#8484): a host from before sent the code alone for a stale keeper row or an unreadable store too, so it does not say the session runs.
+        return r?.Session is not null ? "This session is still running headless. Open it instead." : "Couldn't resume this session. If it's still in the session list, open it from there.";
     }
 
     // What Try again sends: the launch as it was pressed, which the form may no longer show.
