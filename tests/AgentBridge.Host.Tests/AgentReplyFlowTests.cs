@@ -1167,6 +1167,44 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
     }
 
+    // #8840 (#8527 review): rows are read with the window's padding trimmed, so a space a person typed after the stopped words
+    // reads the same as none. Only the cursor, just past the words and what the host itself typed there, shows the box is its
+    // own; one past that, or none at all, leaves the box alone and marked.
+    [Theory]
+    [InlineData("own-space")]
+    [InlineData("added-space")]
+    [InlineData("no-cursor")]
+    public async Task A_stopped_lane_handoff_takes_out_only_a_box_whose_cursor_ends_at_its_words(string mode)
+    {
+        await IdleClaudeLaneAsync();
+        var frame = "journal envelope q1 " + new string('x', 84) + " " + new string('x', 30);
+        var shown = mode == "own-space" ? 105 : 104;
+        var injects = 0;
+        console.NoCursor = mode == "no-cursor";
+        console.OnInject = plan =>
+        {
+            if (Typed(plan) == "\u0005\u0015") { console.Rows = ClaudeIdle(); return; }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : shown)] + (mode == "added-space" ? " " : ""));
+        };
+        console.Result = plan => injects < 2 || Typed(plan) == "\u0005\u0015" ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = shown - 100, SubmitWritten = false, EnterWritten = false };
+        var service = Replier();
+        var result = await HandOffAsync(service, ClaudeId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        if (mode == "own-space")
+        {
+            Assert.Equal("\u0005\u0015", Typed(console.Plans[^1].Plan));
+            Assert.Equal(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+            return;
+        }
+        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        Assert.Equal("foreign-draft", await result.ResumeHandoff!());
+        Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+        console.Result = null;
+        var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+    }
+
     // #8527 review: an empty box after the host's press does not prove its press emptied it (a queued Enter, say, may have
     // sent the words): once the transcript has moved past the handoff's boundary nothing is pressed or offered again.
     [Theory]
@@ -1646,12 +1684,25 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             if (FailReads) { throw new IOException("the console went away"); }
             var rows = Rows;
             AfterRead?.Invoke(rows);
-            return Task.FromResult(new ConsoleScreen([.. rows.Select(Worker.Read)], null));
+            return Task.FromResult(new ConsoleScreen([.. rows.Select(Worker.Read)], null) { Cursor = NoCursor ? null : ClaudeCaret(rows) });
         }
 
         // What the agent does once it has been looked at, with what was seen.
         public Action<List<string>>? AfterRead;
 
         public volatile bool FailReads;
+
+        // The console's cursor, as Claude leaves it: just past the last character drawn in a box with words in it, padding included.
+        public volatile bool NoCursor;
+
+        static ScreenCell? ClaudeCaret(List<string> rows)
+        {
+            var bottom = rows.FindLastIndex(IsRule);
+            var top = bottom < 1 ? -1 : rows.FindLastIndex(bottom - 1, IsRule);
+            if (top < 0 || bottom - top < 2 || !rows[top + 1].StartsWith('>') || rows[top + 1].Length < 3) { return null; }
+            // Claude's own hint and placeholder are not typed words: those screens keep the caret unknown, as they were drawn.
+            return rows[top + 1][2..] is "Press up to edit queued messages" or ['T', 'r', 'y', ' ', '"', ..] ? null : new ScreenCell(rows[bottom - 1].Length, bottom - 1);
+            static bool IsRule(string row) => row.Length >= 10 && row.All(c => c == '─');
+        }
     }
 }
