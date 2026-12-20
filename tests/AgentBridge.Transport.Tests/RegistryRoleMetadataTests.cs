@@ -31,6 +31,8 @@ public sealed class RegistryRoleMetadataTests
         Assert.Null(Direct(Shared));
         Assert.Equal("bad-record", RosterFields.Check(Record(Shared, name: "builder-7"), "machine", out _, out _, out _));
         Assert.Equal("bad-record", RosterFields.Check(Record($$"""{"o":[[2,"{{At}}","launcher-claim","untrusted","known"]],"lifecycle":[0,{{Life}}]}"""), "machine", out _, out _, out _));
+        Assert.Null(Direct(Provenance));
+        Assert.Equal("bad-record", RosterFields.Check(Record(Provenance), "machine", out _, out _, out _));
     }
 
     // R2 (#4969): the name and lifecycle groups ride the same envelope as displayRole, observations shared or separate.
@@ -69,6 +71,71 @@ public sealed class RegistryRoleMetadataTests
         var changed = Shared.Replace(before, after);
         Assert.NotEqual(Shared, changed);
         Assert.Equal("bad-record", Direct(changed));
+    }
+
+    const string U1 = "00000000-0000-4000-8000-000000000001", U2 = "00000000-0000-4000-8000-000000000002", Sha = "0123456789abcdef0123456789abcdef01234567";
+    const string Launch = $$"""{"requestId":"{{U1}}","launcherKind":"agent","launcherSessionId":"{{U2}}","launcherActivationId":"{{U1}}","leadSessionId":"{{U2}}","leadActivationId":"{{U1}}"}""";
+    const string Work = $$"""{"project":"agent-bridge","provider":"github","repository":"danswett_agent-bridge","refs":[{"kind":"pr","id":"8837","head":"{{Sha}}"},{"kind":"issue","id":"4969"}],"branch":"builder/roster-4969","head":"{{Sha}}","worktreeId":"wt_1","statusRef":"s1"}""";
+    const string Provenance = $$"""{"o":[[4,"{{At}}","host-observed","untrusted","known"],[5,"{{At}}","launcher-claim","untrusted","known"]],"launch":[0,{{Launch}}],"assignment":[1,{{Work}}]}""";
+
+    // R2c (#4969): launch provenance and the work assignment, each exactly as the contract types them.
+    [Theory]
+    [InlineData(Provenance)]
+    [InlineData($$"""{"o":[[1,"{{At}}","launcher-claim","untrusted","known"]],"launch":[0,{"requestId":"{{U1}}","launcherKind":"agent"}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","known"]],"launch":[0,{"requestId":"{{U1}}","launcherKind":"person","leadSessionId":"{{U2}}","leadActivationId":"{{U1}}"}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","person-claim","untrusted","known"]],"assignment":[0,{"project":"p","provider":"ado","repository":"r","refs":[]}]}""")]
+    [InlineData($$"""{"o":[[1,"{{At}}","host-observed","untrusted","unknown"]],"assignment":[0,null]}""")]
+    public void Launch_and_assignment_metadata_is_retained_losslessly(string metadata)
+    {
+        using var doc = JsonDocument.Parse(metadata);
+        Assert.Equal(metadata, RosterRoleMetadata.Read(doc.RootElement, named: false, RosterRoleMetadata.Groups).GetRawText());
+    }
+
+    [Theory]
+    [InlineData("\"launcherKind\":\"agent\"", "\"launcherKind\":\"robot\"")]
+    [InlineData("\"launcherKind\":\"agent\"", "\"launcherKind\":\"person\"")]
+    [InlineData($",\"launcherActivationId\":\"{U1}\"", "")]
+    [InlineData($",\"leadSessionId\":\"{U2}\"", "")]
+    [InlineData($"\"requestId\":\"{U1}\",", "")]
+    [InlineData($"\"requestId\":\"{U1}\"", "\"requestId\":\"00000000-0000-4000-8000-00000000000A\"")]
+    [InlineData($"\"requestId\":\"{U1}\"", "\"requestId\":\"000000000000400080000000000000001\"")]
+    [InlineData("\"host-observed\",\"untrusted\"", "\"person-claim\",\"untrusted\"")]
+    [InlineData("\"provider\":\"github\"", "\"provider\":\"gitlab\"")]
+    [InlineData("\"repository\":\"danswett_agent-bridge\"", "\"repository\":\"danswett/agent-bridge\"")]
+    [InlineData("\"kind\":\"issue\"", "\"kind\":\"commit\"")]
+    [InlineData("\"id\":\"4969\"}", "\"id\":\"4969\",\"head\":\"" + Sha + "\"}")]
+    [InlineData("\"id\":\"4969\"}", "\"id\":\"4969\",\"title\":\"x\"}")]
+    [InlineData("{\"kind\":\"issue\",\"id\":\"4969\"}]", "{\"kind\":\"issue\",\"id\":\"1\"},{\"kind\":\"issue\",\"id\":\"2\"},{\"kind\":\"issue\",\"id\":\"3\"},{\"kind\":\"issue\",\"id\":\"4\"}]")]
+    [InlineData("\"branch\":\"builder/roster-4969\"", "\"branch\":\"builder/../main\"")]
+    [InlineData("\"branch\":\"builder/roster-4969\"", "\"branch\":\"builder//x\"")]
+    [InlineData("\"branch\":\"builder/roster-4969\"", "\"branch\":\"/builder\"")]
+    [InlineData("\"branch\":\"builder/roster-4969\"", "\"branch\":\".\"")]
+    [InlineData("\"branch\":\"builder/roster-4969\"", "\"branch\":\"C:\\\\x\"")]
+    [InlineData($"\"head\":\"{Sha}\",\"worktreeId\"", "\"head\":\"0123456789ABCDEF0123456789abcdef01234567\",\"worktreeId\"")]
+    [InlineData($"\"head\":\"{Sha}\",\"worktreeId\"", "\"head\":\"0123456789abcdef0123456789abcdef0123456\",\"worktreeId\"")]
+    [InlineData("\"statusRef\":\"s1\"", "\"statusRef\":\"s1\",\"seat\":\"lead\"")]
+    [InlineData("\"refs\":[{\"kind\":\"pr\"", "\"refs\":[1,{\"kind\":\"pr\"")]
+    public void Malformed_launch_or_assignment_metadata_refuses_the_whole_record(string before, string after)
+    {
+        Assert.Null(Direct(Provenance));
+        var changed = Provenance.Replace(before, after);
+        Assert.NotEqual(Provenance, changed);
+        Assert.Equal("bad-record", Direct(changed));
+    }
+
+    // Metadata is untrusted description: only the relay's validator and the host's fleet list touch it, and no
+    // host, relay or protocol code reads the parsed value, so no claim can authorize, route or seat anything (#4969).
+    [Fact]
+    public void No_metadata_claim_reaches_an_authorization_or_routing_decision()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        string[] projects = ["AgentBridge.Host", "AgentBridge.Host.Core", "AgentBridge.Relay", "AgentBridge.Protocol", "AgentBridge.Roster"];
+        var files = projects.SelectMany(p => Directory.EnumerateFiles(Path.Combine(root.FullName, "src", p), "*.cs", SearchOption.AllDirectories))
+            .Select(f => (Name: Path.GetFileName(f), Text: File.ReadAllText(f))).ToArray();
+        Assert.Equal(["FleetList.cs", "RosterFieldCatalog.cs", "RosterRoleMetadata.cs"],
+            files.Where(f => f.Text.Contains("RosterRoleMetadata", StringComparison.Ordinal)).Select(f => f.Name).Order().ToArray());
+        Assert.Empty(files.Where(f => System.Text.RegularExpressions.Regex.IsMatch(f.Text, @"(?<!GetEndpoint\(\)\?|Serialization)\.Metadata\b")).Select(f => f.Name));
     }
 
     // A known name describes the record's own name, so it needs one; lifecycle is a launcher's claim only.

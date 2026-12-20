@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace AgentBridge.Roster;
 
-// The session metadata envelope (fleet-registry-extension.md): displayRole, name and lifecycle so far.
+// The session metadata envelope (fleet-registry-extension.md): displayRole, name, lifecycle, launch and assignment so far.
 // A valid host claim is still descriptive and untrusted. Any problem refuses the whole record.
 public static class RosterRoleMetadata
 {
@@ -13,6 +13,8 @@ public static class RosterRoleMetadata
         ["displayRole"] = ["launcher-claim", "person-claim"],
         ["name"] = ["launcher-claim", "person-claim", "host-observed"],
         ["lifecycle"] = ["launcher-claim"],
+        ["launch"] = ["launcher-claim", "host-observed"],
+        ["assignment"] = ["launcher-claim", "person-claim", "host-observed"],
     };
 
     // Every group this reader validates; fixtures pass it to exercise a group before the relay admits it.
@@ -91,6 +93,37 @@ public static class RosterRoleMetadata
                 if (!named || StrictJson.String(payload.GetProperty("source"), "source") is not ("person" or "launcher" or "import"))
                 { throw new InvalidDataException("invalid name metadata"); }
                 break;
+            case "launch":
+                StrictJson.Members(payload, ["requestId", "launcherKind", "launcherSessionId", "launcherActivationId", "leadSessionId", "leadActivationId"],
+                    ["requestId", "launcherKind"], group);
+                var kind = StrictJson.String(payload.GetProperty("launcherKind"), "launcherKind");
+                var launcher = Pair(payload, "launcherSessionId", "launcherActivationId");
+                Pair(payload, "leadSessionId", "leadActivationId");
+                if (!IsUuid(StrictJson.String(payload.GetProperty("requestId"), "requestId"))
+                    || kind is not ("person" or "agent") || (kind == "person" && launcher))
+                { throw new InvalidDataException("invalid launch metadata"); }
+                break;
+            case "assignment":
+                StrictJson.Members(payload, ["project", "provider", "repository", "refs", "branch", "head", "worktreeId", "statusRef"],
+                    ["project", "provider", "repository", "refs"], group);
+                var refs = payload.GetProperty("refs");
+                if (StrictJson.String(payload.GetProperty("provider"), "provider") is not ("github" or "ado" or "other")
+                    || !IsId(StrictJson.String(payload.GetProperty("project"), "project"))
+                    || !IsId(StrictJson.String(payload.GetProperty("repository"), "repository"))
+                    || !Optional(payload, "worktreeId", IsId) || !Optional(payload, "statusRef", IsId)
+                    || !Optional(payload, "head", IsSha) || !Optional(payload, "branch", IsBranch)
+                    || refs.ValueKind != JsonValueKind.Array || refs.GetArrayLength() > 4)
+                { throw new InvalidDataException("invalid assignment metadata"); }
+                foreach (var r in refs.EnumerateArray())
+                {
+                    StrictJson.Object(r, "refs");
+                    StrictJson.Members(r, ["kind", "id", "head"], ["kind", "id"], "refs");
+                    var refKind = StrictJson.String(r.GetProperty("kind"), "kind");
+                    if (refKind is not ("issue" or "pr") || !IsId(StrictJson.String(r.GetProperty("id"), "id"))
+                        || (r.TryGetProperty("head", out _) && refKind != "pr") || !Optional(r, "head", IsSha))
+                    { throw new InvalidDataException("invalid assignment reference"); }
+                }
+                break;
             default:
                 string[] members = ["class", "policyRef", "protected", "keepAlive", "endWhenIdle"];
                 StrictJson.Members(payload, members, members, group);
@@ -101,6 +134,27 @@ public static class RosterRoleMetadata
                 break;
         }
     }
+
+    // Both members or neither; true when both are present.
+    static bool Pair(JsonElement payload, string session, string activation)
+    {
+        var present = payload.TryGetProperty(session, out _);
+        if (present != payload.TryGetProperty(activation, out _) || !Optional(payload, session, IsUuid) || !Optional(payload, activation, IsUuid))
+        { throw new InvalidDataException("invalid launch pair"); }
+        return present;
+    }
+
+    // An absent member passes; a present one must be a string the check accepts.
+    static bool Optional(JsonElement obj, string name, Func<string, bool> check) =>
+        !obj.TryGetProperty(name, out var e) || check(StrictJson.String(e, name));
+
+    static bool IsUuid(string s) => s.Length == 36 && s.Select((c, i) => i is 8 or 13 or 18 or 23 ? c == '-' : c is (>= '0' and <= '9') or (>= 'a' and <= 'f')).All(x => x);
+
+    static bool IsSha(string s) => s.Length is 40 or 64 && s.All(c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
+
+    // A branch label: slash-separated segments of [A-Za-z0-9_.-], none `.` or `..`, never a path.
+    static bool IsBranch(string s) => s.Length is >= 1 and <= 128 && s.Split('/').All(seg => seg.Length > 0 && seg is not ("." or "..")
+        && seg.All(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '.' or '-'));
 
     static bool IsId(string s) => s.Length is >= 1 and <= 128 && s.All(c => c is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '-');
 }

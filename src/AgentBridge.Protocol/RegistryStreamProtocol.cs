@@ -21,6 +21,9 @@ public static class RegistryStreamProtocol
     // The name and lifecycle metadata groups (#4969 R2): validated now, advertised and admitted only by the activation slice.
     public const string NameCapability = "rosterMetadataNameV1";
     public const string LifecycleCapability = "rosterMetadataLifecycleV1";
+    // ...and the launch and assignment groups (#4969 R2c), dark likewise.
+    public const string LaunchCapability = "rosterMetadataLaunchV1";
+    public const string AssignmentCapability = "rosterMetadataAssignmentV1";
     public const int LegacyMaxRecordBytes = 16 * 1024;
     public const int MaxRecordBytes = 96 * 1024;
     public const int MaxFrameBytes = 128 * 1024;
