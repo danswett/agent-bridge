@@ -235,8 +235,12 @@ public sealed partial class SessionView
     // A landing split over view changes while a correction is queued: its drop so far and the remeasure that allowed it.
     double queuedRemeasure;
     double queuedDrop;
-    // The last queued correction ran or was never queued: its window, and the landing it allowed, ends with it.
-    void EndKeepDone() { if (--endKeepsQueued == 0) { (queuedRemeasure, queuedDrop, stationaryRemeasure, stationaryChange) = (0, 0, 0, 0); stationaryFromEnd = false; } }
+    // The window opens with the first queued correction: a closed window's allowance never carries into it.
+    void EndKeepQueued() { if (endKeepsQueued++ == 0) { (queuedRemeasure, queuedDrop) = (0, 0); } }
+    // The last queued correction ran or was never queued: the window closes. A landing it allowed that is still under way
+    // (a drain mid-landing, rejected while scrolling) is the list's until its final view change; else its allowance ends here.
+    void EndKeepDone() { if (--endKeepsQueued == 0 && !LandingUnderWay()) { (queuedRemeasure, queuedDrop, stationaryRemeasure, stationaryChange) = (0, 0, 0, 0); stationaryFromEnd = false; } }
+    bool LandingUnderWay() => queuedDrop >= 0.5;
 
     // Layout and stationary view events must not consume the evidence for the next anchored move.
     void RememberStillExtent(ScrollViewer scroll)
@@ -286,8 +290,8 @@ public sealed partial class SessionView
             // left a pinned view a little short of the end, and never followed again).
             var layoutOnly = wheelAtEnd || gap <= 1.5 || drop <= 8 || shrink >= 0.5 && drop <= shrink + 1.5
                 || Math.Max(remeasure, was.Offset - was.Extent) > 8 && Math.Abs(gap - scroll.ViewportHeight) <= 8
-                || endKeepsQueued > 0 && keptRemeasure >= 0.5 && keptDrop <= keptRemeasure + 8;
-            if (layoutOnly && endKeepsQueued > 0) { (queuedRemeasure, queuedDrop) = (keptRemeasure, keptDrop); }
+                || (endKeepsQueued > 0 || LandingUnderWay()) && keptRemeasure >= 0.5 && keptDrop <= keptRemeasure + 8;
+            if (layoutOnly && (endKeepsQueued > 0 || LandingUnderWay())) { (queuedRemeasure, queuedDrop) = (keptRemeasure, keptDrop); }
             if (!layoutOnly && (anchoring is not { } asked || Math.Abs(offset - asked) >= 0.5)) { ReleasePin(); }
         }
         if (anchoring is { } target && Math.Abs(target - extent) <= ConversationFollow.EndFollowSlack && Math.Abs(offset - extent) <= ConversationFollow.EndFollowSlack)

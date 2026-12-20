@@ -288,7 +288,7 @@ public sealed partial class SessionView
         if (earlierExtent is not null) { Restore(); }
         else if (atEnd || pinEnd)
         {
-            endKeepsQueued++;
+            EndKeepQueued();
             if (!DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { try { Restore(); } finally { EndKeepDone(); } })) { EndKeepDone(); }
         }
         else { DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore); }
