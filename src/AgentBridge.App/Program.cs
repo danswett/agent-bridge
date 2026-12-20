@@ -98,18 +98,6 @@ public static class Program
             new App(options, single, installed);
         });
         ToastActivator.Stop();
-        // Slots off (#8860): the lock let go first, or the app started here would only show this one and leave.
-        if (App.RestartWith is { } restart)
-        {
-            single.Dispose();
-            try
-            {
-                var start = new System.Diagnostics.ProcessStartInfo(restart) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(restart)! };
-                foreach (var a in new[] { "--profile", options.Profile }) { start.ArgumentList.Add(a); }
-                System.Diagnostics.Process.Start(start)?.Dispose();
-            }
-            catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException) { AppLog.Write($"slots off: {restart} did not start: {e.Message}"); }
-        }
         // Said in the self-test's log: on CI, a run whose result showed no failure once ended with
         // exit code 1, and this tells the app's own code from what happened after it.
         if (options.SelfTest is not null) { AppLog.Write($"self-test: the app ends with exit code {App.ExitCode}"); }
@@ -167,6 +155,7 @@ sealed class SingleInstance : IDisposable
         // The self-test runs beside anything, and claims nothing.
         var name = options.SelfTest is not null ? $"AgentBridgeApp.selftest.{Environment.ProcessId}" : options.Demo ? "AgentBridgeApp.demo" : $"AgentBridgeApp.{options.Profile}";
         var mutex = new Mutex(true, $@"Local\{name}", out var mine);
+        if (!mine && options.Handover && options.SelfTest is null) { mine = AppHandover.Claim(mutex, AppHandover.Wait); }
         var show = new EventWaitHandle(false, EventResetMode.AutoReset, $@"Local\{name}.show");
         if (mine) { return new SingleInstance(mutex, show); }
         if (!options.Background && !options.ToastActivated) { show.Set(); }

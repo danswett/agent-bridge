@@ -12,14 +12,14 @@ namespace AgentBridge.App;
 public partial class App : Application
 {
     public static int ExitCode { get; private set; }
-    // The app Main starts once this one has closed and let go of its single-instance lock (#8860), or null.
-    public static string? RestartWith { get; private set; }
-
+    // Slots off (#8860, #8945 d): the app from current is started while this one can still say why it did not; it waits for this one's lock.
     string? MoveOnto(string exe, DispatcherQueue queue)
     {
         if (quitting) { return "it is already closing"; }
-        if (!queue.TryEnqueueGuarded(() => { RestartWith = exe; AppLog.Write($"slots off: restarting from {exe}"); Quit(); })) { return "it could not close"; }
-        return null;
+        var why = AppHandover.Start(exe, options.Profile, s => System.Diagnostics.Process.Start(s),
+            () => queue.TryEnqueueGuarded(() => { AppLog.Write($"slots off: restarted from {exe}"); Quit(); }));
+        if (why is not null) { AppLog.Write($"slots off: {exe} not restarted: {why}"); }
+        return why;
     }
 
     readonly AppOptions options;
