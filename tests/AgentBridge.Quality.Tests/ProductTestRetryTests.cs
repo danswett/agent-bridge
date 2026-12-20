@@ -49,8 +49,7 @@ public sealed class ProductTestRetryTests : IDisposable
             calls.Add(start);
             if (calls.Count == 1)
             {
-                var failed = scenario == "contract" ? Failed with { FullyQualifiedName = "TypedDeliveryContractTests.Contract" } : Failed;
-                if (scenario == "guard-contract") failed = failed with { FullyQualifiedName = "TypedDeliveryContractGuardTests.Contract" };
+                var failed = Held(scenario) is { } held ? Failed with { FullyQualifiedName = held } : Failed;
                 if (scenario == "six-failed")
                     Trx(Results, "Example.Tests", [.. Enumerable.Range(0, 6).Select(i => Failed with { FullyQualifiedName = $"Example.Tests.Theory{i}", Name = $"Theory{i}" })]);
                 else Trx(Results, "Example.Tests", failed, scenario == "ambiguous" ? failed : Passed);
@@ -66,8 +65,8 @@ public sealed class ProductTestRetryTests : IDisposable
             var assembly = Path.GetFileNameWithoutExtension(args[1]);
             if (scenario == "multiple" && assembly == "Other.Tests")
             { Trx(directory, assembly, Passed with { Assembly = assembly }); return (0, ""); }
-            if (scenario is "contract" or "guard-contract")
-            { Trx(directory, assembly, Failed with { FullyQualifiedName = scenario == "contract" ? "TypedDeliveryContractTests.Contract" : "TypedDeliveryContractGuardTests.Contract", Outcome = "Passed" }); return (0, ""); }
+            if (Held(scenario) is { } passed)
+            { Trx(directory, assembly, Failed with { FullyQualifiedName = passed, Outcome = "Passed" }); return (0, ""); }
             if (scenario != "no-retry-trx")
                 Trx(directory, assembly, scenario switch
                 {
@@ -79,6 +78,15 @@ public sealed class ProductTestRetryTests : IDisposable
             return (scenario == "twice-red" ? 1 : 0, "");
         }, () => 32, windowsArm64, reserve);
     }
+    // Every test the ring selects (FQN contains TypedDelivery) is never retried, including a root class's TypedDelivery_ case (#9008).
+    static string? Held(string scenario) => scenario switch
+    {
+        "contract" => "TypedDeliveryContractTests.Contract",
+        "guard-contract" => "TypedDeliveryContractGuardTests.Contract",
+        "ring-case" => "DeliveryLaneSchedulerTests.TypedDelivery_probe",
+        "ring-class" => "AgentBridge.Host.Tests.TypedDelivery.TypedDeliveryOwnerPriorityTests.Probe",
+        _ => null,
+    };
     [Fact]
     public void One_failed_method_retries_once_with_coverage_diagnostics_and_an_escaped_ledger()
     {
@@ -107,6 +115,8 @@ public sealed class ProductTestRetryTests : IDisposable
     [InlineData("ambiguous", 1, 1)]
     [InlineData("contract", 1, 1)]
     [InlineData("guard-contract", 1, 1)]
+    [InlineData("ring-case", 1, 1)]
+    [InlineData("ring-class", 1, 1)]
     [InlineData("malformed", 1, 1)]
     [InlineData("no-summary", 1, 1)]
     [InlineData("stale", 1, 0)]

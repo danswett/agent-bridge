@@ -137,6 +137,7 @@ public sealed class RerunKnownFlakesTests
     [Theory]
     [InlineData("TypedDeliveryContractTests.Delivers")] [InlineData("AgentBridge.Host.Tests.TypedDeliveryContractGuardTests.Guard")]
     [InlineData("Outer+typeddeliverycontracttests.Delivers")]
+    [InlineData("DeliveryLaneSchedulerTests.TypedDelivery_probe")] [InlineData("AgentBridge.Host.Tests.TypedDeliveryOwnerPriorityTests.Probe")]
     public void A_typed_delivery_contract_failure_stays_red_even_with_a_flake_issue(string test)
     {
         OpenIssue[] issues = [new(5, "flaky: " + test, "", [], "danswett")];
@@ -153,6 +154,8 @@ public sealed class RerunKnownFlakesTests
     [InlineData("[xUnit.net 00:00:01.23]     TypedDeliveryContractTests.Delivers(lane: 1) [FAIL]", "unparsed typed-delivery contract failure")]
     [InlineData("[xUnit.net 00:00:01.23]     AgentBridge.Host.Tests.TypedDeliveryContractTests.Delivers(lane: 1) [FAIL]", "unparsed typed-delivery contract failure")]
     [InlineData("  Failed TypedDeliveryContractTests.Delivers(lane: 1) [1 s]", "is a never-retried contract test")]
+    [InlineData("  Failed DeliveryLaneSchedulerTests.TypedDelivery_probe [1 s]", "is a never-retried contract test")]
+    [InlineData("[xUnit.net 00:00:01.23]     DeliveryLaneSchedulerTests.TypedDelivery_probe [FAIL]", "unparsed typed-delivery contract failure")]
     [InlineData("  Failed A.B.C.Method [1 s]", null)] [InlineData("", null)]
     public void A_timed_out_log_that_cannot_rule_out_a_contract_failure_stays_red(string log, string? reason)
     {
