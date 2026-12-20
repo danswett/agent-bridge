@@ -31,6 +31,7 @@ public sealed partial class DoorParityTests
             ["machine"] = "--target", ["resume"] = "--resume", ["replaces"] = "--replaces", ["name"] = "--name", ["prompt"] = "--prompt",
             ["request"] = "--request", ["agent"] = "--agent", ["workspace"] = "--workspace", ["profile"] = "--launch-profile", ["model"] = "--model",
             ["effort"] = "--effort", ["context"] = "--context", ["role"] = "--role", ["headless"] = "--headless", ["permissions"] = "--permissions",
+            ["end_when_idle"] = "--end-when-idle", ["display_role"] = "--display-role",
         }),
         ["read_launch_result"] = new("launches status", "LaunchStatusCommands.cs", new() { ["machine"] = null, ["request"] = "--request" }),
         ["get_launch_options"] = new("fleet options", "FleetOptionsCommands.cs", new() { ["machine"] = "--target" }),
@@ -57,7 +58,7 @@ public sealed partial class DoorParityTests
     // Every CLI flag that is about the CLI itself, not the op.
     static readonly HashSet<string> CliPlumbing = ["--json", "--profile"];
 
-    const int Ceiling = 45;
+    const int Ceiling = 43;
     static readonly HashSet<string> Gaps =
     [
         "read_machine_load:no-cli",
@@ -82,8 +83,6 @@ public sealed partial class DoorParityTests
         "SendCommands.cs --topic:no-mcp",
         "SendCommands.cs --urgent:no-mcp",
         "FleetLaunchCommands.cs --claim:no-mcp",
-        "FleetLaunchCommands.cs --display-role:no-mcp",
-        "FleetLaunchCommands.cs --end-when-idle:no-mcp",
         "FleetLaunchCommands.cs --grant:no-mcp",
         "FleetLaunchCommands.cs --isolated:no-mcp",
         "FleetLaunchCommands.cs --prompt-file:no-mcp",
