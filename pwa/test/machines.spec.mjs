@@ -463,8 +463,10 @@ test.describe('one truthful update line', () => {
     await expect(update(page).getByRole('button').first()).toBeVisible({ timeout: 15_000 });
     // Each page's timers stop short of its first fleet look (REFRESH_EVERY_MS after it opened).
     await page.clock.pauseAt(new Date(now.getTime() + 30_000));
-    // Drain the subscription's initial reply before seeding a newer event on the same channel.
-    await settle(page, page.evaluate(() => window.agentBridgeDemo.client.request('update.get')));
+    // Drain the subscription's initial reply before seeding a newer event on the same channel: the
+    // demo transport's hops are timers, so the paused clock run on delivers them, with no page
+    // request to wait on whose answer might never come (#5752).
+    await flush(page);
     await set(page, { current: '0.1.4415', available: null, checkedAt: '2026-11-10T17:12:00Z', last: null, ...change });
   }
 
