@@ -59,7 +59,7 @@
                 <AutoSuggestBox.ItemTemplate>
                     <DataTemplate x:DataType="core:SearchHit">
                         <StackPanel Padding="0,4" AutomationProperties.Name="{x:Bind Label}">
-                            <TextBlock Style="{StaticResource AbTypeRow}" TextTrimming="CharacterEllipsis" Text="{x:Bind Title}" AutomationProperties.AccessibilityView="{x:Bind local:Ui.Heard(CanOpen)}" />
+                            <TextBlock Style="{StaticResource AbTypeRow}" TextTrimming="CharacterEllipsis" Text="{x:Bind Title}" />
                             <TextBlock
                                 Style="{StaticResource AbTypeMeta}"
                                 Foreground="{ThemeResource AbText2}"
