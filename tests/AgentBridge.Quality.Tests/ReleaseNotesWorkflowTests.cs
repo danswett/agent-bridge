@@ -84,6 +84,11 @@ public sealed class ReleaseNotesWorkflowTests
         Assert.Contains("--ref \"v$APP_VERSION\"", Field(dispatch, "run"));
         Assert.Contains("-f run-id=\"$GITHUB_RUN_ID\" -f commit=\"$COMMIT\" -f digests=\"$digests\"", Field(dispatch, "run"));
         Assert.Contains("digests=$(cd \"$RUNNER_TEMP/release\" && sha256sum -- */*)", Field(dispatch, "run"));
+        // #9012: the dispatched run is found and waited on, so a tag run that fails or never starts reddens this job.
+        Assert.Contains("gh run list -R \"$REPO\" -w attest-train.yml -e workflow_dispatch", Field(dispatch, "run"));
+        Assert.Contains("select(.headSha == \\\"$COMMIT\\\"", Field(dispatch, "run"));
+        Assert.Contains("gh run watch \"$run\" -R \"$REPO\" --exit-status", Field(dispatch, "run"));
+        Assert.NotNull(Field(dispatch, "timeout-minutes"));
         foreach (var sbom in steps.Where(s => Field(s, "name")?.Contains("SBOM", StringComparison.Ordinal) == true))
             Assert.Equal("${{ !cancelled() }}", Field(sbom, "if"));
         Assert.Equal(2, steps.Count(s => Field(s, "name")?.Contains("SBOM", StringComparison.Ordinal) == true));
