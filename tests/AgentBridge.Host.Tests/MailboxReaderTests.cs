@@ -529,8 +529,11 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.Equal("page", Restart().Replay("s1", InS1, after.Page!).Refused);
         // A message bound to an incarnation newer than the reader's is held, never dropped, whatever its account.
         Assert.All([newer, newerOther], i => Assert.Equal("mailboxed", journal.Mailbox("s1").Single(e => e.Id == i.Request).State));
-        // A different session of the same account never inherits them.
-        Assert.DoesNotContain("newer", reader.Read("s2", Caller(new PeerProcess(43, started, "node.exe"))).Text);
+        // A different session of the same account never inherits: an eligible s1 message stays unread through s2's read, then s1 reads it.
+        var kept = Offer("agent", "kept words", pid: 41);
+        Assert.DoesNotContain("kept words", reader.Read("s2", Caller(new PeerProcess(43, started, "node.exe"))).Text);
+        Assert.Equal("mailboxed", journal.Mailbox("s1").Single(e => e.Id == kept.Request).State);
+        Assert.Contains("kept words", reader.Read("s1", InS1).Text);
     }
 
     [Fact]

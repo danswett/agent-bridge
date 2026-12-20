@@ -549,6 +549,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
 
     sealed class NoSessions(SessionProcess? process = null) : AgentBridge.Host.Core.ISessionSource
     {
+        public SessionProcess? Process { get => process; set => process = value; } // a resume replaces it
         public long Revision => 0;
         public event EventHandler<AgentBridge.Host.Core.SessionChange>? Changed { add { } remove { } }
         public IReadOnlyList<Session> Snapshot() => [];

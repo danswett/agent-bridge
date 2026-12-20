@@ -210,7 +210,7 @@ public sealed class LiteDeliver(
             // Owner P0, messages never time out: mail the mailbox files skips the read (Offer never sizes filed mail). It waited on the
             // injector's One behind typing and screen reads, gate allowed to queued up to 21 s (Dec 14), past the sender's ack timeout.
             var fit = lane.Files(durable, sender, priority) ? null : await ComposerFitAsync(pid, ct);
-            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit, () => Signed() && stillAllowed() && (!byNode || FromNodeId(target) == id)));
+            return Told(Offer(request, id, sender, laneBody, Current, Revoked, durable, fit, () => Signed() && (!byNode || FromNodeId(target) == id))); // #8824 Q17: no launch capture; recovery judges the target anew
         }
         if (!Ready(session, busyQueue)) { return Refused(LiteCodes.Busy, session.Question is not null ? LiteRefusalCause.Question : LiteRefusalCause.State); }
         var strict = EmptyOnly(id);

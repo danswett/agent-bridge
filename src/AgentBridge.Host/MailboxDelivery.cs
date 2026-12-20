@@ -24,18 +24,27 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         if (sender is null) { trust.TryRemove(id, out _); } else { trust[id] = sender; }
         authority[id] = (current, revoked);
     }
-    internal void Forget(Guid id) { authority.TryRemove(id, out _); trust.TryRemove(id, out _); }
+    // #8824 Q17: an inherited message's revocation, once seen, stays (Inherit rebuilds its authority on every judgement).
+    readonly ConcurrentDictionary<Guid, byte> inheritedRevoked = new();
+    internal void Forget(Guid id) { authority.TryRemove(id, out _); trust.TryRemove(id, out _); inheritedRevoked.TryRemove(id, out _); }
     // #6192: a read consults the retained offer fence, not a reconstruction; `unknown` judges mail with none (a restart's recovery).
     internal bool Readable(Guid id, Func<bool> unknown) => authority.TryGetValue(id, out var a) ? !a.Revoked() && a.Current() : unknown(); // revocation first: it latches
     // #6760: the same, but a reliable message a newer incarnation of its session inherits is judged on that incarnation (Inherited).
-    internal bool Readable(DeliveryQueueItem item, Func<bool> unknown) => journal.Mailbox(item.Target).FirstOrDefault(e => e.Id == item.Request) is { } e &&
+    internal bool Readable(DeliveryQueueItem item, Func<bool> unknown) => journal.MailboxOf(item.Request) is { } e && e.Accepted.Session == item.Target &&
         Inherited(e) is { } a ? !a.Revoked() && a.Current() : Readable(item.Request, unknown);
     // #6760 (QL R11b): every offer's and restart's fence pins the incarnation that filed the message, so a resume revoked its unread
     // reliable mail. Inherit is its authority rebuilt on the session's live, newer incarnation (null when there is none); mail with a TTL keeps its own.
     internal Func<MailboxEntry, (Func<bool> Current, Func<bool> Revoked)?>? Inherit { get; init; }
     // #8824 Q17: recovery pins only the sender's host, so mail filed this run is inherited only while its offer's own sender trust holds too.
     (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e) => MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null && Inherit?.Invoke(e) is { } r
-        ? trust.TryGetValue(e.Id, out var held) ? (() => held() && r.Current(), r.Revoked) : r : null;
+        ? (trust.TryGetValue(e.Id, out var held) ? () => held() && r.Current() : r.Current, () => Latched(e.Id, r.Revoked)) : null;
+    bool Latched(Guid id, Func<bool> revoked)
+    {
+        if (inheritedRevoked.ContainsKey(id)) { return true; }
+        if (!revoked()) { return false; }
+        inheritedRevoked[id] = 0;
+        return true;
+    }
 
     internal readonly record struct Choice(MessageRoute Route, DoorbellTarget Incarnation, string? Code = null); // Code: the shared store's typed refusal (#5865 section 5)
 
@@ -207,9 +216,9 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         try { code = store.Accept(item, MailboxSenderClass.Name(sender), priority, () => !revoked() && (admissionCurrent ?? current)()) switch
             { MailboxAdmission.StoreFull => "storeFull", MailboxAdmission.LowDisk => "lowDisk", MailboxAdmission.AuthorityChanged => "authorityChanged", _ => null }; }
         catch when (!journal.Uncertain && !journal.MailboxOwns(item.Request))
-        { authority.TryRemove(item.Request, out _); throw; }
+        { Forget(item.Request); throw; }
         if (code is null) { return MessageRoute.Mailbox; }
-        authority.TryRemove(item.Request, out _);
+        Forget(item.Request);
         return MessageRoute.Refused;
     }
 
@@ -222,7 +231,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     {
         var mail = journal.Mailbox(session);
         // #6192: a committed ("read") page stays replayable, so its fence stays until the entry leaves that state or its payload is trimmed (a failed trim keeps it); the session lock waits out an in-flight replay, as Commit's does.
-        lock (store.SessionLock(session)) { foreach (var e in mail.Where(e => e.State is not ("mailboxed" or "read") || store.Trimmed(e.Id))) { authority.TryRemove(e.Id, out _); } }
+        lock (store.SessionLock(session)) { foreach (var e in mail.Where(e => e.State is not ("mailboxed" or "read") || store.Trimmed(e.Id))) { Forget(e.Id); } }
         var unread = mail.Where(e => e.State == "mailboxed").Select(e => (e.Id, A: Known(e))).ToArray();
         var revoked = unread.Where(u => u.A?.Revoked() == true && !served(session).Contains(u.Id)).Select(u => new MailboxChange(u.Id, "dropped", "revoked")).ToArray();
         if (revoked.Length == 0) { return Eligible(unread.Select(u => u.A)); }

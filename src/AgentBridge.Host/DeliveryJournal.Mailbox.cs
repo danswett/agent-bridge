@@ -49,6 +49,12 @@ public sealed partial class DeliveryJournal
         lock (gate) { return mailbox.Values.Where(e => session is null || e.Accepted.Session == session).OrderBy(e => e.M).ToArray(); }
     }
 
+    // One message's entry by id, without scanning its session's mailbox (#8824: every read judges each item).
+    internal MailboxEntry? MailboxOf(Guid id)
+    {
+        lock (gate) { return mailbox.TryGetValue(id.ToString("D"), out var e) ? e : null; }
+    }
+
     // Null for an unrouted UUID; true only when its mailbox record binds this target, incarnation, class, sender, account and body.
     // `evenHeld` (a retry, #5979 F3) compares a held entry's authentic acceptance rather than refusing it.
     internal bool? SameOffer(DeliveryQueueItem item, string senderClass, bool evenHeld = false)

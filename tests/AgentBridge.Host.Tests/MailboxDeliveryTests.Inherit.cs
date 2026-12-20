@@ -1,0 +1,65 @@
+using System.Text;
+using AgentBridge.AgentEnvelope;
+using AgentBridge.Host;
+using AgentBridge.Host.Core.AgentMessaging;
+using AgentBridge.Host.Delivery;
+using AgentBridge.Host.Delivery.Launch;
+using AgentBridge.Host.Lite;
+using AgentBridge.Protocol;
+using Xunit;
+
+// #6760 / #8824: mail a resumed session inherits, judged on the new incarnation's fences.
+public sealed partial class MailboxDeliveryTests
+{
+    // #8824 Q17 P1: with restrictions on, the offer's target fence pins its launch capture, so the retained trust must not
+    // carry it; recovery judges the relaunched target on its own new capture. Through a real LiteDeliver offer.
+    [Fact]
+    public async Task A_real_offer_filed_under_restrictions_stays_readable_after_an_authenticated_same_session_relaunch()
+    {
+        var sessions = new NoSessions(new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)));
+        var launches = new LiteLaunchLog(sessions.ProcessOf);
+        launches.Launched(S, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.AllowAll });
+        var settings = new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = true, AllowAllLaunchedTargets = true };
+        var fence = LiteComposition.TargetFence(launches, () => settings, () => true);
+        Rig rig = null!;
+        inherit = e => rig.Blobs.GetValueOrDefault(e.Id) is { } item && sessions.Process is { } live && live != item.Process
+            ? LiteComposition.RecoveryFence(sessions, fence, () => "acct")(item with { Process = live }) : null;
+        rig = Open();
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => settings)], sessions, new NoReplies(), new NoReplies(),
+            _ => { }, time, fence, () => "acct") { Lane = rig.Lane };
+        const string text = "words for the relaunch";
+        var request = Guid.NewGuid();
+        await deliver.DeliverAsync(new VerifiedEnvelope(new EnvelopeBody(request.ToString("D"), "acct", "g", [],
+            new AgentPrincipal("SENDER", "add", "sess-9", "inst", "cred", "copilot", "launcher"), new AgentChain("root", 0, null, 0, 1, []),
+            new AgentProvenance(null, default, null), "message", new AgentTarget("acct", "HOST", S, null),
+            EnvelopeBody.HashOf(Encoding.UTF8.GetBytes(text)), 0, 0), []), text, default);
+        Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
+        var item = rig.Blobs[request];
+
+        sessions.Process = new(43, new DateTimeOffset(target.StartedAt + 1, TimeSpan.Zero));
+        launches.Launched(S, new LaunchedWith { Agent = "copilot", Permissions = LaunchProtocol.AllowAll });
+        Assert.True(rig.Mail!.Readable(item, () => false));
+        settings = settings with { AllowAllLaunchedTargets = false }; // recovery still judges the new target's grant
+        Assert.False(rig.Mail.Readable(item, () => false));
+    }
+
+    // #8824 Q17 P1: an account change seen while inherited mail is held stays seen; restoring the account never revives it,
+    // though the incarnation that filed it is gone (the resume inherited it, so that mismatch alone never latches).
+    [Fact]
+    public void Inherited_mail_keeps_an_observed_account_revocation_after_the_account_returns()
+    {
+        var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1);
+        var signedIn = "account";
+        inherit = _ => (() => signedIn == "account", () => signedIn != "account");
+        var rig = Open();
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account",
+            new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        current = false; doors.Close(target); doors.Advertise(resumed);
+        Assert.True(rig.Mail!.Readable(item, () => false));
+        signedIn = "other";
+        Assert.False(rig.Mail.Readable(item, () => false));
+        signedIn = "account";
+        Assert.False(rig.Mail.Readable(item, () => false));
+    }
+}

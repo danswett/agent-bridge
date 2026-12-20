@@ -202,7 +202,7 @@ public sealed partial class MailboxActivationTests
         var launcher = new LaunchService(deliveryGate, source, null!, console, null!, null!, null!,
             new LaunchServiceOptions { CopilotHome = folder, ClaudeHome = folder, CodexHome = folder });
         using var key = P256KeyPair.Generate();
-        var lite = LiteComposition.Create(source, typed, console, () => new() { LaneDelivery = true }, () => true,
+        var lite = LiteComposition.Create(source, typed, console, () => new() { LaneDelivery = true, Remote = AgentBridge.Host.Core.AgentMessaging.AgentMessagingSettings.OwnAccount, RemoteSet = true, RestrictionsOff = true }, () => true,
             () => "account", launcher, folder, key, logs.Add, gate: deliveryGate);
         using var lane = lite.Composition!;
         await using var pump = lite.Pump!;
@@ -210,7 +210,8 @@ public sealed partial class MailboxActivationTests
         var mailbox = lane.OpenMailbox!(journal, () => true)!;
         using var sweep = mailbox.Sweep;
         var store = new MailboxStore(folder, journal, new DeliveryQueueStore(folder), logs.Add, time);
-        Assert.Equal(MailboxAdmission.Queued, store.Accept(new(Guid.NewGuid(), S, S, new("peer"), "words", "account", source.Process!, time.GetUtcNow()), "agent", priority));
+        var filed = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "words", "account", source.Process!, time.GetUtcNow());
+        Assert.Equal(MailboxAdmission.Queued, store.Accept(filed, "agent", priority));
         mailbox.Authorized(S);
         Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(S)).State);
 
@@ -219,6 +220,7 @@ public sealed partial class MailboxActivationTests
         mailbox.Authorized(S);
 
         Assert.Equal(priority == "fyi" ? "dropped" : "mailboxed", Assert.Single(journal.Mailbox(S)).State); // only an fyi notice expires (#6415)
+        if (priority != "fyi") { Assert.True(lite.Inbox!.Reader!.Authorized(filed)); } // the reader's fence reads it too (#8824 Q17)
     }
 
     sealed class WindowsTheoryAttribute : TheoryAttribute
