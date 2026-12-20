@@ -204,4 +204,47 @@ public sealed partial class FleetListTests
         await reader.FlushCheckpointAsync();
         await Assert.ThrowsAsync<InvalidOperationException>(() => reader.ReadDisplayAsync(default));
     }
+
+    // #6577: right after a host restart, a session known before it is found as its last-known row, marked stale and never
+    // routable, rather than refused as an outage; an unknown ID or another account's history still refuses; fresh data then
+    // answers with the live row.
+    [WindowsFact("Fleet reads use Windows credential attribution")]
+    public async Task A_restarted_host_finds_a_known_session_as_its_stale_last_known_row_until_fresh_data_arrives()
+    {
+        var clock = new FakeTimeProvider(DateTimeOffset.Parse("2026-11-30T00:00:00Z"));
+        var path = Path.Combine(root, "checkpoint.json");
+        var account = "account";
+        var original = new RelayFleetRoster(time: clock, currentAccount: () => account, checkpointPath: path);
+        original.AttachRegistry(new LocalFleetRegistryTests.Connection());
+        await original.FlushCheckpointAsync();
+        var reader = new RelayFleetRoster(time: clock, currentAccount: () => account, checkpointPath: path);
+        var connection = new LocalFleetRegistryTests.Connection { RegistrySnapshot = null };
+        reader.AttachRegistry(connection);
+        var op = new FleetList(store, reader, clock, new AgentAuditLog(root)) { LookupRetryDelay = (_, _) => Task.CompletedTask, LogLookup = _ => { } };
+        var caller = Hello(AgentProtocol.ScopeRead);
+        async Task<JsonElement> Find(string id) => JsonSerializer.SerializeToElement(await op.FindAsync(caller, Body($$"""{"sessionId":"{{id}}"}""")), Web);
+        var held = await Find("aaaaaaaaaaaaaaaa");
+        Assert.Equal("stale", held.GetProperty("result").GetString());
+        Assert.Equal("account", held.GetProperty("fleetScope").GetString());
+        Assert.Equal("agent_bridge_aaaaaaaaaaaaaaaa", held.GetProperty("session").GetProperty("node").GetString());
+        Assert.False(held.GetProperty("session").GetProperty("online").GetBoolean());
+        using (var output = new StringWriter())
+        using (var error = new StringWriter())
+        {
+            Assert.Equal(5, await SessionsFindCommands.ExecuteAsync(["sessions", "find", "--session-id", "aaaaaaaaaaaaaaaa"], output, error, "fixture-token",
+                (verb, _) => Task.FromResult(verb == FleetList.FindOp ? held : Body("{}"))));
+            Assert.Contains("is stale", error.ToString());
+        }
+        Assert.Equal("refused: " + FleetLookupOutcome.LookupUnavailable,
+            (await Assert.ThrowsAsync<InvalidOperationException>(() => Find("bbbbbbbbbbbbbbbb"))).Message);
+        account = "other";
+        Assert.DoesNotContain("stale", (await Assert.ThrowsAnyAsync<Exception>(() => Find("aaaaaaaaaaaaaaaa"))).Message);
+        account = "account";
+        connection.RegistrySnapshot = new LocalFleetRegistryTests.Connection().RegistrySnapshot;
+        connection.Registry();
+        // Fresh data answers from the live row: this bare reader grants no own-account trust, so it reads unverified, not found.
+        var live = await Find("aaaaaaaaaaaaaaaa");
+        Assert.Equal("unverified", live.GetProperty("result").GetString());
+        Assert.True(Assert.Single(live.GetProperty("machines").EnumerateArray()).GetProperty("online").GetBoolean());
+    }
 }

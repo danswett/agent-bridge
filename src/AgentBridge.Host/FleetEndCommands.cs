@@ -104,7 +104,7 @@ public static class FleetEndCommands
             var reply = await exchange(FleetList.FindOp, new { sessionId = session, machine, fresh = true });
             SessionsFindCommands.Text(reply, "fleetScope");
             var result = SessionsFindCommands.Text(reply, "result");
-            if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified") { return new(Problem: "scope"); }
+            if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified" or "stale") { return new(Problem: "scope"); }
             if (result != "found") { throw new JsonException("invalid fleet.find result"); }
             var row = reply.GetProperty("session");
             var match = SessionsFindCommands.ReadRoutingMatch(row, session, machine);

@@ -20,7 +20,7 @@ public sealed partial class RelayFleetRoster
     RetainedView? pendingCheckpoint;
     Task checkpointWriter = Task.CompletedTask;
     bool checkpointWriting;
-    internal bool HasRetainedDisplay => !RegistryReads.FreshRequested && Volatile.Read(ref published) is null && Volatile.Read(ref retained) is not null;
+    public bool HasRetainedDisplay => !RegistryReads.FreshRequested && Volatile.Read(ref published) is null && Volatile.Read(ref retained) is not null;
 
     static FleetMachine DisplayOnly(FleetMachine machine) => machine with
     {

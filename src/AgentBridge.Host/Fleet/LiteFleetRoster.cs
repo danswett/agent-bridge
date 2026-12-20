@@ -19,6 +19,7 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
 
     public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) => ReadScopedAsync(null, null, ct);
     public Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct) => ReadScopedAsync(id, machine, ct);
+    public bool HasRetainedDisplay => displayRoster?.HasRetainedDisplay == true;
 
     public async Task<FleetRosterSnapshot> ReadDisplayAsync(CancellationToken ct)
     {

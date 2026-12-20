@@ -93,6 +93,8 @@ public interface IScopedFleetRoster : IFleetRoster
     Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct);
     Task<FleetRosterSnapshot> ReadDisplayAsync(CancellationToken ct) => ReadScopedAsync(ct);
     Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct) => ReadScopedAsync(ct);
+    // #6577: retained last-known history is held and nothing newer is published yet.
+    bool HasRetainedDisplay => false;
 }
 
 // Reads locally published views of the host's relay connection, which is the host's own account: the relay
@@ -696,6 +698,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                         if (caller.Agent is { } agent && !credentials!.IsLive(agent)) { throw new InvalidOperationException("refused: the credential is no longer live"); }
                         continue;
                     }
+                    if (discovery is null && seat is null && await LastKnownAsync(scoped, caller, sessionId, machine, gone.Token) is { } kept) { outcome = "stale"; return kept; }
                     outcome = e.Message switch
                     {
                         PublicationPending => FleetLookupOutcome.RegistryIncomplete,
@@ -718,6 +721,24 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         }    }
 
     const string PublicationPending = "refused: local fleet registry update is still being published";
+
+    // #6577: until a restarted host's registry is published again, an ID read that exhausts its retries answers from this account's
+    // retained last-known rows (display-only, marked connectionUnavailable) as result "stale", one offline row that never routes.
+    // Any other answer (no such row, two rows, an account or publication change) keeps the original refusal.
+    async Task<object?> LastKnownAsync(IScopedFleetRoster scoped, Reader caller, string sessionId, string? machine, CancellationToken ct)
+    {
+        if (!scoped.HasRetainedDisplay) { return null; }
+        try
+        {
+            var held = await scoped.ReadDisplayAsync(ct);
+            var rows = held.Machines.Where(m => m.ConnectionUnavailable && !m.Online && (machine is null || m.Id == machine))
+                .SelectMany(m => FleetSessionIndex.Find(m.Sessions, sessionId).Select(s => new FindSession(s.Id ?? s.Node, s.Node, m.Id, s.State, s.Since,
+                    false, m.Name, s.Model, SessionId: FleetSessionId.ForNode(s.SessionId, s.Node), StartedAt: s.StartedAt))).ToList();
+            if (rows.Count != 1 || string.IsNullOrWhiteSpace(held.FleetScope)) { return null; }
+            return held.CompleteRead(() => Complete(caller, new { result = "stale", fleetScope = held.FleetScope, session = rows[0] }));
+        }
+        catch (Exception e) when (e is InvalidOperationException or IOException or HttpRequestException or TimeoutException) { return null; }
+    }
 
     // send/find --role (#6866, LANE-NATIVE R2): the relay's role seat store, through this host's seat client; null refuses role lookups.
     internal IRoleSeatClient? Seats { get; init; }

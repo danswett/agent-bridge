@@ -95,7 +95,7 @@ public static class SessionsFindCommands
                     foreach (var candidate in reply.GetProperty("candidates").EnumerateArray()) { matches.Add(Read(candidate, sessionId!, machine)); }
                     if (matches.Count < 2) { throw new InvalidDataException("ambiguous requires at least two candidates"); }
                     break;
-                case "notFound" or "offline": throw new HostErrorException($"refused: sessionId {JsonSerializer.Serialize(sessionId)} is {result}");
+                case "notFound" or "offline" or "stale": throw new HostErrorException($"refused: sessionId {JsonSerializer.Serialize(sessionId)} is {result}");
                 case "unverified": throw new HostErrorException("refused: own-account routing trust is required");
                 default: throw new InvalidDataException($"unexpected result: {result}");
             }
