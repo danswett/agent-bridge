@@ -522,6 +522,23 @@ public sealed class MailboxReaderTests : IDisposable
         Assert.All([newer, newerOther], i => Assert.Equal("mailboxed", journal.Mailbox("s1").Single(e => e.Id == i.Request).State));
     }
 
+    // #8927 repro: on Linux a restarted host re-estimates the same live process's start from its own boot-time
+    // reading, up to about a second off. The mailbox binds a message to the exact UTC ticks, so the same process
+    // loses its unread mail: a later estimate drops it as target-ended, an earlier one holds it as a newer incarnation.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(400)]
+    [InlineData(-400)]
+    public void A_host_restart_that_re_estimates_the_same_process_start_within_a_second_still_serves_its_mail(int offsetMs)
+    {
+        var item = Offer("agent", "same process words");
+        var again = started.AddMilliseconds(offsetMs);
+        live[0] = live[0] with { Process = new(42, again) };
+        var reply = Restart().Read("s1", Caller(new PeerProcess(42, again, "node.exe")));
+        Assert.Equal("mailboxed", restarted[^1].Mailbox("s1").Single(e => e.Id == item.Request).State);
+        Assert.Contains("same process words", reply.Text);
+    }
+
     [Fact]
     public void A_message_accepted_with_an_unknown_start_is_held_never_dropped_as_a_changed_binding()
     {
