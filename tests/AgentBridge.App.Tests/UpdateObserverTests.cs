@@ -76,14 +76,15 @@ public sealed class UpdateObserverTests : IDisposable
         var observers = new UpdateObserver(root);
         var taken = new ManualResetEventSlim();
         var end = new ManualResetEventSlim();
+        object? held = null;
         // The first observer's thread takes it and then ends without releasing it, as a crashed observer would. It keeps its
-        // singleton until then: a crashed observer's handle closes only after its thread is gone (#8764).
+        // singleton until then: a crashed observer's handle closes only after its thread is gone (#8764). The test thread roots
+        // it until the replacement has taken it, so no collection can close the handle and destroy the abandoned mutex (#8769).
         var first = new Thread(() =>
         {
-            var held = observers.Take(TimeSpan.FromSeconds(5));
+            held = observers.Take(TimeSpan.FromSeconds(5));
             if (held is not null) { taken.Set(); }
             end.Wait();
-            GC.KeepAlive(held);
         });
         first.Start();
         Assert.True(taken.Wait(TimeSpan.FromSeconds(5)));
@@ -103,6 +104,7 @@ public sealed class UpdateObserverTests : IDisposable
             using var singleton = observers.Take(TimeSpan.FromSeconds(5));
             return (Taken: singleton is not null, singleton?.TookOver);
         });
+        GC.KeepAlive(held);
         Assert.True(replacement.Taken);
         // Only Windows reliably reports a named mutex abandoned when its owner's thread ends; elsewhere the replacement
         // still takes it, and startup reconciliation runs either way.
