@@ -27,6 +27,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
     readonly ProcessAncestry ancestry;
     readonly List<string> calls = [];
     string? receiverRequest;
+    AgentLiteSender? sender;
     TimeSpan ackTimeout = TimeSpan.FromSeconds(30);
 
     public UnconfirmedSendBoundaryTests()
@@ -88,12 +89,52 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         AssertAudit(outcome);
     }
 
+    // #5315, agent-lite.md "Receipt lookup" sender B: a send left unconfirmed is looked up with a strict probe on the same link, which
+    // reads the receiver's record of its first attempt and never types: delivered if it arrived, unknown if it never reached the receiver.
+    [Theory]
+    [InlineData("channel-loss", "delivered")]
+    [InlineData("timeout", "delivered")]
+    [InlineData("lost-before", "unknown")]
+    public async Task An_unconfirmed_send_is_looked_up_once_and_the_probe_never_types_it_again(string failure, string outcome)
+    {
+        ReceiveThen(failure);
+        var result = await RunAsync();
+        Assert.Equal("unconfirmed", result.Reply.Outcome);
+
+        var receipt = await ReceiptAsync(result.Reply.Request);
+
+        Assert.Equal(new LiteReceiptReply(outcome, null, result.Reply.Request), receipt);
+        Assert.Equal(outcome == "delivered" ? 1 : 0, delivery.Received.Count);
+        Assert.Equal(2, link.Sends);
+    }
+
+    [Fact]
+    public async Task A_lookup_sends_nothing_for_an_id_it_never_left_unconfirmed_and_answers_off_when_messaging_is_off()
+    {
+        ReceiveThen("channel-loss");
+        var result = await RunAsync();
+
+        var unknown = await Assert.ThrowsAsync<ArgumentException>(() => ReceiptAsync(Guid.NewGuid().ToString("D")));
+        Assert.StartsWith("refused: unknownRequest", unknown.Message);
+        mode.On = false;
+        Assert.Equal(new LiteReceiptReply("unknown", "lookup:off", result.Reply.Request), await ReceiptAsync(result.Reply.Request));
+        Assert.Equal(1, link.Sends);
+    }
+
+    async Task<LiteReceiptReply> ReceiptAsync(string request) =>
+        Assert.IsType<LiteReceiptReply>(await LiteAgentReceipt.HandleAsync(credentials, (object?)sender as ILiteReceipts, channel,
+            JsonSerializer.SerializeToElement(new { request }), windows: true, appendAttempt: audit.Append));
+
     void ReceiveThen(string failure)
     {
         if (failure == "timeout") { ackTimeout = TimeSpan.FromMilliseconds(200); }
         var receiver = new LiteReceiver(new Mode(), delivery);
         link.Reply = async (request, ct) =>
         {
+            var self = new LiteChannel(link.Self, "host", StaticKey, Target, Account, true);
+            // Only the first attempt fails; a later request (the lookup's probe) is answered as it comes.
+            if (link.Sends > 1) { return await receiver.ReceiveAsync(self, JsonSerializer.SerializeToElement(request), ct); }
+            if (failure == "lost-before") { throw new IOException("private transport detail"); }
             var ack = await receiver.ReceiveAsync(new LiteChannel(link.Self, "host", StaticKey, Target, Account, true),
                 JsonSerializer.SerializeToElement(request), ct);
             Assert.Equal("delivered", ack.Status);
@@ -111,7 +152,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
     async Task<(int Exit, LiteSendReply Reply, string Error)> RunAsync(bool losePipeReply = false)
     {
         var point = key.ExportParameters(false).Q;
-        var sender = new AgentLiteSender(mode, link, credentials.IsLive,
+        sender = new AgentLiteSender(mode, link, credentials.IsLive,
             () => (new EcdsaEnvelopeSigner(key), [0x04, .. point.X!, .. point.Y!]), StaticKey,
             ackTimeout: ackTimeout, watchEvery: TimeSpan.FromMilliseconds(1));
         using var output = new StringWriter();
