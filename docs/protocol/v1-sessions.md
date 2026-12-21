@@ -1672,7 +1672,8 @@ converted, 4 refused, 1 result unavailable, 2 invalid arguments). The host refus
 folder is known, the account check passes, and the session is idle and ready with nothing
 asking. It then types `/exit`, waits up to 30 s for the console to exit, adopts the session
 as a launch and resumes it headless in the same folder with the same model. Allow all
-carries over only if this host launched the session with it; a session started by hand asks.
+carries over only if this host launched the session with it. A session that asks (one started by
+hand included) is `refused` before `/exit`: a headless session cannot answer permission prompts yet (#8539).
 
 Result is `{ "outcome", "reason"? }` (`ToHeadlessResult`): `converted` once the keeper
 loaded the session, or `refused` with a reason. A reason from before `/exit` (such as
