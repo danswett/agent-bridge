@@ -722,7 +722,7 @@ Codex native enqueue stays refused pending approved Azure qualification; host-he
 delivery uses the fenced idle handoff. Claude's opt-in legacy `claudeBusyQueue`
 retains tool-boundary semantics only with laneDelivery off.
 Claude/Codex lane handoffs fence each chunk and recheck reserved text and authority after the paste delay.
-A stopped Claude/Codex handoff whose words could not be taken back out marks its session, and every later reply to that process is refused as occupied until its box reads empty (#8504). The mark is kept on disk (`<host>\handoff-marks`, one file per session holding only its id, process id and start time, pruned after 7 days), so after a host restart it is obeyed again for the same process (id and start time) and dropped for any other (#8623).
+A stopped Claude/Codex handoff whose words could not be taken back out marks its session, and every later reply to that process is refused as occupied until its box reads empty (#8504). The mark is kept on disk (`<host>\handoff-marks`, one file per session holding only its id, process id and start time, pruned after 7 days), so after a host restart it is obeyed again for the same process (id and start time), held while that start cannot be read, and dropped only for a confirmed other process (#8623). A marks folder that cannot be opened keeps marks in memory only; it never stops the host.
 Submit is separate, screen-guarded and immediate. Lost proof stops keys as unconfirmed, without retries or replay.
 No live qualification, flag-default change, or native capability advertisement is included.
 - **Urgent lane:** owner and system; agent-urgent from slice 3. Text, then Enter (steer), one prefix

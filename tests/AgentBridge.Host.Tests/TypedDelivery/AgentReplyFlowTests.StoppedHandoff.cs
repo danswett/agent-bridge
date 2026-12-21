@@ -1,3 +1,4 @@
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 using Xunit;
@@ -80,6 +81,58 @@ public sealed partial class AgentReplyFlowTests
             Assert.NotEqual(ReplyRefusal.Occupied, next.Refusal);
             Assert.Empty(marks.Kept);
         }
+    }
+
+    // #9132 review: the mark keeps the identity the handoff was fenced on, though discovery then loses the binding; read back,
+    // it holds while the live start is unknown, and is dropped once the same id shows another start.
+    [Fact]
+    public async Task A_stopped_handoffs_mark_keeps_its_fenced_identity_and_is_dropped_only_for_a_confirmed_other_process()
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var marks = new MemoryMarks();
+        var fenced = source.ProcessOf(CodexId)!;
+        var rebound = new Rebound(source);
+        var frame = "journal envelope q1 " + new string('x', 110);
+        var typed = "";
+        console.OnInject = plan => { typed += Typed(plan); console.Rows = CodexIdle(typed[..^10]); rebound.Process = _ => null; };
+        var before = Replier(over: rebound);
+        before.UseMarks(marks);
+        Assert.Equal(AnswerOutcome.Unconfirmed, (await HandOffAsync(before, CodexId, frame)).Outcome);
+        Assert.Equal(fenced.StartedAt, Assert.Single(marks.Kept.Values).ProcessStarted);
+        console.OnInject = null;
+        rebound.Process = _ => fenced with { StartedAt = null };
+        var restarted = Replier(over: rebound);
+        restarted.UseMarks(marks);
+        Assert.Equal(ReplyRefusal.Occupied, (await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer)).Refusal);
+        Assert.Single(marks.Kept.Values);
+        rebound.Process = null;
+        Assert.Equal(ReplyRefusal.Occupied, (await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer)).Refusal);
+        rebound.Process = _ => fenced with { StartedAt = fenced.StartedAt!.Value.AddSeconds(5) };
+        Assert.NotEqual(ReplyRefusal.Occupied, (await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer)).Refusal);
+        Assert.Empty(marks.Kept);
+    }
+
+    sealed class Rebound(ISessionSource inner) : ISessionSource
+    {
+        public Func<string, SessionProcess?>? Process;
+        public SessionProcess? ProcessOf(string id) => Process is { } p ? p(id) : inner.ProcessOf(id);
+        public long Revision => inner.Revision;
+        public event EventHandler<SessionChange>? Changed { add => inner.Changed += value; remove => inner.Changed -= value; }
+        public IReadOnlyList<Session> Snapshot() => inner.Snapshot();
+        public SessionList List(string? cursor = null) => inner.List(cursor);
+        public Session? Get(string id) => inner.Get(id);
+        public Session? GetForDelivery(string id) => inner.GetForDelivery(id);
+        public Session? GetForStop(string id) => inner.GetForStop(id);
+        public (Session Budgeted, Session Unbudgeted)? GetForms(string id) => inner.GetForms(id);
+        public SessionFiles? Files(string id) => inner.Files(id);
+        public DiscoveryHeld? Held => inner.Held;
+        public string? OtherHolder(string id, ISet<SessionProcess> console) => inner.OtherHolder(id, console);
+        public SessionSubscription Subscribe() => inner.Subscribe();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => inner.RefreshAsync(cancellationToken);
+        public Task StartAsync(CancellationToken cancellationToken = default) => inner.StartAsync(cancellationToken);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
     }
 
     sealed class MemoryMarks : IFragmentMarks

@@ -41,4 +41,32 @@ public sealed class FragmentMarkStoreTests : IDisposable
         Assert.Single(Directory.GetFiles(Path.Combine(root, "handoff-marks"), "*.json"));
         Assert.Equal(2, logs.Count(l => l.StartsWith("stopped-handoff marks: removed a mark", StringComparison.Ordinal)));
     }
+
+    // #9132 review: a mark whose ticks are out of range, or a file past the limit, is pruned; one that cannot be opened is
+    // skipped; neither stops the other marks loading. A folder that cannot be made leaves the store unopened, not the host down.
+    [Fact]
+    public void A_bad_or_locked_mark_costs_only_itself_and_an_unusable_folder_only_the_store()
+    {
+        var store = Open();
+        var folder = Path.Combine(root, "handoff-marks");
+        store.Save(Mark("s"));
+        File.WriteAllText(Assert.Single(Directory.GetFiles(folder)), $$"""{"Session":"s","ProcessId":1,"ProcessStarted":{{long.MaxValue}},"At":{{time.GetUtcNow().UtcTicks}}}""");
+        var fresh = Mark();
+        store.Save(fresh);
+        using (var big = File.Create(Path.Combine(folder, new string('c', 32) + ".json"))) { big.SetLength(int.MaxValue + 1L); }
+        Assert.Equal(fresh, Assert.Single(store.All()));
+        Assert.Single(Directory.GetFiles(folder, "*.json"));
+        if (OperatingSystem.IsWindows())
+        {
+            var locked = Path.Combine(folder, new string('d', 32) + ".json");
+            using var held = new FileStream(locked, FileMode.Create, FileAccess.Write, FileShare.None);
+            Assert.Equal(fresh, Assert.Single(store.All()));
+            Assert.Contains(logs, l => l.StartsWith("stopped-handoff marks: skipped a mark", StringComparison.Ordinal));
+        }
+        var file = Path.Combine(root, "file-host");
+        Directory.CreateDirectory(file);
+        File.WriteAllText(Path.Combine(file, "handoff-marks"), "");
+        Assert.Null(FragmentMarkStore.Open(file, logs.Add));
+        Assert.Contains(logs, l => l.StartsWith("stopped-handoff marks are kept in memory only", StringComparison.Ordinal));
+    }
 }

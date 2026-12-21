@@ -27,6 +27,13 @@ internal sealed class FragmentMarkStore : IFragmentMarks
         (this.time, this.log) = (time, log);
     }
 
+    // #9132 review: a folder that cannot be opened or made private leaves the marks in memory only, never the host down.
+    internal static FragmentMarkStore? Open(string hostFolder, Action<string> log)
+    {
+        try { return new(hostFolder, log); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks are kept in memory only: {e.Message}"); return null; }
+    }
+
     static string NameOf(string session) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(session)))[..32];
     string FileOf(string session) => Path.Combine(folder, NameOf(session) + ".json");
 
@@ -49,11 +56,15 @@ internal sealed class FragmentMarkStore : IFragmentMarks
         var kept = new List<FragmentMark>();
         foreach (var file in Directory.EnumerateFiles(folder, "*.json"))
         {
-            var saved = Read(file);
+            // #9132 review: one file that cannot be opened or removed costs only itself, never the other marks.
+            Saved? saved;
+            try { saved = Read(file); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks: skipped a mark that could not be opened: {e.GetType().Name}"); continue; }
             if (saved is null || time.GetUtcNow().UtcTicks - saved.At > Kept.Ticks || Path.GetFileNameWithoutExtension(file) != NameOf(saved.Session))
             {
-                log($"stopped-handoff marks: removed a mark that {(saved is null ? "could not be read" : "was stale")}");
-                File.Delete(file);
+                var why = saved is null ? "could not be read" : "was stale";
+                try { File.Delete(file); log($"stopped-handoff marks: removed a mark that {why}"); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks: could not remove a mark that {why}: {e.GetType().Name}"); }
                 continue;
             }
             kept.Add(new(saved.Session, saved.ProcessId, new DateTimeOffset(saved.ProcessStarted, TimeSpan.Zero)));
@@ -67,15 +78,20 @@ internal sealed class FragmentMarkStore : IFragmentMarks
         try
         {
             if ((File.GetAttributes(file) & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) { return null; }
-            bytes = File.ReadAllBytes(file);
+            // #9132 review: never more than one byte past the limit is read, so an oversized file is pruned, not loaded.
+            using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var buffer = new byte[MaxFileBytes + 1];
+            bytes = buffer[..stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false)];
         }
         catch (FileNotFoundException) { return null; }
         if (bytes.Length is < 1 or > MaxFileBytes) { return null; }
         try
         {
             var saved = JsonSerializer.Deserialize<Saved>(bytes);
-            return saved is { Session.Length: > 0, ProcessId: > 0 } ? saved : null;
+            return saved is { Session.Length: > 0, ProcessId: > 0 } && Ticks(saved.ProcessStarted) && Ticks(saved.At) ? saved : null;
         }
         catch (JsonException) { return null; }
     }
+
+    static bool Ticks(long ticks) => ticks >= DateTimeOffset.MinValue.UtcTicks && ticks <= DateTimeOffset.MaxValue.UtcTicks;
 }

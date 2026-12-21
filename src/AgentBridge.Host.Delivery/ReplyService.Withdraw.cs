@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.AgentReplies;
 using AgentBridge.Protocol;
 
@@ -21,8 +22,8 @@ public sealed partial class ReplyService
     internal const string TranscriptAdvanced = "transcript-advanced";
     internal const string ForeignDraft = "foreign-draft";
     // Sessions whose box may still hold words of a stopped handoff that could not be taken out, with the process they
-    // were typed into: every later send to that process is refused as occupied until its box reads empty.
-    readonly ConcurrentDictionary<string, (int Pid, string Words)> fragments = new(StringComparer.Ordinal);
+    // were typed into (its start when known): every later send to that process is refused as occupied until its box reads empty.
+    readonly ConcurrentDictionary<string, (int Pid, DateTimeOffset? Started, string Words)> fragments = new(StringComparer.Ordinal);
     // #8623: the marks are kept on disk so a host restart does not forget them; one read back is obeyed only for the same
     // process (id and start time) and only to refuse, and is dropped otherwise.
     IFragmentMarks? kept;
@@ -35,14 +36,16 @@ public sealed partial class ReplyService
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks could not be read back: {e.GetType().Name}"); }
     }
 
-    void Mark(string session, int pid, string words)
+    // #9132 review: the identity the handoff was fenced on, never a later lookup (a lost binding, or a reused process id).
+    void Mark(string session, int pid, string words, SessionProcess? process)
     {
-        fragments[session] = (pid, words);
+        var started = process is { StartedAt: { } s } && process.Id == pid ? s : (DateTimeOffset?)null;
+        fragments[session] = (pid, started, words);
         restored.TryRemove(session, out _);
         if (kept is null) { return; }
-        if (source.ProcessOf(session) is not { StartedAt: { } started } process || process.Id != pid)
+        if (started is null)
         { log($"a stopped handoff's mark for {Short(session)} is kept in memory only: its process start is not known"); return; }
-        try { kept.Save(new FragmentMark(session, pid, started)); }
+        try { kept.Save(new FragmentMark(session, pid, started.Value)); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"a stopped handoff's mark for {Short(session)} could not be kept: {e.GetType().Name}"); }
     }
 
@@ -53,18 +56,24 @@ public sealed partial class ReplyService
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"a stopped handoff's mark for {Short(session)} could not be removed: {e.GetType().Name}"); }
     }
 
-    // Adopts a mark read back after a restart only for the process it was made in; one for any other process is dropped.
-    void Restore(string session, int pid)
+    // Whether pid's box is marked. A mark is dropped only for a confirmed other process (another id, or this id with another
+    // start); while the live start is not known it holds, and one read back after a restart is adopted once its start matches.
+    bool Marked(string session, int pid)
     {
-        if (fragments.ContainsKey(session) || !restored.TryGetValue(session, out var mark)) { return; }
-        if (mark.ProcessId == pid && source.ProcessOf(session) is { Id: var id, StartedAt: { } s } && id == pid && s.UtcTicks == mark.ProcessStarted.UtcTicks)
+        var live = source.ProcessOf(session) is { Id: var id, StartedAt: { } now } && id == pid ? now : (DateTimeOffset?)null;
+        if (fragments.TryGetValue(session, out var f))
         {
-            fragments[session] = (pid, "");
-            restored.TryRemove(session, out _);
-            log($"a stopped handoff's mark for {Short(session)} was restored after a host restart");
-            return;
+            if (f.Pid == pid && (f.Started is not { } s || live is not { } n || n.UtcTicks == s.UtcTicks)) { return true; }
+            Unmark(session);
+            return false;
         }
-        Unmark(session);
+        if (!restored.TryGetValue(session, out var mark)) { return false; }
+        if (mark.ProcessId != pid || live is { } at && at.UtcTicks != mark.ProcessStarted.UtcTicks) { Unmark(session); return false; }
+        if (live is null) { return true; }
+        fragments[session] = (pid, mark.ProcessStarted, "");
+        restored.TryRemove(session, out _);
+        log($"a stopped handoff's mark for {Short(session)} was restored after a host restart");
+        return true;
     }
     // Stopped handoffs per session since its last whole one, which bounds the stop, take out and offer again loop.
     readonly ConcurrentDictionary<string, int> withdrawals = new(StringComparer.Ordinal);
