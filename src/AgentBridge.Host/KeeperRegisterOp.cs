@@ -15,15 +15,17 @@ namespace AgentBridge.Host;
 public sealed record KeeperHostDetails(string Account, string Store, string Copilot);
 
 public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration?> registration, Func<IProtocolChannel, KeeperProcess?>? client = null,
-    Func<KeeperHostDetails?>? details = null, Action<Guid, IProtocolChannel>? registered = null)
+    Func<KeeperHostDetails?>? details = null, Action<Guid, IProtocolChannel, string?>? registered = null, Func<IProtocolChannel, string?>? release = null)
 {
     public const string Op = "keeper.register";
     public const string HeadlessOff = "headless-off";
-    // The keeper protocol (Eng's L5 condition 3): a keeper of another version is refused, never half-served; the store schema it shares with
-    // the host must stay compatible with every version this accepts.
+    // The keeper protocol (Eng's L5 condition 3): a keeper of a version outside MinAccepted..Version is refused, never half-served; the store
+    // schema it shares with the host must stay compatible with every version this accepts (#8439 item 3: a range, not an exact match).
     public const int Version = 1;
+    public const int MinAccepted = 1;
 
     readonly Func<IProtocolChannel, KeeperProcess?> client = client ?? PipeClient;
+    readonly Func<IProtocolChannel, string?> release = release ?? PipeRelease;
 
     public async Task<object> HandleAsync(IProtocolChannel channel, JsonElement data, CancellationToken ct = default)
     {
@@ -34,7 +36,7 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
         }
         // A keeper from before the version field sends a request and a nonce only: another version, refused as one.
         if (data.ValueKind == JsonValueKind.Object && data.EnumerateObject().Count() == 2 && Uuid(data, "request") && Uuid(data, "nonce"))
-        { return Refused("version", $"this host serves keeper version {Version}"); }
+        { return Refused("version", Served); }
         if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Count() != 3
             || !data.TryGetProperty("request", out var r) || r.ValueKind != JsonValueKind.String || !Guid.TryParseExact(r.GetString(), "D", out var request)
             || !data.TryGetProperty("nonce", out var n) || n.ValueKind != JsonValueKind.String || !Guid.TryParseExact(n.GetString(), "D", out var nonce)
@@ -42,14 +44,14 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
         {
             return Refused("bad-argument", "keeper.register takes exactly a request, a nonce and a version");
         }
-        if (version != Version) { return Refused("version", $"this host serves keeper version {Version}"); }
+        if (version is < MinAccepted or > Version) { return Refused("version", Served); }
         // A client the host cannot read is refused as one before the host says anything of its own availability.
         if (this.client(channel) is not { } keeper) { return Refused(KeeperRegistration.NotSpawned, "the keeper process could not be read"); }
         if (details?.Invoke() is not { } host) { return Refused("unavailable", "headless launch is not available on this host yet"); }
         var refused = await admit.RegisterAsync(request, nonce, keeper, ct);
         if (refused is not null) { return Refused(refused, "the registration was refused"); }
         // L4: the host reaches this keeper on this connection (KeeperChannels).
-        registered?.Invoke(request, channel);
+        registered?.Invoke(request, channel, this.release(channel));
         return new { result = "registered", account = host.Account, store = host.Store, copilot = host.Copilot };
     }
 
@@ -60,6 +62,19 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
     internal static KeeperProcess? PipeClient(PipePeer? peer) =>
         peer is { ProcessId: > 0 } && peer.Ancestry.Processes is [{ StartedAt: { } started } self, ..] && self.Id == peer.ProcessId
             ? new KeeperProcess(self.Id, started) : null;
+
+    // #8439: the keeper's release, the product version of the pipe client's own image (the pid the pipe reported, never an ancestor, never
+    // anything the keeper says); null when its image could not be read, which is counted as unknown, never as current.
+    internal static string? PipeRelease(IProtocolChannel channel) => PipeRelease((channel as LocalChannel)?.Peer);
+
+    internal static string? PipeRelease(PipePeer? peer)
+    {
+        if (peer is not { ProcessId: > 0 } || peer.Ancestry.Processes is not [{ Image: { } image } self, ..] || self.Id != peer.ProcessId) { return null; }
+        try { return File.Exists(image) && System.Diagnostics.FileVersionInfo.GetVersionInfo(image).ProductVersion is { Length: > 0 } v ? v.Split('+')[0] : null; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+    }
+
+    static string Served => $"this host serves keeper versions {MinAccepted} to {Version}";
 
     static bool Uuid(JsonElement data, string name) =>
         data.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String && Guid.TryParseExact(v.GetString(), "D", out _);

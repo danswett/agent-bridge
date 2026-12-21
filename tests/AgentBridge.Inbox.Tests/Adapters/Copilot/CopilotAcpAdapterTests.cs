@@ -80,11 +80,13 @@ public sealed class CopilotAcpAdapterTests
             Assert.Equal(("session/load", "sess_1", @"C:\work", 0), (load.GetProperty("method").GetString(), p.GetProperty("sessionId").GetString(),
                 p.GetProperty("cwd").GetString(), p.GetProperty("mcpServers").GetArrayLength()));
             agent.Update("agent_message_chunk");
+            Commands("""{"name":"compact"}"""); // the load replays the session's commands before it answers
             var id = load.GetProperty("id").GetInt64();
             agent.Say(how == "loaded" ? $$"""{"jsonrpc":"2.0","id":{{id}},"result":null}""" : $$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32002,"message":"not found"}""" + "}");
         }
         await negotiate;
         Assert.Equal(how == "loaded" ? "sess_1" : null, adapter.SessionId);
+        Assert.Equal<string>(how == "loaded" ? ["compact"] : [], adapter.Commands);
         Assert.Equal(how switch { "loaded" => null, "unsupported" => "acp:load-unsupported", _ => "acp:load-failed:" },
             adapter.ResumeFailure?[..Math.Min(adapter.ResumeFailure.Length, how == "failed" ? 16 : 99)]);
         if (how != "loaded") { Assert.True(await agent.Silent()); return; }
@@ -1445,6 +1447,57 @@ public sealed class CopilotAcpAdapterTests
         if (sent) { Fail(prompt); } else { agent.Say($$$"""{"jsonrpc":"2.0","id":{{{prompt.GetProperty("id").GetInt64()}}}}"""); }
         Assert.Equal(sent ? "turn-end:error" : "unknown", (await Events(4))[^1]);
         if (sent) { await Prompted("second"); } else { Assert.True(await agent.Silent() && !held.IsCompleted); }
+    }
+
+    // #8288 row 2 (N2): the slash commands the runtime lists (ACP available_commands_update) are the session's commands[], each update
+    // replacing the last. A message whose first token is one goes out as its own session/prompt once the session is idle, never by steering.
+    void Commands(string names, string session = "sess_1") => agent.Say(
+        $$$$"""{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"{{{{session}}}}","update":{"sessionUpdate":"available_commands_update","availableCommands":[{{{{names}}}}]}}}""");
+    Task Published(int count) => adapter.SubscribeAsync(0, default).Where(e => e.Kind == "commands").Skip(count - 1).FirstAsync().AsTask().WaitAsync(HangGuard);
+
+    [Fact]
+    public async Task The_runtimes_slash_commands_are_published_and_replaced_by_each_update()
+    {
+        await Ready();
+        Assert.Empty(adapter.Commands);
+        Commands("""{"name":"model","description":"Pick a model","input":{"hint":"model id"}},{"name":"compact","description":"Compact"}""");
+        await Published(1);
+        Assert.Equal<string>(["model", "compact"], adapter.Commands);
+        Commands("""{"name":"other"}""", session: "sess_2"); // another session's list is not this one's
+        Commands("""{"name":"help","description":"Help"},{"description":"no name"}""");
+        await Published(2);
+        Assert.Equal<string>(["help"], adapter.Commands);
+        Assert.True(adapter.IsCommand("/help me") && adapter.IsCommand("  /help") && !adapter.IsCommand("/model") && !adapter.IsCommand("help") && !adapter.IsCommand("/helps"));
+        Assert.Null(adapter.Running); // a commands update is not turn content
+    }
+
+    [Fact]
+    public async Task A_listed_slash_command_goes_as_a_session_prompt_when_the_session_is_idle()
+    {
+        await Ready();
+        Commands("""{"name":"compact"}""");
+        await Published(1);
+        var sent = adapter.SendAsync(Env("/compact"), default);
+        var prompt = await Prompted("/compact");
+        Assert.Equal(Outcome.Admitted, (await sent.WaitAsync(HangGuard)).Outcome);
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        Assert.Equal<string>(["negotiated", "commands", "turn-start", "turn-end:end_turn"], await Events(4));
+    }
+
+    [Fact]
+    public async Task A_listed_slash_command_during_a_turn_is_never_steered_and_goes_once_the_turn_ends()
+    {
+        var prompt = await Working("first");
+        Commands("""{"name":"compact"}""");
+        await Published(1);
+        Assert.Equal((Outcome.Unsupported, "acp:command-next-turn"), await adapter.SteerAsync(Env("/compact", cls: MessageClass.Urgent), default) is var s ? (s.Outcome, s.Reason) : default);
+        Assert.Equal((Outcome.Unsupported, Capabilities.Unsupported(Cap.Steer)), await adapter.SteerAsync(Env("/nope"), default) is var n ? (n.Outcome, n.Reason) : default);
+        var held = adapter.SendAsync(Env("/compact", cls: MessageClass.Urgent), default);
+        Assert.True(await agent.Silent() && !held.IsCompleted);
+        Assert.Equal((1, 0), adapter.TurnReport is { } t ? (t.Held, t.Urgent) : default); // never counted as urgent mail a steer could take
+        agent.Reply(prompt, """{"stopReason":"end_turn"}""");
+        await Prompted("/compact");
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
     }
 
     // A caller's long-lived token (a host-lifetime one, say) must not keep an adapter alive: its withdrawal is released once the send leaves the FIFO.

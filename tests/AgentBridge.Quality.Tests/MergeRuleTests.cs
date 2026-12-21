@@ -1932,7 +1932,7 @@ public partial class MergeRuleTests
     //   Attest train provenance (dispatch only, by CI's attest job on a release tag: attests a train behind main's head, #9009).
     //   ab-ci smoke (dispatch only: proves an ab-ci runner's environment by hand, judges no pull request, #4104).
     //   Stale PWA alarm (schedule every 4 h and dispatch, on main: reads the served site and main's history, judges no pull request, #4369).
-    //   Publish pending release (schedule every 5 min, CI-on-main workflow_run, dispatch: re-runs a deferred publish job of main's, judges no pull
+    //   Publish pending release (schedule every 5 min, CI-on-main and train/<sha> FULL workflow_run, dispatch: re-runs a deferred publish job of main's, judges no pull
     //   request; docs/app-windows.md, "Spacing").
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
@@ -2029,7 +2029,9 @@ public partial class MergeRuleTests
             if (on.Children.TryGetValue(new YamlScalarNode("workflow_run"), out var run))
             {
                 var branches = ((YamlSequenceNode)((YamlMappingNode)run).Children[new YamlScalarNode("branches")]).Children.Select(n => n.ToString());
-                Assert.Equal(["main"], branches);
+                // publish-pending also wakes on the train's FULL run by hand on train/<sha>, a ref it makes at a main commit; its job
+                // takes only push runs and workflow_dispatch runs there (#9170).
+                Assert.Equal(name == "Publish pending release" ? ["main", "train/**"] : ["main"], branches);
             }
             Assert.DoesNotMatch(@"(statuses|checks):\s*write", File.ReadAllText(file!));
         }
