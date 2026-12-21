@@ -68,9 +68,11 @@ public sealed partial class ReplyService
             if (screen.Rows is not { } rows) { return "composer-unverified"; }
             if (Find(t.Agent, rows, rows.Count, reserved, screen.Cursor) is not { } box)
             {
-                // #9061 review: a box found only against the whole plan shows more than was written, so it is someone else's
-                // now. The whole plan only marks that loss; nothing is ever pressed through it.
-                if (reserved.Length < t.Owned.Length && Find(t.Agent, rows, rows.Count, t.Owned, screen.Cursor) is { Empty: false }) { t.Lost = true; return ForeignDraft; }
+                // #9061 review: a Claude box hidden only by a dialog phrase among its words that are not, character for character,
+                // the start of what was written (the whole plan, or the written start and one character more) is someone else's
+                // now. Reading its words that way only marks that loss; nothing is ever pressed through it.
+                if (t.Agent == AgentKind.Claude && ClaudeComposer.Find(rows, rows.Count, reserved, screen.Cursor, anyWords: true) is { Empty: false } seen
+                    && !seen.BeginsExactly(t.Agent, t.Owned, t.Typed)) { t.Lost = true; return ForeignDraft; }
                 return "composer-unverified";
             }
             if (box.Empty) { return !t.Pressed || t.Lost ? EmptiedUnpressed : t.Unchanged() ? null : TranscriptAdvanced; }

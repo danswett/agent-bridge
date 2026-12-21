@@ -132,7 +132,9 @@ public static class ClaudeComposer
     const string QueuedHint = "Press up to edit queued messages";
     internal static readonly string[] Dialog = ["Esc to cancel", "Enter to select", "Enter to confirm"];
 
-    public static Composer? Find(IReadOnlyList<string> rows, int? maxInputRows = null, string? reserved = null, ScreenCell? cursor = null)
+    // `anyWords` reads a dialog phrase inside the box as typed words whatever they are, so a box is found only to be shown
+    // not to hold someone's words; it never proves a box safe to type or press into.
+    public static Composer? Find(IReadOnlyList<string> rows, int? maxInputRows = null, string? reserved = null, ScreenCell? cursor = null, bool anyWords = false)
     {
         var bottom = rows.Count - 1;
         while (bottom >= 0 && !IsRule(rows[bottom])) { bottom--; }
@@ -156,7 +158,7 @@ public static class ClaudeComposer
                 : content.Length == 0 || content == QueuedHint || IsPlaceholder(content) ? box with { Content = "", Empty = true, Caret = at }
                 : box;
         }
-        var proven = reserved is not null && box.Holds(reserved);
+        var proven = anyWords || (reserved is not null && box.Holds(reserved));
         for (var r = top; r < rows.Count; r++)
         {
             if (proven && r > top && r < bottom) { continue; }
