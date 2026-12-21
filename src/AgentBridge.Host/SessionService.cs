@@ -702,7 +702,12 @@ public sealed class SessionService
         if (ClaudeApprovals is { } broker && broker.Listed(request.Question) is { } listed)
         {
             var principal = channel is SecureChannel person ? $"person:{person.PeerId}" : "person:local";
-            var held = HeldAnswer(broker, listed, source.Get(request.Id)?.Question, request, principal, confirmed);
+            var asked = source.Get(request.Id);
+            // G5 as every typed answer takes it: the shared read-only reason, then a fresh look, again just before the verdict.
+            string? readOnlyNow() => ReadOnly?.Invoke() ?? G5?.Active();
+            var key = Guid.TryParse(request.Request, out var k) ? k : Guid.NewGuid();
+            var held = HeldAnswer(broker, listed, asked?.Question, request, principal, confirmed, readOnlyNow,
+                audit is null || asked is null ? null : question => Prepare(key, asked, question));
             if (held.Outcome == AnswerOutcome.Delivered) { TakeBack(takeBack, answer: true); }
             return held;
         }
@@ -721,7 +726,8 @@ public sealed class SessionService
     // approval is (Answers.Check, and #803's confirmation for Approve of an escaped one), then given to the broker, which takes it only
     // from a person through the relay, for the text that person was shown, once. Nothing is typed.
     internal static AnswerResult HeldAnswer(ClaudeApprovalBroker broker, (string Session, string Request, string Digest, HeldApproval Listing) listed,
-        Question? asked, AnswerRequest request, string principal, IEscapedConfirmation? confirmed)
+        Question? asked, AnswerRequest request, string principal, IEscapedConfirmation? confirmed,
+        Func<string?>? readOnly = null, Func<Question, Action<AnswerOutcome>?>? prepare = null)
     {
         if (!string.Equals(listed.Session, request.Id, StringComparison.OrdinalIgnoreCase) || asked is not { Kind: QuestionKind.Approval } question || question.Id != listed.Listing.Id)
         {
@@ -729,15 +735,26 @@ public sealed class SessionService
         }
         if (Answers.Check(question, request) is { } invalid) { return new(AnswerOutcome.Refused, invalid); }
         if (AnswerService.EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return new(AnswerOutcome.Refused, unconfirmed); }
-        var verdict = request.Fields is { } fields && fields.TryGetValue("decision", out var d) && d.ValueKind == JsonValueKind.String && d.GetString() == "approve" ? "allow" : "deny";
-        return broker.Resolve(principal, listed.Session, listed.Request, listed.Digest, verdict, listed.Listing.Id) switch
+        // Read-only or agent-ha-bridge active: refused, and the prompt stays held with no verdict, as a typed answer types nothing.
+        if (readOnly?.Invoke() is { } off) { return new(AnswerOutcome.Refused, off); }
+        Action<AnswerOutcome>? terminal = null;
+        if (prepare is not null && (terminal = prepare(question)) is null) { return new(AnswerOutcome.Refused, "auditUnwritable: the approval audit could not be written; nothing was sent"); }
+        var result = readOnly?.Invoke() is { } nowOff ? new AnswerResult(AnswerOutcome.Refused, nowOff) : Settle();
+        terminal?.Invoke(result.Outcome);
+        return result;
+
+        AnswerResult Settle()
         {
-            ClaudeApprovalBroker.Result.Accepted => new(AnswerOutcome.Delivered),
-            ClaudeApprovalBroker.Result.Principal => new(AnswerOutcome.Refused, "a Claude permission prompt is answered only from a person's phone, browser or Windows app through the relay, or at the machine"),
-            ClaudeApprovalBroker.Result.Shown => new(AnswerOutcome.Stale, AnswerService.Changed),
-            ClaudeApprovalBroker.Result.Truncated => new(AnswerOutcome.Refused, "part of this approval didn't fit in the message from the machine, so it can only be approved at the machine"),
-            _ => new(AnswerOutcome.Stale, "the session is no longer asking that question"),
-        };
+            var verdict = request.Fields is { } fields && fields.TryGetValue("decision", out var d) && d.ValueKind == JsonValueKind.String && d.GetString() == "approve" ? "allow" : "deny";
+            return broker.Resolve(principal, listed.Session, listed.Request, listed.Digest, verdict, listed.Listing.Id) switch
+            {
+                ClaudeApprovalBroker.Result.Accepted => new(AnswerOutcome.Delivered),
+                ClaudeApprovalBroker.Result.Principal => new(AnswerOutcome.Refused, "a Claude permission prompt is answered only from a person's phone, browser or Windows app through the relay, or at the machine"),
+                ClaudeApprovalBroker.Result.Shown => new(AnswerOutcome.Stale, AnswerService.Changed),
+                ClaudeApprovalBroker.Result.Truncated => new(AnswerOutcome.Refused, "part of this approval didn't fit in the message from the machine, so it can only be approved at the machine"),
+                _ => new(AnswerOutcome.Stale, "the session is no longer asking that question"),
+            };
+        }
     }
 
     internal static GateAuditMetadata? AnswerGate(Session session, Question question, Guid operation, string actor)
