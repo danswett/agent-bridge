@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.Runtime.CompilerServices;
 using AgentBridge.Host.Delivery.AgentReplies;
 using AgentBridge.Protocol;
 
@@ -14,8 +13,6 @@ public sealed partial class ReplyService
     // How many stopped handoffs in a row may each be offered again per session before the send stays unconfirmed.
     internal const int MaxWithdrawals = 2;
     const int WithdrawRounds = 16;
-    // Past Codex's paste buffering, two to four seconds (docs/host-replies.md).
-    static readonly TimeSpan CodexPasteSettle = TimeSpan.FromSeconds(5);
     // P1: the box read empty before the host pressed anything, so its words may have been sent (a person's Enter, or the
     // agent taking the prompt): nothing was taken out, so the send is never offered again.
     internal const string EmptiedUnpressed = "emptied-unpressed";
@@ -33,50 +30,60 @@ public sealed partial class ReplyService
     // stopped handoff back out. Both are one fenced send held to the pinned box (#6337 ratchet: no new sites).
     Task<InjectionResult> ResumeKeysAsync(int pid, KeyPlan plan) => injector.InjectAsync(pid, plan);
 
-    // Takes the typed start of `owned` back out of the box with end-of-line then clear-to-start, read back before
-    // every press and after it, under the fence and screen checks the handoff was typed under, until the box reads
-    // empty. Null when it does after a press of its own; EmptiedUnpressed when it was empty before any; ForeignDraft when
-    // the box holds anything that is not, character for character, the start of the `typed` characters of these words the
-    // sends put there (or ever did, once `revoked`); TranscriptAdvanced when the transcript moved past the handoff's boundary
-    // before a press or before an empty box could be credited to one; "composer-unverified" when it cannot be shown either way.
-    // Codex is never pressed: it ignores control characters sent as characters (only real key events edit its box), so its
-    // words are left marked instead.
-    async Task<string?> WithdrawAsync(AgentKind agent, int pid, string owned, int typed, Func<string?> fence, Func<bool> unchanged, bool revoked, bool requireIdle, IReadOnlyList<ScreenRow> was, StrongBox<bool> pressed)
+    // One stopped handoff's take-back, shared by the first try and every resume: Owned is what the handoff planned and
+    // Typed how many of its characters the sends provably put there; Unchanged holds the transcript to where the handoff
+    // began; Pressed survives a failed look after a clear; Lost, once the box showed anything else, means nothing is ever
+    // pressed for it again.
+    internal sealed class Taking(AgentKind agent, int pid, string owned, int typed, Func<string?> fence, Func<bool> unchanged, bool requireIdle, IReadOnlyList<ScreenRow> was)
     {
-        long? emptySince = null;
-        for (var round = 0; round < WithdrawRounds; round++)
+        public AgentKind Agent { get; } = agent;
+        public int Pid { get; } = pid;
+        public string Owned { get; } = owned;
+        public int Typed { get; } = typed;
+        public Func<string?> Fence { get; } = fence;
+        public Func<bool> Unchanged { get; } = unchanged;
+        public bool RequireIdle { get; } = requireIdle;
+        public IReadOnlyList<ScreenRow> Was { get; } = was;
+        public bool Pressed;
+        public bool Lost;
+    }
+
+    // Takes the typed start of `Owned` back out of the box with end-of-line then clear-to-start, read back before
+    // every press and after it (a last look follows the last press), under the fence and screen checks the handoff was
+    // typed under, until the box reads empty. Null when it does after a press of the host's; EmptiedUnpressed when it was
+    // empty before any; ForeignDraft when the box holds anything that is not, character for character, the start of the
+    // `Typed` characters of these words the sends put there (or ever did); TranscriptAdvanced when the transcript moved past
+    // the handoff's boundary before a press or before an empty box could be credited to one; "composer-unverified" when it
+    // cannot be shown either way. Codex is never pressed: it ignores control characters sent as characters (only real key
+    // events edit its box), so its words are left marked instead.
+    async Task<string?> WithdrawAsync(Taking t)
+    {
+        for (var round = 0; round <= WithdrawRounds; round++)
         {
             ConsoleScreen screen;
-            try { screen = await injector.ReadScreenAsync(pid); }
+            try { screen = await injector.ReadScreenAsync(t.Pid); }
             catch (Exception e) { log($"could not read the screen to take back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
-            if (screen.Rows is not { } rows || Find(agent, rows, rows.Count, owned, screen.Cursor) is not { } box) { return "composer-unverified"; }
-            // CCR r4987534367: Codex shows a pasted burst only after buffering it (two to four seconds, docs/host-replies.md), so
-            // an empty box it was never pressed on is believed only once it has stayed empty past that.
-            if (box.Empty && agent == AgentKind.Codex && !pressed.Value)
-            {
-                emptySince ??= options.Time.GetTimestamp();
-                if (options.Time.GetElapsedTime(emptySince.Value) < CodexPasteSettle) { round--; await Task.Delay(options.PollInterval, options.Time); continue; }
-            }
-            else { emptySince = null; }
-            if (box.Empty) { return !pressed.Value ? EmptiedUnpressed : unchanged() ? null : TranscriptAdvanced; }
+            if (screen.Rows is not { } rows || Find(t.Agent, rows, rows.Count, t.Owned, screen.Cursor) is not { } box) { return "composer-unverified"; }
+            if (box.Empty) { return !t.Pressed || t.Lost ? EmptiedUnpressed : t.Unchanged() ? null : TranscriptAdvanced; }
             // #8527: once the box held someone else's words it is never pressed on again, whatever it shows later.
-            if (revoked) { return ForeignDraft; }
+            if (t.Lost) { return ForeignDraft; }
             // #8527 review (r4987542642): a box showing every planned word still claims only what was provably written.
-            if (agent == AgentKind.Claude ? !box.BeginsExactly(agent, owned, typed) : !box.Holds(owned) && !box.Begins(owned)) { return ForeignDraft; }
+            if (t.Agent == AgentKind.Claude ? !box.BeginsExactly(t.Agent, t.Owned, t.Typed) : !box.Holds(t.Owned) && !box.Begins(t.Owned)) { t.Lost = true; return ForeignDraft; }
+            // #8527 review (GsvUR): read before any reason not to press (Codex, a moved fence, the last round), so words
+            // that may have been sent are never parked as unverified and offered again.
+            if (!t.Unchanged()) { return TranscriptAdvanced; }
             // Codex draws no rules round its box, so one that moved may have taken in rows above it: it is left alone.
-            if (agent == AgentKind.Codex && was.Count > 0 && box.Rows[0].Row != was[0].Row) { return "composer-unverified"; }
-            if (agent == AgentKind.Codex || fence() is not null) { return "composer-unverified"; }
-            if (!unchanged()) { return TranscriptAdvanced; }
-            var pinned = box.ForHandoff(agent, rows, requireIdle);
+            if (t.Agent == AgentKind.Codex && t.Was.Count > 0 && box.Rows[0].Row != t.Was[0].Row) { return "composer-unverified"; }
+            if (round == WithdrawRounds || t.Agent == AgentKind.Codex || t.Fence() is not null) { return "composer-unverified"; }
+            var pinned = box.ForHandoff(t.Agent, rows, t.RequireIdle);
             if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor))) { return "composer-unverified"; }
-            // #8624: the press's own fences ask the transcript too, so a record made while its worker attaches stops the keys.
-            string? Keyed() => fence() ?? (unchanged() ? null : TranscriptAdvanced);
-            var plan = new KeyPlan([new KeySend("\u0005\u0015", false, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = Keyed, Final = Keyed };
+            string? Fenced() => t.Fence() ?? (t.Unchanged() ? null : "the transcript moved");
+            var plan = new KeyPlan([new KeySend("\u0005\u0015", false, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = Fenced, Final = Fenced };
             InjectionResult result;
-            try { result = await ResumeKeysAsync(pid, plan); }
+            try { result = await ResumeKeysAsync(t.Pid, plan); }
             catch (Exception e) { log($"the injector failed taking back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
-            if (result.Status != InjectionStatus.Typed) { return unchanged() ? "composer-unverified" : TranscriptAdvanced; }
-            pressed.Value = true;
+            if (result.Status != InjectionStatus.Typed) { return "composer-unverified"; }
+            t.Pressed = true;
             await Task.Delay(options.PollInterval, options.Time);
         }
         return "composer-unverified";
@@ -84,7 +91,7 @@ public sealed partial class ReplyService
 
     // The lane's resume for a stopped handoff: "cleared" once its words are out of the box, so Parked offers the send
     // again under a fresh id; otherwise the reason it stays parked, retried under the delivery gate and typing slot.
-    Func<Task<string?>> AgentWithdraw(Session session, string requestId, int pid, string owned, int typed, bool cleared, bool revoked, Func<string?> fence, Func<bool> unchanged, bool requireIdle, IReadOnlyList<ScreenRow> was, StrongBox<bool> pressed)
+    Func<Task<string?>> AgentWithdraw(Session session, string requestId, Taking taking, bool cleared)
     {
         return async () =>
         {
@@ -99,8 +106,7 @@ public sealed partial class ReplyService
                 try
                 {
                     if (gate.HasUncertainWorker) { return "composer-unverified"; }
-                    var left = await WithdrawAsync(session.Agent, pid, owned, typed, fence, unchanged, revoked, requireIdle, was, pressed);
-                    revoked |= left == ForeignDraft;
+                    var left = await WithdrawAsync(taking);
                     // P1: emptied without a press, its words may have been sent: the lane goes on unconfirmed, nothing offered again.
                     if (left == EmptiedUnpressed)
                     {
