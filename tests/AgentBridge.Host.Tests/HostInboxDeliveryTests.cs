@@ -261,6 +261,25 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(1, System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { }), _ => false, () => connected)).GetProperty("ops").GetInt32());
     }
 
+    // #9051 GepwN: discovery held is re-read per batch: held after the person's yes, every session is kept (nothing is cleared), and a new
+    // clear-ended is refused until it is released.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void Clear_ended_keeps_every_session_once_discovery_is_held_mid_clear()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        foreach (var s in new[] { "a", "b" }) { Assert.Null(Admit(store, s).Refused); }
+        // held arrives after the apply's own re-check of the ended set (4 live reads: preview and apply, 2 sessions), so inside ClearSessions.
+        var (held, calls) = (false, 0);
+        bool Live(string _) { held |= ++calls > 4; return false; }
+        var preview = System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { }), Live, held: () => held));
+        Assert.Equal(2, preview.GetProperty("ops").GetInt32());
+        var apply = System.Text.Json.JsonSerializer.SerializeToElement(new { apply = true, expect = preview.GetProperty("expect").GetString() });
+        Assert.Equal(0, System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(apply, Live, held: () => held)).GetProperty("cleared").GetInt32());
+        Assert.Equal(2, store.HeldSessions().Sum(s => s.Ops));
+        Assert.StartsWith("refused:", Assert.Throws<InvalidOperationException>(() => inbox.ClearEnded(apply, Live, held: () => held)).Message);
+    }
+
     // #7218 verdict follow-up: an agent's headless launch keeps its authenticated agent origin on the first prompt (never a person's), as an
     // agent's later mail does; a person's launch stays a person's.
     [Theory]

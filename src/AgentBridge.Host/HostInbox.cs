@@ -128,8 +128,11 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
 
     // connected: the requests of the keepers connected now. Their sessions are read from this open store (#9051 Gx7Bp): kept() runs under
     // the store's gate in ClearSessions, so reopening the store there (HostInbox.Open) inverts the gate order against an account switch.
-    internal object ClearEnded(JsonElement data, Func<string, bool> live, Func<IReadOnlyCollection<Guid>>? connected = null)
+    // held: discovery is held, so which sessions ended is unknown (#9051 GepwN): refused up front and, re-read per batch, every session is
+    // kept while it is held.
+    internal object ClearEnded(JsonElement data, Func<string, bool> live, Func<IReadOnlyCollection<Guid>>? connected = null, Func<bool>? held = null)
     {
+        if (held?.Invoke() == true) { throw new InvalidOperationException("refused: discovery is held, so which sessions ended is unknown; try again shortly"); }
         if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => p.Name is not ("apply" or "expect"))
             || data.TryGetProperty("apply", out var a) && a.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || data.TryGetProperty("expect", out var e) && e.ValueKind != JsonValueKind.String)
@@ -138,7 +141,7 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
         var store = Open(who) ?? throw new InvalidOperationException("refused: no account is signed in, so there is no inbox store");
         // Gdnac: a suspended launch's session (an update stopped its keeper; a resume loads it again) has no keeper and is not discovered,
         // but its mail waits for the resume, so it has not ended; re-read per check, as ClearSessions re-checks per batch.
-        bool kept(string s) => live(s) || store.LaunchOf(s) is { } r
+        bool kept(string s) => live(s) || held?.Invoke() == true || store.LaunchOf(s) is { } r
             && (store.Launch(r) is { Suspended: true } || connected?.Invoke().Contains(r) == true);
         var ended = store.HeldSessions().Where(s => !kept(s.Session)).Select(s => (s.Session, Ops: store.OpsOf(s.Session))).ToList();
         var ops = ended.Sum(s => s.Ops.Count);
