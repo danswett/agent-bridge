@@ -31,19 +31,24 @@ public sealed class RoleSeatLaunchHook
     public static readonly TimeSpan WatchEvery = TimeSpan.FromSeconds(10);
     readonly End? end;
     readonly Func<string, SessionProcess?>? processOf;
-    readonly Func<SessionProcess, bool>? processEnded;
+    // True ended, false the exact process running, null the probe could not tell (never taken for either).
+    readonly Func<SessionProcess, bool?>? processEnded;
     readonly RoleSeatRecords? records;
     readonly string? device;
+    // The account and relay this host is signed in to now (null when neither is known): a seat is claimed, restored and ended only on
+    // the one it was recorded under.
+    readonly Func<string?>? scope;
+    bool Persisting => records is not null && device is not null && scope is not null;
 
 
     // end, processOf and processEnded together: the seat a session took here is ended (the stop proof a successor waits for,
     // roster-seats-phase1.md Succession) once that exact process has ended, and resent until the relay confirms it. Never
     // inferred from the session leaving discovery or from silence.
     public RoleSeatLaunchHook(ISessionLauncher launcher, Claim claim, Action<string> log, Func<TimeSpan, Task>? delay = null,
-        End? end = null, Func<string, SessionProcess?>? processOf = null, Func<SessionProcess, bool>? processEnded = null,
-        RoleSeatRecords? records = null, string? device = null)
+        End? end = null, Func<string, SessionProcess?>? processOf = null, Func<SessionProcess, bool?>? processEnded = null,
+        RoleSeatRecords? records = null, string? device = null, Func<string?>? scope = null)
     {
-        (this.records, this.device) = (records, device);
+        (this.records, this.device, this.scope) = (records, device, scope);
         this.claim = claim;
         this.log = log;
         this.delay = delay ?? (wait => Task.Delay(wait));
@@ -95,63 +100,88 @@ public sealed class RoleSeatLaunchHook
     // #8601: at startup, each seat this host's launches recorded. Its exact process still running: claimed again under its own
     // activation (the client renews the binding, or retakes it if the lease merely lapsed; Succession) and its exit watched. Ended
     // while the host was down: ended, never claimed. The recorded pid and start time decide, never the session's absence from
-    // discovery. A record of another host device is never acted on.
-    public Task RestoreAsync() => records is null || device is null || processEnded is null ? Task.CompletedTask
-        : Task.WhenAll(records.All().Select(async r =>
+    // discovery. A record of another host device, or of another account or relay than this host is signed in to, is never acted on.
+    // A restore outlasts the relay connecting and the session being published (retried until then, its process checked each time).
+    public Task RestoreAsync(CancellationToken ct = default) => !Persisting || processEnded is null ? Task.CompletedTask
+        : Task.WhenAll(records!.All().Select(async r =>
         {
             try
             {
                 if (r.Device != device) { log($"role seat: role={r.Role} session={Who(r.Session)} recorded by another host device; not restored"); return; }
+                if (r.Scope != scope!()) { log($"role seat: role={r.Role} session={Who(r.Session)} recorded under another account or relay; not restored"); return; }
                 var process = new SessionProcess(r.Pid, r.StartedAt);
-                var exited = processEnded(process);
+                var exited = await ProbeAsync(process, r.Role, Who(r.Session), ct);
                 log($"role seat: role={r.Role} session={Who(r.Session)} restored after restart ({(exited ? "process ended" : "running")})");
-                await (exited ? EndWhenExitedAsync(r.Role, r.Session, r.Activation, Who(r.Session), process)
-                    : ClaimAsync(r.Role, r.Class, r.Session, r.Activation, process));
+                await (exited ? EndWhenExitedAsync(r.Role, r.Session, r.Activation, Who(r.Session), process, r.Scope)
+                    : ClaimAsync(r.Role, r.Class, r.Session, r.Activation, process, ct, restoring: true));
             }
             catch (Exception e) when (e is not OutOfMemoryException) { log($"role seat: role={r.Role} session={Who(r.Session)} not restored ({e.GetType().Name})"); }
         }));
 
-    async Task ClaimAsync(string role, string kind, string session, string activation, SessionProcess? bound)
+    // An inconclusive probe (access denied, say) leaves the seat as it is and is probed again.
+    async Task<bool> ProbeAsync(SessionProcess process, string role, string who, CancellationToken ct)
+    {
+        for (var logged = false; ; logged = true)
+        {
+            if (processEnded!(process) is { } known) { return known; }
+            if (!logged) { log($"role seat: role={role} session={who} process check inconclusive; seat left as is, checking again"); }
+            ct.ThrowIfCancellationRequested();
+            await delay(WatchEvery);
+        }
+    }
+
+    async Task ClaimAsync(string role, string kind, string session, string activation, SessionProcess? bound, CancellationToken ct = default, bool restoring = false)
     {
         var who = Who(session);
+        var at = scope?.Invoke();
         // An unavailable or unknown claim (a lost reply, or a commit the store could not confirm) may have committed: it is retried
         // with the same activation, which the client adopts if it did, and if it stays uncertain the exit is still watched, its end
         // fenced to this activation.
         var uncertain = false;
         async Task<(string? Error, int Epoch)> Attempt()
         {
+            // Signed in to another account or relay since: that relay holds none of this binding, so its answer says nothing of it.
+            if (at != scope?.Invoke()) { return ("moved", 0); }
             try { var c = await claim(role, kind, session, activation, CancellationToken.None); uncertain |= c.Error is "unavailable" or "unknown"; return c; }
             catch (Exception e) when (e is not OutOfMemoryException) { uncertain = true; return ($"unavailable: {e.GetType().Name}", 0); }
         }
         static bool Retried(string? e) => e is "not-allowed" or "unavailable" or "unknown" || e?.StartsWith("unavailable:", StringComparison.Ordinal) == true;
         // Recorded before the first attempt: a claim the relay commits whose reply is lost, with the host stopping mid-retry, is still
-        // restored and its exit watched. Epoch 0 until the claim's own epoch is known.
-        void Record(int at) { if (records is not null && device is not null && bound is { StartedAt: { } started }) { records.Put(new(role, kind, session, activation, device, at, bound.Id, started)); } }
-        Record(0);
+        // restored and its exit watched. Epoch 0 until the claim's own epoch is known. A claim whose exact process cannot be saved is
+        // never sent: a restart could neither renew it nor report its holder's exit.
+        bool Record(int epoch) => records!.Put(new(role, kind, session, activation, device!, epoch, bound!.Id, bound.StartedAt!.Value, at!));
+        if (Persisting && (at is null || bound is not { StartedAt: not null } || !Record(0)))
+        { log($"role seat: role={role} session={who} not claimed (its process could not be recorded); the session runs unseated"); return; }
         var (error, epoch) = await Attempt();
-        for (var attempt = 1; Retried(error) && attempt < Attempts; attempt++)
+        for (var attempt = 1; Retried(error) && (attempt < Attempts || restoring); attempt++)
         {
+            ct.ThrowIfCancellationRequested();
             await delay(RetryEvery);
+            if (restoring && await ProbeAsync(bound!, role, who, ct))
+            { log($"role seat: role={role} session={who} process ended while restoring"); await EndWhenExitedAsync(role, session, activation, who, bound, at); return; }
             (error, epoch) = await Attempt();
         }
         log(error is null ? $"role seat: role={role} session={who} claimed epoch={epoch}"
             : $"role seat: role={role} session={who} not claimed ({error}); the session runs unseated");
+        if (error == "moved") { return; }
         // Refused for good: this binding is not held (or no longer), so nothing is restored or ended for it.
         if (error is not null && !uncertain) { records?.Remove(role, session, activation); return; }
-        if (error is null) { Record(epoch); }
-        await EndWhenExitedAsync(role, session, activation, who, bound);
+        if (error is null && Persisting) { Record(epoch); }
+        await EndWhenExitedAsync(role, session, activation, who, bound, at);
     }
 
-    async Task EndWhenExitedAsync(string role, string session, string activation, string who, SessionProcess? process)
+    async Task EndWhenExitedAsync(string role, string session, string activation, string who, SessionProcess? process, string? at)
     {
         if (end is null || processOf is null || processEnded is null) { return; }
         try
         {
             if (process is not { StartedAt: not null } bound)
             { log($"role seat: role={role} session={who} has no exact process to watch; its end is not reported (a person vacates the seat)"); return; }
-            while (!processEnded(bound)) { await delay(WatchEvery); }
+            while (processEnded(bound) is not true) { await delay(WatchEvery); }
             for (var attempt = 1; ; attempt++)
             {
+                // Another account's relay would answer "stale" for a binding it never held; the record stays for its own account.
+                if (at != scope?.Invoke()) { log($"role seat: role={role} session={who} process ended; signed in to another account or relay, seat end left for its own"); return; }
                 string? error;
                 try { error = await end(role, session, activation, CancellationToken.None); }
                 catch (Exception e) when (e is not OutOfMemoryException) { error = $"unavailable: {e.GetType().Name}"; }

@@ -181,6 +181,10 @@ public sealed class RoleSeatLaunchHookTests
     [InlineData("other-host")]
     [InlineData("other-activation")]
     [InlineData("damaged")]
+    [InlineData("other-account")]
+    [InlineData("inconclusive-exited")]
+    [InlineData("slow-publish")]
+    [InlineData("moved-before-end")]
     public async Task A_restarted_host_restores_the_seats_its_launches_claimed(string mode)
     {
         var folder = Directory.CreateTempSubdirectory().FullName;
@@ -191,14 +195,15 @@ public sealed class RoleSeatLaunchHookTests
             var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
             var exited = false;
             if (mode == "lost-reply") { seats.Answer = () => ("unavailable", 0); }
+            var signedIn = "acct-a https://relay-a/";
             RoleSeatLaunchHook.End end = (_, _, activation, _) => { lock (ended) { ended.Add(activation); } return Task.FromResult<string?>(null); };
             var before = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, _ => { }, _ => new TaskCompletionSource().Task,
-                end: end, processOf: _ => bound, processEnded: _ => exited, records: new RoleSeatRecords(folder, _ => { }), device: "dev-a");
+                end: end, processOf: _ => bound, processEnded: _ => exited, records: new RoleSeatRecords(folder, _ => { }), device: "dev-a", scope: () => signedIn);
             await before.Wrap((_, _, start) => start())(
                 new LaunchRequest { Request = Guid.NewGuid().ToString("D"), FleetName = "w", SeatRole = "engineering", SeatClass = "engineering" }, "agent:x",
                 () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
             var activation = Assert.Single(seats.Claims).Activation;
-            Assert.Equal(new RoleSeatRecord("engineering", "engineering", Session, activation, "dev-a", mode == "lost-reply" ? 0 : 1, 4242, bound.StartedAt!.Value),
+            Assert.Equal(new RoleSeatRecord("engineering", "engineering", Session, activation, "dev-a", mode == "lost-reply" ? 0 : 1, 4242, bound.StartedAt!.Value, "acct-a https://relay-a/"),
                 Assert.Single(new RoleSeatRecords(folder, _ => { }).All()));
             var file = Path.Combine(folder, RoleSeatRecords.FileName);
             if (mode == "damaged") { File.WriteAllText(file, "[{\"role\":"); }
@@ -212,30 +217,90 @@ public sealed class RoleSeatLaunchHookTests
 
             // The host restarts: a new hook over the same folder; the old one's watch is gone with its process.
             exited = mode == "exited";
-            seats.Answer = mode == "other-activation" ? () => ("held", 0) : () => (null, 2);
-            var log = new List<string>();
-            var after = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, l => { lock (log) { log.Add(l); } }, _ => { exited = true; return Task.CompletedTask; },
-                // A different start time is another process: the one recorded has ended, as ProcessEnded answers.
-                end: end, processOf: _ => null, processEnded: p => p == bound ? exited : true,
-                records: new RoleSeatRecords(folder, l => { lock (log) { log.Add(l); } }), device: mode == "other-host" ? "dev-b" : "dev-a");
+            if (mode == "other-account") { signedIn = "acct-b https://relay-a/"; }
+            var answered = 0;
+            // slow-publish: the relay refuses "not-allowed" well past a launch's retry window before the session is published.
+            seats.Answer = mode == "other-activation" ? () => ("held", 0) : mode == "slow-publish" ? () => ++answered <= 15 ? ("not-allowed", 0) : (null, 2) : () => (null, 2);
+            var (log, probes) = (new List<string>(), 0);
+            var after = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, l => { lock (log) { log.Add(l); } }, _ =>
+                {
+                    if (mode == "moved-before-end") { signedIn = "acct-b https://relay-a/"; }
+                    if (mode != "slow-publish" || seats.Claims.Count > 16) { exited = true; }
+                    return Task.CompletedTask;
+                },
+                // A different start time is another process: the one recorded has ended, as ProcessEnded answers. An inconclusive
+                // probe (access denied) is neither.
+                end: end, processOf: _ => null, processEnded: p => mode == "inconclusive-exited" && probes++ < 2 ? null : p == bound ? exited : true,
+                records: new RoleSeatRecords(folder, l => { lock (log) { log.Add(l); } }), device: mode == "other-host" ? "dev-b" : "dev-a", scope: () => signedIn);
             await after.RestoreAsync().WaitAsync(TimeSpan.FromSeconds(10));
 
-            Assert.Equal(mode is "running" or "other-activation" or "lost-reply" ? 2 : 1, seats.Claims.Count);
+            Assert.Equal(mode switch { "running" or "other-activation" or "lost-reply" or "moved-before-end" => 2, "slow-publish" => 17, _ => 1 }, seats.Claims.Count);
             Assert.All(seats.Claims, c => Assert.Equal(activation, c.Activation));
-            Assert.Equal(mode is "running" or "exited" or "lost-reply" ? [activation] : [], ended);
-            if (mode is "other-host" or "damaged" or "no-start-time") { Assert.Equal(kept, File.ReadAllText(file)); }
+            Assert.Equal(mode is "running" or "exited" or "lost-reply" or "inconclusive-exited" or "slow-publish" ? [activation] : [], ended);
+            if (mode is "other-host" or "damaged" or "no-start-time" or "other-account") { Assert.Equal(kept, File.ReadAllText(file)); }
+            else if (mode == "moved-before-end") { Assert.Single(new RoleSeatRecords(folder, _ => { }).All()); }
             else { Assert.Empty(new RoleSeatRecords(folder, _ => { }).All()); }
             lock (log)
             {
                 Assert.Contains(log, l => l.Contains(mode switch
                 {
-                    "running" or "lost-reply" => "seat ended (confirmed)", "exited" => "seat ended (confirmed)", "other-host" => "another host",
-                    "other-activation" => "not claimed (held)", _ => "kept as found",
+                    "running" or "lost-reply" or "exited" or "slow-publish" => "seat ended (confirmed)", "other-host" => "another host",
+                    "other-activation" => "not claimed (held)", "other-account" => "another account or relay", "inconclusive-exited" => "process check inconclusive",
+                    "moved-before-end" => "seat end left for its own", _ => "kept as found",
                 }, StringComparison.Ordinal));
             }
         }
         finally { Directory.Delete(folder, recursive: true); }
     }
+    // A claim whose exact process cannot be saved first (no process, or a full record file, never evicted for it) is never sent:
+    // a restart could neither renew it nor report its holder's exit.
+    [Theory]
+    [InlineData("full")]
+    [InlineData("no-process")]
+    public async Task A_launch_whose_process_cannot_be_recorded_is_not_seated(string mode)
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var stamp = DateTimeOffset.UnixEpoch.AddDays(1);
+            var records = new RoleSeatRecords(folder, _ => { });
+            for (var i = 0; mode == "full" && i < 64; i++) { Assert.True(records.Put(new("r" + i, "lead", "s" + i, Guid.NewGuid().ToString("D"), "dev-a", 1, 100 + i, stamp, "acct-a relay"))); }
+            var (seats, log) = (new Seats(), new List<string>());
+            var hook = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, l => { lock (log) { log.Add(l); } }, _ => Task.CompletedTask,
+                end: (_, _, _, _) => Task.FromResult<string?>(null), processOf: _ => mode == "no-process" ? null : new SessionProcess(4242, stamp),
+                processEnded: _ => true, records: records, device: "dev-a", scope: () => "acct-a relay");
+            await hook.Wrap((_, _, start) => start())(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), FleetName = "w", SeatRole = "sre", SeatClass = "lead" }, "agent:x",
+                () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
+            Assert.Empty(seats.Claims);
+            Assert.Equal(mode == "full" ? 64 : 0, records.All().Count);
+            Assert.DoesNotContain(records.All(), r => r.Session == Session);
+            lock (log) { Assert.Contains(log, l => l.Contains("its process could not be recorded", StringComparison.Ordinal)); }
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    // A sign-in to another account or relay mid-claim: that relay holds none of this binding, so the claim stops and its record stays.
+    [Fact]
+    public async Task A_claim_stops_retrying_once_the_host_signs_in_elsewhere()
+    {
+        var folder = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var (seats, log, signedIn) = (new Seats(), new List<string>(), "acct-a relay");
+            seats.Answer = () => ("unavailable", 0);
+            var records = new RoleSeatRecords(folder, _ => { });
+            var hook = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, l => { lock (log) { log.Add(l); } }, _ => { signedIn = "acct-b relay"; return Task.CompletedTask; },
+                end: (_, _, _, _) => Task.FromResult<string?>(null), processOf: _ => new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1)),
+                processEnded: _ => true, records: records, device: "dev-a", scope: () => signedIn);
+            await hook.Wrap((_, _, start) => start())(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), FleetName = "w", SeatRole = "sre", SeatClass = "lead" }, "agent:x",
+                () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
+            Assert.Single(seats.Claims);
+            Assert.Equal("acct-a relay", Assert.Single(records.All()).Scope);
+            lock (log) { Assert.Contains(log, l => l.Contains("not claimed (moved)", StringComparison.Ordinal)); }
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     // The wire: seatRole is a role name and needs its catalog kind (displayRole); absent, the input binds exactly as before.
     [Theory]
     [InlineData(null, null, true)]

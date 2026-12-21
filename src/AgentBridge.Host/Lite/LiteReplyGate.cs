@@ -264,7 +264,10 @@ public static class LiteComposition
         };
     }
 
-    internal static bool ProcessEnded(SessionProcess bound)
+    internal static bool ProcessEnded(SessionProcess bound) => ProcessGone(bound) ?? false;
+
+    // Null when the probe cannot tell (access denied, say): neither the exact process running nor a proven exit.
+    internal static bool? ProcessGone(SessionProcess bound)
     {
         try
         {
@@ -272,7 +275,7 @@ public static class LiteComposition
             return process.HasExited || new DateTimeOffset(process.StartTime.ToUniversalTime()) != bound.StartedAt;
         }
         catch (ArgumentException) { return true; }
-        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return false; }
+        catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) { return null; }
     }
 
     internal static SessionProcess? LiveProcess(ISessionSource source, string id)
