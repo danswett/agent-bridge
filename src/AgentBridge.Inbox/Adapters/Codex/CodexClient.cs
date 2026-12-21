@@ -9,8 +9,9 @@ namespace AgentBridge.Inbox.Adapters.Codex;
 public sealed class CodexException(int code, string message) : Exception(message) { public int Code => code; }
 
 // `codex app-server` over stdio: one JSON-RPC 2.0 message per line with the "jsonrpc" member omitted on the wire
-// (codex-rs/app-server/README.md). The keeper owns the runtime's stdio and supplies the line seam. Server-initiated requests
-// (approvals) stay unanswered here: questions are slice X3.
+// (codex-rs/app-server/README.md). The keeper owns the runtime's stdio and supplies the line seam. A request the server makes of
+// the client (a method with an id: item/tool/requestUserInput, the approvals) goes to Requested with its id as written, and is
+// answered with RespondAsync.
 public sealed class CodexClient(IAcpLines lines)
 {
     readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> pending = new();
@@ -18,6 +19,7 @@ public sealed class CodexClient(IAcpLines lines)
     long nextId = -1;
     volatile bool closed;
     public event Action<string, JsonElement>? Notified;
+    public event Action<JsonElement, string, JsonElement>? Requested;
     public event Action? Closed;
     public Task RunAsync() => Task.Run(async () =>
     {
@@ -27,7 +29,11 @@ public sealed class CodexClient(IAcpLines lines)
             {
                 using var doc = JsonDocument.Parse(line);
                 var (m, hasId) = (doc.RootElement, doc.RootElement.TryGetProperty("id", out var id));
-                if (m.TryGetProperty("method", out var method)) { if (!hasId) { Notified?.Invoke(method.GetString()!, m.TryGetProperty("params", out var p) ? p.Clone() : default); } }
+                if (m.TryGetProperty("method", out var method))
+                {
+                    var p = m.TryGetProperty("params", out var given) ? given.Clone() : default;
+                    if (hasId) { Requested?.Invoke(id.Clone(), method.GetString()!, p); } else { Notified?.Invoke(method.GetString()!, p); }
+                }
                 else if (hasId && id.ValueKind == JsonValueKind.Number && pending.TryRemove(id.GetInt64(), out var call))
                 {
                     try { _ = m.TryGetProperty("error", out var e) ? call.TrySetException(new CodexException(e.GetProperty("code").GetInt32(), e.GetProperty("message").GetString() ?? ""))
@@ -52,6 +58,8 @@ public sealed class CodexClient(IAcpLines lines)
         finally { pending.TryRemove(id, out _); }
     }
     public Task NotifyAsync(string method, CancellationToken ct) => WriteAsync($"{{\"method\":\"{method}\"}}", ct);
+    // Answers a request the server made, by its id exactly as the server wrote it. `result` is one JSON object, unindented.
+    public Task RespondAsync(JsonElement id, string result, CancellationToken ct) => WriteAsync("{\"id\":" + id.GetRawText() + ",\"result\":" + result + "}", ct);
     async Task WriteAsync(string line, CancellationToken ct)
     {
         // Method names are fixed ASCII literals and the source-generated params JSON is unindented, so the line has no embedded newline.

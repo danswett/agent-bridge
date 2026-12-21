@@ -262,11 +262,19 @@ public sealed class PublishPendingCommandTests
     }
 
     const string Head = "0123456789abcdef0123456789abcdef01234567";
+    const string Older = "1111111111111111111111111111111111111111";
+    static string Commit(string sha, string parent, double hours = 1, string subject = "Change (#1)") =>
+        JsonSerializer.Serialize(new { sha, parents = new[] { parent }, date = Now.AddHours(-hours).ToUniversalTime().ToString("o"), subject });
+    static string Ring(string sha, string conclusion = "success", string status = "completed") =>
+        JsonSerializer.Serialize(new { head_sha = sha, status, conclusion });
+    static string Full(string sha, string conclusion = "success") =>
+        JsonSerializer.Serialize(new { display_title = "Full " + sha, status = "completed", conclusion });
     sealed class Train
     {
-        public string Releases = Release("v0.1.19", minutes: 5 * 60), Dispatches = "", Main = Head, R0 = """{"status":"completed","conclusion":"success"}""",
-            Full = $$"""{"display_title":"Full {{Head}}","status":"completed","conclusion":"success"}""", Daily = """{"conclusion":"success"}""", Tagged = Sha,
-            Plan = """{"name":"plan","conclusion":"success"}""", DailyJobs = "";
+        // Main's line: Head, then Sha (the latest release, v0.1.19).
+        public string Releases = Release("v0.1.19", minutes: 5 * 60), Dispatches = "", Main = Head, R0 = Ring(Head), Full = PublishPendingCommandTests.Full(Head),
+            Daily = """{"conclusion":"success"}""", Tagged = Sha, Plan = """{"name":"plan","conclusion":"success"}""", DailyJobs = "", Compare = "ahead",
+            Commits = Commit(Head, Sha) + "\n" + Commit(Sha, Older, 6);
         public List<string[]> Calls = [];
         public string Check(string train = "true")
         {
@@ -283,7 +291,9 @@ public sealed class PublishPendingCommandTests
                 path.StartsWith("repos/o/r/actions/runs/7/jobs?", StringComparison.Ordinal) ? Plan :
                 path.StartsWith("repos/o/r/actions/runs/9/jobs?", StringComparison.Ordinal) ? DailyJobs :
                 path == "repos/o/r/commits/main" ? Main :
-                path.Contains("head_sha=", StringComparison.Ordinal) ? R0 :
+                path.StartsWith("repos/o/r/commits?sha=", StringComparison.Ordinal) ? Commits :
+                path.StartsWith("repos/o/r/compare/", StringComparison.Ordinal) ? Compare :
+                path.Contains("event=push", StringComparison.Ordinal) ? R0 :
                 path.Contains("/full.yml/", StringComparison.Ordinal) ? Full :
                 path.Contains("event=schedule", StringComparison.Ordinal) ? Daily :
                 path == "repos/o/r/commits/v0.1.19" ? Tagged : "");
@@ -296,14 +306,48 @@ public sealed class PublishPendingCommandTests
     public void Train_dispatches_main_head_once_the_newest_release_is_four_hours_old_and_its_rings_passed()
     {
         var f = new Train { Dispatches = Dispatch("Release dev " + Sha, conclusion: "success") };
-        Assert.Equal($"dispatched the release train for main's head {Head} (R0 and R1 green; newest release v0.1.19)", f.Check());
-        Assert.Equal(["api", "-X", "POST", "repos/o/r/actions/workflows/ci.yml/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", "inputs[use_ab_ci]=true"], f.Calls[^1]);
+        Assert.Equal($"dispatched the release train for {Head}, 0 commits behind main's head {Head} (R0 and R1 green; newest release v0.1.19)", f.Check());
+        Assert.Equal(["api", "-X", "POST", "repos/o/r/actions/workflows/ci.yml/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", "inputs[use_ab_ci]=true",
+            "-f", $"inputs[commit]={Head}"], f.Calls[^1]);
         Assert.Single(f.Calls, c => c.Contains("POST"));
-        Assert.Contains(f.Calls, c => c[1] == $"repos/o/r/actions/workflows/ci.yml/runs?head_sha={Head}&branch=main&event=push&per_page=1");
+        Assert.Contains(f.Calls, c => c[1] == $"repos/o/r/commits?sha={Head}&per_page=100");
+        Assert.Contains(f.Calls, c => c[1] == "repos/o/r/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100");
+        Assert.Contains(f.Calls, c => c[1] == $"repos/o/r/compare/{Sha}...{Head}");
         // Every page of the last 24 hours' dispatches.
         Assert.Contains(f.Calls, c => c[1] == "repos/o/r/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&created=%3E%3D2026-11-30T20:00:00Z&per_page=100" && c[2] == "--paginate");
         // No release yet: the first train leaves too.
         Assert.StartsWith("dispatched the release train", new Train { Releases = "" }.Check());
+    }
+
+    // Fable plan 6.1: main's head was green 12% of the time, so the train takes the newest green commit behind it (Eng R3's Dec 17 conditions).
+    [Fact]
+    public void Train_dispatches_the_newest_green_commit_behind_a_red_head_and_no_further_than_a_revert_the_release_or_8_hours()
+    {
+        const string Middle = "2222222222222222222222222222222222222222";
+        string Line(string middleSubject = "Change (#2)", double middleHours = 2) =>
+            Commit(Head, Middle) + "\n" + Commit(Middle, Older, middleHours, middleSubject) + "\n" + Commit(Older, Sha, 3) + "\n" + Commit(Sha, "", 9);
+        var rings = Ring(Head, "failure") + "\n" + Ring(Middle, "in_progress", "in_progress") + "\n" + Ring(Older) + "\n" + Ring(Older, "failure");
+        var full = Full(Head) + "\n" + Full(Middle) + "\n" + Full(Older);
+        var f = new Train { Commits = Line(), R0 = rings, Full = full };
+        Assert.Equal($"dispatched the release train for {Older}, 2 commits behind main's head {Head} (R0 and R1 green; newest release v0.1.19)", f.Check());
+        Assert.Equal($"inputs[commit]={Older}", f.Calls[^1][^1]);
+        Assert.Contains(f.Calls, c => c[1] == $"repos/o/r/compare/{Sha}...{Older}");
+        // A revert stops the walk: an older commit may carry what it reverted.
+        new Train { Commits = Line("Revert \"Change (#1)\""), R0 = rings, Full = full }
+            .Waits($"no commit on main's line from its head {Head} (R0 failure, R1 success) back to the revert {Middle} (1 commits) has R0 and R1 green; the train waits");
+        // A green revert itself may go.
+        Assert.StartsWith($"dispatched the release train for {Middle}",
+            new Train { Commits = Line("Revert \"Change (#1)\""), R0 = Ring(Middle) + "\n" + rings, Full = full }.Check());
+        // Nothing more than 8 hours behind the head.
+        new Train { Commits = Line(middleHours: 9.5), R0 = rings, Full = full }
+            .Waits($"no commit on main's line from its head {Head} (R0 failure, R1 success) back 8 hours (1 commits) has R0 and R1 green; the train waits");
+        // Nothing at or before the latest release.
+        new Train { Commits = Line(), R0 = Ring(Head, "failure") + "\n" + Ring(Sha), Full = full + "\n" + Full(Sha) }
+            .Waits($"no commit on main's line from its head {Head} (R0 failure, R1 success) back to v0.1.19 (3 commits) has R0 and R1 green; the train waits");
+        // One train per commit, whichever is head.
+        new Train { Commits = Line(), R0 = rings, Full = full, Dispatches = Dispatch("Release train " + Older) }
+            .Waits($"the train ran for {Older} already (run 7, failure); it waits for a newer green commit");
+        new Train { Compare = "diverged" }.Waits($"{Head} doesn't follow v0.1.19's commit (diverged)");
     }
     // The permanent win-arm64 waiver (#2454): Dec 15, one app-installer (win-arm64) failure in the daily ring held the train 20 hours.
     [Fact]
@@ -328,17 +372,18 @@ public sealed class PublishPendingCommandTests
     {
         new Train { Releases = Release("v0.1.19", minutes: 3 * 60) }.Waits("the train waits: v0.1.19 was published 3.0 hours ago; the next may leave from 2026-12-01 21:00Z");
         new Train { Dispatches = Dispatch("Release critical " + Sha, "in_progress") }.Waits($"release run 7 (Release critical {Sha}) is still going");
-        new Train { Dispatches = Dispatch("Release train " + Head) }.Waits($"the train ran for {Head} already (run 7, failure); it waits for main's next head");
+        new Train { Dispatches = Dispatch("Release train " + Head) }.Waits($"the train ran for {Head} already (run 7, failure); it waits for a newer green commit");
         new Train { Dispatches = Dispatch("Release train " + Head, hours: 0.5), Plan = "" }.Waits($"the train ran for {Head} less than an hour ago (run 7, failure)");
         // The guard refused that head's train (main had moved on when it was dispatched): it may go again.
         var refused = new Train { Dispatches = Dispatch("Release train " + Head), Plan = """{"name":"plan","conclusion":"failure"}""" };
         Assert.StartsWith("dispatched the release train", refused.Check());
-        new Train { R0 = """{"status":"in_progress","conclusion":null}""" }.Waits($"main's head {Head}: R0 is in_progress; the train waits for a head R0 and R1 passed");
-        new Train { R0 = "" }.Waits($"main's head {Head}: R0 is none; the train waits for a head R0 and R1 passed");
-        new Train { Full = $$"""{"display_title":"Full {{Head}}","status":"completed","conclusion":"cancelled"}""" + "\n" + $$"""{"display_title":"Full {{Head}}","status":"completed","conclusion":"failure"}""" }
-            .Waits($"main's head {Head}: R1 (Full {Head}) is failure; the train waits for a head R0 and R1 passed");
-        new Train { Full = $$"""{"display_title":"Full {{Sha}}","status":"completed","conclusion":"success"}""" }
-            .Waits($"main's head {Head}: R1 (Full {Head}) is none; the train waits for a head R0 and R1 passed");
+        const string Waits = "back to v0.1.19 (1 commits) has R0 and R1 green; the train waits";
+        new Train { R0 = Ring(Head, null!, "in_progress") }.Waits($"no commit on main's line from its head {Head} (R0 in_progress, R1 success) {Waits}");
+        new Train { R0 = "" }.Waits($"no commit on main's line from its head {Head} (R0 none, R1 success) {Waits}");
+        // The newest R0 per commit counts; skipped and cancelled R1 runs don't.
+        new Train { R0 = Ring(Head, "failure") + "\n" + Ring(Head) }.Waits($"no commit on main's line from its head {Head} (R0 failure, R1 success) {Waits}");
+        new Train { Full = Full(Head, "cancelled") + "\n" + Full(Head, "failure") }.Waits($"no commit on main's line from its head {Head} (R0 success, R1 failure) {Waits}");
+        new Train { Full = Full(Sha) }.Waits($"no commit on main's line from its head {Head} (R0 success, R1 none) {Waits}");
         new Train { Daily = """{"conclusion":"timed_out"}""" }.Waits("the latest daily whole ring is timed_out; the train waits for it to pass");
         // A daily red on another leg, or red with no failed job to show for it, still holds the train.
         new Train { Daily = """{"id":9,"conclusion":"failure"}""", DailyJobs = """{"name":"app-installer (win-arm64)","conclusion":"failure"}""" + "\n" + """{"name":"product (ubuntu-latest, 2/4)","conclusion":"failure"}""" }

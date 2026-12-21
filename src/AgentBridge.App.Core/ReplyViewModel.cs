@@ -82,6 +82,8 @@ public sealed class ReplyViewModel : Observable
     readonly string? machineName;
     int preparing;
     (string Request, string Text, string Body, List<ReplyAttachment> Files)? sent;
+    // The last reply the host queued, to ask again after (Update).
+    (string Request, string Body)? queued;
     // The hidden reply.md of the last long reply not yet accepted: a later send lets it go.
     ReplyAttachment? longFile;
     string? handled;
@@ -184,6 +186,7 @@ public sealed class ReplyViewModel : Observable
         try { Text = old.text; }
         finally { settingText = false; }
         sent = old.sent;
+        queued = old.queued;
         longFile = old.longFile;
         replaced = old.Busy ? [old] : [];
         old.successor = this;
@@ -300,12 +303,19 @@ public sealed class ReplyViewModel : Observable
     // blobMax: the largest file the machine takes through the relay's blob store now, 0 for none.
     public void Update(Session next, bool takesFiles, bool takesLarge = false, long blobMax = 0)
     {
+        var moved = next.Status != session.Status;
         session = next;
         attach = takesFiles;
         Turns.Seen(next.Status);
         large = takesFiles && takesLarge;
         this.blobMax = takesFiles ? blobMax : 0;
         Refresh();
+        // A queued reply types at the session's next safe point and the host says nothing of it:
+        // each change of the session's status asks again what became of it (Deliveries.RecheckAsync).
+        if (moved && queued is { } q && deliveries.Get(Key) is { State: DeliveryState.Done, Outcome: "queued" } e && e.Request == q.Request)
+        {
+            _ = deliveries.RecheckAsync(Key, Ops.SessionReply, r => Request(r, q.Body, []));
+        }
     }
 
     // A file too big to read at all (the app does not load gigabytes to find out): refused as
@@ -559,6 +569,24 @@ public sealed class ReplyViewModel : Observable
         ? throw new Local.HostErrorException("the machine's answer about the attachment was empty")
         : Received.Read<AttachmentState>(e);
 
+    // The images of a delivered reply, each with the reference the agent's prompt names it by, so
+    // this device can show them in the conversation when the file is on another machine.
+    public static event Action<IReadOnlyList<(string Ref, ReplyAttachment File)>>? ImagesSent;
+
+    // Bindings from the reply's result (v1-sessions.md: attachments [{ id, ref }]); absent for Codex.
+    public static IReadOnlyList<(string Ref, ReplyAttachment File)> SentImages(JsonElement result, IReadOnlyList<ReplyAttachment> files)
+    {
+        var found = new List<(string, ReplyAttachment)>();
+        if (result.ValueKind != JsonValueKind.Object || !result.TryGetProperty("attachments", out var list) || list.ValueKind != JsonValueKind.Array) { return found; }
+        foreach (var b in list.EnumerateArray())
+        {
+            if (b.ValueKind != JsonValueKind.Object || !b.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String
+                || !b.TryGetProperty("ref", out var r) || r.ValueKind != JsonValueKind.String || r.GetString() is not { Length: > 1 } at || at[0] != '@') { continue; }
+            if (files.FirstOrDefault(f => f.IsImage && f.Id == id.GetString()) is { } file) { found.Add((at[1..], file)); }
+        }
+        return found;
+    }
+
     public void Refresh()
     {
         var e = deliveries.Get(Key);
@@ -573,7 +601,9 @@ public sealed class ReplyViewModel : Observable
                 finally { settingText = false; }
                 foreach (var f in s.Files) { Attachments.Remove(f); }
                 if (longFile is { } l && s.Files.Contains(l)) { longFile = null; }
-                if (e.Outcome == "delivered") { ShowCheck(); }
+                if (e.Outcome == "delivered") { ShowCheck(); ImagesSent?.Invoke(SentImages(e.Result, s.Files)); }
+                // Kept to ask again with: a queued reply is text only, and the same words with the same request.
+                else if (s.Files.Count == 0) { queued = (e.Request, s.Body); }
             }
             else if (e.Outcome == "unconfirmed")
             {

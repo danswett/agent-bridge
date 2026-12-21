@@ -150,6 +150,14 @@ descendants. The existing guarded `session.stop` still targets the agent process
 The session-long bootstrap runs from a content-addressed runtime copy under the user's
 local `AgentBridge/session-console` cache, outside the installed package. The app updater
 neither holds nor ends this copy; existing package-process guards are not bypassed.
+Uncapped consoles and headless keepers (`agent-bridge-host keeper`) start from the same copy, so their
+running image does not hold the installation; each keeps its version until its next start. An update
+still waits for every headless keeper to be between turns, then suspends them and the new host resumes
+their sessions ([inbox-contract.md](protocol/inbox-contract.md) §7.6): a busy keeper delays it, never
+interrupted. A copy already in the cache is used only when every file is present at its source's length;
+a damaged one is moved aside and copied again. When the copy cannot be prepared, a capped launch refuses,
+while an uncapped console or a keeper starts from the installation and logs one line, and then blocks app
+updates while it runs.
 Runtime copies contain no launch prompts or credentials. On Windows, preparing a new copy prunes idle versions;
 loaded images and startup leases protect live versions, and abandoned staging ages out after an hour.
 The job and its accounting live only in that machine's bootstrap: a host restart leaves
@@ -457,7 +465,7 @@ differences, each deliberate:
 | Followed | One launch at a time; a newer press stops following the last | Each launch is followed on its own; starting (worktree, process) is one at a time |
 | Codex binding | The first Codex registration written after the launch | A new Codex session whose process is the one started or runs under it (a process-tree walk, start times checked so a recycled id does not count). Timing alone only when the process cannot be traced and no other Codex launch could claim the session; a session is bound to one launch at most |
 | Resuming twice | Prevented by following one launch at a time | A session a launch started an agent on is not resumable while that agent runs, checked again under the start lock, so two presses from two devices start one agent |
-| Agency as a batch file | Run through PowerShell | `agency.cmd` is asked for its profiles and sessions through `cmd.exe` with the same quoting as a launch |
+| Agency as a batch file | Run through PowerShell | `agency.cmd` is asked for its profiles through `cmd.exe` with the same quoting as a launch |
 | The answer | Intermediate notes, then `started`, `failed` or `unconfirmed` | One result, after up to 60 s: `started` with the session id, else `unconfirmed` (still followed for 10 minutes, to release its worktree lock once it registers), `failed`, `busy` or `refused` |
 | Models | Discovered by starting each agent headless (Copilot's JSON-RPC, Claude's SDK, Codex's app-server) | Not discovered: the configured list, else built-in plus live-session models; the configured default is also offered. The [account-scoped discovery design](design/launch-model-discovery.md) specifies event-driven asks, labeled fallback and missing capture evidence; it does not enable probes. An effort a model does not take is not moved to one it does |
 | `auto` | The installed agent used most recently, then signed in | The first installed, in order (Agency, Copilot, Claude, Codex) |
