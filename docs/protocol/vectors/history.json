@@ -1769,6 +1769,7 @@
               "at": "2026-10-28T04:22:43.182Z"
             },
             "replyCount": 1,
+            "lastReply": "cmVwbHk",
             "lastReplyTurn": "Zp1Lr0aH2cQ8sV3n"
           }
         },
@@ -1795,7 +1796,8 @@
               }
             ],
             "before": "h1.AQAAAAAAABI0AAIUeA",
-            "replyCount": 7
+            "replyCount": 7,
+            "lastReply": "cmVwbHk"
           }
         },
         {
@@ -1817,6 +1819,20 @@
             "before": "h1.AQAAAAAAABI0AAIUeA",
             "replyCount": 3,
             "lastReplyTurn": 4
+          },
+          "reads": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": 3
+          }
+        },
+        {
+          "name": "a-last-reply-that-is-not-text",
+          "json": {
+            "turns": [],
+            "before": "h1.AQAAAAAAABI0AAIUeA",
+            "replyCount": 3,
+            "lastReply": 5
           },
           "reads": {
             "turns": [],
