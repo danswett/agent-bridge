@@ -52,6 +52,16 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             && (open || inbound is not null && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(query.Workspace))));
     }
 
+    // #7834: "the fleet changed under this placement" was judged by the snapshot object, and the relay client publishes a new
+    // one for every presence message. A phone closing its socket 15 s after its app was hidden therefore refused a launch as
+    // target-offline with every host online, and the repeat answered duplicate-id. What a placement depends on is which
+    // hosts are present, so that is what is compared; a lost roster, or a host arriving or leaving, still refuses.
+    internal static bool SameHosts(PresenceSnapshot chosenFrom, PresenceSnapshot? now)
+    {
+        static HashSet<string> Hosts(PresenceSnapshot s) => s.Presence.Where(p => p.Kind == "host").Select(p => p.Id).ToHashSet(StringComparer.Ordinal);
+        return now is not null && (ReferenceEquals(chosenFrom, now) || Hosts(chosenFrom).SetEquals(Hosts(now)));
+    }
+
     internal static void Restore(LaunchRequestStore? requests)
     {
         foreach (var row in requests?.All().Where(r => !r.Finished) ?? []) { requests!.Fail(row.Id, "unconfirmed"); }
@@ -75,7 +85,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 }
             });
             localWorker = worker;
-            _ = worker.ContinueWith(failed => log?.Invoke($"fleet placement discovery failed: {failed.Exception!.GetBaseException().GetType().Name}"),
+            _ = worker.ContinueWith(failed => AgentPipeLaunch.Write(log, $"fleet placement discovery failed: {failed.Exception!.GetBaseException().GetType().Name}"),
                 CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             // A cancelled waiter must not release the slot while synchronous discovery is still blocked.
             return worker.WaitAsync(token);
@@ -123,11 +133,12 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             if (reserved)
             {
                 try { requests!.Refuse(key, reason); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { reason = "audit-unavailable"; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log?.Invoke($"fleet placement {input.Request.ToString("N")[..8]}: refused {reason}; its fence was not settled ({e.GetType().Name})"); }
             }
+            // Owner (Dec 14): nothing is sent either way, so an unwritten record or refusal row is logged and the refusal keeps its own reason.
             try { LocalApi.AuditRefusal(credentials.PrincipalOf(caller), caller.Chain, LaunchProtocol.Launch,
                 JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-            catch (InvalidOperationException) { reason = "audit-unavailable"; }
+            catch (InvalidOperationException) { log?.Invoke($"fleet placement {input.Request.ToString("N")[..8]}: refused {reason}; its refusal audit row was not written"); }
             return FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, reason)
                 with { Target = target, PlacementReason = placement };
         }
@@ -165,7 +176,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 catch (InvalidOperationException e) when (e.Message.StartsWith("refused: local fleet registry unavailable: ", StringComparison.Ordinal)
                     || e.Message == "refused: local fleet registry update is still being published")
                 {
-                    log?.Invoke("fleet placement: build registry unavailable; remote builds unknown");
+                    AgentPipeLaunch.Write(log, "fleet placement: build registry unavailable; remote builds unknown");
                     return new(StringComparer.Ordinal);
                 }
             }
@@ -179,7 +190,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 if (build.Status == "compatible") { return true; }
                 var warning = build.Warning(id);
                 placement = buildWarning = warning;
-                if (reported.Add(warning)) { log?.Invoke("fleet placement: " + warning); }
+                if (reported.Add(warning)) { AgentPipeLaunch.Write(log, "fleet placement: " + warning); }
                 return build.Status != "outdated";
             }
             async Task<FleetPlacementCandidate> Observe(string id)
@@ -197,32 +208,54 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 return candidate;
             }
             bool Current() => disposal is null && !shutdown.IsCancellationRequested && mode.On && credentials.IsLive(caller) && account == link.Account && self == link.Self
-                && ReferenceEquals(roster, link.AuthenticatedPresence);
+                && SameHosts(roster, link.AuthenticatedPresence);
             var hosts = roster.Presence.Where(p => p.Kind == "host").Select(p => p.Id).Append(self).Distinct(StringComparer.Ordinal).ToArray();
             var candidates = new List<FleetPlacementCandidate>();
             var builds = await ReadBuilds();
+            // #7793: every host was observed inside the one try around the whole request, so a single host that was
+            // unreachable, had lite mode off, answered with an error or was busy with another probe refused the placement
+            // though others could take it. A host that cannot be observed is not a candidate; nothing is sent to it. Its
+            // failure is kept and answers the request, as before, only when no other host can be chosen.
+            Exception? unobserved = null;
             foreach (var id in hosts)
             {
                 if (!Compatible(id, builds)) { continue; }
-                var candidate = await Observe(id);
-                if (candidate.DeviceId != id) { throw new JsonException("placement identity mismatch"); }
-                candidates.Add(candidate);
+                try
+                {
+                    var candidate = await Observe(id);
+                    if (candidate.DeviceId != id) { throw new JsonException("placement identity mismatch"); }
+                    candidates.Add(candidate);
+                }
+                // The request's own deadline or a stop ends the placement; it is not one host's failure.
+                catch (Exception e) when (!deadline.IsCancellationRequested && e is IOException or UnauthorizedAccessException or JsonException
+                    or InvalidOperationException or ArgumentException or TimeoutException or OperationCanceledException or LitePeerOfflineException
+                    or LitePeerNotTrustedException or System.Net.WebSockets.WebSocketException or KeyNotFoundException)
+                {
+                    unobserved ??= e;
+                    AgentPipeLaunch.Write(log, $"fleet placement: {(id == self ? "this host" : "a peer")} could not be observed ({e.GetType().Name}); not a candidate");
+                }
             }
             var choice = FleetPlacement.Recommend(candidates, Current(), Limits, time.GetUtcNow());
             placement = buildWarning ?? choice.Reason;
             target = choice.DeviceId;
+            if (target is null && unobserved is not null) { System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(unobserved); }
             if (target is null) { requests.Refuse(key, "target-offline"); return Refuse("target-offline"); }
             if (!Compatible(target, await ReadBuilds()))
             { placement = buildWarning; return Refuse("policy"); }
             placement = buildWarning ?? choice.Reason;
             var fresh = await Observe(target);
             if (!Compatible(target, await ReadBuilds())) { return Refuse("policy"); }
-            if (!ReferenceEquals(roster, link.AuthenticatedPresence)) { return Refuse("target-offline"); }
+            if (!SameHosts(roster, link.AuthenticatedPresence)) { return Refuse("target-offline"); }
             if (!Current() || fresh.DeviceId != target
                 || FleetPlacement.Recommend([fresh], true, Limits, time.GetUtcNow()).DeviceId != target)
             { requests.Refuse(key, "policy"); return Refuse("policy"); }
             if (!audit.Append(new("local", input.Request.ToString("D"), credentials.PrincipalOf(caller), caller.Chain,
-                Op, target, "selected", placement))) { return Refuse("audit-unavailable"); }
+                Op, target, "selected", placement)))
+            {
+                // Owner (Dec 14): an ungranted (Phase 1) launch is never refused for the host's own bookkeeping; the placement fence still holds.
+                if (!FleetGrantLaunch.Ungranted(input)) { return Refuse("audit-unavailable"); }
+                log?.Invoke($"fleet placement {input.Request.ToString("N")[..8]}: selected row not written; sending without it");
+            }
             if (!requests.Begin(key)) { return Refuse("audit-unavailable"); }
             sent = true;
             var receipt = await dispatch(caller, input with { Target = target });
@@ -247,7 +280,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
         {
             try { if (reserved && requests!.Get(key) is { Finished: false }) { requests.Fail(key, "unconfirmed"); } }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            { log?.Invoke("fleet placement fence could not be settled; retained until restart"); }
+            { AgentPipeLaunch.Write(log, "fleet placement fence could not be settled; retained until restart"); }
         }
     }
 }

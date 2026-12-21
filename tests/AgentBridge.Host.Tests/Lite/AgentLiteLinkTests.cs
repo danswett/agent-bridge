@@ -1,8 +1,26 @@
+using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Lite;
 using Xunit;
 
 public partial class AgentLiteSenderTests
 {
+    // #7833: an unanswered or refused handshake reached a remote launch as "unconfirmed", though nothing had been sent.
+    public static TheoryData<Exception> OpenFaults => new()
+    {
+        new TimeoutException("the peer did not answer"), new InvalidOperationException("handshake refused"),
+        new System.Security.Cryptography.CryptographicException("bad handshake"), new IOException("peer is not connected"),
+        new OperationCanceledException("the hub closed"),
+    };
+
+    [Theory, MemberData(nameof(OpenFaults))]
+    public async Task A_request_whose_channel_never_opened_reads_as_the_peer_offline_whatever_the_fault(Exception fault)
+    {
+        var offline = await Assert.ThrowsAsync<LitePeerOfflineException>(() => RelayLiteLink.OpenedForRequestAsync(Task.FromException<int>(fault)));
+
+        Assert.Equal(fault.Message, offline.Message);
+        Assert.Equal(42, await RelayLiteLink.OpenedForRequestAsync(Task.FromResult(42)));
+    }
+
     [Fact]
     public async Task An_opened_link_sends_once_and_closes_before_returning_the_acknowledgement()
     {
@@ -38,6 +56,70 @@ public partial class AgentLiteSenderTests
         finally { opening.TrySetResult(42); closing.TrySetResult(); }
     }
 
+    // A receipt lookup watches the mode like a send: switched off while a probe's channel is opening, the probe closes without sending.
+    [Fact]
+    public async Task A_lookup_switched_off_while_its_probe_opens_closes_without_sending()
+    {
+        using var r = new Rig();
+        var probeOpening = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0; var probesSent = 0;
+        r.Link.Reply = (_, ct) =>
+        {
+            if (Interlocked.Increment(ref calls) == 1) { throw new IOException("channel lost"); }
+            probeEntered.TrySetResult();
+            return RelayLiteLink.SendAfterOpenAsync(probeOpening.Task, _ => { probesSent++; return Task.FromResult(new LiteAck("receipt", "delivered", "", 0)); },
+                _ => { closed.TrySetResult(); return Task.CompletedTask; }, ct);
+        };
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1))
+        { LookupWait = TimeSpan.FromSeconds(30), LookupGap = TimeSpan.FromMilliseconds(10) };
+        var sending = sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), default);
+        await probeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        r.Mode.On = false;
+        var result = await sending.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal((LiteKind.Unconfirmed, AgentLiteSender.ModeSwitchedOff), (result.Kind, result.Code));
+        probeOpening.TrySetResult(42);
+        await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(0, probesSent);
+    }
+
+    // P1 (#7458): a reused id with edited text whose refusal was lost must not borrow the earlier message's outcome. A receipt is
+    // believed only when it carries this text's digest; another body's, or none, leaves the send unconfirmed.
+    [Theory]
+    [InlineData("same", LiteKind.Delivered)]
+    [InlineData("other", LiteKind.Unconfirmed)]
+    [InlineData("none", LiteKind.Unconfirmed)]
+    public async Task A_lookup_believes_a_receipt_only_for_this_texts_digest(string digest, LiteKind expected)
+    {
+        using var r = new Rig();
+        const string request = "7458aaaa-0000-4000-8000-000000000001";
+        var calls = 0;
+        r.Link.Reply = (_, _) => Interlocked.Increment(ref calls) == 1 ? throw new IOException("channel lost")
+            : Task.FromResult(new LiteAck("receipt", "delivered", request, 0)
+            { DataSha256 = digest switch { "same" => EnvelopeBody.HashOf("edited"u8), "other" => EnvelopeBody.HashOf("hello"u8), _ => null } });
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1))
+        { LookupGap = TimeSpan.FromMilliseconds(10) };
+        var result = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "edited", Request: request), default).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(expected, result.Kind);
+        Assert.Equal(2, calls);
+    }
+
+    // A receipt carries no reply marker, so a lost reply ack is not looked up: it stays unconfirmed and nothing more is sent.
+    [Fact]
+    public async Task A_lost_reply_ack_is_not_looked_up()
+    {
+        using var r = new Rig();
+        var calls = 0;
+        r.Link.Reply = (_, _) => { Interlocked.Increment(ref calls); throw new IOException("channel lost"); };
+        var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null, TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1))
+        { LookupGap = TimeSpan.FromMilliseconds(10) };
+        var caller = Caller with { Kind = "session", Session = "11111111-2222-4333-8444-555555555555" };
+        var result = await sender.SendAsync(caller, new LiteSendInput(Other, "agent-b2", "hello", ReplyTo: Guid.NewGuid()), default).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(LiteKind.Unconfirmed, result.Kind);
+        Assert.Equal(1, calls);
+    }
+
     [Theory]
     [InlineData("caller")]
     [InlineData("timeout")]
@@ -61,7 +143,7 @@ public partial class AgentLiteSenderTests
             }, _ => { closes++; closed.SetResult(); return Task.CompletedTask; }, ct);
         };
         var sender = new AgentLiteSender(r.Mode, r.Link, _ => true, () => r.Signer, OwnStatic, null,
-            reason == "timeout" ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1));
+            reason == "timeout" ? TimeSpan.FromMilliseconds(200) : TimeSpan.FromSeconds(30), TimeSpan.FromMilliseconds(1)) { LookupGap = TimeSpan.FromMilliseconds(10) };
         var sending = sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello"), caller.Token);
         try
         {
@@ -88,7 +170,8 @@ public partial class AgentLiteSenderTests
             await closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
         }
         Assert.Equal((0, 1), (sends, closes));
-        Assert.Equal(1, r.Link.Opened);
+        // A timeout is looked up (each probe opens the link again, and none sends here); a caller's cancel or the mode going off is not.
+        Assert.Equal(reason == "timeout" ? 1 + sender.LookupTries : 1, r.Link.Opened);
     }
 
     [Theory]

@@ -89,6 +89,37 @@ public sealed class RelayOptions
 public sealed class RelayMessageOptions
 {
     public bool Enabled { get; set; }
+    // The store-and-forward policy (#7847; docs/design/relay-store-and-forward.md). Unset keeps every message, receipt and request
+    // binding forever, so a mailbox fills for good: Enabled refuses to start without the three durations (Validate).
+    public TimeSpan? MessageTtl { get; set; }
+    public TimeSpan? ReceiptRetention { get; set; }
+    // How long after acceptance a request id stays bound to its first text; an elapsed receipt's tombstone is then deleted, and a
+    // retry under that id is a new message. It must outlast every sender's retry horizon, and at least MessageTtl + ReceiptRetention.
+    public TimeSpan? RequestBindingLifetime { get; set; }
+    // Admission bounds (RelayMessageBounds); each unset is unbounded.
+    public int? TargetCount { get; set; }
+    public int? TargetBytes { get; set; }
+    public int? SenderCount { get; set; }
+    public int? SenderBytes { get; set; }
+    public int? SenderSharePercent { get; set; }
+    public int? AccountCount { get; set; }
+    public int? AccountBytes { get; set; }
+
+    public void Validate()
+    {
+        if (!Enabled) { return; }
+        if (MessageTtl is not { } ttl || ReceiptRetention is not { } retention || RequestBindingLifetime is not { } binding)
+        { throw new InvalidOperationException("Relay:Messages:Enabled needs MessageTtl, ReceiptRetention and RequestBindingLifetime set"); }
+        if (binding < ttl + retention)
+        { throw new InvalidOperationException("Relay:Messages:RequestBindingLifetime must be at least MessageTtl + ReceiptRetention"); }
+    }
+
+    public RelayMessageQueue Queue(IRosterStore store, ILogger<RelayMessageQueue> log, TimeProvider? time = null) =>
+        new(store, log, time, MessageTtl, Bounds(), ReceiptRetention, RequestBindingLifetime);
+
+    RelayMessageBounds? Bounds() =>
+        new int?[] { TargetCount, TargetBytes, SenderCount, SenderBytes, SenderSharePercent, AccountCount, AccountBytes }.All(b => b is null) ? null
+            : new(SenderCount, SenderBytes, TargetCount, TargetBytes, SenderSharePercent, AccountCount, AccountBytes);
     public string? AccountUrl { get; set; }
     public string Container { get; set; } = "messages";
     public string? ManagedIdentityClientId { get; set; }

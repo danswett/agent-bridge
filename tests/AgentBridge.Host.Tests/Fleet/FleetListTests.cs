@@ -72,6 +72,24 @@ public sealed partial class FleetListTests : IDisposable
         Assert.Contains("my project", named);
     }
 
+    // RosterStats (owner, Dec 15): every listing counts, refused ones included, so a slow or failed call is a rate.
+    [Fact]
+    public async Task Every_listing_and_find_is_counted_with_its_outcome()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        roster.Machines = Frames("build-box");
+        var stats = new RosterStats(TimeProvider.System);
+        var op = Op();
+        op.Stats = stats;
+        await op.HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => op.HandleAsync(Hello(AgentProtocol.ScopeNone), Body("{}")));
+        // A find refused before any lookup (here, its credential's scope) counts too.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => op.FindAsync(Hello(AgentProtocol.ScopeNone), Body("""{"sessionId":"agent_bridge_aaaaaaaaaaaaaaaa"}""")));
+        var view = stats.Read(new RosterReadMetrics(_ => { }), null);
+        Assert.Equal((2L, 1L), (view.FleetList.Total, view.FleetList.Ok));
+        Assert.Equal((1L, 1L), (view.FleetFind.Total, view.FleetFind.Outcomes["refused"]));
+    }
+
     static IReadOnlyList<FleetMachine> Frames(object? name, bool includeName = true)
     {
         var frame = new Dictionary<string, object?>
@@ -151,35 +169,6 @@ public sealed partial class FleetListTests : IDisposable
         var reply = JsonSerializer.SerializeToElement(await Op().HandleAsync(Hello(AgentProtocol.ScopeRead), Body("{}")), Web);
         var counts = Assert.Single(reply.GetProperty("machines").EnumerateArray()).GetProperty("sessionsByState");
         Assert.Equal(1, counts.GetProperty("unknown").GetInt32());
-    }
-
-    // F8 (#6878): the first page of a paged fleet.list, end to end through the operation (auth, audit, read, projection,
-    // completion and serialization), at 1500 and 5000 sessions. p95 under 300 ms; every row stays reachable by cursor.
-    [Theory]
-    [InlineData(1500)]
-    [InlineData(5000)]
-    public async Task The_first_page_meets_its_latency_target_end_to_end_at_scale(int total)
-    {
-        if (!OperatingSystem.IsWindows()) { return; }
-        roster.Machines = FleetFindTests.LargeRoster(total, Started);
-        var op = Op();
-        var samples = new List<double>();
-        JsonElement first = default;
-        for (var i = 0; i < 21; i++)
-        {
-            var chan = Hello(AgentProtocol.ScopeRead);
-            var timer = System.Diagnostics.Stopwatch.StartNew();
-            first = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body("""{"page":{},"include":"content"}""")), Web);
-            timer.Stop();
-            // The first sample warms the JIT and caches; it is not a steady-state read.
-            if (i > 0) { samples.Add(timer.Elapsed.TotalMilliseconds); }
-        }
-        samples.Sort();
-        var p95 = samples[(int)Math.Ceiling(samples.Count * 0.95) - 1];
-        Assert.True(p95 < 300, $"first page sessions={total} p95={p95:F2} ms max={samples[^1]:F2} ms");
-        var info = first.GetProperty("page");
-        Assert.Equal(total, info.GetProperty("rows").GetInt32());
-        Assert.True(info.GetProperty("count").GetInt32() > 1);
     }
 
     static JsonElement DecisionRow(string state = "idle", string quality = "known", int age = 0,

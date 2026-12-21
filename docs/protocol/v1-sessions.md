@@ -85,6 +85,7 @@ with the wrong type):
 | `Session` | `id`, `machine` | |
 | `PendingMessage` | `request` | `sender` |
 | `SessionLoad` ([v1-machine-load.md](v1-machine-load.md)) | `session` | |
+| `PausedSession` | `id` | |
 | `Subagent` | `id` | |
 | `ToolCall` | `id` | |
 | `Activity` | | `source`, `userMessageFrom` |
@@ -327,6 +328,7 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 |---|---|
 | `sessions.read` | `sessions.list`, `session.get`, `sessions.subscribe` |
 | `sessions.history` | `session.history`: a session's earlier turns, a page at a time, for the conversation pane ([v1-history.md](v1-history.md)). Offered to a person's devices and the app; never to the HA connector or an agent on the pipe |
+| `sessions.attach.thumbnail` | `session.attachment.thumbnail`: a small picture of an image sent into the session, from the host's staged copy ([Sent images](#sent-images-sessionattachmentthumbnail)). Same audience as `sessions.history` |
 | `sessions.patch` | `sessions.subscribe` takes `patch` and `since`: live changes as `session.patch`, only what changed ([Patches](#patches-sessionpatch)), and a reconnect to the same run of the host sent only the sessions that changed meanwhile ([Resuming](#resuming-without-a-snapshot)). Without it, or without asking, a client gets whole upserts and whole snapshots as before |
 | `sessions.handles` | With `patch: true`, `sessions.subscribe` also takes `handles: true`: the snapshot assigns small session handles and live patches can omit `id` |
 | `hello.changed` | `hello` takes `{ "changes": true }`, and the host then sends `hello.changed` on that channel when its `readOnly` or capabilities change ([Changes](#hello)). Without it, a client asks hello again to see a change |
@@ -340,6 +342,7 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
 | `sessions.input.clear` | `session.input.clear`: clear a Copilot session's input box ([Clear input](#sessioninputclear)). Offered on Windows hosts on the same terms as `sessions.window.show` |
+| `sessions.to-headless` | `session.to-headless`: move a typed Copilot session off its console into a keeper ([Convert to headless](#sessionto-headless)). Offered on Windows hosts on the same terms as `sessions.window.show` |
 | `inbox.person` | `inbox.person`: a session's mailbox verbs `show`, `spill`, `purge` and `ring` ([design §6](../design/doorbell-mailbox-delivery.md#6-person-only-inbox-commands)). Through the relay, offered and served only to a currently pinned person device, once the mailbox is active (#5865); each call the host's handler receives writes a host-log row |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
 | `sessions.approveEscaped` | Approve on an approval with `escaped` may go from this device, as a two-step confirmation ([Escaped approvals](#escaped-approvals)). Offered with `sessions.answer` on a channel through the relay from a person's device (the PWA or the Windows app) that this machine approved, while its `permissions.escapedApproval` is `confirm`. Advisory: every answer is checked again. Without it, a client offers Deny only for such an approval and says why |
@@ -888,7 +891,7 @@ permission prompts goes beyond it, at the user's request:
 | Copilot CLI | `ask_user`: free text, or a form of `choice`, `multi`, `boolean`, `text` and `number` fields | `form` | Yes, for a form the host can read on screen; free text, and a form it cannot, is `answerAtMachine` ([host answers](../host-answers.md)). Not with Other words for now: a lone list has `otherUnavailable` (`otherNotSendable`, a temporary exception to #876), since the host cannot yet prove its pinned box empty | Its `human_response.recorded` (or, for free text, its completion) holds the answer typed |
 | Copilot CLI | Permission request for a shell command, path access, a file edit or read, a URL, an MCP tool or a custom tool | `approval` | Yes, with `sessions.approve`: approve once or deny, nothing that grants more | Its `permission.completed` for that request records `approved` (approve), or `denied-interactively-by-user` with no message or `cancelled` followed by the session's abort of the turn (deny) |
 | Copilot CLI | Any other permission request (hooks, memory, workflows, extensions), a request to run outside the sandbox, one whose details cannot be read, or any on a host with `permissions.remoteApproval` off | `approval` | No: `answerAtMachine` | |
-| Claude Code | `AskUserQuestion`: one to four questions, each a `choice` or a `multi` of its options | `form` | Yes, but not with free text (no field has `allowOther`), and a `multi` needs at least one option | The `tool_result` for its `tool_use` id records every question's answer as typed |
+| Claude Code | `AskUserQuestion`: one to four questions, each a `choice` or a `multi` of its options | `form` | Yes. Free text only for one question that is a `choice`, whose field has `allowOther` (up to 64 one-cell characters; #7947); no other field has it, and a `multi` needs at least one option | The `tool_result` for its `tool_use` id records every question's answer as typed |
 | Claude Code | Permission prompt (from agent-ha-bridge's hook) | `approval` | No: `answerAtMachine` | |
 | Codex | Approval recorded by its `PermissionRequest` hook (agent-ha-bridge's, or this host's intake) | `approval`: `Allow **<tool>**?` and the whole command in a fence longer than any run of backticks inside it. One whose marker holds only the hook's 300-character preview, or whose command is past 16,384 characters, is `truncated` (#209). Its `id` is `<DecisionId>#<digest>`: the marker's generation and 16 lowercase hex digits of a digest of what is shown (tool, whole command, whether it was cut, the hook's preview line, the message, and whether it is `truncated` or answered at the machine), so a generation Codex lists again with another command is another question (#958) | Yes, unless `truncated`; the host rebuilds the question from the marker as it reads immediately before typing and types nothing unless its id is still the one answered | Never: Codex records nothing that says how an approval was answered, so a typed one is `unconfirmed` |
 | Codex | Approval seen only in the rollout, or one agent-ha-bridge already typed into | `approval` | No: `answerAtMachine` | |
@@ -1161,7 +1164,12 @@ in the existing typed lane for a verified-empty safe point and survives a host r
 the same UUID returns its current queue outcome without a second send.
 This is distinct from `stage: "queued"` (keys already sent to a CLI's native queue).
 The app and PWA show `queued, will type when the session is ready`, without a
-delivered check or an error. A reply to an inbox-owned (headless) session is never
+delivered check or an error. The host sends no word when a queued reply types, so the
+app and PWA ask again with the same `request` and words each time the session's status changes
+(for up to an hour from the first send, and only of the host process that queued it; the PWA,
+only on the channel it was sent on, and also once on each reconnect while it still holds the
+request, which the host's journal answers without a second send),
+and show the later outcome in place of the queued line. A reply to an inbox-owned (headless) session is never
 typed: the host appends it to the session's inbox and answers `queued` with a
 `reason` starting `inbox:` (`inbox:queued`, `inbox:provider-admitted`), and the app
 and PWA show `queued, delivered to its inbox` instead. They remove only the accepted draft, preserving later
@@ -1215,10 +1223,10 @@ appear in the transcript; this field carries no file bytes or fetch authority.
 
 | `outcome` | Meaning | Typed? |
 |---|---|---|
-| `delivered` | On the typed path, the host typed the reply, and the agent's transcript then recorded a prompt from the person (not a subagent's, a scheduled one or any with another source) whose text is the reply as typed, whitespace runs aside, **with every attachment attached**. Each recorded prompt confirms one reply only. On the mailboxed path, the session's committed read confirms delivery | Yes for typed replies; no for mailboxed replies |
+| `delivered` | On the typed path, the host typed the reply, and the agent's transcript then recorded a prompt from the person (not a subagent's, a scheduled one or any with another source) whose text is the reply as typed, whitespace runs aside, **with every attachment attached**. A person's reply to Claude Code typed after words its input box already showed also counts when the prompt is exactly those words then the reply's, whitespace aside (Claude takes them as one prompt). Each recorded prompt confirms one reply only. On the mailboxed path, the session's committed read confirms delivery | Yes for typed replies; no for mailboxed replies |
 | `unconfirmed` | On the typed path, the host typed it but saw no such prompt: the agent recorded something else, or the reply without all its files, the session ended, or nothing came within the wait below. At stage `mailboxed`, the reply is filed but unread. Never automatically retried | Yes for typed replies; no for mailboxed replies |
 | `stale` | The session has ended, or its process has | No |
-| `busy` | An answer or another reply to this session is being typed | No |
+| `busy` | An answer or another reply to this session is being typed. A person's reply first waits up to 30 seconds for an agent's message being typed into the session, and no agent message starts while it waits | No |
 | `refused` | The host will not type it: an invalid reply (above), **a question or permission prompt pending in the session** (the words would answer it, and Enter accept it; answer it first, at the machine for one marked `answerAtMachine`), a transcript the host cannot read to rule that out, an attachment the host does not hold (expired, removed, sent by another device, still arriving, or gone with an earlier reply) or cannot hand over, an elevated or otherwise unreachable session, an agent or platform without delivery yet, or agent-ha-bridge active for this user | No |
 
 #### Reply stages
@@ -1488,6 +1496,49 @@ A host that has no relay with a blob store just then
 fails `attachment.start` with a `blob` and stops offering `sessions.attach.blob`.
 `attachment.chunk` for an attachment started with a `blob` fails.
 
+#### Sent images (`session.attachment.thumbnail`)
+
+With `sessions.attach.thumbnail`, a device can show a small picture of an image some device
+sent into the session, read from the host's staged copy
+([design](../design/sent-image-thumbnails.md)). Same audience as `session.history`: a
+person's devices and the app, never the HA connector or an agent on the pipe.
+
+```json
+{ "op": "session.attachment.thumbnail", "session": "<id>", "ref": "@<staged path>" }
+```
+
+`ref` is the `@path` exactly as the session's history shows it (at most 1024 bytes). The
+host answers with a picture only when all hold:
+
+* the path is fully qualified, sits directly in its staging folder and has a name it issues;
+* a prompt in the session's kept history names that `@path` as a whole word;
+* the file is there, neither it nor the folder is a link, it is at most 100 MiB, and its
+  bytes are the image its extension says.
+
+The reply is `{ width, height, type, data }`: `width` and `height` are the original's, so a
+client sizes the picture's box before it loads; `type` is `image/png` or `image/jpeg`, its
+longest side at most 240 px, `data` the picture in base64 (at most 32 KiB before encoding),
+so every reply fits the 48 KiB message cap. Metadata is never carried over. Otherwise it is
+`{ outcome }`, one of:
+
+| outcome | meaning |
+|---|---|
+| `not-found` | any check above failed, the file is gone (past the 24-hour sweep) or does not decode. Never says which |
+| `too-large` | the picture would not fit in 32 KiB, is over 32 megapixels, or was not made within 10 seconds (remembered, so it is not tried again) |
+| `busy` | the host is already making 4; ask again later. A decode past 10 seconds keeps its place until it ends |
+
+A malformed request (a bad session id, or a `ref` without `@` or too long) fails. A host
+keeps the last 64 pictures, keyed by file, size and time written.
+
+Only a Windows host offers it: the picture is made with the Windows Imaging Component, from the
+formats staging takes (PNG, JPEG, GIF always; WebP or HEIC only with the system codec, else
+`not-found`), preferring Microsoft's codecs; a file another codec claims is `not-found`. An image
+over 32 megapixels is `too-large` without being decoded. Transparent parts of a JPEG picture are
+white. EXIF orientation is not applied, so a rotated phone photo shows as stored. The
+file is checked again on the opened handle: a link of any kind (symbolic, junction or a second
+hard link) is `not-found`, and so is a file whose real folder (as the open handle names it) is
+not the attachments folder, which is held open meanwhile and must not itself be a link.
+
 ### `session.stop`
 
 Ends a session, as agent-ha-bridge's End session button does. Request `data`:
@@ -1552,6 +1603,21 @@ holds it against answers and replies (`busy`), which share the per-session seria
 The terminal window or tab the agent ran in is left open: the person may have other work in
 it.
 
+### `session.pause` and `session.paused` (Relieve)
+
+`session.pause` frees a session's memory and keeps it resumable (ui.md 6.6.1 rule 7). Its
+request, outcomes, two-press rule, refusals and graceful `/exit` are exactly `session.stop`'s,
+and so is its audit row, whose action reads `session.stop`. Offered with the capability
+`sessions.pause`, to the app and persons, never to an agent's own session. It is refused
+when the host could not resume the session: no known agent, no working folder, or no process.
+On `ended`, the host also records the session as paused, in its own folder, so it survives
+a restart.
+
+`session.paused` (no `data`) lists them, newest first, at most 64:
+`{ "sessions": [{ "id", "agent", "title"?, "cwd"?, "pausedAt" }] }`. A session leaves the list
+as soon as it is live again. There is no resume op: resume is `session.launch` with `resume`
+set to the id, with that op's gate and audit.
+
 ### `session.window.show`
 
 Shows a session's existing Windows console for a person to take over at the keyboard.
@@ -1593,6 +1659,26 @@ Result is `{ "outcome", "reason"?, "confirm"?, "chars"? }` (`ClearInputResult`):
 or `failed` (keys may have gone; look at the session). Unknown outcomes read as
 `failed`. The host log records the session's short id, the outcome and the count, never
 the words. A parked doorbell retires once the box stays empty and the lane rings again.
+
+### `session.to-headless`
+
+Moves a typed Copilot session off its console into a keeper this host runs, so it keeps
+working with no console window ([inbox-contract §7.6](inbox-contract.md)). Request `data`
+is `{ "id": "<session id>" }` (`ToHeadlessRequest`); callers are those of
+`session.window.show`, and on the pipe also the person's own terminal
+(`agent-bridge-host fleet headless <session> [--profile <name>]`; JSON result, exit 0
+converted, 4 refused, 1 result unavailable, 2 invalid arguments). The host refuses unless headless launches are on, launching is on
+(`kill-switch`), Home Assistant's reply path is ready when it is on (`reply-path-not-ready`), the session's
+folder is known, the account check passes, and the session is idle and ready with nothing
+asking. It then types `/exit`, waits up to 30 s for the console to exit, adopts the session
+as a launch and resumes it headless in the same folder with the same model. Allow all
+carries over only if this host launched the session with it; a session started by hand asks.
+
+Result is `{ "outcome", "reason"? }` (`ToHeadlessResult`): `converted` once the keeper
+loaded the session, or `refused` with a reason. A reason from before `/exit` (such as
+`in-turn`, `asking` or `headless-unavailable`) means the session is untouched; one saying
+its console exited means it has ended and is resumed at the machine. Unknown outcomes read
+as `refused`.
 
 ### `push.subscribe`
 
@@ -2240,7 +2326,7 @@ is for disposable evaluation, not production service enrollment.
 | `startedAt` | time? | Omitted when the host cannot prove the session start. Process birth, workspace creation, `statusSince` and subscription cursors are not substitutes, including across resumes and host restarts |
 | `updatedAt` | time | When something a client shows last changed. Events that change nothing visible (hook runs, usage records, model internals) do **not** move it, so they never cause an upsert |
 | `processId` | number? | The agent's process, when known |
-| `transcript_bytes` | integer? | Session event-log file length in bytes, obtained from filesystem metadata only (#2739), never transcript contents or process memory. A measured empty file is zero; absence is unknown, never zero |
+| `transcript_bytes` | integer? | Session event-log file length in bytes, obtained from filesystem metadata only (#2739), never transcript contents or process memory. A measured empty file is zero; absence is unknown, never zero. Read on every pass and sent with any other change; a change of size alone is sent only once the file shrank or grew 1 MiB or more since the size last sent (#7703 P14), so it is never more than 1 MiB behind, and `transcript_observation` dates the size sent |
 | `transcript_bytes_unavailable` | string? | Instead of a size when metadata cannot be read: `path-unavailable`, `not-found`, `not-a-file`, `access-denied`, `io-error` or `invalid-path`. No local path or exception text |
 | `transcript_observation` | object? | With either result: `observed_at` (UTC time), `source: "file-size"`, `host_id` (this host's public machine id). Bound to this session's `id`. Optional for older hosts and identity-free local readers; clients may ignore all three fields |
 | `activity` | Activity | |
@@ -2623,7 +2709,7 @@ both are sent.
 
 | Field | Type | Notes |
 |---|---|---|
-| `agents` | number | Background agents still working: Copilot `task` agents started in background mode, including one woken again by a later message, at any depth. One between runs (a `subagents` entry `idle`) is not counted |
+| `agents` | number | Background agents still working: Copilot `task` agents started in background mode, including one woken again by a later message, at any depth. One between runs (a `subagents` entry `idle`) is not counted, except that a run which ended while its starter has not yet taken its end notice (Copilot `agent_idle`) still counts for up to 2 minutes (`Limits.BackgroundNoticeOwed`), so the session does not read `idle` between its agent finishing and the starter taking the result |
 | `shells` | number | Background shell commands still running: started async, or started sync and left running in the background. A shell counts from its latest start or "still running" mark, from the session's current process only, and stops counting once that mark is 4 hours old. Copilot refreshes a mark each time it says the command is "still running"; **Claude Code writes no such mark, so a Claude command is never refreshed and stops counting 4 hours after its start, running or not** (`Limits.BackgroundShellStale`): one whose end the transcript never shows would otherwise keep a finished session out of `idle` for ever, and a stuck reader still clears the same day (#1108, #1396). The host drops it only when both clocks agree: the wall clock against the mark, and the host's own monotonic clock against when it first saw that mark, so a clock step (a resumed VM, a time sync) can never end a running shell and a host that starts late counts it until it has watched the limit pass itself; nothing is written to the transcript. **Risk, accepted:** a command that runs silently for more than 4 hours, with no new start or "still running" mark, stops counting and its session reads `idle`. The host adds no process check (a transcript holds no shell process id), and an agent's End still needs the launcher's or Quality's attestation; what a person's End then stops is the person's decision. **What stays unaged:** the shown, relayed and busy-checked `background` is aged, but an AGENT's End (`StopService`, the `person-required` rule) still reads the host-only, never-sent `Session.BackgroundUnaged` and refuses a session holding a shell that merely aged out, so a command that still runs is never ended by an agent as idle |
 
 **`status` is unchanged by it.** A session whose own turn has ended is `idle`, truthfully;

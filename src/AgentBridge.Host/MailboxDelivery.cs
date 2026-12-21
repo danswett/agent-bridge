@@ -27,7 +27,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     MailboxHealth Health => journal.Uncertain ? MailboxHealth.SharedRefuses
         : journal.MailboxDamaged || journal.RingsDamaged ? MailboxHealth.MailboxUnavailable : MailboxHealth.Healthy;
     bool Fleet(string session, string setting, AgentKind kind) =>
-        setting == MessageDeliverySettings.Fleet && kind == AgentKind.Copilot && fleetLaunched(session);
+        setting == MessageDeliverySettings.Fleet && MailboxRouting.Rings(kind) && fleetLaunched(session);
 
     // Mailbox to file, Refused when the shared store refuses, Typed otherwise. Made once per offer, under the scheduler lock:
     // filed mail is never typed, so the composer bound on its body is skipped. The store check covers both routes, since a granted urgent item filed as Mailbox is typed.
@@ -76,18 +76,43 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     readonly ConcurrentDictionary<string, (string Ring, DateTimeOffset Since)> clearSince = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, (string Ring, string Reason)> parkedBlockers = new(StringComparer.Ordinal);
 
+    internal Action<string>? Log { get; init; }
+
+    // Owner HOLD (Dec 13 12:50 PT): a covered, healthy, proven incarnation whose agent or system mail is still in the typed lane, because
+    // migration could not file it (the store full or below its disk floor), keeps it held, never typed; the next migration tries again.
+    // Asked only once Unproven found the reader proven, so the proof is not asked again: a last reader closing in between still holds
+    // the mail, and the next pass probes it (#7243 review). A session no probe can name is never probed, so its proof still decides.
+    internal DoorbellTarget? Filing(string session)
+    {
+        if (Current?.Invoke(session) is not { } target || Health != MailboxHealth.Healthy) { return null; }
+        var setting = mode(); var kind = agent(session);
+        return MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Format(new(0, 1, 1, 1, session)) is not null
+            // Only Copilot is probed (Unproven): an unproven Claude incarnation was not found proven there, so its proof is asked here
+            // and it keeps the typed route until its reader registers (#8149), never a hold no probe would end.
+            && (kind == AgentKind.Copilot && Doorbell.Probe(session) is not null || readers.Proven(target)) ? target : null;
+    }
+
     // Mailbox-default PR2 (section 5): the live bound incarnation of a session the setting covers, on a healthy mailbox, with no proven reader.
     internal DoorbellTarget? Unproven(string session)
     {
         if (Current?.Invoke(session) is not { } target || Health != MailboxHealth.Healthy || readers.Proven(target)) { return null; }
         var setting = mode(); var kind = agent(session);
-        return MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Probe(session) is not null ? target : null;
+        // The probe is Copilot's (ProbeReady): an unproven Claude incarnation is never held for one and keeps the typed route until its reader registers.
+        return kind == AgentKind.Copilot && MailboxRouting.Covers(setting, kind, Fleet(session, setting, kind)) && Doorbell.Probe(session) is not null ? target : null;
+    }
+
+    // Whether the session's typed backlog may move to its mailbox now (MayMigrate), as Migrate decides it.
+    internal bool Files(string session)
+    {
+        var setting = mode(); var kind = agent(session);
+        return Current?.Invoke(session) is { } target && MailboxRouting.MayMigrate(setting, kind, Fleet(session, setting, kind), Health, readers, target);
     }
 
     // Landed: the probe was submitted, or its Enter may have landed. Left: its text may sit in the box without its Enter, so it stays
-    // owed and is submitted as the composer's own text next. Unfit: a fresh read shows it cannot fit this console. `fresh` false only
-    // submits such a leftover probe. Each key also needs it still the session's.
-    internal enum ProbeKeys { None, Landed, Left, Unfit }
+    // owed and is submitted as the composer's own text next. Unfit: a fresh read shows it cannot fit this console. Cleared: a recovery
+    // cleared the composer's own probe words from the box. `fresh` false only submits or clears such a leftover probe. Each key also
+    // needs it still the session's.
+    internal enum ProbeKeys { None, Landed, Left, Unfit, Cleared }
 
     internal ProbeKeys Probe(DoorbellTarget target, Func<bool> paste, Func<bool> enter, bool fresh = true)
     {
@@ -97,6 +122,7 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         {
             DoorbellKeys.Submitted or DoorbellKeys.Uncertain => ProbeKeys.Landed,
             DoorbellKeys.Interrupted => ProbeKeys.Left,
+            DoorbellKeys.Cleared => ProbeKeys.Cleared,
             _ => fresh && ringer.ProbeFits(target.Session, text) == false ? ProbeKeys.Unfit : ProbeKeys.None,
         };
     }
