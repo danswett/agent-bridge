@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery.AgentReplies;
@@ -13,6 +14,10 @@ namespace AgentBridge.Host.Delivery;
 // fence. Off unless constructed with `agents`; the lane constructs it so and mailbox routing covers Claude Code (Chief S54), not Codex.
 internal sealed partial class CopilotDoorbellComposer
 {
+    // #8543 review: the session's latest turn when an agent's `entered` words got their Enter. A prompt the agent took since (those words,
+    // or any later one) starts a new turn, so the words back in the box after it are a recall, not ours: they get no Enter.
+    readonly ConcurrentDictionary<string, string?> enteredTurn = new(StringComparer.Ordinal);
+
     (SessionProcess Process, AgentKind Agent)? AgentBound(string session) =>
         agents && target(session) is { Agent: AgentKind.Claude or AgentKind.Codex, ProcessId: { } id } now
         && process(session) is { StartedAt: not null } p && p.Id == id ? (p, now.Agent) : null;
@@ -45,8 +50,9 @@ internal sealed partial class CopilotDoorbellComposer
 
     DoorbellKeys AgentType(string session, string text, Func<bool> paste, Func<bool> enter)
     {
-        owned.TryRemove(session, out _); entered.TryRemove(session, out _);
+        owned.TryRemove(session, out _); entered.TryRemove(session, out _); enteredTurn.TryRemove(session, out _);
         if (AgentReady(session, text) is not ({ } p, { } box) || AgentBound(session) is not (_, var agent)) { return DoorbellKeys.NotTyped; }
+        var turn = target(session)?.Activity.Turn;
         var typed = Inject(p.Id, new KeySend(text, SubmitKey.None, 0, 0, box.Rows, box.Checks), AgentHeld(session, p, paste, paste: true));
         bool Whole(InjectionResult r) => r.TextWritten == text.Length && r.TextFingerprint == InjectionResult.Fingerprint(text);
         if (typed?.Status != InjectionStatus.Typed)
@@ -55,7 +61,7 @@ internal sealed partial class CopilotDoorbellComposer
             return typed?.Status switch { InjectionStatus.NothingTyped => DoorbellKeys.NotTyped, InjectionStatus.Interrupted => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
         }
         var sent = AgentSubmit(session, p, agent, text, enter, recovery: false);
-        if (sent?.Status == InjectionStatus.Typed && Whole(typed)) { entered[session] = (p, text); }
+        if (sent?.Status == InjectionStatus.Typed && Whole(typed)) { entered[session] = (p, text); enteredTurn[session] = turn; }
         if (sent is { Status: not InjectionStatus.Typed } && !ReferenceEquals(sent, Lost) && (sent.Status == InjectionStatus.NothingTyped || (sent.SubmitWritten ?? sent.EnterWritten) == false)
             && Whole(typed)) { owned[session] = (p, text); }
         return sent?.Status switch { InjectionStatus.Typed => DoorbellKeys.Submitted, InjectionStatus.NothingTyped => DoorbellKeys.Interrupted, _ => DoorbellKeys.Uncertain };
@@ -64,9 +70,10 @@ internal sealed partial class CopilotDoorbellComposer
     bool? AgentSubmitOwnPrefix(string session, string text, Func<bool> enter)
     {
         if (AgentBound(session) is not ({ } p, var agent) || !owned.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
+        var turn = target(session)?.Activity.Turn;
         var sent = AgentSubmit(session, p, agent, text, enter, recovery: true);
         if (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost)) { owned.TryRemove(session, out _); }
-        if (sent?.Status == InjectionStatus.Typed) { entered[session] = (p, text); }
+        if (sent?.Status == InjectionStatus.Typed) { entered[session] = (p, text); enteredTurn[session] = turn; }
         return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
     }
 
@@ -75,8 +82,11 @@ internal sealed partial class CopilotDoorbellComposer
     bool? AgentReenterOwn(string session, string text, Func<bool> enter)
     {
         if (AgentBound(session) is not ({ } p, var agent) || !entered.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
+        if (!enteredTurn.TryGetValue(session, out var turn) || target(session)?.Activity.Turn != turn)
+        { entered.TryRemove(session, out _); enteredTurn.TryRemove(session, out _); return false; }
         var sent = AgentSubmit(session, p, agent, text, enter, recovery: true);
-        if (sent?.Status != InjectionStatus.Typed && (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost))) { entered.TryRemove(session, out _); }
+        if (sent?.Status != InjectionStatus.Typed && (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost)))
+        { entered.TryRemove(session, out _); enteredTurn.TryRemove(session, out _); }
         return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
     }
 

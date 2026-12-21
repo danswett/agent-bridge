@@ -83,6 +83,25 @@ public sealed partial class MailboxDeliveryTests
         Assert.Empty(typed); Assert.Single(composer.Typed); Assert.Equal(0, composer.Entered);
     }
 
+    // #8543 review: a Claude probe interrupted before its Enter, with nothing of ours to enter, clear or enter again, stays a leftover.
+    // Each recovery keys nothing yet still spends a try, so the lane is not selected every pass: after MaxSweeps it waits for Reprobe.
+    [Fact]
+    public async Task An_interrupted_Claude_probe_with_no_ownership_spends_its_tries_and_then_waits_for_the_next_probe()
+    {
+        agent = AgentKind.Claude;
+        doors.Close(target); bound = _ => target;
+        var rig = Open();
+        Offer(rig);
+        composer.RefuseEnter = true;
+        Assert.Equal(LaneResult.Waiting, await rig.Lane.DeliverNextAsync(S));
+        composer.RefuseEnter = false; // Proof, Clears and Reenters all false: the words are not provably ours
+        await Pump(rig, DeliveryLaneScheduler.Reprobe - TimeSpan.FromMinutes(1));
+        Assert.Equal((3, 2, 2, 0), (composer.Prefixed, composer.Wiped, composer.Reentered, composer.Entered)); // the fresh probe, then two recoveries
+        Assert.False(rig.Lane.HasPending(S));
+        Assert.True(rig.Lane.WakeAt(S) > time.GetUtcNow());
+        Assert.Empty(typed); Assert.Single(composer.Typed); Assert.True(composer.Holding); // no partial text submitted
+    }
+
     // The dispatch pump's contract, without its timers: a pass while work is pending (retried on its backoff), else sleep until WakeAt.
     async Task Pump(Rig rig, TimeSpan span)
     {

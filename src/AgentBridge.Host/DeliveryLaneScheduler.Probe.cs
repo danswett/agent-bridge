@@ -147,7 +147,7 @@ internal sealed partial class DeliveryLaneScheduler
                 // owed fresh probe (#7243 review P1): the fresh one pastes only into an empty box, so it would shadow the recovery forever.
                 var held = Probing(session);
                 if (held is { Target: var seen } && probed.TryGetValue(seen, out var at) && time.GetUtcNow() - at >= ProbeWindow) { looked.Add(seen); }
-                (DoorbellTarget Target, bool Fresh)? probe = Mailbox?.Current?.Invoke(session) is { } live && (leftover.Contains(live) || Unsubmitted(session, live)) ? (live, false)
+                (DoorbellTarget Target, bool Fresh)? probe = Mailbox?.Current?.Invoke(session) is { } live && (leftover.Contains(live) && swept.GetValueOrDefault(live) < MaxSweeps || Unsubmitted(session, live)) ? (live, false)
                     : held is { Owed: true, Target: var owed } ? (owed, !leftover.Contains(owed)) : null;
                 if (probe is not { } p || p.Fresh && !ItemCurrent(session, Head(session)!) ||
                     screen(session) is not { Idle: true }) { return null; }
@@ -182,11 +182,15 @@ internal sealed partial class DeliveryLaneScheduler
                 else if (!fresh && !landed && keys == MailboxDelivery.ProbeKeys.None && screen(session) is { Idle: true, Empty: true }) { leftover.Remove(target); }
                 foreach (var old in swept.Keys.Where(k => k.Session == session && k != target).ToArray()) { swept.Remove(old); }
                 // #8543 review: every recovery spends a try, keyed or not, so one that keys nothing never retries each pass, shadowing
-                // fresh probes; past MaxSweeps the mail waits for Reprobe.
-                if (landed) { swept[target] = swept.GetValueOrDefault(target) + 1; }
+                // fresh probes; past MaxSweeps the mail waits for Reprobe. A leftover (no window yet) spends one too unless it settled,
+                // so one left without ownership (an interrupted paste, never Entered) is not selected every pass.
+                if (landed || !fresh && keys is not (MailboxDelivery.ProbeKeys.Landed or MailboxDelivery.ProbeKeys.Cleared)) { swept[target] = swept.GetValueOrDefault(target) + 1; }
+                // Its tries spent, a leftover stops being one and its probe's Reprobe cooldown starts now: no selection or wake before it.
+                var spent = !fresh && !landed && leftover.Contains(target) && swept.GetValueOrDefault(target) >= MaxSweeps;
+                if (spent) { leftover.Remove(target); }
                 // A probe that does not fit this console, or one a recovery cleared, is tried again at the next Reprobe (the console may
                 // widen); its mail stays held, never typed.
-                if (keys is MailboxDelivery.ProbeKeys.Landed or MailboxDelivery.ProbeKeys.Cleared || fresh && keys == MailboxDelivery.ProbeKeys.Unfit)
+                if (keys is MailboxDelivery.ProbeKeys.Landed or MailboxDelivery.ProbeKeys.Cleared || fresh && keys == MailboxDelivery.ProbeKeys.Unfit || spent)
                 {
                     foreach (var old in probed.Keys.Where(k => k.Session == session).ToArray()) { probed.Remove(old); unfit.Remove(old); looked.Remove(old); }
                     probed[target] = time.GetUtcNow();

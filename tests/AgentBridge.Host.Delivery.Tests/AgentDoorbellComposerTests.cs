@@ -48,12 +48,12 @@ public sealed class AgentDoorbellComposerTests
         }
     }
 
-    static (CopilotDoorbellComposer, Screen, Action<SessionStatus>) Open(AgentKind agent, SessionStatus status = SessionStatus.Idle, string? question = null, bool agents = true, Action<Func<SessionProcess>>? moved = null)
+    static (CopilotDoorbellComposer, Screen, Action<SessionStatus>) Open(AgentKind agent, SessionStatus status = SessionStatus.Idle, string? question = null, bool agents = true, Action<Func<SessionProcess>>? moved = null, Func<string?>? turn = null)
     {
         var screen = new Screen(agent); var state = status;
         var process = new SessionProcess(7, new DateTimeOffset(2026, 12, 13, 9, 0, 0, TimeSpan.Zero));
         moved?.Invoke(() => process = process with { StartedAt = process.StartedAt!.Value.AddSeconds(1) });
-        Session Now() => new() { Id = S, Agent = agent, Status = state, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new Activity(), ProcessId = 7,
+        Session Now() => new() { Id = S, Agent = agent, Status = state, StatusSince = DateTimeOffset.UnixEpoch, UpdatedAt = DateTimeOffset.UnixEpoch, Activity = new Activity { Turn = turn?.Invoke() }, ProcessId = 7,
             Question = question is null ? null : new Question { Id = "q", Kind = QuestionKind.Approval, Message = question, AskedAt = DateTimeOffset.UnixEpoch } };
         return (new CopilotDoorbellComposer(_ => Now(), _ => process, screen, agents: agents), screen, s => state = s);
     }
@@ -126,6 +126,21 @@ public sealed class AgentDoorbellComposerTests
         Assert.Equal([Ring, Ring], screen.Submitted);
         screen.Input = Ring + " and more"; Assert.False(composer.ReenterOwn(S, Ring, () => true));
         Assert.Equal(2, screen.Submitted.Count);
+    }
+
+    // #8543 review: the agent took the doorbell (a new turn started) and the person recalled that line (Up): it is theirs now, and the
+    // `entered` evidence from before that turn presses no Enter on it, then or later.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void Words_recalled_after_the_agent_took_them_get_no_Enter(AgentKind agent)
+    {
+        string? turn = "t1";
+        var (composer, screen, _) = Open(agent, turn: () => turn);
+        Assert.Equal(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
+        turn = "t2"; // consumed: its prompt started a turn
+        screen.Input = Ring; // recalled by the person
+        Assert.False(composer.ReenterOwn(S, Ring, () => true));
+        turn = "t1"; Assert.False(composer.ReenterOwn(S, Ring, () => true)); // the evidence is retired, not merely fenced
+        Assert.Single(screen.Submitted); Assert.Equal(Ring, screen.Input);
     }
 
     // The idle proof is held again at the paste's own fence: a turn starting between the look and the keys types nothing.
