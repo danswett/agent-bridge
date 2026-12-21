@@ -224,6 +224,10 @@ jobs:
           [ "$r0" = success ] || fail "R0 (ci.yml's push run) for $SHA is $r0, not green; release=$mode publishes only a validated commit"
           # R1 coalesces, so its run is found by the commit its title names (release-full-run's rule), past skipped and cancelled runs.
           r1=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?branch=main&per_page=100" --jq "[.workflow_runs[] | select(.display_title == \"Full $SHA\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\")][0].conclusion // \"none\"") || unread R1
+          # Or the train's own FULL run on train/<sha> (publish-pending, #9170), for a commit main's pushed FULL stood down on.
+          if [ "$r1" = none ]; then
+            r1=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?branch=train/$SHA&event=workflow_dispatch&per_page=100" --jq "[.workflow_runs[] | select(.display_title == \"Full $SHA\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\")][0].conclusion // \"none\"") || unread R1
+          fi
           [ "$r1" = success ] || fail "R1 (full.yml, Full $SHA) is $r1, not green; release=$mode publishes only a validated commit"
           daily=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq '.workflow_runs[0] // {} | "\(.id // "none") \(.conclusion // "none")"') || unread "the daily ring"
           read -r daily_id daily <<< "$daily"
