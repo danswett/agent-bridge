@@ -107,7 +107,7 @@ group issue, with a completion marker written last. Retries reuse completed chun
 private first-seen timestamp marker keeps chunk content stable across retries, even when
 the processor observes a different time. A completed bundle is not written twice even
 when its receipt has not yet been saved.
-Unclassified bundles use a separate issue keyed by a hash of the bundle name. Each issue's title and header say what the report is (`FeedbackIssueSummary`): its kind (`crash`, `hang`, `unclean-exit`, `clean-exit` or `feedback`), app version, report time, and for a previous-run report its start, exception type and HResult (with a name for common ones). The person's note follows in a fenced block, verbatim except that `PublicFeedbackCheck.Mask` (the #7456 check's own patterns, Eng ruling m242) replaces each identifying word with a typed placeholder: `<path>`, `<user>`, `<machine>`, `<email>`, `<secret>` (bearer values, key or token pairs, long opaque tokens), `<url>` (with a query or user info), `<ip>` and `<id>`. The reporters' user and machine names the worker is given (`FEEDBACK_MASK_USERS` and `FEEDBACK_MASK_MACHINES`, comma lists in its environment, from the workflow's secrets) are masked wherever they appear. If masking fails, nothing is posted for that report and it stays in storage. Every value is checked against a strict shape, so a value that fails it shows as `unknown` and no other sender text reaches the title. An issue filed before this, titled only with its group, is retitled once. The record stays in the comments. This design
+Unclassified bundles use a separate issue keyed by a hash of the bundle name. Each issue's title and header say what the report is (`FeedbackIssueSummary`): its kind (`crash`, `hang`, `unclean-exit`, `clean-exit` or `feedback`), app version, report time, and for a previous-run report its start, exception type and HResult (with a name for common ones). The person's note follows in a fenced block, verbatim except that `PublicFeedbackCheck.Mask` (the #7456 check's own patterns, Eng ruling m242) replaces each identifying word with a typed placeholder: `<path>`, `<user>`, `<machine>`, `<email>`, `<secret>` (bearer values, key or token pairs, long opaque tokens), `<url>` (with a query or user info), `<ip>` and `<id>`. The reporters' user and machine names the worker is given (`FEEDBACK_MASK_USERS` and `FEEDBACK_MASK_MACHINES`, comma lists in its environment, from the workflow's secrets) are masked wherever they appear. If masking fails, nothing is posted for that report and it stays in storage. Every value is checked against a strict shape, so a value that fails it shows as `unknown` and no other sender text reaches the title. A crash report's `Frames` (#7765) are listed under the header in a fenced block, and the first of the app's own methods goes in the title (`· at Type.Method`) when its name is plain letters; they are checked again here by the same grammar the app writes them in (at most 20, each `[external]`, `[app]` or an `AgentBridge.…` name), and one entry out of shape shows none of them. An issue filed before this, titled only with its group, is retitled once. The record stays in the comments. This design
 requires exactly one writer at a time; the deployment must enforce that invariant. Duplicate
 group issues stop processing for manual reconciliation. The adapter does not implement a
 credential provider and is tested only against fakes; the receipt store and the scheduled worker's
@@ -119,12 +119,22 @@ writer lock are `FileFeedbackProcessedReceipts` and `FeedbackInboxWorker` above.
 worker: a scheduled workflow in `danswett/slipgates-feedback` signs in to Azure through GitHub OIDC (`azure/login`, read
 by `DefaultAzureCredential`) and runs it with that repository's `GITHUB_TOKEN`. It takes `--container` and `--vault`
 (https only), `--key` (the recipient key ID), `--secret` and an optional `--secret-version`, and `--public-key`, the
-recorded public key. The secret must carry content type `x25519-raw-base64url` and derive that public key; any other key
-stops the run before anything is filed. Every bundle is filed as a private issue through `FeedbackGitHubPrivateStore`;
+recorded public key. The secret must carry content type `x25519-raw-base64url` and derive that public key. The key is read and checked
+once at the start of every run, before any bundle is listed, even when the container is empty, and that one read serves the
+whole run; any other key stops the run before anything is filed (#7449). Every bundle is filed as a private issue through `FeedbackGitHubPrivateStore`;
 there is no public issue store and no receipt store, so each run reads every stored bundle again and the private store
 files each one once. The workflow's concurrency group keeps one writer. It prints one fixed line and exits 0 (done),
-1 (failed: names the exception type only), 2 (usage), 3 (paused: the repository is public) or 4 (unavailable for now:
-pending bundles retry at the next run). It never prints decrypted content, a key or an exception message.
+1 (failed: names the exception type only), 2 (usage), 3 (paused: the repository is public), 4 (unavailable for now:
+pending bundles retry at the next run; a missing secret, Key Vault throttling, 5xx or an unreachable vault) or 5 (denied:
+Key Vault returned 403 for the recipient key, so the worker's identity lacks permission on it; a configuration error that
+no retry fixes, printed as a fixed line without the vault, key URL or tenant). It never prints decrypted content, a key or an exception message.
+
+When `FEEDBACK_SCREENSHOTS_DIR` is set and the run's `GITHUB_SERVER_URL`, `GITHUB_REPOSITORY` and `GITHUB_RUN_ID` are
+present, each report it files with a top-level `screenshotPng` (a valid PNG of at most 1 MiB) is written there as
+`<bundle hash>.png`, and its issue gets one comment per run naming the file and linking the run. The workflow is to upload
+that folder as the run's short-lived `feedback-screenshots` artifact (slipgates-feedback#50, not yet merged; until then
+the folder is not set and nothing is written), so repository readers can view the image with no write
+permission added (slipgates-feedback#49, option 1). A screenshot that cannot be written is skipped; the record keeps it.
 
 ## Dispatch
 
@@ -162,8 +172,10 @@ unreadable file included, blocks. A blocked report stays private and is labelled
   outside letters, digits, spaces and `.,:;()?!+-`, then `unknown-word` for any word not on the reviewed
   list (`PublicFeedbackWords`), so an alias nobody listed, a secret or encoded data cannot pass. Labels
   and the Area, Symptom and Reason values get the same rules; each part of a frame or exception name
-  must be a reviewed word.
+  must be a reviewed word (an acronym such as `IO` in `System.IO.IOException` is one part).
 - `non-ascii` blocks any character outside printable ASCII anywhere, which takes Unicode
   lookalikes and invisible characters with it; `length`, `label`, `report-id` (`fb-<private issue
-  number>`, no reporter, host or path), `body-line`, `foreign-frame`, `malformed` and `internal`
-  complete the codes. The `--deny` list is private and never committed.
+  number>`, no reporter, host or path), `known-id` (a `--known-ids` entry that is not a GUID or a
+  report id), `body-line`, `foreign-frame`, `malformed` and `internal` complete the codes. A one-line
+  value (title, label, step, report id) with a trailing newline blocks, and `Count:` is at most five
+  digits. The `--deny` list is private and never committed.

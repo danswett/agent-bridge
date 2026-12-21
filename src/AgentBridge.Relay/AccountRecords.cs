@@ -15,6 +15,14 @@ public sealed class DenyRecordAdmission : IRecordAdmission
     public Task<bool> AdmitAsync(string accountId, string deviceId, CancellationToken ct) => Task.FromResult(false);
 }
 
+// Account records' admission: grantless before the device roster is enforced, approved person
+// devices after (DeviceRoster.AdmitOwnerRecordsAsync).
+public sealed class OwnerRecordAdmission(DeviceRoster roster) : IRecordAdmission
+{
+    public Task<bool> AdmitAsync(string accountId, string deviceId, CancellationToken ct) =>
+        roster.AdmitOwnerRecordsAsync(accountId, deviceId, ct);
+}
+
 public sealed class AccountRecordService(IRosterStore? store, IRecordAdmission admission,
     ILogger<AccountRecordService> log, TimeProvider? time = null)
 {
