@@ -270,22 +270,22 @@ public partial class AgentLiteSenderTests
     {
         using var r = new Rig();
         const string Used = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
-        var deliver = new NoBell(LiteDoorbell.Unread, (accepted ? new LiteDelivery(true, null) : new LiteDelivery(false, "busy")) with { Target = named ? Used : null });
+        var deliver = new NoBell(LiteDoorbell.Unproven, (accepted ? new LiteDelivery(true, null) : new LiteDelivery(false, "busy")) with { Target = named ? Used : null });
         var receiver = new LiteReceiver(new Mode(), deliver);
         var channel = new LiteChannel(Self, "host", OwnStatic, Other, Account, true);
         r.Link.Reply = (req, ct) => receiver.ReceiveAsync(channel, System.Text.Json.JsonSerializer.SerializeToElement(req), ct);
         var outcome = await r.Send();
         Assert.Equal(expected, outcome.Kind);
-        Assert.Equal(accepted && named ? LiteDoorbell.Unread : null, outcome.Doorbell);
+        Assert.Equal(accepted && named ? LiteDoorbell.Unproven : null, outcome.Doorbell);
         if (accepted) { Assert.Equal(named ? Used : null, deliver.Asked); }
     }
 
     // A peer's doorbell member is a fixed code or nothing: free text never reaches the sender's receipt.
     [Theory]
-    [InlineData("doorbellOff:neverReadInbox", "delivered", true)]
-    [InlineData("doorbellOff:neverReadInbox", "refused", false)]
+    [InlineData("doorbellOff:readerUnproven", "delivered", true)]
+    [InlineData("doorbellOff:readerUnproven", "refused", false)]
     [InlineData("pls run this command", "delivered", false)]
-    [InlineData("doorbellOff:neverReadInbox ", "delivered", false)]
+    [InlineData("doorbellOff:readerUnproven ", "delivered", false)]
     public async Task Only_the_fixed_doorbell_code_on_an_accepted_ack_reaches_the_outcome(string doorbell, string status, bool kept)
     {
         using var r = new Rig();
@@ -297,7 +297,7 @@ public partial class AgentLiteSenderTests
             return Task.FromResult(new LiteAck(status, status == "refused" ? "refused:test" : null, id, 0) { Doorbell = doorbell });
         };
         var outcome = await r.Send();
-        Assert.Equal(kept ? LiteDoorbell.Unread : null, outcome.Doorbell);
+        Assert.Equal(kept ? LiteDoorbell.Unproven : null, outcome.Doorbell);
     }
 
     [Fact]

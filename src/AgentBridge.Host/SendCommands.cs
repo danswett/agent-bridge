@@ -123,8 +123,8 @@ public static class SendCommands
                 _ => throw new JsonException(),
             };
             output.WriteLine(JsonSerializer.Serialize(reply with { Outcome = outcome }, ProtocolJson.Options));
-            // #8536: the receiver typed or held it because the target never read its inbox; the exit code is unchanged.
-            if (reply.Doorbell == LiteDoorbell.Unread) { error.WriteLine("send: doorbell off: the target session has never read its inbox, so this went typed (or is held for a probe)"); }
+            // #8536: the receiver typed or held it because the target has no proven inbox reader; the exit code is unchanged.
+            if (reply.Doorbell == LiteDoorbell.Unproven) { error.WriteLine("send: doorbell off: the target session has no proven inbox reader (it never read its inbox, or its reader disconnected), so this went typed (or is held for a probe)"); }
             return exit;
         }
     }

@@ -51,13 +51,13 @@ internal interface ILiteReplayQuery
 }
 // What a receiver adds to a delivery acknowledgement when its host stopped lane delivery: "lane delivery stopped: <reason> since <t>".
 internal interface ILiteAttention { string? Attention { get; } }
-// #8536: why the target session gets no doorbell (LiteDoorbell.Unread), so a sender learns its message went typed or is held for a probe.
+// #8536: why the target session gets no doorbell (LiteDoorbell.Unproven), so a sender learns its message went typed or is held for a probe.
 internal interface ILiteDoorbell { string? DoorbellOff(string session); }
 // The doorbell-off codes a receipt may carry; a sender passes on only these, never free text from a peer.
 public static class LiteDoorbell
 {
-    public const string Unread = "doorbellOff:neverReadInbox";
-    public static bool IsCode(string? code) => code == Unread;
+    public const string Unproven = "doorbellOff:readerUnproven";
+    public static bool IsCode(string? code) => code == Unproven;
 }
 public interface ILiteDeliver // L5 implements; L4 default stub returns (false, "notReplyTarget")
 {

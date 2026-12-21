@@ -256,7 +256,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         var pid = 42;
         switch (why)
         {
-            case "unproven": doors.Close(target); break;
+            case "unproven": doors.Close(target); break; // advertised at construction, then its reader disconnected
             case "codex": agent = AgentKind.Codex; break;
             case "fleet-only": mode = MessageDeliverySettings.Fleet; break;
             default: pid = 43; break;
@@ -312,7 +312,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         Assert.Equal(3, composer.Typed.Count); Assert.Empty(typed);
     }
 
-    // #8536: the sender's receipt names why a covered session gets no doorbell: its live incarnation never proved a reader.
+    // #8536: the sender's receipt names why a covered session gets no doorbell: its live incarnation has no proven reader.
     [Theory]
     [InlineData("unproven", true)]
     [InlineData("proven", false)]
@@ -324,13 +324,13 @@ public sealed partial class MailboxDeliveryTests : IDisposable
         bound = _ => target;
         switch (state)
         {
-            case "unproven": doors.Close(target); break;
+            case "unproven": doors.Close(target); break; // advertised at construction, then its reader disconnected
             case "off": doors.Close(target); mode = MessageDeliverySettings.Off; break;
             case "notFleetLaunched": doors.Close(target); mode = MessageDeliverySettings.Fleet; break;
             case "noIncarnation": doors.Close(target); bound = null; break;
         }
         var rig = Open();
-        Assert.Equal(named ? LiteDoorbell.Unread : null, rig.Mail!.DoorbellOff(S));
+        Assert.Equal(named ? LiteDoorbell.Unproven : null, rig.Mail!.DoorbellOff(S));
     }
 
     [Fact]
