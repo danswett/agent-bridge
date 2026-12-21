@@ -210,6 +210,39 @@ test('a session id shown on two machines is two sessions, so neither adopts the 
   assert.deepEqual(o.pinnedKeys, [orderKey('h2', PRED)]);
 });
 
+test('a row adopted before another machine lists the same session id gets its own pin, group and place back', () => {
+  for (const pinned of [true, false]) {
+    const storage = new MemoryStorage();
+    let o = new SessionOrder({ storage });
+    const a = entry('a', 3);
+    const b = entry('b', 1);
+    const mine = [a, entry(PRED, 2, 'h1'), b];
+    o.arrange(mine);
+    const g = o.createGroup('Mine');
+    o.setGroup(orderKey('h1', PRED), g);
+    if (pinned) { o.setPinned(orderKey('h1', PRED), true); }
+    o.setHolders(holdersFrom([seat(PRED)], ACCT));
+    o.arrange(mine);
+    assert.equal(o.groupFor(orderKey('h1', PRED)), g, 'adopted');
+
+    // Later, h2 lists the same session id: two sessions, so neither row is the role's.
+    o = new SessionOrder({ storage });
+    o.setHolders(holdersFrom([seat(PRED)], ACCT));
+    const r = o.arrange([...mine, entry(PRED, 9, 'h2')]);
+    assert.equal(o.isPinned(orderKey('h1', PRED)), pinned, `pin ${pinned}`);
+    assert.equal(o.groupFor(orderKey('h1', PRED)), g, `group ${pinned}`);
+    assert.equal(o.groupFor(orderKey('h2', PRED)), null);
+    assert.equal(o.isPinned(orderKey('h2', PRED)), false);
+    const row = (e) => `${e.hostId}:${e.session.id}`;
+    if (pinned) {
+      assert.deepEqual(r.pinned.map(row), [`h1:${PRED}`]);
+      assert.deepEqual(o.pinnedKeys, [orderKey('h1', PRED)]);
+    } else {
+      assert.deepEqual(r.sessions.map(row), [`h2:${PRED}`, 'h1:a', `h1:${PRED}`, 'h1:b']);
+    }
+  }
+});
+
 test('a role\'s group outlasts a vacancy longer than 30 days, so its successor still joins it', () => {
   let now = Date.UTC(2026, 11, 1);
   const o = new SessionOrder({ storage: new MemoryStorage(), now: () => now });
