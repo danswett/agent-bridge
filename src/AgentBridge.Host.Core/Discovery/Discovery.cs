@@ -139,8 +139,11 @@ internal static class CopilotDiscovery
     // relaunchOf (#7432): child pid -> the wrapper of a CLI that relaunched itself under one --session-id. Such a wrapper is not the session's
     // process (its child is) unless it holds a lock in another session's folder (a /resume it made, which it may be in); one passed over is
     // added to partOf, for the caller to account for once its child is.
+    //
+    // keeperNamed (#8665): a headless keeper's `copilot --acp` runtime by pid, and the session its keeper named. Its command line names none
+    // and ACP session/load takes no lock, so for a resumed session this is the only name; it is read as `--session-id` would be.
     public static IReadOnlyList<DiscoveredSession> Find(string copilotHome, IReadOnlyList<AgentProcess> processes, ICollection<string>? holds = null, IReadOnlyList<AgentProcess>? unidentified = null,
-        IReadOnlyDictionary<int, int>? relaunchOf = null, ICollection<int>? partOf = null)
+        IReadOnlyDictionary<int, int>? relaunchOf = null, ICollection<int>? partOf = null, IReadOnlyDictionary<int, string>? keeperNamed = null)
     {
         unidentified ??= [];
         var root = Path.Combine(copilotHome, "session-state");
@@ -188,7 +191,8 @@ internal static class CopilotDiscovery
         var wrappers = (relaunchOf ?? new Dictionary<int, int>()).Where(r => byPid.ContainsKey(r.Key) && byPid.ContainsKey(r.Value)).Select(r => r.Value).ToHashSet();
         foreach (var process in processes)
         {
-            var named = CommandLine.CopilotSessionId(process.CommandLine);
+            var named = CommandLine.CopilotSessionId(process.CommandLine)
+                ?? (keeperNamed?.GetValueOrDefault(process.Id) is { } kept && Guid.TryParseExact(kept, "D", out var g) ? g.ToString("D") : null);
             if (named is null) { continue; }
             if (wrappers.Contains(process.Id) && !candidates.Any(c => c.Pid == process.Id && !string.Equals(c.Id, named, StringComparison.OrdinalIgnoreCase)))
             {
