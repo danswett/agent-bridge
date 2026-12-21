@@ -191,6 +191,48 @@ Residual (c), a success read just before main moved standing for one POST and re
 global lock, where it equals the pre-head-lock baseline and is bounded by the sweep main's CI finishing queues.
 `MERGE_RULE_HEAD_LOCK` stays off; slice 4 (the merge step itself) is decided after the evaluator-cache measurements.
 
+Slice 4 (Engineering, Dec 14: yes, after the (C) measurement showed global-lock waits of 1-3 h): `auto-arm.yml`, with
+`MERGE_STEP` on, is our own merge step. GitHub's auto-merge is never used (it merges on whatever success stands, stale
+or not); the step merges through the API pinned to the verdict's head, only on arm-check's yes (a success tagged with
+the generation main's head checkpoint names) and only while main's head and that checkpoint, read again just before the
+merge, are still the commit and generation the snapshot judged and the checkpoint is still the status poster's own
+(review, Dec 17: another status writer could post a superseded generation back under the same name), and otherwise merges nothing (fail closed). Its runs
+are serialized in one group, so main moves under it only by a merge outside the step, in the second between that read
+and the merge (GitHub offers no base-sha fence). Main's CI evidence can also change (a run finishing red) before the sweep
+it starts records the new generation; until then the checkpoint still names the old one. Engineering accepted both
+residuals on Dec 15 (00:57 PT): the first is no worse than GitHub's auto-merge and the expected head still fences the
+pull request; for the second, the next sweep re-judges and arm-check refuses a success not on the current generation.
+Conditions: the kill switch stays, a post-merge check that main stayed green is recorded after the step's first merges,
+and the head lock returns only once this slice is live. `MERGE_STEP` unset is the kill switch (back to arming). merge-rule's scoped
+writers take head locks only while `MERGE_STEP` is on, so the head lock can't return without the merge step. Rollout:
+this slice and slices 2-3 on main, a sweep re-tags every success, the Chief turns off "Allow auto-merge", `MERGE_STEP=on`,
+the CI lane records that main's CI stayed green on the step's first merges, then `FLEET_MERGERULE` and
+`MERGE_RULE_HEAD_LOCK` unset.
+
+Carrying the checkpoint (S-A; Engineering, Dec 17: "S-A carries under conditions 2 to 5, i.e. exactly when a sweep would
+record the same generation, and the status says carried."). A squash onto main M makes commit C with no checkpoint, so
+until a sweep recorded one nothing else merged, and with head locks no writer would. The generation hashes main's CI
+evidence, not its head, so a merge alone does not change it. `merge-rule --sha C --carry M,PR,GENERATION --post` records
+it on C, in a job of its own that holds the status poster's token and no merging one ("No job may hold both 'can merge'
+and 'can post merge-rule'"), under the global writer's lock, so no sweep writes a checkpoint while it runs. What it is
+handed is untrusted text; it re-derives the rest. It posts only when: main's evidence, read as a sweep reads it, hashes
+to GENERATION; C's only parent is M and C is still main's head; what C changed against M (the commit as GitHub stores
+it, every page, each name and previous name, never the pull request's own file list, which follows its head) touches no
+rule input (`sensitive_paths` and the catalog's `global_triggers`, one definition, `RuleInputs`); M's checkpoint, by
+the status poster, names GENERATION; and, read last, C has no checkpoint of the status poster's at all: one already
+there is a sweep's and newer, and posting over it could put back a generation main has left. The status is `pending`,
+its description the bare generation (what arm-check and every writer match), its target_url
+`carried-from=M&pr=N&generation=`; the pull request's number is only named there. It is never a verdict on main's CI:
+when main's CI says something new the generation changes, nothing more is carried, and the sweep that follows records
+the new one. Between that last read and the post, only a writer outside the lock could write C's checkpoint: a
+cancelled writer's request still in flight, or a post made by hand. That is an OPEN residual, awaiting Engineering's
+disposition, and not the accepted one above: that acceptance covers an obsolete verdict on a head that has moved, while
+a late C/G1 post landing after C/G2 is a checkpoint on a commit that is still main's head. What such a post can do is
+bounded twice (Eng Lead, Dec 18, the late-carry recompute): just before merging, the merge step hashes main's evidence
+again, as a sweep does, with the merge job's own GITHUB_TOKEN (actions, checks and statuses: read; never the App's), and
+merges nothing unless that hash, the checkpoint's generation and the snapshot's are one ("superseded" otherwise, and no
+merge when it can't be read); the carry, re-hashing before it posts, refuses with "superseded" too; and a sweep that
+finds main's checkpoint naming any generation but the one it hashes restores its own, logging "restoring generation".
 ## Code slice and activation boundary
 
 The safe implementation is not a concurrency-expression-only edit. Moving the

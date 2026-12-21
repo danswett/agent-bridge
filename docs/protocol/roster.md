@@ -279,6 +279,26 @@ nothing, and like `laneHold` it is never stamped in `fieldObservedAt`. `fleet li
 other than the dark shard reader ignore a member they lack, so it publishes live; the shard flip's reader floor must include
 this member.
 
+### Mail held behind a turn
+
+Relays advertise `rosterTurnHoldV1`. Only on that connection does a host add optional session
+`turnHold: { since, held, urgent }` while a headless session's keeper holds mail behind its open turn (FABLE-TURNS-REVIEW
+step 2). `since` is when that turn began, `held` how many messages wait (at least 1) and `urgent` how many of them are urgent
+(0 to `held`). It comes from the keeper's turn report and is absent when nothing is held or the report is more than five
+minutes old, which readers treat as none or unknown. The object has exactly those three members; anything else rejects the
+record. Counts only: no sender, text or id, and it grants nothing. It is never stamped in `fieldObservedAt`. `fleet list`
+adds a trailing `held: N behind a turn since HH:MM` column (local time, with `(U urgent)` when any are), and `--json`
+carries it on the row. Host readers other than the dark shard reader ignore a member they lack.
+
+### Replaced session
+
+Relays advertise `rosterReplacesV1`. Only on that connection does a host add optional session `replaces`: the canonical full
+session id the launcher said this launch replaces (`fleet launch --replaces`, MCP `replaces`), recorded with the launch and
+published for the process that launch started. It is never a name, never guessed and never inherited by a resume; anything
+other than a canonical session id rejects the record. Nothing acts on it yet. Like `turn` it is never stamped in
+`fieldObservedAt`, `fleet list --json` carries it on the row, and it publishes live; the shard flip's reader floor must
+include this member.
+
 ### Stop intent (roster cut 16a, dark)
 
 Relays advertise `rosterStopIntentV1` (#5743; design/roster-contract.md "View, identity and lifecycle"). Only on that
