@@ -223,6 +223,23 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.NotEqual(0, await InboxCommands.ClearEndedAsync(["inbox", "clear-ended"], root, () => false, new StringReader("yes\n"), TextWriter.Null, TextWriter.Null, Call));
         Assert.Equal(4, store.HeldSessions().Sum(s => s.Ops));
     }
+
+    // #8593 Gdnac: a suspended launch's session (an update stopped its keeper; a new keeper resumes it) is neither discovered nor connected,
+    // yet its queued mail is kept for the resume: clear-ended neither lists nor clears it.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void Clear_ended_keeps_a_suspended_launchs_mail()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        var suspended = Guid.NewGuid().ToString("D");
+        Assert.Null(store.Adopt(Guid.NewGuid(), Guid.NewGuid(), suspended));
+        foreach (var s in new[] { suspended, "gone" }) { Assert.Null(Admit(store, s).Refused); }
+        var preview = System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { }), _ => false));
+        Assert.Equal(1, preview.GetProperty("ops").GetInt32());
+        inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { apply = true, expect = preview.GetProperty("expect").GetString() }), _ => false);
+        Assert.Equal(new (string, int)[] { (suspended, 1) }, store.HeldSessions());
+    }
+
     // #7218 verdict follow-up: an agent's headless launch keeps its authenticated agent origin on the first prompt (never a person's), as an
     // agent's later mail does; a person's launch stays a person's.
     [Theory]

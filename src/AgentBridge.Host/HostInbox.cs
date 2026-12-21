@@ -134,7 +134,10 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
         { throw new ArgumentException("inbox.clear-ended takes {} to preview or {apply: true, expect: <digest previewed>}"); }
         var who = account();
         var store = Open(who) ?? throw new InvalidOperationException("refused: no account is signed in, so there is no inbox store");
-        var ended = store.HeldSessions().Where(s => !live(s.Session)).Select(s => (s.Session, Ops: store.OpsOf(s.Session))).ToList();
+        // Gdnac: a suspended launch's session (an update stopped its keeper; a resume loads it again) has no keeper and is not discovered,
+        // but its mail waits for the resume, so it has not ended; re-read per check, as ClearSessions re-checks per batch.
+        bool kept(string s) => live(s) || store.LaunchOf(s) is { } r && store.Launch(r) is { Suspended: true };
+        var ended = store.HeldSessions().Where(s => !kept(s.Session)).Select(s => (s.Session, Ops: store.OpsOf(s.Session))).ToList();
         var ops = ended.Sum(s => s.Ops.Count);
         var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
             string.Join("\n", ended.Select(s => s.Session + "\t" + string.Join(",", s.Ops)).Prepend(who)))));
@@ -142,7 +145,7 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
         if (!data.TryGetProperty("apply", out a) || !a.GetBoolean()) { return new { sessions = list, ops, expect = digest }; }
         if (!data.TryGetProperty("expect", out e) || e.GetString() != digest)
         { throw new InvalidOperationException("refused: the ended sessions' mail changed since the preview; preview again"); }
-        var cleared = store.ClearSessions(ended, s => !live(s));
+        var cleared = store.ClearSessions(ended, s => !kept(s));
         log?.Invoke($"inbox: the person cleared {cleared} of {ops} operations of {ended.Count} ended sessions");
         Restuck(store);
         return new { sessions = list, ops, cleared };
