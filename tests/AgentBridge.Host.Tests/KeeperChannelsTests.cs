@@ -88,7 +88,7 @@ public sealed class KeeperChannelsTests
         channels.Registered(request, old);
         Assert.Equal("reported", Result(channels.Report(old, Turn(request, "acp-turn-1"), now)));
         Assert.Equal("reported", Result(channels.Report(old, Turn(request, null), now))); // the keeper reconnects as this report is taken
-        Assert.Null(channels.BetweenSince(request));
+        Assert.Null(channels.Between(request));
     }
     // FABLE-TURNS-REVIEW step 1: the keeper's turn report, taken only over its own registered connection, said in the log when it changes,
     // forgotten when the turn ends or the connection closes, and not believed once stale.

@@ -1,7 +1,7 @@
 using AgentBridge.Inbox.Keeper;
 using Xunit;
 
-// FABLE-TURNS-REVIEW step 1: the keeper reports its turn to its host on each change, over each new connection, and every Refresh while a turn
+// FABLE-TURNS-REVIEW step 1: the keeper reports its turn to its host on each change, over each new connection, and every Refresh, in a turn or between turns (#9046),
 // stays open; a failed report is tried again, logged once per run of failures.
 public sealed class KeeperTurnReportTests
 {

@@ -555,13 +555,15 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         }
     }
 
-    // #8991: work in flight no longer holds an update once the session's keeper has said, after that work last moved, that it is between
-    // turns, and has kept saying so for SettledAfter (a receipt may trail the keeper's report that its turn ended).
+    // #8991: work in flight no longer holds an update once the session's keeper has said that it is between turns, and has kept saying so for
+    // SettledAfter after that work last moved (a receipt may trail the keeper's report that its turn ended). #9046: the keeper's last such
+    // report must be fresh (a keeper gone silent is not believed), and the time counts from the later of its first report and the last move.
     public static readonly TimeSpan SettledAfter = KeeperTurnReport.Stale;
-    bool Settled(Guid request, string session, DateTimeOffset moved) => Channels.BetweenSince(request) is { } since && since >= moved && clock() - since >= SettledAfter;
+    bool Settled(Guid request, string session, DateTimeOffset moved) => Channels.Between(request) is { } b && clock() - b.Last < KeeperTurnReport.Stale
+        && b.Last - (b.First > moved ? b.First : moved) >= SettledAfter;
 
     // Why a session holds an update, for the log the owner reads: its keeper's open turn, or work in flight its keeper has not said is done.
-    string InTurn(string session) => Channels.TurnOf(session, clock()) is { } open
+    string InTurn(string session) => Channels.ReportedTurnOf(session) is { } open
         ? $"is in a turn (open since {open.Turn.Since.UtcDateTime:HH:mm:ss}Z)"
         : $"has work in flight its keeper has not reported finished (let go {SettledAfter.TotalMinutes:0} min after its keeper says it is between turns)";
     Dictionary<Guid, string> Connected(InboxStore current) => Channels.Connected()

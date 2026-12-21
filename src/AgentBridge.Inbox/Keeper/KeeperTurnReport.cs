@@ -7,7 +7,7 @@ public sealed record KeeperTurn(string Turn, DateTimeOffset Since, int Held, int
 
 // FABLE-TURNS-REVIEW step 1 (inbox-contract §6): the keeper tells its host when a turn opens, while it stays open (held and urgent counts), and
 // when it ends, so the host can show mail held behind a turn instead of a silent "queued". Sent on each change, again over each new connection
-// (a host restart forgets every report), and refreshed while a turn stays open, so a report older than Stale means the keeper stopped reporting.
+// (a host restart forgets every report), and refreshed every Refresh, open turn or not (#9046), so a report older than Stale means the keeper stopped reporting.
 public static class KeeperTurnReport
 {
     public const string Op = "keeper.turn";
@@ -15,7 +15,7 @@ public static class KeeperTurnReport
 
     // Whether to report now, given what was last reported, over which connection and when (null: nothing reported yet, or the last send failed).
     public static bool Due(KeeperTurn? now, object? channel, (KeeperTurn? Turn, object? Channel, DateTimeOffset At)? last, DateTimeOffset at) =>
-        last is not { } l || !ReferenceEquals(l.Channel, channel) || l.Turn != now || now is not null && at - l.At >= Refresh;
+        last is not { } l || !ReferenceEquals(l.Channel, channel) || l.Turn != now || at - l.At >= Refresh;
 
     public static async Task RunAsync(Func<KeeperTurn?> turn, Func<object?> channel, Func<KeeperTurn?, CancellationToken, Task<string?>> send,
         Func<DateTimeOffset> clock, Action<string> log, TimeSpan every, CancellationToken ct)
