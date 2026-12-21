@@ -269,6 +269,7 @@ public class ClaudeOtherTests
         Assert.False(Holds(s[5], Listed(r => { r[4] = "    1. [√] Cat"; r[6] = "    2. [√] Dog"; r[8] = "    3. [√] a goldfish"; r[9] = "  >    Submit"; r[11] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
         Assert.False(Holds(s[5], Listed(r => { r[4] = "    1. [ ] Cat"; r[6] = "    2. [ ] Dog"; r[8] = "    3. [√] a goldfish"; r[9] = "  >    Submit"; r[11] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
         Assert.False(Holds(s[5], Listed(r => { r[4] = "    1. [ ] Cat"; r[6] = "    2. [√] Dog"; r[8] = "    3. [√] a goldfis"; r[9] = "  >    Submit"; r[11] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
+        Assert.False(Holds(s[5], Listed(r => { r[3] = "  Which pets do you want to rehome?"; r[4] = "    1. [ ] Cat"; r[6] = "    2. [√] Dog"; r[8] = "    3. [√] a goldfish"; r[9] = "  >    Submit"; r[11] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
         Assert.DoesNotContain("goldfish", plan.Keys.Describe());
     }
 
@@ -303,5 +304,105 @@ public class ClaudeOtherTests
     {
         var (screen, problem) = ClaudeOther.Read(Listed(change), PetsField);
         Assert.True(screen is null && problem is not null, what);
+    }
+
+    // #42 part b: a form of several questions, as walk B read it from a live Claude Code 2.1.351 (issue #42, 120x45).
+    static readonly ClaudeField Size = new("Pick a size", false, ["Small", "Large"]) { Header = "Size" };
+    static readonly ClaudeField Toppings = new("Pick toppings", true, ["Cheese", "Ham", "Olives"]) { Header = "Toppings" };
+    static readonly ClaudeForm Pizza = new([Size, Toppings]);
+    const string Switching = "  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel";
+
+    static List<string> Sizing(Action<List<string>>? change = null)
+    {
+        List<string> rows = [Rule, "  Ask  Size   Toppings   Submit", "", "  Pick a size", "  > 1. Small", "       Single serving", "    2. Large",
+            "       Shares between two", "    3. Type something else", "", Switching];
+        change?.Invoke(rows);
+        return rows;
+    }
+
+    static List<string> Topping(Action<List<string>>? change = null)
+    {
+        List<string> rows = [Rule, "  Ask  Size √   Toppings   Submit", "", "  Pick toppings", "  > 1. [ ] Cheese", "           Mozzarella base", "    2. [ ] Ham",
+            "           Sliced cured ham", "    3. [ ] Olives", "           Black olives", "    4. [ ] Type something else", "       Next", "",
+            "  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"];
+        change?.Invoke(rows);
+        return rows;
+    }
+
+    static List<string> Reviewed(string toppings = "Cheese, extra basil", Action<List<string>>? change = null)
+    {
+        List<string> rows = [Rule, "  Ask  Size √   Toppings √   Submit", "", "  Size:      medium-ish", "  Toppings:  " + toppings, "", "  > 1. Submit answers",
+            "    2. Cancel", "", Switching];
+        change?.Invoke(rows);
+        return rows;
+    }
+
+    static AnswerRequest Ordered(object size, object toppings) => new()
+    {
+        Id = "s1", Request = Guid.NewGuid().ToString("D"), Question = "toolu_1",
+        Fields = new Dictionary<string, JsonElement> { [Size.Name] = JsonSerializer.SerializeToElement(size), [Toppings.Name] = JsonSerializer.SerializeToElement(toppings) },
+    };
+
+    static bool Held(KeySend send, List<string> rows) =>
+        (send.Expect ?? []).All(e => e.Row < rows.Count && rows[e.Row].TrimEnd(' ') == e.Text) && (send.Checks ?? []).All(c => c.Passes(rows));
+
+    [Fact]
+    public void A_form_with_words_is_typed_a_question_at_a_time_each_send_held_to_the_screen_then_and_its_review_is_left_to_the_machine()
+    {
+        var answer = Ordered(new { other = "medium-ish" }, new object[] { "Cheese", new { other = "extra basil" } });
+        var (plan, refused) = ClaudeOther.Form(Pizza, answer);
+        Assert.Null(refused);
+        Assert.True(plan!.SubmitsDirectly);
+        Assert.Empty(plan.Keys.Sends);
+        Assert.Equal([("Pick a size", "medium-ish"), ("Pick toppings", "Cheese, extra basil")], plan.Fields);
+
+        var size = ClaudeOther.Step(Pizza, answer, 0, Sizing()).Keys!.Sends;
+        Assert.Equal([KeyPlan.Down + KeyPlan.Down, "medium-ish", ""], size.Select(s => s.Text));
+        const string Submitting = "  ↑/↓ to navigate · enter to submit · ctrl+g to edit in Notepad · esc to cancel";
+        Assert.True(Held(size[0], Sizing()));
+        Assert.True(Held(size[1], Sizing(r => { r[4] = "    1. Small"; r[8] = "  > 3. Type something else"; r[10] = Submitting; })));
+        Assert.True(Held(size[2], Sizing(r => { r[4] = "    1. Small"; r[8] = "  > 3. medium-ish"; r[10] = Submitting; })));
+        Assert.False(Held(size[2], Sizing(r => { r[4] = "    1. Small"; r[8] = "  > 3. medium"; r[10] = Submitting; })));
+
+        // The list's free-text row has Next under it in a form, not Submit, and its Enter goes on to the review.
+        var tops = ClaudeOther.Step(Pizza, answer, 1, Topping()).Keys!.Sends;
+        Assert.Equal([" ", KeyPlan.Down, KeyPlan.Down, KeyPlan.Down, "extra basil", "", ""], tops.Select(s => s.Text));
+        const string Confirming = "  ↑/↓ to navigate · enter to confirm · ctrl+g to edit in Notepad · esc to cancel";
+        Assert.True(Held(tops[4], Topping(r => { r[4] = "    1. [√] Cheese"; r[10] = "  > 4. [ ] Type something else"; r[13] = Confirming; })));
+        Assert.True(Held(tops[5], Topping(r => { r[4] = "    1. [√] Cheese"; r[10] = "  > 4. [√] extra basil"; r[13] = Confirming; })));
+        Assert.True(Held(tops[6], Topping(r => { r[4] = "    1. [√] Cheese"; r[10] = "    4. [√] extra basil"; r[11] = "  >    Next"; r[13] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
+        // Next is held to every row as answered too (#9102 review, Q16): a tick changed at the machine in the gap is never sent.
+        Assert.False(Held(tops[6], Topping(r => { r[4] = "    1. [√] Cheese"; r[6] = "    2. [√] Ham"; r[10] = "    4. [√] extra basil"; r[11] = "  >    Next"; r[13] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
+        Assert.False(Held(tops[6], Topping(r => { r[10] = "    4. [√] extra basil"; r[11] = "  >    Next"; r[13] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
+        Assert.False(Held(tops[6], Topping(r => { r[3] = "  Pick sauces"; r[4] = "    1. [√] Cheese"; r[10] = "    4. [√] extra basil"; r[11] = "  >    Next"; r[13] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
+        Assert.Contains("answer at the machine", ClaudeOther.Step(Pizza, answer, 1, Sizing()).Problem);
+
+        // The review screen is not submitted from here yet (#42 part b-2): that step types nothing.
+        Assert.Contains("finish it at the machine", ClaudeOther.Step(Pizza, answer, 2, Reviewed()).Problem);
+    }
+
+    [Fact]
+    public void A_forms_plain_choice_is_selected_on_its_own_row_and_a_form_it_cannot_read_back_is_refused_before_a_key()
+    {
+        var answer = Ordered("Large", new object[] { new { other = "extra basil" } });
+        Assert.Equal([("Pick a size", "Large"), ("Pick toppings", "extra basil")], ClaudeOther.Form(Pizza, answer).Plan!.Fields);
+        var size = ClaudeOther.Step(Pizza, answer, 0, Sizing()).Keys!.Sends;
+        Assert.Equal([(KeyPlan.Down, false), ("", true)], size.Select(s => (s.Text, s.Enter)));
+        Assert.True(Held(size[1], Sizing(r => { r[4] = "    1. Small"; r[6] = "  > 2. Large"; })));
+        Assert.False(Held(size[1], Sizing()));
+
+        // A list with no words of its own steps past its free-text row and is held, at Next, to every row as answered.
+        var plain = Ordered(new { other = "medium-ish" }, new object[] { "Ham" });
+        var tops = ClaudeOther.Step(Pizza, plain, 1, Topping()).Keys!.Sends;
+        Assert.Equal([KeyPlan.Down, " ", KeyPlan.Down, KeyPlan.Down, KeyPlan.Down, ""], tops.Select(s => s.Text));
+        const string Confirming = "  ↑/↓ to navigate · enter to confirm · esc to cancel";
+        Assert.True(Held(tops[5], Topping(r => { r[4] = "    1. [ ] Cheese"; r[6] = "    2. [√] Ham"; r[11] = "  >    Next"; r[13] = Confirming; })));
+        Assert.False(Held(tops[5], Topping(r => { r[4] = "    1. [ ] Cheese"; r[6] = "    2. [√] Ham"; r[8] = "    3. [√] Olives"; r[11] = "  >    Next"; r[13] = Confirming; })));
+        Assert.False(Held(tops[5], Topping(r => { r[4] = "    1. [ ] Cheese"; r[6] = "    2. [√] Ham"; r[10] = "    4. [√] Type something else"; r[11] = "  >    Next"; r[13] = Confirming; })));
+        Assert.Contains("no header", ClaudeOther.Form(new([Size, Toppings with { Header = null }]), answer).Problem);
+        Assert.Contains("at least one", ClaudeOther.Form(Pizza, Ordered(new { other = "medium-ish" }, Array.Empty<object>())).Problem);
+        Assert.Contains("unanswered", ClaudeOther.Form(Pizza, Own("medium-ish", Size.Name)).Problem);
+        Assert.Contains("not one of the choices", ClaudeOther.Form(Pizza, Ordered("Huge", new object[] { new { other = "basil" } })).Problem);
+        Assert.Contains("comma", ClaudeOther.Form(Pizza, Ordered("Large", new object[] { new { other = "basil, oil" } })).Problem);
     }
 }

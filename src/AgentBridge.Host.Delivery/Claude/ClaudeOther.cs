@@ -61,6 +61,8 @@ public static partial class ClaudeOther
     const string Label = "Type something else";
     const string Mark = "> ";
     const string Submit = "Submit";
+    const string Next = "Next";
+    const string Unseen = "Claude's question could not be found on its screen as the host knows it; answer at the machine";
     const string SubmitPad = "   ";
     const char Ticked = '\u221A';
 
@@ -69,9 +71,9 @@ public static partial class ClaudeOther
     // description), the selection on the first option where the prompt opens, then "n+1. Type something else" (and, for
     // several choices, "Submit" under it), then the footer. Anything else is not this prompt as captured, and nothing is
     // typed into what cannot be recognised.
-    public static (ClaudeOtherScreen? Screen, string? Problem) Read(IReadOnlyList<string> rows, ClaudeField field)
+    public static (ClaudeOtherScreen? Screen, string? Problem) Read(IReadOnlyList<string> rows, ClaudeField field, bool inForm = false)
     {
-        const string unseen = "Claude's question could not be found on its screen as the host knows it; answer at the machine";
+        const string unseen = Unseen;
         var box = field.Multi ? "[ ] " : "";
         var question = -1;
         for (var i = rows.Count - 1; i >= 0 && question < 0; i--) { if (rows[i].Trim(' ') == field.Name) { question = i; } }
@@ -107,7 +109,7 @@ public static partial class ClaudeOther
         if (field.Multi)
         {
             // A list of several choices has its Submit row straight under the free-text row, under no number.
-            if (at >= rows.Count || rows[at].TrimEnd(' ') != new string(' ', marked!.Length) + SubmitPad + Submit) { return (null, unseen); }
+            if (at >= rows.Count || rows[at].TrimEnd(' ') != new string(' ', marked!.Length) + SubmitPad + (inForm ? Next : Submit)) { return (null, unseen); }
             submit = at++;
         }
         for (; at < rows.Count && rows[at].Trim(' ').Length == 0; at++) { }
@@ -123,22 +125,27 @@ public static partial class ClaudeOther
     //   2. the words, only once the free-text row is the selected one and the footer offers to submit it;
     //   3. Enter, only once that row reads as the words typed, nothing more and nothing less.
     // A send whose rows do not hold types nothing, and the prompt is left as it was for the person at the machine.
-    // A list of several choices (#42) walks its options one row at a time instead (MultiPlan).
+    // A list of several choices (#42) walks its options one row at a time instead (MultiSends).
     public static (ClaudePlan? Plan, string? Problem) Plan(ClaudeForm form, AnswerRequest answer, ClaudeOtherScreen screen)
     {
         var (field, ticked, words, problem) = Words(form, answer);
         if (field is null || words is null) { return (null, problem); }
-        if (field.Multi) { return MultiPlan(field, ticked, words, screen); }
+        if (field.Multi && screen.SubmitRow < 0) { return (null, Unseen); }
+        var sends = field.Multi ? MultiSends(field, ticked, words, screen, Submit) : ChoiceSends(field, words, screen);
+        return (Recorded(field, ticked, words, new KeyPlan(sends)), null);
+    }
+
+    static List<KeySend> ChoiceSends(ClaudeField field, string words, ClaudeOtherScreen screen)
+    {
         var row = $"{screen.Marked}{(field.Options.Count + 1).ToString(CultureInfo.InvariantCulture)}. ";
         // Either case of the footer (above). There is no "contains, ignoring case" check, so the two spellings seen are named.
         ScreenRowCheck[] submits = [new(screen.FooterRow, ScreenCheck.WithAny, ["Enter to submit", "enter to submit"]), new(screen.FooterRow, ScreenCheck.WithNoneIgnoreCase, ["enter to select"])];
-        KeySend[] sends =
+        return
         [
             new(string.Concat(Enumerable.Repeat(KeyPlan.Down, field.Options.Count)), false, 0, MoveMs, screen.Rows),
             new(words, false, 0, WordsMs, [new(screen.OtherRow, row + Label)], submits),
             new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, [new(screen.OtherRow, row + words)], submits),
         ];
-        return (new(new KeyPlan(sends), [(field.Name, words)]) { SubmitsDirectly = true }, null);
     }
 
     // A list of several choices, as walk C on #42 drove it, each send held to the row it acts on:
@@ -147,12 +154,14 @@ public static partial class ClaudeOther
     //      send is held instead to the prompt exactly as it was read);
     //   2. the words, only once the free-text row is the selected one, unticked, and the footer offers "enter to confirm";
     //   3. Enter, only once that row reads as ticked and as the words typed, which moves the selection to Submit;
-    //   4. Enter, only once Submit is the selected row under it and every option and the free-text row read ticked or not
-    //      as the answer has them, the free-text row as the words (walk C, C4): Enter sends whatever is ticked then, so a
-    //      tick changed at the machine in the gap is never sent as the answer (#9102 review, Q16).
-    static (ClaudePlan? Plan, string? Problem) MultiPlan(ClaudeField field, IReadOnlySet<int> ticked, string words, ClaudeOtherScreen screen)
+    //   4. Enter, only once the commit row (Submit, or Next in a form) is the selected row under it and every option and
+    //      the free-text row read ticked or not as the answer has them, the free-text row as the words or unticked (walk C,
+    //      C4; walk B): Enter sends whatever is ticked then, so a tick changed at the machine in the gap is never sent (#9102
+    //      review, Q16), and to the question's own row, so a same-layout list asked in its place is not answered.
+    // With no words (a form's list, walk B), Down from the free-text row while it is selected and unticked, for step 2 and 3.
+    // In a form the row under the free-text row is Next, and its Enter goes on to the next question or the review.
+    static List<KeySend> MultiSends(ClaudeField field, IReadOnlySet<int> ticked, string? words, ClaudeOtherScreen screen, string commit)
     {
-        if (screen.SubmitRow < 0 || screen.OptionRows.Count != field.Options.Count) { return (null, "Claude's question could not be found on its screen as the host knows it; answer at the machine"); }
         var pad = new string(' ', screen.Marked.Length);
         string Row(int i, bool selected, bool tick, string label) =>
             $"{(selected ? screen.Marked : pad)}{(i + 1).ToString(CultureInfo.InvariantCulture)}. [{(tick ? Ticked : ' ')}] {label}";
@@ -171,13 +180,59 @@ public static partial class ClaudeOther
         }
         var other = field.Options.Count;
         ScreenRowCheck[] confirms = [new(screen.FooterRow, ScreenCheck.WithAny, ["enter to confirm", "Enter to confirm"]), new(screen.FooterRow, ScreenCheck.WithNoneIgnoreCase, ["space to toggle"])];
-        sends.Add(new(words, false, 0, WordsMs, [new(screen.OtherRow, Row(other, true, false, Label))], confirms));
-        sends.Add(new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, [new(screen.OtherRow, Row(other, true, true, words))], confirms));
-        List<ScreenRow> sending = [.. field.Options.Select((label, i) => new ScreenRow(screen.OptionRows[i], Row(i, false, ticked.Contains(i), label)))];
-        sending.Add(new(screen.OtherRow, Row(other, false, true, words)));
-        sending.Add(new(screen.SubmitRow, screen.Marked + SubmitPad + Submit));
+        if (words is null) { sends.Add(new(KeyPlan.Down, false, 0, MoveMs, [new(screen.OtherRow, Row(other, true, false, Label))], confirms)); }
+        else
+        {
+            sends.Add(new(words, false, 0, WordsMs, [new(screen.OtherRow, Row(other, true, false, Label))], confirms));
+            sends.Add(new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, [new(screen.OtherRow, Row(other, true, true, words))], confirms));
+        }
+        List<ScreenRow> sending = [screen.Rows[0], .. field.Options.Select((label, i) => new ScreenRow(screen.OptionRows[i], Row(i, false, ticked.Contains(i), label)))];
+        sending.Add(new(screen.OtherRow, words is null ? Row(other, false, false, Label) : Row(other, false, true, words)));
+        sending.Add(new(screen.SubmitRow, screen.Marked + SubmitPad + commit));
         sends.Add(new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, sending, confirms));
-        return (Recorded(field, ticked, words, new KeyPlan(sends)), null);
+        return sends;
+    }
+
+    // #42 part b: a form of several questions with words of the person's own in any of them. The rows of a question are
+    // drawn only once the one before it is committed, so the form is typed a step at a time in one typing turn, each step
+    // planned from the screen as read then (AnswerService): Step(0) for the first question, Step(1) for the second, and
+    // Step(n) for the review screen that follows the last. What Claude should record, with no keys:
+    public static (ClaudePlan? Plan, string? Problem) Form(ClaudeForm form, AnswerRequest answer)
+    {
+        var fields = new List<(string, string)>();
+        var ambiguous = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var field in form.Fields)
+        {
+            var (ticked, words, problem) = Part(field, answer);
+            if (problem is not null) { return (null, problem); }
+            if (field.Header is not { Length: > 0 }) { return (null, $"\"{field.Name}\": Claude's question has no header to read its answer back by; answer at the machine"); }
+            var recorded = Recorded(field, ticked, words, new KeyPlan([]));
+            fields.AddRange(recorded.Fields);
+            if (recorded.Ambiguous is { } a) { ambiguous.UnionWith(a); }
+        }
+        return (new(new KeyPlan([]), fields, ambiguous) { SubmitsDirectly = true }, null);
+    }
+
+    // A form's step from its screen: a question's keys (Read, with Next under a list's free-text row). The review screen
+    // after the last question is not submitted from here yet (#42 part b-2), so that step types nothing.
+    public static (KeyPlan? Keys, string? Problem) Step(ClaudeForm form, AnswerRequest answer, int step, IReadOnlyList<string> rows)
+    {
+        var (plan, refused) = Form(form, answer);
+        if (plan is null) { return (null, refused); }
+        if (step == form.Fields.Count) { return (null, "Claude's review of the answers is not submitted from here; finish it at the machine"); }
+        var field = form.Fields[step];
+        var (screen, problem) = Read(rows, field, inForm: true);
+        if (screen is null) { return (null, problem); }
+        var (ticked, words, _) = Part(field, answer);
+        if (field.Multi) { return (new KeyPlan(MultiSends(field, ticked, words, screen, Next)), null); }
+        if (words is not null) { return (new KeyPlan(ChoiceSends(field, words, screen)), null); }
+        var index = ticked.Single();
+        ScreenRowCheck[] selects = [new(screen.FooterRow, ScreenCheck.WithAny, ["enter to select", "Enter to select"])];
+        var sends = new List<KeySend>();
+        if (index > 0) { sends.Add(new(string.Concat(Enumerable.Repeat(KeyPlan.Down, index)), false, 0, MoveMs, screen.Rows)); }
+        sends.Add(new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs,
+            index > 0 ? [new(screen.OptionRows[index], $"{screen.Marked}{(index + 1).ToString(CultureInfo.InvariantCulture)}. {field.Options[index]}")] : screen.Rows, selects));
+        return (new KeyPlan(sends), null);
     }
 
     // Whether the answer is words of the person's own for a question asked by itself: what AnswerService sends this
@@ -188,14 +243,14 @@ public static partial class ClaudeOther
 
     // What Claude should record for the words, with no keys: for an answer already typed that is read again later
     // (a resend, a restart), when there is no screen to plan from and nothing more to type.
-    public static ClaudePlan? Expected(ClaudeForm form, AnswerRequest answer) =>
-        Words(form, answer) is ({ } field, var ticked, { } words, _) ? Recorded(field, ticked, words, new KeyPlan([])) : null;
+    public static ClaudePlan? Expected(ClaudeForm form, AnswerRequest answer) => form.Fields.Count > 1 ? Form(form, answer).Plan
+        : Words(form, answer) is ({ } field, var ticked, { } words, _) ? Recorded(field, ticked, words, new KeyPlan([])) : null;
 
     // Claude records a list of several choices as the ticked labels in list order, then the words, joined by ", ".
-    static ClaudePlan Recorded(ClaudeField field, IReadOnlySet<int> ticked, string words, KeyPlan keys) => field.Multi
-        ? new(keys, [(field.Name, string.Join(", ", ticked.Order().Select(i => field.Options[i]).Append(words)))],
+    static ClaudePlan Recorded(ClaudeField field, IReadOnlySet<int> ticked, string? words, KeyPlan keys) => field.Multi
+        ? new(keys, [(field.Name, string.Join(", ", ticked.Order().Select(i => field.Options[i]).Concat(words is null ? [] : [words])))],
             ClaudePlanner.Joinable(field) ? new HashSet<string>(StringComparer.Ordinal) { field.Name } : null) { SubmitsDirectly = true }
-        : new(keys, [(field.Name, words)]) { SubmitsDirectly = true };
+        : new(keys, [(field.Name, words ?? field.Options[ticked.Single()])]) { SubmitsDirectly = true };
 
     static bool IsOther(JsonElement value) => value.ValueKind == JsonValueKind.Object && value.TryGetProperty("other", out _);
 
@@ -203,38 +258,58 @@ public static partial class ClaudeOther
     {
         var none = new SortedSet<int>();
         if (form.Fields is not [var field]) { return (null, none, null, "an answer of your own can be typed only into a question asked by itself; answer at the machine"); }
+        if (answer.Fields is null || !answer.Fields.ContainsKey(field.Name)) { return (null, none, null, $"\"{field.Name}\": no answer of your own was given"); }
+        var (ticked, words, problem) = Part(field, answer);
+        if (problem is not null || words is null) { return (null, none, null, problem ?? $"\"{field.Name}\": no answer of your own was given"); }
+        return (field, ticked, words, null);
+    }
+
+    // One question's answer: the options chosen or ticked, and the words of the person's own if any; or why it cannot be typed.
+    static (IReadOnlySet<int> Ticked, string? Words, string? Problem) Part(ClaudeField field, AnswerRequest answer)
+    {
         var ticked = new SortedSet<int>();
+        if (answer.Fields is null || !answer.Fields.TryGetValue(field.Name, out var value) || value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+        { return (ticked, null, $"Claude's prompt cannot leave \"{field.Name}\" unanswered; choose a value for it"); }
         JsonElement? given = null;
-        if (answer.Fields is not null && answer.Fields.TryGetValue(field.Name, out var value))
+        if (!field.Multi)
         {
-            if (!field.Multi) { given = value; }
-            else if (value.ValueKind == JsonValueKind.Array)
+            if (value.ValueKind == JsonValueKind.String)
             {
-                foreach (var item in value.EnumerateArray())
-                {
-                    if (IsOther(item))
-                    {
-                        if (given is not null) { return (null, none, null, $"\"{field.Name}\": only one answer of your own can be given"); }
-                        given = item;
-                        continue;
-                    }
-                    var index = item.ValueKind == JsonValueKind.String ? field.Options.ToList().IndexOf(item.GetString()!) : -1;
-                    if (index < 0) { return (null, none, null, $"\"{field.Name}\": not one of the choices"); }
-                    ticked.Add(index);
-                }
+                var index = field.Options.ToList().IndexOf(value.GetString()!);
+                if (index < 0) { return (ticked, null, $"\"{field.Name}\": not one of the choices"); }
+                ticked.Add(index);
+                return (ticked, null, null);
             }
+            given = value;
+        }
+        else if (value.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in value.EnumerateArray())
+            {
+                if (IsOther(item))
+                {
+                    if (given is not null) { return (ticked, null, $"\"{field.Name}\": only one answer of your own can be given"); }
+                    given = item;
+                    continue;
+                }
+                var index = item.ValueKind == JsonValueKind.String ? field.Options.ToList().IndexOf(item.GetString()!) : -1;
+                if (index < 0) { return (ticked, null, $"\"{field.Name}\": not one of the choices"); }
+                ticked.Add(index);
+            }
+            // A list submitted with nothing ticked records no answer to it at all (walk B), so it is refused.
+            if (given is null) { return ticked.Count > 0 ? (ticked, null, null) : (ticked, null, $"\"{field.Name}\": choose at least one option"); }
         }
         if (given is not { ValueKind: JsonValueKind.Object } asked || !asked.TryGetProperty("other", out var other) || other.ValueKind != JsonValueKind.String)
-        { return (null, none, null, $"\"{field.Name}\": no answer of your own was given"); }
+        { return (ticked, null, $"\"{field.Name}\": no answer of your own was given"); }
         var words = InjectableText.Flatten(InjectableText.Collapse(other.GetString()!));
-        if (words.Length == 0) { return (null, none, null, $"\"{field.Name}\": the other answer is empty"); }
-        if (words.Length > MaxWords) { return (null, none, null, $"\"{field.Name}\": an answer of your own longer than {MaxWords} characters cannot be checked on Claude's screen; shorten it, or answer at the machine"); }
+        if (words.Length == 0) { return (ticked, null, $"\"{field.Name}\": the other answer is empty"); }
+        if (words.Length > MaxWords) { return (ticked, null, $"\"{field.Name}\": an answer of your own longer than {MaxWords} characters cannot be checked on Claude's screen; shorten it, or answer at the machine"); }
         // Claude joins a list's answers with ", ", so words holding a comma, or reading as one of the options, record the
         // same as some other answer, and the record could not show which was given.
         if (field.Multi && words.Contains(',', StringComparison.Ordinal))
-        { return (null, none, null, $"\"{field.Name}\": an answer of your own to a list of several choices cannot hold a comma, which Claude's record could not tell apart; answer at the machine"); }
+        { return (ticked, null, $"\"{field.Name}\": an answer of your own to a list of several choices cannot hold a comma, which Claude's record could not tell apart; answer at the machine"); }
         if (field.Multi && field.Options.Any(o => InjectableText.Flatten(o) == words))
-        { return (null, none, null, $"\"{field.Name}\": that answer of your own reads as one of the options; tick the option instead"); }
+        { return (ticked, null, $"\"{field.Name}\": that answer of your own reads as one of the options; tick the option instead"); }
         // Shown on a row and read back from it, so every character must be exactly one cell: then the row after typing is as
         // long as the words, and "reads as the words" means what it says. Refused before any key unless that is PROVED, and it
         // is proved by where the character is, never by a table of widths. Twice a width check stood here and twice it let a
@@ -243,8 +318,8 @@ public static partial class ClaudeOther
         // and U+232A for one cell each (#7986 review, P1, at 85ce16bc4 and again at c85306dff). A missed wide character
         // admits; so nothing here depends on having listed them all. Composer.Cells stays as a second check only.
         if (!words.All(OneCell) || AgentReplies.Composer.Cells(words) != words.Length)
-        { return (null, none, null, $"\"{field.Name}\": this answer holds characters that cannot be checked on Claude's screen; answer at the machine"); }
-        return (field, ticked, words, null);
+        { return (ticked, null, $"\"{field.Name}\": this answer holds characters that cannot be checked on Claude's screen; answer at the machine"); }
+        return (ticked, words, null);
     }
 
     // One display cell, for certain: printable ASCII, or a letter, digit, mark of punctuation or symbol in a block that holds
