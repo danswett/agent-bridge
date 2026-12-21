@@ -354,6 +354,28 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await update;
     }
 
+    // #8992: the minute tick is the updater's own clock (a TimeProvider timer posted to the UI), not a XAML DispatcherTimer, which
+    // stopped for hours after a layout cycle the app survived. Each minute ticks, a due check runs, and once stopped nothing more does.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_minute_tick_is_the_updaters_own_clock_and_stops_when_asked()
+    {
+        await StartOldHostAsync();
+        await QuietTicksAsync(1);
+        var checks = updater.Checks;
+        auto.StartClock();
+        auto.StartClock();
+        time.Advance(AutoUpdater.CheckEvery);
+        await Wait.UntilAsync(() => updater.Checks > checks, "the clock's tick to check");
+
+        auto.StopClock();
+        await Task.Delay(200);
+        checks = updater.Checks;
+        time.Advance(AutoUpdater.CheckEvery + AutoUpdater.TickEvery);
+        await Task.Delay(200);
+        Assert.Equal(checks, updater.Checks);
+    }
+
     // A press of Restart to update claims the install while the tick is still looking: the tick's host restart, which
     // follows its look, does not go ahead over that claim (and goes ahead once the claim is gone).
     [Fact]
