@@ -292,6 +292,22 @@ public sealed partial class InboxStoreTests
     }
 
     [Fact]
+    public void An_unacked_cancel_settling_at_its_final_revision_never_raises_the_charged_db()
+    {
+        var limits = StoreLimits.Default with { Db = InboxStore.BootstrapDb + (992L << 10) };
+        using var s = Open(limits: limits);
+        var cancel = E(1, "", Verb.CancelTurn);
+        Assert.Equal("ok", R(s, cancel));
+        var seq = 2;
+        while (R(s, E(seq)) == "ok") { seq++; }
+        var id = cancel.Fields.OperationId;
+        for (var rev = 1; rev < InboxStore.MaxRevisions - 1; rev++) { Assert.Null(s.Transition(id, rev, new Receipt(S.CancelRequested, false, $"r{rev}"))); }
+        var before = s.Usage().Db;
+        Assert.Null(s.Transition(id, InboxStore.MaxRevisions - 1, new Receipt(S.CancelRequested).Move(S.Cancelled)));
+        Assert.InRange(s.Usage().Db, 1, Math.Min(before, limits.Db));
+    }
+
+    [Fact]
     public void Transitions_never_raise_the_charged_db_even_when_receipt_pages_split_in_many_stores()
     {
         var reason = new string('r', InboxStore.MaxReasonBytes);

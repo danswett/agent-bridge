@@ -80,10 +80,11 @@ public sealed partial class InboxStore
             (SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()),
             (SELECT freelist_count * page_size FROM pragma_freelist_count(), pragma_page_size()), coalesce(sum(max(0, $2 - d)), 0),
             (SELECT coalesce(sum(($4 - revision) * $5), 0) FROM receipts WHERE {LiveRow("")}),
-            $6 + (SELECT coalesce(sum((o.payload_bytes + 4091) / 4092 * 4096 + $7 + r.revision * $5), 0) FROM operations o JOIN receipts r ON r.op = o.id)
+            $6 + (SELECT coalesce(sum((o.payload_bytes + 4091) / 4092 * 4096 + $7 + r.revision * $5), 0) FROM operations o JOIN receipts r ON r.op = o.id),
+            coalesce(sum(max(0, $1 - n * $9)), 0)
             FROM (SELECT
             sum(CASE WHEN o.verb = 3 AND r.acked = 0 THEN o.payload_bytes ELSE 0 END) p, sum(CASE WHEN o.verb IN (2, 3) THEN max(o.meta_bytes, $8) ELSE 0 END) m,
-            sum(CASE WHEN o.verb IN (2, 3) THEN (o.payload_bytes + 4091) / 4092 * 4096 + $3 ELSE 0 END) d
+            sum(CASE WHEN o.verb IN (2, 3) THEN (o.payload_bytes + 4091) / 4092 * 4096 + $3 ELSE 0 END) d, sum(o.verb IN (2, 3)) n
             FROM operations o JOIN receipts r ON r.op = o.id GROUP BY o.session HAVING sum(r.acked = 0) > 0)
         """;
 
@@ -128,11 +129,12 @@ public sealed partial class InboxStore
             c.Parameters.AddWithValue("$6", BootstrapDb);
             c.Parameters.AddWithValue("$7", OpModel);
             c.Parameters.AddWithValue("$8", metaFloor);
+            c.Parameters.AddWithValue("$9", MetaPerOp);
             using var r = c.ExecuteReader();
             r.Read();
             // Free pages are reusable by this store only: they absorb its own reservations, never another store's.
             var physical = Math.Max(size, r.GetInt64(4));
-            var store = (Used: physical - r.GetInt64(5), Model: r.GetInt64(8), Free: r.GetInt64(5), Reserved: r.GetInt64(6) + r.GetInt64(3) + r.GetInt64(7));
+            var store = (Used: physical - r.GetInt64(5), Model: r.GetInt64(8), Free: r.GetInt64(5), Reserved: r.GetInt64(6) + r.GetInt64(9) + r.GetInt64(7));
             if (other is null) { own = store; }
             u = new(u.Db + Charge(store.Used, store.Model, store.Free, store.Reserved), u.Wal + wal, u.Shm + shm,
                 u.Payload + r.GetInt64(0), u.Metadata + r.GetInt64(1), u.ReservedPayload + r.GetInt64(2), u.ReservedMetadata + r.GetInt64(3));
@@ -161,16 +163,18 @@ public sealed partial class InboxStore
         var (answer, progress) = (f.Verb == Verb.Answer, f.Verb is Verb.Answer or Verb.CancelTurn);
         // A settled ordinary row is a tombstone: it stays charged to the host (Measure) until GC, but not to its session's quota, or a
         // session no one acks for wedges for good after its lifetime's worth of mail (78 at the worst-case row charge). An acked row leaves it too.
-        var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live, paged, liveProgressMeta) = Rows($"SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3) AND {LiveRow()}), 0)," +
+        var (ordinary, sameVerb, bytes, answerPayload, progressMeta, live, paged, liveProgressMeta, progressOps) = Rows($"SELECT coalesce(sum(r.acked = 0 AND o.verb NOT IN (2, 3) AND {LiveRow()}), 0)," +
             " coalesce(sum(r.acked = 0 AND o.verb = $1), 0), coalesce(sum(CASE WHEN r.acked = 0 AND (o.verb IN (2, 3) OR " + LiveRow() + ") THEN o.payload_bytes + o.meta_bytes END), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb = 3 THEN o.payload_bytes END), 0)," +
             " coalesce(sum(CASE WHEN o.verb IN (2, 3) THEN o.meta_bytes END), 0), coalesce(sum(r.acked = 0), 0), coalesce(sum(CASE WHEN o.verb IN (2, 3)" +
-            " THEN (o.payload_bytes + 4091) / 4092 * 4096 + $2 END), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb IN (2, 3) THEN o.meta_bytes END), 0) FROM operations o JOIN receipts r" +
+            " THEN (o.payload_bytes + 4091) / 4092 * 4096 + $2 END), 0), coalesce(sum(CASE WHEN r.acked = 0 AND o.verb IN (2, 3) THEN o.meta_bytes END), 0), coalesce(sum(o.verb IN (2, 3)), 0) FROM operations o JOIN receipts r" +
             " ON r.op = o.id WHERE o.session = $0", r => (r.GetInt64(0), r.GetInt64(1), r.GetInt64(2), r.GetInt64(3), r.GetInt64(4), r.GetInt64(5),
-            r.GetInt64(6), r.GetInt64(7)), f.Destination.LogicalSessionId, (int)f.Verb, OpDb)[0];
+            r.GetInt64(6), r.GetInt64(7), r.GetInt64(8)), f.Destination.LogicalSessionId, (int)f.Verb, OpDb)[0];
         var (beforeP, beforeM) = live == 0 ? (0L, 0L) : (Math.Max(0, ReservePayload - answerPayload), Math.Max(0, ReserveMetadata - progressMeta));
         var (afterP, afterM) = (Math.Max(0, ReservePayload - answerPayload - (answer ? payload : 0)), Math.Max(0, ReserveMetadata - progressMeta - (progress ? MetaPerOp : 0)));
         var (beforeD, afterD) = (live == 0 ? 0 : Math.Max(0, ReserveDb - paged), Math.Max(0, ReserveDb - paged - (progress ? Paged(payload) + OpDb : 0)));
-        var reserve = (MaxRevisions - 1) * Future + afterD - beforeD + afterM - beforeM;
+        // The DB model charges every progress row its full OpModel, so the DB-side metadata credit counts rows at MetaPerOp, not their repriced bytes.
+        var (beforeMD, afterMD) = (live == 0 ? 0 : Math.Max(0, ReserveMetadata - progressOps * MetaPerOp), Math.Max(0, ReserveMetadata - (progressOps + (progress ? 1 : 0)) * MetaPerOp));
+        var reserve = (MaxRevisions - 1) * Future + afterD - beforeD + afterMD - beforeMD;
         // The session's own 2 MiB holds only unacknowledged work, so only unacknowledged progress draws down its protected metadata credit;
         // the host deltas keep retained progress, as the host reservation does.
         var (needP, needM) = (u.Payload + payload + u.ReservedPayload + afterP - beforeP, u.Metadata + MetaPerOp + u.ReservedMetadata + afterM - beforeM);
