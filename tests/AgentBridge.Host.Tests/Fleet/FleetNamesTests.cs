@@ -105,6 +105,20 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         Assert.Null(source.Get(Id)!.Keeper);
     }
 
+    // keeper.attention (#7646 PR 2): a headless session's keeper-raised Error attention shows as needing you, and goes when cleared.
+    [Fact]
+    public async Task A_keeper_raised_attention_shows_until_cleared()
+    {
+        Attention? raised = null;
+        source.KeeperAttention = id => id == Id ? raised : null;
+        raised = new Attention { Code = "keeper:acp-prompt-failed", Kind = AttentionKind.Error, Since = DateTimeOffset.UnixEpoch, Agent = AgentKind.Copilot, Message = "Prompts to this session keep failing." };
+        await source.KeeperAttentionChangedAsync(Id);
+        Assert.Equal(("keeper:acp-prompt-failed", NotificationClass.NeedsYou), (source.Get(Id)!.Attention?.Code, source.Get(Id)!.Class));
+        raised = null;
+        await source.KeeperAttentionChangedAsync(Id);
+        Assert.Null(source.Get(Id)!.Attention);
+    }
+
     [Fact]
     public async Task A_session_its_Copilot_named_keeps_that_name_as_its_title()
     {
@@ -116,6 +130,28 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         Assert.True(names.TryNameNew(source, Id, "SG Headless Pilot 4"));
         await source.RefreshAsync();
         Assert.Equal(("Served session", "Served session"), (source.Get(Id)!.Title, source.Get(Id)!.NamedTitle));
+    }
+
+    [Fact]
+    public async Task A_headless_session_whose_background_agent_holds_its_turn_open_reads_working()
+    {
+        var events = Path.Combine(fixture.CopilotHome, "session-state", Id, "events.jsonl");
+        Fixture.Append(events, Copilot.User("delegate it", 5), Copilot.TurnStart(6), Copilot.Assistant("", 7, tools: ["t1"]),
+            Copilot.ToolStart("t1", "task", new { name = "helper", description = "Help out", mode = "background" }, 7),
+            Copilot.SubagentStarted("t1", "a1", 7), Copilot.ToolDone("t1", 8), Copilot.TurnEnd(8), Copilot.TurnStart(9),
+            Copilot.User("the task prompt", 9, "a1"), Copilot.TurnStart(9, "a1"), Copilot.Assistant("Started it.", 10), Copilot.TurnEnd(11));
+        var owned = false;
+        source.Headless = _ => owned;
+        await source.RefreshAsync();
+        Assert.Equal((SessionStatus.Idle, 1), (source.Get(Id)!.Status, source.Get(Id)!.Activity.Background!.Agents));
+        owned = true;
+        await source.RefreshAsync();
+        var s = source.Get(Id)!;
+        Assert.Equal(SessionStatus.Working, s.Status);
+        Assert.Equal(s.TurnStartedAt ?? s.StatusSince, s.StatusSince);
+        owned = false;
+        await source.RefreshAsync();
+        Assert.Equal(SessionStatus.Idle, source.Get(Id)!.Status);
     }
 
     [Theory]
