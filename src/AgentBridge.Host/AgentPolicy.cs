@@ -40,6 +40,10 @@ public sealed record AgentPolicy
     // agents.roster.shareMetadata (#4972 R4a-0; docs/protocol/fleet-registry-extension.md, consent): the person's consent to publish
     // session metadata groups. Off unless stated true, whatever agents.restrictions says; read fresh for each publish.
     public bool RosterShareMetadata { get; init; }
+    // agents.headless.cancelStuckTurns (FABLE-TURNS-REVIEW step 9; owner decision 3, Dec 16: on by default): the host cancels a headless
+    // turn left open with mail held behind it and nothing running (StuckTurnCancelService). Unstated is on; stated false or null is off.
+    public bool? CancelStuckTurns { get; init; }
+    public bool StuckTurnCancelOn => CancelStuckTurns != false;
     public FleetRoleLaunchPolicy FleetRoleLaunch { get; init; } = FleetRoleLaunchPolicy.Off;
     public IReadOnlyList<string> FleetWorkspaces { get; init; } = [];
     public int CredentialDays { get; init; } = DefaultCredentialDays;
@@ -108,6 +112,7 @@ public sealed record AgentPolicy
                     foreach (var h in headless.EnumerateObject())
                     {
                         if (h.Name == "copilot") { policy = policy with { HeadlessCopilot = Bool(h.Value, "agents.headless.copilot", problems) }; headlessStated = true; }
+                        else if (h.Name == "cancelStuckTurns") { policy = policy with { CancelStuckTurns = Bool(h.Value, "agents.headless.cancelStuckTurns", problems) }; }
                         else { Unknown($"agents.headless.{h.Name}", problems); }
                     }
                     break;
