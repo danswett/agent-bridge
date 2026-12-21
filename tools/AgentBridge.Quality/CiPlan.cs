@@ -24,6 +24,9 @@ static partial class CiPlan
     const string BuildOnceArtifact = "product-build-${{ matrix.os }}";
     const string BuildOnceSwitch = "${{ vars.AB_CI_BUILD_ONCE == 'true' && github.event_name == 'pull_request' && matrix.os != 'windows-11-arm' && 'true' || '' }}";
     const string BuildOnceHosted = "env.BUILD_ONCE == 'true' && runner.environment == 'github-hosted'";
+    // The local composite actions a job other than product may call: neither touches an artifact (CiBuildOnceTests).
+    internal static readonly IReadOnlySet<string> BuildOnceSafeActions = new HashSet<string>(StringComparer.Ordinal) { "./.github/actions/install-trivy", "./.github/actions/arm64-foreground" };
+    const string BuildOnceRestore = "dotnet restore AgentBridge.slnx --nologo";
     const string BuildOnceShares = BuildOnceHosted + " && steps.take-build.outputs.taken != 'true' && (matrix.os == 'windows-latest' && matrix.shard == '2' || matrix.os == 'ubuntu-latest' && matrix.shard == '1')";
     // The look, unpack and stage scripts, whole: the manifest check (commit, system, SHA-256) before the unpack is in them.
     const string BuildOnceScripts = "B39F3D965942056FF9322277903FB51D9889530F833E8FB8AE94E86879DDE74F";
@@ -673,34 +676,44 @@ static partial class CiPlan
         static string Selector(YamlMappingNode step) => Child(step, "with") is YamlMappingNode with ? Scalar(with, "name") ?? Scalar(with, "pattern") ?? "" : "";
         // Either real name, by download-artifact's own matching (minimatch: * ? [..]; braces and extglobs count as a match). An
         // expression stands for its job's matrix values if it is matrix.<key>, else for one of the strings it quotes, and for
-        // anything if there is none or one holds a brace. A run: step is covered only where it says `gh run download`.
+        // anything if there is none or one holds a brace; the values it stands for are globs too (a quoted 'product-*').
+        // Whatever this matcher does not model counts as a match: a negated pattern (!x matches every other name) and a
+        // backslash (minimatch's escape). A run: step is covered where it says `gh run download` or fetches an artifact's zip.
         static bool Globs(YamlMappingNode job, string selector)
         {
             const string expression = @"\$\{\{(.*?)\}\}";
-            if (Regex.Replace(selector, expression, "").IndexOfAny(['{', '}', '(', ')', '|']) >= 0) return true;
+            var literal = Regex.Replace(selector, expression, "", RegexOptions.Singleline);
+            if (literal.IndexOfAny(['{', '}', '(', ')', '|', '\\']) >= 0 || selector.TrimStart().StartsWith('!')) return true;
+            string Glob(string text) => Regex.Replace(text, @"\[!?[^\]]+\]|.", m => m.Value switch
+            {
+                "*" => ".*", "?" => ".", { Length: > 1 } set => set.Replace("[!", "[^", StringComparison.Ordinal), var one => Regex.Escape(one),
+            }, RegexOptions.Singleline);
             string Values(string code)
             {
                 var values = Regex.Match(code.Trim(), @"^matrix\.([\w-]+)$") is { Success: true } key && Child(job, "strategy") is YamlMappingNode strategy
                     ? strategy.AllNodes.OfType<YamlMappingNode>().SelectMany(m => Child(m, key.Groups[1].Value) switch
                         { YamlScalarNode one => [one.Value ?? ""], YamlSequenceNode list => list.OfType<YamlScalarNode>().Select(v => v.Value ?? ""), _ => Array.Empty<string>() }).ToList()
                     : Regex.Matches(code, "'([^']*)'").Select(m => m.Groups[1].Value).ToList();
-                return values.Count > 0 && !values.Any(v => v.Contains('{')) ? "(?:" + string.Join("|", values.Select(Regex.Escape)) + ")" : ".*";
+                return values.Count > 0 && !values.Any(v => v.IndexOfAny(['{', '}', '(', ')', '|', '\\', '!']) >= 0) ? "(?:" + string.Join("|", values.Select(Glob)) + ")" : ".*";
             }
-            var regex = "^" + Regex.Replace(selector, expression + @"|\[!?[^\]]+\]|.", m => m.Value switch
-            {
-                "*" => ".*", "?" => ".", { Length: > 1 } set when set[0] == '[' => set.Replace("[!", "[^", StringComparison.Ordinal), { Length: > 1 } => Values(m.Groups[1].Value), var one => Regex.Escape(one),
-            }, RegexOptions.Singleline) + "$";
+            var regex = "^" + Regex.Replace(selector, expression + @"|\[!?[^\]]+\]|.", m => m.Value.StartsWith("${{", StringComparison.Ordinal) ? Values(m.Groups[1].Value) : Glob(m.Value), RegexOptions.Singleline) + "$";
             return new[] { "-ubuntu-latest", "-windows-latest" }.Any(os => Regex.IsMatch(BuildOnce + os, regex, RegexOptions.IgnoreCase));
         }
         static bool MayMatch(YamlMappingNode job, YamlMappingNode step)
         {
             var selectors = Child(step, "with") is YamlMappingNode with ? new[] { Scalar(with, "name"), Scalar(with, "pattern") }.OfType<string>().ToList() : [];
-            return selectors.Any(s => s.Contains(BuildOnce, StringComparison.OrdinalIgnoreCase)) || (Scalar(step, "run") ?? "").Contains("gh run download", StringComparison.OrdinalIgnoreCase)
+            var run = Scalar(step, "run") ?? "";
+            return selectors.Any(s => s.Contains(BuildOnce, StringComparison.OrdinalIgnoreCase)) || run.Contains("gh run download", StringComparison.OrdinalIgnoreCase)
+                || run.Contains("archive_download_url", StringComparison.OrdinalIgnoreCase) || Regex.IsMatch(run, @"/artifacts/[^\s""']*/zip", RegexOptions.IgnoreCase)
                 || Artifact(step, "download") && (selectors.Count == 0 || selectors.Any(s => Globs(job, s)));
         }
+        // The rule reads ci.yml alone, so it cannot see inside a reusable workflow or a composite action. Another job may call
+        // only the composite actions listed here, each reviewed to touch no artifact (CiBuildOnceTests reads them), and no
+        // reusable workflow at all.
+        static bool Opaque(YamlMappingNode step) => Scalar(step, "uses") is { } uses && uses.StartsWith("./", StringComparison.Ordinal) && !BuildOnceSafeActions.Contains(uses);
         foreach (var (id, job) in jobs.Where(j => j.Key != "product"))
-            if (Needs(job).Contains(BuildOnce) || Steps(job).Any(st => MayMatch(job, st)))
-                yield return $"ci.yml job {id} names, or may download, the build product's shards share ({BuildOnce}-*): only product's own steps may, and what packs, signs, publishes or attests builds from its own checkout";
+            if (Needs(job).Contains(BuildOnce) || Child(job, "uses") is not null || Steps(job).Any(st => MayMatch(job, st) || Opaque(st)))
+                yield return $"ci.yml job {id} names, or may download, the build product's shards share ({BuildOnce}-*), or calls a reusable workflow or an unlisted local action the rule cannot see into: only product's own steps may, and what packs, signs, publishes or attests builds from its own checkout";
         if (!jobs.TryGetValue("product", out var product))
             yield break;
         var steps = Steps(product).ToList();
@@ -730,6 +743,15 @@ static partial class CiPlan
             yield return $"ci.yml product may share a build only as its steps look-build, shared-build, take-build, clean-build, stage-build and share-build, in that order around the one build step, each continuing on error, behind env BUILD_ONCE: {BuildOnceSwitch} and {BuildOnceHosted}; the artifact is {BuildOnceArtifact}, kept 1 day, never overwritten, and only {BuildOnceShares} shares";
         else if (scripts != BuildOnceScripts)
             yield return $"ci.yml product's look-build, take-build, clean-build and stage-build scripts changed (SHA-256 {scripts}, pinned {BuildOnceScripts}): re-review that a shard unpacks only its own commit's and system's build with the manifest's digest and removes one it did not take whole, then update CiPlan's pin";
+        // look-build lists this run's artifacts, which needs actions: read; without it every look fails and every shard builds.
+        if (Child(product, "permissions") is not YamlMappingNode granted || granted.Children.Count != 2 || Scalar(granted, "contents") != "read" || Scalar(granted, "actions") != "read")
+            yield return "ci.yml product must have exactly permissions contents: read and actions: read: look-build lists the run's artifacts, and nothing in product writes";
+        // A taker skips the build, and with it the restore that fills the package folder its tests and publishes read from; the
+        // package cache may have missed. It restores instead, blocking, between the cleanup and the build.
+        var restores = steps.Where(st => Normalize(Scalar(st, "run") ?? "") == BuildOnceRestore).ToList();
+        if (restores.Count != 1 || Expression(Scalar(restores[0], "if") ?? "") != "steps.take-build.outputs.taken == 'true'" || Scalar(restores[0], "continue-on-error") is not null
+            || clean is null || !(steps.IndexOf(clean) < steps.IndexOf(restores[0]) && steps.IndexOf(restores[0]) < steps.IndexOf(builds[0])))
+            yield return $"ci.yml product must restore the solution, blocking, in exactly one step between clean-build and the build, whenever it took a shared build: {BuildOnceRestore}, if: steps.take-build.outputs.taken == 'true'";
     }
 
     static string Expression(string condition)
