@@ -6308,23 +6308,32 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [InlineData("now")]
     [InlineData("press")]
     [InlineData("local")]
+    [InlineData("auto")]
     public async Task Only_a_departed_Update_now_stops_without_a_turn_wait(string kind)
     {
-        prefs = prefs with { AutoUpdate = false };
+        // #2866: an unattended install between turns holds each session as it goes idle too, for a shorter wait.
+        if (kind == "auto") { InstallBetweenTurns(); }
+        else { prefs = prefs with { AutoUpdate = false }; }
         // Restart to update installs what was downloaded; Update now and the press fetch it themselves.
         if (kind == "local") { updater.Ready = "0.2.0"; }
         await StartAsync();
-        Departs(Committed);
+        if (kind != "auto") { Departs(Committed); }
 
         if (kind == "now") { await NowAsync(); }
         else if (kind == "press") { await PressAsync(); }
+        else if (kind == "auto") { await TwoIdleTicksAsync(); }
         else { Assert.Null(await auto.RestartToUpdateAsync(_ => Task.FromResult(true))); }
         await Wait.UntilAsync(() => updater.Applied, "the install", FakeHost.Patience);
 
         var stop = Assert.Single(host.Sent(HostOps.Stop));
         var wait = stop.TryGetProperty("turnWait", out var w) && w.ValueKind == System.Text.Json.JsonValueKind.String ? w.GetString() : null;
         if (kind == "now") { Assert.Null(wait); }
-        else { Assert.Equal(HostStopRequest.PersonTurnWait, TimeSpan.Parse(wait!, System.Globalization.CultureInfo.InvariantCulture)); }
+        else
+        {
+            Assert.NotNull(wait);
+            Assert.Equal(kind == "auto" ? HostStopRequest.AutoTurnWait : HostStopRequest.PersonTurnWait,
+                TimeSpan.Parse(wait, System.Globalization.CultureInfo.InvariantCulture));
+        }
         if (kind == "now") { Assert.Equal([Press], Departed()); }
         else { Assert.Empty(Departed()); }
     }

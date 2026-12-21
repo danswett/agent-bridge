@@ -108,6 +108,9 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
     // every held keeper is given back. The host takes no longer than this whatever the app asks; the app's call
     // waits ReplacementCall beyond it.
     public static readonly TimeSpan PersonTurnWait = TimeSpan.FromMinutes(10);
+    // An unattended auto-update gets a shorter wait (#2866): without one it needed every headless session
+    // idle at one instant, which a busy host never was (VM4, Dec 20: refused on 6 tries, a different session in a turn each time).
+    public static readonly TimeSpan AutoTurnWait = TimeSpan.FromMinutes(3);
     public static TimeSpan? TurnWaitFor(TimeSpan? asked) =>
         asked is { } wait && wait > TimeSpan.Zero ? (wait < PersonTurnWait ? wait : PersonTurnWait) : null;
 
