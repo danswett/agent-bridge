@@ -475,11 +475,13 @@ public sealed partial class StandaloneHooks(
         // may name any copy, so nothing is removed then.
         var folder = Path.GetDirectoryName(Path.GetFullPath(hookSource))!;
         Action<string> log = problem => { McpShimProblem = problem; McpLog?.Invoke(problem); };
+        var runtimeSaid = false;
         var command = McpShimStage.Prepare(profile, folder,
             new[] { "copilot", "claude", "codex" }.Select(agent => OwnershipText(Path.Combine(Home(agent), "agent-bridge-mcp.json")))
                 .Concat(McpConfigs().Select(OwnershipText)),
-            log, () => RuntimeCopier(folder, line => McpLog?.Invoke(line)));
-        if (McpShimProblem is null) { mcp = command; }
+            log, () => RuntimeCopier(folder, line => { runtimeSaid = true; McpLog?.Invoke(line); }));
+        // A runtime copy that could not be prepared is not kept either, so the next use tries it again (#8713 review).
+        if (McpShimProblem is null && !runtimeSaid) { mcp = command; }
         return command;
     }
 

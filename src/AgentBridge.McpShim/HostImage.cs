@@ -47,11 +47,12 @@ internal static partial class HostImage
                 if (!Path.IsPathFullyQualified(runtimeRoot) || !Path.IsPathFullyQualified(copy)) { throw new HostImageException("host pointer names a path that is not fully qualified"); }
                 var root = Path.TrimEndingDirectorySeparator(Full(runtimeRoot));
                 var folder = Path.GetDirectoryName(Full(copy)) ?? throw new HostImageException("host pointer names a root, not a file");
-                if (Under(root, folder) && (!string.Equals(Path.GetDirectoryName(folder), root, Comparison) || !Hex().IsMatch(Path.GetFileName(folder))))
+                if ((Under(root, folder) || string.Equals(folder, root, Comparison)) && (!string.Equals(Path.GetDirectoryName(folder), root, Comparison) || !Hex().IsMatch(Path.GetFileName(folder))))
                 { throw new HostImageException("runtime copy is not a folder directly under the session runtime"); }
                 return Verify(copy, copyHashes, root, "the session runtime");
             }
-            catch (HostImageException e) { log?.Invoke($"MCP host runtime copy not used ({e.Message}); starting the installed host"); }
+            catch (Exception e) when (e is HostImageException or IOException or UnauthorizedAccessException or ArgumentException)
+            { log?.Invoke($"MCP host runtime copy not used ({e.Message}); starting the installed host"); }
         }
         return Verify(host, hashes, install, "the installation");
     }
