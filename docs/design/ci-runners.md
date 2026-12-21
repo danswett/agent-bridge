@@ -76,6 +76,12 @@ main_green stays pending, which the CI lane's merge-to-validated measurements sh
 than 15 minutes, or its runners are offline. That also returns the Ubuntu product shards to hosted. Queued jobs keep their
 runner, and so does a rerun: cancel the stuck run, and the next main push validates main on hosted.
 
+**`ab-ci-linux-light` (`AB_CI_LINUX_LIGHT_LABEL`, Dec 21).** With that repository variable exactly `true`, the same three jobs, in
+the same cases, ask for `[self-hosted, linux, x64, ab-ci-linux-light]` instead of `ab-ci-linux`. SRE gives that label to Linux
+runners that must take no product shard (WSL runners, whose Ubuntu shards timed out) as well as to the `ab-ci-linux` ones, so
+the light jobs spread over both while product shards stay where they were. Set it only after a runner carries the label: until then
+a main push's light jobs would wait for one. Unset or any other value is the routing above; the kill switch above still applies.
+
 ### Main's Linux jobs on ab-ci-linux (AB_CI_MAIN_LINUX)
 
 `AB_CI_LINUX_PRODUCT` was one switch for two things: pull requests' Ubuntu shards on this pool, and a main push's use of
