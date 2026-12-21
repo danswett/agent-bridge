@@ -61,6 +61,7 @@ public static class LiteComposition
     {
         var launches = new LiteLaunchLog(id => LiveProcess(source, id), folder, key, log, ProcessEnded);
         launcher.SessionStarted += launches.Launched;
+        launcher.HeadlessResumed += launches.Launched;
         source.Changed += (_, _) => launches.Prune();
         IReplyTargetGate[] gates = [new AllowlistedAllTargetsGate(launches, currentSettings)];
         // The lane (S4) exists only when the host supplies its delivery gate. It stays off until laneDelivery is on; the one pump

@@ -165,11 +165,21 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         public Issued? Spawns;
         public bool Commits;
         public List<string>? AtHello;
+        // When set, the resumed keeper's Copilot registers the session under pid 7100, which the keeper owns only while OwnsIt.
+        public Fixture? Registers;
+        public bool OwnsIt = true;
         public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
         public string? Adopt(HeadlessSuspended s) { Adopted.Add(s); return AdoptAnswer; }
+        public bool Owns(Guid key, SessionProcess process) => OwnsIt && process.Id == 7100;
         public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
         {
             Resumed.Add((start, session));
+            if (Registers is { } f && ResumeAnswer is null)
+            {
+                var started = DateTimeOffset.UtcNow;
+                f.CopilotSession(session, 7100, lockWrite: started.AddSeconds(1));
+                f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started);
+            }
             if (Spawns is { } issued)
             {
                 start.Spawned?.Invoke(7000, DateTimeOffset.UtcNow);
@@ -255,6 +265,46 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var provisional = prepared.Split(' ')[1];
         Assert.Equal([prepared, $"bind {provisional} 7000", $"name {provisional} {Typed}"], converting.AtHello);
         Assert.Equal(how == "resumed" ? converting.AtHello : [.. converting.AtHello!, $"revoke {provisional}"], issued.Calls);
+    }
+
+    // #9037: a resumed session is told as resumed (what grants it replies with restrictions on) once it registers from the keeper's own
+    // process, with the permissions it was resumed with; never for a process the keeper does not run, nor for a resume that failed.
+    [Theory]
+    [InlineData("resumed")]
+    [InlineData("not-owned")]
+    [InlineData("resume-fails")]
+    public async Task A_resumed_session_is_told_once_it_registers_from_its_keeper(string how)
+    {
+        const string Typed = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
+        var started = DateTimeOffset.UtcNow;
+        var events = f.CopilotSession(Typed, 7200, lockWrite: started.AddSeconds(1));
+        Resumable(Typed, app, "typed");
+        Fixture.Append(events, Copilot.Event("session.start", new { sessionId = Typed, selectedModel = "gpt-6.1-sol" }, 0));
+        f.Processes.Run(AgentKind.Copilot, 7200, "copilot", started);
+        await source.RefreshAsync();
+        var converting = new Converting { Registers = f, OwnsIt = how != "not-owned", ResumeAnswer = how == "resume-fails" ? "its keeper ended without loading the session" : null };
+        var launcher = Launcher(Config(), headless: converting, headlessOn: () => true, follow: TimeSpan.FromMilliseconds(300),
+            account: new Account(LaunchAccount.Allowed("fake-pat-headless")));
+        var told = new List<(string Session, LaunchedWith With)>();
+        launcher.HeadlessResumed += (session, with) => { lock (told) { told.Add((session, with)); } };
+        var started9037 = 0;
+        launcher.SessionStarted += (_, _) => started9037++;
+
+        await launcher.ToHeadlessAsync(Typed, allowAll: false, (_, adopt) => { f.Processes.Exit(AgentKind.Copilot, 7200); return Task.FromResult(new HeadlessExit(true, adopt())); }, CancellationToken.None);
+
+        if (how == "resumed")
+        {
+            Assert.True(SpinWait.SpinUntil(() => { lock (told) { return told.Count > 0; } }, TimeSpan.FromSeconds(10)), string.Join(" | ", logged));
+            var (session, with) = Assert.Single(told);
+            Assert.Equal((Typed, "copilot", app, "gpt-6.1-sol", LaunchProtocol.Ask), (session, with.Agent, with.Cwd, with.Model, with.Permissions));
+        }
+        else
+        {
+            if (how == "not-owned") { Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains("was not seen registering; it is not a reply target")), TimeSpan.FromSeconds(10))); }
+            await Task.Delay(100);
+            lock (told) { Assert.Empty(told); }
+        }
+        Assert.Equal(0, started9037);
     }
 
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
