@@ -93,12 +93,29 @@ public sealed partial class LaunchView : UserControl
 
     // A press the form refuses is answered aloud every time, even with the same reason as the last:
     // otherwise a screen reader hears nothing happen.
-    void OnLaunch(object sender, RoutedEventArgs e)
+    async void OnLaunch(object sender, RoutedEventArgs e)
     {
-        if (viewModel is null) { return; }
-        viewModel.Launch();
-        if (!string.IsNullOrEmpty(viewModel.Problem)) { Announce(ProblemLine); }
+        if (viewModel is not { } pressed) { return; }
+        await pressed.LaunchAsync(ConfirmBypassAsync);
+        if (ReferenceEquals(viewModel, pressed) && !string.IsNullOrEmpty(pressed.Problem)) { Announce(ProblemLine); }
     }
+
+    // #1008: Claude's own Bypass Permissions warning, whole; Yes, I accept is the person's answer to it on that machine.
+    async Task<bool> ConfirmBypassAsync(string intro)
+    {
+        if (XamlRoot is null) { return false; }
+        var words = new StackPanel { Spacing = 8 };
+        words.Children.Add(new TextBlock { Text = intro, TextWrapping = TextWrapping.Wrap });
+        words.Children.Add(new TextBlock { Text = LaunchViewModel.BypassWarning, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = "Claude's Bypass Permissions warning", PrimaryButtonText = "Yes, I accept", CloseButtonText = "No, exit",
+            DefaultButton = ContentDialogButton.Close, Content = new ScrollViewer { Content = words },
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(dialog, "Person confirmation: Claude's Bypass Permissions warning");
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+    }
+
     void OnResend(object sender, RoutedEventArgs e) => viewModel?.Resend();
     void OnOpen(object sender, RoutedEventArgs e) => viewModel?.OpenSession();
     void OnReload(object sender, RoutedEventArgs e) => _ = viewModel?.RefreshAsync();

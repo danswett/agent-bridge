@@ -741,7 +741,34 @@ public sealed partial class LaunchViewModel : Observable
         };
     }
 
-    public void Launch()
+    public void Launch() => Launch(bypass: false);
+    bool lastBypass;
+
+    // #1008: whether this launch meets Claude's Bypass Permissions warning, and the machine takes this app's yes to it (launch.options'
+    // bypass), as the PWA's asksBypass. A yes the machine would not take refuses the whole launch, so it is asked for only then.
+    public bool AsksBypass => options?.Bypass == true && agent?.Value == "claude" && permissions?.Value == LaunchProtocol.AllowAll && !(ShowHeadless && headless);
+    public static string BypassWarning => TrustProtocol.BypassWarning;
+    bool bypassAsking;
+
+    // Launch, first showing Claude's own warning whole where AsksBypass: confirm gets the words that introduce it and answers whether the
+    // person chose Yes, I accept. Their yes is signed for the launch's request as it goes (TrustProtocol.Bypass); No launches nothing.
+    public async Task LaunchAsync(Func<string, Task<bool>> confirm)
+    {
+        if (bypassAsking) { return; }
+        if (!AsksBypass || machine is not { } m) { Launch(); return; }
+        var asked = JsonSerializer.Serialize(Settings(), ProtocolJson.Options);
+        bool yes;
+        bypassAsking = true;
+        try { yes = await confirm($"Claude on {m.Name} starts with Allow all, and shows this warning first. Your answer here is its answer there:"); }
+        catch (Exception e) when (e is System.Runtime.InteropServices.COMException or InvalidOperationException) { yes = false; }
+        finally { bypassAsking = false; }
+        if (!yes) { SetProblem("Not launched: Claude's Bypass Permissions warning was not accepted."); return; }
+        // Compared as sent: its lists are new each time.
+        if (!ReferenceEquals(machine, m) || !AsksBypass || JsonSerializer.Serialize(Settings(), ProtocolJson.Options) != asked) { SetProblem("Not launched: the launch changed while Claude's warning was open; press Launch again."); return; }
+        Launch(bypass: true);
+    }
+
+    void Launch(bool bypass)
     {
         var m = machine;
         if (m is null || options is not { } o || InspectOnly || Pending) { return; }
@@ -774,8 +801,9 @@ public sealed partial class LaunchViewModel : Observable
             if (Signed(launch, from, m) is not { } signed) { SetProblem($"Not launched: couldn't sign the request for {from.MachineName}."); return; }
             launch = signed;
         }
-        // Measured with a request id of the length Deliveries gives it.
-        var sized = launch with { Request = Guid.Empty.ToString() };
+        // Measured with a request id of the length Deliveries gives it, and a yes signed as one for it will be.
+        var sized = launch with { Request = Guid.Empty.ToString(), Bypass = bypass ? SignBypass(m, via, Guid.Empty.ToString()) : null };
+        if (bypass && sized.Bypass is null) { SetProblem($"Not launched: couldn't sign the yes to Claude's warning for {m.Name}; it is answered through the relay."); return; }
         problem = LaunchProtocol.Check(sized)
             ?? (a?.NeedsPrompt == true && launch.Resume is null && launch.Transfer is null && launch.Prompt is null ? $"{a.Label} starts its session only on a first message; give it a prompt" : null)
             // The host measures the request as sent, where quotes and backslashes count twice.
@@ -796,7 +824,8 @@ public sealed partial class LaunchViewModel : Observable
         mayStartAgentsEdited = false;
         // No request is ever replayed to a host that restarted meanwhile: it remembers requests in
         // memory only, so a second copy could start a second session.
-        Submit(via, launch);
+        lastBypass = bypass;
+        Submit(via, launch, bypass ? m : null);
     }
 
     // A launch that started took what it was sent with, so the next does not send it again: its prompt and role while the prompt is
@@ -817,11 +846,22 @@ public sealed partial class LaunchViewModel : Observable
         DeviceOf(target) is { } to && main.Fleet?.SignTransfer(from, launch.Transfer!.Session, to) is { } command
             ? launch with { Transfer = launch.Transfer with { Command = command } } : null;
 
-    void Submit(Machine m, LaunchRequest launch)
+    // #1008: the yes to Claude's warning, for the machine the session starts on, through the channel the launch goes by.
+    SignedCommand? SignBypass(Machine target, Machine via, string request) =>
+        DeviceOf(target) is { } id ? main.Fleet?.SignBypass(via.Host.PeerKey, id, request) : null;
+
+    // Each request carries the yes signed for it, so a resend after the last was answered signs again.
+    Func<string, object> Data(LaunchRequest launch, Machine via, Machine? bypassFor) => request => launch with
+    {
+        Request = request,
+        Bypass = bypassFor is null ? null : SignBypass(bypassFor, via, request) ?? throw new HostNotRunningException($"not connected to {bypassFor.Name} through the relay"),
+    };
+
+    void Submit(Machine m, LaunchRequest launch, Machine? bypassFor = null)
     {
         var transfer = launch.Transfer is not null;
         late = null;
-        var sent = m.Deliveries.Submit(Key, LaunchProtocol.Launch, request => launch with { Request = request }, _ => false, payload: launch, replayAfterRestart: false,
+        var sent = m.Deliveries.Submit(Key, LaunchProtocol.Launch, Data(launch, m, bypassFor), _ => false, payload: launch, replayAfterRestart: false,
             timeout: transfer ? Transfers.LaunchTimeout : LaunchTimeout, resendOnBusy: false, giveUp: transfer ? Transfers.GiveUp : null);
         // Held (the machine went offline under the page, #269): nothing went, so there is nothing to
         // confirm.
@@ -843,9 +883,9 @@ public sealed partial class LaunchViewModel : Observable
                 if (lastSource is not { } from || Signed(launch, from, m) is not { } again) { SetProblem("Not launched: couldn't sign the request again; pick the session and press Launch."); return; }
                 launch = again;
             }
-            Submit(via, launch);
+            Submit(via, launch, lastBypass ? m : null);
         }
-        else { via.Deliveries.Resend(Key, LaunchProtocol.Launch, request => launch with { Request = request }); }
+        else { via.Deliveries.Resend(Key, LaunchProtocol.Launch, Data(launch, via, lastBypass ? m : null)); }
     }
 
     // The new session's card, which may arrive after the outcome.

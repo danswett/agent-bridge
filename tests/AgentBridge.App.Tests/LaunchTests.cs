@@ -1198,6 +1198,66 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.Equal("Session started.", launch.StatusText);
     }
 
+    // #1008: a machine that takes this app's yes to Claude's Bypass Permissions warning has it asked here, with Claude and Allow all
+    // only: No sends nothing, and Yes goes with the launch signed for that launch's own request.
+    async Task<LaunchViewModel> BypassForm()
+    {
+        remoteHost.On(LaunchProtocol.Options, _ => new LaunchOptions
+        {
+            Agents = [new LaunchAgent { Id = "claude", Label = "Claude", Kind = AgentKind.Claude }, new LaunchAgent { Id = "copilot", Label = "Copilot", Kind = AgentKind.Copilot }],
+            Workspaces = [new LaunchWorkspace { Label = "there", Path = "/there" }],
+            Defaults = new LaunchDefaults { Agent = "claude", Workspace = "there", Permissions = LaunchProtocol.AllowAll },
+            Bypass = true,
+        });
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        Assert.False(TestUi.Read(() => launch.AsksBypass));
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there" && launch.AsksBypass, "the other machine's choices");
+        return launch;
+    }
+
+    [Fact]
+    public async Task Claude_with_Allow_all_asks_its_bypass_warning_first_and_only_a_yes_goes_signed_for_the_launchs_request()
+    {
+        var launch = await BypassForm();
+        ui.Post(() => launch.Agent = launch.Agents.Single(a => a.Value == "copilot"));
+        await Wait.UntilAsync(() => !launch.AsksBypass, "not asked for another agent");
+        ui.Post(() => { launch.Agent = launch.Agents.Single(a => a.Value == "claude"); launch.Permissions = launch.PermissionChoices.Single(c => c.Value == LaunchProtocol.Ask); });
+        await Wait.UntilAsync(() => !launch.AsksBypass, "not asked without Allow all");
+        ui.Post(() => launch.Permissions = launch.PermissionChoices.Single(c => c.Value == LaunchProtocol.AllowAll));
+        await Wait.UntilAsync(() => launch.AsksBypass, "asked again");
+
+        var asked = new List<string>();
+        ui.Post(() => _ = launch.LaunchAsync(intro => { asked.Add(intro); return Task.FromResult(false); }));
+        await Wait.UntilAsync(() => launch.Problem == "Not launched: Claude's Bypass Permissions warning was not accepted.", "No refused it");
+        Assert.Equal("Claude on Build server starts with Allow all, and shows this warning first. Your answer here is its answer there:", Assert.Single(asked));
+        Assert.Empty(remoteHost.Sent(LaunchProtocol.Launch));
+        Assert.Empty(link.Bypassed);
+
+        // A yes to a launch since changed is not a yes to the new one.
+        ui.Post(() => _ = launch.LaunchAsync(_ => { launch.Prompt = "changed"; return Task.FromResult(true); }));
+        await Wait.UntilAsync(() => launch.Problem == "Not launched: the launch changed while Claude's warning was open; press Launch again.", "refused");
+        Assert.Empty(remoteHost.Sent(LaunchProtocol.Launch));
+
+        ui.Post(() => _ = launch.LaunchAsync(_ => Task.FromResult(true)));
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        var sent = Assert.Single(remoteHost.Sent(LaunchProtocol.Launch));
+        var request = sent.GetProperty("request").GetString()!;
+        Assert.Equal(("remote-id", request), Assert.Single(link.Bypassed, b => b.Request != Guid.Empty.ToString()));
+        Assert.Equal($"bypass:{request}", sent.GetProperty("bypass").GetProperty("body").GetString());
+    }
+
+    [Fact]
+    public async Task A_yes_that_cannot_be_signed_launches_nothing()
+    {
+        link.SignsBypass = false;
+        var launch = await BypassForm();
+        ui.Post(() => _ = launch.LaunchAsync(_ => Task.FromResult(true)));
+        await Wait.UntilAsync(() => launch.Problem?.StartsWith("Not launched: couldn't sign the yes to Claude's warning for Build server", StringComparison.Ordinal) == true, "refused");
+        Assert.Empty(remoteHost.Sent(LaunchProtocol.Launch));
+    }
+
     [Fact]
     public async Task A_launch_that_failed_just_before_its_machine_left_says_so_and_another_can_go()
     {

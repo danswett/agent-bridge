@@ -165,6 +165,9 @@ public interface IFleetLink : IAsyncDisposable
     // machine asking (machinePublic, whose device id is machine), for exactly that question, choice
     // and request. Null when it cannot be signed now. None in a stand-in.
     SignedCommand? SignTrust(byte[]? machinePublic, string machine, string question, string choice, string request) => null;
+    // #1008: a person's yes to Claude's Bypass Permissions warning (TrustProtocol.Bypass), signed as for SignTrust for one launch: its
+    // request, and the digest of the words shown (TrustProtocol.BypassShown). None in a stand-in.
+    SignedCommand? SignBypass(byte[]? machinePublic, string machine, string request) => null;
     // An escaped approval's confirmation (#803), signed as for SignTrust, for that session, question,
     // what was read (EscapedText.Shown) and the answer's request, as of when its button was pressed.
     // Null when it cannot be signed now.
@@ -268,6 +271,7 @@ public sealed class Fleet : IAsyncDisposable
     public Task<string?> ForgetAsync(string machineId, CancellationToken ct) => link.ForgetAsync(machineId, ct);
     public SignedCommand? SignTransfer(TransferSource from, string session, string to) => link.SignTransfer(from, session, to);
     public SignedCommand? SignTrust(byte[]? machinePublic, string machine, string question, string choice, string request) => link.SignTrust(machinePublic, machine, question, choice, request);
+    public SignedCommand? SignBypass(byte[]? machinePublic, string machine, string request) => link.SignBypass(machinePublic, machine, request);
     public SignedCommand? SignUpdateNow(byte[]? machinePublic, string machine, string release, UpdateBusy? accept, string request, bool uncheckedPolicy = false)
     {
         var signed = link.SignUpdateNow(machinePublic, machine, release, accept, request, uncheckedPolicy);
@@ -818,6 +822,12 @@ public sealed class RelayFleetLink : IFleetLink
     public SignedCommand? SignTrust(byte[]? machinePublic, string machine, string question, string choice, string request) =>
         machinePublic is { } k && Wire.DeviceId(k) == machine
             ? Transfers.SignCommand(key, k, TrustProtocol.Action(choice), question, machine, DateTimeOffset.UtcNow, request)
+            : null;
+
+    // As the PWA's signBypass: target.session is the launch's own request, and target.shown the warning's digest.
+    public SignedCommand? SignBypass(byte[]? machinePublic, string machine, string request) =>
+        machinePublic is { } k && Wire.DeviceId(k) == machine
+            ? Transfers.SignCommand(key, k, TrustProtocol.Bypass, request, machine, DateTimeOffset.UtcNow, request, shown: TrustProtocol.BypassShown)
             : null;
 
     public SignedCommand? SignEscapedApproval(byte[]? machinePublic, string machine, string session, string question, string shown, string request, DateTimeOffset pressed) =>
