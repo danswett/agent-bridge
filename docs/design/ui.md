@@ -903,14 +903,16 @@ launch lineage may come later, on top of this, once hosts report it.
   step, never entered, so the moved row stays on screen. Alt+↑ on the first row of Sessions or
   of a group moves it to the foot of the expanded group above, passing collapsed ones the same
   way. At the top of the first group, or the foot of Sessions, nothing moves.
-- **Renaming or deleting** never ends, hides or reorders a session. Delete group asks nothing:
-  its rows go to the top of Sessions in their order, a pinned member stays pinned and leaves
+- **Renaming or deleting** never ends, hides or reorders a session. Delete group asks first only
+  when rows would move ("Delete *name*? Its 3 sessions move to Sessions; none end.", with Delete
+  and Cancel, Cancel the default); an empty group, or one holding only pinned rows, goes at once.
+  Its rows go to the top of Sessions in their order, a pinned member stays pinned and leaves
   the group, focus goes to the first of the moved rows (or, with none, the next header or row,
   else the one before it, else New), and it is announced politely ("*name* deleted. 3 sessions
   moved to Sessions"). An empty group stays until it is deleted.
-  *Windows (#1618 G6):* built as above; Rename group re-labels the header and keeps focus on it. Post-delete row targets
+  *Windows (#1618 G6, #6852):* built as above; Rename group re-labels the header and keeps focus on it. Post-delete row targets
   are scrolled into view, with New as the empty-list fallback (Sort when launch is unavailable or New cannot take focus);
-  stale header snapshots cannot reclaim focus after it leaves.
+  stale header snapshots cannot reclaim focus after it leaves. *PWA:* still deletes at once (#8922).
 - **Kept and roaming:** groups are kept with your order (above). Their names, their order and
   which sessions are in them roam with your order and pins once #759 lands: keyed by
   machine id + session id, last writer wins per change, in the same record as the order and
@@ -3830,7 +3832,8 @@ only, the same fields and rules; the native form is that track's decision.
      already holds: "Offline · last seen 3 h ago" (no age when none is known), "Update needed"
      (its version is older than Launch needs), "Can't take launches" (it leaves out
      `sessions.launch`), "View only".
-     A reason is never invented.
+     A reason is never invented. A View only machine can still be picked, to show a folder-trust
+     question waiting there read-only (rule 7); Launch sends it nothing.
    - **The chosen machine going offline** stays chosen, now with its reason; Launch says why and
      sends nothing (rule 8's Launch rules). When it comes back it is ready again, without a re-pick.
    - **Switching machine** shows that machine's cached choices at once (rule 3) and its remembered
@@ -3958,6 +3961,9 @@ only, the same fields and rules; the native form is that track's decision.
    - **More options** is a button with its expanded or collapsed state (`aria-expanded`;
      ExpandCollapse on Windows), and rule 1's summary line as its description; opening and closing
      it keeps focus on it. **Resume a session** moves focus to Resume.
+   - **More options** looks clickable on both clients: a bordered row with a chevron at its
+     trailing edge that turns when it opens, and a hover and a focus state (WinUI's Expander on
+     Windows; the PWA draws the same on its disclosure). Never bare text.
    - A disabled machine says its reason in its accessible name; Account entries say their credits;
      the chosen machine is named with one machine too.
    - Errors (fleet name, a fallback note) are tied to their control. A refusal or failure line is
