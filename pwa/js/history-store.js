@@ -26,7 +26,7 @@
 //             after one that failed, kept until the next one is asked for.
 //   atLatest  the newest turns are held. False after the newest end was let go to keep within the
 //             limit (H6); open() brings them back.
-//   replies   { count, lastTurn } the replies the host recorded, as its newest page said, or null
+//   replies   { count, lastReply, lastTurn } the host's worded replies, its newest's record and the turn holding it, as its newest page said, or null
 //             from a host that does not offer sessions.history.replies (#9100).
 //   latest    activity.turn, the id of the session's latest turn: null from a host that says none,
 //             and then the live exchange is drawn after the history held, as v1-history.md says.
@@ -260,7 +260,7 @@ export class HistoryStore {
     }
     if (gen !== e.generation) { return; }
     if (result.stale) { this.#fail(e, 'newest', 'the machine called a request with no cursor stale', true); return; }
-    if (result.turns) { e.replies = Number.isSafeInteger(result.replyCount) ? { count: result.replyCount, lastTurn: result.lastReplyTurn ?? null } : null; }
+    if (result.turns) { e.replies = Number.isSafeInteger(result.replyCount) ? { count: result.replyCount, lastReply: result.lastReply ?? null, lastTurn: result.lastReplyTurn ?? null } : null; }
     this.#land(e, result, 'newest', started);
   }
 

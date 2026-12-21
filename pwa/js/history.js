@@ -211,6 +211,7 @@ export function readHistoryResult(raw) {
     partial: r.partial === true,
     // Read as the host reads them: one of the wrong type is absent, and the page is still a page.
     ...(Number.isSafeInteger(r.replyCount) && r.replyCount >= 0 ? { replyCount: r.replyCount } : {}),
+    ...(typeof r.lastReply === 'string' ? { lastReply: r.lastReply } : {}),
     ...(typeof r.lastReplyTurn === 'string' ? { lastReplyTurn: r.lastReplyTurn } : {}),
   };
 }
