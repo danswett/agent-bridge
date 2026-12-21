@@ -216,6 +216,88 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal((S.Queued, false), (store.Outcome(waiting)!.Value.Receipt.State, store.Outcome(waiting)!.Value.Receipt.Reconciling));
     }
 
+    // Keeper-turn-never-ends (Eng R5 and Fable rulings): once the host closed a stuck turn, what that runtime ingested keeps its state, outcome
+    // unknown, marked closed by the host (never Processed, never a no-effect state that would invite a redispatch), and the session no longer
+    // holds an update; evidence still moves it forward. Neither what was only admitted nor another session's receipts are touched.
+    [Fact]
+    public void A_turn_closed_by_the_host_settles_what_its_runtime_ingested_and_no_longer_holds_an_update()
+    {
+        using var store = Store();
+        var (request, nonce, session) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        Assert.Null(store.BeginLaunch(request, nonce));
+        Assert.Null(store.Register(request, nonce, "keeper-a"));
+        Assert.Null(store.NameSession(request, "keeper-a", session));
+        Guid Moved(string s, S state)
+        {
+            var op = Admit(store, E(s));
+            var o = store.Outcome(op)!.Value;
+            Assert.Null(store.Transition(op, o.Revision, o.Receipt.Move(state)));
+            return op;
+        }
+        var (ingested, admitted, other) = (Moved(session, S.RuntimeIngested), Moved(session, S.ProviderAdmitted), Moved("other", S.RuntimeIngested));
+        Assert.Equal(session, store.SuspendAll([(request, "keeper-a")]).Busy);
+
+        Assert.Equal(1, store.CloseTurnByHost(session, now));
+        Assert.Equal(new Receipt(S.RuntimeIngested, false, InboxStore.TurnClosedByHost), store.Outcome(ingested)!.Value.Receipt);
+        Assert.Equal((S.ProviderAdmitted, S.RuntimeIngested), (store.Outcome(admitted)!.Value.Receipt.State, store.Outcome(other)!.Value.Receipt.State));
+        Assert.Equal(0, store.CloseTurnByHost(session, now));
+        Assert.Equal(session, store.SuspendAll([(request, "keeper-a")]).Busy); // what was only admitted: recovery decides
+        Assert.Null(store.Transition(admitted, store.Outcome(admitted)!.Value.Revision, store.Outcome(admitted)!.Value.Receipt.Move(S.TargetEnded)));
+        Assert.Null(store.SuspendAll([(request, "keeper-a")]).Busy);
+        var closedAt = store.Outcome(ingested)!.Value;
+        Assert.Null(store.Transition(ingested, closedAt.Revision, closedAt.Receipt.Move(S.Processed)));
+    }
+
+    // Fable's read of #8458: only what reached the runtime since the stuck turn began is closed,
+    // never an older one ingested before it, and never one being reconciled (its mark and body kept).
+    [Fact]
+    public void A_turn_closed_by_the_host_settles_only_what_that_turn_took_in()
+    {
+        using var store = Store();
+        var session = Guid.NewGuid().ToString("D");
+        Guid Ingested(bool reconciling = false)
+        {
+            var op = Admit(store, E(session));
+            var o = store.Outcome(op)!.Value;
+            var moved = o.Receipt.Move(S.RuntimeIngested);
+            Assert.Null(store.Transition(op, o.Revision, moved));
+            if (reconciling) { Assert.Null(store.Transition(op, store.Outcome(op)!.Value.Revision, moved.Uncertain("query"))); }
+            return op;
+        }
+        var older = Ingested();
+        now = now.AddMinutes(30);
+        var since = now;
+        now = now.AddSeconds(2);
+        var reconciled = Ingested(reconciling: true);
+        var turn = Ingested();
+        now = now.AddMinutes(11);
+
+        Assert.Equal(1, store.CloseTurnByHost(session, since));
+        Assert.Equal(InboxStore.TurnClosedByHost, store.Outcome(turn)!.Value.Receipt.Reason);
+        Assert.Equal(new Receipt(S.RuntimeIngested, false, null), store.Outcome(older)!.Value.Receipt);
+        Assert.Equal((S.RuntimeIngested, true), (store.Outcome(reconciled)!.Value.Receipt.State, store.Outcome(reconciled)!.Value.Receipt.Reconciling));
+        Assert.Equal(0, store.CloseTurnByHost(session, since));
+    }
+
+    // Q8's read of #8532: closing a turn never takes the last revision, which is kept for a terminal move, so Processed stays reachable.
+    [Fact]
+    public void A_turn_closed_by_the_host_leaves_the_terminal_revision_free()
+    {
+        using var store = Store();
+        var session = Guid.NewGuid().ToString("D");
+        var op = Admit(store, E(session));
+        var o = store.Outcome(op)!.Value;
+        Assert.Null(store.Transition(op, o.Revision, o.Receipt.Move(S.RuntimeIngested)));
+        while ((o = store.Outcome(op)!.Value).Revision < InboxStore.MaxRevisions - 1)
+        {
+            Assert.Null(store.Transition(op, o.Revision, o.Receipt with { Reason = "r" + o.Revision }));
+        }
+
+        Assert.Equal(0, store.CloseTurnByHost(session, now));
+        o = store.Outcome(op)!.Value;
+        Assert.Null(store.Transition(op, o.Revision, o.Receipt.Move(S.Processed)));
+    }
+
     // #8864: a person's update waiting out a turn suspends each keeper already between turns (holding its claims, so no new turn starts
     // there) and names the rest busy; given back, a held keeper is registered again at its own nonce and its queued operation may be claimed.
     [Fact]
