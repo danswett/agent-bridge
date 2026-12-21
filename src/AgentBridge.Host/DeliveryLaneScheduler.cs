@@ -31,9 +31,9 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
         if (journal.Uncertain || priorities.Uncertain) { uncertain = true; gate.MarkJournalUncertain(); }
     }
 
-    void Record(string session, DeliveryHeader header, string body, DeliveryState state, string? reason = null)
+    void Record(string session, DeliveryHeader header, string body, DeliveryState state, string? reason = null, string? dataSha256 = null)
     {
-        try { journal.Write(session, header, body, state, reason: reason); }
+        try { journal.Write(session, header, body, state, null, null, reason, null, dataSha256); }
         catch (Exception x) when (x is not MailboxDamagedException) { uncertain = true; gate.MarkJournalUncertain(); throw; }
     }
 
@@ -41,7 +41,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
         Enqueue(session, header, body, sender, null);
 
     // Only Offer passes a grant, after the journal decided it; a caller-supplied agent "urgent" stays normal.
-    bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender, GrantAudience? granted, string? preview = null, string? topic = null)
+    bool Enqueue(string session, DeliveryHeader header, string body, DeliveryClass sender, GrantAudience? granted, string? preview = null, string? topic = null, string? dataSha256 = null)
     {
         lock (sync)
         {
@@ -57,7 +57,7 @@ internal sealed partial class DeliveryLaneScheduler(DeliveryJournal journal, Del
             _ = DeliveryEnvelope.Format(header with { Seq = "q1" }, body);
             if (!sessions.TryGetValue(session, out var lanes)) { sessions[session] = lanes = new(); }
             if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { NoteReadiness(session, (null, null), ready: true); }
-            Record(session, header, body, DeliveryState.Enqueued);
+            Record(session, header, body, DeliveryState.Enqueued, dataSha256: dataSha256);
             (urgent ? lanes.Urgent : lanes.Queueable).Add(new(header, body, sender, sender == DeliveryClass.Agent ? granted : null, preview, topic));
             return true;
         }

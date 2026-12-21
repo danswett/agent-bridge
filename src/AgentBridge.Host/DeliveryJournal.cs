@@ -17,6 +17,8 @@ public sealed record DeliveryJournalRecord(string Session, DeliveryHeader Header
     public string? ScratchHmac { get; init; }
     public string? ReplayHmac { get; init; }
     public MailboxFields? Mailbox { get; init; }
+    // #8018: keyed digest of the signed text (dataSha256) this request was admitted for; never the hash itself. Null proves nothing.
+    public string? ReceiptDigest { get; init; }
 }
 
 // Node-bound evidence only: replay metadata, never payloads or key sends.
@@ -380,7 +382,7 @@ public sealed partial class DeliveryJournal : IDisposable
 
     // refusedBy: the lane whose store refused a Refused offer, for its diagnostics record only (#737 S3).
     internal DeliveryState Write(string session, DeliveryHeader header, string body, DeliveryState state,
-        int? injectorResult, bool? boxClear, string? reason, Core.Diagnostics.DeliveryLaneCode? refusedBy)
+        int? injectorResult, bool? boxClear, string? reason, Core.Diagnostics.DeliveryLaneCode? refusedBy, string? dataSha256 = null)
     {
         lock (gate)
         {
@@ -415,7 +417,8 @@ public sealed partial class DeliveryJournal : IDisposable
                 throw new InvalidOperationException("Delivery journal transition lacks durable evidence.");
             }
             var record = new DeliveryJournalRecord(session, header, state.ToString().ToLowerInvariant(),
-                DateTimeOffset.FromUnixTimeMilliseconds(time.GetUtcNow().ToUnixTimeMilliseconds()), "", injectorResult, boxClear, reason);
+                DateTimeOffset.FromUnixTimeMilliseconds(time.GetUtcNow().ToUnixTimeMilliseconds()), "", injectorResult, boxClear, reason)
+                { ReceiptDigest = dataSha256 is null ? prior?.ReceiptDigest : Receipt(header.Id, dataSha256) };
             record = record with { Hmac = Convert.ToBase64String(Mac(record, body)) };
             if (PossibleSend(record))
             { record = record with { ReplayHmac = Convert.ToBase64String(Mac(record, "typed-replay-identity-v1")) }; }
@@ -484,6 +487,29 @@ public sealed partial class DeliveryJournal : IDisposable
         }
         catch (FormatException)
         { log("delivery journal verification refused (invalid MAC); no success acknowledgement"); return false; }
+    }
+
+    string Receipt(string request, string dataSha256) =>
+        Convert.ToBase64String(hmac.ComputeHash(StrictUtf8.GetBytes("receipt-digest-v1\0" + request + "\0" + dataSha256)));
+
+    // #8018: whether this request's authentic record (typed, or its mailbox row) was admitted for exactly this signed text.
+    internal bool Proves(Guid request, string dataSha256)
+    {
+        lock (gate)
+        {
+            var id = request.ToString("D");
+            return (Find(request) ?? (mailbox.TryGetValue(id, out var e) ? e.Accepted : null)) is { } r && Proves(r, dataSha256);
+        }
+    }
+
+    // Holds the gate as every use of the one HMAC must (#8780 Q16): a caller under its own lock (the scheduler's) still shares it.
+    internal bool Proves(DeliveryJournalRecord record, string dataSha256)
+    {
+        lock (gate)
+        {
+            return record.ReceiptDigest is { } held && CryptographicOperations.FixedTimeEquals(
+                Encoding.ASCII.GetBytes(held), Encoding.ASCII.GetBytes(Receipt(record.Header.Id, dataSha256)));
+        }
     }
 
     byte[] Mac(DeliveryJournalRecord record, string body, bool scratch = false) =>

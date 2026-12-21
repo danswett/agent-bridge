@@ -2778,6 +2778,24 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.Equal(altered ? DeliveryOfferState.Unconfirmed : DeliveryOfferState.Delivered, lane.Query(ids[0], Target, sender).State);
     }
 
+    // #8763: the keyed receipt digest proves a text only to the sender that sent it, about the target it addressed, as Recorded answers.
+    [Fact]
+    public void A_receipt_digest_proves_the_text_only_to_its_own_sender_and_target()
+    {
+        var f = new Fixture();
+        using var journal = new DeliveryJournal(new byte[32], _ => { }, f.Log.Add);
+        var lane = new DeliveryLaneScheduler(journal, new DeliveryGate(), _ => (true, true), (_, _, _) => Task.CompletedTask, _ => { }, f.Clock)
+            { Dispatch = (_, _) => new TaskCompletionSource<ReplyResult>().Task };
+        var envelope = Envelope("hi");
+        var signed = envelope.Body.DataSha256;
+        Assert.NotEqual(DeliveryOfferState.Refused, lane.Offer(Guid.Parse(Req), Target, new DeliverySender("SENDER/sess-9"), "hi", () => true, dataSha256: signed).State);
+        ILiteReceiptRecord record = new LiteDeliver([], f, f, f, f.Log.Add) { Lane = lane };
+        Assert.True(record.Proves(envelope, signed));
+        Assert.False(record.Proves(Envelope("hi", sender: "OTHER"), signed));
+        Assert.False(record.Proves(Envelope("hi", session: "sess-8"), signed));
+        Assert.False(record.Proves(Envelope("hi", target: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"), signed));
+    }
+
     [Fact]
     public async Task Text_the_envelope_does_not_bind_and_text_over_the_cap_are_refused()
     {

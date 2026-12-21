@@ -107,6 +107,36 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         static (string, string?) Shape(LiteReceiptReply reply) => (reply.Outcome, reply.Code);
     }
 
+    // #8018: after the restart the durable record still proves this text by its keyed digest, so the lookup and agent.receipt
+    // both learn queued; another text under the same id stays unproven.
+    [Fact]
+    public async Task A_restarted_receivers_keyed_record_proves_the_text_it_holds()
+    {
+        ReceiveThen("channel-loss", restartAfter: true);
+        delivery.Keyed = true;
+        var result = await RunAsync();
+        Assert.Equal(6, result.Exit);
+        Assert.Equal("queued", result.Reply.Outcome);
+        AssertSingleDelivery(probes: 1);
+
+        Task<object?> Ask(string request) => LiteAgentReceipt.HandleAsync(credentials, lastSender!, channel,
+            JsonSerializer.SerializeToElement(new { request }), windows: true, appendAttempt: audit.Append);
+        var proven = Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request));
+        Assert.Equal(("queued", (string?)null), (proven.Outcome, proven.Code));
+        var asked = 0;
+        var answering = link.Reply;
+        link.Reply = (request, ct) =>
+        {
+            var data = JsonSerializer.SerializeToNode(request)!.AsObject();
+            Assert.Equal(delivery.Received[0].Envelope.Body.DataSha256, data["asks"]!.GetValue<string>());
+            asked++;
+            data["asks"] = "b3RoZXItdGV4dC1oYXNoLW9mLXRoaXJ0eS10d28tYnl0ZXM";
+            return answering(data, ct);
+        };
+        Assert.Equal("lookup:unproven:queued", Assert.IsType<LiteReceiptReply>(await Ask(result.Reply.Request)).Code);
+        Assert.Equal(1, asked);
+    }
+
     // A receiver that does not know the request answers unknown to every bounded lookup: the send stays uncertain and is never resent.
     [Fact]
     public async Task An_unknown_answer_stays_uncertain_after_the_bounded_lookups()
@@ -269,6 +299,10 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         public bool Durable = true;
         public LiteDelivery? Recorded(VerifiedEnvelope envelope) => Durable && Received.Any(r => r.Envelope.Body.Request == envelope.Body.Request)
             ? new LiteDelivery(false, null) { Outcome = LiteKind.Queued, Durable = true } : null;
+        // #8018: a record keyed to the signed text proves it; a fake without one (Keyed false) proves nothing.
+        public bool Keyed;
+        public bool Proves(VerifiedEnvelope envelope, string asks) => Keyed && Received.Any(r =>
+            r.Envelope.Body.Request == envelope.Body.Request && r.Envelope.Body.DataSha256 == asks);
         public Task<LiteDelivery> DeliverAsync(VerifiedEnvelope envelope, string text, CancellationToken ct)
         {
             Received.Add((envelope, text));

@@ -61,5 +61,6 @@ public interface ILiteSender { Task<LiteOutcome> SendAsync(AgentCredential calle
 public sealed record LiteReceiptReply(string Outcome, string? Code, string Request);
 // The receiver's durable record of a request it holds (the lane's journal or the mailbox row: Eng, Dec 14): what it became, for the
 // principal that sent it to that target, for as long as that record is kept. Null: not held there (unknown).
-public interface ILiteReceiptRecord { LiteDelivery? Recorded(VerifiedEnvelope envelope); }
+// Proves (#8018): whether that record was admitted for the signed text `asks` names (its keyed digest); without one, never.
+public interface ILiteReceiptRecord { LiteDelivery? Recorded(VerifiedEnvelope envelope); bool Proves(VerifiedEnvelope envelope, string asks) => false; }
 public interface ILiteReceipts { Task<LiteReceiptReply?> ReceiptAsync(AgentCredential caller, string request, CancellationToken ct); }  // L3 implements; L7 calls

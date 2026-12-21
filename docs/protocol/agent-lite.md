@@ -412,15 +412,23 @@ last probe, an `unknown`, or a refused probe leaves the send `unconfirmed` with 
 this text (P1, #7458): the receipt's `dataSha256` must equal the digest of the text this send sealed, so a reused id with edited text
 whose refusal was lost never borrows the earlier message's outcome. The durable record binds its body only by HMAC, so its answer carries
 a digest only from an attempt of the same request whose body the lane itself took against that record (a lane offer that was not
-refused); after a restart, or behind an inbox, refused or rate-limited attempt, it carries none and the send stays `unconfirmed`. A receipt carries no reply marker, so a
+refused), or one keyed to it (#8018): a new lane admission (typed journal record or mailbox row) stores `receiptDigest` =
+HMAC(journal key, `receipt-digest-v1\0<request>\0<dataSha256>`) inside the record's MAC, never the hash itself, and the probe may carry
+an optional unsigned `asks` (the digest of the text this send sealed, base64url, 43 chars). The receiver echoes `asks` as the answer's
+`dataSha256` only when the record's keyed digest matches it; a wrong or forged `asks` proves nothing, since the sender believes only its own
+digest. Older records carry no `receiptDigest` and prove nothing. The keyed digest proves a text only to the sender and target the
+record holds, the same binding as the state it answers (#8763). `receiptDigest` sits inside the record's MAC, so a build older than
+#8018 cannot verify a record written with it and treats that record as unverifiable evidence; rollback must not strip or rewrite it.
+Behind an inbox, refused or rate-limited attempt, or an old record
+after a restart, it carries none and the send stays `unconfirmed`. A receipt carries no reply marker, so a
 reply send (`replyTo`) is not looked up. The original is never sent again
 and never under a new id. Switched off or killed, nothing is asked. `agent.receipt` (`ILiteReceipts`) asks the same way later, one probe
 per ask: `receipt <code>` answers that outcome, with `delivered` and `queued` believed under the same rule (the digest of the text that
-send sealed; another digest, none, or a reply send answers `unknown` with `lookup:unproven:delivered` or `lookup:unproven:queued`: not proved, not denied, but saying what the receiver holds under the id, since a receiver lends a digest only from its 150 s replay memory), `receipt-refused <code>`
+send sealed; another digest, none, or a reply send answers `unknown` with `lookup:unproven:delivered` or `lookup:unproven:queued`: not proved, not denied, but saying what the receiver holds under the id, since a receiver lends a digest only from its 150 s replay memory or a keyed record), `receipt-refused <code>`
 answers `refused` with the code, `unknown` answers `unknown` without a code, and a refused probe, timeout or lost channel answers
 `unknown` with `lookup:<reason>`.
 
-**Limits that stay.** The replay journal is memory only (a restart forgets it, and the durable record above cannot prove a body without it, so a lookup after one stays `unconfirmed` or is `unknown`); the sender's lookup records are memory only, so after a sender restart `agent.receipt`
+**Limits that stay.** The replay journal is memory only (a restart forgets it; after one, only a record keyed to the text (#8018) proves a body, so an older lookup stays `unconfirmed` or is `unknown`); the sender's lookup records are memory only, so after a sender restart `agent.receipt`
 refuses `unknownRequest`; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remainsthe known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed.
 An in-flight lookup must watch the same mode as a send: switching off cancels it, returning `unknown` with `lookup:off`.
 Caller cancellation must propagate; an ordinary timeout stays `unknown` with `lookup:timeout`.
@@ -434,7 +442,7 @@ also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merg
 **Decided (owner; recorded by the Chief on #3875).** (a) A **strict probe**: a lookup only reads the outcome and never types; an
 unseen id answers `unknown`. Exactly-once resend (a re-offer that delivers an unseen id late) is not part of this design. (b) The
 journal is **memory only, 150 s**: a restart forgets it. The durable answer above (Eng, Dec 14) can still report the lane's outcome
-after one, but without a digest, so the sender's lookup stays `unconfirmed` (#7458).
+after one, with a digest only from a record keyed to the text (#8018); otherwise the sender's lookup stays `unconfirmed` (#7458).
 
 ### Durable lane terminal prerequisite
 

@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgentBridge.Host;
@@ -50,6 +51,68 @@ public sealed class DeliveryJournalMailboxTests
         Assert.All(lines, line => Assert.DoesNotContain("private mailbox words", Encoding.UTF8.GetString(line)));
         Assert.Equal([1L, 2L], journal.Mailbox("s1").Select(e => e.M));
         Assert.Throws<InvalidOperationException>(() => Typed(journal, agent));
+    }
+
+    // #8018: a receipt proves a text only by a keyed digest the record carries, typed or mailboxed, across a restart; the file never
+    // holds the signed hash in plain, another text under the id proves nothing, and an old record without the digest proves nothing.
+    [Fact]
+    public void A_record_proves_only_the_signed_text_it_was_written_for_by_a_keyed_digest()
+    {
+        const string signed = "c2lnbmVkLXRleHQtaGFzaC1vZi10aGlydHktdHdvLWJ5dGU";
+        var typed = Item(); var mailed = Item(); var old = Item();
+        using (var journal = Journal())
+        {
+            journal.Write("s1", new DeliveryHeader(typed.Sender.From, typed.Request.ToString("D"), null, typed.At, "normal", 0), typed.Body,
+                DeliveryState.Enqueued, null, null, null, null, signed);
+            journal.Mailboxed(mailed, "agent", "normal", 100, dataSha256: signed);
+            Typed(journal, old);
+        }
+        using var reopened = Journal(lines.ToArray());
+        Assert.True(reopened.Proves(typed.Request, signed));
+        Assert.True(reopened.Proves(mailed.Request, signed));
+        Assert.False(reopened.Proves(typed.Request, signed[..^1] + "A"));
+        Assert.False(reopened.Proves(old.Request, signed));
+        Assert.False(reopened.Proves(Guid.NewGuid(), signed));
+        Assert.All(lines, line => Assert.DoesNotContain(signed, Encoding.UTF8.GetString(line)));
+    }
+
+    // #8780 Q16: proving a record's digest shares the journal's one HMAC with every write, so it must hold the journal's gate. Run against
+    // mailbox commits, an ungated proof corrupted the MACs being written (held out at restart) or its own answer.
+    [Fact]
+    public void Proving_a_record_while_mailbox_commits_run_corrupts_neither_the_proof_nor_the_persisted_records()
+    {
+        const string signed = "c2lnbmVkLXRleHQtaGFzaC1vZi10aGlydHktdHdvLWJ5dGU";
+        var proven = Item();
+        var items = Enumerable.Range(0, 400).Select(_ => Item()).ToArray();
+        using (var journal = Journal())
+        {
+            journal.Mailboxed(proven, "agent", "normal", 1000, dataSha256: signed);
+            var record = journal.Mailbox("s1").Single().Accepted;
+            var done = false; var wrong = 0;
+            var prover = new Thread(() =>
+            {
+                while (!Volatile.Read(ref done))
+                {
+                    try { if (!journal.Proves(record, signed)) { Interlocked.Increment(ref wrong); } }
+                    catch (CryptographicException) { Interlocked.Increment(ref wrong); }
+                }
+            }) { IsBackground = true };
+            prover.Start();
+            try
+            {
+                foreach (var item in items)
+                {
+                    Accept(journal, item);
+                    journal.CommitMailbox("s1", [new(item.Request, "read")]);
+                }
+            }
+            finally { Volatile.Write(ref done, true); prover.Join(); }
+            Assert.Equal(0, wrong);
+        }
+        using var reopened = Journal(lines.ToArray());
+        Assert.Equal(items.Length + 1, reopened.Mailbox("s1").Count());
+        Assert.All(items, item => Assert.Equal("read", reopened.Mailbox("s1").Single(e => e.Id == item.Request).State));
+        Assert.True(reopened.Proves(proven.Request, signed));
     }
 
     [Fact]

@@ -77,7 +77,7 @@ public sealed partial class DeliveryJournal
     }
 
     // Flushed at acceptance, after the payload blob and before `queued` is answered.
-    internal bool Mailboxed(DeliveryQueueItem item, string senderClass, string priority, long size, Func<bool>? current = null)
+    internal bool Mailboxed(DeliveryQueueItem item, string senderClass, string priority, long size, Func<bool>? current = null, string? dataSha256 = null)
     {
         lock (gate)
         {
@@ -86,7 +86,7 @@ public sealed partial class DeliveryJournal
             var (header, body) = DeliveryEnvelope.Prepare(new(senderClass == "system" ? "system" : item.Sender.From,
                 item.Request.ToString("D"), "m" + m, item.At, priority, 0), item.Body);
             var record = Sealed(item.Target, header, "mailboxed", body, new("mailbox", m, senderClass, item.Sender.Id,
-                item.Account, item.Process.Id, item.Process.StartedAt?.UtcTicks, size, Damage: mailboxDamaged ? damage : null));
+                item.Account, item.Process.Id, item.Process.StartedAt?.UtcTicks, size, Damage: mailboxDamaged ? damage : null), receipt: dataSha256);
             if (!Applies(record)) { throw new InvalidOperationException("Mailbox acceptance lacks durable evidence."); }
             if (current?.Invoke() == false) { return false; }
             Apply(record = AppendMailbox(record));
@@ -288,9 +288,10 @@ public sealed partial class DeliveryJournal
     // Hmac binds the body when one is given; TerminalHmac, domain-separated, authenticates the
     // metadata so replay can verify every mailbox record without its payload.
     DeliveryJournalRecord Sealed(string session, DeliveryHeader header, string state, string body, MailboxFields fields,
-        string? reason = null, DateTimeOffset? at = null)
+        string? reason = null, DateTimeOffset? at = null, string? receipt = null)
     {
-        var record = new DeliveryJournalRecord(session, header, state, at ?? Now(), "", Reason: reason) { Mailbox = fields };
+        var record = new DeliveryJournalRecord(session, header, state, at ?? Now(), "", Reason: reason)
+            { Mailbox = fields, ReceiptDigest = receipt is null ? null : Receipt(header.Id, receipt) };
         record = record with { Hmac = Convert.ToBase64String(Mac(record, body)) };
         return record with { TerminalHmac = Convert.ToBase64String(TerminalMac(record)) };
     }
