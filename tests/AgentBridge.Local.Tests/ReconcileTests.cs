@@ -150,21 +150,29 @@ public sealed class ReconcileTests
     [Fact]
     public void The_pointer_follows_the_record_never_the_reverse_and_never_in_front_of_other_work()
     {
-        Observed Pointing(VersionRef? at, Observed seen) => seen with { Pointer = at is null ? null : State(at), PointerLooked = true };
+        Observed Pointing(VersionRef? at, Observed seen, VersionRef? previous = null) =>
+            seen with { Pointer = at is null ? null : State(at, previous), PointerLooked = true };
         // After one switch the pointer still names what is now previous; after two, a folder no longer named at all.
-        Assert.Equal(new Step.MovePointer(X), Reconcile.Next(Pointing(N, See(State(X, N)))));
-        Assert.Equal(new Step.MovePointer(Y), Reconcile.Next(Pointing(N, See(State(Y, X)))));
-        Assert.Equal(new Step.MovePointer(X), Reconcile.Next(Pointing(null, See(State(X, N)))));
+        Assert.Equal(new Step.MovePointer(X, N), Reconcile.Next(Pointing(N, See(State(X, N)))));
+        Assert.Equal(new Step.MovePointer(Y, X), Reconcile.Next(Pointing(N, See(State(Y, X)))));
+        Assert.Equal(new Step.MovePointer(X, N), Reconcile.Next(Pointing(null, See(State(X, N)))));
         // A pointer ahead of the record is brought back to it: the record is the truth once there is one.
-        Assert.Equal(new Step.MovePointer(X), Reconcile.Next(Pointing(Y, See(State(X, N)))));
-        Assert.Equal(new Step.Nothing("up to date (0.1.5)"), Reconcile.Next(Pointing(X, See(State(X, N)))));
+        Assert.Equal(new Step.MovePointer(X, N), Reconcile.Next(Pointing(Y, See(State(X, N)))));
+        Assert.Equal(new Step.Nothing("up to date (0.1.5)"), Reconcile.Next(Pointing(X, See(State(X, N)), N)));
+        // A publication missed and a second switch made: current agrees, the way back does not.
+        Assert.Equal(new Step.MovePointer(Y, X), Reconcile.Next(Pointing(Y, See(State(Y, X)), N)));
+        Assert.Equal(new Step.MovePointer(X, null), Reconcile.Next(Pointing(X, See(State(X)), N)));
         // Not looked at is not "missing".
         Assert.Equal(new Step.Nothing("up to date (0.1.5)"), Reconcile.Next(See(State(X, N))));
         // A host that is down, a switch and a rebuild all come first; a wait with an end does not hide it.
         Assert.Equal(new Step.Switch(P, X, null), Reconcile.Next(Pointing(N, See(State(X, N), hosts: []))));
         Assert.Equal(new Step.Switch(P, Y, HostOnX), Reconcile.Next(Pointing(N, See(State(X, N), hosts: [HostOnX], offered: Y))));
         Assert.Equal(new Step.RebuildState(State(N)), Reconcile.Next(Pointing(N, See(null, adoptable: State(N)))));
-        Assert.Equal(new Step.MovePointer(N), Reconcile.Next(Pointing(Old, See(Failed(State(N, Old, X), X, 3), offered: X))));
+        Assert.Equal(new Step.MovePointer(N, Old), Reconcile.Next(Pointing(Old, See(Failed(State(N, Old, X), X, 3), offered: X))));
+        // A newer offer not yet prepared (offline, say) does not hold the repair back: it rides with the Prepare. Never
+        // onto a current that is itself being repaired.
+        Assert.Equal(new Step.Prepare(Y, new Step.MovePointer(X, N)), Reconcile.Next(Pointing(N, See(State(X, N), offered: Y, broken: [Y]))));
+        Assert.Equal(new Step.Prepare(X), Reconcile.Next(Pointing(N, See(State(X), broken: [X]))));
     }
 
     [Fact]
