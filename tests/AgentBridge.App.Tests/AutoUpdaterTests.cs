@@ -376,6 +376,47 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(checks, updater.Checks);
     }
 
+    // Copilot on b8af3b3c: disposing the timer does not retract a tick already posted to a busy UI thread, so Quit's
+    // StopClock must also void that tick, or it runs a check while Quit tears the app down.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_minute_tick_posted_before_StopClock_does_nothing_when_it_runs()
+    {
+        var posted = new List<Action>();
+        updaterUi = new Recording(posted);
+        await StartOldHostAsync();
+        await auto.TickAsync();
+        var checks = updater.Checks;
+        auto.StartClock();
+        time.Advance(AutoUpdater.CheckEvery);
+        Assert.NotEmpty(posted);
+
+        auto.StopClock();
+        foreach (var tick in posted.ToArray()) { tick(); }
+        await Task.Delay(200);
+        Assert.Equal(checks, updater.Checks);
+    }
+
+    // The same for the settle timer's tick: one posted before Quit stops the clock installs nothing.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_settled_gaps_tick_posted_before_StopClock_installs_nothing()
+    {
+        InstallBetweenTurns();
+        var posted = new List<Action>();
+        updaterUi = new Recording(posted);
+        await StartAsync(null, Make.Session("s1", SessionStatus.Idle));
+        await auto.TickAsync();
+        time.Advance(AutoUpdater.SettleFor);
+        var tick = Assert.Single(posted);
+
+        auto.StopClock();
+        tick();
+        // The install of the control (no StopClock) lands well inside this.
+        await Task.Delay(3000);
+        Assert.False(updater.Applied);
+    }
+
     // A press of Restart to update claims the install while the tick is still looking: the tick's host restart, which
     // follows its look, does not go ahead over that claim (and goes ahead once the claim is gone).
     [Fact]
