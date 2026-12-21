@@ -154,6 +154,21 @@ public sealed class McpShimHostImageTests : IDisposable
         Assert.Equal(host, Started());
         Assert.Contains("host pointer names a root, not a file", Assert.Single(said));
 
+        // #8713 review: an image directly in the session runtime, not in a copy's folder under it, is passed over.
+        said.Clear();
+        var flat = Path.Combine(SessionRuntime, HostImage.ExeName);
+        File.Copy(host, flat);
+        File.Copy(Path.Combine(install, "current", "agent-bridge-host.dll"), Path.Combine(SessionRuntime, "agent-bridge-host.dll"));
+        PointWithRuntime(flat, Both());
+        Assert.Equal(host, Started());
+        Assert.Contains("runtime copy is not a folder directly under the session runtime", Assert.Single(said));
+        // #8713 review: a file the runtime entry names that no file can be (an escaped NUL) is a failed check, never an error that leaves no host.
+        said.Clear();
+        var named = Both();
+        named["agent-bridge-host\0.dll"] = Hash(host);
+        PointWithRuntime(copy, named);
+        Assert.Equal(host, Started());
+        Assert.StartsWith("MCP host runtime copy not used (", Assert.Single(said));
         said.Clear();
         File.WriteAllText(pointer, JsonSerializer.Serialize(new Dictionary<string, object> { ["host"] = host, ["sha256"] = Both(), ["runtime"] = "not an object" }));
         Assert.Equal(host, Started());
