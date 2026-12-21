@@ -219,7 +219,8 @@ internal static class SessionConsoleImage
             files.Clear();
             return intact;
         }
-        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        // A directory in place of a file is refused as access denied: damage like any other, so the copy is moved aside and copied again.
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException or UnauthorizedAccessException) { return null; }
         finally { foreach (var file in files) { file.Dispose(); } }
     }
 
