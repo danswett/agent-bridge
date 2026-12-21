@@ -1380,8 +1380,9 @@ blob store where the host offers `sessions.attach.blob`
 (below) and types the reply as agent-ha-bridge does: `@<path>` for each file, in order,
 then the text, one line, then the submit key chosen by `mode`: `@C:\…\attachments\9f2c…-screenshot.png What do you
 see?`. Copilot CLI attaches a file a prompt mentions that way. A path can't hold
-whitespace (nothing quotes it), so a host whose folder has a space in its path refuses
-replies with attachments. The text rules above apply to the text alone, so a reply of
+whitespace (nothing quotes it), so a host whose folder has a space in its path stages
+under the folder's 8.3 short name, and refuses replies with attachments only when the
+volume gives it none. The text rules above apply to the text alone, so a reply of
 files only is allowed, and one whose text starts with `/` or `!` is still refused.
 
 **Names and types.** Any file is accepted. A host keeps a safe form of the name: the

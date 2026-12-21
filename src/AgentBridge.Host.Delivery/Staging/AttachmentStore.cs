@@ -114,6 +114,10 @@ public sealed class Claim
 //     KeepStagedFor. A reply that types nothing deletes its staged copies at once and leaves
 //     the attachments held, so the person can send again.
 // Names and contents never reach the log.
+// The staging folder has a space in its path even by its short name, so no agent can be
+// given a file in it: each takes an @ mention up to the first space (#1015).
+public sealed class SpacedFolderException(string message) : IOException(message);
+
 public sealed partial class AttachmentStore : IDisposable
 {
     readonly AttachmentOptions options;
@@ -417,6 +421,7 @@ public sealed partial class AttachmentStore : IDisposable
             names.Add(name);
         }
         var root = PrivateFolder.Ensure(options.StagingRoot);
+        root = Mentionable(root);
         var paths = new List<string>();
         try
         {
@@ -439,6 +444,24 @@ public sealed partial class AttachmentStore : IDisposable
         claim.Staged = paths;
         return paths;
     }
+
+    // The folder as an @ mention can carry it: by its 8.3 short name when its own has a space
+    // (a profile under "C:\Users\Dan Swett"). Throws when even that has one.
+    static string Mentionable(string root)
+    {
+        if (!root.Any(char.IsWhiteSpace)) { return root; }
+        if (OperatingSystem.IsWindows())
+        {
+            var buffer = new char[1024];
+            var n = GetShortPathNameW(root, buffer, buffer.Length);
+            var shortName = n > 0 && n < buffer.Length ? new string(buffer, 0, n) : "";
+            if (shortName.Length > 0 && !shortName.Any(char.IsWhiteSpace)) { return shortName; }
+        }
+        throw new SpacedFolderException("the host's attachment folder has a space in its path, which an @ mention cannot carry");
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    static extern int GetShortPathNameW(string longPath, char[] shortPath, int length);
 
     // Enough of a file's start to tell its format.
     static byte[] Head(string path)

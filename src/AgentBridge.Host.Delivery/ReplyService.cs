@@ -1416,19 +1416,19 @@ public sealed partial class ReplyService : ISessionReplier
     // Writes a reply's attachments where the agent can read them, or says why it cannot.
     ReplyResult? Stage(Claim claim, string agent)
     {
-        // Each agent takes a path up to the first space, and no quoting is known to work.
-        if (Path.GetFullPath(attachments!.StagingRoot).Any(char.IsWhiteSpace))
-        {
-            log($"cannot stage attachments: the folder {attachments.StagingRoot} has whitespace in its path, which an @ mention cannot carry");
-            return Refused($"the host's attachment folder has a space in its path, which {agent} cannot take as an attachment; attach at the machine");
-        }
         try
         {
-            var paths = attachments.Stage(claim);
+            var paths = attachments!.Stage(claim);
             log($"staged {paths.Count} attachment(s) ({claim.Bytes / 1024.0:F0} KiB) privately in {attachments.StagingRoot}");
             return null;
         }
         catch (InvalidDataException e) { return Refused(e.Message); }
+        // Each agent takes a path up to the first space, and no quoting is known to work.
+        catch (SpacedFolderException)
+        {
+            log($"cannot stage attachments: the folder {attachments!.StagingRoot} has whitespace in its path, even by its short name, which an @ mention cannot carry");
+            return Refused($"the host's attachment folder has a space in its path, which {agent} cannot take as an attachment; attach at the machine");
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException)
         {
             return Failed(AnswerOutcome.Refused, "could not stage attachments", e);

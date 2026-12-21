@@ -2034,9 +2034,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var prompt = plan.Prompt;
             if (claim is not null)
             {
-                if (attachments!.StagingRoot.Any(char.IsWhiteSpace)) { return Refused("the host's attachment folder has a space in its path, which an @ mention cannot carry; nothing was started"); }
                 IReadOnlyList<string> staged;
-                try { staged = attachments.Stage(claim); }
+                try { staged = attachments!.Stage(claim); }
+                catch (SpacedFolderException e) { return Refused($"{e.Message}; nothing was started"); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException)
                 {
                     log($"launch {Short(key)}: the attachments could not be staged privately: {e.Message}");
