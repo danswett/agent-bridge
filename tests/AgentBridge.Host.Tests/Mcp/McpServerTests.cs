@@ -608,6 +608,21 @@ public sealed class McpServerTests
         Assert.Equal<int?>([6, 1], absent.Select(Code));
     }
 
+    // #8966 S2: fleet list, sessions find and fleet options (SessionsFindCommands.Report): arguments 2, any refusal 5, anything else 6.
+    [Fact]
+    public async Task Fleet_reads_fail_with_the_fleet_list_find_and_options_exit_codes()
+    {
+        static int? Code(JsonNode reply) => (int?)reply["result"]!["structuredContent"]?["exit_code"];
+        const string Machine = "{\"machine\":\"0123456789abcdef0123456789abcdef\"}";
+        var host = new Conn("agent:m/s", "fleet.list", "launch.options") { Answer = _ => throw new McpToolException("refused: no", McpFailure.Refused) };
+        var replies = await RunAsync(With(host), Call(1, "list_fleet_sessions"), Call(2, "find_fleet_session", "{\"name\":\"a\",\"fresh\":true}"),
+            Call(3, "find_fleet_session", "{\"sessionId\":\"0123456789abcdef\"}"), Call(4, "get_launch_options", Machine));
+        Assert.All(replies, r => Assert.True((bool?)r["result"]!["isError"]));
+        Assert.Equal<int?>([5, 2, 5, 5], replies.Select(Code));
+        var absent = await RunAsync(With(null), Call(1, "list_fleet_sessions"), Call(2, "get_launch_options", Machine));
+        Assert.Equal<int?>([6, 6], absent.Select(Code));
+    }
+
     [Fact]
     public async Task A_host_that_fails_a_call_gives_an_error_result_with_its_words_and_the_server_goes_on()
     {
