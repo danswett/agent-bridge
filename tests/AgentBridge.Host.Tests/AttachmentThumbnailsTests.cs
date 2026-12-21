@@ -47,6 +47,20 @@ public sealed class AttachmentThumbnailsTests : IDisposable
         Assert.Equal((ThumbnailProtocol.MaxSide, ThumbnailProtocol.MaxBytes), codec.Asked);
     }
 
+    // #9094: a reply staged in a spaced folder names it by its 8.3 short name (#1015), and that
+    // ref is still the staging folder's.
+    [Fact]
+    public async Task A_ref_naming_the_staging_folder_by_its_short_name_comes_back()
+    {
+        var spaced = Path.Combine(root, "Dan Swett");
+        var file = Path.GetFileName(Stage(folder: spaced));
+        if (AgentBridge.Host.Delivery.Staging.AttachmentStore.ShortName(spaced) is not { } shortName || shortName.Any(char.IsWhiteSpace)) { return; }
+        var reference = "@" + Path.Combine(shortName, file);
+        var result = await new AttachmentThumbnails(spaced, codec).GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts($"look at {reference} please"));
+        Assert.Null(result.Outcome);
+        Assert.Equal(codec.Bytes, Convert.FromBase64String(result.Data!));
+    }
+
     [Fact]
     public async Task Every_failed_check_is_the_same_not_found_and_nothing_is_decoded()
     {

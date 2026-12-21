@@ -410,8 +410,9 @@ public sealed partial class AttachmentStore : IDisposable
 
     // Writes a claim's files into the staging folder, in the reply's order, and returns their
     // paths. Throws, leaving nothing written behind, when a file cannot be handed over or the
-    // folder cannot be made private.
-    public IReadOnlyList<string> Stage(Claim claim)
+    // folder cannot be made private. For an @ mention (mention), the paths name the folder as
+    // one can carry it, or SpacedFolderException is thrown first; otherwise by its own name.
+    public IReadOnlyList<string> Stage(Claim claim, bool mention = false)
     {
         var names = new List<string>();
         foreach (var h in claim.Items)
@@ -421,7 +422,7 @@ public sealed partial class AttachmentStore : IDisposable
             names.Add(name);
         }
         var root = PrivateFolder.Ensure(options.StagingRoot);
-        root = Mentionable(root);
+        if (mention) { root = Mentionable(root); }
         var paths = new List<string>();
         try
         {
@@ -450,14 +451,17 @@ public sealed partial class AttachmentStore : IDisposable
     static string Mentionable(string root)
     {
         if (!root.Any(char.IsWhiteSpace)) { return root; }
-        if (OperatingSystem.IsWindows())
-        {
-            var buffer = new char[1024];
-            var n = GetShortPathNameW(root, buffer, buffer.Length);
-            var shortName = n > 0 && n < buffer.Length ? new string(buffer, 0, n) : "";
-            if (shortName.Length > 0 && !shortName.Any(char.IsWhiteSpace)) { return shortName; }
-        }
+        if (ShortName(root) is { } shortName && !shortName.Any(char.IsWhiteSpace)) { return shortName; }
         throw new SpacedFolderException("the host's attachment folder has a space in its path, which an @ mention cannot carry");
+    }
+
+    // An existing folder's 8.3 short name; null off Windows or when the volume gives none.
+    public static string? ShortName(string folder)
+    {
+        if (!OperatingSystem.IsWindows()) { return null; }
+        var buffer = new char[1024];
+        var n = GetShortPathNameW(folder, buffer, buffer.Length);
+        return n > 0 && n < buffer.Length ? new string(buffer, 0, n) : null;
     }
 
     [System.Runtime.InteropServices.DllImport("kernel32", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]

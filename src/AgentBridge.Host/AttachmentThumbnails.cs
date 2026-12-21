@@ -72,7 +72,8 @@ public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec cod
     }
 
     // The staged file a ref names, or null unless it is directly in the staging folder, under a
-    // name the store gives, as an image by its extension. The path must already be in its full,
+    // name the store gives, as an image by its extension. The folder may be named by its 8.3 short
+    // name, as @ mentions carry a spaced one. The path must already be in its full,
     // normal form: one GetFullPath would change (dots, doubled separators, \\?\) is refused.
     internal string? Confined(string reference)
     {
@@ -80,9 +81,17 @@ public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec cod
         var path = reference[1..];
         try
         {
-            if (!Path.IsPathFullyQualified(path) || !string.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal)) { return null; }
+            if (!Path.IsPathFullyQualified(path)) { return null; }
             var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(stagingRoot));
-            if (!string.Equals(Path.GetDirectoryName(path), root, PathCase)) { return null; }
+            var folder = Path.GetDirectoryName(path);
+            if (string.Equals(folder, root, PathCase))
+            {
+                if (!string.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal)) { return null; }
+            }
+            // GetFullPath expands a short name, so a short ref must come out as the file in the root.
+            else if (AgentBridge.Host.Delivery.Staging.AttachmentStore.ShortName(root) is not { } shortRoot
+                || !string.Equals(folder, Path.TrimEndingDirectorySeparator(shortRoot), PathCase)
+                || !string.Equals(Path.GetFullPath(path), Path.Combine(root, Path.GetFileName(path)), PathCase)) { return null; }
         }
         catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
         var name = Path.GetFileName(path);

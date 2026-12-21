@@ -1382,7 +1382,8 @@ then the text, one line, then the submit key chosen by `mode`: `@C:\…\attachme
 see?`. Copilot CLI attaches a file a prompt mentions that way. A path can't hold
 whitespace (nothing quotes it), so a host whose folder has a space in its path stages
 under the folder's 8.3 short name, and refuses replies with attachments only when the
-volume gives it none. The text rules above apply to the text alone, so a reply of
+volume gives it none. Inbox mail names its files in a JSON file, so it keeps the
+folder's own name. The text rules above apply to the text alone, so a reply of
 files only is allowed, and one whose text starts with `/` or `!` is still refused.
 
 **Names and types.** Any file is accepted. A host keeps a safe form of the name: the
