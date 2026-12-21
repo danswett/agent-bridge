@@ -927,6 +927,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public string? DisplayRoleOf(string session, SessionProcess? process) => provenance.DisplayRoleOf(session, process);
     public string? ReplacesOf(string session, SessionProcess? process) => provenance.ReplacesOf(session, process);
     public LaunchOrigin? LaunchOf(string session, SessionProcess? process) => provenance.LaunchOf(session, process);
+    public LaunchLifecycle? LifecycleOf(string session, SessionProcess? process) => provenance.LifecycleOf(session, process);
     public LaunchConfig FleetConfig => Config;
 
     public Task<LaunchResult> LaunchAuditedAsync(LaunchRequest request, string peer, Func<Guid, Action<string>?> prepare,
@@ -1034,7 +1035,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Everything a launch was settled on before it starts.
     sealed record Plan(Launcher Launcher, string Executable, string Directory, string? Workspace, WorkspaceConfig? Isolated, ResumeEntry? Resume,
-        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null, string? Replaces = null);
+        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null, string? Replaces = null, string? Lifecycle = null, bool EndWhenIdle = false);
 
     // ct: a restore's, cancelled as the host stops or its caller withdraws it. Honoured until the
     // agent is started, never after: a started session is followed whatever happens.
@@ -1259,7 +1260,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (prepare is not null && (auditRegistered = prepare(Guid.NewGuid())) is null) { return Refused("the launch audit could not be written durably"); }
         // Marked headless, so a restart before the keeper's launch row exists is still recovered (RecoverHeadless).
         provenance.Preparing(key, "", worker ? "fleet" : null, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), depth: agentPrincipal is not null ? 1 : 0,
-            sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true, replaces: plan.Replaces);
+            sessionRole: plan.SessionRole, displayRole: plan.DisplayRole, agentOrigin: agentPrincipal is not null, headless: true, replaces: plan.Replaces,
+            lifecycle: plan.Lifecycle, endWhenIdle: plan.EndWhenIdle);
         // H2 (Eng ruling, Dec 14): the session's agent credential, issued before Copilot chooses the session's id, one per launch under the
         // launch's provisional session with a short life to commit. It is bound to the keeper at spawn and answers nothing until the keeper
         // names its session (NameLaunched, on the first keeper.session ack). It reaches the keeper by its environment only (Eng's (5)), which
@@ -1727,7 +1729,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var allowAll = (r.Permissions ?? Config.Permissions) == LaunchProtocol.AllowAll;
 
         return (new Plan(launcher, resolved.Executables[launcher.Id], directory, workspace?.Label, workspace?.Isolate == true ? workspace : null, resume, where,
-            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName, r.Replaces), null);
+            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName, r.Replaces, r.Lifecycle, r.EndWhenIdle == true), null);
     }
 
     // No account checker is a refusal, not a pass: production always wires one, and a launch must
@@ -2154,6 +2156,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             var sessionRole = plan.Resume is not null ? provenance.SessionRoleKept(sessionId) : plan.SessionRole;
             var displayRole = plan.Resume is not null ? provenance.DisplayRoleKept(sessionId) : plan.DisplayRole;
             var replaces = plan.Resume is null ? plan.Replaces : null;
+            var lifecycle = plan.Resume is null ? plan.Lifecycle : provenance.LifecycleKept(sessionId);
+            var endWhenIdle = plan.Resume is null && plan.EndWhenIdle;
             // Depth 0 only for a person's new session, or a resume of one the record shows is a person's: an agent's or the fleet's
             // launch is 1 (agent-launch-scope.md §4). Read before this launch writes its own row.
             var depth = agentPrincipal is not null ? 1 : plan.Resume is null ? 0 : provenance.DepthKept(sessionId);
@@ -2163,13 +2167,14 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 // Atomic and durable: counted and reserved in the launch record's own lock (#2770).
                 if (options.FleetAdmission?.Invoke() is not { } fleetLimits) { return Refused("the fleet launch limits could not be read"); }
-                if (provenance.ReserveFleet(key, sessionId, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), fleetLimits, options.Time.GetUtcNow(), id => source.ProcessOf(id), sessionRole, displayRole, replaces) is { } full)
+                if (provenance.ReserveFleet(key, sessionId, provenance.RoleFor(plan.CoordinatorRole, agentPrincipal), fleetLimits, options.Time.GetUtcNow(), id => source.ProcessOf(id), sessionRole, displayRole, replaces, lifecycle, endWhenIdle) is { } full)
                 { return Refused(full); }
             }
             else
             {
                 provenance.Preparing(key, sessionId, fleet || worker ? "fleet" : null,
-                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, supersedesFleet: workerResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope, agentOrigin: agentOrigin, replaces: replaces);
+                    provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, supersedesFleet: workerResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope, agentOrigin: agentOrigin, replaces: replaces,
+                    lifecycle: lifecycle, endWhenIdle: endWhenIdle);
             }
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
             var credentialIssued = false;

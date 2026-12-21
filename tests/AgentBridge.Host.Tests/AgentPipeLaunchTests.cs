@@ -294,9 +294,9 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var (pipe, grant, _) = Granted(key, grantOnly: true);
         LaunchRequest? seen = null;
         launcher.BeforeTerminal = (r, _, _) => seen = r;
-        var input = GrantBody(grant).Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { DisplayRole = "builder", SeatRole = "lane-native" };
+        var input = GrantBody(grant).Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { DisplayRole = "builder", SeatRole = "lane-native", Lifecycle = "builder-assignment" };
         await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
-        Assert.Equal(("lane-native", "builder"), (seen?.SeatRole, seen?.SeatClass));
+        Assert.Equal(("lane-native", "builder", "builder-assignment"), (seen?.SeatRole, seen?.SeatClass, seen?.Lifecycle));
         Assert.False(JsonSerializer.SerializeToElement(seen, ProtocolJson.Options).TryGetProperty("seatRole", out _));
         Assert.Null(JsonSerializer.Deserialize<LaunchRequest>("{\"request\":\"" + request + "\",\"seatRole\":\"x\"}", ProtocolJson.Options)!.SeatRole);
     }
@@ -656,6 +656,21 @@ public sealed class AgentPipeLaunchTests : IDisposable
             "SG Builder plain", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
         Assert.Equal((reason is null, reason), (receipt.Registered, receipt.Reason));
         Assert.Equal(reason is null ? 1 : 0, launcher.Launches);
+    }
+
+    [Fact]
+    public async Task An_ungranted_launch_carries_its_lifecycle_claim_to_the_launcher()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        LaunchRequest? seen = null;
+        var evidence = launcher.BeforeTerminal!;
+        launcher.BeforeTerminal = (r, p, s) => { seen = r; evidence(r, p, s); };
+        var input = Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)! with { Lifecycle = "reviewer-once" };
+        await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(input, ProtocolJson.Options));
+        Assert.Equal("reviewer-once", seen?.Lifecycle);
     }
 
     // Owner (Dec 15): an ungranted fleet launch reopens a stored session by its id: the launch is given the session, never a workspace or a

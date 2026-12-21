@@ -11,6 +11,9 @@ public readonly record struct FleetLimits(int PerHour, int Live, string? Note = 
 // The roster launch group's source (#4972 R4a): the request a running process was launched by, and whether a person or an agent asked.
 public readonly record struct LaunchOrigin(Guid Request, string LauncherKind);
 
+// The roster lifecycle group's launch facts (#8951): the class the launch claimed (manual when none) and whether it ends when idle.
+public readonly record struct LaunchLifecycle(string Class, bool EndWhenIdle);
+
 internal sealed class LaunchProvenance
 {
     const int MaxBytes = 4 * 1024 * 1024;
@@ -28,7 +31,7 @@ internal sealed class LaunchProvenance
     readonly TimeProvider time;
     bool unavailable;
     // Role: the launch's own role name (a coordinator's role, #4318), kept so a later caller is judged by what was recorded, never by a name.
-    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, string? Scope = null, bool RecoveryPending = false, bool AgentOrigin = false, bool Headless = false, string? Replaces = null, string? LauncherKind = null);
+    sealed record Origin(string Session, SessionProcess? Process, string? Grant = null, string? Role = null, DateTimeOffset? ReservedAt = null, int? Depth = null, string? SessionRole = null, string? DisplayRole = null, string? Scope = null, bool RecoveryPending = false, bool AgentOrigin = false, bool Headless = false, string? Replaces = null, string? LauncherKind = null, string? Lifecycle = null, bool EndWhenIdle = false);
 
     // How long a fleet reservation that never got a process counts against the caps: the longest follow window (a folder-trust question waits up to 30 minutes)
     // plus 10 minutes. After it the row stays (so an unregistered process that is still running is never adoptable) but no longer counts, which is also how a restart
@@ -57,7 +60,7 @@ internal sealed class LaunchProvenance
             if (stream.Length > MaxBytes) { throw new InvalidDataException(); }
             var stored = JsonSerializer.Deserialize<Dictionary<Guid, Origin>>(stream, Json)
                 ?? throw new InvalidDataException();
-            if (stored.Values.Any(o => o is null || o.Grant is not (null or "fleet") || o.Role is { } role && !RoleName.IsMatch(role) || o.Scope is not (null or "read+reply+launch") || o.Session is not { Length: <= 1024 } || o.Replaces is { } old && !FleetSessionId.IsCanonical(old) || o.LauncherKind is not (null or "person" or "agent") ||
+            if (stored.Values.Any(o => o is null || o.Grant is not (null or "fleet") || o.Role is { } role && !RoleName.IsMatch(role) || o.Scope is not (null or "read+reply+launch") || o.Session is not { Length: <= 1024 } || o.Replaces is { } old && !FleetSessionId.IsCanonical(old) || o.LauncherKind is not (null or "person" or "agent") || o.Lifecycle is { } lifecycle && !LaunchProtocol.LifecycleClasses.Contains(lifecycle, StringComparer.Ordinal) ||
                 (o.Process is not null && (o.Session.Length == 0 || o.Process is not { Id: > 0, StartedAt: not null }
                     || o.Process.StartedAt == default(DateTimeOffset)))))
             { throw new InvalidDataException(); }
@@ -78,7 +81,7 @@ internal sealed class LaunchProvenance
     // supersedes: a fleet worker resumed in place (#4318): its earlier records go when this one is bound, and only if every one of
     // them is a fleet launch (a session a person ever launched is never taken over). supersedesFleet (an ungranted worker's resume, Dec 15) does the
     // same only when that holds, and otherwise keeps the earlier records and refuses nothing.
-    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false, int depth = 1, string? sessionRole = null, string? displayRole = null, string? scope = null, bool agentOrigin = false, bool headless = false, bool supersedesFleet = false, string? replaces = null)
+    public void Preparing(Guid request, string session = "", string? grant = null, string? role = null, bool supersedes = false, int depth = 1, string? sessionRole = null, string? displayRole = null, string? scope = null, bool agentOrigin = false, bool headless = false, bool supersedesFleet = false, string? replaces = null, string? lifecycle = null, bool? endWhenIdle = null)
     {
         lock (gate)
         {
@@ -95,7 +98,7 @@ internal sealed class LaunchProvenance
                 && origins.Where(o => o.Key != request && string.Equals(o.Value.Session, session, StringComparison.OrdinalIgnoreCase)).Select(o => o.Value).ToArray() is { Length: > 0 } fleetEarlier
                 && fleetEarlier.All(o => o.Grant == "fleet" && o.Process is not null && !o.RecoveryPending))
             { superseding.Add(request); }
-            origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet", Headless: headless, Replaces: replaces, LauncherKind: agentOrigin || grant == "fleet" ? "agent" : "person");
+            origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet", Headless: headless, Replaces: replaces, LauncherKind: agentOrigin || grant == "fleet" ? "agent" : "person", Lifecycle: lifecycle ?? LaunchProtocol.ManualLifecycle, EndWhenIdle: endWhenIdle == true);
             Save();
             prepared[request] = time.GetTimestamp();
         }
@@ -104,7 +107,7 @@ internal sealed class LaunchProvenance
     // A NEW fleet launch (never a resume) is admitted against the hourly and live caps and reserved in the SAME locked step, so two at once cannot both
     // take the last slot, and the count is this durable record, so a restart cannot reset it. An unfinished reservation (no process yet) counts against both.
     // Returns the refusal, or null when admitted and reserved (the same row Preparing writes). Coordinator and person launches are never counted.
-    public string? ReserveFleet(Guid request, string session, string? role, FleetLimits limits, DateTimeOffset now, Func<string, SessionProcess?> processOf, string? sessionRole = null, string? displayRole = null, string? replaces = null)
+    public string? ReserveFleet(Guid request, string session, string? role, FleetLimits limits, DateTimeOffset now, Func<string, SessionProcess?> processOf, string? sessionRole = null, string? displayRole = null, string? replaces = null, string? lifecycle = null, bool? endWhenIdle = null)
     {
         if (limits.PerHour < 1 || limits.Live < 1) { throw new ArgumentOutOfRangeException(nameof(limits), "a fleet limit is at least 1"); }
         lock (gate)
@@ -117,7 +120,7 @@ internal sealed class LaunchProvenance
             { return $"fleet launch limit: {limits.PerHour} an hour on this machine; the next slot opens when the oldest of them is an hour old (limits in force: {limits.PerHour} an hour, {limits.Live} live{(limits.Note is null ? "" : "; " + limits.Note)})"; }
             if (fleet.Count(o => o.RecoveryPending || o.Process is null || o.Session.Length > 0 && processOf(o.Session) == o.Process) >= limits.Live)
             { return $"fleet launch limit: {limits.Live} live fleet workers on this machine; one must end first (limits in force: {limits.PerHour} an hour, {limits.Live} live{(limits.Note is null ? "" : "; " + limits.Note)})"; }
-            origins[request] = new(session, null, "fleet", role, now, Depth: 1, SessionRole: sessionRole, DisplayRole: displayRole, AgentOrigin: true, Replaces: replaces, LauncherKind: "agent");
+            origins[request] = new(session, null, "fleet", role, now, Depth: 1, SessionRole: sessionRole, DisplayRole: displayRole, AgentOrigin: true, Replaces: replaces, LauncherKind: "agent", Lifecycle: lifecycle ?? LaunchProtocol.ManualLifecycle, EndWhenIdle: endWhenIdle == true);
             Save();
             prepared[request] = time.GetTimestamp();
             return null;
@@ -199,7 +202,7 @@ internal sealed class LaunchProvenance
         {
             Check();
             var earlier = origins.GetValueOrDefault(request);
-            var origin = new Origin(session, process, earlier?.Grant, earlier?.Role, Depth: earlier?.Depth, SessionRole: earlier?.SessionRole, DisplayRole: earlier?.DisplayRole, Scope: earlier?.Scope, RecoveryPending: earlier?.RecoveryPending ?? false, AgentOrigin: earlier?.AgentOrigin ?? false, Headless: earlier?.Headless ?? false, Replaces: earlier?.Replaces, LauncherKind: earlier?.LauncherKind);
+            var origin = new Origin(session, process, earlier?.Grant, earlier?.Role, Depth: earlier?.Depth, SessionRole: earlier?.SessionRole, DisplayRole: earlier?.DisplayRole, Scope: earlier?.Scope, RecoveryPending: earlier?.RecoveryPending ?? false, AgentOrigin: earlier?.AgentOrigin ?? false, Headless: earlier?.Headless ?? false, Replaces: earlier?.Replaces, LauncherKind: earlier?.LauncherKind, Lifecycle: earlier?.Lifecycle, EndWhenIdle: earlier?.EndWhenIdle ?? false);
             if (origins.GetValueOrDefault(request) == origin) { return; }
             origins[request] = origin;
             prepared.Remove(request);
@@ -386,6 +389,18 @@ internal sealed class LaunchProvenance
         }
     }
 
+    // The lifecycle group's launch facts, on the same terms: an older host's record (no class) is unknown, never read as manual.
+    public LaunchLifecycle? LifecycleOf(string session, SessionProcess? process)
+    {
+        lock (gate)
+        {
+            if (unavailable || process is not { Id: > 0, StartedAt: not null }) { return null; }
+            var mine = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (mine.Any(o => o.Process is null)) { return null; }
+            return mine.Where(o => o.Process == process).ToArray() is [{ Lifecycle: { } kind } only] ? new(kind, only.EndWhenIdle) : null;
+        }
+    }
+
     string? RecordedWord(string session, SessionProcess? process, Func<Origin, string?> word)
     {
         lock (gate)
@@ -408,6 +423,17 @@ internal sealed class LaunchProvenance
         {
             var roles = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).Select(Word).Distinct().ToArray();
             return !unavailable && roles is [{ } role] ? role : null;
+        }
+    }
+
+    // A resume keeps the class every record of the session agrees on; anything else (an older host's record, a disagreement) is
+    // null, which the resume records as manual: protected, never less.
+    public string? LifecycleKept(string session)
+    {
+        lock (gate)
+        {
+            var classes = origins.Values.Where(o => string.Equals(o.Session, session, StringComparison.OrdinalIgnoreCase)).Select(o => o.Lifecycle).Distinct().ToArray();
+            return !unavailable && classes is [{ } kept] ? kept : null;
         }
     }
 
