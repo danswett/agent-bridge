@@ -113,6 +113,8 @@ public class CodexQuestionTests
         Assert.All(plan.Keys.Sends, s => Assert.True(s.Text.Replace(KeyPlan.Down, "").Length == 0, "only Down is ever typed"));
         Assert.Equal(1, plan.Keys.Sends.Count(s => s.Enter));
         Assert.True(plan.Keys.Sends[^1].Enter);
+        // The Enter goes in the attach that checks it, with no sleep after those checks.
+        Assert.Equal(0, plan.Keys.Sends[^1].EnterDelayMs);
         Assert.DoesNotContain(plan.Keys.Sends, s => s.Text.Any(char.IsDigit));
     }
 
@@ -186,6 +188,18 @@ public class CodexQuestionTests
             var gone = CodexQuestionRollout.Since(path, "call_two", open.ScannedTo);
             Assert.True(gone.Ended);
             Assert.Null(gone.Answers);
+            // A turn's end that names the call id (its last message quotes it) still ends it.
+            File.AppendAllLines(path, [Line(new { type = "function_call", name = "request_user_input", arguments = Arguments, call_id = "call_three" })]);
+            var third = CodexQuestionRollout.Find(path, "call_three");
+            File.AppendAllLines(path, [Event(new { type = "task_complete", last_agent_message = "call_three" })]);
+            Assert.True(CodexQuestionRollout.Since(path, "call_three", third.ScannedTo).Ended);
+            // Answers that are not strings are not what Codex records: they match nothing, never coerced to a label.
+            File.AppendAllLines(path,
+            [
+                Line(new { type = "function_call", name = "request_user_input", arguments = Arguments, call_id = "call_four" }),
+                Line(new { type = "function_call_output", call_id = "call_four", output = """{"answers":{"size":{"answers":[true]},"colour":{"answers":[123]}}}""" }),
+            ]);
+            Assert.Empty(CodexQuestionRollout.Find(path, "call_four").Answers!);
             Assert.False(CodexQuestionRollout.Find(Path.Combine(Path.GetTempPath(), "ab-no-such-rollout.jsonl"), "call_size").Readable);
         }
         finally { File.Delete(path); }
