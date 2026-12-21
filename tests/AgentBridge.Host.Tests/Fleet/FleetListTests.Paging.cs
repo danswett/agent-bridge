@@ -382,6 +382,35 @@ public sealed partial class FleetListTests
         Assert.Equal(before.GetProperty("sessions").GetRawText(), after.GetProperty("sessions").GetRawText());
     }
 
+    // #9050 review: a later page recomputes lastKnown in its fence, gaining it when live health expires and losing it once the
+    // signed health no longer verifies; and a stale field keeps its last-known value while the other field is still live.
+    [Fact]
+    public async Task Held_pages_recompute_last_known_and_each_field_falls_back_on_its_own()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(Started.AddSeconds(59));
+        var verified = true;
+        roster.Machines = BigFleet().Select((m, i) =>
+        {
+            var health = new MachineHealth(new("0.1.0", time.GetUtcNow().AddSeconds(-55)), null);
+            return m with { HasRegistryRecord = true, Order = ("0123456789abcdef", 1, time.GetUtcNow()), HealthReader = () => verified ? health : null };
+        }).ToList();
+        var op = PagingOp(time); var chan = Hello(AgentProtocol.ScopeRead);
+        var first = await List(op, chan, First);
+        Assert.All(first.GetProperty("machines").EnumerateArray(), m => Assert.False(m.TryGetProperty("lastKnown", out _)));
+        var cursor = first.GetProperty("page").GetProperty("next").GetString()!;
+        time.Advance(TimeSpan.FromSeconds(10));
+        Assert.All((await List(op, chan, Next(cursor))).GetProperty("machines").EnumerateArray(), m =>
+            Assert.Equal("0.1.0", m.GetProperty("lastKnown").GetProperty("hostVersion").GetProperty("value").GetString()));
+        verified = false;
+        Assert.All((await List(op, chan, Next(cursor))).GetProperty("machines").EnumerateArray(), m => Assert.False(m.TryGetProperty("lastKnown", out _)));
+
+        var now = time.GetUtcNow();
+        var mixed = FleetList.ProjectMachines([BigFleet()[0] with { HasRegistryRecord = true, Order = ("0123456789abcdef", 1, now),
+            Health = new(new("0.1.0", now.AddSeconds(-120)), new("current", now)) }], now)[0];
+        Assert.Equal(("current", new FleetLastKnown(new("0.1.0", now.AddSeconds(-120)), null)), (mixed.Health!.UpdateState!.Value, mixed.LastKnown));
+    }
+
     [Fact]
     public async Task An_empty_fleet_is_one_page_with_no_cursor()
     {

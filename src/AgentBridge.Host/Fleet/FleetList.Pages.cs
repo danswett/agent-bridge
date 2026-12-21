@@ -136,14 +136,17 @@ public sealed partial class FleetList
             {
                 Health = current.Health is null ? null : kept.Health?.Fresh((time ?? TimeProvider.System).GetUtcNow()),
                 SessionsByState = current.SessionsByState,
+                LastKnown = current.LastKnown,
             }).ToList() };
 
     // Keep machines whole when both bounds permit; otherwise split their rows in the unpaged order.
     internal static IReadOnlyList<Page> Pack(string id, IReadOnlyList<FleetMachine> roster, bool withNames, DateTimeOffset now, int pageSize = MaxPageRows)
     {
         var (sessions, machines) = Project(roster, withNames, now);
-        var widestMachines = machines.Select(m => m.SessionsByState is null ? m : m with
-        { SessionsByState = m.SessionsByState.ToDictionary(p => p.Key, _ => int.MaxValue) }).ToList();
+        // A later page recomputes lastKnown, so the budget reserves the most the signed health could give it.
+        var signed = roster.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => m.Health).ToList();
+        var widestMachines = machines.Select((m, i) => (m.SessionsByState is null ? m : m with
+        { SessionsByState = m.SessionsByState.ToDictionary(p => p.Key, _ => int.MaxValue) }) with { LastKnown = FleetLastKnown.Widest(signed[i]) }).ToList();
         // Sized with the widest numbers and cursor, so filling them in later cannot grow a page.
         var widest = new PageInfo(id, int.MaxValue, int.MaxValue, int.MaxValue, Cursor(id, int.MaxValue));
         var budget = PageBytes - ProtocolJson.ByteCount(new { re = long.MinValue, ok = true, result = (object)new Page([], widestMachines, widest) });

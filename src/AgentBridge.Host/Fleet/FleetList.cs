@@ -450,7 +450,7 @@ public sealed record FleetListMachine(string Machine, string State,
     // each, too much to repeat on every page's machine summaries).
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? Connecting { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Start { get; init; }
-    // #6219: an offline or silent machine's last signed version and update state; absent while health is live.
+    // #6219: an offline or silent machine's last signed version and update state; each absent while that field is live in health.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetLastKnown? LastKnown { get; init; }
     // Audit item 5: the host-level attention item while that host has stopped lane delivery; gone once it resumes or goes stale.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Attention => (Health?.LaneDelivery?.Attention, Health?.DevBoxKeepAwake) switch
@@ -468,13 +468,17 @@ public sealed record FleetLastKnown(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] HealthObservation? HostVersion,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] HealthObservation? UpdateState)
 {
-    internal static FleetLastKnown? From(MachineHealth? health, DateTimeOffset now)
+    internal static FleetLastKnown? From(MachineHealth? health, MachineHealth? live, DateTimeOffset now)
     {
-        HealthObservation? Past(HealthObservation? observation) =>
-            observation is not null && observation.ObservedAt - now <= MachineHealth.LiveWindow ? observation : null;
-        var (version, update) = (Past(health?.HostVersion), Past(health?.UpdateState));
+        HealthObservation? Past(HealthObservation? observation, HealthObservation? current) =>
+            current is null && observation is not null && observation.ObservedAt - now <= MachineHealth.LiveWindow ? observation : null;
+        var (version, update) = (Past(health?.HostVersion, live?.HostVersion), Past(health?.UpdateState, live?.UpdateState));
         return version is null && update is null ? null : new(version, update);
     }
+
+    // The most a later page's recomputed lastKnown can carry from this signed health, for sizing pages.
+    internal static FleetLastKnown? Widest(MachineHealth? health) =>
+        health?.HostVersion is null && health?.UpdateState is null ? null : new(health.HostVersion, health.UpdateState);
 }
 
 // The fleet.list pipe op (#1412, design/fleet-session-registry.md slice 4): an agent that passed
@@ -982,7 +986,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 ConnectionUnavailable = m.ConnectionUnavailable ? true : null,
                 Connecting = m.InPresence && !m.HasRegistryRecord ? true : null,
                 Start = m.InPresence ? null : m.Start,
-                LastKnown = live?.HostVersion is null && live?.UpdateState is null ? FleetLastKnown.From(signed, now) : null,
+                LastKnown = FleetLastKnown.From(signed, live, now),
             };
         }).ToList();
 }
