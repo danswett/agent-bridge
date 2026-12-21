@@ -38,7 +38,7 @@ path off it:
 | Legacy busy path | `claudeBusyQueue`, counts only with `laneDelivery` off; inert on lane hosts | None | [message-delivery.md](../message-delivery.md#busy-sends-to-claude-let-claude-code-queue-part-of-2568-proposed-owner-decision-pending) |
 | Reply `mode` (#2468) | Contract: working Claude reports `queue`, idle `steer`; host never reads `.Mode` | Contract: `steer` | parity.md; `src/AgentBridge.Protocol/ReplyMode.cs` |
 | Mailbox route | Typed only | Typed only | `MailboxRoute.Covers`: `agent == AgentKind.Copilot` |
-| Proven reader | `inbox-reader v1` registration and a CLI `inbox read` prove the Claude incarnation (slice 6); proof only, routing stays typed | Same binding, but its MCP server gets no credential (none for a new launch; `env_vars = []`), so only a CLI read can prove it (slice 6) | `MailboxRoute.ProvenReaderGate`, `InboxReadOps`, `InboxReaderRegistrationTests` |
+| Proven reader | `inbox-reader v1` registration and a CLI `inbox read` prove the Claude incarnation (slice 6); a proven Claude reader rings (#8149) | Same binding, but its MCP server gets no credential (none for a new launch; `env_vars = []`), so only a CLI read can prove it (slice 6) | `MailboxRoute.ProvenReaderGate`, `InboxReadOps`, `InboxReaderRegistrationTests` |
 
 The legacy Claude design is worth reusing for its evidence, not its plumbing. It ran on the Lite
 `AgentAsync` path with an in-memory status store, a depth cap of one and a 120-second watch. Its
@@ -133,8 +133,8 @@ matter for sessions without a proven reader and for typed fallback.
 `agent.hello` credential names a session with read scope (`McpHost.OpenAsync`). The host binds
 that registration, or any successful `inbox read`, to the live session whose process is in the
 caller's ancestry: the agent process, never the MCP server's own. `InboxReaderRegistrationTests`
-pins both doors under Claude and Codex process images. It also pins that a proven Claude or Codex
-reader still routes typed under `all` and `fleet` until slice 7 (O3: proof data only).
+pins both doors under Claude and Codex process images. It also pins the route under `all` and
+`fleet`: a proven Claude reader rings (#8149); a proven Codex reader stays typed (proof data only).
 
 - **Claude:** both doors can prove it. The host chooses Claude's session id and issues its
   credential, and the bridge MCP entry runs the host's `mcp` command. A live check that the
