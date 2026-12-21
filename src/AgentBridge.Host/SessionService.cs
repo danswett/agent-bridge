@@ -1045,12 +1045,16 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
             return new LaunchResult(LaunchOutcome.Refused, $"a session from another machine is brought in through the relay, from {Product.Name}");
         }
         // #1008: a Bypass Permissions yes is a person's, from their own device through the relay; never this machine's pipe.
+        // A resend of a launch already admitted is answered by its remembered outcome even once its yes has expired (#9086 review): nothing
+        // starts again for it, and BypassBy stays unset, so a launch not remembered after all keeps Claude's warning.
         if (request.Bypass is { } bypass)
         {
             var refusal = channel is not SecureChannel || TrustAnswers is null ? "Claude's Bypass Permissions warning is confirmed only from a person's device, through the relay"
                 : TrustAnswers.BypassRefusal(channel.PeerId, bypass, request.Request);
-            if (refusal is not null) { return new LaunchResult(LaunchOutcome.Refused, refusal); }
-            request = request with { BypassBy = channel.PeerId };
+            var remembered = refusal is not null && channel is SecureChannel && TrustAnswers is not null
+                && Guid.TryParseExact(request.Request, "D", out var key) && launcher!.RemembersLaunch(key);
+            if (refusal is not null && !remembered) { return new LaunchResult(LaunchOutcome.Refused, refusal); }
+            if (refusal is null) { request = request with { BypassBy = channel.PeerId }; }
         }
         var result = audit is null ? await launcher!.LaunchAsync(request, channel.PeerId)
             : await GateLaunchAudit.LaunchAsync(launcher!, request, channel.PeerId, audit,
