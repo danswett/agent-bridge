@@ -21,6 +21,8 @@ public sealed class AuditArchiveCommandTests : IDisposable
     void Seed()
     {
         Directory.CreateDirectory(Audit);
+        // A file key, as a profile without a platform key has: archive carries stop evidence into the MACed stop index.
+        AgentBridge.Transport.Identity.Load("selected", AgentBridge.Transport.KeyStorage.File, root).Key.Dispose();
         // Seed aged evidence directly: appending today's event would already run automatic retention.
         foreach (var launch in new[] { false, true })
         {
@@ -76,6 +78,7 @@ public sealed class AuditArchiveCommandTests : IDisposable
         var head = JsonNode.Parse(File.ReadAllText(Path.Combine(Audit, "agents.head")))!;
         Assert.Equal(2, head["retainedThrough"]!.GetValue<long>());
         Assert.Equal(Path.GetFileName(Day(-1)), head["root"]!.GetValue<string>());
+        Assert.True(File.Exists(Path.Combine(Audit, AgentAuditLog.StopIndexName)));
         Assert.True(new AgentAuditLog(Profile).Verify().Intact);
         Assert.True(new AgentAuditLog(Profile).Verify(launch: true).Intact);
         var again = Run();

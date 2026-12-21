@@ -11,7 +11,7 @@ internal sealed class AuditSnapshot : IDisposable
 {
     // As Directory.EnumerateFiles patterns and File.Exists: case-insensitive names on Windows.
     internal static readonly StringComparison Names = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-    static readonly string[] Copied = ["agents.head", "launches.head", "compaction.pending", "rotation.pending"];
+    static readonly string[] Copied = ["agents.head", "launches.head", "compaction.pending", "rotation.pending", AgentAuditLog.StopIndexName];
     readonly Dictionary<string, (SafeFileHandle Handle, long Length)> days = new(StringComparer.FromComparison(Names));
     readonly Dictionary<string, byte[]> copies = new(StringComparer.FromComparison(Names));
     internal string Folder { get; }

@@ -142,6 +142,18 @@ public static class AuditCommands
         }
     }
 
+    // Every row of one day file, for a writer carrying its evidence forward: any line Read would report throws instead.
+    internal static IEnumerable<Row> RowsOf(string file)
+    {
+        var number = 0;
+        foreach (var raw in File.ReadLines(file, new UTF8Encoding(false, true)))
+        {
+            var line = Parse(raw, true, Path.GetFileName(file), ++number);
+            if (line.Error is { } text) { throw new JsonException(text); }
+            if (line.Row is { } row) { yield return row; }
+        }
+    }
+
     // One line before anchoring and filters: a row, an error to print, or neither (a header). Malformed throws JsonException.
     readonly record struct Parsed(Row? Row, string? Error);
     [ThreadStatic] internal static long LinesParsed;

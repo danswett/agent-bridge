@@ -176,10 +176,97 @@ public sealed class SessionReaperStopIntentsTests
                 Assert.True(Directory.GetFiles(directory).Sum(file => new FileInfo(file).Length) < 256 * 1024);
                 path = Assert.Single(Directory.GetFiles(Path.Combine(directory, "retired"), name + "-*.jsonl"));
             }
-            using (var file = File.OpenWrite(path)) { file.SetLength(256 * 1024 + 1); }
+            using (var file = File.OpenWrite(path)) { file.SetLength(SessionReaperStopIntents.ReadBudget + 1); }
             using var writer = AgentAuditLog.Lock(directory);
             Assert.Null(SessionReaperStopIntents.Read(audit, log.Add));
             Assert.Single(log);
+        }
+        finally { Directory.Delete(Path.GetDirectoryName(folder)!, true); }
+    }
+
+    [Theory]
+    [InlineData("carried")]
+    [InlineData("tampered")]
+    [InlineData("missing")]
+    [InlineData("stale")]
+    [InlineData("other-key")]
+    public void Retired_stop_intents_stay_reserved_only_through_a_bound_stop_index(string state)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-stop-index-" + Guid.NewGuid().ToString("N"), "default");
+        using var key = P256KeyPair.Generate();
+        // Early enough that every row is in the past for the reader's real clock.
+        var clock = new FakeTimeProvider(Now.AddDays(-150));
+        var audit = new AgentAuditLog(folder, clock, log.Add) { DeviceKey = key };
+        var push = new AgentAuditEntry("local", "fixture", "person:local", [], "push", Target, "sent");
+        var second = Guid.NewGuid().ToString("D");
+        AgentAuditEntry StopOf(string target)
+        {
+            var row = Stop();
+            return new("local", row.Request!, row.Principal, [], row.Action, target, row.Outcome, Gate: row.Gate! with { Run = Guid.Empty });
+        }
+        try
+        {
+            var directory = Path.Combine(folder, AgentAuditLog.FolderName);
+            var index = Path.Combine(directory, AgentAuditLog.StopIndexName);
+            Assert.True(audit.Append(StopOf(Target)));
+            clock.Advance(TimeSpan.FromDays(31));
+            Assert.True(audit.Append(StopOf(second)));
+            var afterFirst = "";
+            for (var day = 0; day < 3; day++)
+            {
+                clock.Advance(TimeSpan.FromDays(31));
+                Assert.True(audit.Append(push));
+                if (afterFirst.Length == 0 && File.Exists(index)) { afterFirst = File.ReadAllText(index); }
+            }
+            // Both stop days were retired, one retirement after the other, and the index carried the first into the second.
+            Assert.Equal(2, AgentAuditLog.RetainedThrough(directory));
+            Assert.DoesNotContain(Directory.GetFiles(directory, "agents-*.jsonl"), file => File.ReadAllText(file).Contains("session.stop"));
+            Assert.True(audit.Verify(readOnly: true).Intact);
+            if (state == "tampered") { File.WriteAllText(index, File.ReadAllText(index).Replace(second, Guid.NewGuid().ToString("D"))); }
+            if (state == "missing") { File.Delete(index); }
+            if (state == "stale") { File.WriteAllText(index, afterFirst); }
+            using var other = P256KeyPair.Generate();
+            var intents = SessionReaperStopIntents.Read(state == "other-key" ? new AgentAuditLog(folder, clock, log.Add) { DeviceKey = other } : audit, log.Add);
+            if (state == "carried") { Assert.Equal(new[] { Target, second }.Order(StringComparer.OrdinalIgnoreCase), intents!.Order(StringComparer.OrdinalIgnoreCase)); }
+            else { Assert.Null(intents); }
+        }
+        finally { Directory.Delete(Path.GetDirectoryName(folder)!, true); }
+    }
+
+    [Fact]
+    public void A_stop_stream_rolled_back_with_its_head_leaves_the_stop_index_unusable_once_retired()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ab-stop-rollback-" + Guid.NewGuid().ToString("N"), "default");
+        using var key = P256KeyPair.Generate();
+        var clock = new FakeTimeProvider(Now.AddDays(-150));
+        var audit = new AgentAuditLog(folder, clock, log.Add) { DeviceKey = key };
+        AgentAuditEntry Gated(string action, string target, string outcome)
+        {
+            var row = Stop();
+            return new("local", row.Request!, row.Principal, [], action, target, outcome, Gate: row.Gate! with { Run = Guid.Empty });
+        }
+        try
+        {
+            var directory = Path.Combine(folder, AgentAuditLog.FolderName);
+            Assert.True(audit.Append(Gated("session.stop", Target, "attempted")));
+            clock.Advance(TimeSpan.FromDays(31));
+            bool Agents(string file) => !Path.GetFileName(file).StartsWith("launches", StringComparison.Ordinal);
+            var saved = Directory.GetFiles(directory).Where(Agents).ToDictionary(file => file, File.ReadAllBytes);
+            // Stop 2 (sequence 2) and a launch (3), then the stop stream and its head go back to before stop 2.
+            Assert.True(audit.Append(Gated("session.stop", Guid.NewGuid().ToString("D"), "attempted")));
+            Assert.True(audit.Append(Gated("session.launch", Guid.NewGuid().ToString("D"), "attempted")));
+            foreach (var file in Directory.GetFiles(directory).Where(Agents)) { File.Delete(file); }
+            foreach (var (file, bytes) in saved) { File.WriteAllBytes(file, bytes); }
+            Assert.True(audit.Append(Gated("session.stop", Guid.NewGuid().ToString("D"), "attempted")));
+            for (var day = 0; day < 3; day++)
+            {
+                clock.Advance(TimeSpan.FromDays(31));
+                Assert.True(audit.Append(new("local", "fixture", "person:local", [], "push", Target, "sent")));
+            }
+            // The floor now passes the gap, so only the index remembers that the history it carried was not whole.
+            Assert.Equal(4, AgentAuditLog.RetainedThrough(directory));
+            Assert.Contains("\"unusable\":true", File.ReadAllText(Path.Combine(directory, AgentAuditLog.StopIndexName)));
+            Assert.Null(SessionReaperStopIntents.Read(audit, log.Add));
         }
         finally { Directory.Delete(Path.GetDirectoryName(folder)!, true); }
     }
