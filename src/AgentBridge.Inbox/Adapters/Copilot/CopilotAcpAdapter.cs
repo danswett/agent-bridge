@@ -5,6 +5,7 @@ using System.Text.Json;
 using AgentBridge.Inbox.Contract;
 using AgentBridge.Inbox.Keeper;
 using TurnKind = AgentBridge.Protocol.TurnKind;
+using UserMessageFrom = AgentBridge.Protocol.UserMessageFrom;
 using static AgentBridge.Inbox.Contract.ReceiptState;
 
 namespace AgentBridge.Inbox.Adapters.Copilot;
@@ -63,6 +64,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         public (ReceiptState State, bool Reconciling, bool Settled, string? Turn) Now = (Queued, false, false, null);
         // For steering held mail: its class and sender, when it was held, and whether a steer was already tried (never twice).
         public bool Urgent, Person, Tried;
+        // The prompt's sender for the transcript: absent for the person, else the agent or another, never shown as the owner's words.
+        public UserMessageFrom? From;
         public long HeldAt;
         // The caller's token: a steer not taken goes back to the FIFO only if it was not cancelled meanwhile, and its withdrawal is re-armed.
         public CancellationToken Cancel;
@@ -216,7 +219,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             if (ops.Count >= capacity) { return Done(Outcome.Refused, "backpressure:adapter-capacity"); }
             // A person's (the owner's) mail is never limited (steering contract V2-5) and does not use up an agent's minute.
             ops[f.OperationId] = op = new(f.OperationId, envelope.Fingerprint, body)
-            { Urgent = f.Class == MessageClass.Urgent, Person = envelope.Origin.Kind == OriginKind.Person, HeldAt = clock.GetTimestamp(), Cancel = ct };
+            { Urgent = f.Class == MessageClass.Urgent, Person = envelope.Origin.Kind == OriginKind.Person,
+              From = envelope.Origin.Kind switch { OriginKind.Person => null, OriginKind.Agent => UserMessageFrom.Agent, _ => UserMessageFrom.Other }, HeldAt = clock.GetTimestamp(), Cancel = ct };
             if (op.Urgent && Steerable(op) && CanSteer(out var running) && Due(op) <= TimeSpan.Zero)
             {
                 Steer(op, running);
@@ -497,7 +501,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             held[0].Withdrawal.Unregister(); held[0].Cancel = default;
             held.RemoveAt(0);
             (turn.Op.Now.Turn, body, session, turn.Op.Prompt) = (turn.Id, turn.Op.Prompt!, sessionId!, null);
-            Transcript?.Begin(TurnKind.User, body.Text);
+            Transcript?.Begin(TurnKind.User, body.Text, turn.Op.From);
             var old = $"acp-turn-{turns - capacity}"; // bounded per-turn history
             ended.Remove(old); cancels.Remove(old);
         }

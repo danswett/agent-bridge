@@ -1,4 +1,4 @@
-using System.Runtime.CompilerServices;
+﻿using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -1627,5 +1627,89 @@ public sealed class CopilotAcpAdapterTests
             Assert.Equal(before.Select(t => (t.Id, t.Kind, t.At)), after.Select(t => (t.Id, t.Kind, t.At)));
         }
         finally { Directory.Delete(folder, true); }
+    }
+
+    // A replay sharing no prompt with what was kept follows it: no saved turn is replaced by one it was not shown to cover.
+    [Fact]
+    public void A_replay_with_no_overlap_keeps_every_saved_turn()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var kept = new KeeperTranscript(folder);
+            foreach (var prompt in new[] { "p0", "p1", "p2" })
+            {
+                kept.Begin(AgentBridge.Protocol.TurnKind.User, prompt);
+                kept.Apply(Update("agent_message_chunk", "old"));
+                kept.End("sess_1");
+            }
+            kept.Flush();
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            resumed.ApplyReplay(Update("user_message_chunk", "x"));
+            resumed.ApplyReplay(Update("agent_message_chunk", "new"));
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            Assert.Equal<string>(["p0", "p1", "p2", "x"], KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.Text));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // An agent's prompt is never shown as the owner's words, and a replay of it keeps who sent it.
+    [Fact]
+    public void A_transcript_keeps_who_sent_each_prompt_across_a_replay()
+    {
+        var folder = Folder();
+        try
+        {
+            JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "mine");
+            kept.End("sess_1");
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "theirs", AgentBridge.Protocol.UserMessageFrom.Agent);
+            kept.End("sess_1");
+            kept.Flush();
+            Assert.Equal<AgentBridge.Protocol.UserMessageFrom?>([null, AgentBridge.Protocol.UserMessageFrom.Agent], KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.From));
+            var resumed = new KeeperTranscript(folder);
+            resumed.BeginReplay();
+            foreach (var text in new[] { "mine", "theirs" }) { resumed.ApplyReplay(Update("user_message_chunk", text)); resumed.ApplyReplay(Update("agent_message_chunk", "ok")); }
+            resumed.CommitReplay("sess_1");
+            resumed.Flush();
+            Assert.Equal<AgentBridge.Protocol.UserMessageFrom?>([null, AgentBridge.Protocol.UserMessageFrom.Agent], KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.From));
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
+    // A long turn holds no more than its limits keep while it runs: a part's text stays bounded and the oldest parts past a kind's cap go.
+    [Fact]
+    public void A_running_turn_is_bounded_as_it_streams()
+    {
+        var folder = Folder();
+        try
+        {
+            var kept = new KeeperTranscript(folder);
+            kept.Begin(AgentBridge.Protocol.TurnKind.User, "p");
+            var chunk = new string('x', 1024);
+            for (var i = 0; i < 4 * AgentBridge.Protocol.HistoryLimits.Response / chunk.Length; i++)
+            {
+                kept.Apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "agent_message_chunk", content = new { type = "text", text = chunk } }));
+            }
+            for (var i = 0; i < AgentBridge.Protocol.HistoryLimits.TextsPerTurn + 5; i++)
+            {
+                kept.Apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "tool_call", toolCallId = $"t{i}", title = "t", status = "completed" }));
+                kept.Apply(JsonSerializer.SerializeToElement(new { sessionUpdate = "agent_thought_chunk", content = new { type = "text", text = "r" } }));
+            }
+            var running = typeof(KeeperTranscript).GetField("running", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(kept)!;
+            var parts = (List<AgentBridge.Protocol.HistoryPart>)running.GetType().GetField("Parts")!.GetValue(running)!;
+            Assert.True(parts.Sum(p => p.Text?.Length ?? 0) <= 2 * AgentBridge.Protocol.HistoryLimits.Response + AgentBridge.Protocol.HistoryLimits.TextsPerTurn);
+            Assert.All(parts.Where(p => p.Kind != AgentBridge.Protocol.HistoryPartKind.Tool).GroupBy(p => p.Kind), g => Assert.True(g.Count() <= AgentBridge.Protocol.HistoryLimits.TextsPerTurn));
+            Assert.Equal(parts.Count, parts.Select(p => p.Id).Distinct().Count());
+            kept.End("sess_1");
+            kept.Flush();
+            var turn = KeeperTranscript.Read(folder, "sess_1", null, 1).Turns![0];
+            Assert.True(turn.PartsMore > 0);
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 }
