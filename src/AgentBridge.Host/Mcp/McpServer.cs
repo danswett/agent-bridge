@@ -281,7 +281,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     // #8969: the catalog as CLI fleet roles --json shows it, without the briefs (a person's prompt text, up to the launch prompt limit each).
     JsonObject Roles()
     {
-        var (roles, problem) = FleetRoleCatalog.Current(ingest ?? "");
+        if (string.IsNullOrEmpty(ingest)) { throw new McpToolException("role catalog unavailable: no host profile folder", McpFailure.Unavailable); }
+        var (roles, problem) = FleetRoleCatalog.Current(ingest);
         if (problem is not null) { throw new McpToolException("role catalog unavailable: " + problem, McpFailure.Unavailable); }
         var shown = roles.Select(r => r with { Brief = null }).ToArray();
         return new JsonObject { ["roles"] = JsonSerializer.SerializeToNode(shown, ProtocolJson.Options) };
