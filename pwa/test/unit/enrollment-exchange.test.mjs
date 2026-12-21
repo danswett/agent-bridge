@@ -70,3 +70,14 @@ test('two offers at once are not both answered, and a code that is not text is a
   assert.equal(j.code1Shown, shown(V.code1));
   for (const bad of [123456, null]) assert.equal(j.enterCode2(bad), 'wrong');
 });
+
+test('an attempt that runs out of time takes its wrong entries with it: the next attempt on the same lockout has all three', async () => {
+  const c = clock();
+  const lock = lockout(c);
+  const first = await offered(c, lock);
+  assert.deepEqual([first.enterCode2(WRONG), first.enterCode2(WRONG)], ['wrong', 'wrong']);
+  c.t += 5 * MIN;
+  assert.equal(first.enterCode2(WRONG), 'ended');
+  const next = await offered(c, lock);
+  assert.deepEqual([next.enterCode2(WRONG), next.enterCode2(WRONG), next.enterCode2(WRONG)], ['wrong', 'wrong', 'ended']);
+});

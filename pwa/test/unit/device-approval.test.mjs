@@ -117,7 +117,7 @@ test('over the real joiner a lock after the offer cannot be restarted and a mode
   assert.ok(vm.commit());
   assert.ok(await vm.onOffer(new Uint8Array(32).fill(1)));
   vm.showGenesis(new Uint8Array(8));
-  for (let i = 0; i < 3; i++) vm.submit('000000');
+  for (let i = 0; i < 3; i++) vm.submit('not a code'); // never six digits, so never the random code 2
   assert.equal(vm.state, 'ended');
   assert.equal(vm.commit(), null);
 });
@@ -130,3 +130,14 @@ test('an offer that is already being taken is not taken twice', async () => {
   assert.deepEqual([a !== null, b, calls], [true, null, 1]);
 });
 
+
+test('a model locked at its commit is not tried again: its joiner would have expired by the time the lock ends', async () => {
+  const c = { t: 1_000_000 };
+  const lock = new EnrollmentLockout('ended-attempts', () => c.t);
+  for (let i = 0; i < 3; i++) lock.recordEnded();
+  const vm = new JoinViewModel(await EnrollmentJoiner.create('a', new Uint8Array(32), lock, () => c.t));
+  assert.equal(vm.commit(), null);
+  c.t += 15 * 60_000;
+  assert.equal(vm.commit(), null);
+  assert.deepEqual([vm.state, vm.statusText], ['locked', EnrollmentTexts.LOCKED]);
+});

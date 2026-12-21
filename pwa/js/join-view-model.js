@@ -14,8 +14,9 @@ export class JoinViewModel {
 
   // The commitment to send first; null while joining is locked (three ended attempts in an hour).
   commit() {
-    // A new attempt is a new model: only a lock refused at this very commit (code1 unset) can be tried again.
-    if (this.state !== 'not-started' && !(this.state === 'locked' && this.code1 === '')) return null;
+    // One commit per model: a new attempt, including one after a lock, is a new model with a fresh joiner, since this one's
+    // five minutes run out long before a 15-minute lock does.
+    if (this.state !== 'not-started') return null;
     const commit = this.#joiner.commit();
     if (commit === null) { this.state = 'locked'; this.statusText = EnrollmentTexts.LOCKED; return null; }
     this.state = 'waiting-for-approver';

@@ -38,8 +38,13 @@ export class EnrollmentLockout {
     return ended;
   }
 
-  // An attempt that ran out of time: it counts as an ended attempt at a joiner, and blocks no one at an approver.
-  recordEnded() { if (this.#counts === 'ended-attempts') this.#mark(this.#now()); }
+  // An attempt that ran out of time: it counts as an ended attempt at a joiner, and blocks no one at an approver. Its wrong entries
+  // go with it, so the next attempt for `key` has all three; a block already set stays.
+  recordEnded(key) {
+    const k = this.#keys.get(key);
+    if (k) this.#keys.set(key, { wrong: 0, blockedUntil: k.blockedUntil });
+    if (this.#counts === 'ended-attempts') this.#mark(this.#now());
+  }
 
   #mark(now) {
     this.#marks = this.#marks.filter((m) => now - m <= WINDOW);
