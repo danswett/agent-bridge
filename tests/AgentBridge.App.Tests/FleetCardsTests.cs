@@ -131,32 +131,26 @@ public sealed class FleetCardsTests : IAsyncLifetime
         Assert.Equal((0, 0), (rows.Count, lab.PreviewSlots));
     }
 
-    // #7737 review: this app's connection makes an ordinary hello, so the host refuses fleet.list (FleetList.Authorize). The page keeps
-    // its machine rows and their summary until a roster is read; once one has been, a refusal keeps the cards, nothing confirmed.
+    // #8867: the roster is the page's only source, so there is no machine-row fallback. Until a roster is read the page has no cards
+    // and no summary (never the machine rows' count); once one has been, a refused read keeps the cards, nothing confirmed.
     [Fact]
-    public async Task A_refused_roster_keeps_the_machine_rows_until_one_is_read()
+    public async Task Until_a_roster_is_read_the_page_has_no_cards_and_no_summary()
     {
-        roster = _ => throw new HostErrorException("refused: fleet.list is for an agent connection that has passed agent.hello");
-        var raised = new List<string?>();
-        main.PropertyChanged += (_, e) => raised.Add(e.PropertyName);
+        roster = _ => throw new HostErrorException("refused: fleet.list");
         await main.ReadRosterAsync();
         Assert.Single(asked);
-        Assert.False(main.FleetCardsShown);
         Assert.Empty(main.FleetCards);
         Assert.NotEmpty(main.MachineRows);
-        Assert.Equal(main.FleetSummary, main.FleetPageSummary);
-        Assert.DoesNotContain(nameof(MainViewModel.FleetCardsShown), raised);
+        Assert.Equal("", main.FleetPageSummary);
 
         var refused = roster;
         roster = _ => Page(0, 1, 1, null, [S(Here, 1)]);
         await main.ReadRosterAsync();
-        Assert.True(main.FleetCardsShown);
-        Assert.Contains(nameof(MainViewModel.FleetCardsShown), raised);
         Assert.Equal(3, main.FleetCards.Count);
+        Assert.Equal("3 machines · 2 online", main.FleetPageSummary);
 
         roster = refused;
         await main.ReadRosterAsync();
-        Assert.True(main.FleetCardsShown);
         Assert.Equal(3, main.FleetCards.Count);
     }
 
