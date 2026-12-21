@@ -201,6 +201,36 @@ for (const automatic of ['scheduled', 'notification']) {
   });
 }
 
+// #9101 review (HPq2g): an automatic reply in the next snapshot, before the first words are said, keeps the owner's.
+test('an owner reply followed within 100 ms by a scheduled reply in another snapshot is announced as a new reply', async ({ page }) => {
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const announced = await page.evaluate(async () => {
+    const { ScrollFollow } = await import(new URL('js/ui/scroll-follow.js', location.href));
+    const pane = document.createElement('div');
+    pane.style.cssText = 'height: 200px; overflow: auto';
+    document.body.append(pane);
+    const at = new Date().toISOString();
+    const turn = (n, from, kind = null) => ({
+      id: `t${n}`, at, kind, prompt: { text: `Message ${n}`, from },
+      parts: [{ id: `r${n}`, kind: 'response', at, text: `Reply ${n}` }], partsMore: 0, truncated: false, unreadable: false,
+    });
+    const follow = new ScrollFollow(pane, { canDefer: () => true });
+    follow.display({ activity: { turn: 't1' } });
+    follow.snapshot({ turns: [turn(1, 'person')] });
+    follow.following = false;
+    follow.display({ activity: { turn: 't2' } });
+    follow.snapshot({ turns: [turn(1, 'person'), turn(2, 'person')] });
+    follow.display({ activity: { turn: 't3' } });
+    follow.snapshot({ turns: [turn(1, 'person'), turn(2, 'person'), turn(3, 'schedule', 'scheduled')] });
+    await new Promise((r) => setTimeout(r, 300));
+    const text = document.querySelector('.conversation-unread-announce').textContent;
+    follow.dispose();
+    return text;
+  });
+  expect(announced).toBe('New reply. 2 new replies.');
+});
+
 const overlaps = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 
 // #9101 review (r4998171318): on a phone the unread button and Question waiting both sit over the reply area.
