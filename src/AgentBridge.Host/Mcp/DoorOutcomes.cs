@@ -20,6 +20,12 @@ public static class DoorOutcomes
         [DoorOutcome.Arguments] = 2, [DoorOutcome.RefusedBeforeSend] = 4, [DoorOutcome.Refused] = 5, [DoorOutcome.Unavailable] = 6, [DoorOutcome.Failed] = 6,
     };
 
+    // fleet list, sessions find and fleet options (SessionsFindCommands.Report): 2 arguments, 5 any refusal, 6 anything else.
+    static readonly Dictionary<DoorOutcome, int> Fleet = new()
+    {
+        [DoorOutcome.Arguments] = 2, [DoorOutcome.RefusedBeforeSend] = 5, [DoorOutcome.Refused] = 5, [DoorOutcome.Unavailable] = 6, [DoorOutcome.Failed] = 6,
+    };
+
     public static readonly IReadOnlyDictionary<string, IReadOnlyDictionary<DoorOutcome, int>> Codes = new Dictionary<string, IReadOnlyDictionary<DoorOutcome, int>>
     {
         ["list_agent_sessions"] = Session,
@@ -27,6 +33,9 @@ public static class DoorOutcomes
         ["read_agent_usage"] = Session,
         ["resume_agent_session"] = Door,
         ["wait_for_launch"] = Door,
+        ["list_fleet_sessions"] = Fleet,
+        ["find_fleet_session"] = Fleet,
+        ["get_launch_options"] = Fleet,
     };
 
     public static int? Code(string tool, DoorOutcome outcome) => Codes.TryGetValue(tool, out var row) ? row[outcome] : null;

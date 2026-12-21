@@ -40,6 +40,7 @@ in `content` is as before. A tool with no row yet, or no CLI verb, carries no `e
 | --- | --- | --- | --- | --- | --- | --- |
 | `list_agent_sessions`, `read_agent_session`, `read_agent_usage` | `sessions`, `get`, `usage` | 2 | 1 | 1 | 1 | 1 |
 | `resume_agent_session`, `wait_for_launch` | `fleet resume`, `launches watch` | 2 | 4 | 5 | 6 | 6 |
+| `list_fleet_sessions`, `find_fleet_session`, `get_launch_options` | `fleet list`, `sessions find`, `fleet options` | 2 | 5 | 5 | 6 | 6 |
 
 "Refused before sending" means the MCP connection's own check refused the call (no
 credential, scope or session) before anything reached the operation. `send_to_agent_session`

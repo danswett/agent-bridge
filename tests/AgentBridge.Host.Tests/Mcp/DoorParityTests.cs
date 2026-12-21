@@ -64,11 +64,11 @@ public sealed partial class DoorParityTests
     static readonly HashSet<string> NoCliByDesign = ["cancel_turn"];
 
     // #8966: tools with a CLI verb whose failures do not yet carry that verb's exit code (no DoorOutcomes row). Shrink-only, as Gaps.
-    const int UnmappedCeiling = 9;
+    const int UnmappedCeiling = 6;
     static readonly HashSet<string> UnmappedOutcomes =
     [
-        "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "list_fleet_roles",
-        "end_agent_session", "read_inbox", "list_fleet_sessions", "find_fleet_session",
+        "send_to_agent_session", "launch_agent_session", "read_launch_result", "list_fleet_roles",
+        "end_agent_session", "read_inbox",
     ];
 
     static List<string> OutcomeProblems(Dictionary<string, Door> doors, IReadOnlyCollection<string> rows, HashSet<string> unmapped)
