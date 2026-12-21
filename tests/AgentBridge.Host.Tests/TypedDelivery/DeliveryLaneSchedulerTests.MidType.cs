@@ -144,7 +144,7 @@ public sealed partial class DeliveryLaneSchedulerTests
         await screens.RefreshAsync(id);
         var gate = new DeliveryGate(); var logs = new List<string>();
         var replier = new ReplyService(gate, source, fixture.Processes, console, console, console,
-            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero }, log: logs.Add);
+            new ReplyOptions { CopilotHome = fixture.CopilotHome, PlatformSupported = true, PreRead = false, ConfirmTimeout = TimeSpan.Zero, RecoverySettle = TimeSpan.Zero }, log: logs.Add);
         using var journal = new DeliveryJournal(new byte[32], _ => { }, _ => { });
         var scheduler = new DeliveryLaneScheduler(journal, gate, screens.Get, (_, _, _) => throw new InvalidOperationException(),
             _ => { }, fixture.Time) { Dispatch = (request, ct) => replier.ReplyAsync(request, cancellationToken: ct) };
@@ -162,6 +162,8 @@ public sealed partial class DeliveryLaneSchedulerTests
         // The renderer draws the whole words again.
         console.Footer = null; current = true; console.Text = typed;
         await source.RefreshAsync(); await screens.RefreshAsync(id);
+        Assert.Equal(LaneResult.Waiting, await scheduler.DeliverNextAsync(id)); // P0: the whole words seen once only start the settle window
+        fixture.Time.Advance(AgentBridge.Host.Delivery.ReplyService.SettleTime); await screens.RefreshAsync(id);
         Assert.True(await scheduler.DeliverNextAsync(id) == LaneResult.HandedOff, string.Join("\n", logs));
         Assert.Equal((1, null, DeliveryOfferState.Delivered), (console.Submits, console.Cleared, scheduler.Query(original, id, sender).State));
         Assert.Single(logs, l => l.Contains("lane recovered", StringComparison.Ordinal));
