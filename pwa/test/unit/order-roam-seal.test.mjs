@@ -215,3 +215,15 @@ test('a seal after no read names no predecessor, even after an uncommitted seal 
   const retry = await sealer.seal(record());
   assert.deepEqual(retry.slice(46, 78), new Uint8Array(32), 'the predecessor is the last object read, and none was');
 });
+
+test('turning roaming off and on never counts below the device\'s earlier objects (#8193 review)', async () => {
+  const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
+  const deviceId = 'cd'.repeat(16), kept = memory(), floors = memory();
+  const old = await (await orderSealer({ key, account: ACCOUNT, deviceId, floors, now: () => 1000 })).seal(record());
+  await stopOrderRoam({ account: ACCOUNT, kept, floors });
+  // The clock went back and another writer owns the latest record, so no read restores the counter.
+  const after = await (await orderSealer({ key, account: ACCOUNT, deviceId, floors, now: () => 5 })).seal(record());
+  const peer = await orderSealer({ key, account: ACCOUNT, deviceId: 'ef'.repeat(16), floors: memory() });
+  await peer.open(old);
+  await assert.doesNotReject(peer.open(after), 'a peer that kept the old floor accepts the new object');
+});
