@@ -153,8 +153,8 @@ public sealed class LiteDeliver(
             { LiteRefusals.Log(log, target, body.Request, LiteRefusalCause.Lane); }
             // Audit item 6: a host-wide stop outranks the lane's own reason. Read after Query: its stop lock never nests in the lane's.
             if (status.Overdue && Composition?.DeliveryStopped is { } stop) { status = status with { Deferral = new("lane-stopped", stop.Since) }; }
-            return status.State is DeliveryOfferState.Dropped or DeliveryOfferState.Unconfirmed && Notices?.Describe(request) is { } notice
-                ? FromLane(status) with { Code = notice } : FromLane(status);
+            return (status.State is DeliveryOfferState.Dropped or DeliveryOfferState.Unconfirmed && Notices?.Describe(request) is { } notice
+                ? FromLane(status) with { Code = notice } : FromLane(status)) with { Target = id };
         }
         // Journal NFKC must not restore an escaped attachment token.
         var laneBody = safe.Replace("\uFF20", "(at)", StringComparison.Ordinal);
@@ -310,7 +310,7 @@ public sealed class LiteDeliver(
                 result.Refusal == ReplyRefusal.Asking ? LiteRefusalCause.Question : null),
         };
         // The wire code stays a refusal, but one the replier does not prove NoKeysSent may have typed, so its receipt must never say refused (#3891).
-        return delivery is { Typed: false, Outcome: null } && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent ? delivery with { MayHaveTyped = true } : delivery;
+        return (delivery is { Typed: false, Outcome: null } && result.KeyDisposition != ReplyKeyDisposition.NoKeysSent ? delivery with { MayHaveTyped = true } : delivery) with { Target = id };
 
         LiteDelivery Refused(string code, LiteRefusalCause? cause = null)
         {

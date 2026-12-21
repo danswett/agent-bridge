@@ -20,7 +20,7 @@ public sealed record LiteSendInput(string Machine, string Session, string Text, 
 {
     // send --role (#6866, R2b): the seat this send was resolved through, so the relay route can have the put admitted by that seat.
     public RoleSeatPut? Seat { get; init; }
-    // Agent attachments (S1, LiteAttachments): full paths of files to send with the text, to a session on this machine only.
+    // Agent attachments (S1, LiteAttachments): full paths of files to send with the text, to a headless session here or on another machine present now.
     public IReadOnlyList<string> Files { get; init; } = [];
 }
 // Holder: the seat holder's full session id, which the relay admits against; the put still routes to its node.
@@ -35,6 +35,12 @@ public sealed record LiteDelivery(bool Typed, string? Code)
     public DateTimeOffset? At { get; init; }
     // Set only by the lane's queued, which follows its protected payload and journal flush; Claude's own queue is memory only.
     public bool Durable { get; init; }
+    // #8536: the canonical session the typed or lane path used (a node id resolved, a replay's bound target). Inbox mail leaves it unset: it has no doorbell to report.
+    // Where the delivery went, not what it came to, so it stays out of equality.
+    public string? Target { get; init; }
+    public bool Equals(LiteDelivery? other) => other is not null && Typed == other.Typed && Code == other.Code && Outcome == other.Outcome
+        && MayHaveTyped == other.MayHaveTyped && At == other.At && Durable == other.Durable;
+    public override int GetHashCode() => HashCode.Combine(Typed, Code, Outcome, MayHaveTyped, At, Durable);
 }
 internal interface ILiteReplayQuery
 {
@@ -45,13 +51,13 @@ internal interface ILiteReplayQuery
 }
 // What a receiver adds to a delivery acknowledgement when its host stopped lane delivery: "lane delivery stopped: <reason> since <t>".
 internal interface ILiteAttention { string? Attention { get; } }
-// #8536: why the target session gets no doorbell (LiteDoorbell.Unread), so a sender learns its message went typed or is held for a probe.
+// #8536: why the target session gets no doorbell (LiteDoorbell.Unproven), so a sender learns its message went typed or is held for a probe.
 internal interface ILiteDoorbell { string? DoorbellOff(string session); }
 // The doorbell-off codes a receipt may carry; a sender passes on only these, never free text from a peer.
 public static class LiteDoorbell
 {
-    public const string Unread = AgentBridge.Protocol.RosterDoorbell.NeverReadInbox;
-    public static bool IsCode(string? code) => code == Unread;
+    public const string Unproven = "doorbellOff:readerUnproven";
+    public static bool IsCode(string? code) => code == Unproven;
 }
 public interface ILiteDeliver // L5 implements; L4 default stub returns (false, "notReplyTarget")
 {

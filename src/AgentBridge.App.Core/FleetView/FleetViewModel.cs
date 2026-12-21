@@ -16,13 +16,19 @@ public sealed record FleetRunning(string Line, IReadOnlyList<FleetSessionRow> Ro
     public string? ShowAll => Rows.Count > Preview ? $"Show all {Rows.Count}" : null;
 }
 
-// A §5.1 row: title and state; line 2 "model · effort · context", only what the roster has.
-public sealed record FleetSessionRow(string Node, string Title, string State, string? Line2);
+// A §5.1 row: title and state; line 2 "model · effort · context", only what the roster has. A Needs you row with the roster's full
+// session id opens that session as the lane does (rule 5, §6.1); any other row is not a link.
+public sealed record FleetSessionRow(string Node, string Title, string State, string? Line2, string? SessionId = null)
+{
+    public bool CanOpen => State == FleetViewModel.NeedsYou && SessionId is not null;
+    public string OpenName => $"Open {Title}, {State}";
+}
 
 public static class FleetViewModel
 {
     public const string NotConfirmed = "Not confirmed yet";
     public const string NoSessions = "No sessions running";
+    public const string NeedsYou = "Needs you";
 
     // viewing: the machine this window shows ("Viewing" in place of "Online"), when known.
     public static FleetPage Build(FleetRoster roster, DateTimeOffset now, string? viewing = null)
@@ -63,7 +69,7 @@ public static class FleetViewModel
     {
         var rows = sessions
             .OrderBy(s => Rank(s.State)).ThenBy(s => s.Name ?? "", StringComparer.CurrentCultureIgnoreCase).ThenBy(s => s.Node, StringComparer.Ordinal)
-            .Select(s => new FleetSessionRow(s.Node, s.Name ?? "Untitled session", StateWord(s.State), Join(s.Model, s.Effort, s.ContextTier, Doorbell(s))))
+            .Select(s => new FleetSessionRow(s.Node, s.Name ?? "Untitled session", StateWord(s.State), Join(s.Model, s.Effort, s.ContextTier, Doorbell(s)), s.SessionId))
             .ToList();
         if (rows.Count == 0) { return new(NoSessions, rows); }
         // Counts by state from the roster's own decision counts; without them, the count from line 2 only (§6.6.1 rule 5).
@@ -82,7 +88,7 @@ public static class FleetViewModel
     {
         "working" => "Working",
         "idle" => "Idle",
-        "waiting" or "awaitingAnswer" => "Needs you",
+        "waiting" or "awaitingAnswer" => NeedsYou,
         "ending" => "Ending",
         "errored" => "Error",
         _ => NotConfirmed,

@@ -9,7 +9,7 @@ namespace AgentBridge.Host.Lite;
 // NothingSent is true only on a refusal this host made before anything left it: an expects-reply one (#5910) or sender custody (#6399).
 public sealed record LiteSendReply(string Outcome, string? Code, string Request, Guid? Correlation = null, string? Attention = null, bool? NothingSent = null, DateTimeOffset? At = null, Guid? ReplyTo = null, int? RetryAfter = null)
 {
-    // #8536: LiteDoorbell's code when the receiver's target gets no doorbell (its live session never read its inbox), so the message went typed or is held for a probe.
+    // #8536: LiteDoorbell's code when the receiver's target gets no doorbell (its live session has no proven inbox reader), so the message went typed or is held for a probe.
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? Doorbell { get; init; }
 }

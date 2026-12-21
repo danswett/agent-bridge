@@ -56,10 +56,10 @@ public sealed class LiteAgentSendTests : IDisposable
     [InlineData(LiteKind.Undeliverable, false)]
     public async Task Only_an_accepted_sender_outcome_carries_its_doorbell_code_in_the_pipe_reply(LiteKind kind, bool carried)
     {
-        sender.Next = sender.Next with { Kind = kind, Doorbell = LiteDoorbell.Unread };
+        sender.Next = sender.Next with { Kind = kind, Doorbell = LiteDoorbell.Unproven };
         var json = JsonSerializer.SerializeToElement(await Send(hello, Body), ProtocolJson.Options);
         Assert.Equal(carried, json.TryGetProperty("doorbell", out var code));
-        if (carried) { Assert.Equal(LiteDoorbell.Unread, code.GetString()); }
+        if (carried) { Assert.Equal(LiteDoorbell.Unproven, code.GetString()); }
     }
 
     // e-s (inbox-contract §7.2): only a send held pending host-updating carries its retryAfter onto the pipe.

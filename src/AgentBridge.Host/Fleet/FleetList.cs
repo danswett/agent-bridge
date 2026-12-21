@@ -61,6 +61,8 @@ public sealed record FleetSession(string Node, string? Name, string State, DateT
     [JsonIgnore] public FleetLastTool? LastTool { get; init; }
     // Its latest turn (rosterTurnV1, roster cut 14).
     [JsonIgnore] public FleetTurn? Turn { get; init; }
+    // Mail its headless keeper holds behind its open turn (rosterTurnHoldV1).
+    [JsonIgnore] public FleetTurnHold? TurnHold { get; init; }
     // The exact session its launch replaced (rosterReplacesV1).
     [JsonIgnore] public string? Replaces { get; init; }
     // Which agent it runs (rosterExecutionIdentityV1) and why its mail rings no doorbell (rosterDoorbellV1, #8544).
@@ -71,6 +73,8 @@ public sealed record FleetSession(string Node, string? Name, string State, DateT
 public sealed record FleetWait(string Kind, DateTimeOffset Since);
 
 public sealed record FleetTurn(string Id, DateTimeOffset StartedAt, bool Running);
+
+public sealed record FleetTurnHold(DateTimeOffset Since, int Held, int Urgent);
 
 public sealed record FleetLastTool(string Kind, string State, DateTimeOffset StartedAt, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? EndedAt);
 
@@ -331,6 +335,7 @@ public sealed partial class RelayFleetRoster : IScopedFleetRoster
             LaneHold = RosterLaneHold.Read(s) is { } hold ? new FleetLaneHold(hold.Kind, hold.Since) : null,
             LastTool = RosterLastTool.Read(s) is { } tool ? new FleetLastTool(tool.Kind, tool.State, tool.StartedAt, tool.EndedAt) : null,
             Turn = RosterTurn.Read(s) is { } turn ? new FleetTurn(turn.Id, turn.StartedAt, turn.Running) : null,
+            TurnHold = RosterTurnHold.Read(s) is { } turnHold ? new FleetTurnHold(turnHold.Since, turnHold.Held, turnHold.Urgent) : null,
             Replaces = RosterReplaces.Read(s), AgentKind = RosterExecutionIdentity.ReadKind(s), Doorbell = RosterDoorbell.Read(s) };
     }
 
@@ -421,6 +426,7 @@ public sealed record FleetListSession(string Machine, string Node, string State,
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetLaneHold? LaneHold { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetLastTool? LastTool { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetTurn? Turn { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetTurnHold? TurnHold { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Replaces { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? AgentKind { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Doorbell { get; init; }
@@ -877,6 +883,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
             TranscriptBytes = s.HealthData?.TranscriptBytes, TranscriptBytesUnavailable = s.HealthData?.TranscriptBytesUnavailable,
             Effort = s.HealthData?.Effort, ContextTier = s.HealthData?.ContextTier,
             SessionId = FleetSessionId.ForNode(s.SessionId, s.Node), ContextUse = s.ContextUse is { Valid: true } use ? use : null, Wait = s.Wait, LaneHold = s.LaneHold, LastTool = s.LastTool, Turn = s.Turn, Replaces = s.Replaces,
+            // Mail held now: a cached count from a machine that stopped reporting says nothing about now.
+            TurnHold = m.Online ? s.TurnHold : null,
             // The doorbell says how the session is reached now, so only a live row carries it.
             AgentKind = s.AgentKind, Doorbell = m.Online && !FleetSessionMatch.IsStale(s) ? s.Doorbell : null,
         })).ToList(),

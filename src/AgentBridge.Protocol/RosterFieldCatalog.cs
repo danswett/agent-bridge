@@ -37,6 +37,7 @@ public static class RosterFieldCatalog
     public static readonly RosterFieldGroup LaneHold = new("laneHold", RosterLaneHold.RelayCapability);
     public static readonly RosterFieldGroup LastTool = new("lastTool", RosterLastTool.RelayCapability);
     public static readonly RosterFieldGroup Turn = new("turn", RosterTurn.RelayCapability);
+    public static readonly RosterFieldGroup TurnHold = new("turnHold", RosterTurnHold.RelayCapability);
     public static readonly RosterFieldGroup Replaces = new("replaces", RosterReplaces.RelayCapability);
     public static readonly RosterFieldGroup Doorbell = new("doorbell", RosterDoorbell.RelayCapability);
 
@@ -64,6 +65,7 @@ public static class RosterFieldCatalog
         new(RosterLaneHold.Member, LaneHold, 'E', Host, Guard(RosterLaneHold.ValidRow)),
         new(RosterLastTool.Member, LastTool, 'S', Host, Guard(RosterLastTool.ValidRow)),
         new(RosterTurn.Member, Turn, 'S', Host, Guard(RosterTurn.ValidRow)),
+        new(RosterTurnHold.Member, TurnHold, 'S', Host, Guard(RosterTurnHold.ValidRow)),
         new(RosterReplaces.Member, Replaces, 'V', Host, Guard(RosterReplaces.ValidRow)),
         new(RosterDoorbell.Member, Doorbell, 'S', Host, Guard(RosterDoorbell.ValidRow)),
         new("model", ModelContext, 'E', Host, ModelContextValid),
