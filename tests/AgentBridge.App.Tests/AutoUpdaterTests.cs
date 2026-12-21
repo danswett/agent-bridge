@@ -4227,9 +4227,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         {
             if (boundary != 0)
             {
-                // Reached, or the press ended without reaching it: never a wall-clock bound, which a stalled runner ran out
-                // before the install got to its file check (#8317). A press that hangs before it ends at --blame-hang.
-                await Task.WhenAny(entered.Task, press);
+                // Reached, or the press ended without reaching it. The guard is the 60 s watchdog, not the 10 s Patience a stalled
+                // runner ran out before the install got to its file check (#8317).
+                await Task.WhenAny(entered.Task, press).WaitAsync(FakeHost.Patience * Wait.Watchdog);
                 if (!entered.Task.IsCompleted) { Assert.Fail($"the press ended before the boundary was reached: {string.Join(" | ", log)}"); }
             }
             else { await press; }
@@ -4269,8 +4269,13 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Null(prefs.UpdateInstallAsked);
         Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request));
 
-        // Counted in pauses, not read off the wall clock (Wait.UntilAsync, #909): a stalled runner costs one pause.
-        static async Task Reached(Task task, string what) { await Wait.UntilAsync(() => task.IsCompleted, what); await task; }
+        // Awaits the handoff itself (contributor-workflow.md, Test waits); its deadlock guard is Wait's 60 s watchdog, which
+        // rides out a stalled runner (#8317 saw 11 s) where the old 10 s Patience did not.
+        static async Task Reached(Task task, string what)
+        {
+            try { await task.WaitAsync(FakeHost.Patience * Wait.Watchdog); }
+            catch (TimeoutException) { Assert.Fail($"{what}: not reached within the {(FakeHost.Patience * Wait.Watchdog).TotalSeconds:F0} s watchdog"); }
+        }
     }
 
     Func<string?, Task> RefusableLink()
