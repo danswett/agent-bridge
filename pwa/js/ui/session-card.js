@@ -62,6 +62,7 @@ import { MoveStrip } from './move-view.js';
 import { moveView, moves } from '../move.js';
 import { ScrollFollow } from './scroll-follow.js';
 import { jumpText } from './jump-latest.js';
+import { Coalesced, idleFill, replyTurn } from './draw-pace.js';
 
 const AGENT_NAME = { copilot: 'Copilot', claude: 'Claude', codex: 'Codex', unknown: 'Agent' };
 // The original agent-ha-bridge card's list; selection survives redraws and reopening a session.
@@ -1020,7 +1021,7 @@ export class SessionCard {
     // The main agent's own words only (ui.md §1 principle 3); a delegate's are on its own row.
     const voice = liveVoice(displayed);
     const response = currentReply(this.historyStore?.get(this.hostId, displayed.id), displayed);
-    this.#drawResponse(response);
+    this.#drawResponse(response, false, replyTurn(displayed));
     e.response.hidden = !voice.response;
     e.truncated.hidden = !voice.responseTruncated;
     e.dropped.hidden = !voice.responseDropped;
@@ -1459,7 +1460,7 @@ export class SessionCard {
     this.view.hidden = !selected;
     if (selected && this.#s) {
       const s = this.#follow.shown ?? this.#s;
-      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s));
+      this.#drawResponse(currentReply(this.historyStore?.get(this.hostId, s.id), s), true, replyTurn(s));
     }
     if (selected) {
       if (this.#fromRow) {
@@ -1611,6 +1612,7 @@ export class SessionCard {
     this.delegates.dispose();
     this.turns.dispose();
     this.#follow.dispose();
+    this.#response.cancel();
     this.#messageTimes.stop();
     this.detail.dispose();
     this.#moves?.stop();
@@ -1664,16 +1666,19 @@ export class SessionCard {
   }
 
   // Fill an otherwise empty first view with at most one older page, when the browser is idle.
+  // Whether the view is unfilled is layout, read only when idle (#2736), not on every draw.
   #wantEarlier() {
-    if (this.#earlierAsked || !this.#canFillEarlier()) { return; }
-    this.#earlierAsked = true;
-    const go = () => {
-      this.#earlierAsked = false;
-      if (!this.#canFillEarlier()) { return; }
-      this.#earlierFilled = true;
-      this.historyStore.loadEarlier(this.hostId, this.#s.id, { keepLatest: true }).catch(() => {});
-    };
-    if (globalThis.requestIdleCallback) { globalThis.requestIdleCallback(go, { timeout: 500 }); } else { setTimeout(go, 50); }
+    if (this.#earlierAsked) { return; }
+    const sc = this.els.scroll;
+    this.#earlierAsked = idleFill({
+      // Cleared on each check, so the idle check frees the next ask whatever it finds.
+      wanted: () => { this.#earlierAsked = false; return this.#canFillEarlier(); },
+      fits: () => sc.getClientRects().length > 0 && sc.clientHeight > 0 && sc.scrollHeight <= sc.clientHeight + 1,
+      fill: () => {
+        this.#earlierFilled = true;
+        this.historyStore.loadEarlier(this.hostId, this.#s.id, { keepLatest: true }).catch(() => {});
+      },
+    });
   }
   #earlierAsked = false;
   #earlierFilled = false;
@@ -1681,9 +1686,7 @@ export class SessionCard {
   #canFillEarlier() {
     if (!this.#unwatch || this.#earlierFilled || this.turns.pending) { return false; }
     const snapshot = this.historyStore.get(this.hostId, this.#s.id);
-    if (snapshot.phase !== 'ready' || !snapshot.more || snapshot.loading || snapshot.error?.on === 'earlier' || this.#atCap(snapshot)) { return false; }
-    const sc = this.els.scroll;
-    return sc.getClientRects().length > 0 && sc.clientHeight > 0 && sc.scrollHeight <= sc.clientHeight + 1;
+    return snapshot.phase === 'ready' && snapshot.more && !snapshot.loading && snapshot.error?.on !== 'earlier' && !this.#atCap(snapshot);
   }
 
   // Another page would be let go at the newest end to stay within the limit, taking the newest turns
@@ -1787,16 +1790,29 @@ export class SessionCard {
       if (full.phase !== 'loading' || full.turns.length) { this.#placed = true; }
     }
     // Replacement can move the question after the history anchor aimed its smooth scroll.
+    this.#keepRevealed();
+  }
+
+  // A question being brought into sight stays there, until the reader takes over, whatever is drawn after it.
+  #keepRevealed() {
     const reveal = this.#revealing;
     if (reveal?.view.isConnected) { reveal.view.scrollIntoView({ block: 'nearest', behavior: reveal.behavior }); }
   }
 
   // Its words drawn only while its view shows (#7703 P12): a hidden card's reply streams in
-  // without being parsed, and is drawn as it stands when the view is chosen.
-  #drawResponse(response) {
+  // without being parsed, and is drawn as it stands when the view is chosen. While it streams the
+  // whole reply is parsed again, so it is drawn at most once per 150 ms (#2736); a new turn's reply is
+  // drawn at once, so its prompt is never shown beside the last turn's reply.
+  #drawResponse(response, now, turn) {
     if (!this.#selected) { return; }
-    if (this.#changed('response', response)) { this.els.response.replaceChildren(renderMarkdown(response)); }
+    if (now) { this.#response.flush(response, turn); } else { this.#response.set(response, turn); }
   }
+  #response = new Coalesced((response) => {
+    if (!this.#selected || !this.#changed('response', response)) { return; }
+    this.els.response.replaceChildren(renderMarkdown(response));
+    // A paced draw can land after a question was revealed, and its taller reply push it back out of sight.
+    this.#keepRevealed();
+  });
 
   // A stored latest turn with questions supplies their order, including after reload. Only words
   // not in that record still need the live exchange below it.
@@ -1807,7 +1823,7 @@ export class SessionCard {
     const focus = [e.userTime, e.promptAge, e.agentAge].map(holdTimeFocus);
     const voice = liveVoice(s);
     const response = currentReply(this.historyStore?.get(this.hostId, s.id), s);
-    this.#drawResponse(response);
+    this.#drawResponse(response, false, replyTurn(s));
     const recorded = (kind) => t?.parts.filter((p) => p.kind === kind && p.text).at(-1)?.text;
     e.user.hidden = !!t || !s.activity.userMessage || !!promptOrigin(s);
     e.prompt.hidden = !!t || !promptOrigin(s);
