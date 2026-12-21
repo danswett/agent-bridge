@@ -38,7 +38,7 @@ in `content` is as before. A tool with no row yet, or no CLI verb, carries no `e
 
 | MCP tool | CLI verb | Arguments | Refused before sending | Host refusal | Host unavailable | Other failure |
 | --- | --- | --- | --- | --- | --- | --- |
-| `list_agent_sessions`, `read_agent_session`, `read_agent_usage` | `sessions`, `get`, `usage` | 2 | 1 | 1 | 1 | 1 |
+| `list_agent_sessions`, `read_agent_session`, `read_agent_usage`, `list_fleet_roles` | `sessions`, `get`, `usage`, `fleet roles` | 2 | 1 | 1 | 1 | 1 |
 | `resume_agent_session`, `wait_for_launch` | `fleet resume`, `launches watch` | 2 | 4 | 5 | 6 | 6 |
 | `list_fleet_sessions`, `find_fleet_session`, `get_launch_options` | `fleet list`, `sessions find`, `fleet options` | 2 | 5 | 5 | 6 | 6 |
 | `send_to_agent_session` | `send` | 1 | 1 | 1 | 1 | 1 |

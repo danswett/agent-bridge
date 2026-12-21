@@ -8,7 +8,7 @@ public enum DoorOutcome { Arguments, RefusedBeforeSend, Refused, Unavailable, Fa
 // UnmappedOutcomes list.
 public static class DoorOutcomes
 {
-    // sessions/get/usage (SessionCommands): 2 for bad arguments, 1 for anything the host refuses or cannot answer.
+    // sessions/get/usage (SessionCommands) and fleet roles (FleetRoleCatalog): 2 for bad arguments, 1 for anything the host refuses or cannot answer.
     // send exits 1 for every failure before sending (usage, credential, not sent); after sending, its outcomes are results.
     static readonly Dictionary<DoorOutcome, int> Send = new()
     {
@@ -37,6 +37,7 @@ public static class DoorOutcomes
         ["list_agent_sessions"] = Session,
         ["read_agent_session"] = Session,
         ["read_agent_usage"] = Session,
+        ["list_fleet_roles"] = Session,
         ["resume_agent_session"] = Door,
         ["wait_for_launch"] = Door,
         ["send_to_agent_session"] = Send,
