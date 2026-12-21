@@ -1467,8 +1467,8 @@ suites:
     # Blocking only if the analysis breaks, or (code scanning's own check) on new high or
     # critical alerts. Swift joins once apple/ lands on main. The workflow runs on every pull
     # request that isn't a draft (ready for review runs it), but analyses only the languages the
-    # pull request changes (its `languages` job, #459); main pushes and the weekly run analyse all
-    # three.
+    # pull request changes (its `languages` job, #459), all in one job with a SARIF upload per
+    # language; main pushes and the weekly run analyse all three, a job each.
     command: see codeql.yml (csharp build-mode none, javascript-typescript, actions)
     where: codeql.yml languages, analyze
     status: exists
