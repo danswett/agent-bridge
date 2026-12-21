@@ -622,7 +622,9 @@ submit). Arrows are the VT sequences `ESC [ A` / `ESC [ B` typed as characters.
   row, every character proved one display cell wide by its block (printable ASCII; the letters,
   digits, punctuation and symbols of Latin-1, Latin Extended-A and -B, Greek, Cyrillic, General
   Punctuation up to U+2027 and the currency signs); anything else (CJK, emoji, arrows, other
-  scripts, combining marks) is refused before the words are typed, whatever its width. A
+  scripts, combining marks) gets no words and no Enter. The host finds this only once the box is
+  open, after the walk has gone, so the answer is unconfirmed, as for any other stop after the walk. Words ending in `…`
+  are refused before anything is typed: the box draws cut-short words that way, so they could never be read back. A
   partial width table once let a two-cell character through to the box. A part-answered form's recovery (resume, or Esc and ask again)
   is never run for an Other answer: it knows the form's fields, not this box. Not captured:
   the rail layout with a cursor, a narrow window, a draft in the box before the question opens.

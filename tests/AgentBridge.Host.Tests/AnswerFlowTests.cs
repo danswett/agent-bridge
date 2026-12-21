@@ -1033,6 +1033,43 @@ public abstract class AnswerFlowTests : IAsyncLifetime
         Assert.Empty(injector.Plans);
     }
 
+    // The walk is held to the form as the host read it: a replacement prompt, or anything drawn under the form, between that
+    // read and the worker's attach stops it before its first key.
+    [Theory]
+    [InlineData("another question")]
+    [InlineData("a row under the form")]
+    public async Task An_Other_answer_whose_form_changes_before_the_walk_gets_no_key(string change)
+    {
+        TakesOther();
+        injector.Holding = _ =>
+        {
+            injector.Holding = null;
+            var changed = change == "another question" ? Framed("Which two?", ["pick"], 0, ["  ❯ a", "    b", "    c", "    Other (type your answer)"]) : [.. OtherScreen(open: false), "  ❯ 1. Yes"];
+            injector.Screen = () => changed;
+        };
+        var ch = await OpenAsync();
+
+        var result = await AnswerResultAsync(ch, new { pick = new { other = OwnWords } }, Guid.NewGuid().ToString(), question: "q1");
+
+        Assert.Equal("refused", result.GetProperty("outcome").GetString());
+        Assert.Empty(injector.Plans);
+        Assert.Single(injector.Refused);
+    }
+
+    // Copilot's box draws cut-short words with a closing "…": words that end in one are refused before the walk.
+    [Fact]
+    public async Task An_Other_answer_ending_in_an_ellipsis_is_refused_with_nothing_typed()
+    {
+        TakesOther();
+        var ch = await OpenAsync();
+
+        var result = await AnswerResultAsync(ch, new { pick = new { other = "dark…" } }, Guid.NewGuid().ToString(), question: "q1");
+
+        Assert.Equal("refused", result.GetProperty("outcome").GetString());
+        Assert.Contains("cannot end in", result.GetProperty("reason").GetString());
+        Assert.Empty(injector.Attempts);
+    }
+
     [Fact]
     public async Task An_option_of_a_lone_list_drawn_with_its_Other_row_is_still_answered()
     {
