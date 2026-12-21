@@ -67,6 +67,11 @@ public sealed class AgentLiteSender(
     }
 
     internal RelayMessageSender? Relay { get; init; }
+    // A lost ack is looked up before it is reported (Eng, Dec 14): a few signed receipt probes, each bounded. Delivered or held durably by
+    // the receiver answers delivered or queued; anything else leaves the send uncertain. Never a resend, never a new request id.
+    public int LookupTries { get; init; } = 3;
+    public TimeSpan LookupGap { get; init; } = TimeSpan.FromSeconds(1);
+    public TimeSpan LookupWait { get; init; } = TimeSpan.FromSeconds(3);
     // Agent attachments (S1): this host's attachment store, which a send to a session here puts its files in. Null takes none.
     public Func<AttachmentStore?>? Files { get; init; }
     // S2: the relay's blob store a send to another machine seals its files into, and the link that asks that host to fetch them.
@@ -357,11 +362,67 @@ public sealed class AgentLiteSender(
         catch (LitePeerNotTrustedException e) { return Out(LiteKind.Refused, e.Code); }
         // The sender's own custody could not hold it (#6399): refused before anything left this host.
         catch (LiteCustodyException e) { return Out(LiteKind.Refused, e.Code); }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Unconfirmed(TimedOut); }
-        catch (TimeoutException) { return Unconfirmed(TimedOut); }
-        catch (Exception e) when (e is not OperationCanceledException) { return Unconfirmed(ChannelLost); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return await Lost(TimedOut).ConfigureAwait(false); }
+        catch (TimeoutException) { return await Lost(TimedOut).ConfigureAwait(false); }
+        catch (Exception e) when (e is not OperationCanceledException) { return await Lost(ChannelLost).ConfigureAwait(false); }
         // The watcher must be finished before the sources are disposed, or its next tick would fault unobserved.
         finally { watching.Cancel(); await watcher.ConfigureAwait(false); }
+
+        async Task<LiteOutcome> Lost(string code)
+        {
+            watching.Cancel();
+            // A receipt carries no reply marker, so a reply send cannot be proven by one: it stays unconfirmed, as before lookups.
+            if (switchedOff || !Open() || input.ReplyTo is not null) { return Unconfirmed(code); }
+            var found = await LookupAsync(from, peerId, input.Session, request, account, key, EnvelopeBody.HashOf(data), Open, ct).ConfigureAwait(false);
+            return !Open() ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : found ?? Unconfirmed(code);
+        }
+    }
+
+    // What the receiver holds for this request: delivered, or queued (held durably), from its durable record. Null: nothing learned.
+    // Success is believed only for this text: the receipt must carry the digest of the body that was admitted, and it must be this one's.
+    // A reused id with edited text whose refusal was lost would otherwise borrow the earlier message's outcome.
+    async Task<LiteOutcome?> LookupAsync(LiteSender from, string peerId, string session, string request, string account,
+        (IEnvelopeSigner Sign, byte[] Point) key, string dataSha256, Func<bool> Open, CancellationToken ct)
+    {
+        for (var attempt = 0; attempt < LookupTries; attempt++)
+        {
+            if (attempt > 0) { await Task.Delay(LookupGap * attempt, time, ct).ConfigureAwait(false); }
+            if (!Open()) { return null; }
+            LiteAck ack;
+            // Each probe watches the mode as a send does: switched off or killed while it opens or waits, it is cancelled and sends nothing.
+            using var limit = new CancellationTokenSource(LookupWait, time);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
+            using var watching = new CancellationTokenSource();
+            async Task WatchAsync()
+            {
+                try
+                {
+                    using var tick = new PeriodicTimer(watchEvery, time);
+                    while (await tick.WaitForNextTickAsync(watching.Token).ConfigureAwait(false)) { if (!Open()) { linked.Cancel(); return; } }
+                }
+                catch (OperationCanceledException) { }
+            }
+            var watcher = WatchAsync();
+            try
+            {
+                var probe = LiteProfile.SealReceipt(from, new LiteTarget(peerId, session, Zero12), request, time.GetUtcNow().ToUnixTimeSeconds(), key.Sign);
+                ack = await link.SendAsync(peerId, account, new Dictionary<string, object?>
+                { ["envelope"] = Codec.Base64Url(probe), ["text"] = "", ["killEpoch"] = mode.KillEpoch, ["signPoint"] = Codec.Base64Url(key.Point) }, linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { if (!Open()) { return null; } continue; }
+            catch (Exception e) when (e is not OperationCanceledException) { continue; }
+            finally { watching.Cancel(); await watcher.ConfigureAwait(false); }
+            if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
+            if (!Open()) { return null; }
+            if (ack.Request != request) { continue; }
+            // Another body's outcome, or one the receiver cannot bind to a body: nothing learned about this text.
+            if (ack.Status == "receipt" && ack.Code is "delivered" or "queued" && ack.DataSha256 != dataSha256) { return null; }
+            if (ack.Status == "receipt" && ack.Code == "delivered") { return new(LiteKind.Delivered, null, request); }
+            if (ack.Status == "receipt" && ack.Code == "queued") { return new(LiteKind.Queued, null, request); }
+            // Unknown, or still in flight: ask again. A refused probe (off, rate, an old host) learns nothing more by asking.
+            if (ack.Status is not ("unknown" or "receipt")) { return null; }
+        }
+        return null;
     }
 
     internal static string MachineRefusal(string? machine, string code, string reason)
