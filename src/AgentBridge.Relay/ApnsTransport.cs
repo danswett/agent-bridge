@@ -8,13 +8,8 @@ using System.Text.Json;
 namespace AgentBridge.Relay;
 
 // Signs APNs provider tokens. Deployment supplies the key; it never reaches a host, app or log.
-public interface IApnsSigner
-{
-    string TeamId { get; }
-    string KeyId { get; }
-    // ES256 over the data, as the 64-byte IEEE P1363 r||s a JWS needs.
-    byte[] Sign(byte[] data);
-}
+// Sign is ES256 over the data, as the 64-byte IEEE P1363 r||s a JWS needs.
+public interface IApnsSigner { string TeamId { get; } string KeyId { get; } byte[] Sign(byte[] data); }
 
 public sealed class EcdsaApnsSigner(string teamId, string keyId, ECDsa key) : IApnsSigner
 {
@@ -38,10 +33,8 @@ public sealed class ApnsTransport(HttpClient http, IApnsSigner? signer, TimeProv
 {
     // Apple rejects tokens older than an hour and throttles refreshes more often than every 20 minutes.
     static readonly TimeSpan TokenLife = TimeSpan.FromMinutes(40);
-    static readonly HashSet<string> ConfigurationReasons = new(StringComparer.Ordinal)
-    {
-        "BadCertificate", "BadCertificateEnvironment", "BadTopic", "DeviceTokenNotForTopic", "MissingProviderToken", "MissingTopic", "TopicDisallowed",
-    };
+    static readonly HashSet<string> ConfigurationReasons = new(StringComparer.Ordinal) {
+        "BadCertificate", "BadCertificateEnvironment", "BadTopic", "DeviceTokenNotForTopic", "MissingProviderToken", "MissingTopic", "TopicDisallowed" };
 
     readonly TimeProvider clock = clock ?? TimeProvider.System;
     readonly Lock gate = new();
@@ -53,11 +46,7 @@ public sealed class ApnsTransport(HttpClient http, IApnsSigner? signer, TimeProv
         notice ??= new();
         var jwt = ProviderToken(signer);
         using var message = new HttpRequestMessage(HttpMethod.Post, new Uri(request.Origin, "/3/device/" + request.Token))
-        {
-            Version = HttpVersion.Version20,
-            VersionPolicy = HttpVersionPolicy.RequestVersionExact,
-            Content = new ByteArrayContent(request.Body),
-        };
+        { Version = HttpVersion.Version20, VersionPolicy = HttpVersionPolicy.RequestVersionExact, Content = new ByteArrayContent(request.Body) };
         message.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         message.Headers.Authorization = new AuthenticationHeaderValue("bearer", jwt);
         message.Headers.TryAddWithoutValidation("apns-topic", request.Topic);
@@ -68,10 +57,7 @@ public sealed class ApnsTransport(HttpClient http, IApnsSigner? signer, TimeProv
 
         HttpResponseMessage response;
         try { response = await http.SendAsync(message, cancel).ConfigureAwait(false); }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException && !cancel.IsCancellationRequested)
-        {
-            return new(ApnsDelivery.Transient, "network");
-        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException && !cancel.IsCancellationRequested) { return new(ApnsDelivery.Transient, "network"); }
 
         using (response)
         {
@@ -80,12 +66,8 @@ public sealed class ApnsTransport(HttpClient http, IApnsSigner? signer, TimeProv
             var code = (int)response.StatusCode;
             if (code == 410) { return new(ApnsDelivery.InvalidRegistration, reason, timestamp); }
             if (code == 429 || code >= 500) { return new(ApnsDelivery.Transient, reason); }
-            if (code == 403)
-            {
-                // An auth failure is never success and never deletes a registration; mint afresh next time.
-                lock (gate) { if (cached?.Jwt == jwt) { cached = null; } }
-                return new(ApnsDelivery.Configuration, reason);
-            }
+            // An auth failure never deletes a registration; drop the provider token so the next send mints afresh.
+            if (code == 403) { lock (gate) { if (cached?.Jwt == jwt) { cached = null; } } return new(ApnsDelivery.Configuration, reason); }
             return new(ConfigurationReasons.Contains(reason) ? ApnsDelivery.Configuration : ApnsDelivery.Rejected, reason);
         }
     }
