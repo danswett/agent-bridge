@@ -206,7 +206,7 @@ public sealed class McpServerTests
 
     // Owner (Dec 14): launch_agent_session can start a headless Copilot session, as fleet launch --headless: the native launch carries
     // headless, and the host applies its own rules (copilot, a plain workspace, agents.headless.copilot). A non-boolean is refused before any
-    // call, and an effort or context goes with headless (#8288 headless parity: the keeper's runtime applies them).
+    // call, and effort or context with headless is refused as the CLI refuses it (the ACP runtime applies only the model).
     [Fact]
     public async Task A_headless_launch_carries_headless_and_bad_headless_arguments_are_refused_before_any_call()
     {
@@ -216,18 +216,17 @@ public sealed class McpServerTests
         var replies = await RunAsync(With(conn),
             Call(1, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"permissions":"Allow all","prompt":"Say PILOT UP."}"""),
             Call(2, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":"yes"}"""),
-            Call(3, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"effort":"high","context":"long_context"}"""),
+            Call(3, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":true,"effort":"high"}"""),
             Call(4, "launch_agent_session", """{"agent":"copilot","workspace":"repos","headless":false,"effort":"high"}"""),
             Call(5, "launch_agent_session", """{"agent":"copilot","workspace":"repos"}"""));
-        Assert.Equal(["session.launch", "session.launch", "session.launch", "session.launch"], conn.Ops);
+        Assert.Equal(["session.launch", "session.launch", "session.launch"], conn.Ops);
         Assert.True((bool?)conn.Data[0]!["headless"]);
-        Assert.Equal((true, "high", "long_context"), ((bool?)conn.Data[1]!["headless"], (string?)conn.Data[1]!["effort"], (string?)conn.Data[1]!["context"]));
         // Owner (Dec 15): false is typed (as --typed, effort kept); left out, the host decides (headless by default where it can take it).
-        Assert.False((bool?)conn.Data[2]!["headless"]);
-        Assert.Null(conn.Data[3]!["headless"]);
+        Assert.False((bool?)conn.Data[1]!["headless"]);
+        Assert.Null(conn.Data[2]!["headless"]);
         Assert.Equal("started", (string?)replies[0]["result"]!["structuredContent"]!["outcome"]);
         Assert.Contains("headless must be a boolean", replies[1].ToJsonString());
-        Assert.Equal("started", (string?)replies[2]["result"]!["structuredContent"]!["outcome"]);
+        Assert.Contains("takes no effort or context", replies[2].ToJsonString());
     }
 
     // Chief P0 (Dec 13): find_fleet_session by an exact name reads every fleet.list page, as sessions find --name does; never fleet.find.

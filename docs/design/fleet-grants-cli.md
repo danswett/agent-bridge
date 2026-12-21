@@ -151,12 +151,12 @@ also exits 2.
 
 Headless is the default (owner, Dec 15): a grantless launch that names neither `--headless` nor `--typed` is
 started headless by the host whenever it can take it (Copilot, a new session in a plain workspace, no worker role,
-agent scope, attachments, or launch profile, permissions `allowAll` (#8539: a headless session cannot answer a permission prompt yet, so an `ask` launch runs typed), the headless path composed,
+agent scope, attachments, asked-for effort or context, or launch profile, permissions `allowAll` (#8539: a headless session cannot answer a permission prompt yet, so an `ask` launch runs typed), the headless path composed,
 `agents.headless.copilot` on, the host signed in and its headless launch store with room), and typed otherwise, with the
 reason in the host's log. All of it is checked before anything is persisted or started, so it is not refused for being
-headless (only a store filled by another launch in between still refuses). The keeper sets the launch's model, effort and
-context, asked for or the host's defaults, through ACP `session/set_config_option` once its session starts (one Copilot
-does not offer is logged and left at Copilot's default), and keeps them for a resume after an app update (#8288). The headless launch store holds 128 launch rows; at the cap it prunes its oldest finished one (a session ended or
+headless (only a store filled by another launch in between still refuses). An effort or context only the host's own
+defaults for the agent give is not applied (the headless runtime applies only the model), said in one log line (owner,
+Dec 15). The headless launch store holds 128 launch rows; at the cap it prunes its oldest finished one (a session ended or
 moved back to the console, or a start given up) to make room, so only a host with 128 live headless launches starts these launches typed. `--typed` (`"headless": false` in `--json`) starts a typed session, on any route. An older host refuses `--typed`
 `bad-argument`; it launches typed anyway, so leave the flag off there.
 `--headless` (`"headless": true` in `--json`) takes no value and asks for a headless
@@ -171,7 +171,9 @@ signed slot proof once before anything is prepared or started, as a console laun
 and asks it again just before the keeper is spawned: refused or stale, nothing starts.
 The first prompt of an agent's headless launch keeps the launching agent's origin. `--role` picks
 model, effort, context and brief from the
-role catalog, and the keeper's ACP runtime applies all three. Without the flag nothing
+role catalog, but the keeper's ACP runtime applies only the model: an effort or
+context, given or from the role's entry, refuses (exit 2 from the CLI, `bad-argument`
+from the host), never silently dropped. Without the flag nothing
 changes: the field is omitted and the request binds as before.
 
 ```json
