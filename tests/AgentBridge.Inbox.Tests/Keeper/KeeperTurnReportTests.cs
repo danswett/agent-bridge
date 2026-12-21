@@ -13,7 +13,9 @@ public sealed class KeeperTurnReportTests
     {
         object a = new(), b = new();
         Assert.True(KeeperTurnReport.Due(null, a, null, T0));
-        Assert.False(KeeperTurnReport.Due(null, a, (null, a, T0), T0 + TimeSpan.FromHours(1)));
+        // #9046 review: a report that the session is between turns is refreshed too, so the host can tell it from a keeper gone silent.
+        Assert.False(KeeperTurnReport.Due(null, a, (null, a, T0), T0 + KeeperTurnReport.Refresh - TimeSpan.FromSeconds(1)));
+        Assert.True(KeeperTurnReport.Due(null, a, (null, a, T0), T0 + KeeperTurnReport.Refresh));
         Assert.True(KeeperTurnReport.Due(Open, a, (null, a, T0), T0));
         Assert.False(KeeperTurnReport.Due(Open with { }, a, (Open, a, T0), T0 + KeeperTurnReport.Refresh - TimeSpan.FromSeconds(1)));
         Assert.True(KeeperTurnReport.Due(Open, a, (Open, a, T0), T0 + KeeperTurnReport.Refresh));

@@ -77,6 +77,19 @@ public sealed class KeeperChannelsTests
     static string? Result(object answer) => JsonSerializer.SerializeToElement(answer) is var e && e.TryGetProperty("result", out var r) ? r.GetString() : null;
     static string? Reason(object answer) => JsonSerializer.SerializeToElement(answer).TryGetProperty("reason", out var r) ? r.GetString() : null;
 
+    // #9046 review: a between-turns report from the old connection that lands as the keeper reconnects is not taken as the new connection's.
+    [Fact]
+    public void A_between_turns_report_racing_a_reconnect_is_not_the_new_connections()
+    {
+        KeeperChannels? channels = null;
+        var (old, replacement) = (new Chan(), new Chan());
+        channels = new KeeperChannels(s => s == Session ? request : null) { Log = l => { if (l.EndsWith(" ended")) { channels!.Registered(request, replacement); } } };
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        channels.Registered(request, old);
+        Assert.Equal("reported", Result(channels.Report(old, Turn(request, "acp-turn-1"), now)));
+        Assert.Equal("reported", Result(channels.Report(old, Turn(request, null), now))); // the keeper reconnects as this report is taken
+        Assert.Null(channels.BetweenSince(request));
+    }
     // FABLE-TURNS-REVIEW step 1: the keeper's turn report, taken only over its own registered connection, said in the log when it changes,
     // forgotten when the turn ends or the connection closes, and not believed once stale.
     [Fact]
