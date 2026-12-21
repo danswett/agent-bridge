@@ -384,3 +384,28 @@ for (const offered of [true, false]) {
     assert.deepEqual(store.get('h', ID).replies, offered ? { count: 4, lastReply: 'cmVwbHk', lastTurn: turn(2) } : null, 'an earlier page keeps the newest page\'s count');
   });
 }
+
+// #9126 review (Q2): a stale earlier cursor walks back from the newest page, which says the replies now.
+test('the newest page a stale cursor walks back from replaces the reply count the store held', async () => {
+  const at = new Date().toISOString();
+  const t = (n) => ({ id: turn(n), at, prompt: { text: `p${n}` }, parts: [], partsMore: 0, truncated: false, unreadable: false });
+  const newest = [
+    { turns: [t(2)], before: 'c1', start: null, partial: false, replyCount: 1, lastReply: 'r1', lastReplyTurn: turn(2) },
+    { turns: [t(2), t(3)], before: 'c2', start: null, partial: false, replyCount: 2, lastReply: 'r2', lastReplyTurn: turn(3) },
+  ];
+  const asked = [];
+  const client = {
+    closed: false,
+    capabilities: [HISTORY.capability, HISTORY.repliesCapability],
+    history: async (id, options) => {
+      asked.push(options);
+      if (options.before === 'c1') { return { stale: true }; }
+      return newest.shift();
+    },
+  };
+  const store = new HistoryStore({ current: () => ({ client }) });
+  assert.deepEqual((await store.open('h', ID)).replies, { count: 1, lastReply: 'r1', lastTurn: turn(2) });
+  await store.loadEarlier('h', ID);
+  assert.deepEqual(asked.map((o) => o.before ?? null), [null, 'c1', null]);
+  assert.deepEqual(store.get('h', ID).replies, { count: 2, lastReply: 'r2', lastTurn: turn(3) });
+});
