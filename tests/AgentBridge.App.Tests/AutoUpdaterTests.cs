@@ -1532,15 +1532,13 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Empty(HostManager.HostsFromApp(app, [observed with { Image = Path.Combine(app + "-other", "agent-bridge-host.exe") }]));
     }
 
-    // The stopped host suspended the keepers that run from the installation and asked them to end (inbox-contract §7.6): the install waits
-    // for them. Owner, Dec 18: nothing refuses an update for a session. One that stays past the wait used to refuse the install, every
-    // time, for as long as it stayed; the install now goes ahead over it, the wait made once.
+    // The stopped host suspended its keepers and asked them to end (inbox-contract §7.6): the install waits for them, and refuses if one stays.
     [Theory]
     [Trait("Category", "Network")]
     [InlineData(true, false)]
     [InlineData(false, false)]
     [InlineData(true, true)] // a host started while the keepers were waited for is looked at before anything is installed
-    public async Task An_update_waits_for_this_installations_keepers_to_exit_and_goes_ahead_over_one_that_stays(bool exits, bool hostArrives)
+    public async Task An_update_installs_only_once_this_installations_keepers_have_exited(bool exits, bool hostArrives)
     {
         await StartAsync();
         var checks = 0;
@@ -1559,22 +1557,23 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         });
         var applied = false;
 
-        if (!hostArrives)
+        if (exits && !hostArrives)
         {
-            await updating.StopAndApplyAsync(() => { }, () => applied = true).WaitAsync(FakeHost.Patience);
+            await updating.StopAndApplyAsync(() => { }, () => applied = true);
             Assert.True(applied);
             return;
         }
         processes.OnStart = () => host.Start();
         var busy = await Assert.ThrowsAsync<HostBusyException>(() => updating.StopAndApplyAsync(() => { }, () => applied = true));
-        Assert.Contains("(pid 7070) was not one held", busy.Message, StringComparison.Ordinal);
+        Assert.Contains(hostArrives ? "(pid 7070) was not one held" : "keeper (pid 9090) did not end", busy.Message, StringComparison.Ordinal);
         Assert.False(applied);
     }
 
-    // Review of #8396 (Q2): a wait that ran out in an attempt that then failed let the next attempt skip its own, so it installed at once.
+    // #9043, by trigger: a person's press is never refused for a turn (owner, Dec 18), so past the wait it installs over a keeper that stays,
+    // while an unattended one (above) refuses. A wait that ran out in a press that then failed is made again by the next (review of #8396).
     [Fact]
     [Trait("Category", "Network")]
-    public async Task A_keeper_wait_that_ran_out_in_a_failed_attempt_is_made_again_by_the_next()
+    public async Task A_persons_update_goes_ahead_over_a_keeper_that_stays_and_waits_again_in_its_next_attempt()
     {
         await StartAsync();
         var (arrives, looks) = (true, 0);
@@ -1585,11 +1584,12 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             return [9090];
         });
         processes.OnStart = () => host.Start();
-        await Assert.ThrowsAsync<HostBusyException>(() => updating.StopAndApplyAsync(() => { }, () => { }));
+        var press = HostStopRequest.PersonTurnWait;
+        await Assert.ThrowsAsync<HostBusyException>(() => updating.StopAndApplyAsync(() => { }, () => { }, turnWait: press));
         (arrives, looks) = (false, 0);
         var applied = false;
 
-        await updating.StopAndApplyAsync(() => { }, () => applied = true).WaitAsync(FakeHost.Patience);
+        await updating.StopAndApplyAsync(() => { }, () => applied = true, turnWait: press).WaitAsync(FakeHost.Patience);
 
         Assert.True(applied);
         Assert.Equal(1, looks);

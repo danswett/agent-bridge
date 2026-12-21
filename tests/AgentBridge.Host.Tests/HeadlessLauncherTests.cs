@@ -529,15 +529,13 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
     }
 
-    // An app update suspends the connected keepers that run from the installation, which it replaces, and asks each to end; a launch whose
-    // keeper is not connected stays as it is. A keeper the end does not reach stays suspended, and its session is resumed with the others:
-    // since Dec 18 that refuses nothing (it exits when it is refused stale-nonce, or the update ends it).
+    // An app update suspends the keepers connected now and asks each to end; a launch whose keeper is not connected stays as it is (it is not
+    // resumed after the update, and the app waits for it). A keeper the end does not reach stays suspended and the stop is refused.
     [Fact]
-    public async Task An_update_suspends_only_the_connected_keepers_that_run_from_the_installation_and_ends_them()
+    public async Task An_update_suspends_only_the_connected_keepers_and_ends_them()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var headless = Open();
-        headless.InPackage = _ => true;
         async Task<Guid> Named()
         {
             var (key, _, launching) = await Begin(headless);
@@ -557,7 +555,7 @@ public sealed partial class HeadlessLauncherTests : IDisposable
 
         var suspension = (await headless.SuspendForUpdateAsync())!;
         Assert.Equal([Keeper, Keeper], suspension.Ended);
-        Assert.True(suspension.Complete);
+        Assert.False(suspension.Complete);
         Assert.True(Store()!.Launch(broken)!.Suspended);
         Assert.Equal(["keeper.end"], channel.Sent);
         Assert.Empty(closed.Sent);
@@ -566,9 +564,9 @@ public sealed partial class HeadlessLauncherTests : IDisposable
     }
 
     // #8864: a person's update waits out a turn up to its bound, holding each keeper already between turns so no new turn starts there, and
-    // never cuts one. Past the bound every hold is given back, as it was, and the stop is refused; a turn that ends in time lets it go on.
+    // never cuts one. Past the bound (#9043) it goes on, keeping its holds; a hold not used gives every keeper back, as it was.
     [Fact]
-    public async Task A_persons_update_holds_idle_keepers_while_a_turn_finishes_and_gives_them_back_past_the_bound()
+    public async Task A_persons_update_holds_idle_keepers_while_a_turn_finishes_and_goes_on_past_the_bound()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var now = new DateTimeOffset(2026, 12, 20, 9, 0, 0, TimeSpan.Zero);
@@ -590,18 +588,15 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal((1, now.AddMinutes(10)), headless.TurnWaiting!.Value);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
         now = now.AddMinutes(10);
-        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
+        using (await waiting)
+        {
+            Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
+            Assert.Null(headless.TurnWaiting);
+        }
         Assert.Equal(idleKeeper, Store()!.Launch(idle.Key));
-        Assert.Null(headless.TurnWaiting);
         Assert.Empty(idle.Channel.Sent);
         Assert.Empty(busy.Channel.Sent);
-        // Q17: a turn that ends only past the bound still refuses the stop.
-        waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
-        await Until(() => headless.TurnWaiting is not null);
-        now = now.AddMinutes(10).AddSeconds(1);
         Move(AgentBridge.Inbox.Contract.ReceiptState.Processed);
-        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
-        Assert.Equal(idleKeeper, Store()!.Launch(idle.Key));
 
         // A hold the update then does not use (its fence refused) gives every keeper back.
         using (await HoldTurnsAfter(() => { }))

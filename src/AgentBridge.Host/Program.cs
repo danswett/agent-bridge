@@ -573,9 +573,9 @@ async Task<int> ServeAsync(HostHandover handover)
     var deliveryGate = new DeliveryGate();
     var plannedStops = new PlannedStops(deliveryGate, TimeSpan.FromSeconds(15), Log);
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
-    // An update's stop leaves the headless keepers running, in a turn or not (owner, Dec 18; HeadlessLauncher.SuspendForUpdate), and suspends
-    // only one that runs from the installation; composed once they exist. Given back (the update not stopping the host after all), those are resumed.
-    // A person's press first holds them as their turns end, before the fence (holdTurns, #8864).
+    // An update's stop suspends the headless keepers (HeadlessLauncher.SuspendForUpdateAsync, #9043): an unattended one only when none is in a
+    // turn; a person's press first holds them as their turns end, before the fence (holdTurns, #8864), and never refuses for a turn. Composed
+    // once they exist. Given back (the update not stopping the host after all), those are resumed.
     Func<TimeSpan, CancellationToken, Task<IDisposable>>? holdTurns = null;
     Func<IDisposable?, CancellationToken, Task<IDisposable?>>? suspendKeepers = null;
     Task<IDisposable?> PrepareUpdateStop(TimeSpan? turnWait, CancellationToken cancellation) => plannedStops.PrepareUpdateStopAsync(

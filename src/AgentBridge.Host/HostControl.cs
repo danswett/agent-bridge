@@ -47,7 +47,7 @@ public sealed class HostControlOptions
     public Action? PrepareReplacement { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
     // An update's stop (PlannedReplacement): the same fence, waiting longer (HostStopRequest.ReplacementFence).
-    // With the request's TurnWait (a person's Update, #8864) keepers in a turn get that long to finish it.
+    // With the request's TurnWait (a person's Update, #8864) keepers in a turn get that long to finish it; past it the stop goes on (#9043).
     public Func<TimeSpan?, CancellationToken, Task<IDisposable?>>? PrepareUpdateStop { get; init; }
     public required Action Restart { get; init; }
     // The same restart, for a host.restart that says a person asked for it (#1964); Restart where nothing is given.
@@ -381,7 +381,6 @@ public sealed class HostControl
                         log("not stopping for the update: the app that asked went before deliveries here finished");
                         throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
                     }
-                    catch (TurnsBusyException e) { throw new InvalidOperationException(e.Message); }
                     if (prepared is null) { throw new InvalidOperationException(HostStopRequest.DeliveryBusy); }
                     if (gone.IsCancellationRequested || channel.Closed.IsCompleted)
                     {

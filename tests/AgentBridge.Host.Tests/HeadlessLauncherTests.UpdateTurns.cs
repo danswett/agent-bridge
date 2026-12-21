@@ -35,56 +35,58 @@ public sealed partial class HeadlessLauncherTests
     void StillTheKeepersClaim(Guid op) =>
         Assert.Equal((ReceiptState.Queued, true, InboxHost.Dispatching), (Store()!.Outcome(op)!.Value.Receipt.State, Store()!.Outcome(op)!.Value.Receipt.Reconciling, Store()!.Outcome(op)!.Value.Receipt.Reason));
 
+    // #9043, by trigger. Unattended (Chief, Dec 15; #9049): while a session is in a turn the stop is refused, all or none, and the updater
+    // tries again; nothing is suspended or asked to end, and the turn's receipt is left as it is.
     [Fact]
-    public async Task An_update_leaves_keepers_running_in_a_turn_or_not_and_refuses_nothing()
+    public async Task An_unattended_update_refuses_while_a_session_is_in_a_turn_and_touches_no_keeper()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var lines = new List<string>();
         var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
             (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Add) { KeeperCheck = TimeSpan.FromMilliseconds(10) });
-        // Where the keepers run is looked at: these run from the runtime copy, outside the installation.
-        headless.InPackage = _ => false;
+        headless.InPackage = _ => true;
         var working = await Connected(headless, "t7");
         var idle = await Connected(headless, null);
 
-        var suspension = await headless.SuspendForUpdateAsync();
+        Assert.Null(await headless.SuspendForUpdateAsync());
 
-        Assert.NotNull(suspension);
-        Assert.Equal((0, true), (suspension.Ended.Count, suspension.Complete));
         Assert.Empty(working.Channel.Sent);
         Assert.Empty(idle.Channel.Sent);
         Assert.Equal((true, true), (Store()!.Launch(working.Key)!.Registered, Store()!.Launch(idle.Key)!.Registered));
         Assert.Empty(headless.Suspended());
         StillTheKeepersClaim(working.Op!.Value);
-        Assert.Contains("leaving 2 headless keeper(s) running across the update; they register again with the new host", lines);
-        Assert.DoesNotContain(lines, l => l.Contains("not stopping", StringComparison.Ordinal));
+        Assert.Contains(lines, l => l.StartsWith("not stopping for the update yet: headless session", StringComparison.Ordinal));
     }
 
-    // The one keeper an update cannot leave: it runs from the installation (the runtime copy was not available when it started), so the
-    // update would end it, and a registered row whose keeper is gone is resumed by nothing. It is suspended and asked to end though it is in
-    // a turn, so the new host resumes its session; the turn's receipt is left as it is. One whose program cannot be read is treated so too.
+    // A person's press (owner, Dec 18) never refuses for a turn: past its bound it goes on. A keeper still in a turn outside the installation
+    // is left running and registers again with the new host. One that runs from the installation (the runtime copy was not available when
+    // it started), which the install would end, or whose program cannot be read, is suspended and asked to end over its turn, so the new host
+    // resumes its session; the turn's receipt is left as it is. The idle one is held and suspended either way.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task A_keeper_that_runs_from_the_installation_is_suspended_over_its_turn_and_resumed_never_refused(bool reached)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task A_persons_update_goes_on_past_its_bound_and_suspends_only_a_keeper_in_a_turn_inside_the_installation(bool inside, bool reached)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var headless = Open();
-        headless.InPackage = _ => true;
+        headless.InPackage = _ => inside;
         var working = await Connected(headless, "t7");
+        var idle = await Connected(headless, null);
         if (!reached) { headless.Channels.Registered(working.Key, new KeeperChannelsTests.Chan { Fails = new IOException("pipe broken") }); }
 
-        var suspension = await headless.SuspendForUpdateAsync();
+        var held = await headless.HoldTurnsAsync(TimeSpan.Zero);
+        var suspension = await headless.SuspendForUpdateAsync(held);
 
         Assert.NotNull(suspension);
-        Assert.True(suspension.Complete);
-        Assert.Equal([Keeper], suspension.Ended);
-        Assert.True(Store()!.Launch(working.Key)!.Suspended);
-        Assert.Equal(reached ? new[] { "keeper.end" } : Array.Empty<string>(), working.Channel.Sent);
-        Assert.Equal(working.Key, Assert.Single(headless.Suspended()).Key);
+        Assert.Equal(reached, suspension.Complete);
+        Assert.Equal(inside ? [Keeper, Keeper] : [Keeper], suspension.Ended);
+        Assert.Equal(["keeper.end"], idle.Channel.Sent);
+        Assert.Equal(inside && reached ? ["keeper.end"] : Array.Empty<string>(), working.Channel.Sent);
+        Assert.Equal((inside, !inside), (Store()!.Launch(working.Key)!.Suspended, Store()!.Launch(working.Key)!.Registered));
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
         StillTheKeepersClaim(working.Op!.Value);
     }
-
     // Review of #8396: only the host's own payload folder was looked at. What an update removes or replaces is every payload of the
     // installation: <root>\current and all of <root>\slots, found from the host's own folder. The rest of <root> is not: the runtime
     // copy keepers are meant to run from may be beside them under the same root. With no such layout, the host's own folder alone.

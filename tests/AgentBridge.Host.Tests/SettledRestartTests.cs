@@ -271,7 +271,7 @@ public sealed class SettledRestartTests
         Assert.Equal(["delivered", "suspended under the fence", "given back"], steps.Seen());
         using (var after = gate.TryEnterDelivery()) { Assert.NotNull(after); }
 
-        await Assert.ThrowsAsync<TurnsBusyException>(() => stops.PrepareUpdateStopAsync(_ => throw new TurnsBusyException(2, Bound), null));
+        await Assert.ThrowsAsync<OperationCanceledException>(() => stops.PrepareUpdateStopAsync(_ => throw new OperationCanceledException(), null));
         using (var after = gate.TryEnterDelivery()) { Assert.NotNull(after); }
     }
 
@@ -295,7 +295,7 @@ public sealed class SettledRestartTests
         using (var stop = await stops.PrepareUpdateStopAsync(HoldTurns, null)) { Assert.NotNull(stop); }
         Assert.Equal(["stop refused", "update refused", "restart refused", "delivered"], seen);
 
-        await Assert.ThrowsAsync<TurnsBusyException>(() => stops.PrepareUpdateStopAsync(_ => throw new TurnsBusyException(2, Bound), null));
+        await Assert.ThrowsAsync<OperationCanceledException>(() => stops.PrepareUpdateStopAsync(_ => throw new OperationCanceledException(), null));
         using var after = await stops.PrepareStopAsync();
         Assert.NotNull(after);
     }
