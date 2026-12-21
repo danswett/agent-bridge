@@ -30,8 +30,12 @@ With `AB_CI_RUNNER_POOLS` on ([the reservation issue](https://github.com/danswet
 product also checks idle capacity before admission. Never put both pool labels on one runner.
 Before enabling self-hosted routing, the owner/SRE must label the
 reserved runners `ab-ci-main` and the rest `ab-ci-pr`. Inventory admission additionally requires repository secret
-`AB_CI_AUTOMATION_APP_PRIVATE_KEY` with automation App 6005029's private key (its installation
-must grant administration read). This change does not alter runners, secrets or variables.
+`AB_CI_RUNNER_POOL_APP_KEY` with the private key of an App whose installation grants administration
+read and nothing else, and variable `AB_CI_RUNNER_POOL_APP_ID` with its id. Until that secret is set,
+the job falls back to `AB_CI_AUTOMATION_APP_PRIVATE_KEY` (automation App 6005029, whose installation
+must then grant administration read). The merge step needs that merge-capable key only in its `merge-step`
+environment, so the pool's own key is what lets the owner delete it as a repository secret. This change does
+not alter runners, secrets or variables.
 
 The `runner-pool` job mints a repository-scoped, administration-read installation token from that
 secret and reads the runner inventory. It is its own hosted job with no checkout, no repository code
