@@ -27,10 +27,10 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     // Moves active-slot.json to the version just committed (Step.MovePointer's writer); false when it could not.
     // After the record, never before: a crash between the two leaves a pointer the next look moves.
     public Func<VersionRef, bool>? MovePointer { get; init; }
-    // True for a version the halt list stops now (Reconcile's halts). A failed proof never starts one again (#8876).
-    public Func<VersionRef, bool>? Halted { get; init; }
 
-    public async Task<SwitchOutcome> RunAsync(string profile, InstallState state, VersionRef to, HostSeen? old, CancellationToken ct = default)
+    // `halts` is the list the look that planned this switch saw (Observed.Halted), passed by every caller: a failed
+    // proof never starts a version it halts again (#8876), judged by Reconcile's rule at the time the proof failed.
+    public async Task<SwitchOutcome> RunAsync(string profile, InstallState state, VersionRef to, HostSeen? old, IReadOnlyList<Halt>? halts, CancellationToken ct = default)
     {
         // A release on trial, or (to is current) a host being put on the version the record already names.
         var trial = to != state.Current;
@@ -107,7 +107,7 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
             // look finds this host on the pending folder and reads its proof again.
             return Said(SwitchResult.Unfinished, recorded, $"{to.Version}'s host {why} and could not be ended (pid {started.Pid}); the next look tries again", null, forced, proof);
         }
-        if (Halted?.Invoke(back) == true)
+        if (Reconcile.HaltOn(halts, back, time.GetUtcNow()) is not null)
         {
             // Started again it would serve a halted release; with nothing running the next look plans what runs.
             var held = write(recorded, recorded.WithFailedProof(to.Version, time.GetUtcNow())) ?? recorded;

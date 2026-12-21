@@ -157,8 +157,11 @@ public static class Reconcile
     static Step.Nothing Stopped(Halt halt, VersionRef current) =>
         new($"{current.Version} is halted ({halt.Why}), so no host is moved onto it" + (halt.Until is { } until ? $"; the halt ends at {until:u}" : "; until the halt is lifted"), halt.Until);
 
-    static Halt? Halted(Observed seen, VersionRef version) =>
-        seen.Halted?.FirstOrDefault(h => h.Version == version.Version && (h.Until is not { } until || until > seen.Now));
+    static Halt? Halted(Observed seen, VersionRef version) => HaltOn(seen.Halted, version, seen.Now);
+
+    // The halt that stops `version` at `now`, or null: one with no end, or one that has not ended yet.
+    internal static Halt? HaltOn(IReadOnlyList<Halt>? halts, VersionRef version, DateTimeOffset now) =>
+        halts?.FirstOrDefault(h => h.Version == version.Version && (h.Until is not { } until || until > now));
 
     static readonly Comparer<string> Newest = Comparer<string>.Create((a, b) => VersionRef.Order(a, b) ?? 0);
 

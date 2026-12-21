@@ -40,7 +40,7 @@ public sealed class HostSwitcherCrashTests
         machine.CrashAfter = after;
 
         var first = Assert.IsType<Step.Switch>(Reconcile.Next(machine.Seen(P, X, N, X)));
-        var run = machine.Switcher().RunAsync(P, machine.Record, first.To, first.Old);
+        var run = machine.Switcher().RunAsync(P, machine.Record, first.To, first.Old, machine.Halts);
         if (after == "write:2") { machine.Pump(run); } else { Assert.Throws<FakeHostProcesses.Crashed>(() => machine.Pump(run)); }
         machine.PowerBackOn();
 
@@ -75,7 +75,7 @@ public sealed class HostSwitcherCrashTests
             }
             if (next is not Step.Switch go) { break; }
             Assert.True(++steps <= InstallState.FailedProofLimit + 1, "the planner keeps asking for the same switch");
-            machine.Pump(machine.Switcher().RunAsync(P, machine.Record, go.To, go.Old));
+            machine.Pump(machine.Switcher().RunAsync(P, machine.Record, go.To, go.Old, machine.Halts));
             Assert.Single(machine.AliveNow);
         }
         var settled = Assert.IsType<Step.Nothing>(next);
@@ -97,7 +97,7 @@ public sealed class HostSwitcherCrashTests
     {
         var old = machine.Run(P, N);
         machine.CrashAfter = "start:1";
-        Assert.Throws<FakeHostProcesses.Crashed>(() => machine.Pump(machine.Switcher().RunAsync(P, machine.Record, X, old)));
+        Assert.Throws<FakeHostProcesses.Crashed>(() => machine.Pump(machine.Switcher().RunAsync(P, machine.Record, X, old, machine.Halts)));
         machine.PowerBackOn();
         var onTrial = Assert.Single(machine.AliveNow).Seen;
 

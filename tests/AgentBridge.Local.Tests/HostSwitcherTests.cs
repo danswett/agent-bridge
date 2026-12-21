@@ -14,7 +14,7 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
     static Func<TimeSpan, Task<Proof?>> After(TimeSpan delay, Proof? proof = null) =>
         ran => Task.FromResult(ran >= delay ? proof ?? FakeHostProcesses.Serving : null);
 
-    SwitchOutcome Switch(HostSeen? old, VersionRef? to = null) => machine.Pump(machine.Switcher().RunAsync(P, machine.Record, to ?? X, old));
+    SwitchOutcome Switch(HostSeen? old, VersionRef? to = null) => machine.Pump(machine.Switcher().RunAsync(P, machine.Record, to ?? X, old, machine.Halts));
 
     [Fact]
     public void An_old_host_that_leaves_when_asked_is_not_ended_and_the_new_one_is_started_the_moment_it_is_gone()
@@ -137,7 +137,7 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
     {
         var old = machine.Run(P, N);
         machine.CannotStart.Add("0.1.5");
-        if (halted) { machine.HaltedNow.Add("0.1.4"); }
+        if (halted) { machine.Halts.Add(new("0.1.4", "pulled", null)); }
 
         var outcome = Switch(old);
 
@@ -147,6 +147,25 @@ public sealed class HostSwitcherTests(ITestOutputHelper output)
             : "could not switch to 0.1.5: its host could not be started. Still on 0.1.4, which was started again (failed proof 1 of 3)", outcome.Said);
         Assert.Equal(halted ? 0 : 1, machine.AliveNow.Count());
         Assert.Equal(1, machine.Record.FailedProofsOf("0.1.5", machine.Time.GetUtcNow()));
+    }
+
+    // #8889: the halts are the ones the look that planned the switch saw, handed from its Observed to RunAsync, so no
+    // caller can build a switcher that leaves them out and starts a halted version again after a failed proof. A halt
+    // that has ended by then does not stop it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void The_halts_the_planner_saw_are_the_ones_the_switch_it_planned_keeps(bool ended)
+    {
+        machine.Run(P, N);
+        machine.CannotStart.Add("0.1.5");
+        var seen = machine.Seen(P, X, N, X) with { Halted = [new("0.1.4", "pulled", ended ? machine.Time.GetUtcNow().AddSeconds(-1) : null)] };
+        var step = Assert.IsType<Step.Switch>(Reconcile.Next(seen));
+
+        var outcome = machine.Pump(machine.Switcher().RunAsync(P, machine.Record, step.To, step.Old, seen.Halted));
+
+        Assert.Equal(ended ? SwitchResult.Returned : SwitchResult.Unfinished, outcome.Result);
+        Assert.Equal(ended ? 1 : 0, machine.AliveNow.Count());
     }
 
     [Fact]

@@ -11,7 +11,7 @@ public sealed class HostSwitcherFollowUpTests
     const string P = "default";
     readonly FakeHostProcesses machine = new(new(N, Old));
 
-    SwitchOutcome Switch(HostSeen? old, VersionRef? to = null) => machine.Pump(machine.Switcher().RunAsync(P, machine.Record, to ?? X, old));
+    SwitchOutcome Switch(HostSeen? old, VersionRef? to = null) => machine.Pump(machine.Switcher().RunAsync(P, machine.Record, to ?? X, old, machine.Halts));
 
     [Theory]
     [InlineData(false, true, true, "its pipe does not answer")]
@@ -98,7 +98,7 @@ public sealed class HostSwitcherFollowUpTests
 
         // The power goes between the two writes: the record says 0.1.6, the pointer still 0.1.5.
         machine.CrashAfter = "write:4";
-        machine.Pump(machine.Switcher().RunAsync(P, machine.Record, Y, Assert.Single(machine.AliveNow).Seen));
+        machine.Pump(machine.Switcher().RunAsync(P, machine.Record, Y, Assert.Single(machine.AliveNow).Seen, machine.Halts));
         machine.PowerBackOn();
         Assert.Equal((Y, X), (machine.Record.Current, machine.Pointer));
         Assert.Equal(new Step.MovePointer(Y), Reconcile.Next(machine.Seen(P, Y, N, X, Y)));
