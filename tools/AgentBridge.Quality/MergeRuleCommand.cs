@@ -2380,6 +2380,9 @@ static partial class MergeRuleCommand
             && jobs.EnumerateArray().All(cr => cr.GetProperty("name").GetString() == config.CopilotReviewer);
     }
 
+    const string QualityGate = "quality-gate";
+    const string FastRingGate = "quality-gate (fast ring)";
+
     /// <summary>
     /// The head's check runs, as the verdict reads them. A workflow that ran more than once on the
     /// head (a draft's run, then ready for review's; a cancelled run, then its replacement) counts
@@ -2475,7 +2478,14 @@ static partial class MergeRuleCommand
             // that needs the others) hasn't started yet.
             if (status != "COMPLETED")
                 checks.Add(new CheckFact(workflow, "pending", status?.ToLowerInvariant()));
-            var jobs = runs.GroupBy(cr => cr.GetProperty("name").GetString() ?? "")
+            // A fast-ring attempt names its gate "quality-gate (fast ring)"; the full re-run that
+            // promotes it (#8337) names it "quality-gate". Grouping by name would keep the retired
+            // fast-ring gate's failure next to the green full gate, so a later full gate retires it.
+            var fullGate = runs.Where(cr => cr.GetProperty("name").GetString() == QualityGate)
+                .Select(cr => cr.GetProperty("databaseId").GetInt64()).DefaultIfEmpty(long.MinValue).Max();
+            var jobs = runs.Where(cr => cr.GetProperty("name").GetString() != FastRingGate
+                    || cr.GetProperty("databaseId").GetInt64() > fullGate)
+                .GroupBy(cr => cr.GetProperty("name").GetString() ?? "")
                 .Select(g => Classify(g.Key, g.MaxBy(cr => cr.GetProperty("databaseId").GetInt64())))
                 .Select(c => arm64Waiver && id > 0 && workflow == "CI"
                     && suite.GetProperty("app") is { ValueKind: JsonValueKind.Object } source
