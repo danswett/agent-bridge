@@ -481,7 +481,7 @@ public sealed partial class FleetListTests
     }
 
     // #8965: a truncated assembly may complete with the next publication, so an opted-in wait re-reads until its deadline and
-    // gets the live row; only a wait that ends still truncated answers incomplete.
+    // gets the live row; a wait that ends still truncated answers the row found before as stale, never routable.
     [WindowsFact("Lookup uses Windows credential attribution")]
     public async Task An_opted_in_wait_rereads_a_truncated_registry_until_the_row_arrives()
     {
@@ -499,7 +499,39 @@ public sealed partial class FleetListTests
         roster.Machines = truncated;
         var held = op.FindAsync(caller, Body($$"""{"sessionId":"{{Node}}","waitMs":5000}"""));
         for (var s = 0; s < 4 && !held.IsCompleted; s++) { await Step(clock, 5, held); }
-        Assert.Equal("incomplete", JsonSerializer.SerializeToElement(await held.WaitAsync(TimeSpan.FromSeconds(5)), Web).GetProperty("result").GetString());
-        Assert.Equal(["fleet.find outcome=found", "fleet.find outcome=registryIncomplete"], lookupLines);
+        Assert.Equal("stale", JsonSerializer.SerializeToElement(await held.WaitAsync(TimeSpan.FromSeconds(5)), Web).GetProperty("result").GetString());
+        Assert.Equal(["fleet.find outcome=found", "fleet.find outcome=stale"], lookupLines);
+    }
+
+    // Copilot review (#9119, #8965): a session this account found before, whose machine is online but now truncated, answers its
+    // last-known row as stale (never live) without a wait, with waitMs 0 and at the deadline; an unknown ID or another account keeps incomplete.
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task A_known_session_on_a_truncated_online_machine_answers_stale_without_a_wait_and_at_the_deadline()
+    {
+        var scope = "account-a";
+        var clock = new FakeTimeProvider(Started);
+        var op = Waiting(new LookupRoster(async () => (await roster.ReadScopedAsync(default)) with { FleetScope = scope }), clock);
+        var caller = Hello(AgentProtocol.ScopeRead);
+        async Task<JsonElement> Find(string id, string wait = "")
+        {
+            var find = op.FindAsync(caller, Body("{\"sessionId\":\"" + id + "\"" + wait + "}"));
+            for (var s = 0; s < 4 && !find.IsCompleted; s++) { await Step(clock, 5, find); }
+            return JsonSerializer.SerializeToElement(await find.WaitAsync(TimeSpan.FromSeconds(5)), Web);
+        }
+        roster.Machines = [new(Device, true, [new(Node, "s", "idle", Started)], Verified: true, HasRegistryRecord: true)];
+        Assert.Equal("found", (await Find(Node)).GetProperty("result").GetString());
+        roster.Machines = [new(Device, true, [], Truncated: true, Verified: true, HasRegistryRecord: true)];
+        foreach (var wait in new[] { "", ",\"waitMs\":0", ",\"waitMs\":5000" })
+        {
+            var held = await Find(Node, wait);
+            Assert.Equal("stale", held.GetProperty("result").GetString());
+            Assert.Equal("account-a", held.GetProperty("fleetScope").GetString());
+            Assert.Equal(Node, held.GetProperty("session").GetProperty("node").GetString());
+            Assert.Equal(Device, held.GetProperty("session").GetProperty("machine").GetString());
+            Assert.False(held.GetProperty("session").GetProperty("online").GetBoolean());
+        }
+        Assert.Equal("incomplete", (await Find("agent_bridge_fedcba0987654321")).GetProperty("result").GetString());
+        scope = "account-b";
+        Assert.Equal("incomplete", (await Find(Node)).GetProperty("result").GetString());
     }
 }
