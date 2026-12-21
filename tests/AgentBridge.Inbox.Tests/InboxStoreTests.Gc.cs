@@ -225,6 +225,28 @@ public sealed partial class InboxStoreTests
         Assert.Equal(after + InboxStore.MetaPerOp, s.Usage().Metadata); // repricing settles once
     }
 
+    // #9051 Gx7B1: a settled steer stays provider-admitted but is final, so the sweep reprices an old one still at MetaPerOp; a steer still
+    // dispatching keeps the worst case.
+    [Fact]
+    public void The_sweep_reprices_an_old_settled_steer_and_leaves_a_dispatching_one_alone()
+    {
+        using var s = Open();
+        var (settled, live) = (E(1, session: "s1"), E(2, session: "s2"));
+        Assert.All(new[] { settled, live }, e => Assert.Equal("ok", R(s, e)));
+        foreach (var e in new[] { settled, live }) { Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.ProviderAdmitted))); }
+        Assert.Null(s.Transition(settled.Fields.OperationId, 2, new Receipt(S.ProviderAdmitted, false, AgentBridge.Inbox.Host.InboxHost.SteerSettled)));
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        using (var raw = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={file};Pooling=False"))
+        {
+            raw.Open();
+            using var c = raw.CreateCommand();
+            c.CommandText = $"UPDATE operations SET meta_bytes = {InboxStore.MetaPerOp}";
+            c.ExecuteNonQuery();
+        }
+        Assert.Equal(0, s.Collect());
+        Assert.InRange(s.Usage().Metadata - InboxStore.MetaPerOp, 1, InboxStore.MetaPerOp / 4);
+    }
+
     // #8568 item 4: the person's clear-ended deletes an ended session's operations (live ones too, past one GC batch) and its ownership row, and
     // leaves a live session and every stream's dedup alone.
     [Fact]

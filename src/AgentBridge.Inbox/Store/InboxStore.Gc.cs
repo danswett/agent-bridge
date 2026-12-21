@@ -44,7 +44,7 @@ public sealed partial class InboxStore
         {
             if (disposed || !MaintenanceFree()) { return 0; }
             using var t = Begin();
-            var repriced = Exec($"{RealMeta} WHERE id IN (SELECT o.id FROM operations o JOIN receipts r ON r.op = o.id WHERE r.state NOT IN ({Live})" +
+            var repriced = Exec($"{RealMeta} WHERE id IN (SELECT o.id FROM operations o JOIN receipts r ON r.op = o.id WHERE NOT {LiveRow()}" +
                 " AND o.meta_bytes >= $0 LIMIT $1)", MetaPerOp, MigrationBatch);
             Commit();
             return repriced;
