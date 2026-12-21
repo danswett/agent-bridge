@@ -42,6 +42,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     readonly ConcurrentDictionary<Guid, byte> holding = new();
     // Launches given up (one byte each, for the host's life): a late keeper.session is refused (GivenUp), never committed after the give-up.
     readonly ConcurrentDictionary<Guid, byte> abandoned = new();
+    // #8458's threads: launches suspended for a stuck turn whose keeper may still be running; no other resume takes them until it has exited.
+    readonly ConcurrentDictionary<Guid, byte> recovering = new();
     (InboxStore Store, HeadlessLaunch Launch, KeeperRegistration Registration)? composed;
 
     sealed record Pending(HeadlessStart Start, TaskCompletionSource<string> Session)
@@ -454,7 +456,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         var found = new List<HeadlessSuspended>();
         foreach (var (key, session) in current.SuspendedLaunches())
         {
-            if (holding.ContainsKey(key)) { continue; }
+            if (holding.ContainsKey(key) || recovering.ContainsKey(key)) { continue; }
             if (ReadSpawn(key, session) is { } kept) { found.Add(kept); } else { GiveUpResume(key, session, "its spawn settings were not kept"); }
         }
         return found;
@@ -608,7 +610,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             failed?.Invoke("its spawn settings were not kept");
             return null;
         }
-        if (!current.Suspend(request, keeper)) { return null; }
+        if (!current.Suspend(request, keeper, out var suspended)) { return null; }
+        recovering[request] = 0;
+        using var fence = new Fence(() => recovering.TryRemove(request, out _));
         var idleAtEnd = idle is not null;
         bool asked;
         using (var bound = CancellationTokenSource.CreateLinkedTokenSource(ct))
@@ -622,7 +626,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         if (!asked)
         {
             const string Unreached = "its keeper could not be reached to end it";
-            var undone = current.Unsuspend(request, keeper, was);
+            var undone = current.Unsuspend(request, keeper, was, suspended);
             log($"launch {tag}: {(undone ? "registered to its keeper again" : "its suspension had already changed")}; its stuck turn {turn} is tried again later");
             Notice(session, Unreached);
             failed?.Invoke(Unreached);
@@ -655,6 +659,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         GiveUpResume(request, session, "its spawn settings were not kept");
         return null;
     }
+
+    sealed class Fence(Action release) : IDisposable { public void Dispose() => release(); }
 
     Dictionary<Guid, string> Connected(InboxStore current) => Channels.Connected()
         .Select(r => current.Launch(r) is { Registered: true, Keeper: { } k, Session: not null } ? (r, k) : default)

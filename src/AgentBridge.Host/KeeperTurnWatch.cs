@@ -95,6 +95,7 @@ public sealed class KeeperTurnWatch
     // Each recovery runs on its own: one waiting out a keeper slow to exit never holds up another session's.
     public Task SweepAsync(CancellationToken ct)
     {
+        if (ReadOnly?.Invoke() is not null) { return Task.CompletedTask; }
         var now = clock();
         foreach (var s in sessions())
         {

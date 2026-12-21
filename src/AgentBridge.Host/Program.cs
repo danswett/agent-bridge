@@ -1507,7 +1507,7 @@ async Task<int> ServeAsync(HostHandover handover)
                     : cause is not null ? HeadlessStart.RetryPrefix + cause
                     : "its keeper no longer reports that turn, its runtime is no longer seen stuck, or it could not be suspended";
             },
-            log: Log);
+            log: Log) { ReadOnly = ServeReadOnly };
         async Task<string?> Resumed(string session, Task<string?> resume)
         {
             stuckRecoveries.Suspended(session, DateTimeOffset.UtcNow);

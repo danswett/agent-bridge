@@ -109,10 +109,10 @@ public sealed class LaunchOnceTests : IDisposable
         var nonce = Assert.Single(spawner.Spawned).Nonce;
         Assert.Null(await Keeper(nonce).RegisterAsync());
         Assert.Null(store!.NameSession(request, "keeper-1", Guid.NewGuid().ToString("D")));
-        Assert.True(store.Suspend(request, "keeper-1"));
+        Assert.True(store.Suspend(request, "keeper-1", out var suspended));
         var resumed = Guid.NewGuid();
         Assert.True(store.Resume(request, resumed));
-        Assert.False(store.Unsuspend(request, "keeper-1", nonce));
+        Assert.False(store.Unsuspend(request, "keeper-1", nonce, suspended));
         Assert.Equal((true, resumed), (store.Launch(request)!.Suspended, store.Launch(request)!.Nonce));
     }
 
