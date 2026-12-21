@@ -141,6 +141,8 @@ public sealed class RoleSeatClientTests
         public readonly Dictionary<string, int> Epochs = [];
         public readonly Dictionary<string, (string Session, string Activation)> Holders = [];
         public Task? HoldRenew;
+        // Held once: the next seat-read waits for it (keeping its caller's role gate taken).
+        public Task? HoldRead;
         public bool RenewUnanswered;
         public int RenewsDone;
 
@@ -157,6 +159,7 @@ public sealed class RoleSeatClientTests
                 if (RenewUnanswered) { return null; }
             }
             if (t == "seat-end") { EndEpochs.Add(m.GetProperty("epoch").GetInt32()); }
+            if (t == "seat-read" && HoldRead is { } readHold) { HoldRead = null; await readHold; }
             if (t == "seat-end" && EndReply is { } raw) { return JsonDocument.Parse(raw).RootElement; }
             if (t == "seat-claim" && ClaimError is { } refused) { return JsonSerializer.SerializeToElement(new { error = refused }); }
             var role = m.TryGetProperty("roleId", out var r) ? r.GetString()! : "";
@@ -282,6 +285,31 @@ public sealed class RoleSeatClientTests
         var claims = Claims();
         release.SetResult();
         await renewing;
+        Assert.Equal(claims, Claims());
+    }
+
+    // Copilot review (#7238): an end already waiting for the role gate is seen by a take-back queued ahead of it.
+    [Fact]
+    public async Task An_end_waiting_for_the_gate_stops_a_take_back_queued_before_it()
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var relay = new FakeRelay();
+        var lost = new TaskCompletionSource();
+        using var client = new RoleSeatClient(time, m => { if (m.Contains("binding lost", StringComparison.Ordinal)) { lost.TrySetResult(); } }, relay.Send);
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        int Claims() => relay.Sent.Count(t => t == "seat-open"); // every take-back opens the seat first
+        var claims = Claims();
+        var release = new TaskCompletionSource();
+        relay.HoldRead = release.Task;
+        var holding = client.EndAsync(Role, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"); // takes the gate and waits in its read
+        relay.Renewals.Enqueue("stale");
+        var renewing = client.RenewAllAsync();
+        await lost.Task; // the lost binding's take-back now waits for the gate
+        var ending = client.EndAsync(Role, Session); // queues behind it
+        release.SetResult();
+        Assert.Equal("stale", await holding);
+        await renewing;
+        Assert.Null(await ending);
         Assert.Equal(claims, Claims());
     }
 

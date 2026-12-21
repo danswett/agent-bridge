@@ -143,10 +143,12 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
     {
         var roleId = RoleSeatId.For(roleName);
         var gate = Gate(roleId);
+        // Marked before the wait, so a take-back already queued for the gate sees the end was asked for.
+        ended[(roleId, sessionId)] = 0;
         await gate.WaitAsync(ct);
         try
         {
-            ended[(roleId, sessionId)] = 0;
+            ended[(roleId, sessionId)] = 0; // again: a claim queued ahead of this end clears it
             if (held.TryGetValue(roleId, out var b) && b.SessionId == sessionId) { Change(b, current => current with { Ending = true }); }
             var read = await RequestAsync(id => new { t = "seat-read", id, roleId }, ct);
             if (Error(read) is { } unread) { return unread; }
