@@ -313,7 +313,8 @@ public sealed class AgentLiteSender(
     {
         var at = time.GetUtcNow();
         var sent = await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter, files).ConfigureAwait(false);
-        if (sent.Kind != LiteKind.Unconfirmed) { return sent; }
+        // A reply is confirmed only by an ack echoing its marker, which a receipt cannot prove: it keeps no record (fail closed).
+        if (sent.Kind != LiteKind.Unconfirmed || input.ReplyTo is not null) { return sent; }
         var record = new Unsure(caller.Id, request, account, peerId, input.Session, from, EnvelopeBody.HashOf(LiteAttachments.Bind(input.Text, files ?? [])), at + UnsureFor);
         lock (unsure)
         {

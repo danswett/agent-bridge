@@ -31,6 +31,8 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
     AgentLiteSender? sender;
     TimeProvider? clock;
     TimeSpan ackTimeout = TimeSpan.FromSeconds(30);
+    const string ReplyRequest = "8b1f0c2d-3e4a-4b5c-9d6e-7f8091a2b3c4";
+    const string SenderSession = "5d0c6a43-6f1e-4d6b-9a52-3f0b8e1c2a11";
     Action? onSign;
     Func<CancellationToken, Task<LiteAck>>? probeReply;
     bool probesLost;
@@ -40,7 +42,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         var started = DateTimeOffset.UtcNow;
         credentials = new AgentCredentials(root, Wire.DeviceId(StaticKey));
         audit = new AgentAuditLog(root);
-        token = credentials.Mint("sender-session", "fixture-launch", 100, started, AgentProtocol.ScopeReadReply);
+        token = credentials.Mint(SenderSession, "fixture-launch", 100, started, AgentProtocol.ScopeReadReply);
         ancestry = new ProcessAncestry([new PeerProcess(100, started, "fixture-agent.exe")], true);
     }
 
@@ -183,7 +185,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         ReceiveThen("channel-loss", probesLost: true);
         var result = await RunAsync();
         var sent = link.Sends;
-        onSign = () => { if (modeOff) { mode.On = false; } else { credentials.Revoke("sender-session", "test"); } };
+        onSign = () => { if (modeOff) { mode.On = false; } else { credentials.Revoke(SenderSession, "test"); } };
 
         var reply = await sender!.ReceiptAsync(credentials.Check(token, ancestry).Accepted!, result.Reply.Request, default);
 
@@ -221,6 +223,20 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         var sent = link.Sends;
 
         fake.Advance(start + TimeSpan.FromSeconds(120) - fake.GetUtcNow());
+
+        var refused = await Assert.ThrowsAsync<ArgumentException>(() => ReceiptAsync(result.Reply.Request));
+        Assert.StartsWith("refused: unknownRequest", refused.Message);
+        Assert.Equal(sent, link.Sends);
+    }
+    // A reply's send is confirmed only by an acknowledgement echoing its reply marker; a receipt proves only the text, so it keeps no record.
+    [Fact]
+    public async Task An_unconfirmed_reply_keeps_no_record_for_a_lookup()
+    {
+        ReceiveThen("channel-loss", probesLost: true);
+        var result = await RunAsync(replyTo: Guid.NewGuid().ToString("D"));
+        Assert.Equal("unconfirmed", result.Reply.Outcome);
+        var sent = link.Sends;
+        probesLost = false;
 
         var refused = await Assert.ThrowsAsync<ArgumentException>(() => ReceiptAsync(result.Reply.Request));
         Assert.StartsWith("refused: unknownRequest", refused.Message);
@@ -268,7 +284,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         };
     }
 
-    async Task<(int Exit, LiteSendReply Reply, string Error)> RunAsync(bool losePipeReply = false)
+    async Task<(int Exit, LiteSendReply Reply, string Error)> RunAsync(bool losePipeReply = false, string? replyTo = null)
     {
         var point = key.ExportParameters(false).Q;
         sender = new AgentLiteSender(mode, link, credentials.IsLive,
@@ -277,7 +293,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         using var output = new StringWriter();
         using var error = new StringWriter();
         var exit = await SendCommands.RunAsync(
-            ["send", "--machine", Target, "--session", Session, "--text", Text], root, output, error, token, async (op, data) =>
+            ["send", "--machine", Target, "--session", Session, "--text", Text, .. replyTo is null ? Array.Empty<string>() : ["--reply-to", replyTo, "--request-id", ReplyRequest]], root, output, error, token, async (op, data) =>
             {
                 calls.Add(op);
                 switch (op)
