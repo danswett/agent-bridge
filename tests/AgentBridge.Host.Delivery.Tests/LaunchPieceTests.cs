@@ -574,6 +574,22 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.True(SessionConsoleImage.Intact(image));
     }
 
+    [Fact]
+    public void A_directory_in_place_of_a_cached_file_is_copied_again()
+    {
+        var runtime = new CachedConsoleRuntime(root);
+        var image = runtime.Image.Get();
+        using (SessionConsoleImage.Prepare(image)) { }
+        var dll = Path.Combine(image.Folder, "obsolete.dll");
+        File.Delete(dll);
+        Directory.CreateDirectory(dll);
+
+        Assert.False(SessionConsoleImage.Intact(image));
+        using (SessionConsoleImage.Prepare(image)) { }
+        Assert.Equal("obsolete.dll", File.ReadAllText(dll));
+        Assert.True(SessionConsoleImage.Intact(image));
+    }
+
     [WindowsFact]
     public void A_verified_copy_is_held_against_writes_until_the_package_changes()
     {
