@@ -389,6 +389,8 @@ public sealed partial class SettingsViewModel : Observable
                 var saved = await host.CallAsync<SettingsResult>(HostOps.Settings, new SettingsRequest(AgentMessagingScope: scope, RegisterMcp: registerMcp));
                 if (saved.Settings.AgentMessagingScope != scope) { throw new InvalidOperationException("The host did not save the agent messaging scope."); }
                 await host.RefreshStatusAsync();
+                // Saved, with something to say about the MCP entry (#8397): shown where a failure would be, after the switch shows what was saved.
+                if (saved.McpProblem is { } problem) { throw new InvalidOperationException(problem); }
             });
         }
     }
@@ -717,6 +719,9 @@ public sealed partial class SettingsViewModel : Observable
     }
     // Restarts this app from the given legacy app once this one has closed; null when under way, else why not (#8860).
     public Func<string, string?>? MoveApp { get; init; }
+    // What the app moved onto current\ starts with: its profile, and back in the background when it ran there (#8886).
+    public static string[] SlotsOffRestartArguments(string profile, bool background) =>
+        background ? ["--profile", profile, "--background"] : ["--profile", profile];
     // With slots off the hosts run from current\, where an older host admits only current\AgentBridge.exe: an app still
     // in a slot moves onto it, or the person is told how. Not while this profile's own host still runs from its slot
     // (ownStayed, #8945 e): the app stays open, with that host, and says so. Null when nothing is left to say.

@@ -1759,7 +1759,10 @@ one compiled in that shard. Each of the six steps tolerates its own failure (a w
 cut short by its timeout or a cancel is removed, file by file from the tar's own list, before the build; what they cost in
 time and disk still counts against the job. `CiPlan` fails if another `ci.yml` job could download the artifact: a
 `download-artifact` step with no name, or a name or pattern (`*`, `?`, sets; expressions by the strings they quote) that
-could match either system's, or a `gh run download`. It does not see other ways of calling the artifacts API. Main
+could match either system's (a negated or escaped selector counts as a match), or a `gh run download`, a run naming an artifact's zip
+or `archive_download_url`, a reusable workflow, or a local action outside the two it has checked for artifact access. The
+product job's token reads only contents and actions, and a taker runs `dotnet restore` in place of the build, so packages
+a maker's build put in its own NuGet folder, which the tar does not carry, are there for `--no-build` tests and `publish`. Main
 pushes, dispatches, the daily ring, self-hosted and Arm64 legs never look for one.
 
 #### Cache-key preparation; T2 wiring pending
@@ -2215,9 +2218,10 @@ any version, then ` CLEAN FULL exact head`, and no `NOT CLEAN` or Opus in any ca
 A sensitive change over 400 still arms, with a warning. The
 native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing itself.
 
-`.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On a pull request's event
-(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request;
-after each Merge rule run, every 30 minutes and on a dispatch without a number it sweeps the open
+`.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On an armed pull request's event
+(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request; an unarmed
+one's event starts no job (CI congestion, Dec 18), since each such event starts a Merge rule run whose completion
+sweeps. After each Merge rule run that passed or failed (a skipped or cancelled one posted no verdict), every 30 minutes and on a dispatch without a number it sweeps the open
 same-repository pull requests into main (every page) that are armed or ready with merge-rule green. Per pull
 request it reads one GraphQL snapshot (`quality/auto-arm-snapshot.graphql`, plus REST's
 `previous_filename` for a rename or copy), runs main's arm-check on it, and acts only on `arm: yes`
@@ -2251,7 +2255,8 @@ commits went green. Unset or anything else keeps the
 arming above, which is the kill switch. Only with `MERGE_STEP` on do merge-rule's scoped writers take head locks (with
 `MERGE_RULE_HEAD_LOCK` not off and `FLEET_MERGERULE` not off). While it is on, an armer outside this workflow (the Chief
 watcher) has its arms removed on the next run; turn off the repository's "Allow auto-merge" so none is made.
-It checks out and builds main only, never the pull request, refuses a fork's event before
+It checks out and builds main only, never the pull request (it restores the evaluator merge-rule.yml caches per main
+commit, under the same key, and publishes main only on a miss), refuses a fork's event before
 anything runs, and mints the automation App's (6005029) token after the build with contents and pull
 requests write and nothing else. merge-rule leaves out its runs by file, not name
 (`ignore_workflow_paths`), and only under pull_request_target, workflow_run or schedule, which run
