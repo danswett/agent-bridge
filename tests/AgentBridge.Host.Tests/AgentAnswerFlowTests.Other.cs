@@ -76,9 +76,11 @@ public sealed partial class AgentAnswerFlowTests
             else { Fixture.Append(claude, Recorded("MariaDB", "Auth, Audit")); }
         };
 
-        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written));
+        var typed = 0;
+        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written), watch: new DeliveryWatch(_ => typed++));
 
         Assert.Equal(new AnswerResult(AnswerOutcome.Delivered), result);
+        Assert.Equal(1, typed);
         Assert.Equal(3, injector.Plans.Count);
         Assert.Equal([KeyPlan.Down + KeyPlan.Down + KeyPlan.Down, "MariaDB", ""], injector.Plans[0].Plan.Sends.Select(s => s.Text));
         Assert.Equal([" ", KeyPlan.Down, KeyPlan.Down, KeyPlan.Down, "Audit", "", ""], injector.Plans[1].Plan.Sends.Select(s => s.Text));
@@ -92,12 +94,15 @@ public sealed partial class AgentAnswerFlowTests
     {
         injector.Screen = DatabaseStep();
         injector.OnInject = _ => injector.Screen = injector.Plans.Count == 1 ? FeaturesStep() : ReviewStep("Auth");
+        var typed = 0;
 
-        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written));
+        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written), watch: new DeliveryWatch(_ => typed++));
 
         Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
         Assert.Contains("finish it at the machine", result.Reason);
         Assert.Equal(2, injector.Plans.Count);
+        // Its questions were typed but the form was never submitted, so no client hears that every key has gone (#9125 review).
+        Assert.Equal(0, typed);
     }
 
     [Fact]

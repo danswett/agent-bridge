@@ -208,6 +208,10 @@ public static partial class ClaudeOther
             if (problem is not null) { return (null, problem); }
             if (field.Header is not { Length: > 0 }) { return (null, $"\"{field.Name}\": Claude's question has no header to read its answer back by; answer at the machine"); }
             var recorded = Recorded(field, ticked, words, new KeyPlan([]));
+            // The review shows a list left empty as "Header:  Not answered" (2.1.351 on #42), so an answer reading the same could
+            // not be told from one cleared at the machine before the review Enter (#9125 review).
+            if (field.Multi && recorded.Fields.Any(f => InjectableText.Flatten(f.Item2) == NotAnswered))
+            { return (null, $"\"{field.Name}\": Claude shows a list left empty as \"{NotAnswered}\", so that answer cannot be read back; answer at the machine"); }
             fields.AddRange(recorded.Fields);
             if (recorded.Ambiguous is { } a) { ambiguous.UnionWith(a); }
         }
@@ -217,6 +221,8 @@ public static partial class ClaudeOther
     // A form's step from its screen: a question's keys (Read, with Next under a list's free-text row), or for the step after
     // the last one Enter on the review screen, only while it shows each question's answer as Claude will record it and
     // "Submit answers" selected (walk B, B4b): the review's Enter is the form's own submit, so it is held like the rest.
+    const string NotAnswered = "Not answered";
+
     public static (KeyPlan? Keys, string? Problem) Step(ClaudeForm form, AnswerRequest answer, int step, IReadOnlyList<string> rows)
     {
         var (plan, refused) = Form(form, answer);

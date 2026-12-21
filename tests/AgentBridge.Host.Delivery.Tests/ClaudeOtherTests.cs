@@ -415,5 +415,7 @@ public class ClaudeOtherTests
         Assert.Contains("unanswered", ClaudeOther.Form(Pizza, Own("medium-ish", Size.Name)).Problem);
         Assert.Contains("not one of the choices", ClaudeOther.Form(Pizza, Ordered("Huge", new object[] { new { other = "basil" } })).Problem);
         Assert.Contains("comma", ClaudeOther.Form(Pizza, Ordered("Large", new object[] { new { other = "basil, oil" } })).Problem);
+        // A list's answer reading as the review's placeholder for an empty list could not be told from one cleared (#9125 review).
+        Assert.Contains("Not answered", ClaudeOther.Form(Pizza, Ordered("Large", new object[] { new { other = "Not answered" } })).Problem);
     }
 }

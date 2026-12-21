@@ -830,7 +830,9 @@ order, committed with its own Enter:
   at least one tick or words (one submitted empty records nothing for it). Each question's
   words are refused before any key just as one asked by itself: more than 64 characters,
   or a character not proved one display cell wide (above), and in a list of several
-  options a comma or words reading as one of the options. A later step
+  options a comma or words reading as one of the options; and a list whose answer reads
+  "Not answered", which the review shows for a list left empty. Only the review's Enter
+  reports the answer typed. A later step
   whose screen does not hold types nothing more: the answer is unconfirmed, with the rest
   left for the person at the machine, and the unbound review Enter (next) is never sent.
 * **The review screen.** Claude can end on a screen that needs one more Enter. If nothing

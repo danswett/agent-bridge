@@ -1942,7 +1942,8 @@ public sealed class AnswerService : ISessionAnswerer
             var (keys, problem) = ClaudeOther.Step(form, request, step, rows);
             if (keys is null) { return step == 0 ? new(InjectionStatus.NothingTyped, problem!) : Unfinished(problem!); }
             log($"form step {step + 1} of {form.Fields.Count + 1}: {keys.Describe()}");
-            typed = AfterPart(await TypeAsync(pid, keys, timeline), step > 0);
+            // Only the review's Enter, the form's own submit, is every key gone (#9125 review): an earlier step is not typed yet.
+            typed = AfterPart(await TypeAsync(pid, keys, timeline, final: step == form.Fields.Count), step > 0);
             if (typed.Status != InjectionStatus.Typed) { return typed; }
         }
         return typed;
