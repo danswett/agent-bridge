@@ -214,3 +214,19 @@ test('turned off during its first manifest read, a start publishes nothing and k
   assert.deepEqual(puts, []);
   assert.deepEqual([...kv.keys()], []);
 });
+// #8195 review: the relay's account for this local one outlives a reload, so offline it is still forgotten.
+test('after a reload while disconnected, turning it off or signing out forgets the relay account\'s key and floors', async () => {
+  const storage = new MemoryStorage();
+  const d = device(server(), { storage });
+  await d.roaming.connected(where);
+  d.roaming.disconnected();
+  const off = device(server(), { storage });
+  await off.roaming.setEnabled(false);
+  assert.deepEqual(off.stops.map((s) => s.account), ['12345']);
+  const out = device(server(), { storage, on: false });
+  await out.roaming.signedOut();
+  assert.deepEqual(out.stops.map((s) => s.account), ['12345']);
+  const after = device(server(), { storage, on: false });
+  await after.roaming.signedOut();
+  assert.deepEqual(after.stops, [], 'signed out, the association goes too');
+});
