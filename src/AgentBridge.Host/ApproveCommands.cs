@@ -83,7 +83,8 @@ public static class ApproveCommands
         session.Id == id && session.Agent == AgentKind.Copilot && session.Status == SessionStatus.Waiting
         && session.Question is { Kind: QuestionKind.Approval, Agent: null, Truncated: not true, AnswerAtMachine: not true, Escaped: null } question
         && question.Id == questionId && !string.IsNullOrWhiteSpace(question.Message) && !ShownText.Misleads(question.Message)
-        && (question.Input is null || !ShownText.Misleads(question.Input))
+        // Input over Limits.QuestionInput in UTF-8 counts as truncated (v1-sessions Question.input): never printed or approved.
+        && (question.Input is null || (System.Text.Encoding.UTF8.GetByteCount(question.Input) <= Limits.QuestionInput && !ShownText.Misleads(question.Input)))
         && question.Fields is [{ Name: "decision", Type: FieldType.Choice, Required: true, AllowOther: not true,
             Title: null, Description: null, Default: null, Constraints: null,
             Options: [{ Value: "approve", Label: "Approve once" }, { Value: "deny", Label: "Deny" }] }];

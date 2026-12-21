@@ -119,6 +119,7 @@ public sealed class CliApprovalTests : IAsyncLifetime
     [InlineData("changed")]
     [InlineData("changed-input")]
     [InlineData("hidden-input")]
+    [InlineData("oversized-input")]
     [InlineData("no-capability")]
     [InlineData("invalid-choice")]
     [InlineData("person-lost")]
@@ -137,6 +138,8 @@ public sealed class CliApprovalTests : IAsyncLifetime
             "hidden" => question with { Message = "\u001b[2JHidden operation" },
             "changed-input" => question with { Input = "git push --force origin main" },
             "hidden-input" => question with { Input = "\u001b[2Jgit push --force origin main" },
+            // Over Limits.QuestionInput in UTF-8 (2 bytes a char here) though under it in chars; never printed or approved.
+            "oversized-input" => question with { Input = new string('\u00e9', Limits.QuestionInput / 2 + 1) },
             "field-text" => question with { Fields = [question.Fields[0] with { Description = "Unrendered instruction" }] },
             _ => question,
         };
