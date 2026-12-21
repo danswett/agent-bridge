@@ -252,11 +252,10 @@ public sealed class KeeperClaudeTests
     // Live, against a real Claude Code (AGENT_BRIDGE_LIVE_CLAUDE: its full path; skipped without it): the keeper's own line, with its
     // --mcp-config, starts the named server instead of a stale one of the same name in the person's config, and every other
     // server there still starts. Without --mcp-config the stale one starts (the red). No model is reached: the API key is a dummy.
-    [Fact]
+    [LiveClaudeFact]
     [Trait("Category", "Process")]
     public void Live_the_named_server_wins_over_a_stale_one_of_the_same_name_and_drops_nothing_else()
     {
-        if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("AGENT_BRIDGE_LIVE_CLAUDE") is not { Length: > 0 } claude) { return; }
         // The markers are relative to the servers' working directory (work), so a space in the temp path cannot split them.
         var dir = Path.Combine(Path.GetTempPath(), "keeper mcp live", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(Path.Combine(dir, "cfg"));
@@ -270,7 +269,7 @@ public sealed class KeeperClaudeTests
             (bool Ours, bool Stale, bool Other) Run(string? mcp)
             {
                 foreach (var f in new[] { "ours", "stale", "other" }) { File.Delete(Path.Combine(dir, f)); }
-                var info = AcpRuntime.Claude(claude, Path.Combine(dir, "work"), Guid.NewGuid().ToString("D"), null, mcp);
+                var info = AcpRuntime.Claude(Environment.GetEnvironmentVariable("AGENT_BRIDGE_LIVE_CLAUDE")!, Path.Combine(dir, "work"), Guid.NewGuid().ToString("D"), null, mcp);
                 (info.RedirectStandardInput, info.RedirectStandardOutput, info.RedirectStandardError) = (true, true, true);
                 info.Environment["CLAUDE_CONFIG_DIR"] = Path.Combine(dir, "cfg");
                 info.Environment["ANTHROPIC_API_KEY"] = "sk-ant-keeper-mcp-live-dummy";
@@ -287,4 +286,6 @@ public sealed class KeeperClaudeTests
         }
         finally { Directory.Delete(dir, true); }
     }
+    sealed class LiveClaudeFactAttribute : FactAttribute { public LiveClaudeFactAttribute() { if (!OperatingSystem.IsWindows()
+        || Environment.GetEnvironmentVariable("AGENT_BRIDGE_LIVE_CLAUDE") is not { Length: > 0 }) { Skip = "needs Windows and AGENT_BRIDGE_LIVE_CLAUDE"; } } }
 }
