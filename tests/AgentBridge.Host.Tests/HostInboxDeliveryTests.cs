@@ -280,6 +280,22 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.StartsWith("refused:", Assert.Throws<InvalidOperationException>(() => inbox.ClearEnded(apply, Live, held: () => held)).Message);
     }
 
+    // #9051 GdnbD: an ended session holding only its ownership row confirms no operations, so "cleared 0 of 0" looked complete when it came
+    // back during the clear and kept its row; the host's completion flag tells the person to run it again.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task Clear_ended_says_run_it_again_when_an_ownership_only_session_was_kept()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        Assert.Null(store.SetOwner("owned", InputOwner.Legacy, InputOwner.Inbox));
+        var calls = 0; // it comes back after the preview's and the apply's own live reads, so inside ClearSessions
+        Task<System.Text.Json.JsonElement> Call(AgentBridge.Local.LocalEndpoint _, object data) => Task.FromResult(
+            System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(data), _ => ++calls > 2)));
+        var output = new StringWriter();
+        Assert.Equal(0, await InboxCommands.ClearEndedAsync(["inbox", "clear-ended"], root, () => false, new StringReader("yes\n"), output, TextWriter.Null, Call));
+        Assert.Contains("run it again", output.ToString(), StringComparison.Ordinal);
+        Assert.Equal(new (string, int)[] { ("owned", 0) }, store.HeldSessions());
+    }
     // #7218 verdict follow-up: an agent's headless launch keeps its authenticated agent origin on the first prompt (never a person's), as an
     // agent's later mail does; a person's launch stays a person's.
     [Theory]

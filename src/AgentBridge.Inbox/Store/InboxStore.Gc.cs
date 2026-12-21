@@ -63,17 +63,20 @@ public sealed partial class InboxStore
     // #8568 item 4 (the person's `inbox clear-ended`): deletes exactly the confirmed operations of each session, in GC's bounded batches, and
     // then its ownership row once it holds none. Each batch first asks ended, under the gate admission takes, so a session that comes back
     // keeps everything not yet deleted, and work admitted after the preview is never in the set. Dedup stays (streams, windows, ahead), as
-    // after GC. Returns how many operations it deleted; fewer than confirmed when maintenance is busy or a session came back (run it again).
-    public int ClearSessions(IReadOnlyCollection<(string Session, IReadOnlyList<Guid> Ops)> confirmed, Func<string, bool> ended)
+    // after GC. Returns how many operations it deleted and whether every confirmed session is gone, its ownership row too (#9051 GdnbD: a
+    // count cannot say so, as an ownership-only session confirms none); not complete when maintenance is busy or a session came back or
+    // holds work admitted after the preview (run it again).
+    public (int Deleted, bool Complete) ClearSessions(IReadOnlyCollection<(string Session, IReadOnlyList<Guid> Ops)> confirmed, Func<string, bool> ended)
     {
         var total = 0;
+        var complete = true;
         foreach (var (session, ops) in confirmed)
         {
             var back = false;
             foreach (var chunk in ops.Chunk(GcBatch))
             {
                 var deleted = DeleteBatch(() => (back = !ended(session)) ? [] : [.. chunk]);
-                if (deleted < 0) { return total; }
+                if (deleted < 0) { return (total, false); }
                 if (back) { break; }
                 total += deleted;
                 Vacuum();
@@ -81,12 +84,13 @@ public sealed partial class InboxStore
             using (new HostGate(host))
             lock (gate)
             {
-                if (disposed || !MaintenanceFree()) { return total; }
+                if (disposed || !MaintenanceFree()) { return (total, false); }
                 if (!back && ended(session) && Scalar<long>("SELECT count(*) FROM operations WHERE session = $0", session) == 0)
                 { Exec("DELETE FROM sessions WHERE session = $0", session); AfterCommit(); }
+                else { complete = false; }
             }
         }
-        return total;
+        return (total, complete);
     }
 
     // One GC transaction over the operations select names; -1 when the store is disposed or maintenance is not free.

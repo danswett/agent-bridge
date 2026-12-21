@@ -239,7 +239,7 @@ public sealed partial class InboxStoreTests
         Assert.Null(s.SetOwner("s3", InputOwner.Legacy, InputOwner.Inbox));
         Assert.Equal(new (string, int)[] { ("s1", ended.Count), ("s2", 1), ("s3", 0) }, s.HeldSessions());
 
-        Assert.Equal(ended.Count, s.ClearSessions([("s1", s.OpsOf("s1")), ("s3", [])], _ => true));
+        Assert.Equal((ended.Count, true), s.ClearSessions([("s1", s.OpsOf("s1")), ("s3", [])], _ => true));
         Assert.Equal(new (string, int)[] { ("s2", 1) }, s.HeldSessions());
         Assert.Equal(InputOwner.Legacy, s.OwnerOf("s1"));
         Assert.Equal(InboxStore.MetaPerOp, s.Usage().Metadata);
@@ -257,7 +257,7 @@ public sealed partial class InboxStoreTests
         Envelope? late = E(held.Count + 1, session: "s1");
         var id = late.Fields.OperationId;
         s.Fault = point => { if (point == "gc-batch" && late is { } e) { late = null; Assert.Equal("ok", R(s, e)); } };
-        Assert.Equal(InboxStore.GcBatch, s.ClearSessions([("s1", s.OpsOf("s1"))], _ => late is not null));
+        Assert.Equal((InboxStore.GcBatch, false), s.ClearSessions([("s1", s.OpsOf("s1"))], _ => late is not null));
         Assert.Equal(S.Queued, s.Outcome(id)!.Value.Receipt.State);
         Assert.Equal(new (string, int)[] { ("s1", 3) }, s.HeldSessions());
     }

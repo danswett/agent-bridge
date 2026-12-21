@@ -152,10 +152,10 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
         if (!data.TryGetProperty("apply", out a) || !a.GetBoolean()) { return new { sessions = list, ops, expect = digest }; }
         if (!data.TryGetProperty("expect", out e) || e.GetString() != digest)
         { throw new InvalidOperationException("refused: the ended sessions' mail changed since the preview; preview again"); }
-        var cleared = store.ClearSessions(ended, s => !kept(s));
-        log?.Invoke($"inbox: the person cleared {cleared} of {ops} operations of {ended.Count} ended sessions");
+        var (cleared, complete) = store.ClearSessions(ended, s => !kept(s));
+        log?.Invoke($"inbox: the person cleared {cleared} of {ops} operations of {ended.Count} ended sessions{(complete ? "" : "; not all of it")}");
         Restuck(store);
-        return new { sessions = list, ops, cleared };
+        return new { sessions = list, ops, cleared, complete };
     }
 
     void Restuck(InboxStore? store)

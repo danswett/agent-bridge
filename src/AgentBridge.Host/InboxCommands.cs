@@ -80,7 +80,9 @@ internal static class InboxCommands
             if (input.ReadLine()?.Trim() != "yes") { output.WriteLine("Nothing cleared."); return 0; }
             var done = await call(endpoint, new { apply = true, expect = preview.GetProperty("expect").GetString() });
             var cleared = done.GetProperty("cleared").GetInt32();
-            output.WriteLine(cleared == ops ? $"Cleared {cleared} operation(s)." : $"Cleared {cleared} of {ops} operation(s); the store was busy, run it again.");
+            // #9051 GdnbD: the host says whether every ended session is gone; the counts cannot (an ownership-only session has none).
+            output.WriteLine(done.GetProperty("complete").GetBoolean() ? $"Cleared {cleared} operation(s)."
+                : $"Cleared {cleared} of {ops} operation(s); not every ended session was cleared (the store was busy or one came back), run it again.");
             return 0;
         }
         catch (LocalRefusedException e) { error.WriteLine($"refused: {e.Message}"); return 4; }
