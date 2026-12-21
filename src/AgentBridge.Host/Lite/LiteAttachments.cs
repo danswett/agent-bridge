@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -7,9 +8,8 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Lite;
 
-// One file an agent sent with a message (Chief m59, slice S1): already in the receiving host's attachment store under the sender's
-// principal, by Id. The signed data binds Name, Size and Sha256 (base64url, as AttachmentStart), never the Id, so a retry that puts the
-// same files again under new ids is the same message.
+// One file an agent sent with a message (Chief m59): already in the receiving host's attachment store under the sender's principal, by
+// Id. The signed data binds Name, Size and Sha256 (base64url, as AttachmentStart), never the Id.
 public sealed record LiteFile(string Id, string Name, long Size, string Sha256);
 
 // Where a send to another machine seals its files (slice S2): the relay's blob store, for one host (docs/protocol/blobs.md). RelayBlobs.
@@ -22,15 +22,14 @@ public interface ILiteBlobs
     Task ForgetAsync(BlobRef blob);
 }
 
-// Agent-to-agent attachments, slice S1: files an agent sends with a message to a headless session on this same machine. The host reads
-// each file the caller names, checks it as an owner upload from this machine's own app is checked (AttachmentLimits: at most PerReply files
-// of DirectBytes each), and puts it in its attachment store under the sender's principal: the peer the inbox claims it as (#7518's custody).
-// Slice S2, the target side: another host of this account asks this one (Op, Receiver) to fetch its agent's files from the relay's blob
-// store under the same principal. Sending files to another machine, and to a typed session, is refused for now (Unsupported).
+// Agent-to-agent attachments: files an agent sends with a message to a headless session. The host reads each file the caller names and
+// checks it as an owner upload from this machine's own app is checked (AttachmentLimits: at most PerReply files of DirectBytes each).
+// To a session here (S1) it puts each in its attachment store under the sender's principal: the peer the inbox claims it as (#7518's
+// custody). To another machine (S2) it seals each into the relay's blob store for that host, then asks that host (Op, on their end-to-end
+// channel) to fetch them into its own store under the same principal, as it fetches an owner's large upload. A typed session refuses them.
 public static class LiteAttachments
 {
-    public const string Unsupported = "unsupported:attachments";
-    public const string Remote = "attachments go only to a session on this machine for now; nothing was sent";
+    public const string Unsupported = "unsupported:attachments", Failed = "attachmentFailed";
     // Host to host: fetch these blobs into your attachment store for this sender, and say how far each has got.
     public const string Op = "agent.lite.attach";
     const string Field = "attachments";
@@ -100,6 +99,32 @@ public static class LiteAttachments
 
     static string? Text(JsonElement o, string name) => o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
+    // Opens each named file, checks it may be sent (a full path, a good name, 1 byte to `max`) and hashes it, naming it as `put` does.
+    // Throws ArgumentException when the caller's file is not one it may send.
+    static async Task ForEachAsync(string peer, IReadOnlyList<string> paths, long max, CancellationToken ct, string? request, byte[]? key,
+        Func<LiteFile, FileStream, Task> put)
+    {
+        if (paths.Count > AttachmentLimits.PerReply) { throw new ArgumentException($"at most {AttachmentLimits.PerReply} attachments go with one message"); }
+        for (var i = 0; i < paths.Count; i++)
+        {
+            var path = paths[i];
+            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) { throw new ArgumentException("an attachment must be a full path to a file"); }
+            var name = Path.GetFileName(path);
+            if (!GoodName(name)) { throw new ArgumentException($"the attachment's name must be at most {AttachmentLimits.Name} bytes, with no control characters"); }
+            FileStream file;
+            try { file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw new ArgumentException($"cannot read the attachment {name} ({e.GetType().Name})"); }
+            await using (file)
+            {
+                if (file.Length <= 0 || file.Length > max) { throw new ArgumentException($"{name} must be a file of 1 byte to {max / (1024 * 1024)} MiB"); }
+                var size = file.Length;
+                var sha = Attachments.Base64Url(await SHA256.HashDataAsync(file, ct));
+                var id = key is null || request is null ? Guid.NewGuid().ToString("D") : Id(key, peer, request, i, name, size, sha);
+                await put(new(id, name, size, sha), file);
+            }
+        }
+    }
+
     // Puts each named file in the store under `peer`, or throws ArgumentException (the caller's file is not one it may send) or
     // InvalidOperationException (the store cannot take it), having discarded any it put. A file that changes while it is read is refused
     // by the store's sha256 check.
@@ -108,40 +133,26 @@ public static class LiteAttachments
     public static async Task<IReadOnlyList<LiteFile>> PutAsync(AttachmentStore store, string peer, IReadOnlyList<string> paths, CancellationToken ct,
         string? request = null, byte[]? key = null)
     {
-        if (paths.Count > AttachmentLimits.PerReply) { throw new ArgumentException($"at most {AttachmentLimits.PerReply} attachments go with one message"); }
         var put = new List<LiteFile>();
         try
         {
-            foreach (var path in paths)
+            await ForEachAsync(peer, paths, AttachmentLimits.DirectBytes, ct, request, key, async (f, file) =>
             {
-                if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path)) { throw new ArgumentException("an attachment must be a full path to a file"); }
-                var name = Path.GetFileName(path);
-                if (!GoodName(name)) { throw new ArgumentException($"the attachment's name must be at most {AttachmentLimits.Name} bytes, with no control characters"); }
-                FileStream file;
-                try { file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, FileOptions.Asynchronous | FileOptions.SequentialScan); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw new ArgumentException($"cannot read the attachment {name} ({e.GetType().Name})"); }
-                await using (file)
+                var state = store.Start(peer, new AttachmentStart { Attachment = f.Id, Name = f.Name, Type = AttachmentFiles.MimeType(f.Name), Size = f.Size, Sha256 = f.Sha256 }, direct: true);
+                put.Add(f);
+                if (state.Complete) { return; }
+                // From the start: the store skips chunks it already has from an earlier attempt.
+                file.Position = 0;
+                var buffer = new byte[AttachmentLimits.Chunk];
+                long offset = 0;
+                while (offset < f.Size)
                 {
-                    if (file.Length is <= 0 or > AttachmentLimits.DirectBytes) { throw new ArgumentException($"{name} must be a file of 1 byte to {AttachmentLimits.DirectBytes / (1024 * 1024)} MiB"); }
-                    var size = file.Length;
-                    var sha = Attachments.Base64Url(await SHA256.HashDataAsync(file, ct));
-                    var id = key is null || request is null ? Guid.NewGuid().ToString("D") : Id(key, peer, request, put.Count, name, size, sha);
-                    var state = store.Start(peer, new AttachmentStart { Attachment = id, Name = name, Type = AttachmentFiles.MimeType(name), Size = size, Sha256 = sha }, direct: true);
-                    put.Add(new(id, name, size, sha));
-                    if (state.Complete) { continue; }
-                    // From the start: the store skips chunks it already has from an earlier attempt.
-                    file.Position = 0;
-                    var buffer = new byte[AttachmentLimits.Chunk];
-                    long offset = 0;
-                    while (offset < size)
-                    {
-                        var n = await file.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, size - offset)), ct);
-                        if (n == 0) { throw new ArgumentException($"{name} changed while it was read; send it again"); }
-                        store.Chunk(peer, new AttachmentChunk { Attachment = id, Offset = offset, Data = Convert.ToBase64String(buffer, 0, n) });
-                        offset += n;
-                    }
+                    var n = await file.ReadAsync(buffer.AsMemory(0, (int)Math.Min(buffer.Length, f.Size - offset)), ct);
+                    if (n == 0) { throw new ArgumentException($"{f.Name} changed while it was read; send it again"); }
+                    store.Chunk(peer, new AttachmentChunk { Attachment = f.Id, Offset = offset, Data = Convert.ToBase64String(buffer, 0, n) });
+                    offset += n;
                 }
-            }
+            });
             return put;
         }
         catch
@@ -149,6 +160,15 @@ public static class LiteAttachments
             Discard(store, peer, put);
             throw;
         }
+    }
+
+    // S2: hashes and names each file as PutAsync does, for a send to another machine; the caller seals each into the blob store by path.
+    public static async Task<IReadOnlyList<(LiteFile File, string Path)>> HashAsync(string peer, IReadOnlyList<string> paths, long max, CancellationToken ct,
+        string request, byte[] key)
+    {
+        var hashed = new List<(LiteFile, string)>();
+        await ForEachAsync(peer, paths, Math.Min(max, AttachmentLimits.BlobBytes), ct, request, key, (f, file) => { hashed.Add((f, file.Name)); return Task.CompletedTask; });
+        return hashed;
     }
 
     static string Id(byte[] key, string peer, string request, int index, string name, long size, string sha)
