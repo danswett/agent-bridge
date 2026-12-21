@@ -152,13 +152,17 @@ public static class CodexQuestionRollout
 
     public static CodexCallState Since(string path, string callId, long from) => Scan(path, callId, from, requireStart: false);
 
-    static CodexCallState Scan(string path, string callId, long from, bool requireStart)
+    // Read on only in the file the call was found in (JsonlMark): another file at the same path, even with the same bytes,
+    // is not Readable, then or ever again (#8041 review).
+    internal static CodexCallState Since(string path, string callId, long from, JsonlMark mark) => Scan(path, callId, from, requireStart: false, mark);
+
+    static CodexCallState Scan(string path, string callId, long from, bool requireStart, JsonlMark? mark = null)
     {
         var id = Encoding.UTF8.GetBytes($"\"{callId}\"");
         JsonElement? arguments = null;
         Dictionary<string, IReadOnlyList<string>>? answers = null;
         var (started, ended) = (!requireStart, false);
-        if (Jsonl.Lines(path, from, skipFirst: requireStart, Line) is not { } scannedTo) { return new(null, null, false, from, Readable: false); }
+        if (Jsonl.Lines(path, from, skipFirst: requireStart, Line, mark) is not { } scannedTo) { return new(null, null, false, from, Readable: false); }
         return new(arguments, started ? answers : null, started && ended, scannedTo);
 
         void Line(ReadOnlySpan<byte> bytes, long start)

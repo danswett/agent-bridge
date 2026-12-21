@@ -202,6 +202,44 @@ public sealed partial class AgentAnswerFlowTests
         await Until(() => !File.Exists(Words));
     }
 
+    // #8041 review: the rollout read on is the file the call was found in. Replaced before Enter by another file at that
+    // path, even one holding the same bytes, it is not read as the session's: the Enter does not go.
+    [Fact]
+    public async Task A_Codex_option_is_not_entered_once_its_rollout_is_another_file()
+    {
+        await AskSizeAsync();
+        codex.OnSend = i =>
+        {
+            if (i != 1) { return; }
+            var bytes = File.ReadAllBytes(rollout);
+            File.Delete(rollout);
+            File.WriteAllBytes(rollout, bytes);
+        };
+        var entered = false;
+        codex.Entered = _ => entered = true;
+
+        var result = await CodexAnswerer().AnswerAsync(Request(CodexId, "call_size", Large));
+
+        Assert.False(entered);
+        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+    }
+
+    // #8041 review: the call's words are held to those the client was shown, not only its option labels.
+    [Fact]
+    public async Task A_Codex_option_is_refused_with_nothing_typed_when_its_question_reads_differently_than_shown()
+    {
+        await AskSizeAsync();
+        var before = File.ReadAllText(rollout);
+        // "Size" is only the header ("size" is the id); the arguments are an escaped string, so the token is swapped as it stands.
+        File.WriteAllText(rollout, before.Replace("Size", "Wide", StringComparison.Ordinal));
+        Assert.NotEqual(before, File.ReadAllText(rollout));
+
+        var result = await CodexAnswerer().AnswerAsync(Request(CodexId, "call_size", Large));
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Empty(codex.Typed);
+    }
+
     [Fact]
     public async Task What_is_not_one_of_a_Codex_questions_options_or_a_question_for_the_machine_types_nothing()
     {
