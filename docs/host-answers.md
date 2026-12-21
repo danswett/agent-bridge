@@ -132,13 +132,12 @@ the machine.", after "Answer at the machine · *machine*". It changes no deliver
 These are what agent-ha-bridge answers, with two deliberate gaps and one deliberate
 addition. The addition, at the user's request: Copilot's permission prompts, which
 agent-ha-bridge only mirrors as an alert. The gaps: Claude's free
-text for several questions: agent-ha-bridge's only walk to
-"Type something" presses Down two rows past the options, Enter, the words and Enter, and
-its own code marks that path "not re-verified" (its README says `AskUserQuestion` never
-ran against a real question); a walk that misses answers in the person's name. One
-question of one option was walked live (Claude Code 2.1.340, #7947) and takes the words,
-and so does one list of several options (Claude Code 2.1.351, #42); several questions were
-captured but are not planned yet. And a Claude multi-select left
+text in a form with a question that has no header. Its review screen reads each answer
+back by its question's header, so without one the words cannot be held to what was
+typed; agent-ha-bridge's own walk to "Type something" was never verified against a real
+question either. Free text in one question of one option was walked live (Claude Code
+2.1.340, #7947), and in one list of several options and in a form whose questions all
+have a header (Claude Code 2.1.351, #42). And a Claude multi-select left
 empty, which agent-ha-bridge refuses for Claude too; it can be added once walked live.
 
 macOS and Linux do not offer `sessions.answer` yet (tmux delivery comes later); an answer
@@ -795,9 +794,10 @@ order, committed with its own Enter:
   or enclosing mark, a format or control character, private use, any surrogate. Precomposed
   accented letters pass. (A console in an East Asian code page may draw some of the admitted
   characters two cells wide; there the read-back stops the answer after the words are typed,
-  not before.) The Enter that finishes a review screen (next) is never sent for words of your own:
-  this prompt submits directly, so that Enter, bound to no screen, would have nothing of the
-  answer to finish; words not recorded in time are unconfirmed.
+  not before.) For one question asked by itself, the Enter that finishes a review screen
+  (next) is never sent for words of your own: this prompt submits directly, so that Enter,
+  bound to no screen, would have nothing of the answer to finish; words not recorded in
+  time are unconfirmed.
 * **Words of your own in a list of several options** (#42; one question only). As captured
   from Claude Code 2.1.351: each option is "n. [ ] label", then "Type something else" in a
   box of its own, then an unnumbered "Submit", and the footer reads "space to toggle". The
@@ -824,13 +824,17 @@ order, committed with its own Enter:
   selected; and last a single Enter on the review, held to every answer reading back as
   Claude will record it and to "Submit answers" selected. Every question needs a header to
   be read back by, so a form with one that has none offers no `allowOther`; a list needs
-  at least one tick or words (one submitted empty records nothing for it). A later step
+  at least one tick or words (one submitted empty records nothing for it). Each question's
+  words are refused before any key just as one asked by itself: more than 64 characters,
+  or a character not proved one display cell wide (above), and in a list of several
+  options a comma or words reading as one of the options. A later step
   whose screen does not hold types nothing more: the answer is unconfirmed, with the rest
   left for the person at the machine, and the unbound review Enter (next) is never sent.
 * **The review screen.** Claude can end on a screen that needs one more Enter. If nothing
   is recorded for the call 1.5 s after the keys, and the transcript still shows it
   unanswered, the host presses Enter once, with the same last checks as the answer. Never
-  twice.
+  twice. A form answered with words of your own (above) is the exception: its review
+  Enter, held to the screen, is its one Enter, and this one is never sent.
 
 Delivered when the `tool_result` for the call's `tool_use` id records the answer typed:
 every question's answer in `toolUseResult.answers` (a multi-select's labels in list order
