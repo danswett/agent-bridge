@@ -23,7 +23,9 @@ public sealed partial class AutoUpdaterTests
         {
             managerConnect = async ct =>
             {
-                if (host.Sent(HostOps.Status).Count > 0)
+                // Not after the Stop: the post-Stop IsRunningAsync probe (HostManager) must find no host at once, and the main
+                // link, which may already have seen the stop, would never come back for it.
+                if (host.Sent(HostOps.Status).Count > 0 && host.Sent(HostOps.Stop).Count == 0)
                 {
                     await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.ConnectionNumber > before, "the main link back first");
                 }
