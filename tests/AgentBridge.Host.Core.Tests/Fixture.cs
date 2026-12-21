@@ -291,6 +291,18 @@ internal sealed class FakeProcesses : IProcessInspector
         lock (_gate) { return _live.TryGetValue(agent, out var list) ? [.. list] : []; }
     }
 
+    // How often one process was looked up by pid rather than every one listed.
+    public int Lookups { get; private set; }
+
+    public bool IsRunning(AgentKind agent, int pid, DateTimeOffset startedAt)
+    {
+        lock (_gate)
+        {
+            Lookups++;
+            return _live.TryGetValue(agent, out var list) && list.Any(p => p.Id == pid && p.StartedAt == startedAt);
+        }
+    }
+
     // Who has each file open, by full path, and how often the OS was asked.
     public Dictionary<string, int[]> Holders { get; } = new(StringComparer.OrdinalIgnoreCase);
     public int HolderQueries { get; private set; }

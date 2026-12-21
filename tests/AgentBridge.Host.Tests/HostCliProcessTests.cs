@@ -46,6 +46,30 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
         }
     }
 
+    // #8812 review: the fence's one-process lookup agrees with the scan for its own process, and is false for another start, another
+    // agent's image, or a process that has gone.
+    [Fact]
+    public async Task The_inspector_finds_one_process_by_its_pid_start_and_agent()
+    {
+        using var fixture = new Fixture();
+        using var agent = StartFixtureAgent(fixture);
+        var (inspector, started) = (new SystemProcessInspector(), default(DateTimeOffset));
+        try
+        {
+            Assert.Equal("ready", await agent.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)));
+            started = Assert.Single(inspector.GetAgentProcesses(AgentKind.Copilot), p => p.Id == agent.Id).StartedAt!.Value;
+            Assert.True(inspector.IsRunning(AgentKind.Copilot, agent.Id, started));
+            Assert.False(inspector.IsRunning(AgentKind.Copilot, agent.Id, started.AddSeconds(1)));
+            Assert.False(inspector.IsRunning(AgentKind.Claude, agent.Id, started));
+        }
+        finally
+        {
+            if (!agent.HasExited) { agent.Kill(); }
+            await agent.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        Assert.False(inspector.IsRunning(AgentKind.Copilot, agent.Id, started));
+    }
+
     [Fact]
     public async Task Cli_get_without_a_known_session_exits_nonzero_with_the_reason_on_stderr()
     {

@@ -18,6 +18,10 @@ public interface IProcessInspector
 {
     IReadOnlyList<AgentProcess> GetAgentProcesses(AgentKind agent);
 
+    // Whether this one process, by pid and start time, still runs as this agent's: what a fence asks before each send it types,
+    // without listing every other process (#8812 review). By default from the full list.
+    bool IsRunning(AgentKind agent, int pid, DateTimeOffset startedAt) => GetAgentProcesses(agent).Any(p => p.Id == pid && p.StartedAt == startedAt);
+
     // The processes that have a file open, where the OS can say (Windows' Restart Manager);
     // empty elsewhere or when it cannot be read. Only ever asked, never acted on.
     IReadOnlyList<int> FileHolders(string path) => [];
@@ -85,6 +89,24 @@ public sealed partial class SystemProcessInspector : IProcessInspector
 
     public AgentProcessObservation Observe(AgentKind agent) => Scan(agent);
 
+    // The one pid, not every process: still started at startedAt, under one of the agent's images, and for a runtime (node, bun)
+    // running the agent's own script. Anything that cannot be read is not that process.
+    public bool IsRunning(AgentKind agent, int pid, DateTimeOffset startedAt)
+    {
+        var name = ImageName(agent);
+        if (name is null) { return false; }
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            var started = new DateTimeOffset(process.StartTime.ToUniversalTime(), TimeSpan.Zero);
+            var image = process.ProcessName;
+            if (started != startedAt || !IsCandidateImage(agent, name, image)) { return false; }
+            return !(image.Equals("node", StringComparison.OrdinalIgnoreCase) || image.Equals("bun", StringComparison.OrdinalIgnoreCase))
+                || IsAgentScript(agent, name, CommandLineOf((pid, started.UtcTicks)));
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or Win32Exception or NotSupportedException) { return false; }
+    }
+
     // Codex's own helper programs, which are named codex-* but are not the codex executable the host lists.
     internal static bool IsCodexHelper(string? processName) =>
         string.Equals(processName, "codex-code-mode-host", StringComparison.OrdinalIgnoreCase)
@@ -128,15 +150,18 @@ public sealed partial class SystemProcessInspector : IProcessInspector
         return parent == host || parentOf(parent) == host;
     }
 
+    // The agent's own executable's name, without its extension.
+    static string? ImageName(AgentKind agent) => agent switch
+    {
+        AgentKind.Copilot => "copilot",
+        AgentKind.Claude => "claude",
+        AgentKind.Codex => "codex",
+        _ => null,
+    };
+
     AgentProcessObservation Scan(AgentKind agent)
     {
-        var name = agent switch
-        {
-            AgentKind.Copilot => "copilot",
-            AgentKind.Claude => "claude",
-            AgentKind.Codex => "codex",
-            _ => null,
-        };
+        var name = ImageName(agent);
         if (name is null) { return new([], true); }
 
         var listing = new List<ListedProcess>();

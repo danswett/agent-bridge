@@ -1112,6 +1112,74 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(result, await service.ReplyAsync(request, Peer));
         Assert.Single(console.Plans);
     }
+
+    // #8812 review: a long fenced Claude reply asks its fence before each chunk by the bound process's own pid, start time and agent,
+    // never by listing every process; one changed as the second chunk's worker attaches still stops that chunk and the Enter.
+    [Theory]
+    [InlineData("none")]
+    [InlineData("generation")]
+    [InlineData("provider")]
+    [InlineData("gone")]
+    public async Task A_fenced_Claude_reply_checks_its_own_process_by_pid_before_each_chunk(string change)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var (inside, scans, attaches) = (false, 0, 0);
+        void Injecting() => inside = true;
+        f.Processes.Queried = _ => { if (inside) { scans++; } };
+        console.BeforeInject = Injecting;
+        console.Attached = () =>
+        {
+            if (++attaches != 2) { return; }
+            if (change == "generation") { f.Processes.Run(AgentKind.Claude, 300, startedAt: Fixture.T0.AddHours(1)); }
+            if (change is "provider" or "gone") { f.Processes.Exit(AgentKind.Claude, 300); }
+            if (change == "provider") { f.Processes.Run(AgentKind.Codex, 300); }
+        };
+        console.OnInject = _ =>
+        {
+            (inside, console.BeforeInject) = (false, Injecting);
+            console.Rows = ClaudeIdle(string.Concat(console.Plans.Select(p => Typed(p.Plan))));
+        };
+        var request = new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "next turn",
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => true, HandoffText = () => new string('x', 110) };
+
+        var result = await Replier().ReplyAsync(request, Peer);
+
+        Assert.Equal(0, scans);
+        Assert.True(f.Processes.Lookups >= 2 * attaches, $"{f.Processes.Lookups} lookups for {attaches} sends");
+        if (change == "none") { Assert.Equal(3, console.Plans.Count); return; }
+        Assert.Single(console.Plans);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains("no longer current part way through", result.Reason);
+    }
+
+    // #8812 review: a Final that throws in a later chunk's worker, once an earlier chunk went, is no "stopped before typing";
+    // thrown for the first chunk nothing went, and the receipt still says so.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_fenced_Claude_reply_whose_final_check_throws_after_a_chunk_went_never_says_it_stopped_before_typing(bool first)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = ClaudeIdle();
+        var failing = false;
+        console.Attached = () => failing |= first || console.Plans.Count == 1;
+        console.OnInject = _ => console.Rows = ClaudeIdle(string.Concat(console.Plans.Select(p => Typed(p.Plan))));
+        var request = new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "next turn",
+            RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => failing ? throw new InvalidOperationException("fence down") : true,
+            HandoffText = () => new string('x', 110) };
+
+        var result = await Replier().ReplyAsync(request, Peer);
+
+        Assert.Equal(first ? 0 : 1, console.Plans.Count);
+        Assert.Contains("the final check failed", result.Reason);
+        if (first) { Assert.Contains("stopped before typing", result.Reason); return; }
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.DoesNotContain("stopped before typing", result.Reason);
+        Assert.Contains("part of the reply may have reached the session", result.Reason);
+    }
     [Fact]
     public async Task A_Codex_reply_is_typed_into_its_empty_input_box_and_delivered_once_its_rollout_records_the_same_words()
     {
@@ -1340,7 +1408,11 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             // As the real injector: a fence that fails stops the keys before any are typed.
             if (plan.Proceed?.Invoke() is { } stop) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {stop}")); }
             Attached?.Invoke();
-            if (plan.Final?.Invoke() is { } why) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {why}")); }
+            // As the worker injector: a Final that throws is a refusal, "the final check failed".
+            string? why;
+            try { why = plan.Final?.Invoke(); }
+            catch (InvalidOperationException) { why = "the final check failed"; }
+            if (why is not null) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {why}")); }
             var rows = Rows;
             if (plan.Sends[0].Expect is { } expect && expect.Any(e => e.Row >= rows.Count || Worker.Read(rows[e.Row]) != Worker.Read(e.Text)) ||
                 plan.Sends[0].Checks?.Any(check => !check.Passes(rows)) == true)
