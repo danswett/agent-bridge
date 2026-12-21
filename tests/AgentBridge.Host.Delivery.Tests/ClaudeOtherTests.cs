@@ -264,6 +264,11 @@ public class ClaudeOtherTests
         Assert.False(Holds(s[4], Listed(r => { r[8] = "  > 3. [√] a goldfis"; r[11] = OnOther; })));
         Assert.True(Holds(s[5], onSubmit));
         Assert.False(Holds(s[5], typed));
+        // #9102 review, Q16: Enter on Submit sends whatever is ticked then, so a tick or the words changed at the machine in
+        // the gap since they were typed hold it back.
+        Assert.False(Holds(s[5], Listed(r => { r[4] = "    1. [√] Cat"; r[6] = "    2. [√] Dog"; r[8] = "    3. [√] a goldfish"; r[9] = "  >    Submit"; r[11] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
+        Assert.False(Holds(s[5], Listed(r => { r[4] = "    1. [ ] Cat"; r[6] = "    2. [ ] Dog"; r[8] = "    3. [√] a goldfish"; r[9] = "  >    Submit"; r[11] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
+        Assert.False(Holds(s[5], Listed(r => { r[4] = "    1. [ ] Cat"; r[6] = "    2. [√] Dog"; r[8] = "    3. [√] a goldfis"; r[9] = "  >    Submit"; r[11] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
         Assert.DoesNotContain("goldfish", plan.Keys.Describe());
     }
 

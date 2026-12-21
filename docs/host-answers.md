@@ -806,7 +806,9 @@ order, committed with its own Enter:
   it is to be ticked (held to the row selected and unticked) and Down (held to the row
   selected and ticked or not as answered); the words, once the free-text row is selected
   and the footer offers "enter to confirm"; Enter, once that row reads ticked with exactly
-  the words, which moves to Submit; Enter on Submit, which sends with no review screen.
+  the words, which moves to Submit; Enter on Submit, held also to every option and the
+  free-text row reading ticked or not as answered (a tick changed at the machine in the
+  gap is never sent), which sends with no review screen.
   Claude records the ticked labels in list order and then the words, joined by ", ", so
   words holding a comma, or reading as one of the options, are refused before any key.
 * **The review screen.** Claude can end on a screen that needs one more Enter. If nothing

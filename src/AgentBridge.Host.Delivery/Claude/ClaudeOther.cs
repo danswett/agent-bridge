@@ -147,7 +147,9 @@ public static partial class ClaudeOther
     //      send is held instead to the prompt exactly as it was read);
     //   2. the words, only once the free-text row is the selected one, unticked, and the footer offers "enter to confirm";
     //   3. Enter, only once that row reads as ticked and as the words typed, which moves the selection to Submit;
-    //   4. Enter, only once Submit is the selected row under it, which sends the answer.
+    //   4. Enter, only once Submit is the selected row under it and every option and the free-text row read ticked or not
+    //      as the answer has them, the free-text row as the words (walk C, C4): Enter sends whatever is ticked then, so a
+    //      tick changed at the machine in the gap is never sent as the answer (#9102 review, Q16).
     static (ClaudePlan? Plan, string? Problem) MultiPlan(ClaudeField field, IReadOnlySet<int> ticked, string words, ClaudeOtherScreen screen)
     {
         if (screen.SubmitRow < 0 || screen.OptionRows.Count != field.Options.Count) { return (null, "Claude's question could not be found on its screen as the host knows it; answer at the machine"); }
@@ -171,8 +173,10 @@ public static partial class ClaudeOther
         ScreenRowCheck[] confirms = [new(screen.FooterRow, ScreenCheck.WithAny, ["enter to confirm", "Enter to confirm"]), new(screen.FooterRow, ScreenCheck.WithNoneIgnoreCase, ["space to toggle"])];
         sends.Add(new(words, false, 0, WordsMs, [new(screen.OtherRow, Row(other, true, false, Label))], confirms));
         sends.Add(new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, [new(screen.OtherRow, Row(other, true, true, words))], confirms));
-        // Walk C did not capture the free-text row once the selection left it, so only Submit's row is held here.
-        sends.Add(new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, [new(screen.SubmitRow, screen.Marked + SubmitPad + Submit)], confirms));
+        List<ScreenRow> sending = [.. field.Options.Select((label, i) => new ScreenRow(screen.OptionRows[i], Row(i, false, ticked.Contains(i), label)))];
+        sending.Add(new(screen.OtherRow, Row(other, false, true, words)));
+        sending.Add(new(screen.SubmitRow, screen.Marked + SubmitPad + Submit));
+        sends.Add(new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, sending, confirms));
         return (Recorded(field, ticked, words, new KeyPlan(sends)), null);
     }
 
