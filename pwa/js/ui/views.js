@@ -1510,7 +1510,8 @@ function machineTile({ name, header = null, raw, health, now, bars = null, sessi
   return h('section', { class: 'machine-tile', 'aria-label': name }, header, h('div', { class: 'tile-body' },
     machineHealth(health),
     h('p', { class: 'tile-measured' }, measurementAge(health, now)),
-    bars ? machineLoadBar(bars.cpu, 'CPU', bars) : null, bars ? machineLoadBar(bars.memory, 'Memory', bars) : null,
+    // The bars' place is kept with or without them: one arriving or going never moves the buttons.
+    h('div', { class: 'tile-load' }, bars ? [machineLoadBar(bars.cpu, 'CPU', bars), machineLoadBar(bars.memory, 'Memory', bars)] : null),
     h('div', { class: 'tile-running' }, toggle, contents),
     h('div', { class: 'tile-actions' },
       why ? h('p', { class: 'tile-actions-note' }, why)
@@ -1611,8 +1612,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
         if (age) { age.textContent = measurementAge(healths.get(row.dataset.deviceId), now); }
         // Bars come, change and go here too: a first record or a refused feed keeps the controls.
         const bars = loads.get(row.dataset.deviceId);
-        for (const track of row.querySelectorAll('.machine-load')) { track.remove(); }
-        if (bars) { age?.after(machineLoadBar(bars.cpu, 'CPU', bars), machineLoadBar(bars.memory, 'Memory', bars)); }
+        row.querySelector('.tile-load')?.replaceChildren(...(bars ? [machineLoadBar(bars.cpu, 'CPU', bars), machineLoadBar(bars.memory, 'Memory', bars)] : []));
       }
       drawnMachineHealth.set(list, ageKey);
     }

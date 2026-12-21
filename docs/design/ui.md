@@ -2405,7 +2405,8 @@ machine, online ones first, then the account's offline machines (#213):
          and `load.subscribe`, as `read_machine_load` reads it), never the roster or Home Assistant:
          fixed label/bar/value columns, whole percentages, free GB on Memory, and each bar's own
          freshness mark and word. A host without the load capability, or that refuses it, draws no
-         bars; an offline machine draws none. No heaviest sessions.
+         bars; an offline machine draws none. The bars' place is kept on an online tile whether they are
+         drawn or not, so bars arriving or going never move a button under a press. No heaviest sessions.
     4. **Can run.** Collapsed line "2 agents · 6 models". Open: each agent with its models, efforts and
        contexts exactly as the host lists them. Not reported: the section is hidden.
     5. **Running.** Collapsed line with counts by state, "3 working · 5 idle · 1 needs you", zero

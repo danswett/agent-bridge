@@ -585,6 +585,8 @@ body[data-signed-in="false"] .content { padding-bottom: max(var(--ab-space-6), v
 .tile-actions .button { min-width: 0; min-height: var(--tap); padding: var(--ab-space-2); white-space: normal; }
 .machine .button { font-weight: 400; }
 .machine-tile .machine-more { padding: 0; }
+/* Two bars' height, kept while none is drawn, so one arriving or going moves nothing under a press. */
+.tile-load { display: grid; gap: var(--ab-space-2); align-content: start; min-height: calc(4 * var(--type-meta-line) + 3 * var(--ab-space-2)); }
 .machine-load { display: grid; grid-template-columns: 7ch minmax(0, 1fr) 8ch; align-items: center; gap: var(--ab-space-2); font-size: var(--type-meta); line-height: var(--type-meta-line); color: var(--ab-text2); }
 .machine-load-track { height: 10px; border: 1px solid var(--ab-stroke2); border-radius: var(--ab-radius-control); overflow: hidden; background: var(--ab-subtle); }
 .machine-load-fill { display: block; height: 100%; background: var(--ab-text2); }
