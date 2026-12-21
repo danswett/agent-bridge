@@ -125,3 +125,34 @@ private let sealContext = RecordSeal.Context(account: "12345", kind: "order", id
                             floors: OrderFloors(epoch: base.epoch))
     }
 }
+/// #9081: pwa/test/unit/order-p1-vector.test.mjs seals docs/protocol/vectors/order-p1.json (the roamed
+/// P1 order record); this reader opens it and the fixed nonce re-seals the same bytes, as RecordSealTests.cs does.
+@Test func orderSealerOpensThePwaP1VectorAndResealsItExactly() throws {
+    var url = URL(fileURLWithPath: #filePath)
+    for _ in 0 ..< 4 { url.deleteLastPathComponent() }
+    let data = try Data(contentsOf: url.appendingPathComponent("docs/protocol/vectors/order-p1.json"))
+    let v = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    let (c, f) = (v["context"], v["fields"])
+    let context = try AccountKeyContext(account: string(c, "account"), generation: string(c, "generation"),
+                                        epoch: string(c, "epoch"))
+    let epochKey = try RelayWire.unhex(string(v, "epochKeyHex"))
+    let sealed = try RelayWire.unhex(string(v, "sealedHex"))
+    let plaintext = try RelayWire.unhex(string(v, "plaintextHex"))
+    var reader = try OrderSealer(epochKey: epochKey, context: context, kind: "order", id: "p1", deviceID: devB,
+                                 floors: OrderFloors(epoch: context.epoch))
+    #expect(try reader.open(sealed) == String(decoding: plaintext, as: UTF8.self))
+    let key = try AccountRecordKey.derive(epochKey: epochKey, context: context, kind: "order", id: "p1")
+    #expect(try RelayWire.hex(bytes(key)) == string(v, "recordKeyHex"))
+    let name = RecordSeal.Context(account: context.account, kind: "order", id: "p1")
+    let opened = try RecordSeal.open(key: key, context: name, sealed: sealed)
+    #expect(try RelayWire.hex(opened.writer) == string(f, "writer"))
+    #expect(try String(opened.counter) == string(f, "counter"))
+    let fields = RecordSeal.Fields(epochID: opened.epochID, writer: opened.writer, counter: opened.counter,
+                                   predecessor: opened.predecessor)
+    let nonce = try AES.GCM.Nonce(data: RelayWire.unhex(string(v, "nonceHex")))
+    #expect(try RecordSeal.seal(key: key, context: name, fields: fields, plaintext: plaintext, nonce: nonce) == sealed)
+    #expect(throws: RecordSeal.Failure.badTag) {
+        _ = try RecordSeal.open(key: key, context: RecordSeal.Context(account: name.account, kind: "order", id: "yours"),
+                                sealed: sealed)
+    }
+}

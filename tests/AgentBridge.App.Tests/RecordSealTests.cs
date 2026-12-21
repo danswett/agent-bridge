@@ -171,4 +171,27 @@ public sealed class RecordSealTests
             Refuses("bad-header", () => Seal(fields, []));
         Refuses("bad-header", () => RecordSeal.ChainFields(new byte[15], 0));
     }
+
+    // #9081: the PWA-sealed roamed order record (P1, id p1) opens here and re-seals to the same bytes.
+    [Fact]
+    public void Opens_and_reseals_the_pwa_p1_order_vector()
+    {
+        var p1 = JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "fixtures", "order-p1.json")))!;
+        var c = p1["context"]!;
+        var key = AccountKey.DeriveRecordKey(Convert.FromHexString(Text(p1, "epochKeyHex")),
+            new AccountKeyContext(Text(c, "account"), Text(c, "generation"), Text(c, "epoch")), "order", "p1");
+        Assert.Equal(Text(p1, "recordKeyHex"), Convert.ToHexStringLower(key));
+        var name = new RecordSealContext(Text(c, "account"), "order", "p1");
+        var sealedBytes = Convert.FromHexString(Text(p1, "sealedHex"));
+        var opened = RecordSeal.Open(key, name, sealedBytes);
+        Assert.Equal(Text(p1, "plaintextHex"), Convert.ToHexStringLower(opened.PlaintextBytes));
+        var f = p1["fields"]!;
+        Assert.Equal(Text(f, "writer"), Convert.ToHexStringLower(opened.Writer));
+        Assert.Equal(Counter(f, "counter"), opened.Counter);
+        var fields = new RecordSealFields(opened.EpochId, opened.Writer, opened.Counter, opened.Predecessor);
+        var resealed = RecordSeal.Seal(key, name, fields, opened.PlaintextBytes,
+            nonce => Convert.FromHexString(Text(p1, "nonceHex")).CopyTo(nonce, 0));
+        Assert.Equal(sealedBytes, resealed);
+        Refuses("bad-tag", () => RecordSeal.Open(key, name with { Id = "yours" }, sealedBytes));
+    }
 }
