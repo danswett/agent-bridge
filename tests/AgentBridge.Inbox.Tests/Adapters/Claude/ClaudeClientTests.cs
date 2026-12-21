@@ -14,17 +14,26 @@ public sealed class ClaudeClientTests
     internal sealed class FakeClaude : IAcpLines
     {
         readonly Channel<string> toClient = Channel.CreateUnbounded<string>(), fromClient = Channel.CreateUnbounded<string>();
-        public async ValueTask<string?> ReadLineAsync(CancellationToken ct) => await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null;
+        int asked, said;
+        public async ValueTask<string?> ReadLineAsync(CancellationToken ct) { Interlocked.Increment(ref asked); return await toClient.Reader.WaitToReadAsync(ct) ? await toClient.Reader.ReadAsync(ct) : null; }
+        // Returns once every line said so far was handled: the client is back asking for the one after them.
+        public async Task Handled() { for (var i = 0; Volatile.Read(ref asked) <= Volatile.Read(ref said) && i < 1000; i++) { await Task.Delay(5); } }
         public bool FailWrites; // the stream stays open but writes fail
+        public Task? Hold; // while set and not complete, a write waits here, holding the client's write lock
+        public readonly List<string> Written = []; // every line the client wrote, in order
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
+            if (Hold is { } held) { await held; }
             if (FailWrites) { throw new IOException("write failed"); }
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); } // a line is read only after earlier ones were taken
+            lock (Written) { Written.Add(line); }
             await fromClient.Writer.WriteAsync(line, ct);
+            if (QueuesAtOnce && JsonDocument.Parse(line).RootElement is var m && m.GetProperty("type").GetString() == "user") { Lifecycle(m.GetProperty("uuid").GetString()!, "queued"); }
         }
+        public bool QueuesAtOnce; // as the runtime does within milliseconds: every user message written is named "queued" without being asked
         public async Task<string> Next() => await fromClient.Reader.ReadAsync().AsTask().WaitAsync(Within);
         public async Task<bool> Silent() { await Task.Delay(50); return !fromClient.Reader.TryPeek(out _); }
-        public void Say(string json) => toClient.Writer.TryWrite(json);
+        public void Say(string json) { Interlocked.Increment(ref said); toClient.Writer.TryWrite(json); }
         public void Answer(string request, string subtype = "success", string capabilities = """["ui_surface_v1","get_usage_detached_v1","rewind_replaces_restart_v1"]""") =>
             Say("""{"type":"control_response","response":{"subtype":"SUBTYPE","request_id":"ID","response":{"capabilities":CAPS,"pid":4242}}}"""
                 .Replace("SUBTYPE", subtype).Replace("ID", JsonDocument.Parse(request).RootElement.GetProperty("request_id").GetString()).Replace("CAPS", capabilities));
@@ -42,6 +51,12 @@ public sealed class ClaudeClientTests
     // A permission request as captured (AskUserQuestion), and the runtime's echo of the answer the capture's harness wrote to it.
     internal const string CanUseTool = """{"type":"control_request","request_id":"33333333-3333-4333-8333-333333333333","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","display_name":"AskUserQuestion","input":{"questions":[{"question":"Which colour?","header":"Colour","options":[{"label":"Red","description":"Choose red"},{"label":"Blue","description":"Choose blue"}],"multiSelect":false}]},"tool_use_id":"toolu_01","requires_user_interaction":true}}""";
     const string Echo = """{"type":"control_response","response":{"subtype":"success","request_id":"33333333-3333-4333-8333-333333333333","response":{"behavior":"allow","updatedInput":{"file_path":"C:\\work\\note.txt","content":"hi"}}}}""";
+    // A permission request as captured (Write, in a folder the owner's rules do not already allow), with its offer to change the session's mode.
+    internal const string CanUseWrite = """{"type":"control_request","request_id":"66666666-6666-4666-8666-666666666666","request":{"subtype":"can_use_tool","tool_name":"Write","display_name":"Write","input":{"file_path":"C:\\work\\note.txt","content":"hi"},"description":"note.txt","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":"toolu_02"}}""";
+    // A tool's result as captured, for a call the person allowed, denied, or the owner's own rules allowed: tool_result_meta names the call and the decision.
+    internal static string ToolResult(string tool, string decision, string source, string session = Session) =>
+        """{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok","tool_use_id":"TOOL"}]},"parent_tool_use_id":null,"session_id":"SESSION","uuid":"55555555-5555-4555-8555-555555555555","tool_use_result":"ok","tool_result_meta":[{"id":"TOOL","permission_decision":{"decision":"DECISION","source":"SOURCE"}}]}"""
+            .Replace("TOOL", tool).Replace("SESSION", session).Replace("DECISION", decision).Replace("SOURCE", source);
     // Line types the adapter core has no use for, as captured; then lines of a known type whose members are missing or of another kind.
     internal static readonly string[] PassedOver =
     [
@@ -52,6 +67,7 @@ public sealed class ClaudeClientTests
         """{"type":"user","message":{"role":"user","content":[{"type":"text","text":"Reply with the single word LATER."}]},"session_id":"00000000-0000-4000-8000-000000000001","parent_tool_use_id":null,"uuid":"11111111-1111-4111-8111-111111111111","timestamp":"2026-12-17T03:58:54.736Z","isReplay":true}""",
         """{"type":"user","message":{"role":"user","content":[{"tool_use_id":"toolu_01","type":"tool_result","content":"(PowerShell completed with no output)","is_error":false}]},"parent_tool_use_id":null,"session_id":"00000000-0000-4000-8000-000000000001","uuid":"55555555-5555-4555-8555-555555555555","tool_use_result":{"stdout":"","stderr":"","interrupted":false,"isImage":false}}""",
         Echo,
+        """{"type":"control_cancel_request"}""", """{"type":"user","tool_result_meta":[{"id":"toolu_01"},{"permission_decision":{"decision":"accept"}},7],"session_id":"00000000-0000-4000-8000-000000000001"}""",
         """{"type":"command_lifecycle","command_uuid":7,"state":"queued"}""", """{"type":"command_lifecycle","command_uuid":"11111111-1111-4111-8111-111111111111","state":{"now":"queued"}}""",
         """{"type":"control_request","request":{"subtype":"can_use_tool"}}""", """{"type":"control_response","response":"success"}""", """{"type":"system","subtype":7}""",
         """{"type":5,"state":"queued"}""", """{"type":"a_line_type_from_a_later_version","command_uuid":"11111111-1111-4111-8111-111111111111","state":"queued"}""", "{}", "[1,2]", "\"text\"", "7",
@@ -66,6 +82,8 @@ public sealed class ClaudeClientTests
         client.Result += r => seen.Writer.TryWrite($"result {r.Subtype} {r.IsError} {r.TerminalReason} [{string.Join(",", r.UserMessageUuids)}] {r.SessionId}");
         client.TurnInit += i => seen.Writer.TryWrite($"init {i.SessionId} [{string.Join(",", i.Capabilities)}]");
         client.Requested += r => seen.Writer.TryWrite($"request {r.RequestId} {r.Subtype} {r.Request.GetProperty("input").GetProperty("questions")[0].GetProperty("question").GetString()}");
+        client.Withdrawn += r => seen.Writer.TryWrite($"withdrawn {r}");
+        client.ToolResult += t => seen.Writer.TryWrite($"tool {t.ToolUseId} {t.Decision} {t.Source} {t.SessionId}");
         client.Closed += () => seen.Writer.TryWrite("closed");
         _ = client.RunAsync();
     }
@@ -106,6 +124,24 @@ public sealed class ClaudeClientTests
         var line = await fake.Next();
         var m = JsonDocument.Parse(line).RootElement;
         Assert.Equal((false, false, text), (line.AsSpan().IndexOfAny("\r\n\u2028") >= 0, m.TryGetProperty("priority", out _), m.GetProperty("message").GetProperty("content")[0].GetProperty("text").GetString()));
+    }
+    [Fact]
+    public async Task A_withdrawn_request_and_a_tool_results_decision_are_surfaced_and_an_answer_is_written_as_the_captured_line_unless_it_is_no_longer_wanted()
+    {
+        fake.Say("""{"type":"control_cancel_request","request_id":"66666666-6666-4666-8666-666666666666"}""");
+        fake.Say(ToolResult("toolu_02", "reject", "user_reject"));
+        // As captured after an interrupt: the call never ran, and nothing was decided about it.
+        fake.Say("""{"type":"user","message":{"role":"user","content":[]},"session_id":"00000000-0000-4000-8000-000000000001","tool_result_meta":[{"id":"toolu_03","non_execution_kind":"user-rejected","call_ended":"stopped_before_run"}]}""");
+        fake.Say(ToolResult("toolu_01", "accept", "user_temporary"));
+        Assert.Equal<string>(["withdrawn 66666666-6666-4666-8666-666666666666", $"tool toolu_02 reject user_reject {Session}", $"tool toolu_01 accept user_temporary {Session}"], [await Seen(), await Seen(), await Seen()]);
+        Assert.True(await client.RespondAsync("66666666-6666-4666-8666-666666666666", """{"behavior":"deny","message":"The owner did not allow this."}""", default).WaitAsync(Within));
+        Assert.Equal("""{"type":"control_response","response":{"subtype":"success","request_id":"66666666-6666-4666-8666-666666666666","response":{"behavior":"deny","message":"The owner did not allow this."}}}""", await fake.Next());
+        // The id is the runtime's text, so it is encoded; and an answer whose request is gone by the time it holds the line is not written.
+        Assert.True(await client.RespondAsync("a\"b\nc", "{}", default, () => true).WaitAsync(Within));
+        Assert.Equal("""{"type":"control_response","response":{"subtype":"success","request_id":"a\u0022b\nc","response":{}}}""", await fake.Next());
+        Assert.False(await client.RespondAsync("gone", "{}", default, () => false).WaitAsync(Within));
+        Assert.Equal("not-written", (await Assert.ThrowsAsync<ClaudeException>(() => client.RequestAsync(new("interrupt"), ClaudeJson.Default.ClaudeInterrupt, default, () => false).WaitAsync(Within))).Subtype);
+        Assert.True(await fake.Silent());
     }
     [Fact]
     public async Task Captured_lines_surface_lifecycle_result_turn_start_and_permission_requests_and_every_other_line_is_passed_over()
