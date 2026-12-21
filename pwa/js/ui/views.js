@@ -1440,7 +1440,7 @@ function machineLoadBar(bar, label, bars) {
       'aria-valuemax': missing ? null : 100, 'aria-valuenow': bar?.percent, 'aria-valuetext': missing ? null : text,
     }, fill),
     h('span', { class: 'machine-load-value' }, text),
-    h('span', { class: 'machine-load-note' },
+    h('span', { class: 'machine-load-note', title: `${bars?.word ?? 'Unavailable'}${bar?.free ? ` ${bar.free}` : ''}` },
       h('span', { class: 'machine-load-state' }, h('span', { 'aria-hidden': 'true' }, bars?.icon ?? '\u25cb'), ` ${bars?.word ?? 'Unavailable'}`),
       bar?.free ? h('span', null, ` ${bar.free}`) : null));
 }

@@ -586,12 +586,14 @@ body[data-signed-in="false"] .content { padding-bottom: max(var(--ab-space-6), v
 .machine .button { font-weight: 400; }
 .machine-tile .machine-more { padding: 0; }
 /* Two bars' height, kept while none is drawn, so one arriving or going moves nothing under a press. */
-.tile-load { display: grid; gap: var(--ab-space-2); align-content: start; min-height: calc(4 * var(--type-meta-line) + 3 * var(--ab-space-2)); }
-.machine-load { display: grid; grid-template-columns: 7ch minmax(0, 1fr) 8ch; align-items: center; gap: var(--ab-space-2); font-size: var(--type-meta); line-height: var(--type-meta-line); color: var(--ab-text2); }
+.tile-load { display: grid; gap: var(--ab-space-2); align-content: start; min-width: 0; min-height: calc(4 * var(--type-meta-line) + 3 * var(--ab-space-2)); }
+.machine-load { display: grid; grid-template-columns: minmax(0, 7ch) minmax(2ch, 1fr) minmax(0, 8ch); align-items: center; gap: var(--ab-space-2); font-size: var(--type-meta); line-height: var(--type-meta-line); color: var(--ab-text2); }
 .machine-load-track { height: 10px; border: 1px solid var(--ab-stroke2); border-radius: var(--ab-radius-control); overflow: hidden; background: var(--ab-subtle); }
 .machine-load-fill { display: block; height: 100%; background: var(--ab-text2); }
 .machine-load-value { font-variant-numeric: tabular-nums; color: var(--ab-text); text-align: end; }
-.machine-load-note { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: var(--ab-space-2); }
+/* Q13: one line each, clipped not wrapped, so large text on a phone stays inside the reserved .tile-load. */
+.machine-load-label, .machine-load-value, .machine-load-note { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.machine-load-note { grid-column: 2 / -1; }
 .machine-load.missing .machine-load-track { border-style: dashed; background: none; }
 .machine-load.measured .machine-load-fill { opacity: 0.5; }
 .machine-load.measured .machine-load-value { color: var(--ab-text2); }
