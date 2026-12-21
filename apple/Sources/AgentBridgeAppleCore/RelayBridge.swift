@@ -31,7 +31,7 @@ private actor FoundationRelaySocket: RelaySocket {
         config.timeoutIntervalForRequest = 30
         session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
         task = session.webSocketTask(with: url)
-        task.maximumMessageSize = 65561
+        task.maximumMessageSize = RelayBridge.maximumRecordFrame
         task.resume()
     }
 
@@ -142,6 +142,12 @@ public actor RelayBridge {
     private var controlRequests: [Int: CheckedContinuation<JSONValue, any Error>] = [:]
     private var controlTypes: [Int: String] = [:]
     private var controlTimeouts: [Int: Task<Void, Never>] = [:]
+    /// Account record requests by request number, a counter apart from control ids as relay.js keeps it.
+    private var nextRecordID: Int64 = 0
+    private var recordRequests: [Int64: (type: String, continuation: CheckedContinuation<AccountRecordResult, any Error>, timeout: Task<Void, Never>)] = [:]
+    /// A record body's decoded bound, and Wire.MaxRecordFrame: its base64 inside the largest JSON text.
+    public static let maximumRecordBody = 65536
+    static let maximumRecordFrame = 6 * 4 * ((maximumRecordBody + 2) / 3) + 1024
 
     public init(relay: String, account: RelayAccount, identity: NoiseKeyPair, name: String, kind: String) throws {
         let base = try RelayAddress.validated(relay)
@@ -302,6 +308,42 @@ public actor RelayBridge {
         } onCancel: { Task { await self.failControl(id, error: CancellationError()) } }
     }
 
+    /// An account record request (devices.md); `t` stays first, as the relay reads a large records.put by its first bytes.
+    private func record(_ type: String, kind: String, id: String, fields: String = "") async throws -> AccountRecordResult {
+        try Task.checkCancellation()
+        guard authenticated, !closed, recordRequests.count < 64 else { throw RelayError.disconnected }
+        let quoted = { (text: String) throws -> String in try String(decoding: JSONEncoder().encode(text), as: UTF8.self) }
+        nextRecordID += 1
+        let request = nextRecordID, text = try "{\"t\":\"\(type)\",\"kind\":\(quoted(kind)),\"id\":\(quoted(id)),\(fields)\"request\":\(request)}"
+        guard text.utf8.count <= Self.maximumRecordFrame else { throw RelayError.invalidMessage }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let timeout = Task { if await (try? Task.sleep(for: .seconds(30))) != nil { endRecord(request, .failure(RelayError.timeout)) } }
+                recordRequests[request] = (type + "-result", continuation, timeout)
+                enqueue(.text(text))
+                if Task.isCancelled { endRecord(request, .failure(CancellationError())) }
+            }
+        } onCancel: { Task { await self.endRecord(request, .failure(CancellationError())) } }
+    }
+
+    private func endRecord(_ request: Int64, _ result: Result<AccountRecordResult, any Error>) {
+        guard let pending = recordRequests.removeValue(forKey: request) else { return }
+        pending.timeout.cancel(); pending.continuation.resume(with: result)
+    }
+
+    /// relay.js recordResult: a non-base64 body is `bad-response` (RelayClient.cs: no body); a wrong type or request is ignored.
+    /// A body that decodes past maximumRecordBody is `bad-response` too: the frame bound allows JSON escapes, not more bytes (#8259).
+    private func receiveRecord(_ text: String) throws {
+        var reader = JSONReader(units: Array(text.utf16))
+        guard let json = try? reader.document(), let pairs = json.pairs, pairs.filter({ $0.0 == "t" }).count == 1,
+              let type = json["t"]?.text, type == "records.get-result" || text.utf8.count <= 4096,
+              let request = json["request"]?.whole else { throw RelayError.invalidMessage }
+        guard recordRequests[request]?.type == type else { return }
+        let body = json["body"]?.text, data = body.flatMap { Data(base64Encoded: $0) }.flatMap { $0.count <= Self.maximumRecordBody ? $0 : nil }
+        endRecord(request, .success(body != nil && data == nil ? AccountRecordResult(error: "bad-response", version: 0, body: nil)
+                : AccountRecordResult(error: json["error"]?.text, version: json["version"]?.whole ?? 0, body: data)))
+    }
+
     private func failControl(_ id: Int, error: any Error) {
         controlTypes.removeValue(forKey: id)
         controlTimeouts.removeValue(forKey: id)?.cancel()
@@ -369,6 +411,11 @@ public actor RelayBridge {
     }
 
     private func receiveControl(_ text: String) throws {
+        // Only a records.get-result, read by its first bytes as the relay does, may carry a full record body.
+        if text.utf8.count > 4096, text.hasPrefix("{\"t\":\"records.get-result\"") {
+            guard text.utf8.count <= Self.maximumRecordFrame else { throw RelayError.invalidMessage }
+            return try receiveRecord(text)
+        }
         guard text.utf8.count <= 65561 else { throw RelayError.invalidMessage }
         let json = try JSONDecoder().decode(JSONValue.self, from: Data(text.utf8))
         // Only a seat read's reply (up to 64 seats) may pass the control bound, as Wire.MaxFrame bounds it on Windows.
@@ -415,6 +462,7 @@ public actor RelayBridge {
                     closeChannel(key, error: RelayError.disconnected)
                 }
             }
+        case "records.get-result", "records.put-result": try receiveRecord(text)
         case "error": throw RelayError.refused("The relay refused the connection. Sign in again if your session expired.")
         case "blob-result", "forget-result", "seat-result":
             guard let rawID = json["id"]?.number, rawID > 0, rawID <= Double(Int32.max), rawID.rounded() == rawID else { throw RelayError.invalidMessage }
@@ -506,8 +554,19 @@ public actor RelayBridge {
         for id in Array(controlRequests.keys) {
             failControl(id, error: error)
         }
+        for request in Array(recordRequests.keys) { endRecord(request, .failure(error)) }
         events?.finish(throwing: error)
         events = nil
         await socket.close()
+    }
+}
+
+extension RelayBridge: AccountRecords {
+    public func recordGet(kind: String, id: String) async throws -> AccountRecordResult { try await record("records.get", kind: kind, id: id) }
+
+    /// Expected version 0 means absent. A body over 64 KiB is refused here, before the relay's `too-large`.
+    public func recordPut(kind: String, id: String, expectedVersion: Int64, body: Data) async throws -> AccountRecordResult {
+        guard body.count <= Self.maximumRecordBody, expectedVersion >= 0 else { throw RelayError.invalidMessage }
+        return try await record("records.put", kind: kind, id: id, fields: "\"expectedVersion\":\(expectedVersion),\"body\":\"\(body.base64EncodedString())\",")
     }
 }

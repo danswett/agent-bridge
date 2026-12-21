@@ -12,6 +12,10 @@ private actor ControlRelay: RelaySocket {
     private var waiter: CheckedContinuation<RelaySocketMessage, any Error>?
     private var client = ""
     private(set) var controls: [JSONValue] = []
+    /// Record requests as sent, and the records a compare-and-swap keeps by kind/id.
+    private(set) var texts: [String] = []
+    private var records: [String: (version: Int64, body: Data)] = [:]
+    private var corruptBodies = false
     private(set) var closed = false
     private let ephemeral = NoiseKeyPair()
     private var clientPublicKey = Data()
@@ -55,6 +59,11 @@ private actor ControlRelay: RelaySocket {
             case .wrongType: try respond(json, wrongType: true)
             case .refused: try respond(json, refused: true)
             }
+        case "records.get", "records.put":
+            texts.append(text)
+            controls.append(json)
+            let wrong = behavior == .wrongType && json["t"] == .string("records.get")
+            if behavior != .silent { try pushRecord(json, type: wrong ? "records.put-result" : json["t"]!.string! + "-result") }
         default: throw RelayError.invalidMessage
         }
     }
@@ -76,6 +85,26 @@ private actor ControlRelay: RelaySocket {
 
     func setBehavior(_ behavior: Behavior) {
         self.behavior = behavior
+    }
+
+    func setCorruptBodies() { corruptBodies = true }
+    /// Stores a record as the relay would hold it, past any bound the client enforces on put.
+    func seed(kind: String, id: String, body: Data) { records[kind + "/" + id] = (1, body) }
+
+    /// Written with `t` first, as the relay does, so a large get-result is read by its first bytes.
+    private func pushRecord(_ control: JSONValue, type: String) throws {
+        let key = control["kind"]!.string! + "/" + control["id"]!.string!, current = records[key]
+        var fields = ""
+        if control["t"] == .string("records.get") {
+            fields = current.map { ",\"version\":\($0.version),\"body\":\"\(corruptBodies ? "!" : $0.body.base64EncodedString())\"" } ?? ",\"error\":\"not-found\""
+        } else if Int64(control["expectedVersion"]!.number!) != current?.version ?? 0 {
+            fields = ",\"error\":\"conflict\",\"version\":\(current?.version ?? 0)"
+        } else {
+            records[key] = ((current?.version ?? 0) + 1, Data(base64Encoded: control["body"]!.string!)!)
+            fields = ",\"version\":\(records[key]!.version)"
+        }
+        let message = RelaySocketMessage.text("{\"t\":\"\(type)\",\"request\":\(Int64(control["request"]!.number!))\(fields)}")
+        if let waiter { self.waiter = nil; waiter.resume(returning: message) } else { incoming.append(message) }
     }
 
     func respondLate() throws {
@@ -264,4 +293,44 @@ private let fullSeats = JSONValue.array((0 ..< 64).map { (index: Int) -> JSONVal
     #expect(await socket.closed == false)
     withExtendedLifetime(events) {}
     await relay.disconnect()
+}
+
+@Test func accountRecordsCompareAndSwapSendTheirTypeFirstAndBoundTheBody() async throws {
+    let socket = ControlRelay(), relay = controlFixture(socket), events = try await relay.connect()
+    #expect(try await relay.recordGet(kind: "manifest", id: "p1") == AccountRecordResult(error: "not-found", version: 0, body: nil))
+    #expect(try await relay.recordPut(kind: "manifest", id: "p1", expectedVersion: 0, body: Data("one".utf8)).version == 1)
+    #expect(try await relay.recordPut(kind: "manifest", id: "p1", expectedVersion: 0, body: Data("two".utf8)) == AccountRecordResult(error: "conflict", version: 1, body: nil))
+    #expect(await socket.texts[...1] == [#"{"t":"records.get","kind":"manifest","id":"p1","request":1}"#, #"{"t":"records.put","kind":"manifest","id":"p1","expectedVersion":0,"body":"b25l","request":2}"#])
+    let body = Data(repeating: 0xA5, count: RelayBridge.maximumRecordBody)
+    #expect(try await relay.recordPut(kind: "keywrap", id: "a", expectedVersion: 0, body: body).error == nil)
+    #expect(try await relay.recordGet(kind: "keywrap", id: "a").body == body)
+    await #expect(throws: RelayError.invalidMessage) { try await relay.recordPut(kind: "keywrap", id: "a", expectedVersion: 1, body: body + Data([0])) }
+    #expect(await socket.texts.count == 5)
+    await socket.setCorruptBodies()
+    #expect(try await relay.recordGet(kind: "keywrap", id: "a") == AccountRecordResult(error: "bad-response", version: 0, body: nil))
+    #expect(await socket.closed == false)
+    withExtendedLifetime(events) {}
+    await relay.disconnect()
+}
+
+@Test func aRecordBodyThatDecodesPastTheBoundIsABadResponseNotAnOversizedRecord() async throws {
+    let socket = ControlRelay(), relay = controlFixture(socket), events = try await relay.connect()
+    await socket.seed(kind: "keywrap", id: "a", body: Data(repeating: 0xA5, count: RelayBridge.maximumRecordBody + 1))
+    #expect(try await relay.recordGet(kind: "keywrap", id: "a") == AccountRecordResult(error: "bad-response", version: 0, body: nil))
+    await socket.seed(kind: "keywrap", id: "b", body: Data(repeating: 0xA5, count: RelayBridge.maximumRecordBody))
+    #expect(try await relay.recordGet(kind: "keywrap", id: "b").body?.count == RelayBridge.maximumRecordBody)
+    #expect(await socket.closed == false)
+    withExtendedLifetime(events) {}
+    await relay.disconnect()
+}
+
+@Test func aRecordResultOfTheWrongTypeIsIgnoredAndAPendingRecordFailsWhenTheRelayEnds() async throws {
+    let socket = ControlRelay(behavior: .wrongType), relay = controlFixture(socket), events = try await relay.connect()
+    let request = Task { try await relay.recordGet(kind: "manifest", id: "p1") }
+    for _ in 0 ..< 200 { if await socket.texts.isEmpty { try await Task.sleep(for: .milliseconds(5)) } }
+    try await Task.sleep(for: .milliseconds(50))
+    #expect(await socket.closed == false)
+    await relay.disconnect()
+    await #expect(throws: RelayError.disconnected) { try await request.value }
+    withExtendedLifetime(events) {}
 }
