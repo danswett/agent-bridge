@@ -73,7 +73,7 @@ public partial class AgentLiteSenderTests
     }
 
     [Fact]
-    public async Task Files_to_another_machine_or_from_a_script_are_refused_before_anything_is_read_or_sent()
+    public async Task Files_to_another_machine_without_a_blob_store_or_from_a_script_are_refused_before_anything_is_read_or_sent()
     {
         using var r = new Rig();
         using var files = new Files();
