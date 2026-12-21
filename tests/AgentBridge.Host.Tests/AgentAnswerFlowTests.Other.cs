@@ -41,11 +41,74 @@ public sealed partial class AgentAnswerFlowTests
     string Coloured(string answer) => Claude.Answered("toolu_2", second++, new Dictionary<string, string> { [Colour] = answer });
 
     [Fact]
-    public async Task A_Claude_question_asked_by_itself_offers_an_answer_of_your_own_and_one_among_several_does_not()
+    public async Task A_Claude_question_asked_by_itself_or_in_a_form_with_headers_offers_an_answer_of_your_own()
     {
-        Assert.All(source.Get(ClaudeId)!.Question!.Fields, f => Assert.Null(f.AllowOther));
+        Assert.All(source.Get(ClaudeId)!.Question!.Fields, f => Assert.True(f.AllowOther));
         await AskColourAsync();
         Assert.True(Assert.Single(source.Get(ClaudeId)!.Question!.Fields).AllowOther);
+    }
+
+    // #42 part b: the session's own form of two questions (Input), each drawn as walk B on #42 captured Claude Code 2.1.351.
+    static readonly Dictionary<string, object> Written = new() { ["Which database?"] = new { other = "MariaDB" }, ["Which features?"] = new object[] { "Auth", new { other = "Audit" } } };
+    const string Switch = "  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel";
+
+    static List<string> DatabaseStep() =>
+        ["  Ask  Which   Which   Submit", "", "  Which database?", "  > 1. PostgreSQL", "       About PostgreSQL", "    2. SQLite", "       About SQLite",
+            "    3. DuckDB", "       About DuckDB", "    4. Type something else", "", Switch];
+
+    static List<string> FeaturesStep() =>
+        ["  Ask  Which √   Which   Submit", "", "  Which features?", "  > 1. [ ] Auth", "           About Auth", "    2. [ ] Billing", "           About Billing",
+            "    3. [ ] Search", "           About Search", "    4. [ ] Type something else", "       Next", "", "  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel"];
+
+    static List<string> ReviewStep(string features) =>
+        ["  Ask  Which √   Which √   Submit", "", "  Which:  MariaDB", "  Which:  " + features, "", "  > 1. Submit answers", "    2. Cancel", "", Switch];
+
+    [Fact]
+    public async Task A_form_with_words_of_your_own_is_typed_a_question_at_a_time_each_planned_from_its_screen_then_delivered()
+    {
+        injector.Screen = DatabaseStep();
+        var steps = 0;
+        injector.OnInject = _ =>
+        {
+            steps++;
+            if (steps == 1) { injector.Screen = FeaturesStep(); }
+            else if (steps == 2) { injector.Screen = ReviewStep("Auth, Audit"); }
+            else { Fixture.Append(claude, Recorded("MariaDB", "Auth, Audit")); }
+        };
+
+        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written));
+
+        Assert.Equal(new AnswerResult(AnswerOutcome.Delivered), result);
+        Assert.Equal(3, injector.Plans.Count);
+        Assert.Equal([KeyPlan.Down + KeyPlan.Down + KeyPlan.Down, "MariaDB", ""], injector.Plans[0].Plan.Sends.Select(s => s.Text));
+        Assert.Equal([" ", KeyPlan.Down, KeyPlan.Down, KeyPlan.Down, "Audit", "", ""], injector.Plans[1].Plan.Sends.Select(s => s.Text));
+        Assert.Equal(("", true), (Assert.Single(injector.Plans[2].Plan.Sends).Text, injector.Plans[2].Plan.Sends[0].Enter));
+        Assert.All(injector.Plans, p => Assert.All(p.Plan.Sends, s => Assert.NotEmpty(s.Expect!)));
+        Assert.DoesNotContain(logged, l => l.Contains("MariaDB", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_forms_review_that_does_not_read_back_the_answer_is_never_submitted_and_the_rest_is_left_at_the_machine()
+    {
+        injector.Screen = DatabaseStep();
+        injector.OnInject = _ => injector.Screen = injector.Plans.Count == 1 ? FeaturesStep() : ReviewStep("Auth");
+
+        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written));
+
+        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Contains("finish it at the machine", result.Reason);
+        Assert.Equal(2, injector.Plans.Count);
+    }
+
+    [Fact]
+    public async Task A_form_with_words_is_refused_with_nothing_typed_when_its_first_question_is_not_on_the_screen()
+    {
+        injector.Screen = FeaturesStep();
+
+        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written));
+
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+        Assert.Empty(injector.Plans);
     }
 
     [Fact]

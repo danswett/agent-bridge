@@ -347,9 +347,10 @@ public class ClaudeOtherTests
         (send.Expect ?? []).All(e => e.Row < rows.Count && rows[e.Row].TrimEnd(' ') == e.Text) && (send.Checks ?? []).All(c => c.Passes(rows));
 
     [Fact]
-    public void A_form_with_words_is_typed_a_question_at_a_time_each_send_held_to_the_screen_then_and_its_review_is_left_to_the_machine()
+    public void A_form_with_words_is_typed_a_question_at_a_time_then_submitted_from_its_review_each_send_held_to_the_screen_then()
     {
         var answer = Ordered(new { other = "medium-ish" }, new object[] { "Cheese", new { other = "extra basil" } });
+        Assert.True(ClaudeOther.Asked(Pizza, answer));
         var (plan, refused) = ClaudeOther.Form(Pizza, answer);
         Assert.Null(refused);
         Assert.True(plan!.SubmitsDirectly);
@@ -377,8 +378,14 @@ public class ClaudeOtherTests
         Assert.False(Held(tops[6], Topping(r => { r[3] = "  Pick sauces"; r[4] = "    1. [√] Cheese"; r[10] = "    4. [√] extra basil"; r[11] = "  >    Next"; r[13] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
         Assert.Contains("answer at the machine", ClaudeOther.Step(Pizza, answer, 1, Sizing()).Problem);
 
-        // The review screen is not submitted from here yet (#42 part b-2): that step types nothing.
-        Assert.Contains("finish it at the machine", ClaudeOther.Step(Pizza, answer, 2, Reviewed()).Problem);
+        // The review's Enter is the form's submit: only while it reads each answer back as Claude will record it.
+        var review = Assert.Single(ClaudeOther.Step(Pizza, answer, 2, Reviewed()).Keys!.Sends);
+        Assert.True(review.Enter);
+        Assert.True(Held(review, Reviewed()));
+        Assert.Contains("finish it at the machine", ClaudeOther.Step(Pizza, answer, 2, Reviewed("Cheese")).Problem);
+        Assert.Contains("finish it at the machine", ClaudeOther.Step(Pizza, answer, 2, Reviewed("Not answered")).Problem);
+        Assert.Contains("finish it at the machine", ClaudeOther.Step(Pizza, answer, 2, Reviewed(change: r => { r[6] = "    1. Submit answers"; r[7] = "  > 2. Cancel"; })).Problem);
+        Assert.Contains("finish it at the machine", ClaudeOther.Step(Pizza, answer, 2, Topping()).Problem);
     }
 
     [Fact]

@@ -117,8 +117,8 @@ This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4
 | Copilot CLI | Permission prompts: a shell command, path access, a file edit or read, a URL, an MCP tool, a custom tool | Yes, beyond agent-ha-bridge (below): approve once or deny. Refused, `answerAtMachine`, when `permissions.remoteApproval` is off. A character not drawn where it runs and a right-to-left letter are shown escaped (#220); such an approval carries `escaped`, and Approve on it takes the two-step confirmation from a person's device this machine approved, through the relay only, or is held at the machine by `permissions.escapedApproval` (#803, [v1-sessions.md](protocol/v1-sessions.md#escaped-approvals)). Deny goes as for any approval. While other permission requests wait, such a character in the text Copilot was given for any of them, the listed one's own included, makes the listed one `answerAtMachine`, Deny included, unless it is only in a path request's access kind (#690, below) |
 | Copilot CLI | Other permission prompts (hooks, memory, workflows, extensions), a request to run outside the sandbox, one whose details cannot be read | Refused, `answerAtMachine` |
 | Claude Code | `AskUserQuestion`, one to four questions, each one option (`choice`) or several (`multi`, at least one, the first nine rows) | Yes |
-| Claude Code | Free text in `AskUserQuestion` ("Type something else"), one question asked by itself, of one option (`choice`) or several (`multi`, beside any ticks; #42) | Yes, `allowOther`: up to 64 characters, each exactly one display cell wide (others are refused before any key), typed only into the prompt as it is read on screen (#7947, below) |
-| Claude Code | Free text in any other `AskUserQuestion` (several questions) | Refused: no field offers `allowOther` (below) |
+| Claude Code | Free text in `AskUserQuestion` ("Type something else"): one question asked by itself, of one option (`choice`) or several (`multi`, beside any ticks; #42), or any question of a form whose questions all have a header (#42) | Yes, `allowOther`: up to 64 characters, each exactly one display cell wide (others are refused before any key), typed only into the prompt as it is read on screen (#7947, below) |
+| Claude Code | Free text in a form with a question that has no header | Refused: no field offers `allowOther` (below) |
 | Claude Code | More than four questions, a question without options, two questions with the same text | Refused, `answerAtMachine` |
 | Claude Code | Permission prompts | Refused, `answerAtMachine`: agent-ha-bridge's hook reports them and offers only its reply box, best effort |
 | Codex | An approval its `PermissionRequest` hook recorded (`<id>.approval.json`) | Yes: approve or deny, always `unconfirmed` (below). Its message is the whole command, fenced; a marker holding only the hook's 300-character preview (agent-ha-bridge's hook, an older host) or a command past 16,384 characters is `truncated`, and refused like any truncated question (#209). One whose `tool_input` holds anything but the command and its description (an MCP tool's `host`, a `workdir`), or a network approval (`description` `network-access <target>`), is answered at the machine (#338). One the host escaped anything in carries `escaped`, and Approve on it takes the same two-step confirmation as a Copilot permission prompt's, which names the approval's `<DecisionId>#<digest>` id (#803, #958) |
@@ -811,6 +811,22 @@ order, committed with its own Enter:
   gap is never sent), which sends with no review screen.
   Claude records the ticked labels in list order and then the words, joined by ", ", so
   words holding a comma, or reading as one of the options, are refused before any key.
+* **Words of your own in a form of several questions** (#42). As captured from Claude
+  Code 2.1.351 (walk B): a row of tabs ("Ask  Size   Toppings   Submit", a tab marked
+  " √" once answered), one question drawn at a time, the next only once the one before it
+  is committed, and a list's free-text row followed by "Next" in place of "Submit". After
+  the last question comes a review: each answer as "Header:  answer" on a row of its own,
+  then "> 1. Submit answers" and "2. Cancel". So the form is typed a step at a time, in one
+  typing turn, each step planned from the screen as read then and held to it as above: the
+  first step only if the screen is that question as captured (or nothing is typed and the
+  answer is refused); each later one once the screen has changed and reads the same twice
+  running; a question answered with an option is Down to it and Enter, held to its row
+  selected; and last a single Enter on the review, held to every answer reading back as
+  Claude will record it and to "Submit answers" selected. Every question needs a header to
+  be read back by, so a form with one that has none offers no `allowOther`; a list needs
+  at least one tick or words (one submitted empty records nothing for it). A later step
+  whose screen does not hold types nothing more: the answer is unconfirmed, with the rest
+  left for the person at the machine, and the unbound review Enter (next) is never sent.
 * **The review screen.** Claude can end on a screen that needs one more Enter. If nothing
   is recorded for the call 1.5 s after the keys, and the transcript still shows it
   unanswered, the host presses Enter once, with the same last checks as the answer. Never

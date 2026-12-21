@@ -213,13 +213,14 @@ public static partial class ClaudeOther
         return (new(new KeyPlan([]), fields, ambiguous) { SubmitsDirectly = true }, null);
     }
 
-    // A form's step from its screen: a question's keys (Read, with Next under a list's free-text row). The review screen
-    // after the last question is not submitted from here yet (#42 part b-2), so that step types nothing.
+    // A form's step from its screen: a question's keys (Read, with Next under a list's free-text row), or for the step after
+    // the last one Enter on the review screen, only while it shows each question's answer as Claude will record it and
+    // "Submit answers" selected (walk B, B4b): the review's Enter is the form's own submit, so it is held like the rest.
     public static (KeyPlan? Keys, string? Problem) Step(ClaudeForm form, AnswerRequest answer, int step, IReadOnlyList<string> rows)
     {
         var (plan, refused) = Form(form, answer);
         if (plan is null) { return (null, refused); }
-        if (step == form.Fields.Count) { return (null, "Claude's review of the answers is not submitted from here; finish it at the machine"); }
+        if (step == form.Fields.Count) { return Review(form, plan, rows); }
         var field = form.Fields[step];
         var (screen, problem) = Read(rows, field, inForm: true);
         if (screen is null) { return (null, problem); }
@@ -235,11 +236,34 @@ public static partial class ClaudeOther
         return (new KeyPlan(sends), null);
     }
 
-    // Whether the answer is words of the person's own for a question asked by itself: what AnswerService sends this
-    // way. Anything else (several questions) goes to ClaudePlanner, which refuses the words.
+    static (KeyPlan? Keys, string? Problem) Review(ClaudeForm form, ClaudePlan plan, IReadOnlyList<string> rows)
+    {
+        const string unseen = "Claude's review of the answers could not be read as typed; finish it at the machine";
+        var submit = -1;
+        for (var i = rows.Count - 1; i >= 0 && submit < 0; i--) { if (rows[i].Trim(' ') == "> 1. Submit answers") { submit = i; } }
+        if (submit < 0 || submit + 1 >= rows.Count || rows[submit + 1].Trim(' ') != "2. Cancel") { return (null, unseen); }
+        var footer = submit + 2;
+        for (; footer < rows.Count && rows[footer].Trim(' ').Length == 0; footer++) { }
+        if (footer >= rows.Count || !rows[footer].Contains("enter to select", StringComparison.OrdinalIgnoreCase)) { return (null, unseen); }
+        var held = new List<ScreenRow> { new(submit, rows[submit].TrimEnd(' ')), new(submit + 1, rows[submit + 1].TrimEnd(' ')), new(footer, rows[footer].TrimEnd(' ')) };
+        // Each answer on its own row straight above, as "Header:  answer", one row to a question in the form's order.
+        var at = submit - 1;
+        for (; at >= 0 && rows[at].Trim(' ').Length == 0; at--) { }
+        for (var f = form.Fields.Count - 1; f >= 0; f--, at--)
+        {
+            var prefix = form.Fields[f].Header + ":";
+            var shown = at < 0 ? "" : rows[at].Trim(' ');
+            if (!shown.StartsWith(prefix, StringComparison.Ordinal) || InjectableText.Flatten(shown[prefix.Length..].Trim(' ')) != InjectableText.Flatten(plan.Fields[f].Answer)) { return (null, unseen); }
+            held.Add(new(at, rows[at].TrimEnd(' ')));
+        }
+        return (new KeyPlan([new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, held)]), null);
+    }
+
+    // Whether the answer holds words of the person's own: what AnswerService sends this way. A question asked by itself
+    // is typed in one plan (Plan); a form of several, a step at a time (Form, Step; #42 part b).
     public static bool Asked(ClaudeForm form, AnswerRequest answer) =>
-        form.Fields is [var field] && answer.Fields is { } given && given.TryGetValue(field.Name, out var value)
-        && (field.Multi ? value.ValueKind == JsonValueKind.Array && value.EnumerateArray().Any(IsOther) : IsOther(value));
+        answer.Fields is { } given && form.Fields.Any(field => given.TryGetValue(field.Name, out var value)
+            && (field.Multi ? value.ValueKind == JsonValueKind.Array && value.EnumerateArray().Any(IsOther) : IsOther(value)));
 
     // What Claude should record for the words, with no keys: for an answer already typed that is read again later
     // (a resend, a restart), when there is no screen to plan from and nothing more to type.

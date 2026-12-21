@@ -1880,7 +1880,20 @@ public sealed class AnswerService : ISessionAnswerer
             if (!form.Matches(question)) { return Refused("the question's form reads differently here than the client was shown; answer at the machine"); }
             ClaudePlan? planned;
             string? problem;
-            if (ClaudeOther.Asked(form, request))
+            IReadOnlyList<string>? formRows = null;
+            if (ClaudeOther.Asked(form, request) && form.Fields.Count > 1)
+            {
+                // A form of several questions with words of the person's own (#42 part b): only its first step can be
+                // planned before anything is typed, and nothing is typed unless that step holds to the screen read now.
+                (planned, problem) = ClaudeOther.Form(form, request);
+                if (planned is not null)
+                {
+                    if (await ReadRowsAsync(pid) is not { } rows) { return Refused("the session's screen could not be read, so an answer of your own cannot be typed; answer at the machine"); }
+                    if (ClaudeOther.Step(form, request, 0, rows).Problem is { } unseen) { return Refused(unseen); }
+                    formRows = rows;
+                }
+            }
+            else if (ClaudeOther.Asked(form, request))
             {
                 // Words of the person's own (#7947) go only into the prompt as it is read on screen now, in this typing turn:
                 // each of their sends is held to those rows, so nothing is typed into a prompt that cannot be recognised.
@@ -1894,7 +1907,7 @@ public sealed class AnswerService : ISessionAnswerer
             (plan, from) = (planned, call.ScannedTo);
 
             if (Claim(attempt, request, by, new("claude", transcript, question.Id, from), question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
-            typed = await TypeAsync(pid, plan.Keys, timeline);
+            typed = formRows is null ? await TypeAsync(pid, plan.Keys, timeline) : await ClaudeFormAsync(pid, form, request, formRows, timeline);
         }
         finally { gate.DoneTyping(); }
 
@@ -1911,6 +1924,30 @@ public sealed class AnswerService : ISessionAnswerer
             Recheckable(request, () => Task.FromResult(LateClaude(transcript, question.Id, from, plan, timeline)));
         }
         return result;
+    }
+
+    // A form's steps, each planned from the screen once the step before it has changed it and it reads the same twice
+    // running. Anything that does not hold after the first step stops the typing there, as part of the answer typed.
+    async Task<InjectionResult> ClaudeFormAsync(int pid, ClaudeForm form, AnswerRequest request, IReadOnlyList<string> rows, DeliveryTimeline timeline)
+    {
+        InjectionResult typed = new(InjectionStatus.NothingTyped, "");
+        for (var step = 0; step <= form.Fields.Count; step++)
+        {
+            if (step > 0)
+            {
+                var (shown, _, why) = await FieldShownAsync(pid, rows, _ => 0);
+                if (shown is null) { return Unfinished(why!); }
+                rows = shown;
+            }
+            var (keys, problem) = ClaudeOther.Step(form, request, step, rows);
+            if (keys is null) { return step == 0 ? new(InjectionStatus.NothingTyped, problem!) : Unfinished(problem!); }
+            log($"form step {step + 1} of {form.Fields.Count + 1}: {keys.Describe()}");
+            typed = AfterPart(await TypeAsync(pid, keys, timeline), step > 0);
+            if (typed.Status != InjectionStatus.Typed) { return typed; }
+        }
+        return typed;
+
+        static InjectionResult Unfinished(string why) => new(InjectionStatus.Interrupted, $"{why}; the rest of the answer was not typed; finish it at the machine");
     }
 
     // A Claude answer reported unconfirmed, read again, as LateCopilot.
