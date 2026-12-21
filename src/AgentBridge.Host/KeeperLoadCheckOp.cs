@@ -13,7 +13,8 @@ namespace AgentBridge.Host;
 // keeper is identified by the pipe as for keeper.session and must be the one registered for the request; the session is the launch row's,
 // never the keeper's word. runtime names the keeper's own `copilot --acp` child, which must be the keeper's child and is no other holder
 // (nor its launcher or self-relaunch, ISessionSource.OtherHolder). Anything the host cannot read is refused "holders-unknown"; the keeper
-// fails the resume closed on any refusal.
+// fails the resume closed on any refusal. The headless switch admits new launches only (session-adoption.md): while it is off a keeper
+// registered for an admitted session still passes every check here, so that session recovers after an update.
 public sealed class KeeperLoadCheckOp(Func<bool> enabled, Func<HeadlessLaunch?> launch, ISessionSource sessions, Func<IProtocolChannel, KeeperProcess?>? client = null,
     Func<int, (int? Parent, DateTimeOffset? StartedAt)>? process = null)
 {
@@ -25,8 +26,11 @@ public sealed class KeeperLoadCheckOp(Func<bool> enabled, Func<HeadlessLaunch?> 
 
     public object Handle(IProtocolChannel channel, JsonElement data)
     {
-        if (!enabled()) { return Refused(KeeperRegisterOp.HeadlessOff, "agents.headless.copilot is off on this host"); }
-        if (launch() is not { } headless) { return Refused("unavailable", "headless launch is not available on this host yet"); }
+        if (launch() is not { } headless)
+        {
+            return enabled() ? Refused("unavailable", "headless launch is not available on this host yet")
+                : Refused(KeeperRegisterOp.HeadlessOff, "agents.headless.copilot is off on this host");
+        }
         if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Count() != 2
             || !data.TryGetProperty("request", out var r) || r.ValueKind != JsonValueKind.String || !Guid.TryParseExact(r.GetString(), "D", out var request)
             || !data.TryGetProperty("runtime", out var p) || p.ValueKind != JsonValueKind.Number || !p.TryGetInt32(out var runtime) || runtime <= 0)

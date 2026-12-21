@@ -220,10 +220,24 @@ public sealed class KeeperRegisterOpTests : IDisposable
             new { request = request.ToString("D"), runtime = 0 } })
         { Assert.Equal("bad-argument", Reason(LoadCheck(holders).Handle(new Chan(), JsonSerializer.SerializeToElement(bad)))); }
         Assert.Equal(KeeperRegisterOp.HeadlessOff, Reason(new KeeperLoadCheckOp(() => false, () => null, holders).Handle(new Chan(), Check(request))));
-        // Turning headless off fences a load even while the launch service is still up.
-        Assert.Equal(KeeperRegisterOp.HeadlessOff, Reason(new KeeperLoadCheckOp(() => false, () => launch, holders, _ => Keeper,
-            pid => pid == Runtime ? (Keeper.Pid, RuntimeStarted) : (null, null)).Handle(new Chan(), Check(request))));
         Assert.Empty(holders.Asked);
+    }
+
+    // Q12 on #8006: the switch admits new launches only (session-adoption.md). A session already inbox-owned still recovers after an update
+    // while it is off, so the load check of its registered keeper still runs every holder and identity check.
+    [Fact]
+    public async Task Turning_headless_off_does_not_fence_the_load_of_an_admitted_session_resuming()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await Resumed();
+        KeeperLoadCheckOp Off(ISessionSource sessions, Func<IProtocolChannel, KeeperProcess?>? client = null) => new(() => false, () => launch, sessions,
+            client ?? (_ => Keeper), pid => pid == Runtime ? (Keeper.Pid, RuntimeStarted) : (null, null));
+        var clear = new Holders((_, _) => null);
+        Assert.Equal("clear", Of(Off(clear).Handle(new Chan(), Check(request)), "result"));
+        Assert.Single(clear.Asked);
+        Assert.Equal("other-holder", Of(Off(new Holders((_, _) => "other-holder")).Handle(new Chan(), Check(request)), "reason"));
+        Assert.Equal("wrong-keeper", Of(Off(clear, _ => Keeper with { Pid = 4343 }).Handle(new Chan(), Check(request)), "reason"));
+        Assert.Equal("unknown-request", Of(Off(clear).Handle(new Chan(), Check(Guid.NewGuid())), "reason"));
     }
 
     static JsonElement Body(Guid request, Guid nonce, int version = KeeperRegisterOp.Version) =>
