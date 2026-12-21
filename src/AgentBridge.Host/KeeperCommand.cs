@@ -56,7 +56,10 @@ public static class KeeperCommand
                 try { await connected.HelloAsync(c); return connected; }
                 catch { await connected.DisposeAsync(); throw; }
             },
-            async (again, c) => ReadAck(await again.CallAsync(KeeperRegisterOp.Op, Registration(), ct: c)).Refused, error.WriteLine);
+            async (again, c) => ReadAck(await again.CallAsync(KeeperRegisterOp.Op, Registration(), ct: c)).Refused, error.WriteLine)
+        {
+            Raise = async (over, code, c) => Refusal(await over.CallAsync(KeeperAttentionOp.Op, new { request = launch.RequestId.ToString("D"), code }, ct: c), "recorded"),
+        };
         using var linked = new CancellationTokenSource();
         await link.ConnectAsync(default);
         KeeperHostDetails? host = null;
@@ -84,6 +87,7 @@ public static class KeeperCommand
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
                     _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token);
+                    _ = KeeperServe.RaiseFaultsAsync(adapter.SubscribeAsync(0, linked.Token), link.RaiseAsync, linked.Token);
                     _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token);
                     // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent. #8600:
                     // the count is the session's whole backlog, not only the one prompt ACP holds while the drain's pass waits on it.

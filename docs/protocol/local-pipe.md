@@ -894,6 +894,24 @@ after a lost ack or a host restart (reattach), is acked again while the session 
 only: an admitted keeper names its session while it is off; `headless-off` means the path is not composed and the switch is off. On a refusal
 the keeper ends its runtime. Windows only.
 
+### `keeper.attention` (headless launch, #7646 follow-up)
+
+When its runtime's prompts keep failing or stall, the keeper raises an Error attention on the session it named, and clears it once a prompt
+completes again:
+
+```json
+{ "id": 4, "op": "keeper.attention", "data": { "request": "<launch request id>", "code": "acp-prompt-failed" } }
+```
+
+`code` is `acp-prompt-failed` or `acp-prompt-stalled`; leaving it out clears the attention. The host takes it only from the keeper that named
+the launch's session (identified by the pipe as for `keeper.register`). It shows the session with an Error attention, code `keeper:<code>`,
+in fixed host-written text (never the agent's), so the session reads as needing you. Attention the transcript itself names wins. The reply is
+`{ "result": "recorded" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `unavailable`, `bad-argument`, `keeper-not-spawned`,
+`not-named` (no session this keeper named for that request), and `session-released` (the session is no longer inbox-owned). The host
+holds it in memory only and shows it only while the session is inbox-owned. It goes when the connection that raised it closes, and the keeper
+sends its latest code again over each new connection, so a host restart shows it again. Only a `recorded` reply counts as sent: after a
+timeout or `unavailable` the keeper tries again 30 s later, and after any unacked send a later clear is still sent. Windows only.
+
 ### `keeper.question` (headless ask_user, Q3)
 
 When its runtime opens a question (an `ask_user` form, or a permission request), the keeper reports it to the host so a person's answer can
