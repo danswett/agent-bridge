@@ -216,6 +216,114 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
+    // Quality P1 on #7183: every headless path (launch, resume after an update, convert to headless) starts under copilot's configured
+    // launch.agents.copilot.account, as a console launch does, never silently under the user-level COPILOT_GITHUB_TOKEN.
+    sealed class AgentAccounts : ILaunchAccount
+    {
+        public readonly List<string> Asked = [];
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken ct) { lock (Asked) { Asked.Add("user-level"); } return Task.FromResult(LaunchAccount.Allowed("fake-pat-user")); }
+        public Task<LaunchAccount> CheckTokenAsync(string name, string token, string? expectedLogin, CancellationToken ct) { lock (Asked) { Asked.Add(name); } return Task.FromResult(LaunchAccount.Allowed(token)); }
+    }
+
+    sealed class Tokens : AgentBridge.Host.Core.Usage.ICredentialStore { public string? Read(string target) => target == "AgentBridge/agent-token/work" ? "fake-work-pat" : null; }
+
+    sealed class Resuming(HeadlessSuspended suspended) : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public readonly List<HeadlessStart> Resumed = [];
+        public readonly List<string> GivenUp = [];
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
+        public IReadOnlyList<HeadlessSuspended> Suspended() => [suspended];
+        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) { lock (Resumed) { Resumed.Add(start); } return Task.FromResult<string?>(null); }
+        public void GiveUpResume(Guid key, string session, string reason) { lock (GivenUp) { GivenUp.Add(reason); } }
+    }
+
+    LaunchConfig CopilotAccount(string source) => Config(c => c with
+    {
+        Tokens = [new AgentToken("work", "copilot", null)],
+        Agents = new Dictionary<string, AgentConfig>(c.Agents)
+        { ["copilot"] = c.Agent("copilot") with { Account = source == "login" ? AgentAccount.StoredLogin : new(false, source == "named" ? "work" : "nope") } },
+    });
+
+    // A named token hands the child its value, checked `checks` times; a `login` source clears every token override in the child.
+    static void AssertAccount(string source, IReadOnlyDictionary<string, string?> environment, AgentAccounts accounts, int checks = 1)
+    {
+        Assert.Equal(Enumerable.Repeat("work", source == "named" ? checks : 0), accounts.Asked);
+        if (source == "named") { Assert.Equal("fake-work-pat", environment["COPILOT_GITHUB_TOKEN"]); return; }
+        foreach (var name in new[] { "COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN" }) { Assert.True(environment.TryGetValue(name, out var v) && v is null, name); }
+    }
+
+    [Theory]
+    [InlineData("named")]
+    [InlineData("login")]
+    [InlineData("unlisted")]
+    public async Task A_headless_launch_starts_under_copilots_configured_account(string source)
+    {
+        var taken = new Taken();
+        var accounts = new AgentAccounts();
+        var result = await Launcher(CopilotAccount(source), headless: taken, account: accounts, tokenStore: new Tokens()).LaunchAsync(Request(), "phone");
+        if (source == "unlisted")
+        {
+            Assert.Contains("not a token listed for copilot", result.Reason);
+            Assert.Equal((LaunchOutcome.Refused, 0, 0), (result.Outcome, taken.Seen.Count, accounts.Asked.Count));
+            return;
+        }
+        AssertAccount(source, Assert.Single(taken.Seen).Environment, accounts);
+        Assert.Empty(starter.Specs);
+    }
+
+    [Theory]
+    [InlineData("named")]
+    [InlineData("login")]
+    [InlineData("unlisted")]
+    public void A_headless_session_resumed_after_an_update_starts_under_copilots_configured_account(string source)
+    {
+        var resuming = new Resuming(new HeadlessSuspended(Guid.NewGuid(), Session, app, "gpt-6.1-sol", false, 1));
+        var accounts = new AgentAccounts();
+        Launcher(CopilotAccount(source), headless: resuming, account: accounts, tokenStore: new Tokens()).ResumeSuspended(CancellationToken.None);
+        Assert.True(SpinWait.SpinUntil(() => { lock (resuming.Resumed) lock (resuming.GivenUp) { return resuming.Resumed.Count + resuming.GivenUp.Count > 0; } }, TimeSpan.FromSeconds(10)));
+        if (source == "unlisted")
+        {
+            Assert.Contains("not a token listed for copilot", Assert.Single(resuming.GivenUp));
+            Assert.Equal((0, 0), (resuming.Resumed.Count, accounts.Asked.Count));
+            return;
+        }
+        AssertAccount(source, Assert.Single(resuming.Resumed).Environment, accounts);
+    }
+
+    [Theory]
+    [InlineData("named")]
+    [InlineData("login")]
+    [InlineData("unlisted")]
+    public async Task A_typed_session_converted_to_headless_resumes_under_copilots_configured_account(string kind)
+    {
+        const string Typed = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
+        var events = f.CopilotSession(Typed, 7200, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+        Resumable(Typed, app, "typed");
+        Fixture.Append(events, Copilot.Event("session.start", new { sessionId = Typed, selectedModel = "gpt-6.1-sol" }, 0));
+        f.Processes.Run(AgentKind.Copilot, 7200, "copilot", DateTimeOffset.UtcNow);
+        await source.RefreshAsync();
+        var converting = new Converting();
+        var accounts = new AgentAccounts();
+        var exits = 0;
+        var result = await Launcher(CopilotAccount(kind), headless: converting, headlessOn: () => true, account: accounts, tokenStore: new Tokens())
+            .ToHeadlessAsync(Typed, allowAll: false, (key, adopt) =>
+            {
+                exits++;
+                f.Processes.Exit(AgentKind.Copilot, 7200);
+                return Task.FromResult(new HeadlessExit(true, adopt()));
+            }, CancellationToken.None);
+        if (kind == "unlisted")
+        {
+            Assert.Contains("not a token listed for copilot", result);
+            Assert.Equal((0, 0), (exits, converting.Resumed.Count));
+            return;
+        }
+        Assert.Null(result);
+        // Checked before /exit and again at the resume, both under the configured source.
+        AssertAccount(kind, Assert.Single(converting.Resumed).Start.Environment, accounts, checks: 2);
+    }
+
     // Plays the keeper and its Copilot: the session registers as Copilot's hooks register it (a live `copilot --acp` does), then is named.
     sealed class Playing(Fixture f) : IHeadlessLauncher
     {
