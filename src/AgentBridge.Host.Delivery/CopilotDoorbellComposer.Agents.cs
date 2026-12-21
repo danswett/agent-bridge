@@ -91,14 +91,16 @@ internal sealed partial class CopilotDoorbellComposer
     // #8346 (P0): ClearOwn for a Claude or Codex box. A ring cut short in the paste owns no words, so no recovery Enter is ever pressed,
     // and before this the clear refused every agent session: the ring stayed pending and parked the lane for good. The same rule as
     // Copilot's: a fresh read of this idle incarnation's box, holding on one exact row a non-empty start of `text`, passing the handoff's
-    // dialog and turn checks. Ctrl+E then Ctrl+U (the reply path's Claude/Codex cleanup), never Enter or Esc, under the final-effect
+    // dialog and turn checks. Ctrl+U alone (the reply path's Claude/Codex cleanup key) erases up to the proved caret, never Enter or Esc, under the final-effect
     // fence's fresh proof. True: cleared and read empty twice; false: no key; null: unknown.
     bool? AgentClearOwn(string session, SessionProcess p, AgentKind agent, string text, Func<bool> fence, (int Pid, long StartedAt)? incarnation)
     {
         if (incarnation is { } ring && (ring.Pid != p.Id || ring.StartedAt != p.StartedAt!.Value.UtcTicks)) { return false; }
         // #8354 review: the complete, status-delimited parse AgentSubmit reads with, so a draft below a blank row is part of the box and
-        // refuses; and the cursor proves where the input ends, held as a check at the keys: the spaces the trim hides up to it must be
-        // the ring's own next characters (`[ab:inbox ` clears; a space typed after `run: a` refuses).
+        // refuses; and the cursor proves where the ring's words end, held as a check at the keys: the spaces the trim hides up to it must be
+        // the ring's own next characters (`[ab:inbox ` clears; a space typed after `run: a` refuses). The screen cannot show the input's
+        // end (a caret moved back over a person's trailing space reads as none), so only Ctrl+U goes, never Ctrl+E: it erases from the
+        // line's start to that proved caret, the ring's start, and anything after the caret stays (#8354 review, Gb0KR).
         if (text.Length == 0 || !AgentIdle(session, p) || ReadScreen(p.Id) is not { Rows: { } rows, Cursor: { } cursor }
             || AgentFind(agent, rows, rows.Count, text, cursor) is not { Empty: false } box || AgentOneRowContent(agent, box) is not ({ Length: > 0 } content, var row)
             || Composer.Cells(content) is not (>= 0 and var cells) || cursor.Row != row || cursor.Column - 2 - cells is not (>= 0 and var spaces)
@@ -106,7 +108,7 @@ internal sealed partial class CopilotDoorbellComposer
         var pinned = box.ForHandoff(agent, rows, requireIdle: true);
         pinned = pinned with { Checks = [.. pinned.Checks!, ScreenRowCheck.Cursor(cursor)] };
         if (pinned.Checks!.Any(c => !c.Passes(rows, cursor))) { return false; }
-        var typed = Inject(p.Id, new KeySend("\u0005\u0015", SubmitKey.None, 0, 0, pinned.Rows, pinned.Checks), AgentHeld(session, p, fence, paste: true));
+        var typed = Inject(p.Id, new KeySend("\u0015", SubmitKey.None, 0, 0, pinned.Rows, pinned.Checks), AgentHeld(session, p, fence, paste: true));
         if (typed?.Status == InjectionStatus.NothingTyped) { return false; }
         owned.TryRemove(session, out _);
         if (typed?.Status != InjectionStatus.Typed) { return null; }

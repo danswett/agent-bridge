@@ -42,10 +42,16 @@ public sealed class AgentDoorbellComposerTests
             var rows = Draw(Input);
             if (send.Expect?.Any(e => e.Row >= rows.Count || rows[e.Row].TrimEnd(' ') != e.Text.TrimEnd(' ')) == true || send.Checks?.Any(c => !c.Passes(rows, At(Input))) == true)
             { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, "fenced") { SubmitWritten = false }); }
-            // The keys as the injector writes them: Codex takes Ctrl+E then Ctrl+U only as real Ctrl key events, not as characters.
+            // The keys as the injector writes them: Codex takes Ctrl+E and Ctrl+U only as real Ctrl key events, not as characters. Ctrl+E
+            // moves the caret to the end; Ctrl+U erases from the line's start to the caret.
             var down = ConsoleKeyInput.Text(send.Text).Where(r => r.KeyDown == 1).Select(r => (r.UnicodeChar, r.VirtualKeyCode, r.ControlKeyState)).ToArray();
-            var clear = send.Text == "\u0005\u0015" && (agent == AgentKind.Claude || down.SequenceEqual([('\u0005', (ushort)0x45, 8u), ('\u0015', (ushort)0x55, 8u)]));
-            Input = clear ? "" : send.Text.Contains('\u0005') ? Input : Input + send.Text;
+            foreach (var (c, vk, ctrl) in down)
+            {
+                var keyed = agent == AgentKind.Claude || ctrl == 8u && vk == (c == '\u0005' ? 0x45 : 0x55);
+                if (c == '\u0005') { if (keyed) { Parked = null; } }
+                else if (c == '\u0015') { if (keyed) { var caret = Math.Clamp((Parked ?? 2 + Input.Length) - 2, 0, Input.Length); Input = Input[caret..]; Parked = Parked is null ? null : 2; } }
+                else { Input += c; }
+            }
             if (send.Text.Length > 0) { AfterPaste?.Invoke(); }
             var enter = send.Submit == SubmitKey.Enter;
             if (enter) { Submitted.Add(Input); Input = ""; }
@@ -224,7 +230,7 @@ public sealed class AgentDoorbellComposerTests
     }
 
     // #8346 (P0): a ring cut short in the paste owns no words, so its Enter recovery refuses; the clear is what unparks the lane. Only a
-    // start of its own line on one row of this incarnation's idle box is cleared, with Ctrl+E then Ctrl+U and never Enter.
+    // start of its own line on one row of this incarnation's idle box is cleared, with Ctrl+U and never Enter.
     [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
     public void A_doorbell_cut_short_in_the_paste_is_cleared_and_nothing_else_is(AgentKind agent)
     {
@@ -262,6 +268,19 @@ public sealed class AgentDoorbellComposerTests
         if (why == "below-blank") { screen.Under = ["", "  a person's words"]; }
         Assert.False(composer.ClearOwn(S, Ring, () => true));
         Assert.Equal((why == "space" ? start + " " : start, 0), (screen.Input, screen.Submitted.Count));
+    }
+
+    // #8354 review (Gb0KR): with the caret moved back over a space a person typed after the ring's start, the screen cannot tell that space
+    // from none. Only what lies before the caret is erased, the ring's start the guard proved, so the person's space after it survives.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void With_the_caret_moved_only_the_rings_start_before_it_is_cleared(AgentKind agent)
+    {
+        var (composer, screen, _) = Open(agent);
+        var start = Ring[..20];
+        (screen.Cursor, screen.Parked, screen.Input) = (true, 2 + start.Length, start + " ");
+        // The keys went (never false); whether the box then reads empty is how the agent draws a lone space: Claude's trims, Codex's shows a draft.
+        Assert.NotEqual(false, composer.ClearOwn(S, Ring, () => true));
+        Assert.Equal((" ", 0), (screen.Input, screen.Submitted.Count));
     }
 
     // #8354 review: a paste cut short just after one of the ring's own spaces is still the ring's, so it is cleared, not parked.
