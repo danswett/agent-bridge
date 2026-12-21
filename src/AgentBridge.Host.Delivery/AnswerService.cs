@@ -1245,7 +1245,9 @@ public sealed class AnswerService : ISessionAnswerer
 
         if (CopilotPlanner.OtherSubmit(box, words) is not { } submit || await BoxAsync(shown => shown.Text == send.Text) is null)
         { return Stopped("the words did not show in Copilot's answer box as they were typed"); }
-        var third = await TypeAsync(pid, new KeyPlan([submit]) { Proceed = stillAsked }, timeline);
+        // No pause between the read that proves the box holds exactly the words and the Enter, so an edit made at the
+        // machine cannot slip in between; and the question is asked again as the key goes.
+        var third = await TypeAsync(pid, new KeyPlan([submit]) { Proceed = stillAsked, Final = stillAsked }, timeline);
         if (third.Status == InjectionStatus.NothingTyped) { return Stopped("Copilot's answer box no longer showed exactly the words, so their Enter was not pressed"); }
         log($"typed an answer of the person's own into Copilot's answer box in {Short(sessionId)} (pid {pid}) -> {third.Status}");
         return (AfterPart(third, true), null);

@@ -251,7 +251,7 @@ public static class CopilotPlanner
 
     public static KeySend? OtherSubmit(CopilotFormScreen.OtherBox box, string words) =>
         Typed(box, words) is { } typed && box.After(typed) is { } caret
-            ? new KeySend("", true, ReplyEnterDelayMs, 0, [.. box.Held.Select(r => r.Row == box.Row ? new ScreenRow(r.Row, box.Holding(typed)) : r)], [ScreenRowCheck.Cursor(caret)])
+            ? new KeySend("", true, 0, 0, [.. box.Held.Select(r => r.Row == box.Row ? new ScreenRow(r.Row, box.Holding(typed)) : r)], [ScreenRowCheck.Cursor(caret)])
             : null;
 
     // The words as they go into the box: control characters and line breaks as spaces, runs of spaces as one, the ends trimmed
