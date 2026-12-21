@@ -87,6 +87,15 @@ public sealed partial class SessionCardViewModel : Observable
     IReadOnlyList<string> lastCaps = [];
     ReplyViewModel? parkedReply;
     bool synced;
+    // #1010: the question as listed that the question view model was built from, and the whole of a
+    // listed question cut to fit (session.question): its digest, or why it could not be had.
+    Question? shownListed;
+    string wholeShown = "|";
+    Question? wholeListed;
+    Question? wholeQuestion;
+    string? wholeDigest;
+    string? wholeWhy;
+    long wholeAskedOn = -1;
 
     public SessionCardViewModel(Session session, CardContext ctx)
     {
@@ -547,6 +556,59 @@ public sealed partial class SessionCardViewModel : Observable
         RaiseAll();
     }
 
+    // A question the listed session cut to fit (truncated) is asked for whole, once per connection,
+    // from a host that offers it; until it comes, or when it cannot, the cut one shows as it is.
+    (Question? Question, string? Digest, string? Why) WholeOf(Question? listed)
+    {
+        if (listed is not { Truncated: true })
+        {
+            wholeListed = wholeQuestion = null;
+            wholeDigest = wholeWhy = null;
+            return (listed, null, null);
+        }
+        if (wholeListed is null || wholeListed.Id != listed.Id || !QuestionViewModel.SaysTheSame(listed, wholeListed))
+        {
+            wholeListed = listed;
+            wholeQuestion = null;
+            wholeDigest = wholeWhy = null;
+            wholeAskedOn = -1;
+        }
+        if (wholeQuestion is not null)
+        {
+            return (wholeQuestion with { Waiting = listed.Waiting, AnswerAtMachine = listed.AnswerAtMachine, AnswerAtMachineReason = listed.AnswerAtMachineReason }, wholeDigest, null);
+        }
+        if (wholeWhy is null && ctx.Host is { State: LinkState.Connected } host && host.Can(QuestionProtocol.Capability) && wholeAskedOn != host.ConnectionNumber)
+        {
+            wholeAskedOn = host.ConnectionNumber;
+            _ = FetchWholeAsync(host, wholeListed);
+        }
+        return (listed, null, wholeWhy);
+    }
+
+    async Task FetchWholeAsync(HostConnection host, Question listed)
+    {
+        QuestionResult? result;
+        try { result = await host.CallAsync<QuestionResult?>(QuestionProtocol.Op, new QuestionRequest { Id = session.Id, Question = listed.Id }, TimeSpan.FromSeconds(15)); }
+        catch (Exception e) when (e is not OutOfMemoryException) { return; }
+        (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
+        {
+            if (!ReferenceEquals(wholeListed, listed) || result is null) { return; }
+            // Only the same question, whole, and no more than the app draws (ReceivedLimits, #493).
+            if (result.Question is { } whole && result.Digest is { Length: > 0 } digest && whole.Id == listed.Id && whole.Truncated != true
+                && ReferenceEquals(ReceivedLimits.Fit(session with { Question = whole }).Question, whole))
+            { wholeQuestion = whole; wholeDigest = digest; }
+            else if (result.Outcome == QuestionProtocol.TooLarge && result.Bytes is { } bytes && result.MaxBytes is { } max)
+            { wholeWhy = $"Whole, this question is {Kb(bytes)}, more than the {Kb(max)} one message from the machine can carry, so it can't be answered from here."; }
+            else if (result.Outcome == QuestionProtocol.Cut)
+            { wholeWhy = "The machine itself gave only part of this question, so it can't be answered from here."; }
+            else { return; }
+            Sync();
+            RaiseAll();
+        });
+    }
+
+    static string Kb(long bytes) => ((bytes + 1023) / 1024).ToString("N0", System.Globalization.CultureInfo.InvariantCulture) + " KB";
+
     void Sync()
     {
         var caps = ctx.Capabilities();
@@ -559,14 +621,18 @@ public sealed partial class SessionCardViewModel : Observable
         capabilitiesSeen = capsKey;
         var name = ctx.MachineName();
 
-        var q = session.Question;
+        var listed = session.Question;
+        var (q, digest, why) = WholeOf(listed);
+        var wholeKey = $"{digest}|{why}";
+        var wholeChanged = wholeKey != wholeShown;
         QuestionViewModel? rebuilt = null;
         var carried = "";
         // The same question can come back saying something else, or answerable differently: a host
         // updated to refuse what it used to offer (#220). Its controls are rebuilt from what it says
-        // now, never kept from what it said.
-        var reworded = question is not null && q is not null && q.Id == question.Id && !QuestionViewModel.SaysTheSame(q, question.Question);
-        if (question is not null && (q is null || q.Id != question.Id || capsChanged || reworded))
+        // now, never kept from what it said. Compared as listed: its whole arriving (#1010) is not a
+        // rewording, only a rebuild.
+        var reworded = question is not null && listed is not null && shownListed is not null && listed.Id == question.Id && !QuestionViewModel.SaysTheSame(listed, shownListed);
+        if (question is not null && (q is null || q.Id != question.Id || capsChanged || reworded || wholeChanged))
         {
             // The question changed or went: text typed and not sent stays on the card, and an
             // answer that went keeps saying what became of it. The same question rebuilt for new
@@ -587,7 +653,9 @@ public sealed partial class SessionCardViewModel : Observable
         }
         if (q is not null && question is null)
         {
-            var next = new QuestionViewModel(q, session.Id, session.Agent, caps, ctx.Deliveries, name, ctx.Current) { SignEscaped = ctx.SignEscaped, SessionTitle = session.Title };
+            var next = new QuestionViewModel(q, session.Id, session.Agent, caps, ctx.Deliveries, name, ctx.Current) { SignEscaped = ctx.SignEscaped, SessionTitle = session.Title, Whole = digest, WholeWhy = why };
+            shownListed = listed;
+            wholeShown = wholeKey;
             // Only the same question rebuilt for new capabilities takes its draft along. One that came
             // back saying something else takes nothing chosen for what it said: an option kept by its
             // value could now be "Delete files" where it was "Keep files". What was typed stays on the
@@ -797,6 +865,7 @@ public sealed partial class SessionCardViewModel : Observable
 
     public void Detach()
     {
+        wholeListed = null;
         Queue.PropertyChanged -= OnQueueChanged;
         Queue.Dispose();
         if (stored is not null) { stored.Changed -= OnStoredChanged; }

@@ -134,6 +134,11 @@ public sealed partial class QuestionViewModel : Observable
     // (session, question, shown, request, pressed): signed as of when the sheet's button was pressed.
     public Func<string, string, string, string, DateTimeOffset, SignedCommand?>? SignEscaped { get; init; }
     public string? SessionTitle { get; init; }
+    // #1010: the digest of the whole question this one is (session.question), which an answer names
+    // so the host checks it against the whole question rather than the cut one listed.
+    public string? Whole { get; init; }
+    // Why a truncated question could not be fetched whole: a note in place of the usual one.
+    public string? WholeWhy { get; init; }
     public string? MachineName => machineName;
 
     // How Approve is given for it from here: null for a question with nothing escaped, "confirm"
@@ -182,7 +187,7 @@ public sealed partial class QuestionViewModel : Observable
         var pressed = deliveries.Time.GetUtcNow();
         var answer = new AnswerRequest
         {
-            Id = sessionId, Question = Question.Id, Request = "00000000-0000-4000-8000-000000000000",
+            Id = sessionId, Question = Question.Id, Request = "00000000-0000-4000-8000-000000000000", Whole = Whole,
             Fields = new Dictionary<string, JsonElement> { [field.Name] = JsonSerializer.SerializeToElement("approve") },
         };
         var data = EscapedData(answer, e.Shown, pressed);
@@ -271,6 +276,7 @@ public sealed partial class QuestionViewModel : Observable
 
     public string ReadOnlyNote => Why switch
     {
+        "truncated" when WholeWhy is not null => $"{WholeWhy} Answer at the machine{at}.",
         "truncated" => $"Part of this question didn't fit in the message from the machine, so it can't be answered from here. Answer at the machine{at}.",
         "approvalOff" => $"Approving permission prompts from the app and other devices is turned off on this machine (Settings). Answer at the machine{at}.",
         "atMachine" when AtMachineExplanation is not null => string.IsNullOrEmpty(machine) ? "Answer at the machine" : $"Answer at the machine · {machine}",
@@ -435,7 +441,7 @@ public sealed partial class QuestionViewModel : Observable
     {
         // A stand-in request, the same length as the UUID the delivery gives it, so the size
         // check counts the same bytes.
-        var request = new AnswerRequest { Id = sessionId, Question = Question.Id, Request = "00000000-0000-4000-8000-000000000000" };
+        var request = new AnswerRequest { Id = sessionId, Question = Question.Id, Request = "00000000-0000-4000-8000-000000000000", Whole = Whole };
         if (Fields.Count == 0) { return (request with { Text = WellFormed(FreeText) }, null, null); }
         var fields = new Dictionary<string, JsonElement>();
         foreach (var f in Fields)

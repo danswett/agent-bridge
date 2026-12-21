@@ -41,6 +41,11 @@ public sealed class CardTests : IAsyncLifetime
         Time = clock,
     };
 
+    CardContext Whole(HostConnection c) => new()
+    {
+        Deliveries = deliveries, Folds = new FoldStore(folds), Capabilities = () => c.Capabilities, MachineName = () => "Test PC", Host = c, Time = clock,
+    };
+
     QuestionViewModel Question(Question q, IReadOnlyList<string>? caps = null) => new(q, "s1", AgentKind.Copilot, caps ?? connection.Capabilities, deliveries, "Test PC");
 
     [Fact]
@@ -2640,6 +2645,83 @@ public sealed class CardTests : IAsyncLifetime
         Assert.Equal("t2", card.Question!.Id);
         card.DismissOrphan();
         Assert.False(card.HasOrphan);
+    }
+
+    // #1010: a question the listed session cut to fit is fetched whole, answered whole, and the
+    // answer names it by its digest so the host checks it against what was shown.
+    [Fact]
+    public async Task A_truncated_question_is_fetched_whole_and_answered_naming_its_digest()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var whole = Make.Choice() with { Message = "Which database? All of it." };
+        host.On(QuestionProtocol.Op, _ => new QuestionResult { Question = whole, Digest = "abc" });
+        host.On(Ops.SessionAnswer, _ => new AnswerResult(AnswerOutcome.Delivered));
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question");
+            Assert.Equal("Which database? All of it.", card.Question!.Question.Message);
+            var asked = Assert.Single(host.Sent(QuestionProtocol.Op));
+            Assert.Equal("q1", asked.GetProperty("question").GetString());
+            Assert.Null(card.OrphanText);
+            card.Question.Choose(card.Question.Fields[0].Options[1]);
+            await Wait.UntilAsync(() => host.Sent(Ops.SessionAnswer).Count == 1, "sent");
+            Assert.Equal("abc", host.Sent(Ops.SessionAnswer)[0].GetProperty("whole").GetString());
+            // Listed again unchanged, it is not asked for again.
+            card.Update(Make.Session(question: Make.Choice() with { Truncated = true }));
+            Assert.Single(host.Sent(QuestionProtocol.Op));
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_truncated_question_too_large_to_fetch_says_how_large()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        host.On(QuestionProtocol.Op, _ => new QuestionResult { Outcome = QuestionProtocol.TooLarge, Bytes = 3 * 1024 * 1024, MaxBytes = 1024 * 1024 });
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question?.ReadOnlyNote.Contains("3,072 KB") == true, "the size");
+            Assert.False(card.Question!.Answerable);
+            Assert.Contains("1,024 KB", card.Question.ReadOnlyNote);
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_whole_question_too_long_to_draw_or_still_cut_stays_unanswerable()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        host.On(QuestionProtocol.Op, _ => new QuestionResult { Question = Make.Choice() with { Message = new string('x', Limits.QuestionMessage + 1) }, Digest = "abc" });
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => host.Sent(QuestionProtocol.Op).Count == 1, "asked");
+            await Task.Delay(200);
+            Assert.False(card.Question!.Answerable);
+            Assert.Equal("Which database?", card.Question.Question.Message);
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_host_without_the_capability_is_never_asked_for_the_whole_question()
+    {
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Context());
+        try
+        {
+            await Task.Delay(200);
+            Assert.Empty(host.Sent(QuestionProtocol.Op));
+            Assert.False(card.Question!.Answerable);
+        }
+        finally { card.Detach(); }
     }
 
     [Fact]
