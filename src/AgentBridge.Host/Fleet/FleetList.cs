@@ -450,6 +450,8 @@ public sealed record FleetListMachine(string Machine, string State,
     // each, too much to repeat on every page's machine summaries).
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? Connecting { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Start { get; init; }
+    // #6219: an offline or silent machine's last signed version and update state; absent while health is live.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public FleetLastKnown? LastKnown { get; init; }
     // Audit item 5: the host-level attention item while that host has stopped lane delivery; gone once it resumes or goes stale.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Attention => (Health?.LaneDelivery?.Attention, Health?.DevBoxKeepAwake) switch
     {
@@ -458,6 +460,21 @@ public sealed record FleetListMachine(string Machine, string State,
         (null, not null) => "Dev Box may hibernate",
         _ => null,
     };
+}
+
+// #6219: what a machine's last verified signed record said about its build, kept for display once that record is no longer live. Only
+// observations no later than the live window ahead count; each keeps its own observedAt. Never current health, never a grant.
+public sealed record FleetLastKnown(
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] HealthObservation? HostVersion,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] HealthObservation? UpdateState)
+{
+    internal static FleetLastKnown? From(MachineHealth? health, DateTimeOffset now)
+    {
+        HealthObservation? Past(HealthObservation? observation) =>
+            observation is not null && observation.ObservedAt - now <= MachineHealth.LiveWindow ? observation : null;
+        var (version, update) = (Past(health?.HostVersion), Past(health?.UpdateState));
+        return version is null && update is null ? null : new(version, update);
+    }
 }
 
 // The fleet.list pipe op (#1412, design/fleet-session-registry.md slice 4): an agent that passed
@@ -884,13 +901,18 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         ProjectMachines(machines, now));
 
     internal static List<FleetListMachine> ProjectMachines(IReadOnlyList<FleetMachine> machines, DateTimeOffset now, DateTimeOffset? decisionAt = null) =>
-        machines.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m => new FleetListMachine(
-            m.Id, m.Online ? "online" : "offline", m.Name, m.LastSeen, m.Online && m.HasRegistryRecord && !m.Truncated,
-            m.Online && m.HasRegistryRecord && m.Order is { } order && (order.At - now).Duration() <= MachineHealth.LiveWindow
-                ? m.Health?.Fresh(now) : null, DecisionCounts(m, now, decisionAt))
+        machines.OrderBy(m => m.Id, StringComparer.Ordinal).Select(m =>
+        {
+            var signed = m.Health;
+            var live = m.Online && m.HasRegistryRecord && m.Order is { } order && (order.At - now).Duration() <= MachineHealth.LiveWindow
+                ? signed?.Fresh(now) : null;
+            return new FleetListMachine(m.Id, m.Online ? "online" : "offline", m.Name, m.LastSeen, m.Online && m.HasRegistryRecord && !m.Truncated,
+                live, DecisionCounts(m, now, decisionAt))
             {
                 ConnectionUnavailable = m.ConnectionUnavailable ? true : null,
                 Connecting = m.InPresence && !m.HasRegistryRecord ? true : null,
                 Start = m.InPresence ? null : m.Start,
-            }).ToList();
+                LastKnown = live?.HostVersion is null && live?.UpdateState is null ? FleetLastKnown.From(signed, now) : null,
+            };
+        }).ToList();
 }
