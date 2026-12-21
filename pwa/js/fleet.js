@@ -23,6 +23,7 @@ import { USAGE, machineFacts, machineStatus } from './usage.js';
 import { UPDATE, underWay } from './update.js';
 import { SIGN_IN_DEVICES, readSignInDevices } from './signin-devices.js';
 import { DIAGNOSTICS } from './diagnostics.js';
+import { readLoad } from './load-feed.js';
 
 export const PROBE_EVERY_MS = 5 * 60 * 1000;
 export const REFRESH_EVERY_MS = 60 * 1000;
@@ -59,6 +60,7 @@ export class FleetStatus {
   // Who can sign Copilot in on each machine that has it on (#972), and the client it was last read
   // on for a machine shown.
   #signIns = new Map();
+  #loads = new Map();
   #signInsRead = new Map();
   // When each machine's current discovery hold began as this client saw it, and the timer that
   // draws its row once the hold has lasted HELD_ROW_MS.
@@ -139,6 +141,8 @@ export class FleetStatus {
 
   // Who can sign Copilot in on a machine ({ state, devices }), or null where it is off or unknown.
   signIns(id) { return this.#signIns.get(id) ?? null; }
+  // A machine not shown: its load as the last look read it, with when (#8940); never a live figure.
+  probedLoad(id) { return this.#loads.get(id) ?? null; }
 
   // A machine shown: read again on its channel when that is new and at each later look, and
   // dropped once its hello stops offering it (the switch turned off and the host restarted).
@@ -260,6 +264,7 @@ export class FleetStatus {
     this.#updateFollowed.delete(id);
     this.#signIns.delete(id);
     this.#signInsRead.delete(id);
+    this.#loads.delete(id);
     this.#watchUntil.delete(id);
     clearTimeout(this.#heldTimers.get(id));
     this.#heldTimers.delete(id);
@@ -282,6 +287,7 @@ export class FleetStatus {
     this.#updateFollowed.clear();
     this.#signIns.clear();
     this.#signInsRead.clear();
+    this.#loads.clear();
     this.#watchUntil.clear();
     for (const t of this.#heldTimers.values()) { clearTimeout(t); }
     this.#heldTimers.clear();
@@ -413,6 +419,11 @@ export class FleetStatus {
         const read = readSignInDevices(await client.request(SIGN_IN_DEVICES.op));
         if (!viewed() && !forgotten()) { if (read) { this.#signIns.set(id, read); } else { this.#signIns.delete(id); } }
       } else if (!viewed() && !forgotten()) { this.#signIns.delete(id); }
+      // One load.get, no subscription: its channel closes with the look.
+      if (hello.capabilities.includes('load')) {
+        const read = readLoad(await client.request('load.get'));
+        if (!viewed() && !forgotten()) { if (read) { this.#loads.set(id, { ...read, readAt: this.now() }); } else { this.#loads.delete(id); } }
+      } else if (!viewed() && !forgotten()) { this.#loads.delete(id); }
       this.#retime();
     } catch {
       if (forgotten()) { return; }

@@ -1432,7 +1432,7 @@ function machineLoadBar(bar, label, bars) {
   const text = missing ? 'No figure' : `${Math.round(bar.percent)}%`;
   const fill = missing ? null : h('span', { class: 'machine-load-fill' });
   if (fill) { fill.style.width = `${bar.percent}%`; }
-  return h('div', { class: `machine-load${missing ? ' missing' : ''}` },
+  return h('div', { class: `machine-load${missing ? ' missing' : ''}${bars?.state === 'measured' ? ' measured' : ''}` },
     h('span', { class: 'machine-load-label' }, label),
     h('div', {
       class: 'machine-load-track', role: missing ? null : 'meter', 'aria-hidden': missing ? 'true' : null,
@@ -1560,9 +1560,10 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   const offline = offlineMachines({ presence, known, me });
   // Presence, not the record, is online truth: an offline machine reads Offline whatever it last sent.
   const healths = new Map([...hosts.map((d) => [d.id, health(d.id)]), ...offline.map((k) => [k.id, { word: 'offline' }])]);
-  // CPU and Memory come from each online host's own load feed (#8903); a host without one draws no bars.
+  // CPU and Memory come from each online host's own load feed (#8903), or for one not shown, from
+  // Fleet's last look at it, drawn by its age (#8940); a host without either draws no bars.
   const loads = new Map(hosts.map((d) => {
-    const record = load(d.id), bars = record == null ? null : loadBars(record, { online: true });
+    const record = load(d.id), bars = record == null ? null : loadBars(record, { online: true, now });
     const free = bars?.memory.percent == null ? null : `${(record.memory.availableBytes / 1e9).toLocaleString(undefined, { maximumFractionDigits: 1 })} GB free`;
     return [d.id, bars ? { ...bars, memory: { ...bars.memory, free } } : null];
   }));
@@ -1603,7 +1604,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
     runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context]), healths.get(d.id)?.word ?? null]),
     // lastSeen itself, not only how it reads: Forget sends it, to tell a machine that came back.
     offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null, rows.get(k.id).key]), !!forget, [...restarting], leftNow.map((id) => [id, rows.get(id).key])]);
-  const ageKey = JSON.stringify(hosts.map((d) => { const b = loads.get(d.id); return [d.id, measurementAge(healths.get(d.id), now), b?.state, b?.cpu, b?.memory]; }));
+  const ageKey = JSON.stringify(hosts.map((d) => { const b = loads.get(d.id); return [d.id, measurementAge(healths.get(d.id), now), b?.state, b?.word, b?.cpu, b?.memory]; }));
   if (drawnAs.get(list) === key) {
     if (drawnMachineHealth.get(list) !== ageKey) {
       // An age or load change must not remove a button between pointer down and release.

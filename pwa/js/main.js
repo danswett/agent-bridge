@@ -547,6 +547,7 @@ async function startDemo() {
     forget: demoForget,
     updates: demoUpdates,
     signInDevices: (id) => fleet.signIns(id),
+    probedLoad: (id) => fleet.probedLoad(id),
     diagnose: demoDiagnose,
     storage: demoStorage,
     onRendered: () => focusLinked(),
@@ -923,6 +924,7 @@ function begin(account) {
     forget: forgets,
     updates,
     signInDevices: (id) => fleet.signIns(id),
+    probedLoad: (id) => fleet.probedLoad(id),
     diagnose,
     onRendered: () => focusLinked(),
   });

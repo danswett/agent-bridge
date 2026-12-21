@@ -146,6 +146,10 @@ test('the Fleet card draws CPU and Memory from the bridge load record, and none 
   assert.deepEqual(byClass(runningTile([], { bars: none }), 'machine-load-value').map(text), ['No figure', 'No figure']);
   assert.equal(byClass(runningTile([], { bars: none }), 'machine-load-track').filter((m) => m.props.role === 'meter').length, 0);
   assert.equal(byClass(runningTile([]), 'machine-load').length, 0, 'no load record, no bars');
+  // #8940: figures from Fleet's last look are greyed and say their age.
+  const looked = runningTile([], { bars: { ...bars, state: 'measured', word: 'Last measured 4 min ago', icon: '\u25cc' } });
+  assert.equal(byClass(looked, 'measured').length, 2);
+  assert.match(text(byClass(looked, 'machine-load-note')[0]), /Last measured 4 min ago/);
 });
 
 test('Fleet keeps reported names during reconnect grace, then clears stale or unheld lists', () => {
