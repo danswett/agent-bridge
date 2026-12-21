@@ -267,6 +267,8 @@ public sealed class DiagnosticsJournalTests : IDisposable
     [Fact]
     public void Another_process_names_it_does_not_know_read_as_outside_the_product_and_nothing_else_is_forgiven()
     {
+        // As the app does before it reads the host's records: alone, nothing else here has trusted the host's assembly.
+        ExceptionShape.TrustProduct();
         var known = Line("\"family\":\"Crash\",\"kind\":\"UnhandledException\",\"outcome\":\"Failed\",\"exception\":{\"type\":\"System.IO.IOException\",\"frames\":["
             + "{\"type\":\"AgentBridge.Host.Core.Intake.HookIntake\",\"method\":\"Pass\"},"
             + "{\"type\":\"AgentBridge.Host.Program\",\"method\":\"Main\"},"
