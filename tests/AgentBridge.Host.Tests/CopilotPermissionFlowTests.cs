@@ -49,7 +49,7 @@ public sealed partial class CopilotPermissionFlowTests : IAsyncLifetime
         f.Dispose();
     }
 
-    AnswerService Answerer(bool remoteApproval = true) => new(source, f.Processes, probe, guard, injector, new AnswerOptions
+    AnswerService Answerer(bool remoteApproval = true, ISessionSource? over = null) => new(over ?? source, f.Processes, probe, guard, injector, new AnswerOptions
     {
         CopilotHome = f.CopilotHome,
         PlatformSupported = true,
@@ -356,6 +356,23 @@ public sealed partial class CopilotPermissionFlowTests : IAsyncLifetime
         Assert.Contains("too large to show in full", result.Reason);
         Assert.Equal(0, confirmed.Asked);
         Assert.Empty(injector.Plans);
+    }
+
+    [Fact]
+    public async Task An_escaped_approval_the_listing_cut_is_confirmed_and_typed_against_the_whole_one_its_answer_names()
+    {
+        // #1010: cut only to fit the session's budget, fetched whole by session.question; both the
+        // check when the answer comes and the one at its turn to type see the whole approval.
+        var (escapedEvents, q) = await EscapedAsync();
+        var listed = new AnswerFlowTests.Cut(source, fitted: w => w with { Truncated = true });
+        injector.OnInject = _ => Fixture.Append(escapedEvents, Copilot.PermissionDone("r1", "c1", "approved", second++));
+        var confirmed = new Confirmed((string?)null);
+
+        var result = await Answerer(over: listed).AnswerAsync(EscapedRequest(q, "approve") with { Whole = QuestionProtocol.Digest(q) }, confirmed: confirmed);
+
+        Assert.Equal(new AnswerResult(AnswerOutcome.Delivered), result);
+        Assert.Equal(2, confirmed.Asked);
+        Assert.All(confirmed.Seen, s => Assert.Null(s.Truncated));
     }
 
     [Fact]

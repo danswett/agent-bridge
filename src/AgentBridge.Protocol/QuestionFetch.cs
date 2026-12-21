@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 
 // Bridge Protocol v1, session.question: the whole question a session is asking, when the session
 // as listed (SessionBudget.Fit) cut it to fit and marked it truncated (#1010; docs/protocol/v1-sessions.md,
@@ -23,9 +24,9 @@ public static class QuestionProtocol
     public static string? Check(QuestionRequest r)
     {
         if (string.IsNullOrWhiteSpace(r.Id)) { return "session.question needs a session id"; }
-        if (r.Id.Length > HistoryLimits.MaxIdBytes) { return $"a session id is at most {HistoryLimits.MaxIdBytes} characters"; }
-        if (string.IsNullOrWhiteSpace(r.Question) || r.Question.Length > MaxQuestionId)
-        { return $"session.question needs a question id of at most {MaxQuestionId} characters"; }
+        if (Encoding.UTF8.GetByteCount(r.Id) > HistoryLimits.MaxIdBytes) { return $"a session id is at most {HistoryLimits.MaxIdBytes} bytes"; }
+        if (string.IsNullOrWhiteSpace(r.Question) || Encoding.UTF8.GetByteCount(r.Question) > MaxQuestionId)
+        { return $"session.question needs a question id of at most {MaxQuestionId} bytes"; }
         return null;
     }
 

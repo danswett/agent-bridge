@@ -1958,11 +1958,11 @@ public abstract class AnswerFlowTests : IAsyncLifetime
 
     // The session as a host lists it once SessionBudget.Fit has cut its question to fit (#1010),
     // over the session as the machine gave it: whole, cut by the machine itself, or too large to send.
-    sealed class Cut(ISessionSource inner, Func<Question, Question>? unbudgeted = null) : ISessionSource
+    internal sealed class Cut(ISessionSource inner, Func<Question, Question>? unbudgeted = null, Func<Question, Question>? fitted = null) : ISessionSource
     {
         public long Revision => inner.Revision;
         public event EventHandler<SessionChange>? Changed { add => inner.Changed += value; remove => inner.Changed -= value; }
-        static Session? Fitted(Session? s) => s?.Question is { } q ? s with { Question = q with { Message = "Which", Fields = [], Truncated = true } } : s;
+        Session? Fitted(Session? s) => s?.Question is { } q ? s with { Question = fitted?.Invoke(q) ?? q with { Message = "Which", Fields = [], Truncated = true } } : s;
         public IReadOnlyList<Session> Snapshot() => [.. inner.Snapshot().Select(s => Fitted(s)!)];
         public SessionList List(string? cursor = null) => inner.List(cursor);
         public Session? Get(string id) => Fitted(inner.Get(id));

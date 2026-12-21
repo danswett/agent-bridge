@@ -1756,8 +1756,9 @@ public sealed class AnswerService : ISessionAnswerer
             if (probe.Active() is { } active) { return Refused(active); }
             if (source.Get(session.Id)?.Question is not { } listed || listed.Id != question.Id) { return Stale("the session is no longer asking for that permission"); }
             // The confirmation again, as things are now: a device approved no longer, or a policy
-            // changed, stops it here, before any key.
-            if (EscapedRefusal(listed, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
+            // changed, stops it here, before any key. A budget cut the answer fetched whole is checked
+            // whole, as when the answer was taken (#1010).
+            if (EscapedRefusal(Whole(session, listed, request), request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
             var state = CopilotPermissionTranscript.Before(transcript, requestId);
             if (!state.Readable) { return Refused("the session's transcript could not be read, so nothing is typed; answer at the machine"); }
             if (state.Request is not { } pending) { return Stale("Copilot is no longer asking for that permission"); }
