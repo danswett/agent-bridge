@@ -226,6 +226,19 @@ public class SessionWatchTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_new_idle_episode_first_seen_with_the_old_answer_delivers_when_its_new_answer_arrives(bool restart)
+    {
+        var w = Watch();
+        if (!restart) Delivered(w);
+        var idle = S(SessionStatus.Idle, T.AddMinutes(-60), response: "Done.");
+        Assert.Empty(w.Evaluate([idle], T.AddMinutes(-59)));
+        var answered = w.Evaluate([S(SessionStatus.Idle, idle.StatusSince, response: "New answer.")], T);
+        Assert.Equal(restart ? 0 : 1, answered.Count(n => n.Rule == WatchRule.Finished));
+    }
+
+    [Theory]
     [InlineData(null, false, false)]
     [InlineData(null, true, true)]
     [InlineData(SessionStatus.Idle, false, false)]
