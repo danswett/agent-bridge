@@ -1495,9 +1495,22 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         starter.Registers = false;
         starter.ExitsAtOnce = true;
+        // Its window went with it: there is nothing to quote.
+        screens.Unreadable = pid => starter.Pids.Contains(pid);
         var ch = await OpenAsync();
         var o = await LaunchAsync(ch, new { prompt = "go" });
         Assert.Equal(("failed", "Copilot in App closed before it started; start it at the machine to see why"), Pair(o));
+    }
+
+    [Fact]
+    public async Task A_launch_whose_agent_exits_with_an_error_on_screen_says_what_its_window_last_showed()
+    {
+        starter.Registers = false;
+        starter.ExitsAtOnce = true;
+        screens.Rows = ["", "error: unknown option '--bogus'", "", "Run 'copilot --help' for usage.", "", ""];
+        var ch = await OpenAsync();
+        var o = await LaunchAsync(ch, new { prompt = "go" });
+        Assert.Equal(("failed", "Copilot in App closed before it started; its window last showed: error: unknown option '--bogus' | Run 'copilot --help' for usage."), Pair(o));
     }
 
     [Fact]

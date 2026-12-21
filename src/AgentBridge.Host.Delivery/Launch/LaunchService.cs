@@ -2327,6 +2327,18 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         return await follow.Decided.Task;
     }
 
+    // What its window last showed is quoted: an agent that refuses its arguments says why there,
+    // and the window may already be gone when the launch is decided.
+    async Task<string> ClosedEarlyAsync(Pending p, string label)
+    {
+        await ReadLaunchScreenAsync(p, p.Window ?? p.Started.ProcessId, options.Time.GetUtcNow());
+        var shown = (p.LastRows ?? []).Select(r => r.Trim()).Where(r => r.Length > 0).TakeLast(3).ToList();
+        if (shown.Count == 0) { return $"{label} in {p.Where} closed before it started; start it at the machine to see why"; }
+        var quote = string.Join(" | ", shown);
+        if (quote.Length > 300) { quote = quote[..299] + "\u2026"; }
+        return $"{label} in {p.Where} closed before it started; its window last showed: {quote}";
+    }
+
     async Task<ConsoleScreen> ReadLaunchScreenAsync(Pending p, int window, DateTimeOffset now)
     {
         p.Reads++;
@@ -2335,6 +2347,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         catch (Exception) { screen = new ConsoleScreen(null, "unreadable"); }
         if (screen.Rows is not { } rows) { p.UnreadableReads++; return screen; }
         p.LastReadAt = now;
+        p.LastRows = rows;
         p.EverReady |= StartupQuestions.CopilotReady(rows);
         p.FooterSeen = false;
         p.InputBoxSeen = false;
@@ -2404,7 +2417,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                             : p.RegisteredAt is null
                             ? $"launch {Short(p.Key)}: {label} (pid {p.Started.ProcessId}) exited before its session registered"
                             : $"launch {Short(p.Key)}: {label} in {p.Where} closed before its window was seen ready");
-                        Decide(p, new LaunchResult(LaunchOutcome.Failed, $"{label} in {p.Where} closed before it started; start it at the machine to see why") { Launched = p.Launched });
+                        Decide(p, new LaunchResult(LaunchOutcome.Failed, await ClosedEarlyAsync(p, label)) { Launched = p.Launched });
                         return;
                     }
                     p.RegisteredAt ??= options.Time.GetUtcNow();
@@ -2422,7 +2435,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 else if (p.HandedOn && registered is null)
                 {
                     log($"launch {Short(p.Key)}: {label} in {p.Where} closed before its window was seen ready");
-                    Decide(p, new LaunchResult(LaunchOutcome.Failed, $"{label} in {p.Where} closed before it started; start it at the machine to see why") { Launched = p.Launched });
+                    Decide(p, new LaunchResult(LaunchOutcome.Failed, await ClosedEarlyAsync(p, label)) { Launched = p.Launched });
                     return;
                 }
                 if (now - p.At >= options.ScreenAfter && now - lastScreen >= options.ScreenEvery)
@@ -3225,6 +3238,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         // The question in the last window that could be read, and when: said when following ends (#4742).
         public StartupQuestion LastRead;
         public DateTimeOffset LastReadAt;
+        public IReadOnlyList<string>? LastRows;
         public int Reads;
         public int UnreadableReads;
         public bool EverReady;
