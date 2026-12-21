@@ -13,6 +13,12 @@ not inside the app. A tray notification or inline status reports refusals and pa
 foreground activation. Disconnected or stale sessions cannot be shown.
 Session consoles start at a fixed 160 columns by 50 rows, clamped to the display's largest console window, so hidden launches do not trip Copilot's under-80-column reply Narrow check.
 
+When a host offers `sessions.input.clear`, a Copilot session's Details has **Clear input box**
+([#6806](https://github.com/danswett/agent-bridge/issues/6806)), the PWA's action with the same words
+([#7484](https://github.com/danswett/agent-bridge/issues/7484)). It frees a lane parked on stale or someone's typing:
+words that may be a person's are cleared only after the owner confirms their count, and the lane's next
+look (within 2 s) unparks and delivers the queue.
+
 **Queued messages** ([#4891](https://github.com/danswett/agent-bridge/issues/4891)):
 each visible Sessions row requests one queue snapshot and shows a count badge only
 when the host reports an available queue with a positive count. A row first shown
@@ -195,7 +201,9 @@ If the previous run still ended in a layout cycle, startup sets `<profile>-windo
 `-panes.json` aside as `*.layout-reset` before loading them and logs the reset, so saved layout cannot crash every start (#3782).
 A cycle is either code (`0x802B0014`, or `0x88000FA8` from a queued callback's layout pass), and the run marker keeps
 that a cycle was seen even when a later error replaces its recorded crash, so a run that dies afterwards, in another
-exception or a CoreMessaging fail-fast, still resets the next start. A cycle never moves, resizes or restores the window during the run: that fallback
+exception or a CoreMessaging fail-fast, still resets the next start. A run that survived a cycle and then quit cleanly
+resets only `<profile>-window.json` at the next start, once: the reading place and pane widths stay (#8724, #8779).
+A cycle never moves, resizes or restores the window during the run: that fallback
 resized a maximised window from a queued callback, re-laying out a long conversation where a second cycle fail-fasts (#7529).
 The first three cycles of a run also ask, from one low-priority callback, for the whole window to be measured and arranged again: a
 cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529); never more, so a cycle that recurs cannot keep handing the guard new passes to fail in.
@@ -1676,6 +1684,8 @@ connector's Install button on a machine the dashboard drives.
   (the workflow run and commit that built it) and its architecture's CycloneDX SBOM (every
   NuGet package and project in the published folder, read from its `.deps.json` files by Trivy
   in the `app-pack` job, which keeps it as the `sbom-<runtime>-<version>` artifact on every build).
+  A train whose commit is behind main's head gets its provenance from `attest-train.yml`, which
+  `attest` dispatches on the release tag, so the source named is the train's commit (#9009).
   To check a download: `gh attestation verify Slipgates-win-Setup.exe -R
   danswett/agent-bridge`, and add `--predicate-type https://cyclonedx.org/bom` for the SBOM.
 
@@ -2105,6 +2115,16 @@ Quality-ordered hosted execution can establish actual RED. The one self-test che
 failed on win-arm64 (main 62c35b0a, the text box's clear button) now settles unrelated
 layout before the button appears and keeps its short look after it (`HoldProbe`), so a hold
 the button itself arms still fails; that is a fix for that check, not for the x64 failure.
+It still held on win-arm64 with the guard armed just after focus, so focus is now its own
+settled act with a measured line of its own, the button is brought by setting the text, and a
+held look says what armed the guard and what moved (`HoldProbe.Cause`). The bottom-bounce
+checks no longer fail on one blank sample (#4301): they report the worst run of blank frames
+while scrolling and the total blank time, and fail past 100 ms in one run, past 250 ms in
+all, or on a blank view once nothing moves (`BlankRun`). Both bounds apply on every
+architecture: x64 used to fail on one blank sample, and that strictness is deliberately
+given up for a measured bound. A blank that begins and ends inside one gap between samples
+is not seen by this check. The self-test's result, measured lines included, is printed to
+the job log on every run, passing or not (`build/app-self-test.ps1`).
 The reported x64 failure is intermittent: one green run is neither a reproduced
 failure nor proof that it is fixed. Cause capture must come from a failing run.
 
