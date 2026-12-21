@@ -148,6 +148,18 @@ public sealed class ResumableRetentionTests : IDisposable
         Assert.False(Directory.Exists(Path.Combine(home, "session-state-archive", plain)));
     }
 
+    [Fact]
+    public void On_disk_restore_recreates_a_missing_session_state_folder()
+    {
+        var id = Guid.NewGuid().ToString("D");
+        var archived = Path.Combine(home, "session-state-archive", id);
+        Directory.CreateDirectory(archived);
+        File.WriteAllText(Path.Combine(archived, "events.jsonl"), "{}");
+
+        Assert.True(new CopilotResumableFolders(home, _ => false).Restore(id));
+        Assert.True(File.Exists(Path.Combine(home, "session-state", id, "events.jsonl")));
+    }
+
     // #8170 read: the dry run reports what a real pass would do, so a folder the mover would refuse is not counted as moved.
     [Fact]
     public void On_disk_a_dry_run_counts_a_folder_whose_archive_already_exists_as_a_real_pass_does()
