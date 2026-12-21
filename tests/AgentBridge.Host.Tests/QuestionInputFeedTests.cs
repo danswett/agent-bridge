@@ -51,11 +51,32 @@ public sealed class QuestionInputFeedTests
         var subscription = source.Subscribe();
         subscription.Channel.Writer.TryWrite(new(Events.SessionUpsert, Waiting(), 1));
         subscription.Channel.Writer.TryComplete();
-        var feed = new SessionService.Feed(subscription, patch, new SessionService.Subscriber(), TimeProvider.System, TimeSpan.Zero, person: person);
+        var feed = new SessionService.Feed(subscription, patch, new SessionService.Subscriber(), TimeProvider.System, TimeSpan.Zero, person: () => person);
         var channel = new Capture();
         await feed.RunAsync(channel, _ => { });
         Assert.Contains(channel.Sent, s => s.Contains("private question text", StringComparison.Ordinal));
         Assert.Equal(person, channel.Sent.Any(s => s.Contains(Secret, StringComparison.Ordinal)));
+    }
+
+    // A pipe that subscribed as the person and is credentialed afterwards (agent.hello) is asked again at each send:
+    // a change held for the quiet interval, or a patch, carries no input once it is an agent's (#8481 review).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_subscriber_credentialed_after_subscribing_is_sent_no_input(bool patch)
+    {
+        var source = new FleetPublisherTests.Source { Sessions = [] };
+        var subscription = source.Subscribe();
+        var person = true;
+        var feed = new SessionService.Feed(subscription, patch, new SessionService.Subscriber(), TimeProvider.System, TimeSpan.Zero, person: () => person);
+        var channel = new Capture();
+        person = false;
+        subscription.Channel.Writer.TryWrite(new(Events.SessionUpsert, Waiting(), 1));
+        subscription.Channel.Writer.TryWrite(new(Events.SessionUpsert, Waiting() with { Title = "changed" }, 2));
+        subscription.Channel.Writer.TryComplete();
+        await feed.RunAsync(channel, _ => { });
+        Assert.Contains(channel.Sent, s => s.Contains("private question text", StringComparison.Ordinal));
+        Assert.DoesNotContain(channel.Sent, s => s.Contains(Secret, StringComparison.Ordinal));
     }
 
     sealed class HistorySource(HistoryTurn turn) : ISessionSource
