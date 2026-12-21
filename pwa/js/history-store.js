@@ -260,8 +260,13 @@ export class HistoryStore {
     }
     if (gen !== e.generation) { return; }
     if (result.stale) { this.#fail(e, 'newest', 'the machine called a request with no cursor stale', true); return; }
-    if (result.turns) { e.replies = Number.isSafeInteger(result.replyCount) ? { count: result.replyCount, lastReply: result.lastReply ?? null, lastTurn: result.lastReplyTurn ?? null } : null; }
+    this.#replies(e, result);
     this.#land(e, result, 'newest', started);
+  }
+
+  // Only a newest page (no cursor) says the replies; every one that does replaces what was held.
+  #replies(e, result) {
+    if (result.turns) { e.replies = Number.isSafeInteger(result.replyCount) ? { count: result.replyCount, lastReply: result.lastReply ?? null, lastTurn: result.lastReplyTurn ?? null } : null; }
   }
 
   async #earlier(e, gen, keepLatest) {
@@ -299,6 +304,7 @@ export class HistoryStore {
         continue;
       }
       if (!result.turns) { this.#land(e, result, 'earlier', started); return; }
+      if (cursor === null) { this.#replies(e, result); }
       let oldest;
       if (collecting) {
         pending.push(result);
