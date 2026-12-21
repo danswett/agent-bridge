@@ -257,6 +257,9 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     // have no session. Null when this host cannot launch.
     public Func<IReadOnlyList<TrustQuestion>>? TrustQuestions { get; set; }
 
+    // Native (APNs) registrations; null on a host that cannot send them, which refuses push.apns.*.
+    readonly ApnsStore? apns;
+
     public PushNotifier(ISessionSource source, MachineInfo machine, PushStore store, PushOptions? options = null, Action<string>? log = null, TimeProvider? time = null,
         RemoteAuthorization? trust = null, ApnsStore? apns = null)
     {
@@ -267,6 +270,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         this.log = log ?? (_ => { });
         this.time = time ?? TimeProvider.System;
         this.trust = trust;
+        this.apns = apns;
         source.Changed += OnChanged;
         var now = this.time.GetUtcNow();
         lock (gate)
@@ -327,6 +331,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 if (dropped > 0) { log($"signed in to another account: dropped {dropped} push subscription(s)"); }
                 outbox.Clear();
                 shownOn.Clear();
+                if (apns?.Bind(next.AccountId) is > 0 and var native) { log($"signed in to another account: dropped {native} native push registration(s)"); }
                 // The new account's devices have heard nothing yet.
                 signInSent.Clear();
             }
@@ -495,7 +500,8 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
 
     internal object? Handle(PushPeer peer, string op, JsonElement data)
     {
-        if (op is not (Ops.PushSubscribe or Ops.PushUnsubscribe or Ops.PushList)) { return null; }
+        if (op is not (Ops.PushSubscribe or Ops.PushUnsubscribe or Ops.PushList
+            or ApnsPushRequest.Subscribe or ApnsPushRequest.Unsubscribe or ApnsPushRequest.List)) { return null; }
         // Push goes straight to a device, around the relay's account boundary, so the host
         // keeps it itself: only a device of the account this host is signed in to, which that
         // account's relay connection lists, may register, list or remove.
@@ -510,6 +516,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         {
             throw new InvalidOperationException("notifications require a current full-key person pin");
         }
+        if (op.StartsWith(ApnsPushRequest.Capability + ".", StringComparison.Ordinal)) { return Native(peer, op, data, grant); }
         switch (op)
         {
             case Ops.PushSubscribe:
@@ -537,6 +544,34 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 }
             default:
                 return new PushListResult([.. store.All.Select(s => new PushDevice(s.Device, s.Name, ServiceOf(s.Endpoint), s.Since, s.Device == peer.Device))]);
+        }
+    }
+
+    // push.apns.* behind the same gate as push.*. Never downgraded to Web Push, and the token is never logged.
+    object Native(PushPeer peer, string op, JsonElement data, TrustedPeerLease? grant)
+    {
+        if (apns is null) { throw new InvalidOperationException("this host does not support native push"); }
+        ApnsPushRequest request;
+        try { request = ApnsPushRequest.Read(op, data); }
+        catch (JsonException e) { throw new ArgumentException(e.Message); }
+        var who = peer.Device[..Math.Min(8, peer.Device.Length)];
+        switch (op)
+        {
+            case ApnsPushRequest.Subscribe:
+                {
+                    var name = Clean(request.Device) ?? Clean(peer.Name) ?? "device";
+                    apns.Put(new ApnsRegistration(peer.Device, name, request.Target!, request.Token!, request.KeyId!, request.Keys!.P256dh, request.Keys.Auth, time.GetUtcNow(), grant));
+                    log($"native push registration from {name} ({who}, apns:{request.Target}); {apns.Count} in all");
+                    return new PushSubscribeResult(true, apns.Count);
+                }
+            case ApnsPushRequest.Unsubscribe:
+                {
+                    var removed = apns.Remove(peer.Device, request.Target!);
+                    if (removed) { log($"native push registration removed by {who} (apns:{request.Target}); {apns.Count} left"); }
+                    return new PushUnsubscribeResult(removed);
+                }
+            default:
+                return new PushListResult([.. apns.All.Select(r => new PushDevice(r.Device, r.Name, "apns:" + r.Target, r.Since, r.Device == peer.Device))]);
         }
     }
 
