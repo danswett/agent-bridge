@@ -566,7 +566,7 @@ neither boolean nor null, is the same configuration problem.
 ## Script credentials at the machine
 
 Script credentials are managed in the Slipgates app (Settings > Script credentials). `agent-bridge-host scripts add|revoke|grant-fleet|revoke-fleet <name> [--profile <name>]` changes nothing and produces no stdout: outside agent sessions it writes an app-only notice to stderr and exits 4, or a usage message and exit 2 for invalid arguments; inside an agent session it refuses first with exit 4.
-The app needs a host serving the same profile at the same elevation. Agent sessions, credentialed
+The app needs a host of the same user serving the same profile, and not an elevated host if the app is not elevated. Agent sessions, credentialed
 connections, the relay and other local programs cannot manage script credentials. This is a
 same-user safety rail, not a security boundary ([local pipe](protocol/local-pipe.md#who-may-manage-the-host)).
 Names are 1 to 64 ASCII letters, digits, `.`, `_` or `-`, excluding `.` and `..`.

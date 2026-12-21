@@ -46,18 +46,20 @@ The name is not a secret. What keeps others out:
   elevated.
 * The host creates the first instance with `FILE_FLAG_FIRST_PIPE_INSTANCE`. If something
   already holds the name, the host exits rather than share it.
-* The client connects with `PipeOptions.CurrentUserOnly`, which checks that the pipe's
-  owner is the client's own token owner: another user's pipe fails, and so does a host at
-  a different elevation. While no host is listening it looks for the pipe again every
+* The client connects, then reads the process serving the pipe
+  (`GetNamedPipeServerProcessId`) and talks to it only if it runs as the client's own user,
+  elevated or not (#9085). Not `CurrentUserOnly`: it compares the pipe's owner with the
+  token's owner, which is Administrators in an elevated shell. While no host is listening it looks for the pipe again every
   25 ms until its timeout, holding no thread in between (`ConnectAsync` would spin on a
   thread-pool thread for the whole wait).
 * For each connection the host reads the client's process (`GetNamedPipeClientProcessId`)
-  and refuses it unless the process runs as the same user, at the same elevation as the
-  host. A process it cannot identify is refused.
+  and refuses it unless the process runs as the same user. An elevated process of that user
+  is served; an unelevated one is refused by an elevated host. A process it cannot identify
+  is refused.
 * Every refusal is typed (#9085): `unverified` (the process could not be identified),
-  `other-user`, `elevation-mismatch` (an elevated command line against a host that is not,
-  or the reverse) and, client-side, `pipe-owner` (the connect itself failed because the pipe's
-  owner differs, as when an elevated command line meets a medium host). `send` prints
+  `other-user`, `elevation-mismatch` (an unelevated process against an elevated host) and, client-side,
+  `pipe-owner` (the pipe is served by another user, the serving user could not be read, or
+  the connect was denied, as when an unelevated command line meets an elevated host). `send` prints
   `send: not sent; refused <code>: <reason>`; nothing left the caller.
 
 One host runs per profile: `serve` holds `<profile>/host.lock`, and a second one exits
@@ -125,7 +127,7 @@ A refused client receives one event, then an error response to its first request
 the connection closes:
 
 ```json
-{ "ev": "local.refused", "seq": 1, "data": { "reason": "the app runs elevated and the host does not", "code": "elevation-mismatch" } }
+{ "ev": "local.refused", "seq": 1, "data": { "reason": "the host runs as administrator and this process does not; ...", "code": "elevation-mismatch" } }
 ```
 
 ## Who may manage the host

@@ -76,10 +76,9 @@ public sealed class LocalServer : IAsyncDisposable
         var identity = WindowsIdentity.GetCurrent();
         var user = identity.User!;
         var security = new PipeSecurity();
-        // Owned by the token's default owner, which is what a CurrentUserOnly client compares
-        // with its own: the user, or Administrators in an elevated administrator's token. So an
-        // app and a host at the same elevation agree, and a mismatch fails at the client before
-        // the host's own elevation check. Only this user, never over the network.
+        // Owned by the token's default owner. The client checks the serving process's user, not
+        // this owner, so the same user elevated gets in (#9085). Only this user, never over the
+        // network.
         security.SetOwner(identity.Owner ?? user);
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
         security.AddAccessRule(new PipeAccessRule(user, PipeAccessRights.FullControl, AccessControlType.Allow));

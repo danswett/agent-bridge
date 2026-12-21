@@ -39,11 +39,10 @@ public static class LocalClient
         Stream stream;
         if (OperatingSystem.IsWindows())
         {
-            // CurrentUserOnly: the connection fails unless the pipe's owner is this process's
-            // token owner, so a pipe another user created under the name is never talked to. An
-            // elevated administrator's token owner is Administrators, so a host and an app at
-            // different elevations fail here too.
-            var pipe = new NamedPipeClientStream(".", endpoint.Address, PipeDirection.InOut, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            // Not CurrentUserOnly: it compares the pipe's owner with this token's owner, which is
+            // Administrators in an elevated shell, so the same user elevated was shut out (#9085).
+            // The server process's user is checked after the connect instead.
+            var pipe = new NamedPipeClientStream(".", endpoint.Address, PipeDirection.InOut, PipeOptions.Asynchronous);
             try
             {
                 await ConnectPipeAsync(pipe, wait, ct);
@@ -57,6 +56,11 @@ public static class LocalClient
             {
                 await pipe.DisposeAsync();
                 throw PipeOwnerRefusal(e);
+            }
+            if (PeerPolicy.RefuseServer(WindowsPeers.ServerUser(pipe), WindowsPeers.CurrentUser()) is { } refused)
+            {
+                await pipe.DisposeAsync();
+                throw new LocalRefusedException(refused.Reason, refused.Code);
             }
             stream = pipe;
         }
@@ -148,10 +152,10 @@ public static class LocalClient
         catch (Exception e) when (e is IOException or HostErrorException && Refusal(channel) is { } refused) { throw refused; }
     }
 
-    // The connect itself failed CurrentUserOnly. Typically an elevated shell (whose token owner
-    // is Administrators) reaching a host that is not elevated, or the reverse (#9085).
+    // The pipe's access list refused the connect: another user's pipe, or an unelevated process
+    // reaching an elevated host (#9085).
     internal static LocalRefusedException PipeOwnerRefusal(UnauthorizedAccessException e) => new(
-        $"the host's pipe belongs to another user, or one of the host and this process runs as administrator and the other does not; run both at the same elevation ({e.Message})",
+        $"the host's pipe belongs to another user, or the host runs as administrator and this process does not; start the host as the signed-in user ({e.Message})",
         PeerRefusal.PipeOwner);
 
     static LocalRefusedException? Refusal(IClientChannel channel)

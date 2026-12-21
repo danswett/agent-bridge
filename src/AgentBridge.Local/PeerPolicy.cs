@@ -7,7 +7,8 @@ using System.Security.Principal;
 namespace AgentBridge.Local;
 
 // Who is on the other end of a pipe connection: the client process, its user and whether it
-// runs elevated. The host serves only its own user at its own elevation. Ancestry is the
+// runs elevated. The host serves only its own user, elevated or not, and never lets an
+// unelevated process reach an elevated host. Ancestry is the
 // process and its ancestors, nearest first (ProcessChain), from which the host tells its app
 // from an agent session; unknown when they could not be traced, as on a Unix socket for now.
 public sealed record PipePeer(int ProcessId, string? User, bool? Elevated, string? ProcessName)
@@ -23,8 +24,8 @@ public sealed record PeerRefusal(string Code, string Reason)
     public const string Unverified = "unverified";
     public const string OtherUser = "other-user";
     public const string ElevationMismatch = "elevation-mismatch";
-    // The client could not open the pipe at all: its owner is not this token's owner, which is
-    // another user, or an elevated process (owner Administrators) reaching an unelevated host.
+    // The pipe is not this user's: its server runs as another user, or its access list shut
+    // this process out (an unelevated process reaching an elevated host's pipe).
     public const string PipeOwner = "pipe-owner";
 }
 
@@ -39,14 +40,22 @@ public static class PeerPolicy
     {
         if (peer.User is null || peer.Elevated is null) { return new(PeerRefusal.Unverified, "the host could not verify the connecting process"); }
         if (!string.Equals(peer.User, selfUser, StringComparison.OrdinalIgnoreCase)) { return new(PeerRefusal.OtherUser, "the host serves only the user it runs as"); }
-        if (peer.Elevated != selfElevated)
+        // The same user elevated is still that user (#9085): an admin shell's send reaches an
+        // unelevated host. Only the reverse is refused, since it would hand an unelevated
+        // process an administrator's host.
+        if (peer.Elevated == false && selfElevated)
         {
-            return new(PeerRefusal.ElevationMismatch, selfElevated
-                ? "the host runs as administrator and this process does not; start the host as the signed-in user, or run this process as administrator"
-                : "this process runs as administrator and the host does not; run it from a shell that is not elevated");
+            return new(PeerRefusal.ElevationMismatch, "the host runs as administrator and this process does not; start the host as the signed-in user, or run this process as administrator");
         }
         return null;
     }
+
+    // The client's half: the process serving the pipe must run as this user, so a pipe another
+    // user created under the name is never talked to. Its elevation does not matter.
+    public static PeerRefusal? RefuseServer(string? serverUser, string selfUser) =>
+        serverUser is null ? new(PeerRefusal.PipeOwner, "this process could not verify who serves the host's pipe")
+        : !string.Equals(serverUser, selfUser, StringComparison.OrdinalIgnoreCase) ? new(PeerRefusal.PipeOwner, "the host's pipe is served by another user")
+        : null;
 }
 
 [SupportedOSPlatform("windows")]
@@ -81,6 +90,21 @@ static class WindowsPeers
         finally { CloseHandle(process); }
     }
 
+    // The user the process serving a client's pipe runs as; null when it cannot be read.
+    public static string? ServerUser(NamedPipeClientStream pipe)
+    {
+        if (!GetNamedPipeServerProcessId(pipe.SafePipeHandle, out var pid)) { return null; }
+        var process = OpenProcess(ProcessQueryLimitedInformation, false, pid);
+        if (process == IntPtr.Zero) { return null; }
+        try
+        {
+            if (!OpenProcessToken(process, TokenQuery, out var token)) { return null; }
+            try { using var identity = new WindowsIdentity(token); return identity.User?.Value; }
+            finally { CloseHandle(token); }
+        }
+        finally { CloseHandle(process); }
+    }
+
     static bool? IsElevated(IntPtr token)
     {
         var size = Marshal.SizeOf<int>();
@@ -99,6 +123,9 @@ static class WindowsPeers
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool GetNamedPipeClientProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint processId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe, out uint processId);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern IntPtr OpenProcess(uint access, bool inherit, uint processId);

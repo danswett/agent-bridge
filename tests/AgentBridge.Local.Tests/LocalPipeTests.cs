@@ -445,16 +445,11 @@ public sealed class PeerPolicyTests
     public void Another_user_is_refused() =>
         Assert.Equal(new PeerRefusal(PeerRefusal.OtherUser, "the host serves only the user it runs as"), PeerPolicy.Refuse(new PipePeer(10, "S-1-5-21-1-2-3-1002", false, "x"), Me, false));
 
-    // #9085: an elevated CLI (agent-bridge-host send from an admin shell) is refused too, so the
-    // reason names the process and both ways out, not "the app".
+    // #9085: an elevated CLI (agent-bridge-host send from an admin shell) is the same user, so an
+    // unelevated host serves it.
     [Fact]
-    public void An_elevated_process_is_refused_by_an_unelevated_host_with_a_typed_code()
-    {
-        var refusal = PeerPolicy.Refuse(new PipePeer(10, Me, true, "x"), Me, selfElevated: false)!;
-        Assert.Equal(PeerRefusal.ElevationMismatch, refusal.Code);
-        Assert.Contains("this process runs as administrator and the host does not", refusal.Reason);
-        Assert.DoesNotContain("app", refusal.Reason);
-    }
+    public void The_same_user_elevated_is_let_in_by_an_unelevated_host() =>
+        Assert.Null(PeerPolicy.Refuse(new PipePeer(10, Me, true, "x"), Me, selfElevated: false));
 
     [Fact]
     public void An_unelevated_process_is_refused_by_an_elevated_host_with_a_typed_code()
@@ -468,8 +463,21 @@ public sealed class PeerPolicyTests
     public void A_process_the_host_cannot_identify_is_refused() =>
         Assert.Equal(new PeerRefusal(PeerRefusal.Unverified, "the host could not verify the connecting process"), PeerPolicy.Refuse(new PipePeer(10, null, null, null), Me, false));
 
-    // The client side of the same mismatch: CurrentUserOnly fails the connect before the host
-    // sees it, because an elevated token's owner is Administrators.
+    // The client's check: the pipe's server must run as this user, at any elevation.
+    [Fact]
+    public void A_pipe_served_by_this_user_is_talked_to() =>
+        Assert.Null(PeerPolicy.RefuseServer(Me, Me));
+
+    [Fact]
+    public void A_pipe_served_by_another_user_is_a_pipe_owner_refusal() =>
+        Assert.Equal(PeerRefusal.PipeOwner, PeerPolicy.RefuseServer("S-1-5-21-1-2-3-1002", Me)!.Code);
+
+    [Fact]
+    public void A_pipe_whose_server_cannot_be_read_is_a_pipe_owner_refusal() =>
+        Assert.Equal(PeerRefusal.PipeOwner, PeerPolicy.RefuseServer(null, Me)!.Code);
+
+    // An access-list refusal at the connect: another user's pipe, or an unelevated process
+    // reaching an elevated host.
     [Fact]
     public void A_pipe_owned_by_another_token_owner_is_a_typed_refusal_naming_elevation()
     {

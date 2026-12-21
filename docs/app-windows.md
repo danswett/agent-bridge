@@ -396,10 +396,9 @@ This is not yet a complete first-run wizard or a clean-machine qualification.
 * **Who may connect:** the pipe's DACL grants the current user only and denies `NETWORK`;
   the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a pipe someone
   else created first under the name makes the host fail loudly rather than share it; the
-  client opens with `CurrentUserOnly`, which checks the pipe's owner; the host refuses a
-  client process of another user, or of a different elevation (a medium-integrity app
-  must not drive an elevated host, and an elevated app talking to an unelevated host is
-  a sign something is wrong). macOS and Linux use a Unix socket in the profile folder,
+  client talks only to a pipe served by its own user; the host refuses a client process of
+  another user, or an unelevated one when the host is elevated (a medium-integrity app
+  must not drive an elevated host). The same user elevated is served (#9085). macOS and Linux use a Unix socket in the profile folder,
   which is `0700`.
 * **Host management ops are local-only** (`host.status`, `host.subscribe`, `host.signIn`,
   `host.settings`, `host.restart`, `host.stop`): the relay path never dispatches them.
