@@ -394,6 +394,27 @@ public sealed class UiHangWatchdogTests
     }
 
     [Fact]
+    public void Recovery_between_the_hang_check_and_the_state_read_cannot_replace_the_logged_pre_hang_state()
+    {
+        var state = "focus: Button 'BeforeHang'";
+        var watchdog = Watchdog(uiState: () => state, recordHang: _ =>
+        {
+            state = "focus: Button 'Recovered'";
+            ui.Run();
+        });
+        watchdog.Tick();
+        ui.Run();
+        time.Advance(Beat);
+
+        Hang(watchdog, TimeSpan.FromSeconds(18));
+
+        var snapshot = Assert.Single(said, line => line.Contains("last UI state", StringComparison.Ordinal));
+        Assert.Contains("BeforeHang", snapshot);
+        Assert.DoesNotContain("Recovered", snapshot);
+        Assert.Contains("21 s before", snapshot);
+    }
+
+    [Fact]
     public void A_ui_state_reader_that_throws_never_stops_the_ping_being_answered_and_is_said_unavailable()
     {
         var watchdog = Watchdog(uiState: () => throw new InvalidOperationException("the tree is gone"));

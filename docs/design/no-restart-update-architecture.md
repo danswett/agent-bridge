@@ -75,6 +75,9 @@ takes no session lock; the card says Ready only after validation (#2279).
 Keep three managed slots (active, rollback until next success, staging), plus older leased slots
 (app N with host N+2, for example). Delete only after the last lease ends. Count leased slots in
 pre-staging free space; refuse/defer with `low-disk` (epic item 7), never fill the disk.
+On main (U9b): `SlotPreparation.Prepare` and `SlotMigration.Prepare` check the root's volume before writing (payload
+expanded size, plus the package when uncached, plus max(10%, 256 MiB)); short or unreadable, the install is deferred
+as Refused with code `low-disk`, no backoff. Retention is #8100.
 
 ## 4. (b) Swap with no restart
 
@@ -243,6 +246,9 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    still stands as the takeover), then the record, then the writer intent once its helper provably exited (otherwise
    no-handoff reconciliation clears it later). Still to come: recovery clears its transaction before any rollback
    health gate (U5).
+   `UpdateObserverLoop` (U4) is the root observer's loop around it: each look carries on a recovery already
+   begun, leaves terminal failed recovery, and otherwise reconciles under the lock, completing a published switch
+   pending health. A relaunched observer finds the old pair gone and does not exit it again. No caller yet.
 7. **Recovery** if exit/health deadlines pass, a gate fails, or a host crashes before passing.
    The **root alias** serializes recovery and commit with the same OS package-writer mutex.
    **Hung-owner takeover:** the pre-armed writer intent applies even before baseline persistence/
