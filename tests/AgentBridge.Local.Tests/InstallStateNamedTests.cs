@@ -247,4 +247,49 @@ public sealed class InstallStateNamedTests : IDisposable
             foreach (var link in new[] { Full(V2), Path.Combine(outside, "round"), through }) { Directory.Delete(link); }
         }
     }
+
+    [Fact]
+    public void A_listed_file_reached_through_a_link_below_the_folder_does_not_count()
+    {
+        var runtime = Directory.CreateDirectory(Path.Combine(Full(V1), "runtime")).FullName;
+        File.WriteAllText(Path.Combine(runtime, "AgentBridge.dll"), "runtime");
+        var ours = Program(Full(V1));
+        Record(V1);
+        Assert.True(InstallStateFile.InNamedFolder(root, ours, out var why), why);
+        var elsewhere = Directory.CreateDirectory(Path.Combine(root, "outside", "runtime")).FullName;
+        File.WriteAllText(Path.Combine(elsewhere, "AgentBridge.dll"), "RUNTIME");
+        Directory.Delete(runtime, recursive: true);
+        Link(runtime, elsewhere);
+        try
+        {
+            Assert.False(InstallStateFile.InNamedFolder(root, ours, out why));
+            Assert.Equal("runtime/AgentBridge.dll is below a link", why);
+        }
+        finally { Directory.Delete(runtime); }
+    }
+
+    [Fact]
+    public void A_name_that_differs_only_in_case_is_the_listed_file_only_where_the_file_system_says_so()
+    {
+        var ours = Program(Full(V1));
+        Record(V1);
+        var other = Path.Combine(Full(V1), "agentbridge.exe");
+        bool Kept(string path, string name, out string? why)
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+            return KeptVerification.Matches(root, V1, name, file, out why);
+        }
+        if (File.Exists(other))
+        {
+            // Case-insensitive: one file, by either name.
+            Assert.True(Kept(other, "agentbridge.exe", out var why), why);
+            return;
+        }
+        // Case-sensitive: a second file of the same length beside the verified one is not it.
+        File.WriteAllText(other, "PROGRAM");
+        Assert.True(InstallStateFile.InNamedFolder(root, ours, out var said), said);
+        Assert.False(InstallStateFile.InNamedFolder(root, other, out said));
+        Assert.False(Kept(other, "agentbridge.exe", out _));
+        Assert.False(Kept(Path.Combine(Full(V1), "AgentBridge.exe"), "x\\AgentBridge.exe", out _));
+    }
 }
