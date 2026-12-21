@@ -72,7 +72,7 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
 
     SemaphoreSlim Gate(string roleId) => gates.GetOrAdd(roleId, _ => new SemaphoreSlim(1, 1));
 
-    async Task<SeatClaim> ClaimLockedAsync(string roleId, string roleClass, string sessionId, string activationId, CancellationToken ct)
+    async Task<SeatClaim> ClaimLockedAsync(string roleId, string roleClass, string sessionId, string activationId, CancellationToken ct, bool recover = false)
     {
         var opened = await RequestAsync(id => new { t = "seat-open", id, roleId, roleClass }, ct);
         if (Error(opened) is { } refused) { return new(refused, roleId, 0); }
@@ -84,8 +84,10 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
             var seat = read!.Value.GetProperty("seat");
             var epoch = seat.GetProperty("holderEpoch").GetInt32();
             var binding = seat.GetProperty("binding");
-            if (binding.GetProperty("state").GetString() == "active" && binding.GetProperty("holderSessionId").GetString() == sessionId
-                && binding.GetProperty("activationId").GetString() == activationId)
+            var state = binding.GetProperty("state").GetString();
+            var own = binding.TryGetProperty("holderSessionId", out var holder) && holder.GetString() == sessionId
+                && binding.TryGetProperty("activationId", out var bound) && bound.GetString() == activationId;
+            if (state == "active" && own)
             {
                 // Adopted only if this host can renew it: the relay checks that this host claimed it and still hosts the session.
                 var renewed = await RequestAsync(id => new { t = "seat-renew", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct);
@@ -93,6 +95,9 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
                 held[roleId] = new(roleId, sessionId, activationId, epoch, time.GetUtcNow(), RoleClass: roleClass);
                 return new(null, roleId, epoch);
             }
+            // #9246: a take-back claims only its own pending binding (the relay refuses that once quiesced or ended), at the epoch read;
+            // a seat a person or a kill vacated, or another session took, is never claimed afresh.
+            if (recover && !(state == "quiescing" && own)) { return new("stale", roleId, 0); }
             var claimed = await RequestAsync(id => new { t = "seat-claim", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct);
             if (Error(claimed) is not { } failed)
             {
@@ -234,7 +239,8 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
             } is var next && (error is "stale" or "closed" or "killed" || next.Lapsed(now)) ? null : next) is null)
         {
             log?.Invoke($"role seat: binding lost ({error})");
-            // Not ended by the session: taken back once if it only lapsed (a quiesced or otherwise held seat refuses that, and the
+            // Not ended by the session: taken back once if it only lapsed, its own binding still held or pending (a vacated seat, or one
+            // another took, is left alone; a quiesced or otherwise held seat refuses the claim, and the
             // session runs unseated; its end still ends the pending binding from the relay's record). Never after its end was asked for.
             if (wasHeld && error != "killed" && b.RoleClass.Length > 0)
             {
@@ -243,7 +249,7 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
                 try
                 {
                     if (!held.ContainsKey(b.RoleId) && !ended.ContainsKey((b.RoleId, b.SessionId, null)) && !ended.ContainsKey((b.RoleId, b.SessionId, b.ActivationId)))
-                    { await ClaimLockedAsync(b.RoleId, b.RoleClass, b.SessionId, b.ActivationId, default); }
+                    { await ClaimLockedAsync(b.RoleId, b.RoleClass, b.SessionId, b.ActivationId, default, recover: true); }
                 }
                 catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { }
                 finally { gate.Release(); }
