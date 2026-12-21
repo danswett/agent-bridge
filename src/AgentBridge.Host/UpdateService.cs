@@ -224,7 +224,7 @@ public sealed class UpdateService
     // Why Update now can't be pressed now, as UpdateNowWhy's code (each the same word as the press's
     // refusal code), or null when it can: the switch on, the machine not read-only, the app running,
     // installed and new enough, no agent sign-in under way, no other Update now downloading or
-    // leaving, and a restart slot free, its own or the shared cap's (settled Q7).
+    // leaving. No restart slot is needed: updates are taken as often as they are offered (owner, Dec 14 15:09).
     (string? Why, DateTimeOffset? At) WhyNot(UpdateState s, UpdateNowParts parts, Func<string?> readOnly)
     {
         if (!parts.Manage.RemoteManageOn) { return (UpdateNowWhy.Disabled, null); }
@@ -232,9 +232,7 @@ public sealed class UpdateService
         if (!s.Installer) { return (UpdateNowWhy.Unavailable, null); }
         if (!Volatile.Read(ref carries)) { return (UpdateNowWhy.OldApp, null); }
         if (parts.Manage.SignInPending) { return (UpdateNowWhy.SignIn, null); }
-        if (UnderWay(s)) { return (UpdateNowWhy.Busy, null); }
-        var (free, next) = parts.Manage.UpdateNowSlot();
-        return free ? (null, null) : (UpdateNowWhy.RestartCap, next);
+        return UnderWay(s) ? (UpdateNowWhy.Busy, null) : (null, null);
     }
 
     // Another Update now downloading or leaving: one the app has not taken yet, one it carries out
@@ -529,9 +527,8 @@ public sealed class UpdateService
         UpdateState state;
         lock (gate) { state = StateLocked(); }
         // Each the same word as updateNowWhy, read afresh: read-only by the acting answer.
-        var (why, next) = WhyNot(state, parts, ReadOnly);
-        var whenIdle = why == UpdateNowWhy.RestartCap;
-        if (why is not null && !whenIdle)
+        var (why, _) = WhyNot(state, parts, ReadOnly);
+        if (why is not null)
         {
             return RefusedNow(peer, why, why switch
             {
@@ -540,8 +537,7 @@ public sealed class UpdateService
                 UpdateNowWhy.Unavailable => state.Unavailable ?? NoApp,
                 UpdateNowWhy.OldApp => "the app on this machine is too old to carry out Update now; Install still works",
                 UpdateNowWhy.SignIn => "an agent sign-in is under way on this machine, and a restart would cancel it",
-                UpdateNowWhy.Busy => "another Update now is already under way on this machine",
-                _ => $"Update now has used its restarts for the last 6 hours; the next is allowed at {ManageService.Clock(next ?? time.GetUtcNow())}",
+                _ => "another Update now is already under way on this machine",
             });
         }
         if (state.Available != args.Release)
@@ -555,7 +551,7 @@ public sealed class UpdateService
         }
         // Consent is checked before acceptance. Within its 15 minutes, later activity must not
         // turn this press into a wait for a quiet moment.
-        if (!whenIdle && Busy(parts).CoveredBy(args.Accept) != UpdateBusyView.Cover.Covered)
+        if (Busy(parts).CoveredBy(args.Accept) != UpdateBusyView.Cover.Covered)
         {
             log($"update now from {press.By}: more is busy than the person confirmed; asked to confirm again");
             return new UpdateCommandResult(UpdateAck.Confirm, "more is busy here than the confirmation covered") { State = State() };
@@ -572,9 +568,8 @@ public sealed class UpdateService
             else if (Volatile.Read(ref departing) == 1 || asks.Any(a => a.Now is not null) || Carrying(StateLocked())) { refused = "another Update now is already under way on this machine"; }
             else
             {
-                // A capped press becomes ordinary Install: no signed departure authority or slot.
-                // Otherwise keep the command so its departure can be verified again after a restart.
-                if (!record!.Answer(press.Request, "accepted", null, null, whenIdle ? null : signed))
+                // The command is kept so its departure can be verified again after a restart.
+                if (!record!.Answer(press.Request, "accepted", null, null, signed))
                 {
                     refused = "this machine could not record acceptance, so the app was not asked";
                     refusalCode = ManageReason.Unavailable;
@@ -582,7 +577,7 @@ public sealed class UpdateService
                 else
                 {
                     asks.Add(new UpdateAsk(press.Request, UpdateAskKind.Install, press.By, time.GetUtcNow(),
-                        whenIdle ? null : new UpdateNowAsk(args.Release!, args.Accept, until)));
+                        new UpdateNowAsk(args.Release!, args.Accept, until)));
                 }
             }
         }
@@ -591,7 +586,7 @@ public sealed class UpdateService
         {
             log($"update now: Bad-release protection could not be checked on this machine ({notChecked}); {press.By} pressed Update now through the warning");
         }
-        log($"update {(whenIdle ? "when idle" : "now")} asked for by {press.By}{(press.Name.Length > 0 ? $" \"{press.Name}\"" : "")} for {args.Release}");
+        log($"update now asked for by {press.By}{(press.Name.Length > 0 ? $" \"{press.Name}\"" : "")} for {args.Release}");
         AsksChanged?.Invoke();
         return new UpdateCommandResult(UpdateAck.Accepted) { State = State() };
     }
@@ -729,9 +724,8 @@ public sealed class UpdateService
                 protection = await RefreshPolicyAsync(cancellationToken);
                 parts.Eligibility.Refresh();
                 parts.OtherHosts.Refresh();
-                // In CommitUpdateNow's order: the restart allowance, then its callback's consent window, cancellation and
-                // policy, then the commit's own checks (eligibility among the purpose's conditions).
-                if (!parts.Manage.UpdateNowSlotLeft()) { return UpdateDeparture.Refused(UpdateCode.RestartCap); }
+                // In CommitUpdateNow's order: its callback's consent window, cancellation and policy, then the commit's own
+                // checks (eligibility among the purpose's conditions).
                 if (time.GetUtcNow() >= ends && Busy(parts).CoveredBy(null) is var stillBusy and not UpdateBusyView.Cover.Covered) { return UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(stillBusy)); }
                 cancellationToken.ThrowIfCancellationRequested();
                 if (PolicyCode(protection, press.Release, press.Batch, press.Unchecked) is { } changedPolicy) { return UpdateDeparture.Refused(changedPolicy); }
@@ -757,9 +751,9 @@ public sealed class UpdateService
             parts.Eligibility.Refresh();
             parts.OtherHosts.Refresh();
             UpdateDeparture? late = null;
-            var (departure, own, recorded) = parts.Manage.CommitUpdateNow(() =>
+            var departure = parts.Manage.CommitUpdateNow(() =>
             {
-                // Under the cap's lock: a busy machine past the consent window spends no slot.
+                // Under the cap's lock: a busy machine past the consent window commits nothing.
                 if (time.GetUtcNow() >= ends && Busy(parts).CoveredBy(null) is var after and not UpdateBusyView.Cover.Covered)
                 {
                     late = UpdateDeparture.Waiting(UpdateBusyView.WaitingCode(after));
@@ -779,9 +773,7 @@ public sealed class UpdateService
                 return parts.Lifecycle.CommitDeparture(held);
             });
             if (late is not null) { return late; }
-            // The restart slot could not be recorded: nothing was consumed or committed.
-            if (!recorded) { return UpdateDeparture.Refused(ManageReason.Unavailable); }
-            if (departure is null) { return UpdateDeparture.Refused(UpdateCode.RestartCap); }
+            if (departure is null) { return UpdateDeparture.Refused(ManageReason.Changed); }
             if (departure.Guard is not { } guard)
             {
                 return UpdateDeparture.Refused(departure.Kind switch
@@ -795,7 +787,6 @@ public sealed class UpdateService
             // Legacy sends no planned state, so nothing outside traces this restart to an update:
             // the host's own log does (SRE, settled decision 2).
             log($"restart for update: {state.Current ?? HostVersion} to {press.Release}, asked from {press.Signed.By}{(receipt.Value.Legacy ? "" : " (announced)")}" +
-                $"{(own ? "" : ", a slot of the shared restart cap")}" +
                 $"{(NotChecked(protection) is { } notChecked ? $", bad-release protection {notChecked}: the person pressed through the warning" : "")}");
             _ = parts.Manage.NotifyUpdate(press.Signed, $"was updated now to {press.Release}");
             return UpdateDeparture.Committed(guard.Transition.ToString());
