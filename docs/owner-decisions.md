@@ -15,6 +15,9 @@ own-account boundary and the kill switches still refuse. Not built yet.
 [#9064](https://github.com/danswett/agent-bridge/pull/9064) is approved; it is built as
 slices C1, C2 and C3, off by default.
 
+**Relayed by Chief S55 (u75): #55 device approval is Phase 2.**
+[#55](https://github.com/danswett/agent-bridge/issues/55) keeps its phase-2 label.
+
 **Recorded at Chief S55's request: only the person's app or a lead cancels a turn.**
 `turn.cancel` cancels another session's open turn only for the person's app or a
 person-launched lead session on its own live credential. A session cannot cancel its own
