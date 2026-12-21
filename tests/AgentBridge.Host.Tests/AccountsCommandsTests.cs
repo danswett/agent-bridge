@@ -20,6 +20,8 @@ public sealed class AccountsCommandsTests : IDisposable
     string? secret = Value;
     string? userToken;
     string login = "octo-work";
+    Action? during;
+    string? profileRoot;
 
     public void Dispose() => Directory.Delete(folder, true);
 
@@ -38,9 +40,10 @@ public sealed class AccountsCommandsTests : IDisposable
         (name, token, expected) =>
         {
             checks.Add((name, token, expected));
+            during?.Invoke();
             return Task.FromResult(expected is { } e && !string.Equals(e, login, StringComparison.OrdinalIgnoreCase)
                 ? LaunchAccount.Refuse($"token '{name}' belongs to {login}, not {e}") : LaunchAccount.Allowed(token));
-        }, output, error);
+        }, output, error, profileRoot);
 
     LaunchConfig Launch()
     {
@@ -192,6 +195,7 @@ public sealed class AccountsCommandsTests : IDisposable
         var listed = output.ToString();
         Assert.Contains("work\tagency\tas octo-work\tnot saved", listed);
         Assert.Contains("copilot: COPILOT_GITHUB_TOKEN from your user environment (default)", listed);
+        Assert.Contains("agency: COPILOT_GITHUB_TOKEN from your user environment (default)", listed);
         Assert.Contains("accounts import-env", listed);
 
         output.GetStringBuilder().Clear();
@@ -217,6 +221,52 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.Equal("copilot", Assert.Single(Launch().Tokens).Agent);
         Assert.Contains("unchanged", output.ToString());
         NoValueShown();
+    }
+
+    [Fact]
+    public async Task Import_env_refuses_a_config_serve_would_not_read_or_a_copilotAccount_changed_while_GitHub_answered()
+    {
+        userToken = EnvValue;
+        var config = Path.Combine(folder, HostSettings.FileName);
+        var malformed = """{"version":1,"launch":{"copilotAccount":"octo-work","agents":{"copilot":{"account":{"source":"env"}}}}}""";
+        File.WriteAllText(config, malformed);
+        Assert.Equal(1, await Run("import-env", "personal", "--use"));
+        Assert.Empty(checks);
+        Assert.Equal(malformed, File.ReadAllText(config));
+
+        File.WriteAllText(config, """{"version":1,"launch":{"copilotAccount":"octo-work"}}""");
+        during = () => File.WriteAllText(config, """{"version":1,"launch":{"copilotAccount":"octo-home"}}""");
+        Assert.Equal(1, await Run("import-env", "personal", "--use"));
+        Assert.Contains("changed while", error.ToString());
+        Assert.Empty(vault.Saved);
+        Assert.Equal("octo-home", Launch().CopilotAccount);
+        Assert.Empty(Launch().Tokens);
+    }
+
+    [Fact]
+    public async Task Remove_keeps_the_shared_value_while_another_profile_lists_uses_or_may_use_the_name()
+    {
+        profileRoot = Directory.CreateTempSubdirectory("ab-profiles-").FullName;
+        try
+        {
+            var other = Path.Combine(Directory.CreateDirectory(Path.Combine(profileRoot, "scratch")).FullName, HostSettings.FileName);
+            foreach (var config in new[] { """{"launch":{"tokens":[{"name":"work","agent":"copilot"}]}}""",
+                """{"launch":{"agents":{"agency":{"account":{"source":"token","name":"Work"}}}}}""", "{" })
+            {
+                File.WriteAllText(other, config);
+                Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+                Assert.Equal(0, await Run("remove", "work"));
+                Assert.Contains("stays in Credential Manager for profile scratch", output.ToString());
+                Assert.True(vault.Exists("AgentBridge/agent-token/work"));
+                Assert.Empty(Launch().Tokens);
+                Assert.Equal(config, File.ReadAllText(other));
+            }
+            File.WriteAllText(other, """{"launch":{"tokens":[{"name":"home","agent":"copilot"}]}}""");
+            Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+            Assert.Equal(0, await Run("remove", "work"));
+            Assert.Empty(vault.Saved);
+        }
+        finally { Directory.Delete(profileRoot, true); }
     }
 
     [Fact]
