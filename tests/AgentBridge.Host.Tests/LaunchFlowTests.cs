@@ -1549,6 +1549,29 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Single(starter.Specs);
     }
 
+    // #9067 (owner u74 C1): an agent's ungranted launch starts in an existing folder named by full path, outside every listed workspace;
+    // a name that is neither listed nor an existing folder is refused "workspace-unknown"; one inside an agent-excluded workspace stays "scope".
+    [Fact]
+    public async Task An_agents_ungranted_launch_starts_in_an_unlisted_folder_by_path_and_refuses_an_unknown_name()
+    {
+        var excluded = false;
+        var launcher = Launcher(Config(), agentExcludedWorkspace: _ => excluded);
+        LaunchRequest New(string workspace) => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = workspace, Permissions = "ask", Prompt = "go" };
+        var started = await launcher.LaunchWorkerAuditedAsync(New(elsewhere), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal(LaunchOutcome.Started, started.Outcome);
+        Assert.Equal(elsewhere, starter.Specs[0].WorkingDirectory);
+        foreach (var unknown in new[] { "nowhere", Path.Combine(elsewhere, "missing") })
+        {
+            var refused = await launcher.LaunchWorkerAuditedAsync(New(unknown), "agent:worker", _ => _ => { }, () => null);
+            Assert.Equal((LaunchOutcome.Refused, LaunchService.WorkspaceUnknownCode), (refused.Outcome, refused.Code));
+        }
+        excluded = true;
+        var inside = Directory.CreateDirectory(Path.Combine(app, "sub")).FullName;
+        Assert.Equal((LaunchOutcome.Refused, "scope"), Outcome(await launcher.LaunchWorkerAuditedAsync(New(inside), "agent:worker", _ => _ => { }, () => null)));
+        Assert.Single(starter.Specs);
+        static (LaunchOutcome, string?) Outcome(LaunchResult r) => (r.Outcome, r.Reason);
+    }
+
     // Self-review (Dec 15): an agent's resume still honours the person's agent workspace exclusions, for the workspace its folder is in.
     [Fact]
     public async Task An_agents_resume_into_a_workspace_excluded_for_agents_is_refused_scope()

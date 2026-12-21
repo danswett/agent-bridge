@@ -62,6 +62,9 @@ public static class Folders
         return false;
     }
 
+    // An ungranted launch's workspace given as a folder, not a label (#9067, owner u74 C1): a full path to a folder that exists.
+    public static bool IsExistingPath(string? workspace) => workspace is not null && Path.IsPathFullyQualified(workspace) && Physical(workspace) is not null;
+
     // The folder as it really is on disk, every component's link (junction, symlink) resolved,
     // or null when it does not exist or cannot be read.
     public static string? Physical(string path) => Physical(path, 0);

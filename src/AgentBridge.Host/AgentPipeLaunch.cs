@@ -202,8 +202,10 @@ public sealed class AgentPipeLaunch
         if (!ungranted && caller.Credential is { } local && callers.Check(local, principal, request.Request, request.Workspace, approved) is { Allowed: false } denied)
         { throw new InvalidOperationException($"refused: {denied.Reason}"); }
         // A resume reopens in the session's own folder, which the launch service holds to an approved workspace.
-        if (ungranted && request.Agent is not null && request.Resume is null && !approved.Contains(request.Workspace, StringComparer.Ordinal))
-        { throw new FleetLaunchDenied("workspace"); }
+        // Workspace approval is Phase 2 (#9067, owner u74 C1): a listed label or an existing folder by full path launches; only an unknown name refuses.
+        if (ungranted && request.Agent is not null && request.Resume is null && !approved.Contains(request.Workspace, StringComparer.Ordinal)
+            && !Folders.IsExistingPath(request.Workspace))
+        { throw new FleetLaunchDenied(LaunchService.WorkspaceUnknownCode); }
         if (ungranted ? request.Agent is null
             : grant is null || request.Agent is null || !grant.Agents.Contains(request.Agent, StringComparer.Ordinal))
         {
@@ -367,7 +369,7 @@ public sealed class AgentPipeLaunch
 
     // A launch service refusal's fixed code, kept on the request's record so a repeat of it is told the same code.
     static readonly string[] KeptCodes = [LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode,
-        LaunchService.WorkspaceCode, LaunchService.BadArgumentCode];
+        LaunchService.WorkspaceCode, LaunchService.WorkspaceUnknownCode, LaunchService.BadArgumentCode];
     // #7799: an unfinished record this host is still queueing, starting or following is said to be starting, so a caller follows it
     // by its id instead of launching again under a new one. One left launching by a restart reads failed ("restarted") on load.
     LaunchResult Told(LaunchRequestRecord r, Guid id)

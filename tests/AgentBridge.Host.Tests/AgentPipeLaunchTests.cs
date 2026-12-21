@@ -721,7 +721,7 @@ public sealed class AgentPipeLaunchTests : IDisposable
         RegistrationEvidence(pipe, source);
         var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
             "SG Builder unapproved", "repos", "claude", Permissions: "ask"), ProtocolJson.Options));
-        Assert.Equal((false, "workspace", 0), (receipt.Registered, receipt.Reason, launcher.Launches));
+        Assert.Equal((false, "workspace-unknown", 0), (receipt.Registered, receipt.Reason, launcher.Launches));
         Assert.Empty(logged);
 
         var broken = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source, store: (null, "fixture broken"));
@@ -731,6 +731,26 @@ public sealed class AgentPipeLaunchTests : IDisposable
             "SG Builder broken", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
         Assert.Equal("policy", refused.Reason);
         Assert.Contains(logged, l => l.Contains("refused policy") && l.Contains("fixture broken"));
+    }
+
+    // #9067 (owner u74 C1): with restrictions off workspace approval is not enforced: an existing folder by full path, outside every
+    // listed workspace, launches; only a name that is neither listed nor an existing folder refuses, "workspace-unknown".
+    [Fact]
+    public async Task A_launch_with_no_grant_naming_an_existing_folder_by_full_path_launches_outside_the_list()
+    {
+        using var key = P256KeyPair.Generate();
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(pipe, source);
+        var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
+            "SG Builder by path", folder, "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((true, 1), (receipt.Registered, launcher.Launches));
+
+        var missing = Open(session: Guid.NewGuid().ToString(), depth: 1, grantKey: key, source: source);
+        RegistrationEvidence(missing, source);
+        var refused = await GrantedLaunch(missing, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty,
+            "SG Builder missing", Path.Combine(folder, "missing"), "claude", Permissions: "ask"), ProtocolJson.Options));
+        Assert.Equal((false, "workspace-unknown", 1), (refused.Registered, refused.Reason, launcher.Launches));
     }
 
     // #6392: restrictions off keeps the own-account fence: no signed-in account, or a switch between prepare and dispatch, refuses.
