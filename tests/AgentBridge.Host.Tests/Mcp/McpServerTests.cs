@@ -634,7 +634,7 @@ public sealed class McpServerTests
         var replies = await RunAsync(With(conn), Call(1, "list_agent_sessions"), """{"jsonrpc":"2.0","id":2,"method":"ping"}""");
         var result = replies[0]["result"]!;
         Assert.True((bool?)result["isError"]);
-        Assert.Null(result["structuredContent"]);
+        Assert.Equal(["exit_code"], result["structuredContent"]!.AsObject().Select(p => p.Key));
         Assert.DoesNotContain("s499", (string?)result["content"]![0]!["text"]);
         Assert.Equal(2, pages);
         Assert.NotNull(replies[1]["result"]);

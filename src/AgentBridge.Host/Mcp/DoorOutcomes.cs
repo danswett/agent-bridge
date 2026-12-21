@@ -1,0 +1,41 @@
+namespace AgentBridge.Host.Mcp;
+
+// #8966: how an MCP tool call failed, in the terms the CLI verb's exit codes distinguish.
+public enum DoorOutcome { Arguments, RefusedBeforeSend, Refused, Unavailable, Failed }
+
+// The exit code each tool's CLI verb gives today for the same failure, which MCP adds to the failure as exit_code. The CLI codes are
+// the script-facing truth and do not change here. DoorParityTests requires a row for every tool with a CLI verb, except its shrink-only
+// UnmappedOutcomes list.
+public static class DoorOutcomes
+{
+    // sessions/get/usage (SessionCommands): 2 for bad arguments, 1 for anything the host refuses or cannot answer.
+    static readonly Dictionary<DoorOutcome, int> Session = new()
+    {
+        [DoorOutcome.Arguments] = 2, [DoorOutcome.RefusedBeforeSend] = 1, [DoorOutcome.Refused] = 1, [DoorOutcome.Unavailable] = 1, [DoorOutcome.Failed] = 1,
+    };
+
+    // fleet resume and launches watch (AgentDoorCommands): 2 arguments, 4 refused before sending, 5 the host's refusal, 6 transport.
+    static readonly Dictionary<DoorOutcome, int> Door = new()
+    {
+        [DoorOutcome.Arguments] = 2, [DoorOutcome.RefusedBeforeSend] = 4, [DoorOutcome.Refused] = 5, [DoorOutcome.Unavailable] = 6, [DoorOutcome.Failed] = 6,
+    };
+
+    public static readonly IReadOnlyDictionary<string, IReadOnlyDictionary<DoorOutcome, int>> Codes = new Dictionary<string, IReadOnlyDictionary<DoorOutcome, int>>
+    {
+        ["list_agent_sessions"] = Session,
+        ["read_agent_session"] = Session,
+        ["read_agent_usage"] = Session,
+        ["resume_agent_session"] = Door,
+        ["wait_for_launch"] = Door,
+    };
+
+    public static int? Code(string tool, DoorOutcome outcome) => Codes.TryGetValue(tool, out var row) ? row[outcome] : null;
+
+    // validated: the arguments passed; sent: the call has reached the host past this connection's own checks.
+    public static DoorOutcome Of(Exception e, bool validated, bool sent) => !validated ? DoorOutcome.Arguments : e switch
+    {
+        McpToolException { Kind: McpFailure.Refused } => sent ? DoorOutcome.Refused : DoorOutcome.RefusedBeforeSend,
+        McpToolException { Kind: McpFailure.Unavailable } => DoorOutcome.Unavailable,
+        _ => DoorOutcome.Failed,
+    };
+}

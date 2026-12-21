@@ -23,12 +23,29 @@ omits it.
 
 A failed page/cursor, malformed page, repeated cursor, changed revision or conflicting
 discovery hold makes the MCP call a tool error (`isError: true`), without partial
-`structuredContent`. It does not silently restart on a new snapshot. Retry a read
+content (its `structuredContent` holds only [`exit_code`](#mcp-failure-exit-codes)). It does not silently restart on a new snapshot. Retry a read
 from the beginning; for a continuously changing roster use `sessions.subscribe`.
 The CLI exposes each page's revision for callers to detect changes themselves.
 See [sessions.list](v1-sessions.md#sessionslist) and
 [the local-pipe doors](local-pipe.md#command-line-doors).
 
+## MCP failure exit codes
+
+A native MCP tool error (`isError: true`) carries `structuredContent: { "exit_code": n }`
+when its tool has a CLI verb with a mapped row (#8966). `n` is the exit code that verb gives
+for the same failure today. The CLI codes are unchanged. The field is additive: the error text
+in `content` is as before. A tool with no row yet, or no CLI verb, carries no `exit_code`.
+
+| MCP tool | CLI verb | Arguments | Refused before sending | Host refusal | Host unavailable | Other failure |
+| --- | --- | --- | --- | --- | --- | --- |
+| `list_agent_sessions`, `read_agent_session`, `read_agent_usage` | `sessions`, `get`, `usage` | 2 | 1 | 1 | 1 | 1 |
+| `resume_agent_session`, `wait_for_launch` | `fleet resume`, `launches watch` | 2 | 4 | 5 | 6 | 6 |
+
+"Refused before sending" means the MCP connection's own check refused the call (no
+credential, scope or session) before anything reached the operation. `send_to_agent_session`
+keeps its `exit_code` on non-error results ([local-pipe.md](local-pipe.md#agentsend-ap5-lite)).
+`DoorOutcomes` holds the table; `DoorParityTests` fails a new tool with a CLI verb and no row,
+except the tools in its shrink-only `UnmappedOutcomes` list.
 ## `fleet.list`
 
 ```json

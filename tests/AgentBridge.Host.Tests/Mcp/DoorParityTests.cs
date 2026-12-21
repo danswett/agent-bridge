@@ -63,6 +63,45 @@ public sealed partial class DoorParityTests
     // CLI" (owner decision 2, Dec 16, inbox-contract.md; #9034). A verb here would widen that authority.
     static readonly HashSet<string> NoCliByDesign = ["cancel_turn"];
 
+    // #8966: tools with a CLI verb whose failures do not yet carry that verb's exit code (no DoorOutcomes row). Shrink-only, as Gaps.
+    const int UnmappedCeiling = 9;
+    static readonly HashSet<string> UnmappedOutcomes =
+    [
+        "send_to_agent_session", "launch_agent_session", "read_launch_result", "get_launch_options", "list_fleet_roles",
+        "end_agent_session", "read_inbox", "list_fleet_sessions", "find_fleet_session",
+    ];
+
+    static List<string> OutcomeProblems(Dictionary<string, Door> doors, IReadOnlyCollection<string> rows, HashSet<string> unmapped)
+    {
+        var problems = new List<string>();
+        foreach (var (name, door) in doors)
+        {
+            var row = rows.Contains(name);
+            if (door.Cli is null && row) { problems.Add($"{name} has no CLI verb but has a DoorOutcomes row"); }
+            if (door.Cli is not null && !row && !unmapped.Contains(name)) { problems.Add($"{name} has no DoorOutcomes row: map its failures to {door.Cli}'s exit codes"); }
+            if (row && unmapped.Contains(name)) { problems.Add($"{name} has a DoorOutcomes row: remove it from UnmappedOutcomes and lower UnmappedCeiling"); }
+        }
+        foreach (var name in rows.Except(doors.Keys)) { problems.Add($"DoorOutcomes row {name} is not an MCP tool"); }
+        foreach (var name in unmapped.Except(doors.Keys)) { problems.Add($"UnmappedOutcomes lists {name}, which is not an MCP tool"); }
+        return problems;
+    }
+
+    [Fact]
+    public void Every_tool_with_a_CLI_verb_maps_every_failure_to_its_exit_code_except_the_listed_ones()
+    {
+        var problems = OutcomeProblems(Doors, [.. DoorOutcomes.Codes.Keys], UnmappedOutcomes);
+        Assert.True(problems.Count == 0, string.Join("\n", problems));
+        Assert.True(UnmappedOutcomes.Count <= UnmappedCeiling, $"UnmappedOutcomes grew to {UnmappedOutcomes.Count}; it may only shrink (ceiling {UnmappedCeiling}).");
+        Assert.All(DoorOutcomes.Codes, row => Assert.Equal(Enum.GetValues<DoorOutcome>().Order(), row.Value.Keys.Order()));
+        Assert.All(DoorOutcomes.Codes.Values.SelectMany(r => r.Values), code => Assert.InRange(code, 1, 7));
+
+        // A new tool with a verb and no row, and a mapped tool still listed, both fail.
+        var grown = OutcomeProblems(new(Doors) { ["new_tool"] = new("fleet new", "FleetNew.cs", new()) }, [.. DoorOutcomes.Codes.Keys], UnmappedOutcomes);
+        Assert.Contains("new_tool has no DoorOutcomes row: map its failures to fleet new's exit codes", grown);
+        var stale = OutcomeProblems(Doors, [.. DoorOutcomes.Codes.Keys], [.. UnmappedOutcomes, "read_agent_session"]);
+        Assert.Contains("read_agent_session has a DoorOutcomes row: remove it from UnmappedOutcomes and lower UnmappedCeiling", stale);
+    }
+
     const int Ceiling = 43;
     static readonly HashSet<string> Gaps =
     [
