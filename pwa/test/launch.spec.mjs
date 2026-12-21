@@ -118,6 +118,10 @@ test.describe('on a phone', () => {
     await field(page, 'model').selectOption('gpt-6-sol');
     await field(page, 'permissions').selectOption('ask');
     await panel(page).locator('.launch-more > summary').tap();
+    // Closed is kept on the toggle event too, and the summary's words come from the form's change events, not that toggle: wait for
+    // closed to be kept before the reload, as for open below.
+    await expect(more).not.toHaveAttribute('open');
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('agent-bridge.app.launchMoreOpen'))).toBe('closed');
     await expect(summary).toHaveText('Model gpt-6-sol · Ask permission');
     await expect(panel(page).locator('#launch-more-description')).toHaveText('Model gpt-6-sol · Ask permission');
     await field(page, 'model').evaluate((s) => { s.value = 'claude-opus-5.5'; s.dispatchEvent(new Event('change', { bubbles: true })); });
@@ -199,6 +203,46 @@ test.describe('on a phone', () => {
     await launchButton(page).tap();
     await expect(panel(page)).toHaveAttribute('data-launch', 'started');
     expect((await log(page))[0]).toMatchObject({ workspace: 'notes' });
+  });
+
+  // Checked every time the form is drawn (rule 4), not only when the machine is picked: choices that change while it is open say so.
+  test('a remembered choice the machine stops offering while the form is open is named at its control', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await settled(page);
+    await field(page, 'workspace').selectOption('notes');
+    await field(page, 'model').selectOption('gpt-6-sol');
+    await page.evaluate(() => {
+      const h = window.agentBridgeDemo.host;
+      const agents = h.launchOptions.agents.map((a) => (a.id === 'copilot' ? { ...a, models: a.models.filter((m) => m !== 'gpt-6-sol') } : a));
+      h.launchOptions = { ...h.launchOptions, agents, workspaces: h.launchOptions.workspaces.filter((w) => w.label !== 'notes') };
+    });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(field(page, 'workspace')).toHaveValue('agent-bridge');
+    await expect(field(page, 'model')).toHaveValue('claude-opus-5.5');
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveText([
+      'notes is no longer offered on Demo machine. Using the default.',
+      'gpt-6-sol is no longer offered on Demo machine. Using the default.',
+    ]);
+    // Said once: the next draw keeps the note, and names nothing again.
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(panel(page).locator('.launch-gone:not([hidden])')).toHaveCount(2);
+  });
+
+  // More options looks clickable (ui.md 6.15 rule 9): a bordered row whose chevron turns when it opens, not bare text.
+  test('More options is drawn as a bordered row with a chevron that turns when it opens', async ({ page }) => {
+    await openDemo(page, '', { more: false });
+    await openPanel(page);
+    const toggle = panel(page).locator('.launch-more > summary');
+    const look = () => toggle.evaluate((el) => {
+      const s = getComputedStyle(el); const c = getComputedStyle(el, '::after');
+      return { cursor: s.cursor, border: s.borderTopStyle, chevron: c.content !== 'none' && c.borderRightStyle === 'solid', turn: c.transform };
+    });
+    const closed = await look();
+    expect(closed).toMatchObject({ cursor: 'pointer', border: 'solid', chevron: true });
+    await toggle.tap();
+    await expect(panel(page).locator('.launch-more')).toHaveAttribute('open');
+    await expect.poll(async () => (await look()).turn).not.toBe(closed.turn);
   });
 
   test('Resume a session opens More options at Resume, and a session picked is named beside it once closed', async ({ page }) => {
@@ -388,8 +432,31 @@ test.describe('on a phone', () => {
     await expect(tick).toBeChecked();
   });
 
+  // #8558: a machine that says a headless launch needs Allow all (a headless session cannot answer permission prompts): with Ask picked the
+  // tick hides, a note says why, and the launch goes as a console session; Allow all shows it again, ticked.
+  test('Headless hides with Ask where the machine says it needs Allow all', async ({ page }) => {
+    await openDemo(page);
+    await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, headless: true, headlessPermissions: 'allowAll' }; });
+    await openPanel(page);
+    await field(page, 'workspace').selectOption('notes');
+    const tick = field(page, 'headless');
+    const needs = panel(page).locator('.launch-headless-needs');
+    await field(page, 'permissions').selectOption({ label: 'Ask permission' });
+    await expect(tick).toBeHidden();
+    await expect(needs).toBeVisible();
+    await field(page, 'permissions').selectOption({ label: 'Allow all' });
+    await expect(tick).toBeVisible();
+    await expect(tick).toBeChecked();
+    await expect(needs).toBeHidden();
+    await field(page, 'permissions').selectOption({ label: 'Ask permission' });
+    await expect(tick).toBeHidden();
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    expect((await log(page))[0].headless).toBeUndefined();
+  });
+
   // A headless Codex launch (#8089's desktop form): its own tick, unticked by default and after every launch; Plan mode under it, only
-  // while ticked; and Allow all asked for here rather than refused by the machine.
+  // while ticked; and (#8558) only with Allow all picked, as nothing answers its approval requests yet: with Ask it hides and says so.
   test('Codex keeps its own Headless tick, with Plan mode under it, and asks for Allow all', async ({ page }) => {
     await openDemo(page);
     await page.evaluate(() => {
@@ -401,8 +468,14 @@ test.describe('on a phone', () => {
     await field(page, 'workspace').selectOption('notes');
     const tick = field(page, 'headless');
     const plan = field(page, 'plan');
+    const needs = panel(page).locator('.launch-headless-needs');
     await expect(tick).toBeChecked();
     await field(page, 'agent').selectOption('codex');
+    await field(page, 'permissions').selectOption({ label: 'Ask permission' });
+    await expect(tick).toBeHidden();
+    await expect(needs).toBeVisible();
+    await field(page, 'permissions').selectOption({ label: 'Allow all' });
+    await expect(needs).toBeHidden();
     await expect(tick).toBeVisible();
     await expect(tick).not.toBeChecked();
     await expect(plan).toBeHidden();
@@ -424,11 +497,6 @@ test.describe('on a phone', () => {
     await expect(tick).toBeChecked();
     await plan.check();
     await field(page, 'prompt').fill('Plan it.');
-    await field(page, 'permissions').selectOption({ label: 'Ask permission' });
-    await launchButton(page).tap();
-    await expect(status(page)).toHaveText('Not launched: a headless Codex session needs permissions “Allow all” for now: nothing answers its approval requests yet.');
-    expect(await log(page)).toHaveLength(0);
-    await field(page, 'permissions').selectOption({ label: 'Allow all' });
     await launchButton(page).tap();
     await expect(panel(page)).toHaveAttribute('data-launch', 'started');
     const [sent] = await log(page);

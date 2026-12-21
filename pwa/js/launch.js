@@ -153,6 +153,8 @@ export function readLaunchOptions(raw) {
     // The host admits a headless Copilot launch now (agents.headless.copilot on): the form may offer its Headless tick. Null when it
     // does not say, so agents[copilot].headless may; a stated false wins.
     headless: typeof o.headless === 'boolean' ? o.headless : null,
+    // #8558: with headless, the permissions a headless launch needs (allowAll: a headless session cannot answer permission prompts).
+    headlessPermissions: str(o.headlessPermissions),
     trust: (Array.isArray(o.trust) ? o.trust : []).map(readTrustQuestion).filter(Boolean),
     // From a host with launch.options.notice: the answer's version, which its notices name.
     ...(Number.isSafeInteger(o.version) ? { version: o.version } : {}),
