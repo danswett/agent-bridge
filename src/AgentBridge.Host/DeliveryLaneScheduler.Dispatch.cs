@@ -43,6 +43,8 @@ internal sealed partial class DeliveryLaneScheduler
     public Func<ReplyRequest, CancellationToken, Task<ReplyResult>>? Dispatch { private get; init; }
     public Func<IDisposable>? BeginFence { private get; init; }
     public Func<string, string?>? TargetFailure { private get; init; }
+    // #9085: why the host cannot type into this session now (it runs as administrator, or its privilege cannot be read); null when it can.
+    public Func<string, string?>? TargetRefusal { private get; init; }
     // Re-reads the screen the `screen` snapshot answers from; awaited by the dispatcher once its typing turn has come.
     public Func<string, Task>? RefreshScreen { private get; init; }
     internal DeliveryQueueStore? QueueStore { private get; init; }

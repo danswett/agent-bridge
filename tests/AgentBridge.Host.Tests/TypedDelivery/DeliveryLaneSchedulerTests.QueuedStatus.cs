@@ -86,6 +86,28 @@ public sealed partial class DeliveryLaneSchedulerTests
             Assert.NotEqual("held: input box not empty", f.Scheduler.Query(next.Request, next.Target, next.Sender).Reason);
         });
 
+    // #9085: a target the host cannot type into (an elevated helper) never reads "accepted"; its senders see why, and since when.
+    [Fact]
+    public Task A_target_that_refuses_input_reads_held_with_the_reason_and_takes_its_queue_once_it_accepts() =>
+        !OperatingSystem.IsWindows() ? Task.CompletedTask : InQueueFolder("queued-refusing", async store =>
+        {
+            const string why = "the session runs as administrator, and the host does not type into elevated sessions";
+            using var f = new Fake(dispatch: true, store: store) { Refusal = why };
+            var since = f.Clock.GetUtcNow();
+            var saved = Saved(Guid.NewGuid(), "hello", new("agent"));
+            var status = f.Scheduler.Offer(saved.Request, saved.Target, saved.Sender, saved.Body, () => true, durable: saved);
+            Assert.Equal((DeliveryOfferState.Queued, $"held: {why}"), (status.State, status.Reason));
+            Assert.Equal(LaneResult.Waiting, await f.Next());
+            Assert.Equal(0, f.Dispatches);
+            await f.ObservingFor(TimeSpan.FromSeconds(31));
+            var old = f.Scheduler.Query(saved.Request, saved.Target, saved.Sender);
+            Assert.Equal((DeliveryOfferState.Queued, $"held: {why}", true), (old.State, old.Reason, old.Overdue));
+            Assert.Equal(new DeliveryDeferral("targetRefusesInput", since), old.Deferral);
+            f.Refusal = null;
+            Assert.Equal(LaneResult.HandedOff, await f.Next());
+            Assert.Equal(DeliveryOfferState.Delivered, f.Scheduler.Query(saved.Request, saved.Target, saved.Sender).State);
+        });
+
     [Fact]
     public void An_overdue_memory_only_item_with_no_observed_cause_carries_no_deferral()
     {
