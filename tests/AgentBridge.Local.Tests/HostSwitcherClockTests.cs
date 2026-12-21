@@ -98,6 +98,34 @@ public sealed class HostSwitcherClockTests : IDisposable
         Assert.Equal([runs], machine.AliveNow.Select(p => p.Version.Version));
     }
 
+    // #9251 (Q18 on #8821): an end or a start abandoned at its bound may still land. The switcher keeps it as its own until
+    // it returns, so a later look is refused, nothing touched, rather than adopt and commit the very host a late end kills.
+    [Fact]
+    public void A_look_after_an_abandoned_end_touches_nothing_until_the_end_returns()
+    {
+        machine.Blocks = "end";
+        var switcher = machine.Switcher();
+        var serving = false;
+        machine.ProofOf["0.1.5"] = _ => Task.FromResult(serving ? FakeHostProcesses.Serving : null);
+        var first = machine.Pump(switcher.RunAsync(P, machine.Record, X, null));
+        Assert.Equal(SwitchResult.Unfinished, first.Result);
+        Assert.Contains("could not be ended (the call did not return within 5 s)", first.Said);
+        var candidate = Assert.Single(machine.AliveNow).Seen;
+        var (record, journal) = (machine.Record, machine.Journal.Count);
+        serving = true;
+
+        var second = machine.Pump(switcher.RunAsync(P, machine.Record, X, candidate));
+
+        Assert.Equal(SwitchResult.Unfinished, second.Result);
+        Assert.Contains("has not returned", second.Said);
+        Assert.Equal(record, machine.Record);
+        Assert.Equal(journal, machine.Journal.Count);
+        Assert.True(switcher.Outstanding);
+        // Once the end returns, the switcher owns nothing and a look goes on from what runs.
+        machine.Over();
+        Assert.True(SpinWait.SpinUntil(() => !switcher.Outstanding, TimeSpan.FromSeconds(10)));
+    }
+
     [Fact]
     public void A_cancellation_callback_that_blocks_holds_no_bound()
     {

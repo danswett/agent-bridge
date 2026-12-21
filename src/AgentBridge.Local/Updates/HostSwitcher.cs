@@ -19,7 +19,9 @@ public sealed record SwitchOutcome(SwitchResult Result, InstallState State, stri
 // prove itself or the version that worked is started again at once.
 //
 // Nothing is kept between the steps but the record: stop after any one of them and Reconcile.Next names the step that
-// goes on from there. `write(expected, next)` is InstallStateFile.Write for the root: the written record, or null.
+// goes on from there. The one exception is an end or a start given up on at its bound, which the switcher holds until it
+// returns (Outstanding, #9251); so every look at a profile goes through the same switcher.
+// `write(expected, next)` is InstallStateFile.Write for the root: the written record, or null.
 public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, InstallState, InstallState?> write, TimeProvider time, Action<string> log)
 {
     // The old host is ended this long after it was asked, whatever it answered (#8397, decision D3).
@@ -44,6 +46,11 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         // A release on trial, or (to is current) a host being put on the version the record already names.
         var trial = to != state.Current;
         var back = (trial ? state.Current : state.Previous) ?? to;
+
+        // An end or a start given up on by an earlier look may still land (#9251): until it returns, a host proved and
+        // committed here could be the one it ends, so nothing, the record included, is touched.
+        if (Outstanding)
+        { return Said(SwitchResult.Unfinished, state, $"an end or a start asked of {profile}'s host by an earlier look has not returned, so nothing was done; the next look tries again", null, false, null); }
 
         // The record first, and always: pending names the folder before anything runs from it, and a record that
         // cannot be written stops the switch here, before a host is touched. Without this write a machine whose record
@@ -188,8 +195,22 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
     }
 
     // Ending or starting a host is never cancelled part-way: once the old host is asked to go, a cancel would leave
-    // no host running. Each call is still bounded by CallWithin.
-    Task<(bool Returned, T? Value)> Unstopped<T>(Func<T> call) => Off(call, CallWithin, CancellationToken.None);
+    // no host running. Each call is still bounded by CallWithin. One given up on at its bound is still this switcher's
+    // until it returns (#9251): it may yet end or start a host, so nothing else is done to the profile meanwhile.
+    Task<(bool Returned, T? Value)> Unstopped<T>(Func<T> call)
+    {
+        Interlocked.Increment(ref outstanding);
+        return Off(() =>
+        {
+            try { return call(); }
+            finally { Interlocked.Decrement(ref outstanding); }
+        }, CallWithin, CancellationToken.None);
+    }
+
+    int outstanding;
+
+    // True while an end or a start this switcher asked for has not returned, however long ago it was given up on.
+    public bool Outstanding => Volatile.Read(ref outstanding) > 0;
 
     // Cancels what is still asked of a host, off the sequence: a cancellation callback that blocks holds nothing here.
     void Release(CancellationTokenSource asked) => Run(() =>
