@@ -1,6 +1,7 @@
 using System.IO.Pipes;
 using System.Net.Sockets;
 using System.Runtime.Versioning;
+using System.Security.Principal;
 using System.Text.Json;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
@@ -42,7 +43,10 @@ public static class LocalClient
             // Not CurrentUserOnly: it compares the pipe's owner with this token's owner, which is
             // Administrators in an elevated shell, so the same user elevated was shut out (#9085).
             // The server process's user is checked after the connect instead.
-            var pipe = new NamedPipeClientStream(".", endpoint.Address, PipeDirection.InOut, PipeOptions.Asynchronous);
+            // Identification, not the default Impersonation: a same-user host at medium integrity
+            // must not be able to act with an elevated client's token. The host reads the client's
+            // user from its process, so it never needs to impersonate.
+            var pipe = new NamedPipeClientStream(".", endpoint.Address, PipeDirection.InOut, PipeOptions.Asynchronous, TokenImpersonationLevel.Identification, HandleInheritability.None);
             try
             {
                 await ConnectPipeAsync(pipe, wait, ct);

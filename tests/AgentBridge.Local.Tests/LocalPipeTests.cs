@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Security.Principal;
 using System.Text.Json;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
@@ -287,6 +288,28 @@ public sealed class LocalPipeTests : IAsyncDisposable
         var ch = await connecting;
         owned.Add(ch);
         Assert.True(ch.IsOpen);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_client_lets_the_host_identify_it_but_not_impersonate_it()
+    {
+        // An elevated client reaches a same-user medium host (#9085), so its token must not be usable there.
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var server = new System.IO.Pipes.NamedPipeServerStream(Endpoint.Address, System.IO.Pipes.PipeDirection.InOut, 1, System.IO.Pipes.PipeTransmissionMode.Byte, System.IO.Pipes.PipeOptions.Asynchronous);
+        var accepted = server.WaitForConnectionAsync();
+        await using var stream = await LocalClient.ConnectStreamAsync(Endpoint, Patience);
+        await accepted.WaitAsync(Patience);
+
+        // Reading anything first lets ImpersonateNamedPipeClient succeed on Windows.
+        // The pipe is unbuffered, so the read must be pending before the write completes.
+        var read = server.ReadAsync(new byte[1]).AsTask();
+        await stream.WriteAsync(new byte[] { 1 }).AsTask().WaitAsync(Patience);
+        Assert.Equal(1, await read.WaitAsync(Patience));
+        var level = TokenImpersonationLevel.None;
+        await Task.Run(() => server.RunAsClient(() => { if (OperatingSystem.IsWindows()) { level = WindowsIdentity.GetCurrent(TokenAccessLevels.Query).ImpersonationLevel; } })).WaitAsync(Patience);
+
+        Assert.Equal(TokenImpersonationLevel.Identification, level);
     }
 
     [Fact]
