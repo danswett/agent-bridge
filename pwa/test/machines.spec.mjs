@@ -397,7 +397,9 @@ test.describe('live load wiring', () => {
     });
   }
 
-  test('a press survives the first load record arriving and then going on a refused subscription', async ({ page }) => {
+  // The bars' space is kept whether they are drawn or not: a record arriving or going mid-press
+  // must not move the button under the pointer, or the release lands elsewhere.
+  test('a press released with the first load record drawn lands on its button, which did not move', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 1000 });
     await openDemo(page);
     await go(page, 'machines');
@@ -411,10 +413,29 @@ test.describe('live load wiring', () => {
     await page.evaluate(() => window.heldLoad());
     await expect(tile(page).getByRole('meter', { includeHidden: true })).toHaveCount(2);
     expect(await held.evaluate((el) => el.isConnected)).toBe(true);
+    expect(await action.boundingBox()).toEqual(box);
+    await page.mouse.up();
+    await expect(page).toHaveURL(/#\/sessions$/);
+  });
+
+  test('a press survives the load record going on a refused subscription, its button not moved', async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    await openDemo(page);
+    await go(page, 'machines');
+    await attach(page, 'load.subscribe', 'load.get');
+    await expect.poll(() => ops(page)).toEqual(['load.get']);
+    await page.evaluate(() => window.heldLoad());
+    await expect(tile(page).getByRole('meter', { includeHidden: true })).toHaveCount(2);
     await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe']);
+    const action = tile(page).locator('.machine-view');
+    await action.scrollIntoViewIfNeeded();
+    const held = await action.elementHandle(), box = await action.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
     await page.evaluate(() => window.refuseLoad());
     await expect(tile(page).locator('.machine-load')).toHaveCount(0);
     expect(await held.evaluate((el) => el.isConnected)).toBe(true);
+    expect(await action.boundingBox()).toEqual(box);
     await page.mouse.up();
     await expect(page).toHaveURL(/#\/sessions$/);
   });
