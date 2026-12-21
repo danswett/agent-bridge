@@ -233,7 +233,15 @@ progress pushes often. So a push to a draft PR runs, in CI:
 - once the PR is ready (never on a draft or a main push), the merge rule's static rules in that job
   (`merge-rule-static`): `size_cap` on merge-rule's own facts (main's current `quality/merge-rule.yml`
   and GitHub's compare of main...head), which fails the job with merge-rule's own text, and
-  `outcome_guard`, a warning only, since the description can satisfy it (a failed read warns too);
+  `outcome_guard`, a warning only, since the description can satisfy it (a failed read warns too).
+  A stack layer, a pull request into another pull request's branch, is sized on that branch...head, its own change:
+  sized on main...head the whole stack under it counted, the plan failed and none of a layer's shards ran (Dec 18:
+  a 294-line layer read as WHOLE=714; 142 layers open). Each layer obeys the caps by itself, and because merge-rule
+  posts on no layer, a layer whose compare can't be read fails here. A layer's run tests it merged into its base
+  branch, not main, so a stack is validated by its top once main is merged into its lowest layer and carried up.
+  The layer's size here is a convenience, not the gate: it is measured from the base branch by name, which can move
+  or be chosen to already hold most of the change, and a re-run can measure differently. The judge of a stack is
+  merge-rule on its top, which sizes each layer from the lower layer's pinned commit;
 - the repository guards (`repo-guards`, below), native checks of the tracked files that fail that job in seconds, on every pull request and main push;
 - the machine-name scan (`machine-name-scan`, Chief rule Dec 15), a step of that job on every pull request and main
   push: a line the change adds that names a fleet machine (MachineNameScanTests' and NeutralMachineNameTests' rules)
@@ -248,6 +256,19 @@ the same head, and so does every later push while it stays ready. A draft's gate
 `quality-gate (fast ring)`, never as the required `quality-gate`, so its green can't stand in for
 ring 1's on the same head: nothing merges on the fast ring alone.
 A docs-only draft runs just `plan` and the gate.
+
+**Test after review** (owner order; off unless the repository variable `AB_CI_TEST_AFTER_REVIEW` is `true`, so it is
+switched without a PR). A ready same-repo PR also runs only the fast ring until both review receipts, the
+`independent-review` and `independent-review-2` statuses at `success`, are on its head. The plan's
+`Review receipts on the head` step reads them and sets the `fast-ring` output, and its gate reports as
+`quality-gate (fast ring)`, as a draft's does. If the step can't read the statuses, it fails open to the full ring.
+When the second receipt lands, `ci-after-review.yml` (main's copy, on that `status`) re-runs the head's fast-ring
+CI run in full. If the run is still going, it cancels it first. The re-run plans again, sees both receipts and runs
+ring 1, so the required `quality-gate` still only ever comes from a full run. The run's own finish (`workflow_run`
+of CI) is a second wakeup making the same check, so a run whose plan or cancel outlasts the status wakeup's 3-minute
+wait is promoted when it finishes. Both act only on the run's current attempt, and only while the PR is still open
+and ready with this commit as its head, checked again just before the cancel and the re-run: a push in between
+leaves the old run alone.
 
 Escalations within ring 1:
 
@@ -457,7 +478,10 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    Thus green CI that skipped publishing cannot erase unpaid app changes: the next main
    head builds, tests and publishes them through the existing serialized, ordered publish path.
    Missing, unreadable or non-ancestor release evidence runs the whole ring with packaging.
-   Pull requests keep cancelling a superseded run, and a run by hand its own group.
+   Pull requests keep cancelling a superseded run. With the repository variable `AB_CI_PR_RERUN_WAITS` set to `true`, only a first attempt does: a re-run joins its pull request's group without cancelling, so re-running an older head's run waits behind the newest head's run in progress instead of cancelling it (before, that left the newest head with a cancelled CI until it was run again), and a later push still cancels the re-run. Unset is the old behaviour. CodeQL, Dependencies, Workflow lint and HA contract drift have the same one-line gap and are not changed here. A run by hand that is a release of main (`critical-release`, or
+   `release` `dev` or `train`) shares the one group `CI-release`, never cancelled in progress: a second release waits for
+   the first, and a third replaces the one waiting (docs/design/validation-rings-and-release-train.md §3.10, "One release
+   at a time"). Any other run by hand keeps its own group, and `plan` refuses it.
    Known docs/ordinary-test-only main changes also skip `product` through its plan output.
    The selector proves test-source ownership through the project graph: files linked into or
    referenced by shipped projects, embedded protocol examples, whole-ring inputs (including the
@@ -886,7 +910,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      passed (success, skipped or neutral), since `apple.yml`, `codeql.yml`, `relay.yml`,
      `dependencies.yml`, `workflow-lint.yml` and `perf.yml` sit outside `quality-gate`, each
      workflow counting by its latest run on the head (a run that finished cancelled never hides an older run of it that
-     didn't, Dec 15; with every run cancelled, the newest counts); and, when a changed path is in
+     didn't, Dec 15; with every run cancelled, the newest counts; Copilot's own `copilot-pull-request-reviewer` run, a
+     `dynamic` run only GitHub starts, is not a check, owner ruling Dec 18, so its hosted queue never holds a verdict); and, when a changed path is in
      `sensitive_paths` (or is one GitHub couldn't decode, or holds a control character), or the
      title starts with `Security` or the `security` label is on, an `independent-review` status
      on the head whose latest from a listed poster is success. The files are those of the exact
@@ -1105,7 +1130,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      Main-only and operations-only exclusions retain their separately pinned event table.
      Sweeps (cron, dispatch, main's CI finishing, and every run with `FLEET_MERGERULE=off`) keep the global
      `group: merge-rule`, `cancel-in-progress: false`, `queue: max`, and alone drain main's generations and
-     checkpoints; so do label events (holds) and every run while `MERGE_RULE_HEAD_LOCK` is `off`. Any other
+     checkpoints; so do label events (holds) and every run while `MERGE_RULE_HEAD_LOCK` is `off` or `MERGE_STEP` isn't
+     `on` (barrier slice 4: head locks only while auto-arm.yml is the merge step). Any other
      PR/SHA-scoped run holds only `merge-rule-head-<head sha>` (same settings) and runs `--sha <that head>
      --head-lock`: it judges exactly the head it locked (never a pull request's newer one), never promotes itself
      into a drain or touches a checkpoint, and after posting a success reads main again, judging and posting again
@@ -1557,11 +1583,14 @@ same-repository PR's idle `ab-ci-pr` runners admit (lightest first, as on main; 
 so the owner can switch that back without a workflow change. On Dec 2 (20 main and 40 same-repo PR runs), PR shards 3-4 on
 `ab-ci` waited a median 13 minutes (90th percentile 37, max 52) against hosted shards 1-2's 5 (11, 13), and main's
 shards queued behind them (#5034). Pool labels are now required even without inventory admission; no runner may have both.
-With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each takes
+With a runner pool key (`AB_CI_RUNNER_POOL_APP_KEY`, else `AB_CI_AUTOMATION_APP_PRIVATE_KEY`) and `AB_CI_RUNNER_POOLS=true`, each takes
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
 ([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
-set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. With `AB_CI_MAIN_SPILL_AHEAD`,
-a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. Fork PRs use hosted runners for all shards.
+set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. `AB_CI_PR_STATIC_SHARDS` does the same for
+every pull request (same-repository, not `fixes-main`: listed Windows shards to `ab-ci-pr`, the rest hosted). With `AB_CI_PR_LIGHT=true`, a same-repository pull request runs `plan`, `product-complete` and `quality-gate` on the reserved `ab-ci-pr-light` lane, never a main, release or Linux pool. With `AB_CI_MAIN_SPILL_AHEAD`,
+a main push that finds that many earlier main-push runs unfinished runs those shards and `product-complete` hosted instead. With `AB_CI_MAIN_LANES` set to `2` or `3`, first-attempt main pushes share that many concurrency groups by the last digit of the run number, so GitHub keeps one run going and the newest waiting in each and drops superseded waiting runs without any runner; `main-spill` is off while it is set ([ci-runners.md](../docs/design/ci-runners.md), "Main's lanes"). Fork PRs use hosted runners for all shards.
+With `AB_CI_MAIN_LINUX=true`, a push to main (and nothing else) runs its light jobs and its listed Ubuntu shards (never `coalesce`, whose token can write) on
+`ab-ci-linux` whatever `AB_CI_LINUX_PRODUCT` says ([ci-runners.md](../docs/design/ci-runners.md#mains-linux-jobs-on-ab-ci-linux-ab_ci_main_linux)).
 Only with `AB_CI_LINUX_PRODUCT=true` do Ubuntu product shards use idle `[self-hosted, linux, x64, ab-ci-linux]` capacity from that
 same isolated inventory, up to three shards (2-4), independently of the Windows pool switches.
 Shard 1 stays hosted so its named relay Docker container and port binding cannot leak across jobs.
@@ -1661,7 +1690,8 @@ start within about a minute; a queue that grows is the signal to add runners or 
   github.ref == 'refs/heads/main' && inputs.use_ab_ci` may also reach the pool, to try it before `AB_CI_SELF_HOSTED` flips,
   and in `ci.yml`, so a release dispatch of main (`critical-release`, `release=dev|train`) runs its plan, every Windows product
   shard, product-complete and the light jobs on the release pool, `ab-ci-release`, instead of queueing for hosted ones (Dec 15:
-  a critical release's plan and shards waited over 20 minutes for hosted runners); Ubuntu product shards, signing, packing
+  a critical release's plan and shards waited over 20 minutes for hosted runners), and, with `AB_CI_RELEASE_RUNNER` `true`,
+  `quality-gate` and `app-gate` on its Linux runners; Ubuntu product shards, `publish-gate`, signing, packing
   and publishing stay hosted (docs/design/ci-runners.md, "Release pool"). There `use_ab_ci` defaults to `true`, and the 4-hour
   train's dispatch sets it; unticking it runs the release all hosted, and each release arm also checks `AB_CI_SELF_HOSTED`
   directly, so the master switch still holds. Elsewhere it defaults to `false`.
@@ -1726,6 +1756,27 @@ only, never from a cache. `obj/` and `bin/` are never cached (a stale build outp
 that blocks `api.nuget.org`, restore through the internal feed: `dotnet restore --source
 https://packagefeedproxy.microsoft.io/nuget/v3/index.json`, with `-p:NuGetAudit=false` on a local command only (CI keeps
 the audit and `nuget.config`).
+
+**One solution build per run and system (`AB_CI_BUILD_ONCE`, off unless the repository variable is `true`).** Every product
+shard compiled the same tree: 13 builds in a pull request's run, median 148 s each on Windows and 141 s on Linux (Dec 16-17,
+8,274 shard jobs), 42% of a run's step time. With the switch on, one hosted shard per system (Linux 1, Windows 2; not Windows
+1, the slowest leg) tars what its build wrote (771 MB in 3,598 files; about 310 MB as an artifact, kept one day, never
+overwritten) beside a manifest of the commit, the system and the tar's SHA-256. A hosted x64 shard of the same pull-request
+run that starts later downloads it, unpacks it only when all three agree with its own checkout, and runs `dotnet test
+--no-build` from it; pull-request shards are throttled, so most start later (in Dec 16-17's runs, a median 7 of 13 at three
+shards at once and 4 at seven). No artifact yet, a failed download or a refused manifest: the shard builds as before. There
+is no extra job and nothing waits. This is not the cache the paragraph above forbids: nothing outlives the run or crosses to
+another, and maker and taker are shards of one run with the same code, the same read-only token and no secrets. So a
+taker's tests, and what `pr-result-reuse --ci-prove` records for them, ran on another shard's build of the same commit, not on
+one compiled in that shard. Each of the six steps tolerates its own failure (a warning; the shard builds), and an unpack
+cut short by its timeout or a cancel is removed, file by file from the tar's own list, before the build; what they cost in
+time and disk still counts against the job. `CiPlan` fails if another `ci.yml` job could download the artifact: a
+`download-artifact` step with no name, or a name or pattern (`*`, `?`, sets; expressions by the strings they quote) that
+could match either system's (a negated or escaped selector counts as a match), or a `gh run download`, a run naming an artifact's zip
+or `archive_download_url`, a reusable workflow, or a local action outside the two it has checked for artifact access. The
+product job's token reads only contents and actions, and a taker runs `dotnet restore` in place of the build, so packages
+a maker's build put in its own NuGet folder, which the tar does not carry, are there for `--no-build` tests and `publish`. Main
+pushes, dispatches, the daily ring, self-hosted and Arm64 legs never look for one.
 
 #### Cache-key preparation; T2 wiring pending
 
@@ -1886,6 +1937,51 @@ remains pending before activation; existing FAST checks and waivers are untouche
 an installer or signer; `build/test-app-installer-input.ps1` tests altered identities
 and bytes offline. This preparation is not a completed release gate.
 
+### The merge rule's control runner (`AB_CI_CONTROL_RUNNER`)
+
+The judge (`merge-rule.yml`, job `evaluate`) holds the merge-rule App's key, so it ran only on a fresh hosted
+machine. On Dec 17, 2026 that put every verdict behind the hosted queue: with 43 hosted jobs running and about 280
+queued, the judge waited 9 to 31 minutes for a runner to do about 4 minutes of work, so the merge rule gave one verdict
+every 20 to 35 minutes. With the repository variable `AB_CI_CONTROL_RUNNER` set to `true`, the judge takes
+`[self-hosted, linux, x64, ab-ci-control]` instead; unset, or any other value, is `ubuntu-latest` as before.
+
+The rule (Engineering, Dec 17): no write-capable token goes to a machine that pull-request code could have run on,
+and "by convention" doesn't count. Labels don't keep a pull request away: a same-repository pull request runs its own
+copy of a workflow and can name any label. So the control runner refuses for itself. Its start hook,
+`quality/control-runner/job-started.sh`, takes a job only when `GITHUB_WORKFLOW_REF` is main's copy of
+`merge-rule.yml` and the event is one that workflow declares (`MergeRuleControlRunnerTests` keeps the hook's list and
+the workflow's `on:` equal, and runs the hook against each case). A pull request's job arrives with its own workflow
+ref (`refs/pull/N/merge` or its branch) and is refused before any step runs; `pull_request_target`, `status`,
+`check_suite`, `workflow_run` and `schedule` always run main's file. The runner is registered fresh, used by nothing
+else, carries no other label, and is emptied after every job. The hook empties only the job's own tree: the path must
+have no `..`, and once resolved must lie inside the folder a root-owned `work-root` file beside the hook names; a job
+with no work tree is refused. `RunnerRouting` pins the job whole (the route, the `merge-rule` environment, one checkout
+of main with no credentials kept, no expression in a script, no container or service, only the four actions it uses
+today, no script that fetches a pull request) and fails any other job in any workflow that names `ab-ci-control`.
+
+The proof comes before the switch. A draft pull request, never merged, points jobs at the label (its own workflow,
+`env:` set to the values the hook wants, a container, a service, a local action) and each must be refused with the
+hook's log line before `AB_CI_CONTROL_RUNNER` is set. If any job ever gets past the hook, the runner is contaminated:
+delete the variable, then re-register and wipe it before it is used again.
+
+The installed hook is a copy. A new trigger in `merge-rule.yml`, or any change to the hook, needs the hook reinstalled
+on the runner BEFORE the workflow change merges, or the runner refuses the new event. The runner batch records the
+installed hook's sha256, so it can be compared with main's file.
+
+On that runner the job keeps NuGet's and .NET's folders under the job's temp folder, asks for the SDK the self-hosted
+runners carry, and restores through the runner's mirror, as `ci.yml`'s self-hosted jobs do; it checks that `git`,
+`gh` and `tar` are there before it starts.
+
+The way back is the variable: delete it (or set anything but `true`) and the next run is hosted. If the control runner
+is offline with a judge already queued for it, that job holds the writer's lock, so: (1) delete the variable; (2) cancel
+the queued run (it is a merge-rule run, not pull-request CI; the sweep's holder rule also force-cancels a judge queued
+for a runner). Only if GitHub refuses the cancel (Dec 17, run 50095311168, "waiting" on its environment for seven
+hours): (3) rename BOTH groups in `merge-rule.yml` in one `fixes-main` pull request, the job-level writer group
+(`merge-rule-writer-v2`, #8341) and the workflow-level admission prefix (`merge-rule-admit-v2-`, #8345). Renaming only
+the first leaves every new run waiting at admission with no job. The owner or the CI owner admin-merges that pull
+request, as #8341 and #8345 were, because the merge rule cannot judge its own fix. A manual dispatch has its own
+admission key and gives one sweep in the meantime.
+
 ### Independent review depth
 
 The [owner-approved #929 rule](https://github.com/danswett/agent-bridge/issues/929#issuecomment-6668478876)
@@ -1929,6 +2025,36 @@ ALL PRs may be at most three commits behind main only with no file or same-proje
 overlap, a fail-closed comparison and the existing exclusions: never gate, wheel,
 scroll, input or reply-delivery PRs, or a missing-main window with `fixes-main`.
 There is NO Nov 20 expiry on freshness. Unknown comparison fails closed.
+
+**Superseded for freshness (owner, Dec 17, 2026, 09:40 PT):** the three-commit bound above was a process rule that no code
+enforced, and main now moves about every four minutes against a 37-minute CI run, so nearly every pull request is more than
+three commits behind when it is judged. Freshness is instead a TIME bound on the base the pull request's CI tested, enforced
+by the evaluator, with no exemptions (`fixes-main` included). The carry-over rules above are unchanged.
+
+#### Freshness of the tested base (`FRESHNESS_RULE`)
+
+On Dec 17 #6141 and #6602 merged with CI that last ran on Dec 10, about seven days earlier, and broke main (reverted by #8291).
+A green run says nothing about a main it never saw.
+
+- **The rule.** A pull request into main is refused while the base its CI tested is older than `FRESHNESS_MAX_AGE_HOURS` hours
+  (unset or not a finite positive number: 24). The tested base's time is the creation time of the head's CI `pull_request` run
+  (a re-run keeps it, as it keeps its merge commit). If that time can't be read (no such run, or an unreadable answer) the pull
+  request is refused too. Pull requests into other branches (stack layers) aren't judged by it.
+- **The switch.** Repository variable `FRESHNESS_RULE`: unset or `off` does nothing; `shadow` logs one `freshness (shadow): ...`
+  line per judgement in merge-rule and arm-check and changes no answer; `on` enforces, in both. To turn it off, set it to `off`
+  (or delete it); the next sweep judges every head again.
+- **merge-rule** adds the reason `stale: tested base <n.n> h old (max <N> h)` (or `stale: tested base age unreadable`). The age is
+  worded up to the hour, and past 72 h down to the day, because merge-rule posts a status again whenever its words change. A head
+  that passed while fresh turns stale at the next sweep after it crosses the bound, not at the minute it does.
+- **arm-check** refuses on its own reading, so it never arms (or merges) a head that has aged past the bound since merge-rule last
+  judged it. When staleness is the ONLY refusal (nothing else refused, or merge-rule's failure says the stale reason and nothing
+  more) it prints one line in place of its usual ones:
+  `arm: no reason=stale head=<40 hex> base=<40 hex|unknown> age-hours=<n.n> run=<id>`. `base` is the newest commit of main at or
+  before the run's creation, when it is among main's last 100. Beside any other refusal, and when the age is unreadable, the
+  ordinary `arm: no reason=...` lines are printed, with `freshness stale: ...` among them.
+- **Refreshing a stale pull request by hand**, until the automatic refresh lands: close and reopen it (one at a time, at most two
+  in flight) so CI runs on a new merge with current main, then re-arm with `gh pr merge --auto --squash --match-head-commit <head>`.
+  A re-run does not help: it tests the old merge commit again. Never close and reopen a pull request another open one is based on.
 Neither freshness nor CI/review carry-over releases a held phase or admits a PR.
 Changes to `merge-rule.yml` are themselves ENTIRE-review changes. The existing
 merge rule and its other gates remain in force; this table does not change the
@@ -1996,9 +2122,14 @@ Failed token revocation fails the command even when posting succeeded.
 
 After a stack rebase (GitHub's "Rebase stack" or an auto-retarget), `post-receipt --pr <N>
 --head <new-head> --carry-from <old-head> --old-base <old-parent-head> --new-base <new-base>
-[--git-dir <clone>]` carries a layer's receipts when its own diff is byte-identical: the
-verbatim `git patch-id` of old-base..old-head must equal new-base..new-head, both bases
-must be ancestors of their heads, and the PR's base must be the new base now. It then
+[--git-dir <clone>]` carries a layer's receipts when its own diff is unchanged as `git patch-id
+--verbatim` sees it (which ignores hunk line numbers and blob ids, so this is not a byte-level
+comparison): the patch-id of old-base..old-head must equal new-base..new-head, both bases
+must be ancestors of their heads, and the PR's base must be the new base now. The old base
+must be what the old head was read against: a parent layer's head whose newest poster receipt
+is success in both contexts, or the fork point of the old head and the new base. Posters come
+from the clone's fetched `origin/main` merge rule, never the working tree; each git call is
+pinned (submodules, prefixes, relative paths) and killed after 60 seconds. It then
 re-posts the newest poster receipt in each context from the old head on the new head,
 with the same comment link and " (carried from <old8>)" appended. It refuses, and posts
 nothing, when any carried receipt is not success, links another PR, or the new head
@@ -2031,6 +2162,36 @@ This is non-authoritative local lint, not placement, a grant, label authority or
 future PR size. It has no GitHub, live-store or PowerShell dependency and does not replace
 the existing Fleet dispatcher/feedback caller. Part of [the native form cut](https://github.com/danswett/agent-bridge/issues/5000).
 
+### Native stack tops (`MERGE_RULE_STACK_TOPS`)
+
+A native GitHub stack lands by its top only (owner, Dec 17, 2026: "by top only, no prefixes"), so with the repository variable
+`MERGE_RULE_STACK_TOPS` set to `on` (case and spaces don't matter; unset or anything else is off, and nothing here applies)
+`merge-rule` also judges the TOP of an open native stack whose base is `main`, and posts on the top's head alone:
+
+- **What is read.** `GET repos/{owner}/{repo}/stacks?pull_request=N`: the open members, lowest first, each with the head
+  commit and branch the listing gives. The chain is whole when every member under the lowest open one has merged, none above
+  it is closed, and each layer is into the head branch of the one under it (the lowest into `main`); otherwise
+  `Stack: chain does not link`. A stack on another base, or a pull request off a branch that is in no stack, is not judged.
+- **The verdict.** The top is judged as a pull request into `main` is. If it doesn't fail, every layer under it is judged the
+  same way, lowest first, at the exact head the stack listed: receipts, checks, draft, labels, main. A layer's size is its
+  own change, measured from the head commit the stack listed for the layer under it (the lowest from `main`): the size limit
+  is per layer, so a deep stack can exceed a single pull request's limit in total, as the stack-aware size rule (#8327) intends. The first layer that doesn't pass is the
+  top's verdict (`Stack layer #N: ...`). Then the stack is read again: a head that moved, a layer added, removed or put on
+  top, or a read that failed is a failure (`Stack: ...`). Success is never posted on a stack that can't be read whole.
+- **Layers get no status of their own.** A layer under the top is never judged by itself; an event about one (its review, its
+  checks) judges the top. The lowest layer is into `main` and keeps its own verdict, as today.
+- **Fail closed.** A head the status poster judged before, whose stack can no longer be read or no longer has it on top, gets
+  a failure in place of what it had. At most 40 open layers are judged; a deeper stack fails with that reason.
+- **Cost.** One stacks read before and one after, and for each layer one light and one full read plus a compare, per
+  judgement of a top; a layer read at a head is not read again in the same run. A scoped run about a pull request into `main`
+  makes one stacks read, to learn whether it is a stack's lowest layer.
+- **One head's lock.** A run started with `--head-lock` (`MERGE_RULE_HEAD_LOCK`) posts only on the head it locked: an event
+  about a layer then leaves the top to the sweep.
+- **Not yet.** `pull_request_target` still starts runs only for pull requests into `main` (it runs the base branch's copy of
+  the workflow, which for a layer is another pull request's branch): a label or draft change on a layer reaches the top at the
+  next status, check or sweep. Freshness (`FRESHNESS_RULE`) judges only pull requests into `main`. arm-check and Auto arm
+  still refuse a pull request that isn't into `main`, so a top is merged by hand with GitHub's asynchronous merge call, which
+  merges every open layer under the one named.
 ### Mechanical arming: arm-check, and the dormant Auto arm workflow
 
 `agent-bridge-quality arm-check --pr-json FILE --repo DIR` decides, offline, whether a pull
@@ -2070,10 +2231,11 @@ any version, then ` CLEAN FULL exact head`, and no `NOT CLEAN` or Opus in any ca
 A sensitive change over 400 still arms, with a warning. The
 native-clients lint red is merge-rule's checks' concern, not this command's. It arms nothing itself.
 
-`.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On a pull request's event
-(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request;
-after each Merge rule run, every 30 minutes and on a dispatch without a number it sweeps the open
-same-repository pull requests into main (first 50) that are armed or ready with merge-rule green. Per pull
+`.github/workflows/auto-arm.yml` ("Auto arm") arms on that verdict. On an armed pull request's event
+(opened, reopened, ready, pushed, labelled, unlabelled, back to draft) it judges that pull request; an unarmed
+one's event starts no job (CI congestion, Dec 18), since each such event starts a Merge rule run whose completion
+sweeps. After each Merge rule run that passed or failed (a skipped or cancelled one posted no verdict), every 30 minutes and on a dispatch without a number it sweeps the open
+same-repository pull requests into main (every page) that are armed or ready with merge-rule green. Per pull
 request it reads one GraphQL snapshot (`quality/auto-arm-snapshot.graphql`, plus REST's
 `previous_filename` for a rename or copy), runs main's arm-check on it, and acts only on `arm: yes`
 for that head, pinned to it (SQUASH, `expectedHeadOid` the verdict's head). Under the owner's
@@ -2084,7 +2246,30 @@ armed, and a "clean status" or "unstable status" refusal falls back to the merge
 pull request is skipped. A moved head makes GitHub refuse: a warning.
 On anything else, an armed pull request is disarmed with
 `disablePullRequestAutoMerge`. Each merge, arm or disarm is logged with the number and head.
-It checks out and builds main only, never the pull request, refuses a fork's event before
+With the repository variable `MERGE_STEP` set to `on` (publication barrier slice 4, Engineering, Dec 14), this workflow's
+job never runs and merge-rule.yml's `merge` job is the merge step instead (`agent-bridge-quality merge-step`, the port of
+this workflow's step): it never arms, it disarms any armed pull request (GitHub's auto-merge would merge on a success
+main has since left), and it merges itself (`mergePullRequest`, SQUASH, `expectedHeadOid` the verdict's head) only on
+`arm: yes` (so a success tagged with main's current generation), `mergeStateStatus` `CLEAN` or `UNSTABLE`, and main's
+head and its `merge-rule-generation` checkpoint, read again in one query just before the merge, still the commit and
+generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
+checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so
+its merges never race each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
+On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
+the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
+GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
+named with the reason in the job summary on every run, a conflict or a refusal as a warning too; the job doesn't fail.
+Residuals, both accepted by Engineering on Dec 15 (00:57 PT): a merge outside the step in the second between that read
+and GitHub's merge (GitHub has no base-sha fence; the expected head still fences the pull request); and main's CI
+evidence changing (a run finishing red) before the sweep it starts records the new generation, as long as that sweep
+takes to begin, the same exposure GitHub's auto-merge has today (that sweep re-judges, and arm-check then refuses).
+The kill switch stays. After the step's first merges, the CI lane records in its status that main's CI on those
+commits went green. Unset or anything else keeps the
+arming above, which is the kill switch. Only with `MERGE_STEP` on do merge-rule's scoped writers take head locks (with
+`MERGE_RULE_HEAD_LOCK` not off and `FLEET_MERGERULE` not off). While it is on, an armer outside this workflow (the Chief
+watcher) has its arms removed on the next run; turn off the repository's "Allow auto-merge" so none is made.
+It checks out and builds main only, never the pull request (it restores the evaluator merge-rule.yml caches per main
+commit, under the same key, and publishes main only on a miss), refuses a fork's event before
 anything runs, and mints the automation App's (6005029) token after the build with contents and pull
 requests write and nothing else. merge-rule leaves out its runs by file, not name
 (`ignore_workflow_paths`), and only under pull_request_target, workflow_run or schedule, which run
@@ -2093,11 +2278,37 @@ run a branch's edited copy; a sweep dispatched on main never lands on a pull req
 `pull_request` run of an edited auto-arm.yml, still counts. `AutoArmWorkflowTests`
 pins all of this.
 
-A sweep reads only the first 50 open pull requests (oldest first); any beyond wait for their own
-event or a later sweep once older ones close. Runs may overlap: each pull request's event runs in
-its own concurrency group (`auto-arm-<number>`, cancel-in-progress false, so a later event queues
-rather than cancels an arming), and a sweep is one job judging pull requests one at a time in its
-own group. An overlap is harmless: every run re-reads the snapshot and arms only an unarmed head.
+The `merge` job runs after each judgement that passed or failed (so on every trigger Merge rule has: a receipt, a
+workflow finishing, a label, main's CI finishing, the 30-minute cron), on its own hosted machine, and judges every
+candidate each time, about 1 GraphQL point a page of 50 open pull requests and 2 a candidate, nothing under 500 points
+left. Engineering's ruling: "the merge App's key lives only in the merge-rule environment, restricted to main with
+required reviewers or a branch policy. The evaluate job never holds it, and the merge job runs no repo code (no checkout
+of PR content)." It is met by a separate environment for merging, `merge-step`, so the judge's environment (`merge-rule`,
+which evaluate names) never contains the merge key: an environment's secrets reach every job that names it. The owner
+creates `merge-step` deploying from main only, as `merge-rule` does, before putting the automation App's key there and
+before this lands (GitHub creates a missing environment unprotected); the job's first step refuses any other. It checks out main's `quality/` only, restores (never saves) the evaluator evaluate caches per main
+commit, building main on a miss, and mints the automation App's token after that; this workflow's job names the same
+environment and reads the same key, and no other job does. Engineering allowed that (Dec 17) on two conditions, both
+pinned by tests: auto-arm.yml never checks out, fetches or runs a pull request's code (it checks out main only and
+reads the pull request through the API; `AutoArmWorkflowTests`), and exactly these two jobs name `merge-step`, neither
+referring to the merge-rule App's key. Before `MERGE_STEP` is turned on, CI's `runner-pool` job must stop using the
+automation App's key (the static-shard change) and the repository's copy of that key must be deleted: while it
+exists, the key resolves outside the environment and the split protects nothing. Its timeout is 5 minutes, and `merge-rule-sweep` force-cancels a run whose merge job it has
+seen queued for a runner on sweeps 10 minutes apart (a merge is atomic; the next run reads everything again).
+It merges one pull request a run. A third job, `carry`, then carries main's generation checkpoint to the merge commit
+(`merge-rule --carry`, docs/design/merge-rule-publication-barrier.md): in the judge's environment, with the merge-rule
+App's token alone (statuses write; actions, checks and contents read), so no job holds both the power to merge and the
+power to post `merge-rule`; in the global writer's group, so no sweep writes a checkpoint meanwhile. The carried status
+is an event Merge rule judges nothing for; the merge job alone runs on it, and merges the next candidate.
+`MergeStepTests` and `MergeJobWorkflowTests` pin this.
+
+A sweep lists every open pull request into main (oldest first, 50 a page, every page) and judges
+those armed or ready with merge-rule green. Without the merge step, runs may overlap: each pull
+request's event runs in its own concurrency group (`auto-arm-<number>`, cancel-in-progress false),
+and a sweep is one job judging pull requests one at a time in its own group (`auto-arm-sweep`); an
+overlap is harmless, since every run re-reads the snapshot and arms only an unarmed head. With the
+merge step on, every run shares `merge-step` instead: one runs, one waits, and a newer arrival
+replaces the one waiting (GitHub's rule for a group without `queue: max`).
 
 It ships dormant: every job needs the repository variable `AUTO_ARM_ENABLED` to be `true`. To turn
 it on, the owner grants App 6005029 **Contents: write** and **Pull requests: write** on this
@@ -2146,6 +2357,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
     unknown environments publish nothing. App/installed-self-test artifacts remain hosted-only,
     containing failure/exit status, failed-check count and result-presence booleans per attempt.
     Raw coverage XML/HTML, self-test JSON/logs, hang sequences, dumps and archives are never uploaded.
+    One exception, and it is not a diagnostic: `product-build-<os>`, the tar of build output that a pull-request run's hosted
+    product shards hand each other under `AB_CI_BUILD_ONCE` (kept one day; "One solution build per run and system"). It
+    holds no log, dump or test result, and the rule above still covers everything else.
     Hang artifacts use rebuilt TRX with fixed watchdog/abort messages instead. Original local
     evidence and all test, packaging and release verdicts are unchanged; missing coverage is
     explicitly unavailable, malformed input prevents publication, and no raw-file fallback exists.
@@ -2371,25 +2585,26 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   `revert-culprit.yml` builds main's native source and invokes the command directly;
   the legacy script, fixture and CI fixture caller are retired. Workflow tests pin
   main-only checkout, history, permissions, concurrency and failure propagation.
-- **Red minutes on main** (owner target, 2026-11-09): `pwsh quality/red-minutes.ps1` prints how long
+- **Red minutes on main** (owner target, 2026-11-09): `agent-bridge-quality red-minutes --repository danswett/agent-bridge --text` prints how long
   main's CI was red over the last 24 h, the same way the main guardian counts it (a spell runs from a
   failed push run of `ci.yml` to the next success; cancelled and running runs say nothing). Target:
   p90 of red minutes per hour at most 10 over any rolling 24 h, mean at most 3, no single spell over
-  30 minutes, and every spell gets a named cause. It reads with a cached ETag, so a poll that finds
-  nothing new costs no rate limit. The Quality Lead puts its one-line result in the 08:00 digest and
+  30 minutes, and every spell gets a named cause. Stable historical ranges reuse cached ETags. The Quality Lead puts its one-line result in the 08:00 digest and
   in the weekly report. A failure that went green on a re-run is invisible to it, so it undercounts.
   For an acquired run snapshot, the native offline command is
   `agent-bridge-quality red-minutes --runs-file runs.json --now 2026-11-09T08:00:00Z --hours 24`.
-  It emits JSON without GitHub reads, cache updates or the Pacific-time spell formatter.
+  Offline JSON needs no GitHub/cache writes; `--text` adds Pacific details. Repository defaults: now, 24 hours, temp `red-minutes-cache.json`.
+  Acquisition reads all retained main/push history, including old reruns, before a fixed `--now` creation cutoff; `--hours` does not limit reads.
+  Stable creation ranges reuse ETags (including split pages); the 1,000-result cap splits ranges, never truncates. Override defaults with `--now`, `--hours`, `--cache-file`.
+  Pages get at most 30 seconds within 10 minutes overall; incomplete history, low quota or failures yield no report/cache update or stale replay. Only six run fields are retained; atomic delete-sharing cache replacement prunes stale keys and preserves the previous snapshot on failure.
   The catalog's `red-minutes` suite and CI run `RedMinutesCommandTests`, replacing
   `quality/test-red-minutes.ps1`. The [pinned runs](../tests/fixtures/red-minutes/runs.json)
   at that clock and window reproduce every field in the
   [legacy JSON report](../tests/fixtures/red-minutes/expected.json): 170 red minutes,
   p90 30, mean 7.1, longest spell 120 and three spells. Hourly totals clip the
   pre-window spell while its listed duration remains 90 minutes.
-  The production `quality/red-minutes.ps1` remains for online acquisition/text reports
-  and `quality/revert-culprit.ps1`; those callers are not retired by this test cutover.
-  Main's CI runs finish in any order, so the native command drops a run that finished after a newer one (by `id`), as `revert-culprit` does; `quality/red-minutes.ps1` does not yet, and an older run finishing green can end its spell early.
+  `quality/red-minutes.ps1` is retired; native revert shares `RedMinutesCommand`'s spell calculator.
+  Main's CI runs finish in any order, so the native command drops a run that finished after a newer one (by `id`), as `revert-culprit` does.
 - **CI speed on main** (#4104): `agent-bridge-quality ci-speed --repo OWNER/REPO [--runs 100] [--format summary] [--csv runs.csv]
   [--days-csv days.csv]` (or `--runs-file FILE --jobs-file FILE` offline; see [ci-speed.md](ci-speed.md)) measures, for the last N
   `ci.yml` push runs on main, the merge gate's wall time **from the run's created_at** (what a merger waits, queue included) and
@@ -2416,7 +2631,11 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   its run. `agent-bridge-quality arm64-waiver --needs FILE --jobs FILE --out FILE --summary FILE` reads the run's jobs fetched by `ci.yml`, because a matrix is
   one result in `needs`. Any API error, any other failed job (x64, `relay-image-sarif`, `pwa-e2e`,
   any `product (ubuntu-latest, N/4)` shard), and a cancelled, timed-out or skipped Arm64 leg waive nothing, in the
-  merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. Since `full.yml` (R1) runs beside each main push rather than after its FAST run, a waived Arm64 flake never holds R1. This change does not touch
+  merge rule and in `main_green` alike. The Arm64 jobs still run and stay red. On a release dispatch only, `product (windows-11-arm)`
+  is also `continue-on-error`, so a release that shipped isn't a red run for the one leg both gates waive: the job stays red, a
+  `waived leg failed` warning and summary line name it, and `product-shard-gate` (told by `PRODUCT_ARM_NONFATAL`) accepts that
+  failed leg whether GitHub then calls `product` a failure or a success, and nothing else. The daily ring's leg and both Arm64
+  app legs still turn their run red. Since `full.yml` (R1) runs beside each main push rather than after its FAST run, a waived Arm64 flake never holds R1. This change does not touch
   release inputs: `publish-gate` requires the waiver-adjusted `app-gate` output, both gates'
   successes, both architectures' package artifacts and the Arm64 SBOM. A waived red Arm64 leg
   never substitutes for those artifacts. This is not proof of Arm64 runtime correctness or landing authorization.
@@ -2425,7 +2644,10 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   that upload is not evidence the tests passed. Publishing still requires the existing gates,
   both architectures' artifacts and the Arm64 SBOM. But one self-test flake (#2026) should not
   hold a release: the smallest safe change, proposed to Quality in the B3b PR, retries only that step,
-  once, on win-arm64, with a warning naming #2026. `publish-gate` is unchanged; two failures still block.
+  once, on win-arm64, with a warning naming #2026. `publish-gate` is unchanged. Two failures do not block: the job
+  (`app (win-arm64)` or `app-installer (win-arm64)`) ends red, the permanent waiver above has `app-gate` count that as
+  success, and the Arm64 package, which `app-pack` uploaded before the self-test ran, is published with its self-test failed
+  twice whenever `publish-gate`'s other requirements hold.
   A crash can leave high contrast on, so the retry would skip the contrast transition: on CI,
   `build/app-self-test.ps1` records the setting before the first attempt, and a later attempt stops
   what is left of the app, puts the setting back and refuses to run if it cannot

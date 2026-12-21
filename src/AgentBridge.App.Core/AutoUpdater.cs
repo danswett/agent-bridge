@@ -148,6 +148,11 @@ public sealed class AutoUpdater
     // Re-attaching to a host the link has lost: at once, then backing off to this at most.
     public static readonly TimeSpan ReattachFirst = TimeSpan.FromMinutes(1);
     public static readonly TimeSpan ReattachAtMost = TimeSpan.FromMinutes(30);
+    // A host that does not answer, with no stop marker, is started by the app (#7795), at most
+    // HostStartsAtMost times in HostStartsWindow, each given HostStartWait to answer.
+    public const int HostStartsAtMost = 3;
+    public static readonly TimeSpan HostStartsWindow = TimeSpan.FromDays(1);
+    public static readonly TimeSpan HostStartWait = TimeSpan.FromMinutes(1);
     // Release checks the feed refused for its rate limit are held off for what it asks, or
     // otherwise for twice as long each time, up to this.
     public static readonly TimeSpan CheckBackoffAtMost = CheckEvery * 4;
@@ -215,6 +220,9 @@ public sealed class AutoUpdater
     // logged, and when, so its lines come no more than hourly too.
     DateTimeOffset? reattachAt;
     TimeSpan reattachWait = ReattachFirst;
+    readonly Queue<DateTimeOffset> hostStarts = new();
+    // The host confirmed down (#7795): not answering, no stop marker, and the app's start of it failed or used up.
+    bool hostDown;
     readonly Dictionary<string, DateTimeOffset> reattachSaid = new(StringComparer.Ordinal);
     // Release checks held off by discovery or the feed's rate limit, and why.
     DateTimeOffset? checksHeldUntil;
@@ -536,7 +544,7 @@ public sealed class AutoUpdater
         // Due, but held for a usage probe on the host (#238): without it, devices read the gap or
         // an install deadline while every look waited on the probe.
         return (discoveryHeld ? checksHeld : null) ?? StatusRetryWaiting ?? NeedsYou(now) ?? lastWhyNot
-            ?? (Pending is { } to && DeliveryRetryAt(to, now) is { } retry ? $"{DeliveryHold}; retrying at {retry.ToLocalTime():t}" : null)
+            ?? (Pending is { } to && DeliveryRetryAt(to, now) is { } retry ? $"{DeliveryHold}{deliveryHoldDetail}; retrying at {retry.ToLocalTime():t}" : null)
             ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
     }
 
@@ -577,7 +585,7 @@ public sealed class AutoUpdater
     // An unread snapshot still holds admission. Pending questions rehydrate from the agents'
     // unchanged transcripts after the host returns; installing neither answers nor ends them.
     string? AutomaticSessionHold() =>
-        host.State != LinkState.Connected || !host.Sessions.Complete || host.Sessions.Unsure ? CannotTellQuestions : null;
+        !HostDown && (host.State != LinkState.Connected || !host.Sessions.Complete || host.Sessions.Unsure) ? CannotTellQuestions : null;
 
     public const string CannotTellQuestions = "whether a question is waiting on this machine cannot be told, and installing stops its host";
 
@@ -761,9 +769,17 @@ public sealed class AutoUpdater
     {
         if (!asked && !prefs().AutoUpdate) { return SwitchedOff; }
         if (updater.InstalledVersion is null) { return DevelopmentCopy; }
-        if (host.State != LinkState.Connected || host.Status is null) { return HostGone; }
+        if ((host.State != LinkState.Connected || host.Status is null) && !(HostDown && !asked && !manager.StopMarked)) { return HostGone; }
         return null;
     }
+
+    // Down, as the app last found it, and not connected since: no host runs a turn or holds a
+    // question here, so an automatic install need not read its sessions, and a release that fixes
+    // it is not held behind it (#7795). A press came through a host, and departs through one: it
+    // still waits for it.
+    bool HostDown => hostDown && host.State != LinkState.Connected;
+
+    bool SessionsKnown => HostDown || host.Sessions.Complete && !host.Sessions.Unsure;
 
     static bool Busy(Session s) => s.Question is not null || s.Status is SessionStatus.Working or SessionStatus.Waiting;
 
@@ -771,7 +787,7 @@ public sealed class AutoUpdater
     // a list still being read may be missing the busy session, and one with a session the app
     // could not fully read may have it wrong (#446). Another machine's sessions are its own host's:
     // an update here restarts only this one.
-    public bool Idle => host.Sessions.Complete && !host.Sessions.Unsure && !host.Sessions.All.Any(Busy);
+    public bool Idle => HostDown || host.Sessions.Complete && !host.Sessions.Unsure && !host.Sessions.All.Any(Busy);
 
     bool IdleSince(DateTimeOffset now, TimeSpan span) => IdleSince(ref idleSince, now, span);
 
@@ -779,7 +795,7 @@ public sealed class AutoUpdater
     {
         if (!Idle) { from = null; }
         else { from ??= now; }
-        return host.Sessions.Complete && from is { } since && now - since >= span;
+        return (HostDown || host.Sessions.Complete) && from is { } since && now - since >= span;
     }
 
     // Why the update goes ahead now, or null while it waits: an Update now at once, or at the next
@@ -807,7 +823,7 @@ public sealed class AutoUpdater
         if (DeliveryRetryAt(Pending, now) is not null) { return null; }
         // Once selected, session activity cannot revoke the install. A replacement snapshot still
         // has to be read in full, and current owner policy is checked below.
-        if (admitted && (!host.Sessions.Complete || host.Sessions.Unsure)) { return null; }
+        if (admitted && !SessionsKnown) { return null; }
         if (asked && admitted) { return "another device asked for it"; }
         // A device's Install goes at once whatever the mode (owner, Dec 9, #6362): it never waits for
         // sessions or questions, which are re-attached after the update (#6504, #6496). Only a
@@ -900,6 +916,21 @@ public sealed class AutoUpdater
         lock (asks) { return kind == UpdateAskKind.Install ? installRequest : checkRequest; }
     }
 
+    // #8992: the minute tick, on the updater's own clock (a thread pool timer posted to the UI) rather than a XAML DispatcherTimer,
+    // which stopped for hours after a layout cycle the app survived, so an install's restart could end the updates until the next.
+    public static readonly TimeSpan TickEvery = TimeSpan.FromMinutes(1);
+    ITimer? clock;
+
+    public void StartClock()
+    {
+        lock (settleGate) { clock ??= time.CreateTimer(_ => ui.Post(() => _ = TickAsync()), null, TickEvery, TickEvery); }
+    }
+
+    public void StopClock()
+    {
+        lock (settleGate) { clock?.Dispose(); clock = null; }
+    }
+
     // The app calls this on start and every minute, and a press from another device at once.
     // Checks when one is due, and installs when it may. A press arriving while a tick runs gets
     // another straight after it.
@@ -969,6 +1000,9 @@ public sealed class AutoUpdater
     string? healStartOwed;
     // The manager's stop count after the switch's own stop: a stop since is someone's, and ends what is owed.
     int healOwedStops;
+    // When an older host that refuses this app was first seen with sessions not quiet; the wait for them is bounded.
+    DateTimeOffset? handoverSince;
+    public static readonly TimeSpan HandoverQuietWithin = TimeSpan.FromMinutes(10);
 
     async Task HealHostAsync()
     {
@@ -991,7 +1025,14 @@ public sealed class AutoUpdater
             if (!slots && !prefs().AutoUpdate) { return; }
             // Unasked, so only inside the update window (#4468), as an install between turns.
             if (!slots && !InUpdateWindow(now)) { return; }
-            if (updater.InstalledVersion is not { } app || host.State != LinkState.Connected || host.Status?.Version is not { } running) { return; }
+            if (updater.InstalledVersion is not { } app) { return; }
+            // #8338: a host cut before #8339 takes only the app in its own folder for its app. To the app of a new slot it
+            // answers hello as it would any local caller, without the host capability (LocalApi's hello, v0.1.15178): the
+            // link connects and sessions are read, but no host status comes with it, and its stop is refused. Its status
+            // is still a read any caller may make, and the link has it once ReattachAsync has asked (below, each tick).
+            var refusing = slots && host.State == LinkState.Connected && host.Hello is { } said && !said.Capabilities.Contains(HostOps.Capability);
+            if (!refusing) { handoverSince = null; }
+            if (host.State != LinkState.Connected || host.Status?.Version is not { } running) { return; }
             if (healApp != app) { (healApp, healSentFor, healSentAt, healLast, healFailures, healSaid) = (app, null, null, null, 0, false); }
             var identity = UpdateVersions.Identity(app);
             if (PolicyUnchecked || (identity is not null && updater.HaltPolicy?.Policy?.Halted?.Contains(identity, StringComparer.Ordinal) == true)) { return; }
@@ -1019,7 +1060,18 @@ public sealed class AutoUpdater
                 if (!healSaid) { healSaid = true; log($"auto-update: the host restart onto {app} failed {healFailures} times; giving up for this release (the banner still says it)"); }
                 return;
             }
-            if (!IdleSince(ref healIdleSince, now, SettleFor)) { return; }
+            if (!IdleSince(ref healIdleSince, now, SettleFor))
+            {
+                if (!refusing) { return; }
+                // The host cannot be asked whether a delivery is under way (its stop is refused), and ending its task ends it
+                // hard. Its sessions are read, though, so their quiet moment is waited for, but not for ever: an update that
+                // never came was the fault. A list not whole, or not sure of a session, is when a turn may be under way
+                // unseen: it is waited on as long, and only a whole, sure, idle list moves the host sooner.
+                var sees = host.Sessions.Complete && !host.Sessions.Unsure;
+                if (now - (handoverSince ??= now) < HandoverQuietWithin) { return; }
+                log(sees ? $"auto-update: the older host's sessions were not quiet for {HandoverQuietWithin.TotalMinutes:0} min; moving it now"
+                    : "auto-update: could not see the old host's sessions; moving it now");
+            }
             log(slots ? $"auto-update: this app runs {app} from its slot and its host {running}: switching the host onto the slot (stopped, then started through the stable entry)"
                 : $"auto-update: this app runs {app} and its host {running}, whose files for {app} are installed: restarting the host onto them (no install)");
             (healSentFor, healSentAt) = (decision.Target, now);
@@ -1033,7 +1085,23 @@ public sealed class AutoUpdater
                 // A stop someone pressed while this one waited (a usage probe) is theirs: nothing is started over it.
                 if (slots)
                 {
-                    await manager.StopAsync();
+                    try { await manager.StopAsync(); }
+                    // The older host does not take this app for its own: moved through its sign-in task instead, once (#8338).
+                    catch (HostRefusedException e) when (HostManager.RefusedTheCaller(e.Message))
+                    {
+                        var (outcome, detail) = await manager.HandOverAsync(e.Message, app);
+                        if (outcome == SlotHandover.NotThisCase) { throw; }
+                        // Not asked again for this release either way (healSentFor, above): moved, or left to the person with
+                        // what to run, which is the one thing said about it. A host left down is owed its start, tried again
+                        // with the usual attempts and backoff (StartOwedAsync): the handover's record holds no start back.
+                        // The wait for quiet starts over for anything tried after this.
+                        handoverSince = null;
+                        if (outcome != SlotHandover.Done) { healSaid = true; }
+                        if (outcome == SlotHandover.HostDown) { (healStartOwed, healOwedStops, healLast, healFailures) = (app, manager.Stops, now, healFailures + 1); }
+                        log($"auto-update: {detail}");
+                        Journalled(UpdateStepCode.HostRestart, started, app, failure: outcome == SlotHandover.Done ? null : e);
+                        return;
+                    }
                     if (manager.Stops != stopsBefore + 1) { log($"auto-update: the host was stopped during the switch onto {app}; not starting it"); return; }
                     await manager.StartAsync();
                 }
@@ -1043,7 +1111,7 @@ public sealed class AutoUpdater
             catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
             {
                 Journalled(UpdateStepCode.HostRestart, started, app, failure: e);
-                (healSentFor, healSentAt, healLast) = (null, null, now);
+                (healSentFor, healSentAt, healLast, handoverSince) = (null, null, now, null);
                 healFailures++;
                 log($"auto-update: the host did not restart onto {app} ({e.Message}); not trying again for a while");
                 // Owed only when the switch's stop was the one stop since: another's (a person's) is left as it is. Not decided by
@@ -1134,12 +1202,13 @@ public sealed class AutoUpdater
                 if (Asked(UpdateAskKind.Install) is { } replaced && replaced != install) { return; }
             }
             var asked = Asked(UpdateAskKind.Install) is not null;
+            if (host.State == LinkState.Connected) { hostDown = false; }
             var why = WhyNot(asked);
             // The link to the host lost: tried again (its status asked for, or the link made again
             // when the host answers on its pipe) before refusing again, so a link that went stale
-            // is not left so for good (#800). Never a host started: that is the person's, and the
-            // app's own start's.
-            if (why == HostGone)
+            // is not left so for good (#800). A host that does not answer is started, unless
+            // someone stopped it (#7795).
+            if (why == HostGone || HostDown)
             {
                 await ReattachAsync();
                 why = WhyNot(asked);
@@ -1516,6 +1585,8 @@ public sealed class AutoUpdater
     async Task<string?> ProbeBusyAsync()
     {
         if (manager.InstallationOwnsProbes()) { return null; }
+        // A host confirmed down (#7795) has no probe to hold and cannot be asked.
+        if (HostDown) { return null; }
         try
         {
             var held = await host.CallAsync<ProbeHoldResult>(HostOps.ProbeHold, timeout: TimeSpan.FromSeconds(10));
@@ -1614,6 +1685,15 @@ public sealed class AutoUpdater
             }
             if (statusReadRetryAt is { } at && time.GetUtcNow() < at) { throw new StatusReadDeferredException(); }
             log($"auto-update: host status attempt {statusReadFailures + 1}/{StatusReadAttempts} for {Pending}");
+        }
+        // Confirmed down again before anything is installed without it: started meanwhile, or
+        // stopped by someone (its marker), it is waited for as any other.
+        if (HostDown && !asked && !local)
+        {
+            using var bound = new CancellationTokenSource(TimeSpan.FromSeconds(10), time);
+            // Looked at again after the probe: a Stop written while it ran is kept too.
+            if (manager.StopMarked || await manager.IsRunningAsync(bound.Token) || manager.StopMarked) { hostDown = false; }
+            else { log("auto-update: the host is down and the app could not start it; the update installs without it"); }
         }
         if (WhyNot(asked || local) is { } why && !(local && why == HostGone))
         {
@@ -1736,7 +1816,7 @@ public sealed class AutoUpdater
         if (why is null && lastWhyNot is { } before && !Chosen(before)) { returnedAt = now; }
         lastWhyNot = why;
         if (why is null) { saidAt = null; }
-        if (why != HostGone) { (reattachAt, reattachWait) = (null, ReattachFirst); }
+        if (why != HostGone && !HostDown) { (reattachAt, reattachWait) = (null, ReattachFirst); }
         if (why is not null && Chosen(why)) { allowedSince = null; }
         else { allowedSince ??= now; }
         // Not forgotten when the refusal lifts for a moment: a link that flaps tells the owner no
@@ -1752,9 +1832,9 @@ public sealed class AutoUpdater
 
     // The app's link to its host is not up (or has no status): a connected link asked for the
     // host's status again; otherwise, when the host answers on its pipe, the link ended and made
-    // again (HostConnection.Reconnect). Never a host started: whether one runs is the person's,
-    // and the app's own start's (#800 review: a start here raced Stop and updates). At once, then
-    // backing off to ReattachAtMost while it stays lost.
+    // again (HostConnection.Reconnect). A host that does not answer at all is started
+    // (StartHostAsync), unless someone stopped it. At once, then backing off to ReattachAtMost
+    // while it stays lost.
     async Task ReattachAsync()
     {
         var now = time.GetUtcNow();
@@ -1796,7 +1876,7 @@ public sealed class AutoUpdater
                 SayReattach("reconnect", $"the host answers on its pipe, but the app's link to it is {link}; ended the link's attempt under way and started a new one", now);
                 return;
             }
-            SayReattach("absent", $"the host does not answer on its pipe (the app's link to it: {link}); not starting it, as only the person or the app's own start does", now);
+            await StartHostAsync(link, now);
         }
         catch (OperationCanceledException)
         {
@@ -1806,6 +1886,39 @@ public sealed class AutoUpdater
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
         {
             SayReattach("failed", $"re-attaching to the host failed: {e.Message}", now);
+        }
+    }
+
+    // A host down with no stop marker (crashed past its launcher's retries, or exited for good) is
+    // started through HostManager, under the marker's lock as every start is, so a Stop or an
+    // update under way wins (#800 review). At most HostStartsAtMost in HostStartsWindow, spaced by
+    // re-attaching's backoff; failed or used up, the host is down (HostDown), and said so.
+    async Task StartHostAsync(string link, DateTimeOffset now)
+    {
+        if (manager.StopMarked || manager.UpdateUnderWay)
+        {
+            SayReattach("absent", $"the host does not answer on its pipe (the app's link to it: {link}); not starting it, as it was stopped", now);
+            return;
+        }
+        while (hostStarts.TryPeek(out var first) && now - first >= HostStartsWindow) { hostStarts.Dequeue(); }
+        if (hostStarts.Count >= HostStartsAtMost)
+        {
+            hostDown = true;
+            SayReattach("down", $"the host does not answer on its pipe (the app's link to it: {link}) after the app started it {hostStarts.Count} times in a day; it stays down, and an update installs without it", now);
+            return;
+        }
+        hostStarts.Enqueue(now);
+        log($"auto-update: the host does not answer on its pipe (the app's link to it: {link}); starting it ({hostStarts.Count} of {HostStartsAtMost} in a day)");
+        try
+        {
+            using var starting = new CancellationTokenSource(HostStartWait, time);
+            await manager.StartUnlessStoppedAsync(starting.Token);
+            log("auto-update: the host started");
+        }
+        catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
+        {
+            hostDown = !manager.StopMarked && !manager.UpdateUnderWay;
+            log($"auto-update: the host did not start: {e.Message}{(hostDown ? "; an update installs without it" : "")}");
         }
     }
 
@@ -2142,6 +2255,8 @@ public sealed class AutoUpdater
     public const string NotNow = "not now";
     public const string Interrupted = "the update was interrupted internally";
     public const string InterruptionCode = "interrupted";
+    // The host's last DeliveryBusy suffix (#8864: how many sessions were still in a turn), shown with the hold's retry.
+    string deliveryHoldDetail = "";
     public const string DeliveryHold = "a delivery or typing is still in progress on this machine";
     int claimed;
     int localRestart;
@@ -2274,7 +2389,13 @@ public sealed class AutoUpdater
                 handedOff = true;
                 JournalWrites.Wait(JournalFlushAtMost);
                 updater.ApplyAndRestart(to, HandedOver(prefs, save), mode);
-            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes, keepsHostRunning: keep);
+            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes, keepsHostRunning: keep,
+                // A person's press lets headless turns finish rather than refusing at once (#8864); not once the host has
+                // committed an Update now's departure, which closed delivery, so no turn needing one could finish and the
+                // wait would only outlast the departure watchdog (#8945 a). An unattended install holds each session as
+                // it goes idle too, for a shorter wait: with none, a busy fleet is never idle at one instant (#2866).
+                turnWait: departed is not null ? null
+                    : local || asked ? HostStopRequest.PersonTurnWait : HostStopRequest.AutoTurnWait);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What
@@ -2341,8 +2462,11 @@ public sealed class AutoUpdater
         // running. Nothing failed and nothing typing is cut: an install going ahead by itself keeps
         // its press. Back off 1/2/4/5 minutes without recording a failed update. A local install
         // keeps its package and consent while waiting; an already departed Update now cannot retry.
-        catch (HostRefusedException e) when (departed is null && e.Message == HostStopRequest.DeliveryBusy)
+        // A person's press refused past its turn wait (#8864) carries how many sessions were still in a turn; it is shown with the hold.
+        catch (HostRefusedException e) when (departed is null && e.Message.StartsWith(HostStopRequest.DeliveryBusy, StringComparison.Ordinal))
         {
+            deliveryHoldDetail = e.Message[HostStopRequest.DeliveryBusy.Length..];
+            var hold = DeliveryHold + deliveryHoldDetail;
             var p = prefs();
             var previous = p.UpdateDeliveryRetry;
             var attempts = previous?.Release == to && previous.Source == sourceKey ? Math.Clamp(previous.Attempts, 0, 3) + 1 : 1;
@@ -2359,7 +2483,7 @@ public sealed class AutoUpdater
             lastProbe = DeliveryHold;
             if (deliveryHoldLoggedFor != to)
             {
-                log($"auto-update: waiting to install {to}: {DeliveryHold}");
+                log($"auto-update: waiting to install {to}: {hold}");
                 deliveryHoldLoggedFor = to;
             }
             HoldOver(); Changed(); return local ? DeliveryHold : NotNow;

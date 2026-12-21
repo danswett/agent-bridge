@@ -35,7 +35,9 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         sent.Writer.TryWrite(record.Clone());
         return Task.CompletedTask;
     }
-    Task<JsonElement> Read() => sent.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    // A hang bound only, never a cadence: the clock is fake, so a loaded runner's thread pool sets the real wait (#8325).
+    static readonly TimeSpan Hang = TimeSpan.FromSeconds(30);
+    Task<JsonElement> Read() => sent.Reader.ReadAsync().AsTask().WaitAsync(Hang);
 
     [Fact]
     public async Task A_state_change_has_its_own_observation_at_the_fixed_publication_deadline()
@@ -253,8 +255,9 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
     [Fact]
     public async Task A_changes_publication_delay_runs_from_the_change_to_its_put()
     {
-        var delays = new List<TimeSpan>();
-        publication.Published = delays.Add;
+        // Published fires after the put returns, on the publisher's loop, so the test waits for it rather than racing Read().
+        var delays = Channel.CreateUnbounded<TimeSpan>();
+        publication.Published = d => delays.Writer.TryWrite(d);
         var heartbeat = clock.Expect(20000);
         Start();
         await Read();
@@ -265,7 +268,8 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         await coalescing;
         clock.Time.Advance(TimeSpan.FromMilliseconds(75));
         await Read();
-        Assert.Equal(TimeSpan.FromMilliseconds(75), Assert.Single(delays));
+        Assert.Equal(TimeSpan.FromMilliseconds(75), await delays.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.False(delays.Reader.TryRead(out _));
     }
 
     [Fact]
@@ -525,7 +529,7 @@ public sealed class FleetPublicationCadenceTests : IAsyncLifetime
         {
             var next = new Expectation(TimeSpan.FromMilliseconds(milliseconds), new(TaskCreationOptions.RunContinuationsAsynchronously));
             Volatile.Write(ref expected, next);
-            return next.Ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            return next.Ready.Task.WaitAsync(Hang);
         }
         public override DateTimeOffset GetUtcNow() => Time.GetUtcNow();
         public override long GetTimestamp() => Time.GetTimestamp();

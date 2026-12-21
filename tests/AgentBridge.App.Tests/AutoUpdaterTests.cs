@@ -34,6 +34,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     readonly FakeTimeProvider held = new(Make.T0);
     readonly List<string> log = [];
     readonly string app = Path.Combine(Path.GetTempPath(), "abu-" + Guid.NewGuid().ToString("N")[..8]);
+    // The app's folder when it is a slot of an installation built under `app`.
+    string? appFolder;
     // An update window open all day (#4468): these tests are of what happens inside it, at Make.T0 (21:00 Pacific, outside
     // the default 02:00-05:00). The window's own tests set the default back (DefaultWindow).
     // Restart to update, chosen: these tests follow what a person's press does; each test of Install between turns sets it.
@@ -207,6 +209,15 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         }
     }
 
+    // A tick with the host down: the app starts it (#7795), and the fake launcher's host never
+    // answers, so that start is run out on the manager's held clock.
+    async Task DownTickAsync()
+    {
+        var tick = auto.TickAsync();
+        await Wait.UntilAsync(() => { if (!tick.IsCompleted) { held.Advance(manager.StartTimeout); } return tick.IsCompleted; }, "the tick");
+        await tick;
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -343,6 +354,28 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await update;
     }
 
+    // #8992: the minute tick is the updater's own clock (a TimeProvider timer posted to the UI), not a XAML DispatcherTimer, which
+    // stopped for hours after a layout cycle the app survived. Each minute ticks, a due check runs, and once stopped nothing more does.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_minute_tick_is_the_updaters_own_clock_and_stops_when_asked()
+    {
+        await StartOldHostAsync();
+        await QuietTicksAsync(1);
+        var checks = updater.Checks;
+        auto.StartClock();
+        auto.StartClock();
+        time.Advance(AutoUpdater.CheckEvery);
+        await Wait.UntilAsync(() => updater.Checks > checks, "the clock's tick to check");
+
+        auto.StopClock();
+        await Task.Delay(200);
+        checks = updater.Checks;
+        time.Advance(AutoUpdater.CheckEvery + AutoUpdater.TickEvery);
+        await Task.Delay(200);
+        Assert.Equal(checks, updater.Checks);
+    }
+
     // A press of Restart to update claims the install while the tick is still looking: the tick's host restart, which
     // follows its look, does not go ahead over that claim (and goes ahead once the claim is gone).
     [Fact]
@@ -377,8 +410,12 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await host.DisposeAsync();
         await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the host gone");
 
-        await QuietTicksAsync(4);
+        // The app starts a host it finds down (#7795); the fake launcher's never answers, so that start runs out.
+        await DownTickAsync();
+        time.Advance(AutoUpdater.SettleFor);
+        await QuietTicksAsync(3);
 
+        Assert.Single(processes.Started);
         Assert.Empty(host.Sent(HostOps.Restart));
         Assert.DoesNotContain(log, l => l.Contains("did not restart", StringComparison.Ordinal) || l.Contains("restarting the host onto", StringComparison.Ordinal));
     }
@@ -540,6 +577,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             : LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct);
 
         await QuietTicksAsync();
+        // The heal may still be running on a settle tick when the ticks return: wait for its failed start to be handled.
+        await Wait.UntilAsync(() => log.Any(l => l.Contains("did not restart onto", StringComparison.Ordinal)), "the failed start handled", TimeSpan.FromSeconds(30));
         Assert.Single(processes.Started);
         Assert.Single(host.Sent(HostOps.Stop));
         going.SetResult();
@@ -563,6 +602,160 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Empty(host.Sent(HostOps.Restart));
     }
 
+    // #8338 (Dec 17): what a host cut before #8339 is to the app of a new slot. It answers hello as it would any local
+    // caller, with no host capability (LocalApi's hello at v0.1.15178), so the link connects and reads sessions but holds
+    // no host status; and it refuses what only its app may ask with CallerGuard's words: in a stop, the usage-probe hold
+    // first (before any marker or host.stop), or host.stop itself when a test says so. The installation is one with slots on, the app
+    // in its active slot, the host in current, and its sign-in task the root launcher's.
+    const string CallerRefusal = "refused: this connection is from AgentBridge.exe (pid 59084), which is not the Slipgates app beside this host; "
+        + "only the Slipgates app beside this host may stop, restart, sign in, change settings or read the relay account";
+
+    bool markedAtEnd;
+
+    async Task RefusingOldHostAsync(string hostRelease = OldHost, bool refusesHold = true, string refusal = CallerRefusal, params Session[] sessions)
+    {
+        var root = Path.Combine(app, "install");
+        var slot = Path.Combine(root, "slots", AppRelease + "-" + new string('a', 64));
+        foreach (var folder in new[] { Path.Combine(root, "current"), slot })
+        {
+            Directory.CreateDirectory(folder);
+            foreach (var file in new[] { "AgentBridge.exe", "agent-bridge-host.exe", "agent-bridge-hostw.exe" }) { File.WriteAllText(Path.Combine(folder, file), ""); }
+        }
+        foreach (var file in new[] { "Update.exe", "AgentBridge.exe", "agent-bridge-hostw.exe" }) { File.WriteAllText(Path.Combine(root, file), ""); }
+        Assert.Null(SlotActivation.Set(root, true, () => null));
+        File.WriteAllText(Path.Combine(root, "active-slot.json"), "{\"Current\":{\"Slot\":{\"RelativePath\":\"slots/" + Path.GetFileName(slot) + "\"}},\"Previous\":null,\"Generation\":1}");
+        appFolder = slot;
+        updater.KeepsHostRunning = true;
+        host.Capabilities.Remove(HostOps.Capability);
+        await StartOldHostAsync(hostRelease: hostRelease, sessions: sessions);
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(refusal));
+        if (refusesHold) { host.On(HostOps.ProbeHold, _ => throw new InvalidOperationException(refusal)); }
+        var old = host.Status.ProcessId;
+        manager.AppImage = () => Path.Combine(slot, "AgentBridge.exe");
+        manager.ImageOf = pid => Path.Combine(pid == old ? Path.Combine(root, "current") : slot, "agent-bridge-host.exe");
+        manager.FileRelease = path => path.StartsWith(slot, StringComparison.Ordinal) ? AppRelease : hostRelease;
+        manager.Keepers = () => [7001, 7002];
+        manager.SetStartAtSignIn(true);
+        processes.Alive.Add(old);
+        tasks.OnStop = () =>
+        {
+            markedAtEnd = File.Exists(Path.Combine(host.Folder, "test", HostLauncherContract.StopMarker));
+            processes.Alive.Remove(old);
+            Task.Run(() => host.StopAsync()).GetAwaiter().GetResult();
+        };
+        tasks.OnRun = () =>
+        {
+            host.Capabilities.Add(HostOps.Capability);
+            host.Status = FakeHost.StatusOf() with { Version = AppRelease, ProcessId = old + 1 };
+            host.Start();
+        };
+        Assert.Equal(LinkState.Connected, connection.State);
+        Assert.Null(connection.Status);
+    }
+
+    // The link is connected and the heal had nothing to go on (no status): now the manager reads the older host's release,
+    // its refused stop is handed over through its sign-in task once its sessions are quiet, and the link comes back on the
+    // new host. A session mid-turn holds it, and so does a list that is not whole (a turn may be under way unseen), but
+    // neither past HandoverQuietWithin. The hold is what it refuses: host.stop is never sent, and no stop marker is left.
+    [Theory]
+    [InlineData("quiet")]
+    [InlineData("busy")]
+    [InlineData("unread")]
+    [Trait("Category", "Network")]
+    public async Task An_older_host_that_refuses_the_new_slots_app_is_moved_through_its_sign_in_task_once_quiet_or_at_the_bound(string sessions)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        journal = new AgentBridge.Host.Core.Diagnostics.DiagnosticsJournal(time);
+        if (sessions == "unread") { host.HoldSynced = new TaskCompletionSource(); }
+        await RefusingOldHostAsync(sessions: sessions == "busy" ? [Make.Session("s1", SessionStatus.Working)] : []);
+
+        await QuietTicksAsync(sessions == "quiet" ? 2 : 4);
+        if (sessions != "quiet")
+        {
+            Assert.Empty(tasks.Ended);
+            time.Advance(AutoUpdater.HandoverQuietWithin);
+            await QuietTicksAsync();
+        }
+        await Wait.UntilAsync(() => log.Any(l => l.Contains($"the host was moved onto {AppRelease}", StringComparison.Ordinal)), "the handover", TimeSpan.FromSeconds(30));
+
+        Assert.Equal([manager.TaskName], tasks.Ended);
+        Assert.Empty(host.Sent(HostOps.Stop));
+        Assert.False(markedAtEnd);
+        Assert.Empty(processes.Killed);
+        Assert.Equal(sessions == "busy", log.Any(l => l.Contains("were not quiet for 10 min; moving it now", StringComparison.Ordinal)));
+        Assert.Equal(sessions == "unread", log.Any(l => l.Contains("could not see the old host's sessions; moving it now", StringComparison.Ordinal)));
+        Assert.Contains(((int?)AgentBridge.Host.Core.Diagnostics.UpdateStepCode.HostRestart, JournalOutcome.Ok, AppRelease, (string?)null), Steps());
+        host.HoldSynced?.TrySetResult();
+        await Wait.UntilAsync(() => connection.Status?.Version == AppRelease, "the link on the new host", TimeSpan.FromSeconds(30));
+        for (var i = 0; i < 3; i++) { await QuietTicksAsync(); time.Advance(UpdateBackoff.Cap); }
+        Assert.Equal([manager.TaskName], tasks.Ended);
+        Assert.DoesNotContain(log, l => l.Contains("after it was restarted onto", StringComparison.Ordinal));
+    }
+
+    // A host as new as the app that answers the same way is never asked; and one the handover may not touch (its task is
+    // not the root launcher's) is left running, with what to run said once.
+    [Theory]
+    [InlineData("0.1.9999", 0)]
+    [InlineData(OldHost, 1)]
+    [Trait("Category", "Network")]
+    public async Task A_host_that_is_not_older_is_never_asked_and_a_handover_it_cannot_make_is_said_once(string hostRelease, int stops)
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await RefusingOldHostAsync(hostRelease, refusesHold: false);
+        tasks.Registered[manager.TaskName] = tasks.Registered[manager.TaskName].Replace("agent-bridge-hostw.exe", "other.exe");
+
+        for (var i = 0; i < 6; i++) { await QuietTicksAsync(); time.Advance(UpdateBackoff.Cap); }
+
+        Assert.Equal(stops, host.Sent(HostOps.Stop).Count);
+        Assert.Empty(tasks.Ended);
+        Assert.Equal(stops, log.Count(l => l.Contains("To move it by hand, run: schtasks /End", StringComparison.Ordinal)));
+        Assert.DoesNotContain(log, l => l.Contains("after it was restarted onto", StringComparison.Ordinal));
+    }
+
+    // An attempt that did not move the host (its stop refused for a delivery, here) leaves no old start of the wait behind:
+    // the next try waits for quiet again, to the bound, before it asks.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_wait_for_quiet_starts_over_after_an_attempt_that_did_not_move_the_host()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await RefusingOldHostAsync(refusesHold: false, refusal: "refused: a delivery is under way", sessions: Make.Session("s1", SessionStatus.Working));
+
+        await QuietTicksAsync(2);
+        time.Advance(AutoUpdater.HandoverQuietWithin);
+        await QuietTicksAsync(2);
+        await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count == 1, "the first try", TimeSpan.FromSeconds(30));
+
+        time.Advance(UpdateBackoff.Cap);
+        await QuietTicksAsync(3);
+        Assert.Single(host.Sent(HostOps.Stop));
+        time.Advance(AutoUpdater.HandoverQuietWithin);
+        await QuietTicksAsync(2);
+        await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count == 2, "the second try, after its own wait", TimeSpan.FromSeconds(30));
+        Assert.Empty(tasks.Ended);
+    }
+
+    // Its task ended and the host not starting: said as down, and its start is owed and tried again after the backoff.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_handover_that_leaves_the_host_down_says_so_and_starts_it_again_later()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        await RefusingOldHostAsync();
+        var run = tasks.OnRun!;
+        var failing = true;
+        tasks.OnRun = () => { if (failing) { throw new InvalidOperationException("Task Scheduler is busy"); } run(); };
+
+        await QuietTicksAsync();
+        await Wait.UntilAsync(() => log.Any(l => l.Contains("the host is NOT running", StringComparison.Ordinal)), "said down", TimeSpan.FromSeconds(30));
+        Assert.Equal(HostManager.HandoverStarts, tasks.Ran.Count);
+
+        failing = false;
+        time.Advance(UpdateBackoff.Cap);
+        await QuietTicksAsync();
+        await Wait.UntilAsync(() => log.Any(l => l.Contains("is started again", StringComparison.Ordinal)), "the owed start", TimeSpan.FromSeconds(30));
+        Assert.Single(tasks.Ended);
+    }
     // The slot switch still waits for the quiet moment: a turn running holds it.
     [Fact]
     [Trait("Category", "Network")]
@@ -571,6 +764,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         updater.KeepsHostRunning = true;
         await StartOldHostAsync(sessions: Make.Session("s1", SessionStatus.Working));
 
+        await QuietTicksAsync(4);
+        // However long: the bound on the wait is for a host that refuses this app (#8338), not for one that takes it.
+        time.Advance(AutoUpdater.HandoverQuietWithin + AutoUpdater.HandoverQuietWithin);
         await QuietTicksAsync(4);
 
         Assert.Empty(host.Sent(HostOps.Stop));
@@ -586,7 +782,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             ? new HostConnection(connect, linkUi ?? new LockedDispatcher()) { RetryDelay = TimeSpan.FromMilliseconds(100) }
             : host.Connect(new LockedDispatcher(), start: false);
         connection.Start();
-        manager = new HostManager(new InstallLayout(app, host.Folder, "test"), tasks, processes,
+        manager = new HostManager(new InstallLayout(appFolder ?? app, host.Folder, "test"), tasks, processes,
             ct => managerConnect?.Invoke(ct) ?? LocalClient.ConnectAsync(host.Endpoint, TimeSpan.FromMilliseconds(300), ct), userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001")
         {
             StartTimeout = TimeSpan.FromSeconds(5),
@@ -605,7 +801,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             InstalledHostVersion = () => hostFiles,
             Journal = stalledJournal ?? journal,
         };
-        await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Status is not null && connection.Sessions.All.Count == sessions.Length && connection.Sessions.Complete, "the connection");
+        await Wait.UntilAsync(() => connection.State == LinkState.Connected && (connection.Status is not null || !host.Capabilities.Contains(HostOps.Capability))
+            && connection.Sessions.All.Count == sessions.Length && (connection.Sessions.Complete || host.HoldSynced is not null), "the connection");
     }
 
     public async Task DisposeAsync()
@@ -889,7 +1086,10 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         time.Advance(AutoUpdater.SettleFor);
         if (automatic) { await auto.TickAsync(); }
         else { await auto.Ask(UpdateAskKind.Install, Press, time.GetUtcNow()); }
-        await Wait.UntilAsync(() => updater.Applied, "the admitted install handoff", FakeHost.Patience);
+        // Three patiences: on a loaded Arm runner the looks themselves went unscheduled for up to 19 s, so the 60 s
+        // wall-clock watchdog of one patience ended the wait after only 6 looks (#8025,
+        // https://github.com/danswett/agent-bridge/issues/8025). Its 180 s still ends before --blame-hang's 5 min.
+        await Wait.UntilAsync(() => updater.Applied, "the admitted install handoff", FakeHost.Patience * 3);
 
         Assert.True(changed);
         if (stage == "vet") { Assert.True(changedBeforeProbe); }
@@ -1342,7 +1542,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [Theory]
     [InlineData("mcp", false, true)]
     [InlineData("mcp", true, false)]
-    [InlineData("keeper --profile work", true, true)]
+    [InlineData("keeper --profile work", false, true)]
+    [InlineData("keeper --profile work", true, false)]
     [InlineData("\"mcp\"", true, true)]
     [InlineData("serve --profile work", true, true)]
     public void The_update_host_inventory_keeps_unreadable_or_noncanonical_clients(string args, bool image, bool started)
@@ -1351,6 +1552,43 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             $"\"agent-bridge-host.exe\" {args}", started ? Make.T0 : null);
         Assert.Contains(8181, HostManager.HostsFromApp(app, [observed]));
         Assert.Empty(HostManager.HostsFromApp(app, [observed with { Image = Path.Combine(app + "-other", "agent-bridge-host.exe") }]));
+    }
+
+    // The stopped host suspended its keepers and asked them to end (inbox-contract §7.6): the install waits for them, and refuses if one stays.
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)] // a host started while the keepers were waited for is looked at before anything is installed
+    public async Task An_update_installs_only_once_this_installations_keepers_have_exited(bool exits, bool hostArrives)
+    {
+        await StartAsync();
+        var checks = 0;
+        var arrived = false;
+        var updating = Manager(packageNow: () => Volatile.Read(ref arrived) ? [7070] : [], keepers: () =>
+        {
+            if (!exits)
+            {
+                held.Advance(TimeSpan.FromSeconds(31));
+                return [9090];
+            }
+            if (++checks > 1) { Volatile.Write(ref arrived, hostArrives); return []; }
+            // The wait polls on the held clock: move it on until the keeper is checked again.
+            _ = Task.Run(async () => { while (Volatile.Read(ref checks) < 2) { await Task.Delay(10); held.Advance(TimeSpan.FromMilliseconds(250)); } });
+            return [9090];
+        });
+        var applied = false;
+
+        if (exits && !hostArrives)
+        {
+            await updating.StopAndApplyAsync(() => { }, () => applied = true);
+            Assert.True(applied);
+            return;
+        }
+        processes.OnStart = () => host.Start();
+        var busy = await Assert.ThrowsAsync<HostBusyException>(() => updating.StopAndApplyAsync(() => { }, () => applied = true));
+        Assert.Contains(hostArrives ? "(pid 7070) was not one held" : "keeper (pid 9090) did not end", busy.Message, StringComparison.Ordinal);
+        Assert.False(applied);
     }
 
     [Fact]
@@ -1424,7 +1662,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Single(host.Sent(HostOps.Stop));
     }
 
-    HostManager Manager(IReadOnlyList<string>? others = null, IReadOnlyCollection<int>? package = null, TimeSpan? callTimeout = null, Func<IReadOnlyCollection<int>>? packageNow = null, TimeSpan? probeWait = null, TimeSpan? connectTimeout = null, bool startsKnown = true)
+    HostManager Manager(IReadOnlyList<string>? others = null, IReadOnlyCollection<int>? package = null, TimeSpan? callTimeout = null, Func<IReadOnlyCollection<int>>? packageNow = null, TimeSpan? probeWait = null, TimeSpan? connectTimeout = null, bool startsKnown = true,
+        Func<IReadOnlyCollection<int>>? keepers = null)
     {
         // This profile's host's start time is known when an update reads it, before the package's.
         if (startsKnown) { processes.StartTimes.TryAdd(4242, Make.T0); }
@@ -1446,6 +1685,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
                 if (startsKnown) { foreach (var pid in hosts) { processes.StartTimes.TryAdd(pid, Make.T0); } }
                 return hosts;
             },
+            PackageKeepers = keepers ?? (() => []),
             Elevated = () => false,
             // As the fixture's manager: no wait runs out under a test on a slow runner, and one a
             // test needs to run out is advanced by hand.
@@ -2217,7 +2457,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await host.StopAsync();
         await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the fake pipe closing");
         AdvanceTo(WindowOpens.AddHours(3));
-        await auto.TickAsync();
+        await DownTickAsync();
 
         Assert.DoesNotContain(log, l => l.Contains("Needs you", StringComparison.Ordinal));
         Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
@@ -3722,11 +3962,12 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Null(auto.State.Waiting);
     }
 
-    // #800 review: a start from the updater raced Settings' Stop and updates, and undid hosts left
-    // down on purpose. Whether a host runs is the person's, and the app's own start's.
+    // #7795: a host down with no stop marker is started, but at most HostStartsAtMost times a day
+    // however long the link stays down; then it stays down (#800 review kept Stops: see
+    // UpdateHostRecoveryTests).
     [Fact]
     [Trait("Category", "Network")]
-    public async Task The_updater_never_starts_a_host_however_long_the_link_is_down()
+    public async Task The_updater_starts_a_lost_host_at_most_its_cap_however_long_the_link_is_down()
     {
         await StartAsync();
         await host.StopAsync();
@@ -3734,13 +3975,13 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
 
         for (var i = 0; i < 3 * 60; i++)
         {
-            await auto.TickAsync();
+            await DownTickAsync();
             time.Advance(TimeSpan.FromMinutes(1));
         }
 
-        Assert.Empty(processes.Started);
+        Assert.Equal(AutoUpdater.HostStartsAtMost, processes.Started.Count);
         Assert.Empty(tasks.Ran);
-        Assert.Contains(log, l => l.Contains("does not answer on its pipe", StringComparison.Ordinal) && l.Contains("not starting it", StringComparison.Ordinal));
+        Assert.Contains(log, l => l.Contains("does not answer on its pipe", StringComparison.Ordinal) && l.Contains("it stays down", StringComparison.Ordinal));
     }
 
     // node-b's case (#800): the host alive, the app's link to it stuck in an attempt that never ends.
@@ -3999,7 +4240,13 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         var press = boundary >= 2 ? NowAsync(life: TimeSpan.FromMinutes(1)) : PressAsync();
         try
         {
-            if (boundary != 0) { await entered.Task.WaitAsync(FakeHost.Patience); }
+            if (boundary != 0)
+            {
+                // Reached, or the press ended without reaching it: never a wall-clock bound, which a stalled runner ran out
+                // before the install got to its file check (#8317). A press that hangs before it ends at --blame-hang.
+                await Task.WhenAny(entered.Task, press);
+                if (!entered.Task.IsCompleted) { Assert.Fail($"the press ended before the boundary was reached: {string.Join(" | ", log)}"); }
+            }
             else { await press; }
             refusal = permanent && boundary != 0 ? permanentRefusal : DeviceKeyNotReadyException.StatusDetail
                 + (pathWarning ? "; PATH overflow: process length 33000" : "");
@@ -4386,6 +4633,9 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         await StartAsync();
         await host.StopAsync();
         await Wait.UntilAsync(() => connection.State != LinkState.Connected, "the host gone", TimeSpan.FromSeconds(30));
+        // Stopped by someone, so the app does not start it (#7795) and the refusal lasts.
+        Directory.CreateDirectory(manager.Layout.ProfileFolder);
+        File.WriteAllText(Path.Combine(manager.Layout.ProfileFolder, HostLauncherContract.StopMarker), "");
 
         for (var i = 0; i < 121; i++)
         {
@@ -5576,7 +5826,8 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         if (betweenTurns) { InstallBetweenTurns(); }
         else { prefs = prefs with { AutoUpdate = false }; }
         await StartAsync();
-        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+        // A press is refused past its turn wait (#8864) with how many sessions were still in a turn, and shows it.
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(betweenTurns ? HostStopRequest.DeliveryBusy : HostStopRequest.TurnsBusy(2, HostStopRequest.PersonTurnWait)));
 
         if (betweenTurns) { await TwoIdleTicksAsync(); }
         else { await AskedAsync(UpdateAskKind.Install); }
@@ -5589,6 +5840,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal((null, null, (string?)null), (prefs.UpdateRetryAt, prefs.UpdatedFrom, prefs.UpdateRequest));
         Assert.Contains(AutoUpdater.DeliveryHold, auto.State.Waiting);
         Assert.Contains(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
+        Assert.Equal(!betweenTurns, auto.State.Waiting!.Contains("(2 headless sessions still in a turn after 10 min; none was interrupted"));
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the host still there");
 
         time.Advance(TimeSpan.FromSeconds(59));
@@ -6074,6 +6326,44 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal((UpdateOutcome.Refused, UpdateCode.OtherProfile, Press), (last.Outcome, last.Code, last.Request));
         Assert.Empty(Departed());
         Assert.False(updater.Applied);
+    }
+
+    // #8945 (a): a host that committed its departure has already closed delivery, so a turn wait could only
+    // outlast the departure watchdog; that stop asks for none. Only that press skips it: a device's Install press and the
+    // person's own Restart to update still let turns finish (#8864), with the same wait.
+    [Theory]
+    [Trait("Category", "Network")]
+    [InlineData("now")]
+    [InlineData("press")]
+    [InlineData("local")]
+    [InlineData("auto")]
+    public async Task Only_a_departed_Update_now_stops_without_a_turn_wait(string kind)
+    {
+        // #2866: an unattended install between turns holds each session as it goes idle too, for a shorter wait.
+        if (kind == "auto") { InstallBetweenTurns(); }
+        else { prefs = prefs with { AutoUpdate = false }; }
+        // Restart to update installs what was downloaded; Update now and the press fetch it themselves.
+        if (kind == "local") { updater.Ready = "0.2.0"; }
+        await StartAsync();
+        if (kind != "auto") { Departs(Committed); }
+
+        if (kind == "now") { await NowAsync(); }
+        else if (kind == "press") { await PressAsync(); }
+        else if (kind == "auto") { await TwoIdleTicksAsync(); }
+        else { Assert.Null(await auto.RestartToUpdateAsync(_ => Task.FromResult(true))); }
+        await Wait.UntilAsync(() => updater.Applied, "the install", FakeHost.Patience);
+
+        var stop = Assert.Single(host.Sent(HostOps.Stop));
+        var wait = stop.TryGetProperty("turnWait", out var w) && w.ValueKind == System.Text.Json.JsonValueKind.String ? w.GetString() : null;
+        if (kind == "now") { Assert.Null(wait); }
+        else
+        {
+            Assert.NotNull(wait);
+            Assert.Equal(kind == "auto" ? HostStopRequest.AutoTurnWait : HostStopRequest.PersonTurnWait,
+                TimeSpan.Parse(wait, System.Globalization.CultureInfo.InvariantCulture));
+        }
+        if (kind == "now") { Assert.Equal([Press], Departed()); }
+        else { Assert.Empty(Departed()); }
     }
 
     [Fact]
