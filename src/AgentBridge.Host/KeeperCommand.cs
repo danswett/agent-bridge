@@ -7,6 +7,7 @@ using AgentBridge.Inbox.Launch;
 using AgentBridge.Inbox.Store;
 using AgentBridge.Local;
 using AgentBridge.Transport;
+using Backlog = (int Count, int Urgent, System.Guid? Oldest, System.DateTimeOffset? Since);
 
 namespace AgentBridge.Host;
 
@@ -84,10 +85,15 @@ public static class KeeperCommand
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
                     _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token);
                     _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token);
-                    // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent.
-                    _ = KeeperWatch.RunAsync(() => adapter.Running, () => DateTimeOffset.UtcNow, error.WriteLine, KeeperWatch.Every, KeeperWatch.After, linked.Token);
+                    // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent. #8600:
+                    // the count is the session's whole backlog, not only the one prompt ACP holds while the drain's pass waits on it.
+                    KeeperDrain? opened = null;
+                    Backlog? Backlog() => Read(() => Volatile.Read(ref opened));
+                    _ = KeeperWatch.RunAsync(() => Behind(adapter.Running, Backlog), () => DateTimeOffset.UtcNow, error.WriteLine,
+                        KeeperWatch.Every, KeeperWatch.After, linked.Token, () => Backlog() is { Oldest: { } o, Since: { } s } ? (o, s) : null);
                     // And told to the host, so its fleet list can say mail is held behind the turn (FABLE-TURNS-REVIEW step 1).
-                    _ = KeeperTurnReport.RunAsync(() => adapter.TurnReport, () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
+                    _ = KeeperTurnReport.RunAsync(() => Behind(adapter.TurnReport, Backlog),
+                        () => { try { return link.Current; } catch (InvalidOperationException) { return null; } },
                         async (t, c) => Refusal(await link.Current.CallAsync(KeeperTurnReport.Op, Turn(t), ct: c), "reported"),
                         () => DateTimeOffset.UtcNow, error.WriteLine, KeeperTurnReport.Every, linked.Token);
                     var code = await KeeperServe.RunAsync(adapter.NegotiateAsync, () => adapter.SessionId, runtime.Exited,
@@ -98,7 +104,7 @@ public static class KeeperCommand
                             await forms.ReportAllAsync(over, c2);
                             return null;
                         }, c),
-                        session => Drain(host!, session, adapter, error), link.Events, async () => await runtime.DisposeAsync(), ct,
+                        session => Drain(host!, session, adapter, error, d => Volatile.Write(ref opened, d)), link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
                         // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
                         exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"));
@@ -158,11 +164,27 @@ public static class KeeperCommand
     static string? Text(JsonElement reply, string name) =>
         reply.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error)
+    // #8600: what a turn holds is the session's whole backlog, not only the one prompt ACP holds while the drain's pass waits on it, urgent
+    // mail counted with it. The backlog is read only while the runtime holds a prompt; when the drain is gone (keeper end) or its read fails,
+    // the runtime's own counts stand.
+    internal static Backlog? Read(Func<KeeperDrain?> drain)
+    {
+        try { return drain()?.Backlog; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+    }
+
+    internal static KeeperTurn? Behind(KeeperTurn? turn, Func<Backlog?> backlog) =>
+        turn is { Held: > 0 } t && backlog() is { } b ? t with { Held = Math.Max(t.Held, b.Count), Urgent = Math.Max(t.Urgent, b.Urgent) } : turn;
+
+    internal static (string Turn, DateTimeOffset Since, int Held)? Behind((string Turn, DateTimeOffset Since, int Held)? running, Func<Backlog?> backlog) =>
+        running is { Held: > 0 } r && backlog() is { } b ? r with { Held = Math.Max(r.Held, b.Count) } : running;
+
+    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error, Action<KeeperDrain> opened)
     {
         var store = InboxStore.Open(host.Store, host.Account, () => DateTimeOffset.UtcNow);
         var drain = KeeperDrain.TryOpen(Path.Combine(host.Store, "drain-locks"), store, host.Account, session, adapter, () => DateTimeOffset.UtcNow);
         if (drain is null) { store.Dispose(); return null; }
+        opened(drain);
         return KeeperDrainHandle.Of(drain, DrainEvery, e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
     }
 
