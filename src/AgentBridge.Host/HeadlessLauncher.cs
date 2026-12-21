@@ -603,9 +603,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     // #8864, a person's update, before the delivery fence (so a turn that needs a delivery or a commit to finish is never held up by it): each
     // keeper is held as soon as it is between turns, so no new turn starts there, and the rest are waited for up to the bound; no turn is cut.
-    // Past it (owner, Dec 18: a press never refuses for a turn) the holds taken are kept and the stop goes on; those still in a turn are
-    // left to SuspendForUpdateAsync. Disposing the hold gives them back.
-    public async Task<TurnHold> HoldTurnsAsync(TimeSpan wait, CancellationToken ct = default)
+    // Past it, a person's press (overTurns; owner, Dec 18: a press never refuses for a turn) keeps the holds and goes on, those still in a
+    // turn left to SuspendForUpdateAsync; an unattended install gives every hold back and throws TurnsBusyException. Disposing gives them back.
+    public async Task<TurnHold> HoldTurnsAsync(TimeSpan wait, CancellationToken ct = default, bool overTurns = false)
     {
         if (Existing() is not { } current) { return new(this, null, []); }
         List<KeeperHold> holds = [];
@@ -617,6 +617,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 // The bound first (Q17): a last turn that ends only past it is gone over all the same.
                 if (busy > 0 && clock() >= until)
                 {
+                    // Q2: only a person's press (overTurns) goes on; an unattended install refuses as before and every hold is given back.
+                    if (!overTurns)
+                    {
+                        log($"not stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted");
+                        throw new TurnsBusyException(busy, wait);
+                    }
                     log($"stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min");
                     return new(this, current, holds);
                 }
@@ -723,6 +729,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             await Task.Delay(KeeperCheck);
         }
     }
+}
+
+// HeadlessLauncher.HoldTurnsAsync, an unattended install past its bound: how many keepers were still in a turn.
+public sealed class TurnsBusyException(int busy, TimeSpan wait) : Exception(HostStopRequest.TurnsBusy(busy, wait))
+{
+    public int Busy => busy;
 }
 
 // HeadlessLauncher.SuspendForUpdateAsync: the suspended keepers' processes, and whether every one of them was asked to end.

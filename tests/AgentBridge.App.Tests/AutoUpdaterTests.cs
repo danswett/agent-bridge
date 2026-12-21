@@ -1632,6 +1632,24 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.False(applied);
     }
 
+    // Q2 (#9043): an unattended install's bounded turn wait is not a person's press; a keeper that stays still refuses it.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_unattended_update_with_a_turn_wait_still_refuses_over_a_keeper_that_stays()
+    {
+        await StartAsync();
+        var updating = Manager(packageNow: () => [], keepers: () => { held.Advance(TimeSpan.FromSeconds(31)); return [9090]; });
+        processes.OnStart = () => host.Start();
+        var applied = false;
+
+        var busy = await Assert.ThrowsAsync<HostBusyException>(() =>
+            updating.StopAndApplyAsync(() => { }, () => applied = true, turnWait: HostStopRequest.AutoTurnWait));
+
+        Assert.Contains("keeper (pid 9090) did not end", busy.Message, StringComparison.Ordinal);
+        Assert.False(applied);
+        Assert.False(Assert.Single(host.Sent(HostOps.Stop)).TryGetProperty("overTurns", out var o) && o.GetBoolean());
+    }
+
     // #9043, by trigger: a person's press is never refused for a turn (owner, Dec 18), so past the wait it installs over a keeper that stays,
     // while an unattended one (above) refuses. A wait that ran out in a press that then failed is made again by the next (review of #8396).
     [Fact]
@@ -1648,11 +1666,11 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         });
         processes.OnStart = () => host.Start();
         var press = HostStopRequest.PersonTurnWait;
-        await Assert.ThrowsAsync<HostBusyException>(() => updating.StopAndApplyAsync(() => { }, () => { }, turnWait: press));
+        await Assert.ThrowsAsync<HostBusyException>(() => updating.StopAndApplyAsync(() => { }, () => { }, turnWait: press, overTurns: true));
         (arrives, looks) = (false, 0);
         var applied = false;
 
-        await updating.StopAndApplyAsync(() => { }, () => applied = true, turnWait: press).WaitAsync(FakeHost.Patience);
+        await updating.StopAndApplyAsync(() => { }, () => applied = true, turnWait: press, overTurns: true).WaitAsync(FakeHost.Patience);
 
         Assert.True(applied);
         Assert.Equal(1, looks);

@@ -47,8 +47,8 @@ public sealed class HostControlOptions
     public Action? PrepareReplacement { get; init; }
     public Func<Task<IDisposable?>>? PrepareStop { get; init; }
     // An update's stop (PlannedReplacement): the same fence, waiting longer (HostStopRequest.ReplacementFence).
-    // With the request's TurnWait (a person's Update, #8864) keepers in a turn get that long to finish it; past it the stop goes on (#9043).
-    public Func<TimeSpan?, CancellationToken, Task<IDisposable?>>? PrepareUpdateStop { get; init; }
+    // With the request's TurnWait (a person's Update, #8864) keepers in a turn get that long to finish it; past it a person's press (OverTurns) goes on (#9043), an unattended one is refused.
+    public Func<TimeSpan?, bool, CancellationToken, Task<IDisposable?>>? PrepareUpdateStop { get; init; }
     public required Action Restart { get; init; }
     // The same restart, for a host.restart that says a person asked for it (#1964); Restart where nothing is given.
     public Action? RestartAsked { get; init; }
@@ -368,6 +368,7 @@ public sealed class HostControl
                 var abandonProbes = Read<HostStopRequest>(data)?.AbandonUsageProbes == true;
                 var replacement = Read<HostStopRequest>(data)?.PlannedReplacement == true;
                 var turnWait = HostStopRequest.TurnWaitFor(Read<HostStopRequest>(data)?.TurnWait);
+                var overTurns = Read<HostStopRequest>(data)?.OverTurns == true;
                 IDisposable? prepared;
                 if (replacement && options.PrepareUpdateStop is { } updateStop)
                 {
@@ -375,12 +376,13 @@ public sealed class HostControl
                     // goes meanwhile, nothing will install or restore, so the fence is given back and the host stays up.
                     using var gone = new CancellationTokenSource();
                     _ = channel.Closed.ContinueWith(_ => { try { gone.Cancel(); } catch (ObjectDisposedException) { } }, TaskScheduler.Default);
-                    try { prepared = await updateStop(turnWait, gone.Token); }
+                    try { prepared = await updateStop(turnWait, overTurns, gone.Token); }
                     catch (OperationCanceledException) when (gone.IsCancellationRequested)
                     {
                         log("not stopping for the update: the app that asked went before deliveries here finished");
                         throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
                     }
+                    catch (TurnsBusyException e) { throw new InvalidOperationException(e.Message); }
                     if (prepared is null) { throw new InvalidOperationException(HostStopRequest.DeliveryBusy); }
                     if (gone.IsCancellationRequested || channel.Closed.IsCompleted)
                     {

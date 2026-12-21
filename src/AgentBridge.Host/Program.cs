@@ -574,12 +574,12 @@ async Task<int> ServeAsync(HostHandover handover)
     var plannedStops = new PlannedStops(deliveryGate, TimeSpan.FromSeconds(15), Log);
     Task<IDisposable?> PrepareStop() => plannedStops.PrepareStopAsync();
     // An update's stop suspends the headless keepers (HeadlessLauncher.SuspendForUpdateAsync, #9043): an unattended one only when none is in a
-    // turn; a person's press first holds them as their turns end, before the fence (holdTurns, #8864), and never refuses for a turn. Composed
+    // turn; a person's press first holds them as their turns end, before the fence (holdTurns, #8864), and never refuses for a turn (OverTurns; an unattended wait refuses past it, Q2). Composed
     // once they exist. Given back (the update not stopping the host after all), those are resumed.
-    Func<TimeSpan, CancellationToken, Task<IDisposable>>? holdTurns = null;
+    Func<TimeSpan, bool, CancellationToken, Task<IDisposable>>? holdTurns = null;
     Func<IDisposable?, CancellationToken, Task<IDisposable?>>? suspendKeepers = null;
-    Task<IDisposable?> PrepareUpdateStop(TimeSpan? turnWait, CancellationToken cancellation) => plannedStops.PrepareUpdateStopAsync(
-        turnWait is { } wait && holdTurns is { } hold ? ct => hold(wait, ct) : null, suspendKeepers, cancellation);
+    Task<IDisposable?> PrepareUpdateStop(TimeSpan? turnWait, bool overTurns, CancellationToken cancellation) => plannedStops.PrepareUpdateStopAsync(
+        turnWait is { } wait && holdTurns is { } hold ? ct => hold(wait, overTurns, ct) : null, suspendKeepers, cancellation);
     async Task StopOnCancelAsync()
     {
         try { if (await PrepareStop() is not null) { stop.Cancel(); } }
@@ -890,7 +890,7 @@ async Task<int> ServeAsync(HostHandover handover)
         () => new VelopackHostUpdates(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, profile, VelopackHostUpdates.StopForUpdate(() => usageMonitor?.AbandonProbesForUpdate(), stop.Cancel), Log,
             ready: ct => HostUpdateGate.ReadyAsync(HostUpdateGate.OtherHosts, usageMonitor is null ? null : usageMonitor.SettleProbesAsync, ct,
                 ownsProbes: HostUpdateGate.OwnsProbes(Identity.DefaultRoot, identity.Folder, Log)),
-            prepareStop: () => PrepareUpdateStop(null, default)));
+            prepareStop: () => PrepareUpdateStop(null, false, default)));
     // Home Assistant's refusals of this machine, counted with every other process of this user so a
     // rejected token is never repeated into a ban (#227); the app shows what it says.
     var haAuth = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(identity.Folder), log: Log);
@@ -1507,7 +1507,7 @@ async Task<int> ServeAsync(HostHandover handover)
         if (local is not null) { launcher.ResumeSuspended(stop.Token); }
     });
     headless.LinkLost = ResumeAfter;
-    holdTurns = async (wait, ct) => await headless.HoldTurnsAsync(wait, ct);
+    holdTurns = async (wait, overTurns, ct) => await headless.HoldTurnsAsync(wait, ct, overTurns);
     suspendKeepers = async (held, ct) =>
     {
         if (await headless.SuspendForUpdateAsync(held as HeadlessLauncher.TurnHold, ct) is not { } suspension) { return null; }

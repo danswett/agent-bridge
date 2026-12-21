@@ -58,6 +58,28 @@ public sealed partial class HeadlessLauncherTests
         Assert.Contains(lines, l => l.StartsWith("not stopping for the update yet: headless session", StringComparison.Ordinal));
     }
 
+    // Q2, #9043: an unattended install's bounded wait (AutoTurnWait) still refuses past its bound, as before: TurnsBusyException, every hold
+    // given back, and no keeper asked to end. Only a person's press goes on over a turn.
+    [Fact]
+    public async Task An_unattended_bounded_wait_refuses_past_its_bound_and_gives_every_hold_back()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        headless.InPackage = _ => true;
+        var working = await Connected(headless, "t7");
+        var idle = await Connected(headless, null);
+
+        var busy = await Assert.ThrowsAsync<TurnsBusyException>(() => headless.HoldTurnsAsync(TimeSpan.Zero));
+
+        Assert.Equal(1, busy.Busy);
+        Assert.Empty(working.Channel.Sent);
+        Assert.Empty(idle.Channel.Sent);
+        Assert.Equal((true, true), (Store()!.Launch(working.Key)!.Registered, Store()!.Launch(idle.Key)!.Registered));
+        Assert.Empty(headless.Suspended());
+        Assert.NotNull(await headless.SuspendForUpdateAsync(await headless.HoldTurnsAsync(TimeSpan.Zero, overTurns: true)));
+        StillTheKeepersClaim(working.Op!.Value);
+    }
+
     // A person's press (owner, Dec 18) never refuses for a turn: past its bound it goes on. A keeper still in a turn outside the installation
     // is left running and registers again with the new host. One that runs from the installation (the runtime copy was not available when
     // it started), which the install would end, or whose program cannot be read, is suspended and asked to end over its turn, so the new host
@@ -75,7 +97,7 @@ public sealed partial class HeadlessLauncherTests
         var idle = await Connected(headless, null);
         if (!reached) { headless.Channels.Registered(working.Key, new KeeperChannelsTests.Chan { Fails = new IOException("pipe broken") }); }
 
-        var held = await headless.HoldTurnsAsync(TimeSpan.Zero);
+        var held = await headless.HoldTurnsAsync(TimeSpan.Zero, overTurns: true);
         var suspension = await headless.SuspendForUpdateAsync(held);
 
         Assert.NotNull(suspension);
@@ -96,7 +118,7 @@ public sealed partial class HeadlessLauncherTests
         var old = Open();
         old.InPackage = _ => true;
         var working = await Connected(old, "t7");
-        Assert.True((await old.SuspendForUpdateAsync(await old.HoldTurnsAsync(TimeSpan.Zero)))!.Complete);
+        Assert.True((await old.SuspendForUpdateAsync(await old.HoldTurnsAsync(TimeSpan.Zero, overTurns: true)))!.Complete);
         Assert.Equal(["keeper.end"], working.Channel.Sent);
 
         var next = Open();

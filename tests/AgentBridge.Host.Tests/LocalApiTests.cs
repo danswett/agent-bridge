@@ -118,7 +118,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             AbandonUsageProbes = () => Interlocked.Increment(ref probesAbandoned),
             PrepareReplacement = () => Interlocked.Increment(ref replacementsPrepared),
             PrepareStop = () => prepareStop(),
-            PrepareUpdateStop = (wait, ct) => { updateTurnWait = wait; return prepareUpdateStop is { } update ? update(ct) : prepareStop(); },
+            PrepareUpdateStop = (wait, _, ct) => { updateTurnWait = wait; return prepareUpdateStop is { } update ? update(ct) : prepareStop(); },
             Restart = () => Interlocked.Increment(ref restarts),
             HoldProbes = () => { Interlocked.Increment(ref probeHolds); return probesFinishing; },
             Crashes = () => crashes,

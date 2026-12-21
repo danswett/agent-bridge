@@ -259,7 +259,7 @@ public sealed partial class HostManager
             any = true;
             // A person's Update lets its turns finish, bounded as this profile's own stop (#8888).
             var turnWait = HostStopRequest.TurnWaitFor(recovery.TurnWait);
-            try { await ch.CallAsync(HostOps.Stop, new HostStopRequest(abandonUsageProbes, PlannedReplacement: true, turnWait), timeout: ParticipantStopCall + (turnWait ?? TimeSpan.Zero), ct: ct); }
+            try { await ch.CallAsync(HostOps.Stop, new HostStopRequest(abandonUsageProbes, PlannedReplacement: true, turnWait, recovery.OverTurns), timeout: ParticipantStopCall + (turnWait ?? TimeSpan.Zero), ct: ct); }
             catch (HostErrorException e)
             {
                 lock (recovery.Left) { recovery.Left.Remove(name); }

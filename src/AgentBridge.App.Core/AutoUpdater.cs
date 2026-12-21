@@ -2409,7 +2409,9 @@ public sealed class AutoUpdater
                 // wait would only outlast the departure watchdog (#8945 a). An unattended install holds each session as
                 // it goes idle too, for a shorter wait: with none, a busy fleet is never idle at one instant (#2866).
                 turnWait: departed is not null ? null
-                    : local || asked ? HostStopRequest.PersonTurnWait : HostStopRequest.AutoTurnWait);
+                    : local || asked ? HostStopRequest.PersonTurnWait : HostStopRequest.AutoTurnWait,
+                // Only a person's press goes on past it (Q2, #9043): an unattended one refuses, ending no session mid-turn.
+                overTurns: departed is null && (local || asked));
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What

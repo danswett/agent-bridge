@@ -1261,7 +1261,7 @@ public sealed partial class SettingsViewModel : Observable
             {
                 UpdateStatus = "Restarting…";
                 updater.ApplyAndRestart(updateVersion!, AutoUpdater.HandedOver(prefs, savePrefs));
-            }, turnWait: HostStopRequest.PersonTurnWait);
+            }, turnWait: HostStopRequest.PersonTurnWait, overTurns: true);
         }
         // The automatic update got there first, and is installing (and recorded) it.
         catch (UpdateUnderWayException)
