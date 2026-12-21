@@ -319,15 +319,19 @@ public sealed partial class MainWindow : Window
             var dialog = (create ?? CreateFeedbackDialog)?.Invoke() ?? new FeedbackDialog();
             dialog.XamlRoot = root;
             dialog.Opened += (_, _) => opened = true;
+            feedbackDialog = dialog;
+            dialog.OnScreen(open);
             await dialog.ShowAsync();
         }
         catch (Exception e) when (e is COMException or InvalidOperationException)
         {
             AppLog.Write($"feedback: cannot open dialog: {e.Message}");
         }
-        finally { feedbackDialogOpen = false; }
+        finally { feedbackDialogOpen = false; feedbackDialog = null; }
         return opened;
     }
+
+    FeedbackDialog? feedbackDialog;
 
     void OnGrants(object sender, RoutedEventArgs e)
     {
@@ -488,6 +492,7 @@ public sealed partial class MainWindow : Window
         var shown = AppWindow.IsVisible && AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
         open = shown;
         ViewModel.FleetShown = MachinesPage.Visibility == Visibility.Visible && shown;
+        feedbackDialog?.OnScreen(shown);
         if (SessionsView.Layout is { } layout)
         {
             layout.OnScreen = SessionsView.Visibility == Visibility.Visible && shown;
