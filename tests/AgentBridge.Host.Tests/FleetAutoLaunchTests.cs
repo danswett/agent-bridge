@@ -197,8 +197,10 @@ public sealed class FleetAutoLaunchTests
     [InlineData("offline", false, "target-offline")]
     [InlineData("untrusted", false, "peer-not-trusted")]
     [InlineData("binding", false, "unavailable")]
+    // #8650: a log sink that throws while the unobserved host is logged does not refuse a placement another host can take.
+    [InlineData("offline", true, null, true)]
     public async Task A_host_that_cannot_be_observed_is_passed_over_and_its_failure_answers_only_when_no_other_host_can_be_chosen(
-        string failure, bool anotherCanTakeIt, string? reason)
+        string failure, bool anotherCanTakeIt, string? reason, bool brokenLog = false)
     {
         using var f = new Fixture();
         var credentials = new AgentCredentials(f.Root, Self);
@@ -218,7 +220,7 @@ public sealed class FleetAutoLaunchTests
             {
                 sent.Add(launch.Target);
                 return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed), null, false, null, null, null));
-            }, log: log.Add);
+            }, log: line => { log.Add(line); if (brokenLog) { throw new IOException("log sink full"); } });
 
         var receipt = await adapter.RunAsync(caller, input);
 

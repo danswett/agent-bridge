@@ -85,7 +85,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 }
             });
             localWorker = worker;
-            _ = worker.ContinueWith(failed => log?.Invoke($"fleet placement discovery failed: {failed.Exception!.GetBaseException().GetType().Name}"),
+            _ = worker.ContinueWith(failed => AgentPipeLaunch.Write(log, $"fleet placement discovery failed: {failed.Exception!.GetBaseException().GetType().Name}"),
                 CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             // A cancelled waiter must not release the slot while synchronous discovery is still blocked.
             return worker.WaitAsync(token);
@@ -176,7 +176,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 catch (InvalidOperationException e) when (e.Message.StartsWith("refused: local fleet registry unavailable: ", StringComparison.Ordinal)
                     || e.Message == "refused: local fleet registry update is still being published")
                 {
-                    log?.Invoke("fleet placement: build registry unavailable; remote builds unknown");
+                    AgentPipeLaunch.Write(log, "fleet placement: build registry unavailable; remote builds unknown");
                     return new(StringComparer.Ordinal);
                 }
             }
@@ -190,7 +190,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 if (build.Status == "compatible") { return true; }
                 var warning = build.Warning(id);
                 placement = buildWarning = warning;
-                if (reported.Add(warning)) { log?.Invoke("fleet placement: " + warning); }
+                if (reported.Add(warning)) { AgentPipeLaunch.Write(log, "fleet placement: " + warning); }
                 return build.Status != "outdated";
             }
             async Task<FleetPlacementCandidate> Observe(string id)
@@ -232,7 +232,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                     or LitePeerNotTrustedException or System.Net.WebSockets.WebSocketException or KeyNotFoundException)
                 {
                     unobserved ??= e;
-                    log?.Invoke($"fleet placement: {(id == self ? "this host" : "a peer")} could not be observed ({e.GetType().Name}); not a candidate");
+                    AgentPipeLaunch.Write(log, $"fleet placement: {(id == self ? "this host" : "a peer")} could not be observed ({e.GetType().Name}); not a candidate");
                 }
             }
             var choice = FleetPlacement.Recommend(candidates, Current(), Limits, time.GetUtcNow());
@@ -280,7 +280,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
         {
             try { if (reserved && requests!.Get(key) is { Finished: false }) { requests.Fail(key, "unconfirmed"); } }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            { log?.Invoke("fleet placement fence could not be settled; retained until restart"); }
+            { AgentPipeLaunch.Write(log, "fleet placement fence could not be settled; retained until restart"); }
         }
     }
 }

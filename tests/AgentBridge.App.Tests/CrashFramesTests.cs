@@ -25,6 +25,35 @@ public sealed class CrashFramesTests : IDisposable
         throw new InvalidOperationException("the fixture did not fail");
     }
 
+    static string AppSource(string name)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "src", "AgentBridge.App"))) { dir = dir.Parent; }
+        Assert.NotNull(dir);
+        return File.ReadAllText(Path.Combine(dir.FullName, "src", "AgentBridge.App", name));
+    }
+
+    // #5847 P3: the app's own frames are kept only because CrashLog trusts the app assembly before its first write.
+    [Fact]
+    public void The_app_trusts_its_own_assembly_before_the_first_crash_is_logged()
+    {
+        var crashLog = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(AppSource("AppOptions.cs")).GetRoot().DescendantNodes()
+            .OfType<Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax>().Single(c => c.Identifier.Text == "CrashLog");
+        var ctor = crashLog.Members.OfType<Microsoft.CodeAnalysis.CSharp.Syntax.ConstructorDeclarationSyntax>()
+            .Single(c => c.Modifiers.Any(m => m.Text == "static"));
+        Assert.EndsWith("CrashFrames.Trust(typeof(CrashLog).Assembly)", ctor.ExpressionBody?.Expression.ToString() ?? "");
+    }
+
+    // #5847 P3: host and hook reports carry no frames (HostCrashOfferTests), so Settings says method names come only
+    // with the app's own reports.
+    [Fact]
+    public void Settings_says_only_app_reports_name_methods()
+    {
+        var copy = AppSource("SettingsView.xaml");
+        Assert.Contains("for the app, also the names of its own methods the error passed through", copy);
+        Assert.DoesNotContain("when it happened, and the names of the app's own methods", copy);
+    }
+
     static void NoCanary(string text)
     {
         Assert.DoesNotContain(Canary, text, StringComparison.OrdinalIgnoreCase);
