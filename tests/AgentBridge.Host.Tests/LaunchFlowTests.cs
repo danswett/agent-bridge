@@ -1572,6 +1572,23 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         static (LaunchOutcome, string?) Outcome(LaunchResult r) => (r.Outcome, r.Reason);
     }
 
+    // #9075 review: a folder by path is held to every workspace holding it (a nested one listed after its parent too), now and at dispatch.
+    [Fact]
+    public async Task An_agents_launch_by_path_is_refused_scope_for_any_excluded_workspace_holding_it_now_and_at_dispatch()
+    {
+        var nested = Directory.CreateDirectory(Path.Combine(app, "nested")).FullName;
+        var inside = Directory.CreateDirectory(Path.Combine(nested, "sub")).FullName;
+        var excluded = new HashSet<string> { "Nested" };
+        var launcher = Launcher(Config(c => c with { Workspaces = [.. c.Workspaces, new("Nested", nested, false)] }), agentExcludedWorkspace: excluded.Contains);
+        LaunchRequest New() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = inside, Permissions = "ask", Prompt = "go" };
+        Assert.Equal((LaunchOutcome.Refused, "scope"), Outcome(await launcher.LaunchWorkerAuditedAsync(New(), "agent:worker", _ => _ => { }, () => null)));
+        excluded.Clear();
+        Assert.Equal((LaunchOutcome.Refused, "scope"), Outcome(await launcher.LaunchWorkerAuditedAsync(New(), "agent:worker", _ => _ => { },
+            () => { excluded.Add("App"); return null; })));
+        Assert.Empty(starter.Specs);
+        static (LaunchOutcome, string?) Outcome(LaunchResult r) => (r.Outcome, r.Reason);
+    }
+
     // Self-review (Dec 15): an agent's resume still honours the person's agent workspace exclusions, for the workspace its folder is in.
     [Fact]
     public async Task An_agents_resume_into_a_workspace_excluded_for_agents_is_refused_scope()

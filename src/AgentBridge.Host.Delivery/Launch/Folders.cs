@@ -120,6 +120,10 @@ public static class Folders
         return null;
     }
 
+    // Every approved workspace holding this folder, physically: a nested one too, wherever it is listed.
+    public static IEnumerable<WorkspaceConfig> AllContaining(IReadOnlyList<WorkspaceConfig> workspaces, string folder) =>
+        Physical(folder) is not { } physical ? [] : workspaces.Where(w => Physical(w.Path) is { } root && IsAtOrUnder(physical, root));
+
     // The approved workspace that is this folder, physically; null when none is.
     public static WorkspaceConfig? Exactly(IReadOnlyList<WorkspaceConfig> workspaces, string folder)
     {

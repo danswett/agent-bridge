@@ -789,9 +789,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // never offered (found by the shadow comparison, #40). A workspace's start folder is the
     // workspace's own: a session launched into a folder of repositories ran there.
     // An agent's resume names no workspace, so Unsettled cannot hold it: its folder must still be in an approved workspace, one not excluded for agents.
-    string? AgentResumeUnsettled(Plan plan) => plan.Resume is null ? null
+    // A folder named by path (#9067) has no workspace either, so its exclusions are asked again here too.
+    string? AgentResumeUnsettled(Plan plan) => plan.Resume is null ? (plan.Workspace is null && InExcluded(plan.Directory) ? "scope" : null)
         : Approved(plan.Directory) is not { } workspace ? "workspace"
-        : options.AgentExcludedWorkspace?.Invoke(workspace.Label) == true ? "scope" : null;
+        : options.AgentExcludedWorkspace?.Invoke(workspace.Label) == true || InExcluded(plan.Directory) ? "scope" : null;
+
+    // Any workspace holding the folder that the person excluded for agents, not only the first listed.
+    bool InExcluded(string folder) => options.AgentExcludedWorkspace is { } excluded && Folders.AllContaining(Config.Workspaces, folder).Any(w => excluded(w.Label));
 
     WorkspaceConfig? Approved(string folder, CancellationToken ct = default)
     {
@@ -1689,7 +1693,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                     return (null, $"Unknown workspace '{Limits.KeepStart(label, 64)}': name a workspace this machine lists or the full path of a folder that exists");
                 }
                 // Exclusions stay (#9067): a folder inside a workspace the person excluded for agents is out of scope.
-                if (Folders.Containing(Config.Workspaces, folder) is { } inside && options.AgentExcludedWorkspace?.Invoke(inside.Label) == true) { return (null, "scope"); }
+                if (InExcluded(folder)) { return (null, "scope"); }
                 directory = folder;
                 where = folder;
             }
