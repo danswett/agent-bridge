@@ -84,3 +84,15 @@ test('an outcome the app does not know is unknown, never approved, and a part of
   assert.equal(turn.parts[0].outcome, 'unknown');
   assert.equal(turn.parts[1].kind, 'unknown');
 });
+
+// #9126 review (r4998828926): a reply count, last reply or last reply turn of the wrong type is absent, and the page still reads.
+test('wrong-typed reply fields are dropped and the page still reads', () => {
+  const page = readHistoryResult({ turns: [{ id: 'a', at: AT }], before: 'h1.AA', replyCount: '3', lastReply: 5, lastReplyTurn: 4 });
+  assert.notEqual(page, null);
+  assert.equal(page.turns.length, 1);
+  for (const field of ['replyCount', 'lastReply', 'lastReplyTurn']) { assert.equal(Object.hasOwn(page, field), false, field); }
+  for (const replyCount of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, null, true]) {
+    assert.equal(Object.hasOwn(readHistoryResult({ turns: [], before: 'h1.AA', replyCount }), 'replyCount'), false, String(replyCount));
+  }
+  assert.deepEqual(readHistoryResult({ turns: [], before: 'h1.AA', replyCount: 0, lastReply: 'r', lastReplyTurn: 't' }).replyCount, 0);
+});
