@@ -171,3 +171,15 @@ test('an ended pinned row is not drawn back by a later batch', async () => {
   await one.sync.push(); await two.sync.pull(); two.sync.releaseBatch();
   assert.deepEqual(two.order.pinnedKeys, [key('b')], 'the shared register is kept');
 });
+
+// #8194 review: a session that comes back and is pinned again is the person's pin, not an ended row.
+test('a row pinned again after it ended and came back survives a batch', () => {
+  const { order } = device(relay());
+  order.setPinned(key('b'), true);
+  order.observe({ type: 'remove', hostId: 'h1', session: list[1].session });
+  order.arrange(list);
+  order.setPinned(key('b'), true);
+  const store = order.syncStore();
+  store.applyBatch(store.read());
+  assert.deepEqual(order.pinnedKeys, [key('b')]);
+});
