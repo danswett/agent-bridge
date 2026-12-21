@@ -123,8 +123,12 @@ public sealed class CiBuildOnceTests
             var built = Path.Combine(work, "src", "A", "bin", "Release", "net10.0", "a.dll");
             Directory.CreateDirectory(Path.GetDirectoryName(built)!);
             File.WriteAllBytes(built, [1, 2, 3]);
+            // The compiler's copy, which the build copied to bin with its time; tar has bin's first.
+            var compiled = Path.Combine(work, "src", "A", "obj", "Release", "net10.0", "a.dll");
+            Directory.CreateDirectory(Path.GetDirectoryName(compiled)!);
+            File.WriteAllBytes(compiled, [1, 2, 3]);
             // Built before the taker's checkout, as every shared build is.
-            File.SetLastWriteTimeUtc(built, new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            foreach (var file in new[] { built, compiled }) File.SetLastWriteTimeUtc(file, new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc));
 
             Assert.Equal(0, Script("stage-build", work, temp, output, "windows-latest").Exit);
             var (tar, manifest) = (Path.Combine(temp, "product-build", "build.tar"), Path.Combine(temp, "product-build", "manifest.json"));
@@ -159,6 +163,8 @@ public sealed class CiBuildOnceTests
             // Older than the checkout's sources, a taken build is stale to MSBuild: a later dotnet run or build in the shard
             // rebuilds it over the assemblies its test host holds open (MSB3026).
             Assert.True(!taken || File.GetLastWriteTimeUtc(built) >= File.GetLastWriteTimeUtc(Path.Combine(work, "tracked.cs")), $"{File.GetLastWriteTimeUtc(built):O}");
+            // And bin's copy the same time as obj's, or the build's output copy (same size, other time) overwrites it all the same.
+            Assert.True(!taken || File.GetLastWriteTimeUtc(built) == File.GetLastWriteTimeUtc(compiled), $"bin {File.GetLastWriteTimeUtc(built):O}, obj {File.GetLastWriteTimeUtc(compiled):O}");
             Assert.Equal(!taken, take.Output.Contains("::warning title=product-build::the shared build was not taken", StringComparison.Ordinal));
             Assert.False(Directory.Exists(Path.Combine(temp, "product-build")));
         }

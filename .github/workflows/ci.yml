@@ -1130,10 +1130,16 @@ jobs:
             # From here the tree may hold part of a build. The marker outlives this step if it is killed (its timeout, a
             # cancel) or tar fails, and the next step then removes what the tar holds before anything builds on it.
             $null = New-Item -ItemType File (Join-Path $dir 'unpacking')
-            # -m: the files take the time of the unpack, not of the build, or this checkout's newer sources make them stale and a
-            # later dotnet run or build rebuilds over assemblies a test host holds open.
-            & ($IsWindows ? "$env:SystemRoot\System32\tar.exe" : 'tar') -xmf $tar
+            $tarExe = $IsWindows ? "$env:SystemRoot\System32\tar.exe" : 'tar'
+            & $tarExe -xf $tar
             if ($LASTEXITCODE) { throw "tar could not unpack it ($LASTEXITCODE)" }
+            # Every unpacked file takes one time, the unpack's. The build's times are older than this checkout's sources, so a
+            # later dotnet run or build would rebuild over assemblies a test host holds open (MSB3026); per-file unpack times
+            # (tar -m) leave each obj copy newer than its bin copy, which the output copy then overwrites all the same.
+            $now = [DateTime]::UtcNow
+            $files = @(& $tarExe -tf $tar)
+            if ($LASTEXITCODE) { throw "tar could not list it ($LASTEXITCODE)" }
+            foreach ($file in $files) { if (Test-Path -LiteralPath $file -PathType Leaf) { [IO.File]::SetLastWriteTimeUtc((Resolve-Path -LiteralPath $file).ProviderPath, $now) } }
             "taken=true" >> $env:GITHUB_OUTPUT
             Remove-Item -Recurse -Force -LiteralPath $dir
           } catch { "::warning title=product-build::the shared build was not taken ($("$_" -replace '[\r\n%:]', ' ')), so this shard builds the solution itself" }
