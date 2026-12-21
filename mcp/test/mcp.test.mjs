@@ -487,5 +487,6 @@ test('a failure carries the exit code its CLI verb gives the same outcome', asyn
   const none = await clientFor(null);
   t.after(() => none.connection.close());
   const absent = none.client;
-  assert.deepEqual([await code(absent, 'list_agent_sessions', {}), await code(absent, 'get_launch_options', {})], [1, 6]);
+  assert.deepEqual([await code(absent, 'list_agent_sessions', {}), await code(absent, 'get_launch_options', {}),
+    await code(absent, 'read_agent_session', {})], [1, 6, 2]); // arguments are checked before the host, as native
 });
