@@ -265,8 +265,8 @@ public static partial class InstallStateFile
     const uint OpenReparsePoint = 0x00200000;
 
     // A handle, so a writer that dies lets go by itself. Tried for a second and then given up: a hung writer delays
-    // this look, and the next look tries again. On Windows the lock is opened as itself (never through a link, so
-    // nothing is made where a link points) and a handle that is a link is let go, whenever the link was put there.
+    // this look, and the next look tries again. The lock is opened as itself, never through a link, so nothing is
+    // made or held where a link points: on Windows a handle that is a link is let go, whenever the link was put there.
     internal static FileStream? Lock(string root, Func<Microsoft.Win32.SafeHandles.SafeFileHandle, FileAttributes>? attributes = null)
     {
         var path = Path.Combine(root, LockName);
@@ -274,13 +274,7 @@ public static partial class InstallStateFile
         {
             try
             {
-                if (!OperatingSystem.IsWindows())
-                {
-                    var plain = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None);
-                    var kept = false;
-                    try { return (kept = !Linked(path)) ? plain : null; }
-                    finally { if (!kept) { plain.Dispose(); } }
-                }
+                if (!OperatingSystem.IsWindows()) { return UnixLock(path); }
                 var handle = CreateFileW(path, 0xC0000000, FileShare.None, 0, FileMode.OpenOrCreate, OpenReparsePoint, 0);
                 if (handle.IsInvalid)
                 {
@@ -300,6 +294,44 @@ public static partial class InstallStateFile
             catch (IOException) { return null; }
         }
     }
+
+    // Made with O_CREAT|O_EXCL, which never follows a link, even a dangling one; one already there is opened with
+    // O_NOFOLLOW, so a link put there at any time is refused, not opened through. Held, as FileShare.None is, by flock.
+    static FileStream? UnixLock(string path)
+    {
+        try { return new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.None); }
+        catch (IOException e) when (e is not DirectoryNotFoundException) { }
+        var linux = OperatingSystem.IsLinux();
+        // Linux ARM and PowerPC override the generic O_NOFOLLOW value.
+        var noFollow = !linux ? 0x100 : System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture is
+            System.Runtime.InteropServices.Architecture.Arm or System.Runtime.InteropServices.Architecture.Arm64
+            or System.Runtime.InteropServices.Architecture.Armv6 or System.Runtime.InteropServices.Architecture.Ppc64le ? 0x8000 : 0x20000;
+        // O_RDWR, O_CLOEXEC, and O_NONBLOCK so a FIFO put there is not waited on.
+        var flags = 2 | noFollow | (linux ? 0x80000 | 0x800 : 0x1000000 | 4);
+        var handle = new Microsoft.Win32.SafeHandles.SafeFileHandle(OpenUnix(path, flags), ownsHandle: true);
+        if (handle.IsInvalid)
+        {
+            var error = System.Runtime.InteropServices.Marshal.GetLastPInvokeError();
+            handle.Dispose();
+            // Gone since the try to make it (ENOENT): tried again. A link (ELOOP) or anything else: not taken.
+            if (error == 2) { throw new IOException("the lock went away"); }
+            return null;
+        }
+        FileStream? taken = null;
+        try
+        {
+            // LOCK_EX | LOCK_NB. Held by another writer: tried again.
+            if (FlockUnix(handle, 2 | 4) != 0) { throw new IOException("the lock is held"); }
+            return taken = new FileStream(handle, FileAccess.ReadWrite, 1);
+        }
+        finally { if (taken is null) { handle.Dispose(); } }
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "open", SetLastError = true)]
+    static extern int OpenUnix(string path, int flags);
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "flock", SetLastError = true)]
+    static extern int FlockUnix(Microsoft.Win32.SafeHandles.SafeFileHandle handle, int operation);
 
     // What is on disk now, to carry the members this release does not know into the next record.
     static JsonObject Kept(string path)
