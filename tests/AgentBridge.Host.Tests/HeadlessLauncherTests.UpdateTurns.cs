@@ -87,6 +87,31 @@ public sealed partial class HeadlessLauncherTests
         Assert.True(Store()!.Launch(idle.Key)!.Suspended);
         StillTheKeepersClaim(working.Op!.Value);
     }
+
+    // Eng, #9043: the keeper a person's press stops over its turn (it runs from the installation) is resumed by the new host after the restart.
+    [Fact]
+    public async Task A_keeper_a_persons_update_stopped_over_its_turn_is_resumed_by_the_next_host()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var old = Open();
+        old.InPackage = _ => true;
+        var working = await Connected(old, "t7");
+        Assert.True((await old.SuspendForUpdateAsync(await old.HoldTurnsAsync(TimeSpan.Zero)))!.Complete);
+        Assert.Equal(["keeper.end"], working.Channel.Sent);
+
+        var next = Open();
+        var kept = Assert.Single(next.Suspended());
+        Assert.Equal((working.Key, working.Session), (kept.Key, kept.Session));
+        var resuming = next.ResumeAsync(Start(working.Key), working.Session, CancellationToken.None);
+        var nonce = Guid.Parse(Value(spawned[^1].Arguments, "--nonce"));
+        Assert.Contains(working.Session, spawned[^1].Arguments);
+        Assert.Null(await next.Registration()!.RegisterAsync(working.Key, nonce, Keeper));
+        Assert.Null(next.Launch()!.CommitSession(working.Key, Keeper.Identity, working.Session));
+        next.Committed(working.Key, working.Session);
+        Assert.Null(await resuming);
+        Assert.True(Store()!.Launch(working.Key)!.Registered);
+        Assert.Empty(next.Suspended());
+    }
     // Review of #8396: only the host's own payload folder was looked at. What an update removes or replaces is every payload of the
     // installation: <root>\current and all of <root>\slots, found from the host's own folder. The rest of <root> is not: the runtime
     // copy keepers are meant to run from may be beside them under the same root. With no such layout, the host's own folder alone.
