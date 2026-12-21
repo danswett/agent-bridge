@@ -72,6 +72,25 @@ public sealed class CallerGuardTests
     }
 
     [Fact]
+    public void A_complete_chain_with_no_agent_in_it_is_the_app_or_host_command_line_even_when_an_agent_parent_was_lost()
+    {
+        // The accepted residual of #8488: ProcessChain.Walk ends complete at a parent that has
+        // gone or whose id was reused, so an agent's detached child reaches Classify as this
+        // one-process chain. Pinned, not endorsed: a positive-person check (C1) is still owed.
+        const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";
+        var known = new KnownProcess(20, T0, "the copilot session 1a2b3c4d");
+
+        Assert.Equal(CallerKind.App, Guard(known).Classify([P(30, App, 9)]).Kind);
+        // The pipe's guard (Program.cs) has no desktop-shell check, so the host's own program is its command line too.
+        Assert.Equal(CallerKind.HostCli, new CallerGuard(() => [known], App, hostImage: host).Classify([P(31, host, 9)]).Kind);
+        // Where the desktop shell must be the direct parent (GrantCommands), the orphan is nobody.
+        Assert.Equal(CallerKind.Other, new CallerGuard(() => [known], null, hostImage: host, desktopShell: () => P(4, @"C:\Windows\explorer.exe")).Classify([P(31, host, 9)]).Kind);
+        // What still holds: the same chain cut short, or with the agent still above it, is not the app.
+        Assert.Equal(CallerKind.Other, Guard(known).Classify(new ProcessAncestry([P(30, App, 9)], Complete: false)).Kind);
+        Assert.Equal(CallerKind.Agent, Guard(known).Classify([P(30, App, 9), P(20, @"C:\nodejs\node.exe")]).Kind);
+    }
+
+    [Fact]
     public void The_hosts_MCP_server_under_the_shim_is_the_agent_above_it_and_under_a_shim_with_no_agent_above_it_is_nobody()
     {
         const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";
@@ -97,6 +116,70 @@ public sealed class CallerGuardTests
         var guard = new CallerGuard(() => [], null, hostImage: App, desktopShell: () => P(4, @"C:\Windows\explorer.exe"));
         Assert.Equal(parent == 4 && minutes == 0 ? CallerKind.HostCli : CallerKind.Other,
             guard.Classify([P(30, App, 9), P(parent, @"C:\" + image, minutes), P(4, @"C:\Windows\explorer.exe")]).Kind);
+    }
+
+    // #8599: the host's command line counts only with a person present. Below the first shell,
+    // the nearest ancestor that says who started it decides; svchost 7 is the Task Scheduler.
+    // An ssh login is a person's (owner ruling), even in session 0 where Windows OpenSSH runs it.
+    [Theory]
+    [InlineData(true, 1, @"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal\WindowsTerminal.exe", @"C:\Windows\System32\svchost.exe")]
+    [InlineData(true, 1, @"C:\Windows\explorer.exe", "")]
+    [InlineData(true, 1, @"C:\Users\me\AppData\Local\Programs\Microsoft VS Code\Code.exe", @"C:\Windows\explorer.exe")]
+    [InlineData(true, 1, @"C:\Windows\System32\sihost.exe", @"C:\Windows\System32\svchost.exe")]
+    [InlineData(true, 1, @"C:\Windows\System32\RuntimeBroker.exe", @"C:\Windows\System32\svchost.exe")]
+    [InlineData(true, 1, @"C:\Windows\System32\OpenConsole.exe", @"C:\Windows\System32\svchost.exe")]
+    [InlineData(true, 1, @"C:\Windows\System32\conhost.exe", @"C:\Windows\System32\svchost.exe")]
+    [InlineData(true, 1, @"C:\Windows\System32\svchost.exe", "")]
+    [InlineData(true, 1, @"C:\Windows\System32\svchost.exe", "services")]
+    [InlineData(true, 1, "", "")]
+    [InlineData(false, 1, @"C:\Windows\System32\taskhostw.exe", "")]
+    [InlineData(false, 1, @"C:\Windows\System32\taskeng.exe", "")]
+    [InlineData(false, 1, @"C:\Windows\System32\wbem\WmiPrvSE.exe", "")]
+    [InlineData(false, 1, @"C:\Windows\System32\services.exe", "")]
+    [InlineData(true, 1, @"C:\Windows\System32\OpenSSH\sshd.exe", @"C:\Windows\System32\services.exe")]
+    [InlineData(true, 0, @"C:\Windows\System32\OpenSSH\sshd.exe", @"C:\Windows\System32\services.exe")]
+    [InlineData(false, -1, @"C:\Windows\System32\OpenSSH\sshd.exe", @"C:\Windows\System32\services.exe")]
+    [InlineData(false, 1, @"C:\Windows\System32\wscript.exe", "scheduler")]
+    [InlineData(false, 0, @"C:\Windows\explorer.exe", "")]
+    [InlineData(false, -1, @"C:\Windows\explorer.exe", "")]
+    public void The_hosts_command_line_needs_a_person_present(bool person, int session, string above, string top)
+    {
+        const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";
+        var guard = new CallerGuard(() => [], App, hostImage: host,
+            sessionOf: _ => session < 0 ? null : (uint)session, scheduler: () => 7);
+        List<PeerProcess> chain = [P(30, host, 9), P(25, @"C:\Program Files\PowerShell\7\pwsh.exe", 5), P(24, @"C:\Windows\System32\cmd.exe", 4)];
+        if (above.Length > 0) { chain.Add(P(above.EndsWith("svchost.exe") ? 6 : 20, above, 3)); }
+        if (top == "scheduler") { chain.Add(P(7, @"C:\Windows\System32\svchost.exe", 1)); }
+        // A whole chain: a svchost that is not the Task Scheduler (DcomLaunch, say) sits under services.exe and wininit.exe.
+        else if (top == "services") { chain.Add(P(8, @"C:\Windows\System32\services.exe", 1)); chain.Add(P(2, @"C:\Windows\System32\wininit.exe", 0)); }
+        else if (top.Length > 0) { chain.Add(P(8, top, 1)); }
+
+        var caller = guard.Classify(chain);
+
+        Assert.Equal(person ? CallerKind.HostCli : CallerKind.Other, caller.Kind);
+        if (!person) { Assert.StartsWith("host command line with no person present", caller.Description); }
+    }
+
+    [Fact]
+    public void The_task_schedulers_own_process_is_no_person_and_an_unknown_scheduler_refuses_nobody()
+    {
+        const string host = @"C:\Users\me\AppData\Local\AgentBridge\current\agent-bridge-host.exe";
+        PeerProcess[] chain = [P(30, host, 9), P(25, @"C:\Program Files\PowerShell\7\pwsh.exe", 5), P(7, @"C:\Windows\System32\svchost.exe", 1)];
+
+        Assert.Equal(new Caller(CallerKind.Other, "host command line with no person present (started by the Task Scheduler, pid 7)"),
+            new CallerGuard(() => [], App, hostImage: host, sessionOf: _ => 1, scheduler: () => 7).Classify(chain));
+        Assert.Equal(CallerKind.HostCli, new CallerGuard(() => [], App, hostImage: host, sessionOf: _ => 1, scheduler: () => null).Classify(chain).Kind);
+        // Where this desktop's own shell must be the parent, that check alone decides.
+        Assert.Equal(CallerKind.HostCli, new CallerGuard(() => [], App, hostImage: host, desktopShell: () => P(4, @"C:\Windows\explorer.exe"),
+            sessionOf: _ => 0).Classify([P(30, host, 9), P(4, @"C:\Windows\explorer.exe")]).Kind);
+    }
+
+    [Fact]
+    public void On_Windows_the_session_and_the_task_scheduler_are_read_from_this_machine()
+    {
+        if (!OperatingSystem.IsWindows()) { Assert.Null(CallerGuard.SchedulerProcess()); return; }
+        Assert.NotNull(CallerGuard.SessionOf(Environment.ProcessId));
+        Assert.True(CallerGuard.SchedulerProcess() is { } pid && System.Diagnostics.Process.GetProcessById(pid).ProcessName == "svchost");
     }
 
     [Fact]
@@ -173,6 +256,56 @@ public sealed class CallerGuardTests
             ancestryOf: _ => new ProcessAncestry([P(10, image, 5)], Complete: true));
 
         Assert.False(guard.IsUpdateReporter(new Channel()));
+    }
+
+    [Fact]
+    public void After_a_slot_switch_the_app_of_the_active_slot_is_the_app_and_others_are_not()
+    {
+        const string Slot = @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.2-ab\AgentBridge.exe";
+        string? active = Slot;
+        var guard = new CallerGuard(() => [], App, activeApp: () => active);
+        PeerProcess[] desktop = [P(4, @"C:\Windows\explorer.exe")];
+
+        Assert.Equal(CallerKind.App, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
+        Assert.Equal(CallerKind.App, guard.Classify([P(10, App, 5), .. desktop]).Kind);
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, @"C:\Users\me\AppData\Local\AgentBridge\slots\0.1.1-cd\AgentBridge.exe", 5), .. desktop]).Kind);
+        active = null;
+        Assert.Equal(CallerKind.Other, guard.Classify([P(10, Slot, 5), .. desktop]).Kind);
+    }
+
+    [Fact]
+    public void The_active_entry_is_the_app_of_the_slot_the_pointer_names_from_either_payload()
+    {
+        var root = Directory.CreateTempSubdirectory("ab-slot-").FullName;
+        try
+        {
+            string Pointer(string relative) => $$"""{"Current":{"Slot":{"RelativePath":{{System.Text.Json.JsonSerializer.Serialize(relative)}},"Version":"0.1.2"},"Package":"packages/p"},"Previous":null,"Generation":1}""";
+            var current = Directory.CreateDirectory(Path.Combine(root, "current")).FullName;
+            var slot = Directory.CreateDirectory(Path.Combine(root, "slots", "0.1.2-ab")).FullName;
+            var app = Path.Combine(slot, CallerGuard.AppExecutable);
+            File.WriteAllText(app, "");
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), Pointer(@"slots\0.1.2-ab"));
+
+            // Not an installation without Update.exe.
+            Assert.Null(SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
+            File.WriteAllText(Path.Combine(root, "Update.exe"), "");
+            Assert.Equal(app, SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
+            Assert.Equal(app, SlotLayout.ActiveEntry(slot + Path.DirectorySeparatorChar, CallerGuard.AppExecutable));
+            // A folder that is not a payload of the installation.
+            Assert.Null(SlotLayout.ActiveEntry(root, CallerGuard.AppExecutable));
+            foreach (var bad in new[] { @"slots\..", @"slots\0.1.2-ab\x", @"current", @"..\slots\0.1.2-ab", @"slots\" })
+            {
+                File.WriteAllText(Path.Combine(root, "active-slot.json"), Pointer(bad));
+                Assert.Null(SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
+            }
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), "{not json");
+            Assert.Null(SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
+            File.WriteAllText(Path.Combine(root, "active-slot.json"), Pointer(@"slots\0.1.3-missing"));
+            Assert.Null(SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
+            File.Delete(Path.Combine(root, "active-slot.json"));
+            Assert.Null(SlotLayout.ActiveEntry(current, CallerGuard.AppExecutable));
+        }
+        finally { Directory.Delete(root, recursive: true); }
     }
 
     [Fact]

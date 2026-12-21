@@ -2283,6 +2283,66 @@ public class HistoryTests
         Assert.Null(page.Turns.Single().Truncated);
     }
 
+    static string Summarised(string status, string summary, int tokens) =>
+        $"<task-notification>\n<task-id>a1b2</task-id>\n<status>{status}</status>\n<summary>{summary}</summary>\n<usage>total_tokens: {tokens}</usage>\n</task-notification>";
+
+    // #830: run 1 stopped with its notice queued, a message started run 2, and the person's next
+    // prompt was delivered before either notice, so both land in the next turn. That turn cannot
+    // see how many runs began before it, so it reports each different notice, not just one.
+    [Fact]
+    public async Task Claude_notices_of_two_runs_begun_in_an_earlier_turn_are_both_reported_on_whichever_page_it_is_read()
+    {
+        using var f = new Fixture();
+        var transcript = f.ClaudeTranscript(Id);
+        f.ClaudeRegistration(Id, 900, transcript);
+        f.Processes.Run(AgentKind.Claude, 900);
+        Fixture.Append(transcript,
+            Claude.User("explore", 1),
+            Claude.Assistant(2, "tool_use", Claude.ToolUse("agent1", "Agent", new JsonObject { ["description"] = "Explore the code", ["prompt"] = "look" })),
+            LaunchedAgent("agent1", "a1b2", "Explore the code", 3),
+            Queued(Summarised("completed", "Looked", 100), 4),
+            Claude.Assistant(5, "tool_use", Claude.ToolUse("wake1", "SendMessage", new JsonObject { ["to"] = "a1b2", ["summary"] = "Again", ["message"] = "Look again." })),
+            Claude.ToolResult("wake1", 6),
+            Claude.Assistant(7, "end_turn", Claude.Text("Asked it again.")),
+            Claude.User("what did it find", 8),
+            Notice(Summarised("completed", "Looked", 100), 9),
+            Notice(Summarised("failed", "Could not look again", 50), 10),
+            Claude.Assistant(11, "end_turn", Claude.Text("The second look failed.")));
+        await using var source = f.Source();
+        await source.RefreshAsync();
+
+        var whole = await source.HistoryAsync(Id, null, 20);
+        var alone = await source.HistoryAsync(Id, null, 1);
+        (DelegateEventKind, SubagentOutcome?, DateTimeOffset)[] reports =
+            [(DelegateEventKind.Reported, SubagentOutcome.Done, Fixture.T0.AddSeconds(9)), (DelegateEventKind.Reported, SubagentOutcome.Failed, Fixture.T0.AddSeconds(10))];
+        Assert.Equal(reports, Delegates(whole.Turns![1]));
+        Assert.Equal(reports, Delegates(alone.Turns!.Single()));
+    }
+
+    // #830: within a turn a notice fired again, its <usage> aside, is reported once, whether or not
+    // the run began in it. A turn cannot tell it from the turns before, so each turn it lands in
+    // reports it once.
+    [Fact]
+    public async Task A_claude_notice_fired_again_is_reported_once_in_each_turn_it_lands_in()
+    {
+        var page = await ReadClaude(
+            Claude.User("explore", 1),
+            Claude.Assistant(2, "tool_use", Claude.ToolUse("agent1", "Agent", new JsonObject { ["description"] = "Explore the code", ["prompt"] = "look" })),
+            LaunchedAgent("agent1", "a1b2", "Explore the code", 3),
+            Notice(Summarised("completed", "Looked", 100), 4),
+            Notice(Summarised("completed", "Looked", 120), 5),
+            Claude.Assistant(6, "end_turn", Claude.Text("Done.")),
+            Claude.User("and now", 7),
+            Notice(Summarised("completed", "Looked", 140), 8),
+            Notice(Summarised("completed", "Looked", 160), 9),
+            Claude.Assistant(10, "end_turn", Claude.Text("Still done.")));
+
+        Assert.Equal(
+            [(DelegateEventKind.Started, null, Fixture.T0.AddSeconds(3)), (DelegateEventKind.Reported, SubagentOutcome.Done, Fixture.T0.AddSeconds(4))],
+            Delegates(page.Turns![0]));
+        Assert.Equal([(DelegateEventKind.Reported, (SubagentOutcome?)SubagentOutcome.Done, Fixture.T0.AddSeconds(8))], Delegates(page.Turns[1]));
+    }
+
     static string LaunchedAgent(string toolUseId, string agentId, string description, int s)
     {
         var e = JsonNode.Parse(Claude.ToolResult(toolUseId, s))!.AsObject();
