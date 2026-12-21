@@ -25,11 +25,56 @@ public sealed class CrashFramesTests : IDisposable
         throw new InvalidOperationException("the fixture did not fail");
     }
 
+    static string AppSource(string name)
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "src", "AgentBridge.App"))) { dir = dir.Parent; }
+        Assert.NotNull(dir);
+        return File.ReadAllText(Path.Combine(dir.FullName, "src", "AgentBridge.App", name));
+    }
+
+    // #5847 P3: the app's own frames are kept only because CrashLog trusts the app assembly before its first write.
+    [Fact]
+    public void The_app_trusts_its_own_assembly_before_the_first_crash_is_logged()
+    {
+        var crashLog = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(AppSource("AppOptions.cs")).GetRoot().DescendantNodes()
+            .OfType<Microsoft.CodeAnalysis.CSharp.Syntax.ClassDeclarationSyntax>().Single(c => c.Identifier.Text == "CrashLog");
+        var ctor = crashLog.Members.OfType<Microsoft.CodeAnalysis.CSharp.Syntax.ConstructorDeclarationSyntax>()
+            .Single(c => c.Modifiers.Any(m => m.Text == "static"));
+        Assert.EndsWith("CrashFrames.Trust(typeof(CrashLog).Assembly)", ctor.ExpressionBody?.Expression.ToString() ?? "");
+    }
+
+    // #5847 P3: host and hook reports carry no frames (HostCrashOfferTests), so Settings says method names come only
+    // with the app's own reports.
+    [Fact]
+    public void Settings_says_only_app_reports_name_methods()
+    {
+        var copy = AppSource("SettingsView.xaml");
+        Assert.Contains("for the app, also the names of its own methods the error passed through", copy);
+        Assert.DoesNotContain("when it happened, and the names of the app's own methods", copy);
+    }
+
     static void NoCanary(string text)
     {
         Assert.DoesNotContain(Canary, text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("a-file", text, StringComparison.Ordinal);
         Assert.DoesNotContain(".cs", text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // #5847: reading the frames happens while the crash is recorded, so a failure there keeps what was read and
+    // never throws; the crash's type and code are then still written.
+    [Fact]
+    public void Frames_that_fail_to_read_keep_those_read_so_far_and_do_not_throw()
+    {
+        var ours = typeof(RunMarker).GetMethod(nameof(RunMarker.Start))!;
+        static IEnumerable<System.Reflection.MethodBase?> Failing(System.Reflection.MethodBase first)
+        {
+            yield return first;
+            throw new InvalidOperationException("frames unreadable");
+        }
+
+        Assert.Equal(["AgentBridge.App.Core.RunMarker.Start"], CrashFrames.Of(new InvalidOperationException(), _ => Failing(ours)));
+        Assert.Empty(CrashFrames.Of(new InvalidOperationException(), _ => throw new InvalidOperationException("no trace")));
     }
 
     [Fact]
@@ -176,5 +221,64 @@ public sealed class CrashFramesTests : IDisposable
         Assert.Equal(allowed, RecoveryFeedback.IsAllowed(doc.RootElement));
         using var tooMany = JsonDocument.Parse(json.Replace(frames, "[" + string.Join(",", Enumerable.Range(0, CrashFrames.Max + 1).Select(n => $"\"AgentBridge.App.Type{n}.Method\"")) + "]"));
         Assert.False(RecoveryFeedback.IsAllowed(tooMany.RootElement));
+    }
+
+    // #5847: a layout cycle has no frames of ours, so the report says which page the app was on, as a fixed nav tag only.
+    [Theory]
+    [InlineData("launch", "launch")]
+    [InlineData("the title was " + Canary, CrashPage.Other)]
+    [InlineData(null, null)]
+    public void A_crash_report_names_the_page_the_app_was_showing_and_nothing_else_of_it(string? tag, string? page)
+    {
+        var dir = Path.Combine(root, "paged");
+        using (var crashed = RunMarker.Start(dir, "1.2.3"))
+        {
+            crashed.NotePage("sessions");
+            if (tag is null) { crashed.NotePage(""); } else { crashed.NotePage(tag); }
+            crashed.RecordCrash(Crash());
+        }
+        using var next = RunMarker.Start(dir, "1.2.3");
+        Assert.Equal(page, next.Previous.Page);
+
+        var text = Encoding.UTF8.GetString(Assert.IsType<FeedbackGatherResult.Ready>(RecoveryFeedback.Build(next.Previous, DateTimeOffset.UnixEpoch)).Bundle.CanonicalBytes.Span);
+        NoCanary(text);
+        using var doc = JsonDocument.Parse(text);
+        Assert.Equal(page, doc.RootElement.GetProperty("recovery").TryGetProperty("Page", out var shown) ? shown.GetString() : null);
+        Assert.True(RecoveryFeedback.IsAllowed(doc.RootElement));
+        // A marker edited on disk is checked again as it is read.
+        var edited = next.Previous with { Page = Canary };
+        using var again = JsonDocument.Parse(Assert.IsType<FeedbackGatherResult.Ready>(RecoveryFeedback.Build(edited, DateTimeOffset.UnixEpoch)).Bundle.CanonicalBytes);
+        Assert.Equal(CrashPage.Other, again.RootElement.GetProperty("recovery").GetProperty("Page").GetString());
+    }
+
+    [Theory]
+    [InlineData("\"settings\"", true)]
+    [InlineData("\"other\"", true)]
+    [InlineData("\"Settings\"", false)]
+    [InlineData("\"C:\\\\Users\\\\someone\"", false)]
+    [InlineData("null", false)]
+    [InlineData("7", false)]
+    public void A_stored_or_outgoing_report_is_refused_unless_its_page_is_a_nav_tag_or_other(string page, bool allowed)
+    {
+        var json = $$$"""{"schema":"{{{FeedbackLimits.Schema}}}","bundleId":"AAAAAAAAAAAAAAAAAAAAAA","createdAt":"2026-11-18T12:00:00Z","recovery":{"Version":"1.2.3","Stage":"crash","StartedAt":null,"HangAt":null,"SecondsStalled":null,"ExceptionType":"System.InvalidOperationException","HResult":null,"Page":{{{page}}}}}""";
+        using var doc = JsonDocument.Parse(json);
+        Assert.Equal(allowed, RecoveryFeedback.IsAllowed(doc.RootElement));
+    }
+
+    [Fact]
+    public void The_app_notes_each_page_it_navigates_to_and_the_allowed_pages_are_exactly_its_nav_tags()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(dir!.FullName, "AgentBridge.slnx"))) { dir = dir.Parent; }
+        var app = Path.Combine(dir.FullName, "src", "AgentBridge.App");
+        var onNavigate = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(File.ReadAllText(Path.Combine(app, "MainWindow.xaml.cs"))).GetRoot()
+            .DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.MethodDeclarationSyntax>().Single(m => m.Identifier.ValueText == "OnNavigate");
+        Assert.Contains(onNavigate.DescendantNodes().OfType<Microsoft.CodeAnalysis.CSharp.Syntax.ExpressionStatementSyntax>(),
+            call => call.ToString() == "Program.Marker?.NotePage(tag);");
+
+        var tags = System.Xml.Linq.XDocument.Load(Path.Combine(app, "MainWindow.xaml")).Descendants()
+            .Where(e => e.Name.LocalName == "NavigationViewItem").Select(e => (string?)e.Attribute("Tag")).OfType<string>();
+        Assert.Equal(tags.Order(), CrashPage.Tags.Order());
+        Assert.Contains("which page the app was showing", File.ReadAllText(Path.Combine(app, "SettingsView.xaml")), StringComparison.Ordinal);
     }
 }

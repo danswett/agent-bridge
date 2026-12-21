@@ -123,8 +123,14 @@ test('launch options leave out launchers this app does not know and anything unr
   assert.equal(readLaunchOptions(undefined).defaults.agent, null);
   assert.equal(o.headless, null);
   assert.equal(readLaunchOptions({ headless: true }).headless, true);
+  assert.equal(o.version, undefined);
+  assert.equal(readLaunchOptions({ version: 4 }).version, 4);
+  assert.equal(readLaunchOptions({ version: '4' }).version, undefined);
   assert.equal(readLaunchOptions({ headless: false }).headless, false);
   assert.equal(readLaunchOptions({ headless: 'true' }).headless, null);
+  // #8558: the permissions a headless launch needs, as the machine says them.
+  assert.equal(o.headlessPermissions, null);
+  assert.equal(readLaunchOptions({ headless: true, headlessPermissions: 'allowAll' }).headlessPermissions, 'allowAll');
   assert.deepEqual([o.agents[0].headless, o.agents[0].plan], [false, false]);
   const codex = readLaunchOptions({ agents: [{ id: 'codex', label: 'Codex', kind: 'codex', headless: true, plan: true }, { id: 'copilot', label: 'Copilot', kind: 'copilot', headless: 'yes', plan: 1 }] }).agents;
   assert.deepEqual(codex.map((a) => [a.headless, a.plan]), [[true, true], [false, false]]);
@@ -461,6 +467,23 @@ test('a visible jump succeeds on first try with no timer', (t) => {
   assert.equal(s.pending.size, 0);
   assert.equal(s.listeners.size, 0);
 });
+
+// Every control the form builds is placed in it: a field left out of More options (Plan mode, #8145) never renders, whatever the host offers.
+test('every launch field is in the form, Plan mode in More options', (t) => {
+  const { view } = timerPanel(t);
+  const placed = new Set();
+  const walk = (node) => {
+    if (Array.isArray(node)) { node.forEach(walk); return; }
+    if (!node || typeof node !== 'object' || placed.has(node)) { return; }
+    placed.add(node);
+    walk(node.children);
+  };
+  walk(view.els.form);
+  for (const [name, f] of Object.entries(view.els.fields)) { assert.ok(placed.has(f), `${name} is not in the form`); }
+  const more = view.els.more.children.find((c) => c?.class === 'launch-more-body');
+  assert.ok(more.children.flat().includes(view.els.fields.plan));
+});
+
 // ---- A launch on its way across a reload (#7843 G20b) ----
 
 function kept() {

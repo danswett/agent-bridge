@@ -9,7 +9,7 @@ public sealed partial class ReplyService
 {
     // `choose` (#6154), given the post-paste box, picks the submit key at this final fence; Idle adds the idle checks to its Enter.
     async Task<InjectionResult> InjectHandoffAsync(string session, int pid, KeyPlan keys, string words, bool requireIdle, bool allowBackgroundWait,
-        Func<CopilotInputBoxState, (SubmitKey Key, bool Idle)?>? choose = null)
+        Func<CopilotInputBoxState, (SubmitKey Key, bool Idle)?>? choose = null, string hint = "")
     {
         keys = keys with { Final = keys.Final ?? keys.Proceed };
         var pasted = await injector.InjectAsync(pid, keys with { Sends = [keys.Sends[0]] });
@@ -25,7 +25,8 @@ public sealed partial class ReplyService
             left = box is not { Main: true, Complete: true, Shell: false, Vim: not CopilotVimMode.Normal }
                 || noTurn && box.Working
                 || requireIdle && (source.GetForDelivery(session) is not { } live || !SubmitGuard.Ready(live, box, allowBackgroundWait))
-                ? -1 : Left(box.Content, words);
+                // The CLI's hint, still drawn until the paste's first frame, is words not yet shown; a draft that stays is refused at the deadline.
+                ? -1 : hint.Length > 0 && box.Content == hint ? words.Length : Left(box.Content, words);
             if (left <= 0 || options.Time.GetElapsedTime(started) >= TimeSpan.FromSeconds(2)) { break; }
             await Task.Delay(TimeSpan.FromMilliseconds(50), options.Time);
         }
@@ -448,7 +449,7 @@ public sealed partial class ReplyService
                     string? Fence() => !Current(true) ? "recovery authority changed" : !unrecorded() ? "the reply was recorded meanwhile" : null;
                     var plan = new KeyPlan([new KeySend("", SubmitKey.Enter, 0, 0, pinned.Rows, pinned.Checks)]) { Proceed = Fence, Final = Fence };
                     owned = null;
-                    if ((await injector.InjectAsync(session.ProcessId!.Value, plan)).Status != InjectionStatus.Typed) { return reason; }
+                    if ((await ResumeKeysAsync(session.ProcessId!.Value, plan)).Status != InjectionStatus.Typed) { return reason; }
                     log($"lane recovered {requestId}");
                 }
                 finally { gate.DoneTyping(); }

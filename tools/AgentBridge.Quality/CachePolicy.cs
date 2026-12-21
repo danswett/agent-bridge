@@ -38,17 +38,18 @@ static partial class CachePolicy
     [GeneratedRegex(@"(^|[/\\*])(obj|bin)([/\\]|$)", RegexOptions.Multiline)]
     private static partial Regex BuildOutput();
     // Pin shell + complete script, not a shell parser: an executable can come from a variable or environment.
-    // ci.yml plan and quality-gate changes must deliberately re-review this no-build-server contract before updating a fingerprint.
+    // ci.yml plan and gate (quality-gate, app-gate) changes must deliberately re-review this no-build-server contract before updating a fingerprint.
     static readonly HashSet<string> PlanningScripts = [
-        "FEB16E24B6125FB814C793300F18C49D237947727DEEFE1059D5F0E920334632", // Git's bash (a release dispatch on ab-ci-release)
-        "8838E78E6BCE872FA4EA9D0EC6AD2F0B8B007A214891BD12116DE5B15C14DF6A", // Manual admission (bash)
-        "107DA710AB2FA8AF98E6C24BB2849F8C344CE6DF6548AAB48C66DCFB82F67766", // PR tree equality
+        "FEB16E24B6125FB814C793300F18C49D237947727DEEFE1059D5F0E920334632", // Git's bash (a release dispatch on ab-ci-release, a pull request on ab-ci-pr-light)
+        "18F03F9A46C183468B2EAA98605DFFFAC629A7DC50B2C59B566B097612EC7303", // Manual admission (bash; gh reads only, the train commit's compares included)
+        "6425924A4A446D86B183F99EE9811BDA9A06ACA7B96D2A8C34563E19D2742035", // One release at a time: a waited dispatch that is already out (gh reads only)
+        "35EE2A0922839EBE43651863B657B19F1BF5F4702393FDC8C1F9370CB3D0D423", // PR tree equality (bash)
         "04CAAA104AA3E38D1B94033C76BFF204C5E06D39EED3850B156183FF8C9F0498", // Isolation
         "D707CE4D2557A4C8F8B6211A6B3CA3B33323E6E2CFBBA63C93984F7A4F41EBA1", // Mirror bootstrap
         "0994F7EA9E54B7E10DF73DDDB6940B69F0DF7E70420505F06F8EE37ECDAD2C14", // Whole-ring selection (records plan-ring; coalescing relies only on a started parent)
         "4841A1E2281A537EE0748105880D658F98B69ECC969A1CD6B40365EB194F78FC", // Selector build
         "7DD4EB9BFEC302F86DE8079E6496BBA4056615A9114605C48BA9DE2EF307FDA1", // Catalog
-        "7C156C9BEE737B51AF3D012135DEDBFC3FA4A517FCE291C8448FA085C80F585F", // Merge rule's static rules (pwsh)
+        "4B406AE2CCCACC3C0FEB3E7C5C3DBE44043C88884D1ADB85BE0C38474903AB18", // Merge rule's static rules (pwsh)
         "622874310AAFC6019142C58492C2979D3EF3C92FAB3C65454FF6A71AE8B08928", // Repository guards (runs the built tool only)
         "BBE3DAD9AF4EDE0C7F6174DB063201403C0B9AC89E6E114B43E16030C4728FD7", // Machine-name scan (runs the built tool only)
         "F56C534842E641C3B50DF26D47F3AB7FB1828F608825DC284AB14ACD58FC2D56", // Known flakes
@@ -64,8 +65,9 @@ static partial class CachePolicy
         "22B43367CC0022583CFEE4FFCCDF83E85A05609CE7924ADB459CA41C1CAA6F30", // Gate: waiver build
         "10C508449893FF86EA544720A1AACD017EA7DF792BB338D5A7C8E4D356B52B88", // Gate: win-arm64 waiver
         "56F68AE88620DEBCCEAA6B6A655D15A277D3CE424947F9A8BC6C7411A6E3331D", // Gate: app result
-        "5F98A7578DFF50A017EBAC96B4675B5F902FD261630D2C77BF98D7896A5B6E85", // Gate: selected jobs passed
-        "E409D6CCAAD54502AB11D4B120C9366510D1DF239A67ED149F52F1B2E3F8A2E8", // Gate: draft notice
+        "CEBEDD3FB497DCBBA76506935B18398A74E9E24F72D6854FC2056391B369ECC3", // Gate: selected jobs passed (with the main-borrow pool advisory)
+        "4F8C2DF851CEAED6A056E7934894BECB3441A561E8E64EE8508C80150AB5A454", // Gate: draft notice (pwsh)
+        "6F80945B09CDF75951E6FB474036B13B1FAD3AA35929925F410CF351C457CDD8", // Light lane wait (AB_CI_PR_LIGHT)
     ];
 
     public static IReadOnlyList<string> Violations(string yaml, Func<string, string?>? readAction = null)
@@ -112,10 +114,11 @@ static partial class CachePolicy
             if (caches.Any(s => !(Child(s, "with") is YamlMappingNode w && (Scalar(w, "path") ?? "").Trim().StartsWith("${{ runner.temp }}", StringComparison.Ordinal)))) { problems.Add($"{ab} it caches only from ${{{{ runner.temp }}}}"); }
             // Artifact uploads cannot start .NET build servers and may publish the cleanup result.
             var last = top.LastOrDefault(s => Action(s) != "actions/upload-artifact");
-            if (!(name is "plan" or "quality-gate" && Child(root, "defaults") is null && Child(job, "defaults") is null && DisablesBuildServers(steps.Select(s => s.Step)))
+            // app-gate runs quality-gate's steps (ci.yml's check-gate-steps), so the same fingerprints hold it.
+            if (!(name is "plan" or "quality-gate" or "app-gate" && Child(root, "defaults") is null && Child(job, "defaults") is null && DisablesBuildServers(steps.Select(s => s.Step)))
                 && (last is null || Expression(Scalar(last, "if")) != "always()" || !Run(last).Contains("dotnet build-server shutdown", StringComparison.Ordinal)))
             {
-                problems.Add($"{ab} its last non-upload step stops its build servers: if: always(), dotnet build-server shutdown; plan and quality-gate may instead disable build servers on every build");
+                problems.Add($"{ab} its last non-upload step stops its build servers: if: always(), dotnet build-server shutdown; plan, quality-gate and app-gate may instead disable build servers on every build");
             }
         }
         return problems;

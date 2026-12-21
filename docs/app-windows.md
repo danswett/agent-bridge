@@ -13,6 +13,12 @@ not inside the app. A tray notification or inline status reports refusals and pa
 foreground activation. Disconnected or stale sessions cannot be shown.
 Session consoles start at a fixed 160 columns by 50 rows, clamped to the display's largest console window, so hidden launches do not trip Copilot's under-80-column reply Narrow check.
 
+When a host offers `sessions.input.clear`, a Copilot session's Details has **Clear input box**
+([#6806](https://github.com/danswett/agent-bridge/issues/6806)), the PWA's action with the same words
+([#7484](https://github.com/danswett/agent-bridge/issues/7484)). It frees a lane parked on stale or someone's typing:
+words that may be a person's are cleared only after the owner confirms their count, and the lane's next
+look (within 2 s) unparks and delivers the queue.
+
 **Queued messages** ([#4891](https://github.com/danswett/agent-bridge/issues/4891)):
 each visible Sessions row requests one queue snapshot and shows a count badge only
 when the host reports an available queue with a positive count. A row first shown
@@ -195,10 +201,12 @@ If the previous run still ended in a layout cycle, startup sets `<profile>-windo
 `-panes.json` aside as `*.layout-reset` before loading them and logs the reset, so saved layout cannot crash every start (#3782).
 A cycle is either code (`0x802B0014`, or `0x88000FA8` from a queued callback's layout pass), and the run marker keeps
 that a cycle was seen even when a later error replaces its recorded crash, so a run that dies afterwards, in another
-exception or a CoreMessaging fail-fast, still resets the next start. The first cycle in a run also places the window
+exception or a CoreMessaging fail-fast, still resets the next start. A run that survived a cycle and then quit cleanly
+resets only `<profile>-window.json` at the next start, once: the reading place and pane widths stay (#8724, #8779).
+The first cycle in a run also places the window
 at the first start's size on its display, once, from a low-priority callback (the owner's desktop P0, Dec 14).
-Every cycle also asks, from one low-priority callback, for the whole window to be measured and arranged again: a
-cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529).
+The first three cycles of a run also ask, from one low-priority callback, for the whole window to be measured and arranged again: a
+cycle abandons its layout pass, and a window resized in it could keep drawing only its earlier top-left part (#7529); never more, so a cycle that recurs cannot keep handing the guard new passes to fail in.
 An exception leaving any other `DispatcherQueue` callback ends the process the same way, as `0xC000027B` in
 `CoreMessagingXP.dll` ([WinUI issue 8940](https://github.com/microsoft/microsoft-ui-xaml/issues/8940)), and a cycle
 anywhere in the window can throw from any explicit `UpdateLayout`. So await continuations and `async void` failures
@@ -225,10 +233,17 @@ the latest exchange's first frame and pauses during active navigation or scrolli
 Sent person-message bubbles recognise host-staged attachment references, including earlier
 turns. Images available on a local disk show thumbnails that open a named image viewer;
 missing, oversized and non-image attachments keep filename chips without exposing paths.
-No remote paths are probed and no bytes are fetched. Chips for what is not an image on a local
-disk now are drawn with the message's words; only image boxes, sized from their headers, are
-added after the bubble is loaded, never in `Loaded` itself, and a bubble unloaded and loaded again
-keeps its drawing. Rebuilding it in `Loaded` changed rows' heights inside the layout tick, the likely
+No remote paths are probed. An image this app sent shows its kept copy
+when the file is on another machine: on a delivered reply the app saves each bound image (the
+result's `attachments[{id, ref}]`) as a PNG at most 240 px on its longer side, re-encoded without
+metadata, under the app data folder's `sent-thumbnails`, named by a hash of the reference; at most
+200 are kept, for 30 days. Opening one says it is a smaller copy. Otherwise, if the host offers
+`sessions.attach.thumbnail`, the app asks it (`session.attachment.thumbnail`) once per reference per
+run, at most 2 at once per host, showing a progress ring in the box; a checked PNG or JPEG joins the
+cache and fills the box, while a host without the file says "No longer on the host". Chips for what is not an image
+here, and a fixed box for each image (240x160 alone, 114x114 in a grid), are drawn with the
+message's words; pictures fill those boxes after the bubble is loaded, never in `Loaded` itself,
+an image that cannot be read keeps its box, and a bubble unloaded and loaded again keeps its drawing. Rebuilding it in `Loaded` changed rows' heights inside the layout tick, the likely
 reason a virtualised history never settled (`0x802B0014`, #7529). Preview reads are limited to 32 MiB
 and 16 million pixels.
 
@@ -899,7 +914,7 @@ controls consume that same contract; this extraction does not disable or remove 
   sessions" (per installation, person-only; `HostManager.ActivateSlotsAsync` and
   `DeactivateSlotsAsync`, docs/design/update-coordinator.md) installs into a new slot so running
   hosts and headless sessions keep running and move at their next start (from a terminal:
-  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`). Then **When an update is ready**, a two-choice
+  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`); older slots are deleted at a later start, keeping the active one and the previous one recovery can return to. Then **When an update is ready**, a two-choice
   picker kept per machine and profile (`whenUpdateReady`, unset meaning the default,
   `AppPreferences.DefaultWhenReady`), says what happens:
   * **Restart to update** (*For a machine you use*), the default for a new install and any
@@ -1249,8 +1264,8 @@ controls consume that same contract; this extraction does not disable or remove 
     command-line profile, never a cached host PID alone: this
     profile's host/launcher pair is not another profile, even without a connected host PID.
     Session consoles and headless keepers run from a runtime copy outside the installation
-    ([host-launch.md](host-launch.md)), so they are not in the package and do not block an update;
-    they run the old version until their next start.
+    ([host-launch.md](host-launch.md)), so their images do not hold the package; they run the old
+    version until their next start. The host's update stop still waits for busy headless keepers.
     Leftover profile markers alone never block; unreadable process identity still refuses,
     unless the host's own profile pipe (user-checked) proves it (#6497): this profile's host, or
     another profile's signed in to the same account (or both signed out), whose launcher then goes
@@ -1524,8 +1539,9 @@ connector's Install button on a machine the dashboard drives.
   (then with `--wait-minutes 16`: it waits for the window to open, then checks once more) and on a 5-minute schedule (one check; GitHub
   can delay that schedule by hours on a busy repository). On the release train (`AB_CI_RELEASE_TRAIN`, with
   `--release-train true`; Full finishing on main wakes it too) a push publishes nothing, so it instead dispatches `ci.yml`
-  with `release=train` and `use_ab_ci` (the release pool) at main's head once the newest release is 4 hours old, that head's R0 and R1 passed, the daily
-  ring isn't red, the head isn't the latest release, no release run is going and no train for that head got past
+  with `release=train` and `use_ab_ci` (the release pool) for the newest fully green main commit (its R0 and R1 passed; up to 8 hours behind
+  the head on main's first-parent line, with no revert after it; named in the `commit` input when it isn't the head) once the newest
+  release is 4 hours old, the daily ring isn't red, that commit follows the latest release, no release run is going and no train for it got past
   the plan guard (one the guard refused may go again after an hour). Otherwise
   it takes main's newest finished CI run whose
   `quality-gate` and `publish` jobs succeeded (a run red only by the waived Arm64 leg counts) and, once no newer run is
@@ -1540,7 +1556,7 @@ connector's Install button on a machine the dashboard drives.
   `critical-release` box and `critical-reason` text, which only someone with write access can run (never a label or
   anything a pull request sets); the plan job lets it through only on `main` with a reason, at once, before any build.
   Only Quality runs it, on an owner or Chief call; `use_ab_ci` (on by default) runs its plan, Windows product shards,
-  product-complete and light jobs on the release pool, `ab-ci-release`, instead of waiting for hosted runners (quality/README.md,
+  product-complete and light jobs (and, with `AB_CI_RELEASE_RUNNER` `true`, its gates) on the release pool, `ab-ci-release`, instead of waiting for hosted runners (quality/README.md,
   routing guard; docs/design/ci-runners.md). A `release=dev` or `release=train` dispatch on `main` also releases
   (only once main's R0 and R1 passed that commit, quality/README.md), but keeps the spacing. (The workflow parts are Quality's to apply; until then there is no
   override, and a deferred run waits for main's next run that passes.)
@@ -1668,6 +1684,8 @@ connector's Install button on a machine the dashboard drives.
   (the workflow run and commit that built it) and its architecture's CycloneDX SBOM (every
   NuGet package and project in the published folder, read from its `.deps.json` files by Trivy
   in the `app-pack` job, which keeps it as the `sbom-<runtime>-<version>` artifact on every build).
+  A train whose commit is behind main's head gets its provenance from `attest-train.yml`, which
+  `attest` dispatches on the release tag, so the source named is the train's commit (#9009).
   To check a download: `gh attestation verify Slipgates-win-Setup.exe -R
   danswett/agent-bridge`, and add `--predicate-type https://cyclonedx.org/bom` for the SBOM.
 
@@ -2097,6 +2115,16 @@ Quality-ordered hosted execution can establish actual RED. The one self-test che
 failed on win-arm64 (main 62c35b0a, the text box's clear button) now settles unrelated
 layout before the button appears and keeps its short look after it (`HoldProbe`), so a hold
 the button itself arms still fails; that is a fix for that check, not for the x64 failure.
+It still held on win-arm64 with the guard armed just after focus, so focus is now its own
+settled act with a measured line of its own, the button is brought by setting the text, and a
+held look says what armed the guard and what moved (`HoldProbe.Cause`). The bottom-bounce
+checks no longer fail on one blank sample (#4301): they report the worst run of blank frames
+while scrolling and the total blank time, and fail past 100 ms in one run, past 250 ms in
+all, or on a blank view once nothing moves (`BlankRun`). Both bounds apply on every
+architecture: x64 used to fail on one blank sample, and that strictness is deliberately
+given up for a measured bound. A blank that begins and ends inside one gap between samples
+is not seen by this check. The self-test's result, measured lines included, is printed to
+the job log on every run, passing or not (`build/app-self-test.ps1`).
 The reported x64 failure is intermittent: one green run is neither a reproduced
 failure nor proof that it is fixed. Cause capture must come from a failing run.
 

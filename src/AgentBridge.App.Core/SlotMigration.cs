@@ -48,7 +48,7 @@ public sealed class SlotMigration
         var cache = Path.Combine(root, "packages");
         SlotPreparation.NoLinks(cache);
         Directory.CreateDirectory(cache);
-        var name = $"slot-{digest.Algorithm}-{digest.Hex.ToLowerInvariant()}.nupkg";
+        var name = $"slot-{digest.Algorithm}-{digest.Hex.ToLowerInvariant()}{Kept}";
         // Room for the cached package and its slot before either is written (#6842); SlotPreparation checks again.
         if (!File.Exists(Path.Combine(cache, name))) { SlotDiskBudget.Check(root, source.Length + SlotDiskBudget.Expanded(source)); }
         Copy(source, Path.Combine(cache, name), digest);
@@ -70,8 +70,9 @@ public sealed class SlotMigration
             Copy(input, ledger, new(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(bytes))));
         }
         checkpoint?.Invoke("ledger");
-        // The first verified bootstrap stays immutable while root images may be running.
-        using var retained = pointers.Pin(origin);
+        // The first verified bootstrap stays immutable while root images may be running. Its package may be gone (a
+        // download's sweep, Dec 18, 2026): its slot is then held to its kept verification, so the update still installs.
+        using var retained = pointers.PinOrVerified(origin);
         using var image = Image(retained);
         var imageDigest = new PackageDigest(PackageDigest.Sha256, Convert.ToHexString(SHA256.HashData(image)));
         Copy(image, Path.Combine(root, "agent-bridge-hostw.exe"), imageDigest);
@@ -82,7 +83,106 @@ public sealed class SlotMigration
         return target;
     }
 
-    static SlotPointer.Target Ledger(string ledger)
+    // Velopack's download ends by deleting every *.nupkg in packages\ but the one it fetched (UpdateManager's
+    // CleanPackagesExcept, 1.2.161), and a slot's cached package was one (Dec 18, 2026: the active slot could then be
+    // neither verified nor repaired, and no update installed). Cached packages keep this extension instead, in the same
+    // folder: a root alias is the first bootstrap's image for good, and takes only packages/<name> from a pointer.
+    internal const string Kept = ".slotpkg";
+
+    // Before a download: every package the pointer (current, previous) or the ledger still names as *.nupkg is copied
+    // to its kept name, checked against the slot's digest, and only then is what names it replaced (the pointer as it is
+    // published, the ledger by rename), so each names a file that is there whenever this stops. The old file is left for
+    // the sweep. A copy an earlier run made is taken up even after the old file went. Locks in the order Activate takes
+    // them, and nothing takes them in another: packages\.velopack_lock (the committer's, so no commit records an old
+    // name meanwhile), .migration.lock, then the pointer's writer lock (SlotPointer.Relocate), which is held only for
+    // the replace: copies and digests come before it. Null when nothing a sweep could take is left, or the pointer
+    // can't be read at all; otherwise why nothing may be downloaded now, said to the person and logged.
+    internal const string Unfinished = "an earlier update is recorded as unfinished (update-txn.json in the installation folder), or its record can't be read. Nothing in this release finishes or clears that record, so nothing is downloaded until the app is reinstalled from its Setup";
+    public static string? Relocate(string root, Action<string>? log = null, Action<string>? checkpoint = null)
+    {
+        root = Path.GetFullPath(root);
+        var pointers = new SlotPointer(root);
+        var ledger = Path.Combine(root, "stable-entry.json");
+        string Refused(string why) { log?.Invoke($"slot packages: not moved out of the downloader's reach yet ({why})"); return why; }
+        string At(SlotPointer.Target target, string extension) =>
+            Path.Combine(root, Path.ChangeExtension(target.Package, extension).Replace('/', Path.DirectorySeparatorChar));
+        FileStream Gate(string file) { SlotPreparation.NoLinks(file); return new FileStream(file, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        SlotPointer.Target Moved(SlotPointer.Target target)
+        {
+            if (!target.Package.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase)) { return target; }
+            var kept = At(target, Kept);
+            SlotPreparation.NoLinks(kept);
+            if (!target.Slot.Digest.Matches(kept))
+            {
+                // Not there: nothing to keep. One that is there but can't be opened or read (a scanner's or a backup's
+                // hold, access denied) is not gone: that failure goes up, and nothing is downloaded this time (#8385).
+                FileStream source;
+                try { source = new FileStream(At(target, ".nupkg"), FileMode.Open, FileAccess.Read, FileShare.Read); }
+                catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { return target; }
+                using var held = source;
+                if (!target.Slot.Digest.Matches(source)) { log?.Invoke($"slot packages: {target.Package} is no longer its slot's bytes, so it is not kept"); return target; }
+                SlotDiskBudget.Check(root, source.Length);
+                Copy(source, kept, target.Slot.Digest, replaceLegacy: true);
+                checkpoint?.Invoke("copied");
+            }
+            return target with { Package = Path.ChangeExtension(target.Package, Kept) };
+        }
+        try
+        {
+            SlotPreparation.NoLinks(ledger);
+            SlotPointer.Target[]? Named()
+            {
+                try { return [.. pointers.Targets(), .. File.Exists(ledger) ? new[] { Ledger(ledger) } : []]; }
+                catch (Exception e) when (SlotPointer.Damaged(e) || e is JsonException)
+                { log?.Invoke($"slot packages: not looked at, the pointer or ledger can't be read ({e.Message})"); return null; }
+            }
+            bool Exposed(SlotPointer.Target[] named) => named.Any(t => t.Package.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase)
+                && (File.Exists(At(t, ".nupkg")) || File.Exists(At(t, Kept))));
+            // A cheap first look, so a check with nothing to move takes no lock; what is moved is decided under them.
+            var named = Named();
+            if (named is null || !Exposed(named)) { return Rebind(named); }
+            checkpoint?.Invoke("looked");
+            using var install = Gate(Path.Combine(root, "packages", ".velopack_lock"));
+            using var writer = Gate(Path.Combine(root, ".migration.lock"));
+            try { if (new UpdateTransaction(root).Read() is not null) { return Refused(Unfinished); } }
+            catch (Exception e) when (e is InvalidDataException or JsonException) { return Refused(Unfinished); }
+            var locked = Named();
+            if (locked is null || !Exposed(locked)) { return Rebind(locked); }
+            var moved = locked.Distinct().ToDictionary(t => t, Moved);
+            // The pointer's writer lock is not held until the replace: a target published meanwhile is not moved, so
+            // this refuses rather than leave the sweep a package the pointer names.
+            pointers.Relocate(t => moved.TryGetValue(t, out var to) ? to
+                : t.Package.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase)
+                    ? throw new IOException("the pointer changed while its packages were moved") : t);
+            checkpoint?.Invoke("pointer");
+            if (File.Exists(ledger) && moved.TryGetValue(Ledger(ledger), out var origin) && origin != Ledger(ledger)) { WriteLedger(root, origin); }
+            if (moved.Any(m => m.Key != m.Value)) { log?.Invoke("slot packages: moved out of the downloader's reach"); }
+            return Rebind(moved.Values.ToArray());
+        }
+        catch (Exception e) when (SlotPointer.Damaged(e) || e is JsonException)
+        { return Refused($"the installed slot's package could not be put out of the downloader's reach just now ({e.Message}); the next check tries again"); }
+
+        // #8485: a slot's kept verification is bound to the package name, so it follows the move (also one a stopped run made).
+        string? Rebind(SlotPointer.Target[]? named)
+        {
+            foreach (var target in (named ?? []).Distinct()) { pointers.Rebind(target); }
+            return null;
+        }
+    }
+
+    static void WriteLedger(string root, SlotPointer.Target target)
+    {
+        var staging = Path.Combine(root, ".bootstrap-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try
+        {
+            using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            { output.Write(JsonSerializer.SerializeToUtf8Bytes(target, Json)); output.Flush(flushToDisk: true); }
+            File.Move(staging, Path.Combine(root, "stable-entry.json"), overwrite: true);
+        }
+        finally { File.Delete(staging); }
+    }
+
+    internal static SlotPointer.Target Ledger(string ledger)
     {
         using var file = new FileStream(ledger, FileMode.Open, FileAccess.Read, FileShare.Read);
         if (file.Length is <= 0 or > 8192) { throw new InvalidDataException("Invalid bootstrap provenance size."); }
@@ -219,17 +319,7 @@ public sealed class SlotMigration
                     Swap(image, alias, digest);
                     checkpoint?.Invoke(name);
                 }
-                if (origin != active.Target)
-                {
-                    var bytes = JsonSerializer.SerializeToUtf8Bytes(active.Target, Json);
-                    var staging = Path.Combine(root, ".bootstrap-" + Guid.NewGuid().ToString("N") + ".tmp");
-                    try
-                    {
-                        using (var output = new FileStream(staging, FileMode.CreateNew, FileAccess.Write, FileShare.None)) { output.Write(bytes); output.Flush(flushToDisk: true); }
-                        File.Move(staging, ledger, overwrite: true);
-                    }
-                    finally { File.Delete(staging); }
-                }
+                if (origin != active.Target) { WriteLedger(root, active.Target); }
                 checkpoint?.Invoke("ledger");
                 return null;
             }
