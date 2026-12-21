@@ -92,21 +92,27 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
 
     // A turn changed is a new record in its place, so its replies are joined once for each (#7703 P8):
     // the card reads them for several properties on every update.
-    internal string RepliesFor(string? id)
+    // A ref-only reply stops at the last part made under its ref: a page may store replies the live session has not reached.
+    internal string RepliesFor(string? id, string? reference = null)
     {
         lock (gate)
         {
             var turn = held.Find(t => t.Id == id);
             if (turn is null) { return ""; }
-            if (!ReferenceEquals(turn, repliesOf))
+            if (!ReferenceEquals(turn, repliesOf) || reference != repliesRef)
             {
-                replies = string.Join("\n\n", turn.Parts.Where(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text)).Select(p => p.Text));
+                var shown = turn.Parts.Where(p => p.Kind == HistoryPartKind.Response && !string.IsNullOrEmpty(p.Text)).ToList();
+                var refs = string.IsNullOrEmpty(reference) ? null : liveRefs.GetValueOrDefault(turn.Id);
+                var cut = refs is null ? -1 : shown.FindLastIndex(p => refs.GetValueOrDefault(p.Id) == reference);
+                replies = string.Join("\n\n", shown.Take(cut < 0 ? shown.Count : cut + 1).Select(p => p.Text));
                 repliesOf = turn;
+                repliesRef = reference;
             }
             return replies;
         }
     }
     HistoryTurn? repliesOf;
+    string? repliesRef;
     string replies = "";
 
     internal HistoryPrompt? PromptFor(string? id)
@@ -168,12 +174,13 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
                 var turn = Held(a.ResponseTurn);
                 var parts = turn.Parts.ToList();
                 var refs = liveRefs.GetValueOrDefault(turn.Id);
-                var byRef = string.IsNullOrEmpty(a.ResponseId) && !string.IsNullOrEmpty(a.ResponseRef)
-                    ? parts.FindIndex(p => refs?.GetValueOrDefault(p.Id) == a.ResponseRef) : -1;
+                var byRef = !string.IsNullOrEmpty(a.ResponseRef)
+                    ? parts.FindIndex(p => refs?.GetValueOrDefault(p.Id) == a.ResponseRef && (string.IsNullOrEmpty(a.ResponseId) || p.Id.StartsWith($"{turn.Id}:live", StringComparison.Ordinal))) : -1;
                 // #3649, #4245: a reply with no id may update only an id-less (live) last part that is the same reply (the same responseRef, or none: the legacy slot), or restate the words of a part a page stored; if the last
-                // reply part has an id, it starts a new part and never rewrites that one.
+                // reply part has an id, it starts a new part and never rewrites that one. A reply's id, once it has one, takes over the live slot made under its ref.
                 var lastReply = parts.FindLastIndex(p => p.Kind == HistoryPartKind.Response);
-                var last = !string.IsNullOrEmpty(a.ResponseId) ? parts.FindIndex(p => p.Kind == HistoryPartKind.Response && p.Id == a.ResponseId)
+                var identifiedAt = !string.IsNullOrEmpty(a.ResponseId) ? parts.FindIndex(p => p.Kind == HistoryPartKind.Response && p.Id == a.ResponseId) : -1;
+                var last = !string.IsNullOrEmpty(a.ResponseId) ? (identifiedAt >= 0 ? identifiedAt : byRef)
                     : byRef >= 0 ? byRef
                     : lastReply >= 0 && (parts[lastReply].Id.StartsWith($"{turn.Id}:live", StringComparison.Ordinal) ? SameReply(turn.Id, parts[lastReply].Id, a.ResponseRef)
                         : (string.IsNullOrEmpty(a.ResponseRef) || refs?.ContainsKey(parts[lastReply].Id) != true) && parts[lastReply].Text == voice.Response) ? lastReply : -1;
@@ -185,7 +192,8 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
                 var finished = mutable && (!current || voice.ResponseTruncated && last >= 0 && parts[last].Truncated != true)
                     || byRef >= 0 && parts[byRef].At != default && parts[byRef].Truncated != true && voice.ResponseTruncated
                     || !string.IsNullOrEmpty(a.ResponseId) && last >= 0 && parts[last].At != default && parts[last].Truncated != true && (!mutable || !revised);
-                if (!finished && (last < 0 || parts[last].Text != voice.Response || (parts[last].Truncated == true) != voice.ResponseTruncated))
+                if (!finished && (last < 0 || parts[last].Text != voice.Response || (parts[last].Truncated == true) != voice.ResponseTruncated
+                    || !string.IsNullOrEmpty(a.ResponseId) && parts[last].Id != a.ResponseId))
                 {
                     var part = new HistoryPart
                     {
@@ -200,11 +208,12 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
                     }
                     Keep(turn with { Parts = parts }, before: true);
                 }
-                if (!finished && string.IsNullOrEmpty(a.ResponseId) && !string.IsNullOrEmpty(a.ResponseRef)
+                if (!finished && !string.IsNullOrEmpty(a.ResponseRef)
                     && (last >= 0 ? parts[last] : parts.LastOrDefault(p => p.Kind == HistoryPartKind.Response)) is { } latest)
                 {
                     if (refs is null) { liveRefs[turn.Id] = refs = []; }
                     refs[latest.Id] = a.ResponseRef;
+                    repliesOf = null;
                 }
                 if (mutable && current && (!voice.ResponseTruncated || !finished) && a.ResponseId is { } responseId)
                 {
@@ -227,12 +236,17 @@ public sealed class SessionHistory(HostConnection host, string sessionId)
     void ForgetRefs(string turnId)
     {
         liveRefs.Remove(turnId);
+        liveIds.Remove(turnId);
     }
 
-    static string NextLiveId(string turnId, List<HistoryPart> parts)
+    // Live ids are never reused within a turn: a page request in flight still holds a freed id's old reply.
+    readonly Dictionary<string, int> liveIds = [];
+    string NextLiveId(string turnId, List<HistoryPart> parts)
     {
-        var id = $"{turnId}:live";
-        for (var n = parts.Count; parts.Any(p => p.Id == id); n++) { id = $"{turnId}:live{n}"; }
+        var n = liveIds.GetValueOrDefault(turnId);
+        var id = n == 0 ? $"{turnId}:live" : $"{turnId}:live{n}";
+        for (; parts.Any(p => p.Id == id); id = $"{turnId}:live{++n}") { }
+        liveIds[turnId] = n + 1;
         return id;
     }
     // StartReached only rules out older pages: the newest page can still be read again for what the session has grown.
