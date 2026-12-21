@@ -63,6 +63,73 @@ public sealed partial class InboxStoreTests
         Assert.True(s.Outcome(young.Fields.OperationId)!.Value.Acked);
     }
 
+    // #8568: the host's sweep acknowledges every settled row in its own custody, of any session and verb, so a session's last reply (never
+    // followed by another that would ack it) and its cancels stop holding the session's reserve and become collectable after retention.
+    [Fact]
+    public void The_host_sweep_acks_every_settled_row_of_any_session_and_verb_and_they_are_collected_after_retention()
+    {
+        using var s = Open();
+        var (last, cancel, live) = (E(1, session: "s1"), E(2, text: "", verb: Verb.CancelTurn, session: "s2"), E(3, session: "s3"));
+        Assert.All(new[] { last, cancel, live }, e => Assert.Equal("ok", R(s, e)));
+        Assert.Null(s.Transition(last.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
+        Assert.Null(s.Transition(cancel.Fields.OperationId, 1, new Receipt(S.CancelRequested).Move(S.RejectedStale)));
+        var reserved = s.Usage().ReservedMetadata;
+
+        Assert.Equal(2, s.AckAllSettled());
+        Assert.Equal(0, s.AckAllSettled()); // idempotent
+        Assert.True(s.Outcome(last.Fields.OperationId)!.Value.Acked);
+        Assert.True(s.Outcome(cancel.Fields.OperationId)!.Value.Acked);
+        Assert.False(s.Outcome(live.Fields.OperationId)!.Value.Acked); // live work is never acknowledged
+        Assert.True(s.Usage().ReservedMetadata < reserved); // s1's reserve is let go; s3 keeps its own
+
+        now += InboxStore.Retention;
+        Assert.Equal(2, s.Collect());
+        Assert.Equal(InboxStore.MetaPerOp, s.Usage().Metadata);
+    }
+
+    // #8568: a launch's first prompt is only held when the store has room for one new session's append (with the session's protected reserve),
+    // so a host at its metadata cap refuses the launch instead of answering Started for a session whose instructions can never arrive.
+    [Fact]
+    public void Headroom_names_the_component_a_new_sessions_first_append_would_exceed_and_frees_once_gc_has_run()
+    {
+        var fresh = InboxStore.MetaPerOp + InboxStore.ReserveMetadata;
+        using var s = Open(limits: StoreLimits.Default with { Metadata = fresh });
+        Assert.Null(s.Headroom(64));
+        var first = E(1, session: "s1");
+        Assert.Equal("ok", R(s, first));
+        Assert.Equal("backpressure: metadata", s.Headroom(64));
+        Assert.Equal("backpressure: metadata", R(s, E(2, session: "s2")));
+        Assert.Null(s.Transition(first.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.Withdrawn)));
+        Assert.Equal(1, s.AckAllSettled());
+        Assert.Equal("backpressure: metadata", s.Headroom(64)); // acked, but its evidence stays charged until retention
+        now += InboxStore.Retention;
+        Assert.Equal(1, s.Collect());
+        Assert.Null(s.Headroom(64));
+        Assert.Equal("ok", R(s, E(2, session: "s2")));
+    }
+
+    // #8585 review: Headroom checks the DB cap Refusal checks (the new session's paged first append, its rows and its protected DB reserve),
+    // so a store at its DB cap refuses the hold too, instead of a Started session whose append is refused.
+    [Fact]
+    public void Headroom_refuses_on_the_db_cap_as_the_first_append_would()
+    {
+        long db;
+        using (var s = Open()) { db = s.Usage().Db; }
+        using var tight = Open(limits: StoreLimits.Default with { Db = db + 4096 });
+        Assert.Equal("backpressure: db", tight.Headroom(64));
+        Assert.Equal("backpressure: db", R(tight, E(1, session: "s1")));
+    }
+
+    // #8585 review: room for one new session is not room for two; prompts held together are summed, so neither can claim the other's room.
+    [Fact]
+    public void Headroom_sums_every_prompt_so_two_new_sessions_cannot_share_one_sessions_room()
+    {
+        var one = InboxStore.MetaPerOp + InboxStore.ReserveMetadata;
+        using var s = Open(limits: StoreLimits.Default with { Metadata = one });
+        Assert.Null(s.Headroom(64));
+        Assert.Equal("backpressure: metadata", s.Headroom(64, 64));
+    }
+
     // Every GC transaction (each batch and each vacuum step) stays inside the maintenance WAL reservation in the worst layout: largest envelopes,
     // every revision with the longest reason, written round-robin so each operation's history and outbox rows are spread across the pages every
     // other operation wrote, and a third of the results left unacknowledged so the vacuum steps must move live pages. Measured per transaction
