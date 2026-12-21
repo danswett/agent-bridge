@@ -1346,18 +1346,21 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal((outcome, reason, reason is null ? 1 : 0), (receipt.Outcome, receipt.Reason, injector.Calls));
         Assert.Equal(why is null ? Array.Empty<string>() : [$"fleet end {id[..8]}: refused policy ({why})"], logs);
     }
-    // #9129: an end by the record refused out of reach stays "scope" on the wire; the host log names the check that refused it.
+    // #9129: a discovery hold (an unrecognised claude process, as on VM6) refuses only a target the host cannot place, as "scope" on the
+    // wire with the check in the host log; a session whose process the host knows is ended through it, as a person's end is.
     [Theory]
-    [InlineData("held", "discovery-held")]
-    [InlineData("unknown", "no-process")]
-    public async Task A_record_end_out_of_reach_logs_its_check_and_keeps_scope_on_the_wire(string state, string why)
+    [InlineData(true, "discovery-held")]
+    [InlineData(false, "no-process")]
+    public async Task A_discovery_hold_refuses_only_an_unknown_target(bool held, string why)
     {
-        if (state == "held") { source.Held = new("an unrecognised claude process (pid 1)", [AgentKind.Claude]); }
-        var session = state == "unknown" ? Guid.NewGuid().ToString() : id;
+        if (held) { source.Held = new("an unrecognised claude process (pid 1)", [AgentKind.Claude, AgentKind.Copilot]); }
+        var unknown = Guid.NewGuid().ToString();
         var logs = new List<string>();
-        var receipt = await EndByRecord(Provenance((_, _) => false, logs: logs), session);
+        var receipt = await EndByRecord(Provenance((_, _) => false, logs: logs), unknown);
         Assert.Equal(("refused", "scope", 0), (receipt.Outcome, receipt.Reason, injector.Calls));
-        Assert.Equal([$"fleet end {session[..8]}: refused scope ({why})"], logs);
+        Assert.Equal([$"fleet end {unknown[..8]}: refused scope ({why})"], logs);
+        var known = await EndByRecord(Provenance((_, _) => false));
+        Assert.Equal(("ended", null, 1), (known.Outcome, known.Reason, injector.Calls));
     }
     [Fact]
     public async Task A_session_a_person_started_or_with_an_unreadable_launch_record_is_ended_too()
