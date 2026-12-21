@@ -77,7 +77,7 @@ public sealed partial class CopilotPermissionFlowTests
 
     // The session as the real source reads it, its question carrying Input. GetForDelivery is where the answer is taken; Get is the
     // re-read at the typing slot, where OnGet can change what the prompt now says.
-    sealed class WithInput(ISessionSource inner, string input) : ISessionSource
+    internal sealed class WithInput(ISessionSource inner, string input) : ISessionSource
     {
         public string Input = input;
         public Action? OnGet;

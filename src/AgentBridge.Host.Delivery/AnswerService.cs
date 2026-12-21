@@ -2014,7 +2014,9 @@ public sealed class AnswerService : ISessionAnswerer
         {
             if (probe.Active() is { } active) { return Refused(active); }
             if (options.CodexApprovalsUnsettled?.Invoke(registration) is { } unsettled) { return Refused(unsettled); }
-            if (source.Get(session.Id)?.Question?.Id != question.Id) { return Stale("the session is no longer asking for that approval"); }
+            // The question as listed now: its id is checked against the marker below, but the id leaves Input out, so
+            // Input is judged on this one, never on the question taken before the wait.
+            if (source.Get(session.Id)?.Question is not { } current || current.Id != question.Id) { return Stale("the session is no longer asking for that approval"); }
             var marker = ApprovalMarkerRead.Read(registration, session.Id);
             switch (marker.State)
             {
@@ -2027,7 +2029,7 @@ public sealed class AnswerService : ISessionAnswerer
             // exactly its id, so it is what the person confirmed (#958). What may have changed
             // meanwhile is the confirmation's own standing: a device taken off the list, or its lifetime.
             if (EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
-            if (InputRefusal(question, request) is { } unshown) { return Refused(unshown); }
+            if (InputRefusal(current, request) is { } unshown) { return Refused(unshown); }
             if (marker.Attempted) { return Refused("agent-ha-bridge has already typed an answer into this approval, and it is never typed again"); }
 
             if (Claim(attempt, request, by, null, question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
