@@ -168,3 +168,31 @@ test('a carried notification alone marks its reply unread without changing the o
   await expect(pane.locator('[data-first-unread]')).toHaveAttribute('data-turn', `${ID}-turn-13`);
   expect(await position(pane)).toEqual(held);
 });
+
+for (const automatic of ['scheduled', 'notification']) {
+  test(`an owner reply that arrives with a ${automatic} reply in one snapshot is announced as a new reply`, async ({ page }) => {
+    await page.goto('?demo=1&static=1');
+    await page.waitForSelector('html[data-demo-ready]');
+    const text = await page.evaluate(async (automatic) => {
+      const { ScrollFollow } = await import(new URL('js/ui/scroll-follow.js', location.href));
+      const pane = document.createElement('div');
+      pane.style.cssText = 'height: 200px; overflow: auto';
+      document.body.append(pane);
+      const at = new Date().toISOString();
+      const turn = (n, from, kind = null) => ({
+        id: `t${n}`, at, kind, prompt: { text: `Message ${n}`, from },
+        parts: [{ id: `r${n}`, kind: 'response', at, text: `Reply ${n}` }], partsMore: 0, truncated: false, unreadable: false,
+      });
+      const follow = new ScrollFollow(pane, { canDefer: () => true });
+      follow.display({ activity: { turn: 't1' } });
+      follow.snapshot({ turns: [turn(1, 'person')] });
+      follow.following = false;
+      follow.display({ activity: { turn: 't3' } });
+      follow.snapshot({ turns: [turn(1, 'person'), turn(2, 'person'), turn(3, automatic === 'scheduled' ? 'schedule' : 'notification', automatic)] });
+      const announced = document.querySelector('.conversation-unread-announce').textContent;
+      follow.dispose();
+      return announced;
+    }, automatic);
+    expect(text).toBe('New reply. 2 new replies.');
+  });
+}
