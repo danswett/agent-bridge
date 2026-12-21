@@ -41,10 +41,10 @@ public sealed class ClaudeApprovalWait
         if (parts is not { } p) { return None("bad-event"); }
         var (session, tool, input, command) = p;
         if (!string.Equals(session, caller.Session, StringComparison.OrdinalIgnoreCase)) { return None("caller"); }
-        var shown = ShownText.Reveal($"{tool}: {command ?? input}".Replace("\r\n", "\n"), rightToLeft: true);
+        var (shown, marks) = ShownText.RevealMarked($"{tool}: {command ?? input}".Replace("\r\n", "\n"), rightToLeft: true);
         // Cut when shown, so it can never be answered: no wait for an answer that cannot come.
         if (shown.Length > ClaudeApprovalBroker.PreviewMax) { return None("truncated"); }
-        var verdict = broker.Register(caller.Session, RequestId(session, tool, input), shown);
+        var verdict = broker.Register(caller.Session, RequestId(session, tool, input), shown, marks);
         if (verdict is null) { return None("busy"); }
         // The hook going away ends its wait with no verdict, so nobody answers a prompt nobody is waiting for.
         if (await Task.WhenAny(verdict, channel.Closed) != verdict)

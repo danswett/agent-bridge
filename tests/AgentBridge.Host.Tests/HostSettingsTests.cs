@@ -208,6 +208,18 @@ public sealed class HostSettingsTests : IDisposable
         Assert.Equal(on, With(text).Settings.PhoneSignIn);
     }
 
+    [Theory]
+    [InlineData("{}", false)]
+    [InlineData("{\"permissions\":{\"claudeApproval\":false}}", false)]
+    [InlineData("{\"permissions\":{\"claudeApproval\":true}}", true)]
+    [InlineData("{\"permissions\":{\"claudeApproval\":\"true\"}}", false)]
+    [InlineData("{", false)]
+    public void Answering_Claudes_prompts_the_host_holds_is_off_unless_the_machine_sets_it_true(string text, bool on)
+    {
+        Assert.False(HostSettings.Default.ClaudeApproval);
+        Assert.Equal(on, With(text).Settings.ClaudeApproval);
+    }
+
     [Fact]
     public void The_apps_switch_writes_sign_in_from_devices_beside_the_other_permissions()
     {

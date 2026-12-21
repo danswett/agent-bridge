@@ -296,20 +296,6 @@ public sealed class ClaudeApprovalWaitTests : IAsyncLifetime
         }
     }
 
-    [Fact]
-    public void The_host_does_not_construct_the_op_so_the_feature_stays_off()
-    {
-        var dir = AppContext.BaseDirectory;
-        while (dir is not null && !Directory.Exists(Path.Combine(dir, "src", "AgentBridge.Host"))) { dir = Path.GetDirectoryName(dir); }
-        Assert.NotNull(dir);
-        var users = Directory.EnumerateFiles(Path.Combine(dir!, "src"), "*.cs", SearchOption.AllDirectories)
-            .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") && !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"))
-            .Where(f => File.ReadAllText(f).Contains("ClaudeApprovalWait", StringComparison.Ordinal))
-            .Select(Path.GetFileName).Order(StringComparer.Ordinal).ToList();
-        Assert.Equal(["ClaudeApprovalWait.cs", "LocalApi.cs"], users);
-        Assert.DoesNotContain("new ClaudeApprovalWait", File.ReadAllText(Path.Combine(dir!, "src", "AgentBridge.Host", "LocalApi.cs")), StringComparison.Ordinal);
-    }
-
     sealed class Callers : ICallerGuard
     {
         public CallerKind Kind { get; set; } = CallerKind.Other;
