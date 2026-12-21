@@ -356,6 +356,23 @@ test.describe('live load wiring', () => {
     expect((await ops(page)).filter((op) => op === 'load.subscribe')).toHaveLength(3);
   });
 
+  // Q12 P2: Fleet's look reads machines not shown; a shown machine's own channel is the truth, so
+  // when it stops offering load, an older reading from a look must not stand in for it.
+  test('a shown machine that stops offering load draws no bars, even with an older reading from a look', async ({ page }) => {
+    await openDemo(page);
+    await go(page, 'machines');
+    await attach(page);
+    await expect(tile(page).getByRole('meter')).toHaveCount(2);
+    await page.evaluate(async ({ sample, id }) => {
+      const { hosts, machines, page: sessions } = window.agentBridgeDemo;
+      sessions.probedLoad = (m) => (m === id ? { ...sample, readAt: Date.now() - 60000 } : null);
+      machines[id].capabilities = machines[id].capabilities.filter((c) => c !== 'load');
+      await hosts.refresh(id);
+    }, { sample, id: LAPTOP });
+    await expect.poll(() => ops(page)).toEqual(['load.get', 'load.subscribe', 'load.unsubscribe']);
+    await expect(tile(page).locator('.machine-load')).toHaveCount(0);
+  });
+
   test('a channel event gap recovers load figures with the confirmed session snapshot', async ({ page }) => {
     await openDemo(page);
     await go(page, 'machines');

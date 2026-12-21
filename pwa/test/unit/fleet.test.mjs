@@ -4,7 +4,7 @@ import { FleetStatus, PROBE_EVERY_MS } from '../../js/fleet.js';
 import { UsageBook } from '../../js/usage.js';
 import { SessionsStore } from '../../js/sessions-store.js';
 import { readUpdateState } from '../../js/update.js';
-import { HostClient } from '../../js/host-client.js';
+import { HostClient, HostError } from '../../js/host-client.js';
 
 const flush = async () => { for (let i = 0; i < 10; i++) { await new Promise((r) => setImmediate(r)); } };
 const usage = (percent) => ({ agents: [{ agent: 'copilot', label: 'GitHub Copilot', account: 'octo', source: 'api', measuredAt: '2026-10-28T20:00:00.000Z', windows: [{ key: 'plan', label: 'Plan', percent }] }] });
@@ -682,4 +682,26 @@ test('a machine not shown has its load read once with the look, kept with when i
   assert.notEqual(fleet.probedLoad('a'), null);
   fleet.forget('a');
   assert.equal(fleet.probedLoad('a'), null);
+});
+
+// Q12 P2: a host that answers load.get with a refusal has said it has no figures, so the last
+// reading goes; a look that gets no answer at all says nothing, so the reading stays.
+test('a load.get the host refuses drops the last reading of that machine; one that gets no answer keeps it', async () => {
+  let now = 1000;
+  const record = { state: 'fresh', ageMs: 2000, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } };
+  let answer = () => record;
+  const { fleet } = fleetWith({
+    a: { machine: {}, capabilities: ['sessions.read', 'load'], answer: (op) => (op === 'load.get' ? answer() : null) },
+  }, { now: () => now });
+  const look = async () => { now += PROBE_EVERY_MS + 1; fleet.probe(); await fleet.idle(); };
+  await look();
+  assert.notEqual(fleet.probedLoad('a'), null);
+
+  answer = () => { throw new HostError('load.get', 'timed out'); };
+  await look();
+  assert.notEqual(fleet.probedLoad('a'), null, 'no answer keeps the reading');
+
+  answer = () => { throw new HostError('load.get', 'unknown op', { fromHost: true }); };
+  await look();
+  assert.equal(fleet.probedLoad('a'), null, 'a refusal drops it');
 });
