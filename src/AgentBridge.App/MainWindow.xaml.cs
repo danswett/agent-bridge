@@ -365,6 +365,17 @@ public sealed partial class MainWindow : Window
 
     void OnShowAllRunning(object sender, RoutedEventArgs e) => ((sender as FrameworkElement)?.Tag as FleetCardViewModel)?.ShowAll();
 
+    // A Needs you row on a Fleet card: its session, opened as the lane opens it (OpenRequested shows the Sessions page).
+    void OnOpenFleetSession(object sender, RoutedEventArgs e)
+    {
+        DependencyObject? at = sender as DependencyObject;
+        while (at is not null and not MachineCardGroup) { at = Microsoft.UI.Xaml.Media.VisualTreeHelper.GetParent(at); }
+        if ((sender as FrameworkElement)?.Tag is FleetSessionRow row && (at as FrameworkElement)?.DataContext is FleetCardViewModel card)
+        {
+            ViewModel.OpenFleetSession(card, row);
+        }
+    }
+
     // A machine's card on the Fleet page: its sessions, on the Sessions page.
     void OnShowMachineSessions(object sender, RoutedEventArgs e)
     {
@@ -604,6 +615,7 @@ public sealed partial class MainWindow : Window
 
     internal void LayoutCycled()
     {
+        LayoutCycleCapture.Cycled();
         RelayoutAfterCycle();
         if (placedAfterCycle || placementFile is null) { return; }
         placedAfterCycle = true;
