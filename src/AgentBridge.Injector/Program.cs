@@ -22,6 +22,11 @@ namespace AgentBridge.Injector;
 //   fail <stage> <code>   it stopped: usage, plan, attach, input, final, write or partial, with
 //                         the Win32 error
 //
+// An attach refused with error 1 is tried again for a short while first (ConsoleAttachRetry,
+// #6168). One that needed it says "note attach retried <n> <ms>" on stderr, in every mode: not
+// stdout, where a host from before it reads an identity as exactly two lines; a host has always
+// read stderr to its end, and one from before this drops it.
+//
 // A plan whose second line is "final" ends at an "end" line, and stdin stays open: for each
 // send, once attached with the console input open and before reading the screen, it says
 // "ready <n>" and types only if the next stdin line is "go"; anything else, or none, is
@@ -33,9 +38,12 @@ namespace AgentBridge.Injector;
 // "~<row>" shows none of the given parts (split at '·' and at runs of two or more spaces,
 // trimmed), "+<row>" contains one of the given texts, "-<row>" contains none of them, "_<row>"
 // is blank (ASCII spaces at most) and so is every row below it, "^<row>" starts, leading
-// spaces aside, with none of them; "!<row>" contains none ignoring case. With --screen
+// spaces aside, with none of them; "!<row>" contains none ignoring case; "@<row>" has the console's
+// cursor on that row of the window, at the column given (the cell an input box's caret is in, which tells an empty box
+// showing a hint from the same words typed: Claude Code 2.1.340 and Copilot CLI 1.0.103, seen live). With --screen
 // nothing is typed at all: it says "row <base64>" for each row
-// of the visible window, top to bottom, then "ok". With --widen nothing is typed either: only
+// of the visible window, top to bottom, then "cursor <column> <row>" when the cursor is inside the window (row counted
+// from its top, as the rows are), then "ok". With --widen nothing is typed either: only
 // while <pid> is still the process created at <created> (a FILETIME), held open throughout,
 // else "fail process <code>", the console's screen buffer is made at least <columns> wide
 // (SetConsoleScreenBufferSize, its
@@ -52,6 +60,8 @@ internal static unsafe partial class Program
     const string Header = SubmitKeys.Protocol;
 
     static Stream output = Stream.Null;
+    static Stream notes = Stream.Null;
+    static readonly ConsoleAttachRetry Attaching = new();
     static StreamReader? commands;
     static bool final;
 
@@ -59,6 +69,7 @@ internal static unsafe partial class Program
     {
         // Taken before any attach: these are the pipes the host gave us, and stay so.
         output = Console.OpenStandardOutput();
+        notes = Console.OpenStandardError();
         var columns = 0;
         long created = 0;
         if (args.Length is not (1 or 2 or 3 or 4) || (args.Length == 2 && args[1] != "--screen")
@@ -93,6 +104,8 @@ internal static unsafe partial class Program
     }
 
     sealed record KeySend(string Text, SubmitKey Submit, int EnterDelayMs, int PauseAfterMs, List<(int Row, string Text)> Expect, List<(char Kind, int Row, string[] Values)> Checks);
+    // The cursor's cell in the visible window, or null when it is outside it.
+    readonly record struct Cell(int Column, int Row);
 
     static List<KeySend>? Read(Stream input)
     {
@@ -119,7 +132,7 @@ internal static unsafe partial class Program
                 for (var k = 5; k < parts.Length; k += 2)
                 {
                     var value = Encoding.UTF8.GetString(Convert.FromBase64String(parts[k + 1]));
-                    if (parts[k].Length > 0 && parts[k][0] is '~' or '+' or '-' or '_' or '^' or '!') { checks.Add((parts[k][0], int.Parse(parts[k][1..], NumberStyles.None, CultureInfo.InvariantCulture), value.Split('\n'))); }
+                    if (parts[k].Length > 0 && parts[k][0] is '~' or '+' or '-' or '_' or '^' or '!' or '@') { checks.Add((parts[k][0], int.Parse(parts[k][1..], NumberStyles.None, CultureInfo.InvariantCulture), value.Split('\n'))); }
                     else { expect.Add((int.Parse(parts[k], NumberStyles.None, CultureInfo.InvariantCulture), value)); }
                 }
                 sends.Add(new KeySend(text, submit,
@@ -133,9 +146,11 @@ internal static unsafe partial class Program
 
     static string? Send(uint pid, int index, KeySend send)
     {
-        // A process holds one console at a time, and AttachConsole fails while it has one.
-        FreeConsole();
-        if (!AttachConsole(pid)) { return $"fail attach {Marshal.GetLastPInvokeError()}"; }
+        // An attach refused with error 1 is tried again inside Attach, and nowhere later (#6168):
+        // before "ready", the screen read and any write, so nothing of this send has gone and no
+        // "writing" is said until one attach has succeeded. A retry repeats only the attach,
+        // never a key, and the host's final check and the screen checks still follow it.
+        if (Attach(pid) is { } refused) { return $"fail attach {refused}"; }
         // Again after attaching: spike S1 found a registration made before AttachConsole
         // does not cover the console attached later, and a Ctrl+C typed in that window
         // would otherwise end this process mid-answer.
@@ -157,7 +172,7 @@ internal static unsafe partial class Program
             }
             if (send.Expect.Count > 0 || send.Checks.Count > 0)
             {
-                var (rows, failure) = Window();
+                var (rows, failure, cursor) = Window();
                 if (rows is null) { return failure; }
                 foreach (var (row, expected) in send.Expect)
                 {
@@ -165,7 +180,7 @@ internal static unsafe partial class Program
                 }
                 foreach (var (kind, row, values) in send.Checks)
                 {
-                    if (!Passes(rows, kind, row, values)) { return "fail screen 0"; }
+                    if (!Passes(rows, kind, row, values, cursor)) { return "fail screen 0"; }
                 }
             }
             if (send.Text.Length > 0)
@@ -205,8 +220,7 @@ internal static unsafe partial class Program
             uint length = 32768;
             if (!QueryFullProcessImageNameW(process, 0, image, ref length)) { Say($"fail identity {Marshal.GetLastPInvokeError()}"); return 3; }
             var executable = new string(image, 0, (int)length);
-            FreeConsole();
-            if (!AttachConsole(pid)) { Say($"fail attach {Marshal.GetLastPInvokeError()}"); return 3; }
+            if (Attach(pid) is { } refused) { Say($"fail attach {refused}"); return 3; }
             Ignore();
             try
             {
@@ -255,16 +269,16 @@ internal static unsafe partial class Program
 
     static int Screen(uint pid)
     {
-        FreeConsole();
-        if (!AttachConsole(pid))
+        if (Attach(pid) is { } refused)
         {
-            Say($"fail attach {Marshal.GetLastPInvokeError()}");
+            Say($"fail attach {refused}");
             return 3;
         }
         Ignore();
         List<string>? rows;
         string? failure;
-        try { (rows, failure) = Window(); }
+        Cell? cursor;
+        try { (rows, failure, cursor) = Window(); }
         finally { FreeConsole(); }
         if (rows is null)
         {
@@ -272,6 +286,8 @@ internal static unsafe partial class Program
             return 3;
         }
         foreach (var row in rows) { Say("row " + Convert.ToBase64String(Encoding.UTF8.GetBytes(row))); }
+        // After the rows, so a host from before it (which reads only "row" and the last line) is unchanged.
+        if (cursor is { } at) { Say(string.Create(CultureInfo.InvariantCulture, $"cursor {at.Column} {at.Row}")); }
         Say("ok");
         return 0;
     }
@@ -306,10 +322,9 @@ internal static unsafe partial class Program
 
     static int WidenAttached(uint pid, short columns, bool launchSize)
     {
-        FreeConsole();
-        if (!AttachConsole(pid))
+        if (Attach(pid) is { } refused)
         {
-            Say($"fail attach {Marshal.GetLastPInvokeError()}");
+            Say($"fail attach {refused}");
             return 3;
         }
         Ignore();
@@ -377,15 +392,15 @@ internal static unsafe partial class Program
     // buffer's full width, as the agent draws to it: libuv takes a console's columns from its
     // buffer, so a window narrower than its buffer, clamped to the screen or scrolled, still
     // reads as drawn), with trailing spaces removed. Only read: nothing is written to CONOUT$.
-    static (List<string>? Rows, string? Failure) Window()
+    static (List<string>? Rows, string? Failure, Cell? Cursor) Window()
     {
         var screen = CreateFile("CONOUT$", GenericRead | GenericWrite, FileShareRead | FileShareWrite, 0, OpenExisting, 0, 0);
-        if (screen == -1) { return (null, $"fail output {Marshal.GetLastPInvokeError()}"); }
+        if (screen == -1) { return (null, $"fail output {Marshal.GetLastPInvokeError()}", null); }
         try
         {
-            if (!GetConsoleScreenBufferInfo(screen, out var info)) { return (null, $"fail output {Marshal.GetLastPInvokeError()}"); }
+            if (!GetConsoleScreenBufferInfo(screen, out var info)) { return (null, $"fail output {Marshal.GetLastPInvokeError()}", null); }
             var width = Math.Max((int)info.SizeX, info.WindowRight + 1);
-            if (width <= 0 || info.WindowBottom < info.WindowTop) { return (null, "fail output 0"); }
+            if (width <= 0 || info.WindowBottom < info.WindowTop) { return (null, "fail output 0", null); }
             var buffer = new char[width];
             var rows = new List<string>();
             for (var y = info.WindowTop; y <= info.WindowBottom; y++)
@@ -395,7 +410,7 @@ internal static unsafe partial class Program
                 {
                     if (!ReadConsoleOutputCharacterW(screen, first, (uint)width, new Coord { X = 0, Y = (short)y }, out read))
                     {
-                        return (null, $"fail output {Marshal.GetLastPInvokeError()}");
+                        return (null, $"fail output {Marshal.GetLastPInvokeError()}", null);
                     }
                 }
                 // Only the window's padding, which is ASCII spaces: a no-break or other Unicode
@@ -403,7 +418,11 @@ internal static unsafe partial class Program
                 // them (#843 review, Copilot 4477100469).
                 rows.Add(new string(buffer, 0, (int)read).TrimEnd(' '));
             }
-            return (rows, null);
+            // From the same buffer read as the rows' window, so the cell is in the rows' own coordinates. Outside the window
+            // (scrolled away) it is no cell of what was read.
+            Cell? cursor = info.CursorY >= info.WindowTop && info.CursorY <= info.WindowBottom && info.CursorX >= 0
+                ? new Cell(info.CursorX, info.CursorY - info.WindowTop) : null;
+            return (rows, null, cursor);
         }
         finally { CloseHandle(screen); }
     }
@@ -422,6 +441,32 @@ internal static unsafe partial class Program
             if (written != records.Length) { return $"fail partial {written}"; }
         }
         return null;
+    }
+
+    // Attached to the console of pid, or the Win32 error: the one place the worker attaches.
+    // Every attempt frees first: a process holds one console at a time, and AttachConsole fails
+    // while it has one. Windows sometimes refuses an attach that follows this process's own
+    // detach from the same console at once (error 1), so that alone is tried again, for at most
+    // ConsoleAttachRetry.AttachBoundMs; when that runs out the error is the same 1 as before.
+    static int? Attach(uint pid)
+    {
+        var refused = Attaching.Attach(() =>
+        {
+            FreeConsole();
+            return AttachConsole(pid) ? null : Marshal.GetLastPInvokeError();
+        }, Thread.Sleep, out var retries);
+        if (retries > 0)
+        {
+            var note = Encoding.UTF8.GetBytes(string.Create(CultureInfo.InvariantCulture, $"note attach retried {retries} {retries * ConsoleAttachRetry.StepMs}\n"));
+            try
+            {
+                notes.Write(note);
+                notes.Flush();
+            }
+            // Nobody is reading; the attach is what matters.
+            catch (IOException) { }
+        }
+        return refused;
     }
 
     static void Say(string line)
@@ -541,7 +586,10 @@ internal static unsafe partial class Program
     private static partial bool SetConsoleCtrlHandler(delegate* unmanaged<uint, int> handler, [MarshalAs(UnmanagedType.Bool)] bool add);
 
     // The same as AgentBridge.Host.Delivery's ScreenRowCheck.Passes, which writes the plan.
-    static bool Passes(List<string> rows, char kind, int row, string[] values) => kind == '_'
+    static bool Passes(List<string> rows, char kind, int row, string[] values, Cell? cursor) => kind == '@'
+        // Exactly one column, in plain digits: anything else names no cell, and nothing is typed.
+        ? cursor is { } at && at.Row == row && values is [var column] && int.TryParse(column, NumberStyles.None, CultureInfo.InvariantCulture, out var wanted) && at.Column == wanted
+        : kind == '_'
         ? rows.Skip(row).All(r => r.Trim(' ').Length == 0)
         : row < rows.Count && kind switch
     {
