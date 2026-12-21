@@ -28,6 +28,9 @@ public sealed class RoleSeatLaunchHookTests
         public Func<(string? Error, int Epoch)> Answer = () => (null, 1);
         public Task<(string? Error, int Epoch)> ClaimAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct)
         { lock (Claims) { Claims.Add((roleName, roleClass, sessionId, activationId)); } return Task.FromResult(Answer()); }
+        public int Recovered;
+        public Task<(string? Error, int Epoch)> RecoverAsync(string roleName, string roleClass, string sessionId, string activationId, CancellationToken ct)
+        { Interlocked.Increment(ref Recovered); return ClaimAsync(roleName, roleClass, sessionId, activationId, ct); }
     }
 
     const string Session = "77777777-7777-4777-8777-777777777777";
@@ -172,7 +175,8 @@ public sealed class RoleSeatLaunchHookTests
     // damaged file, and never an end inferred from absence (the restarted host has not discovered the session yet). A claim the
     // relay refuses for good (another activation holds the seat) drops the record and ends nothing. A record without its process's exact
     // start time is never trusted (the file is kept, nothing restored or ended), and a claim whose reply was lost when the host stopped is
-    // already recorded, so the restart claims it again and watches its exit.
+    // already recorded, so the restart claims it again and watches its exit. A restart only recovers (#8628 D9/D14): its own binding
+    // quiesced for a handoff keeps the record and the exit watch; one the relay reports gone drops it, even after a lost reply.
     [Theory]
     [InlineData("no-start-time")]
     [InlineData("lost-reply")]
@@ -185,6 +189,8 @@ public sealed class RoleSeatLaunchHookTests
     [InlineData("inconclusive-exited")]
     [InlineData("slow-publish")]
     [InlineData("moved-before-end")]
+    [InlineData("quiesced")]
+    [InlineData("gone-after-lost")]
     public async Task A_restarted_host_restores_the_seats_its_launches_claimed(string mode)
     {
         var folder = Directory.CreateTempSubdirectory().FullName;
@@ -194,7 +200,7 @@ public sealed class RoleSeatLaunchHookTests
             var ended = new List<string>();
             var bound = new SessionProcess(4242, DateTimeOffset.UnixEpoch.AddDays(1));
             var exited = false;
-            if (mode == "lost-reply") { seats.Answer = () => ("unavailable", 0); }
+            if (mode is "lost-reply" or "gone-after-lost") { seats.Answer = () => ("unavailable", 0); }
             var signedIn = "acct-a https://relay-a/";
             RoleSeatLaunchHook.End end = (_, _, activation, _) => { lock (ended) { ended.Add(activation); } return Task.FromResult<string?>(null); };
             var before = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, _ => { }, _ => new TaskCompletionSource().Task,
@@ -203,7 +209,7 @@ public sealed class RoleSeatLaunchHookTests
                 new LaunchRequest { Request = Guid.NewGuid().ToString("D"), FleetName = "w", SeatRole = "engineering", SeatClass = "engineering" }, "agent:x",
                 () => Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session }));
             var activation = Assert.Single(seats.Claims).Activation;
-            Assert.Equal(new RoleSeatRecord("engineering", "engineering", Session, activation, "dev-a", mode == "lost-reply" ? 0 : 1, 4242, bound.StartedAt!.Value, "acct-a https://relay-a/"),
+            Assert.Equal(new RoleSeatRecord("engineering", "engineering", Session, activation, "dev-a", mode is "lost-reply" or "gone-after-lost" ? 0 : 1, 4242, bound.StartedAt!.Value, "acct-a https://relay-a/"),
                 Assert.Single(new RoleSeatRecords(folder, _ => { }).All()));
             var file = Path.Combine(folder, RoleSeatRecords.FileName);
             if (mode == "damaged") { File.WriteAllText(file, "[{\"role\":"); }
@@ -220,23 +226,27 @@ public sealed class RoleSeatLaunchHookTests
             if (mode == "other-account") { signedIn = "acct-b https://relay-a/"; }
             var answered = 0;
             // slow-publish: the relay refuses "not-allowed" well past a launch's retry window before the session is published.
-            seats.Answer = mode == "other-activation" ? () => ("held", 0) : mode == "slow-publish" ? () => ++answered <= 15 ? ("not-allowed", 0) : (null, 2) : () => (null, 2);
-            var (log, probes) = (new List<string>(), 0);
+            seats.Answer = mode == "other-activation" ? () => ("held", 0) : mode == "quiesced" ? () => ("quiesced", 0)
+                : mode == "gone-after-lost" ? () => ++answered == 1 ? ("unavailable", 0) : ("gone", 0) : mode == "slow-publish" ? () => ++answered <= 15 ? ("not-allowed", 0) : (null, 2) : () => (null, 2);
+            var (log, probes, waits) = (new List<string>(), 0, 0);
             var after = new RoleSeatLaunchHook(new Launcher(), seats.ClaimAsync, l => { lock (log) { log.Add(l); } }, _ =>
                 {
                     if (mode == "moved-before-end") { signedIn = "acct-b https://relay-a/"; }
-                    if (mode != "slow-publish" || seats.Claims.Count > 16) { exited = true; }
+                    // gone-after-lost: the process keeps running; a bound only so a wrongly kept watch ends rather than spins.
+                    if (mode is not ("slow-publish" or "gone-after-lost") || seats.Claims.Count > 16 || ++waits > 50) { exited = true; }
                     return Task.CompletedTask;
                 },
                 // A different start time is another process: the one recorded has ended, as ProcessEnded answers. An inconclusive
                 // probe (access denied) is neither.
                 end: end, processOf: _ => null, processEnded: p => mode == "inconclusive-exited" && probes++ < 2 ? null : p == bound ? exited : true,
-                records: new RoleSeatRecords(folder, l => { lock (log) { log.Add(l); } }), device: mode == "other-host" ? "dev-b" : "dev-a", scope: () => signedIn);
+                records: new RoleSeatRecords(folder, l => { lock (log) { log.Add(l); } }), device: mode == "other-host" ? "dev-b" : "dev-a", scope: () => signedIn,
+                recover: seats.RecoverAsync);
             await after.RestoreAsync().WaitAsync(TimeSpan.FromSeconds(10));
 
-            Assert.Equal(mode switch { "running" or "other-activation" or "lost-reply" or "moved-before-end" => 2, "slow-publish" => 17, _ => 1 }, seats.Claims.Count);
+            Assert.Equal(mode switch { "running" or "other-activation" or "lost-reply" or "moved-before-end" or "quiesced" => 2, "gone-after-lost" => 3, "slow-publish" => 17, _ => 1 }, seats.Claims.Count);
+            Assert.Equal(seats.Claims.Count - 1, seats.Recovered);
             Assert.All(seats.Claims, c => Assert.Equal(activation, c.Activation));
-            Assert.Equal(mode is "running" or "exited" or "lost-reply" or "inconclusive-exited" or "slow-publish" ? [activation] : [], ended);
+            Assert.Equal(mode is "running" or "exited" or "lost-reply" or "inconclusive-exited" or "slow-publish" or "quiesced" ? [activation] : [], ended);
             if (mode is "other-host" or "damaged" or "no-start-time" or "other-account") { Assert.Equal(kept, File.ReadAllText(file)); }
             else if (mode == "moved-before-end") { Assert.Single(new RoleSeatRecords(folder, _ => { }).All()); }
             else { Assert.Empty(new RoleSeatRecords(folder, _ => { }).All()); }
@@ -244,7 +254,7 @@ public sealed class RoleSeatLaunchHookTests
             {
                 Assert.Contains(log, l => l.Contains(mode switch
                 {
-                    "running" or "lost-reply" or "exited" or "slow-publish" => "seat ended (confirmed)", "other-host" => "another host",
+                    "running" or "lost-reply" or "exited" or "slow-publish" or "quiesced" => "seat ended (confirmed)", "gone-after-lost" => "not claimed (gone)", "other-host" => "another host",
                     "other-activation" => "not claimed (held)", "other-account" => "another account or relay", "inconclusive-exited" => "process check inconclusive",
                     "moved-before-end" => "seat end left for its own", _ => "kept as found",
                 }, StringComparison.Ordinal));

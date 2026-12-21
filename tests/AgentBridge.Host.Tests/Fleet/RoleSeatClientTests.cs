@@ -65,6 +65,35 @@ public sealed class RoleSeatClientTests
         Assert.Equal("stale", (await foreign.ClaimAsync(Role, "builder", Session, Activation)).Error);
     }
 
+    // #8628 D9/D14: a restarted host recovers only its own binding. Held: renewed at its epoch. Cleared by a kill (lifted since):
+    // gone, never claimed afresh. Quiesced for a handoff: reported so its exit stays watched, and its end is still the stop proof.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_recovery_renews_only_its_own_binding_and_never_reclaims_a_seat_a_kill_cleared()
+    {
+        await using var relay = await TestRelay.StartWithSeatsAsync();
+        var token = relay.TokenFor(1, "octo");
+        await using var host = await relay.ConnectAsync(token, "desk", "host");
+        await using var phone = await relay.ConnectAsync(token, "phone-1", "phone");
+        await Publish(host);
+        using (var before = new RoleSeatClient()) { before.Attach(host.Relay); Assert.Null((await before.ClaimAsync(Role, "builder", Session, Activation)).Error); }
+        using var client = new RoleSeatClient();
+        client.Attach(host.Relay);
+        var renewed = await client.RecoverAsync(Role, "builder", Session, Activation);
+        Assert.Equal(((string?)null, 1), (renewed.Error, renewed.Epoch));
+
+        static JsonValueKind Ok(JsonElement reply) => reply.GetProperty("error").ValueKind;
+        Assert.Equal(JsonValueKind.Null, Ok(await host.Relay.SeatRequestAsync(id => new { t = "seat-kill", id, killEpoch = 1L })));
+        Assert.Equal(JsonValueKind.Null, Ok(await phone.Relay.SeatRequestAsync(id => new { t = "seat-unkill", id })));
+        Assert.Equal("gone", (await client.RecoverAsync(Role, "builder", Session, Activation)).Error);
+        Assert.Null((await client.ReadAsync(Role)).HolderSessionId);
+
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        Assert.Equal(JsonValueKind.Null, Ok(await phone.Relay.SeatRequestAsync(id => new { t = "seat-quiesce", id, roleId = RoleSeatId.For(Role) })));
+        Assert.Equal("quiesced", (await client.RecoverAsync(Role, "builder", Session, Activation)).Error);
+        Assert.Null(await client.EndAsync(Role, Session, Activation));
+    }
+
     // #6865 slice 4b: custody first. An assigned subject resolves to its seat's holder now, a released one is a proven no-match,
     // and a relay without seats (or custody) answers unavailable, through custody-result replies matched like seat-result.
     [Fact]

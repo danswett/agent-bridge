@@ -38,6 +38,8 @@ public sealed class RoleSeatLaunchHook
     // The account and relay this host is signed in to now (null when neither is known): a seat is claimed, restored and ended only on
     // the one it was recorded under.
     readonly Func<string?>? scope;
+    // The client's recovery (RoleSeatClient.RecoverAsync): a restored record's own binding only, never a fresh claim.
+    readonly Claim? recover;
     bool Persisting => records is not null && device is not null && scope is not null;
 
 
@@ -46,9 +48,9 @@ public sealed class RoleSeatLaunchHook
     // inferred from the session leaving discovery or from silence.
     public RoleSeatLaunchHook(ISessionLauncher launcher, Claim claim, Action<string> log, Func<TimeSpan, Task>? delay = null,
         End? end = null, Func<string, SessionProcess?>? processOf = null, Func<SessionProcess, bool?>? processEnded = null,
-        RoleSeatRecords? records = null, string? device = null, Func<string?>? scope = null)
+        RoleSeatRecords? records = null, string? device = null, Func<string?>? scope = null, Claim? recover = null)
     {
-        (this.records, this.device, this.scope) = (records, device, scope);
+        (this.records, this.device, this.scope, this.recover) = (records, device, scope, recover);
         this.claim = claim;
         this.log = log;
         this.delay = delay ?? (wait => Task.Delay(wait));
@@ -97,12 +99,13 @@ public sealed class RoleSeatLaunchHook
 
     static string Who(string session) => session.Length > 8 ? session[..8] : session;
 
-    // #8601: at startup, each seat this host's launches recorded. Its exact process still running: claimed again under its own
-    // activation (the client renews the binding, or retakes it if the lease merely lapsed; Succession) and its exit watched. Ended
+    // #8601: at startup, each seat this host's launches recorded. Its exact process still running: recovered under its own
+    // activation (the client renews the binding, or retakes it if the lease merely lapsed; Succession), never claimed afresh, so a
+    // seat a kill or a person cleared stays clear (#8628 D9), and its exit watched. Ended
     // while the host was down: ended, never claimed. The recorded pid and start time decide, never the session's absence from
     // discovery. A record of another host device, or of another account or relay than this host is signed in to, is never acted on.
     // A restore outlasts the relay connecting and the session being published (retried until then, its process checked each time).
-    public Task RestoreAsync(CancellationToken ct = default) => !Persisting || processEnded is null ? Task.CompletedTask
+    public Task RestoreAsync(CancellationToken ct = default) => !Persisting || processEnded is null || recover is null ? Task.CompletedTask
         : Task.WhenAll(records!.All().Select(async r =>
         {
             try
@@ -142,7 +145,7 @@ public sealed class RoleSeatLaunchHook
         {
             // Signed in to another account or relay since: that relay holds none of this binding, so its answer says nothing of it.
             if (at != scope?.Invoke()) { return ("moved", 0); }
-            try { var c = await claim(role, kind, session, activation, CancellationToken.None); uncertain |= c.Error is "unavailable" or "unknown"; return c; }
+            try { var c = await (restoring ? recover! : claim)(role, kind, session, activation, CancellationToken.None); uncertain |= c.Error is "unavailable" or "unknown"; return c; }
             catch (Exception e) when (e is not OutOfMemoryException) { uncertain = true; return ($"unavailable: {e.GetType().Name}", 0); }
         }
         static bool Retried(string? e) => e is "not-allowed" or "unavailable" or "unknown" || e?.StartsWith("unavailable:", StringComparison.Ordinal) == true;
@@ -164,8 +167,10 @@ public sealed class RoleSeatLaunchHook
         log(error is null ? $"role seat: role={role} session={who} claimed epoch={epoch}"
             : $"role seat: role={role} session={who} not claimed ({error}); the session runs unseated");
         if (error == "moved") { return; }
-        // Refused for good: this binding is not held (or no longer), so nothing is restored or ended for it.
-        if (error is not null && !uncertain) { records?.Remove(role, session, activation); return; }
+        // #8628 D14: quiesced for a handoff, the binding is pending at the relay and its holder's end is still the stop proof, so the
+        // record and the exit watch stay. Gone, or held by another, the relay confirms it obsolete even after a lost reply.
+        // Otherwise refused for good: this binding is not held (or no longer), so nothing is restored or ended for it.
+        if (error != "quiesced" && (error is "gone" or "held" || error is not null && !uncertain)) { records?.Remove(role, session, activation); return; }
         if (error is null && Persisting) { Record(epoch); }
         await EndWhenExitedAsync(role, session, activation, who, bound, at);
     }
