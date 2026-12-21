@@ -758,9 +758,11 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal(["Default account (Token: work)", "Own sign-in", "Token: work"], launch.Accounts.Select(c => c.Label));
         Assert.Equal("", launch.Account!.Value);
         Assert.Null(launch.Settings().Account);
+        Assert.Equal("", launch.MoreSummary);
 
         ui.Post(() => launch.Account = Pick(launch.Accounts, "login"));
         Assert.Equal("login", launch.Settings().Account);
+        Assert.Equal("Account Own sign-in", launch.MoreSummary);
         ui.Post(() => launch.Agent = Pick(launch.Agents, "claude"));
         Assert.False(launch.ShowAccount);
         Assert.Null(launch.Settings().Account);
