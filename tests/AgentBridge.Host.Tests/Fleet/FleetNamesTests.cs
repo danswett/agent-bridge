@@ -83,6 +83,28 @@ public sealed partial class FleetNamesTests : IAsyncLifetime
         }
     }
 
+    // #8439 part 4: the host's keeper overlay is on the session as shown, and a change to it is shown again without a transcript change.
+    [Fact]
+    public async Task A_headless_sessions_keeper_is_on_its_row_and_shown_again_when_it_changes()
+    {
+        SessionKeeper? keeper = new("1.0.0", true);
+        source.Keeper = id => id == Id ? keeper : null;
+        await source.RefreshAsync();
+        Assert.Equal(new SessionKeeper("1.0.0", true), source.Get(Id)!.Keeper);
+        // Host-only, so no client is sent it: a pass that finds only the keeper moved keeps it on both forms and tells the Home Assistant
+        // connector through UnbudgetedChanged. A re-show (DisplayTitleChangedAsync) is a revision like any other.
+        var told = new List<string>();
+        source.UnbudgetedChanged += (_, id) => { lock (told) { told.Add(id); } };
+        keeper = new("1.0.1", false);
+        await source.RefreshAsync();
+        lock (told) { Assert.Contains(Id, told); }
+        Assert.Equal(new SessionKeeper("1.0.1", false), source.Get(Id)!.Keeper);
+        Assert.Equal(new SessionKeeper("1.0.1", false), source.Snapshot().Single(s => s.Id == Id).Keeper);
+        keeper = null;
+        await source.DisplayTitleChangedAsync(Id);
+        Assert.Null(source.Get(Id)!.Keeper);
+    }
+
     [Fact]
     public async Task A_session_its_Copilot_named_keeps_that_name_as_its_title()
     {

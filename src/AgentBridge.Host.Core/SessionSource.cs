@@ -82,6 +82,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // The host's fleet name for a session: its title while the agent itself names it nothing (a headless
     // session's ACP Copilot takes no --name), so it reads as its fleet name and not its first prompt.
     public Func<string, string?>? FleetTitle { get; set; }
+    // #8439 part 4: a headless session's keeper (its release, and whether it waits for idle to be refreshed); the host shows a change
+    // again through DisplayTitleChangedAsync.
+    public Func<string, SessionKeeper?>? Keeper { get; set; }
     // The most a Codex nothing accounts for keeps a registration naming no process held, from when
     // it was written: a backstop where what launched what cannot be read (macOS), so nothing
     // that only looks like a session holds discovery for good.
@@ -137,6 +140,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public QueueDeferral? CommittedDeferral;
         public (string? Text, DateTimeOffset At)? CommittedTitle;
         public string? CommittedFleetTitle;
+        public SessionKeeper? CommittedKeeper;
         public (DateTimeOffset? Touched, DateTimeOffset? Ending, DriverKind? Driver, string? Principal, bool AgentsPrompt, string? AgentLabel, SessionRestored? Restored, DateTimeOffset? Boundary, bool Prompted, SessionStatus Turn, bool PhoneSignIn, bool Attempted) CommittedWith;
         // The turns whose prompt the host showed as an agent's (#489), newest last, as many as
         // history serves: the transcript does not mark them, and history shows them as live did.
@@ -1507,6 +1511,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var deferral = QueueDeferral?.Invoke(full.Id);
         var title = DisplayTitle?.Invoke(full.Id);
         var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
+        var keeper = Keeper?.Invoke(full.Id);
         var inputs = (entry.Touched, endingSince, driver.Kind, driver.Principal, agentsPrompt, agentLabel, restored, boundary, prompted, turn, phoneSignIn, attempted);
         // The tracker hands back the very session it built last when nothing it reads changed.
         // Fitting and serialising it again (about 37 MB/min, #608) found the same JSON every time.
@@ -1514,7 +1519,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // Pending), and the clearing of one gone stale, is decided below and nowhere else, often
         // with the same session and the same time (#634 review, H2). It is held only while a
         // sign-in is under way.
-        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle)
+        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle && keeper == entry.CommittedKeeper)
         {
             lock (_gate)
             {
@@ -1525,6 +1530,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         shown = shown with { StartedAt = null };
         if (fleetTitle is not null) { shown = shown with { Title = fleetTitle }; }
         entry.CommittedFleetTitle = fleetTitle;
+        if (keeper is { } k) { shown = shown with { Keeper = k }; }
+        entry.CommittedKeeper = keeper;
         if (title is { } display) { shown = shown with { DisplayTitle = display.Text, UpdatedAt = display.At > shown.UpdatedAt ? display.At : shown.UpdatedAt }; }
         entry.CommittedTitle = title;
         lock (_gate)
@@ -1607,13 +1614,15 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 // A host-only member (never sent) can change with nothing a client sees: the model answering in a tool-only
                 // message moves AnsweredAt, the durable-error recovery observation (#6398). Kept current, with no revision.
                 // So can the title a person gave it (NamedTitle, which the fleet roster publishes) when the shown title does not move.
-                if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle)
+                // And a headless session's keeper (#8439), which the Home Assistant status row shows: said to its readers below.
+                var keeperMoved = entry.ListForm?.Keeper != shown.Keeper;
+                if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle || keeperMoved)
                 {
                     entry.GetForm = getForm;
                     entry.ListForm = listForm;
                     entry.Unbudgeted = shown;
                 }
-                if (unbudgetedJson == entry.UnbudgetedJson) { return; }
+                if (unbudgetedJson == entry.UnbudgetedJson && !keeperMoved) { return; }
                 // Only what Fit trimmed changed: no client is sent anything new, so no revision and
                 // no upsert (each up to 40 KiB, a byte-identical repeat; found in review). Kept for
                 // GetUnbudgeted, and said to its readers below.
