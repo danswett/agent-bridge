@@ -61,6 +61,7 @@ import { HISTORY, closedQuestionIds } from '../history.js';
 import { MoveStrip } from './move-view.js';
 import { moveView, moves } from '../move.js';
 import { ScrollFollow } from './scroll-follow.js';
+import { jumpText } from './jump-latest.js';
 import { Coalesced, idleFill, replyTurn } from './draw-pace.js';
 
 const AGENT_NAME = { copilot: 'Copilot', claude: 'Claude', codex: 'Codex', unknown: 'Agent' };
@@ -470,6 +471,7 @@ export class SessionCard {
   #s = null;
   #last = {};
   #columnSize = null;
+  #jumpFrame = 0;
   // Arrival identity survives machine-metadata redraws.
   #arrival = null;
   #history = { loaded: false, loading: false };
@@ -751,8 +753,11 @@ export class SessionCard {
     if (typeof IntersectionObserver === 'function') {
       new IntersectionObserver((entries) => { this.#questionSeen = entries.at(-1).isIntersecting; this.#syncWaiting(); }, { root: e.scroll }).observe(e.question);
     }
+    e.jump = h('button', { type: 'button', class: 'jump-latest', hidden: true, onclick: () => this.#jump() }, jumpText({}));
+    e.jumpRow = h('div', { class: 'jump-row' }, e.waiting, e.jump);
+    e.scroll.addEventListener('scroll', () => this.#placeJump(), { passive: true });
     e.conversation = h('div', { class: 'conversation', id: this.ids.conversation, role: 'tabpanel', 'aria-labelledby': this.ids.tabC },
-      e.scroll, e.waiting, e.reply, e.replyBar);
+      e.scroll, e.jumpRow, e.reply, e.replyBar);
 
     // The inspector: Details, then Tools.
     e.facts = h('dl', { class: 'facts' });
@@ -826,9 +831,11 @@ export class SessionCard {
             e.reply.style.removeProperty(property);
           }
         }
+        this.#placeJump();
       });
       this.#columnSize.observe(e.scroll);
       this.#columnSize.observe(e.inspector);
+      this.#columnSize.observe(e.reply);
     }
     this.#follow = new ScrollFollow(e.scroll, {
       input: this.view,
@@ -839,8 +846,9 @@ export class SessionCard {
       canFollow: (revealed) => !this.#s?.question || (!revealed && (!this.#placed || (!this.#touches && !this.#pressing && !this.#hovering))),
       canDefer: () => !!this.historyStore && (!e.user.hidden || !e.prompt.hidden || !e.agentBlock.hidden),
       onFollow: () => this.update(this.#s),
+      onPosition: (state) => this.#syncLatest(state),
     });
-    const foot = new CollapsingFoot({ view: this.view, slot: e.reply, bar: e.replyBar, copy: e.replyCopy, scroller: e.scroll });
+    const foot = new CollapsingFoot({ view: this.view, slot: e.reply, bar: e.replyBar, copy: e.replyCopy, scroller: e.scroll, onCoverage: (height) => { const covered = `${height}px`; if (e.jumpRow.style.getPropertyValue('--jump-covered') !== covered) { e.jumpRow.style.setProperty('--jump-covered', covered); this.#placeJump(); } } });
     this.collapse = new CollapsingHeader({ view: this.view, head: e.head, top: e.top, bar: e.bar, scroller: e.scroll, foot });
     this.foot = foot;
     this.#phone?.addEventListener('change', this.#onPhone);
@@ -862,6 +870,7 @@ export class SessionCard {
   }
 
   #movedUnder() {
+    this.#placeJump();
     if (this.#guarded?.isConnected && this.#selected && this.viewing() && this.els.scroll.getClientRects().length) { this.#guard(); }
   }
 
@@ -990,7 +999,7 @@ export class SessionCard {
     }
 
     this.#renderQuestion(s);
-    this.#syncWaiting();
+    this.#syncLatest();
     this.#renderReply(s);
     this.#renderStop(s);
     // The main agent's own words only (ui.md §1 principle 3); a delegate's are on its own row.
@@ -1592,6 +1601,7 @@ export class SessionCard {
     this.detail.dispose();
     this.#moves?.stop();
     this.collapse?.destroy();
+    cancelAnimationFrame(this.#jumpFrame);
     this.#phone?.removeEventListener('change', this.#onPhone);
     clearTimeout(this.#history.timer);
     this.#unwatch?.();
@@ -1857,7 +1867,7 @@ export class SessionCard {
         this.#reply = null;
       }
       if (hostId) {
-        this.#reply = new ReplyBox({ machineName: this.machineName, replying: { service: ctx.replies, hostId, sessionId: s.id }, attach: ctx.capabilities.includes('sessions.attach'), largeMax: ctx.largeAttachments?.() ?? 0, onGoToQuestion: () => this.#goToQuestion(), onChange: () => this.foot?.changed() });
+        this.#reply = new ReplyBox({ machineName: this.machineName, replying: { service: ctx.replies, hostId, sessionId: s.id }, attach: ctx.capabilities.includes('sessions.attach'), largeMax: ctx.largeAttachments?.() ?? 0, onGoToQuestion: () => this.#goToQuestion(), onChange: () => this.foot?.changed(), onSend: () => this.#jump('auto') });
         if (this.#replyDraft.hostId === hostId) { this.#reply.els.input.value = this.#replyDraft.text; }
       }
       this.#replyHost = hostId;
@@ -2036,8 +2046,51 @@ export class SessionCard {
 
   #questionSeen = true;
 
+  #position = { away: false, count: 0 };
+
+  #syncLatest(state = this.#position) {
+    const e = this.els;
+    this.#position = state;
+    const question = !!this.#s?.question;
+    const text = jumpText({ count: state.count, question });
+    if (e.jump.textContent !== text) { e.jump.textContent = text; }
+    e.jump.toggleAttribute('data-question', question);
+    if (e.jump.hidden === state.away) {
+      if (state.away) { e.jump.hidden = false; enter(e.jump, 'listItem'); } else {
+        if (e.jump === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+        leave(e.jump, 'listItem'); e.jump.hidden = true;
+      }
+    }
+    this.#placeJump();
+    this.#syncWaiting();
+  }
+
+  #placeJump() {
+    cancelAnimationFrame(this.#jumpFrame);
+    const e = this.els, jump = e.jump;
+    if (jump.hidden) { return; }
+    const rect = jump.getBoundingClientRect(), base = rect.bottom + (parseFloat(jump.style.marginBottom) || 0);
+    let bottom = base;
+    const controls = [...e.question.querySelectorAll(`${QUESTION_CONTROLS}, textarea`)].map((el) => el.getBoundingClientRect())
+      .filter((r) => r.width && r.height && r.left < rect.right && r.right > rect.left).sort((a, b) => b.top - a.top);
+    for (const r of controls) { if (r.top < bottom && r.bottom > bottom - rect.height) { bottom = r.top - 8; } }
+    jump.style.marginBottom = `${base - bottom}px`;
+    // A tall question can fill every safe position; its answers take precedence.
+    const hidden = bottom - rect.height < e.scroll.getBoundingClientRect().top + (this.collapse?.covered() ?? 0);
+    if (hidden && jump === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    jump.style.visibility = hidden ? 'hidden' : '';
+    // Footer motion changes position, not size: keep checking until it settles.
+    if (this.view.classList.contains('fanimating')) { this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); }
+  }
+
   #syncWaiting() {
-    this.els.waiting.hidden = !this.#s?.question || this.#questionSeen;
+    const e = this.els, hidden = !this.#s?.question || this.#questionSeen || !e.jump.hidden;
+    if (hidden && e.waiting === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    e.waiting.hidden = hidden;
+  }
+
+  #jump(behavior = scrollBehavior()) {
+    this.#follow.jump(behavior, () => this.#guard());
   }
 
   #showWaiting() {
