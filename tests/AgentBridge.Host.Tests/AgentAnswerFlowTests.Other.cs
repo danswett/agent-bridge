@@ -129,6 +129,47 @@ public sealed partial class AgentAnswerFlowTests
         Assert.Single(injector.Plans);
     }
 
+    // #9125 review, P1 (second read): the check before a step is not enough, since the call can be interrupted while the
+    // step's own keys go. Every send of every step is fenced, so a key after the interruption is never typed.
+    [Fact]
+    public async Task A_form_stops_between_the_keys_of_a_step_once_its_call_is_interrupted()
+    {
+        injector.Screen = DatabaseStep();
+        injector.Fenced = true;
+        injector.OnSend = (_, i) =>
+        {
+            if (injector.Plans.Count == 2 && i == 0) { Fixture.Append(claude, Claude.User("[Request interrupted by user]", second++)); }
+        };
+        injector.OnInject = _ => injector.Screen = injector.Plans.Count == 1 ? FeaturesStep() : ReviewStep("Auth, Audit");
+
+        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written));
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains("finish it at the machine", result.Reason);
+        Assert.Equal(2, injector.Plans.Count);
+        // The first step's three sends and the second step's first: nothing after the interruption.
+        Assert.Equal(4, injector.Sent);
+    }
+
+    // #9125 review, P2 (second read): a check that throws once keys have gone ends the typing as unfinished, so the answer
+    // is settled as unconfirmed with what was typed kept, never refused as though nothing had been.
+    [Fact]
+    public async Task A_form_whose_check_throws_after_a_step_is_typed_is_unconfirmed_not_refused()
+    {
+        injector.Screen = DatabaseStep();
+        injector.OnInject = _ =>
+        {
+            injector.Screen = FeaturesStep();
+            probe.Throws = new IOException("the probe's pipe broke");
+        };
+
+        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written));
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains("finish it at the machine", result.Reason);
+        Assert.Single(injector.Plans);
+    }
+
     [Fact]
     public async Task A_form_with_words_is_refused_with_nothing_typed_when_its_first_question_is_not_on_the_screen()
     {

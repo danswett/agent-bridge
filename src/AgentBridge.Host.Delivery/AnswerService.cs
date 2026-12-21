@@ -1944,15 +1944,32 @@ public sealed class AnswerService : ISessionAnswerer
             if (keys is null) { return step == 0 ? new(InjectionStatus.NothingTyped, problem!) : Unfinished(problem!); }
             // The admission checks held for the first step only: a later step, the review's Enter included, is typed only while
             // the same call is still asked and unanswered, by the same process, with agent-ha-bridge not running (#9125 review, P1).
-            if (step > 0 && StillAsked(sessionId, pid, call) is { } gone) { return Unfinished(gone); }
+            if (step > 0 && Fence() is { } gone) { return Unfinished(gone); }
+            // And so is every send of every step, as the worker types it: the call can end while a step's own keys go.
+            var proceed = keys.Proceed;
+            var final = keys.Final;
+            keys = keys with { Proceed = () => proceed?.Invoke() ?? Fence(), Final = () => final?.Invoke() ?? Fence() };
             log($"form step {step + 1} of {form.Fields.Count + 1}: {keys.Describe()}");
             // Only the review's Enter, the form's own submit, is every key gone (#9125 review): an earlier step is not typed yet.
             typed = AfterPart(await TypeAsync(pid, keys, timeline, final: step == form.Fields.Count), step > 0);
+            if (typed.Status == InjectionStatus.Interrupted) { return Unfinished(typed.Detail); }
             if (typed.Status != InjectionStatus.Typed) { return typed; }
         }
         return typed;
 
         static InjectionResult Unfinished(string why) => new(InjectionStatus.Interrupted, $"{why}; the rest of the answer was not typed; finish it at the machine");
+
+        // A check that cannot be made stops the typing like one that fails: once keys have gone, a throw must not skip the
+        // settling of what was typed and leave it audited as refused (#9125 review, P2).
+        string? Fence()
+        {
+            try { return StillAsked(sessionId, pid, call); }
+            catch (Exception e)
+            {
+                log($"could not check the question of {Short(sessionId)} while its form was typed: {e.GetType().Name}: {e.Message}");
+                return "the question could not be checked while the form was being typed";
+            }
+        }
     }
 
     string? StillAsked(string sessionId, int pid, (string Transcript, string ToolUseId, long From) call)
