@@ -108,8 +108,9 @@ public static class Reconcile
         foreach (var profile in seen.Profiles)
         {
             var host = Host(seen, profile);
-            if (host is not null && SameFolder(host.Folder, current.Folder)) { continue; }
+            // Halted is said even when every host already runs from it (#8835).
             if (stop is not null) { left ??= Stopped(stop, current); continue; }
+            if (host is not null && SameFolder(host.Folder, current.Folder)) { continue; }
             // A held current with nothing to go back to is still the only version there is: a missing host is
             // started from it, and a host running from somewhere else is left serving until the hold ends. That one
             // is only said once every other profile has been looked at: it must not hide a host that is down.
@@ -130,8 +131,11 @@ public static class Reconcile
         }
         if (wanted is null && halt is not null)
         {
+            // Looked at again when the first halt ends, not the newest one's: an older release halted for less time
+            // is planned once its halt is over (#8835).
+            var first = newer.Select(v => Halted(seen, v)?.Until).Min();
             return new Step.Nothing($"{halt.Version} is halted ({halt.Why}), so it stays on {current.Version}"
-                + (halt.Until is { } until ? $"; the halt ends at {until:u}" : "; until the halt is lifted"), halt.Until);
+                + (halt.Until is { } until ? $"; the halt ends at {until:u}" : "; until the halt is lifted"), first);
         }
         if (wanted is not null)
         {

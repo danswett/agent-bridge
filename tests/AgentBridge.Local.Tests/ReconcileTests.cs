@@ -236,4 +236,25 @@ public sealed class ReconcileTests
         Assert.DoesNotContain("which works", only.Why);
         Assert.NotNull(only.LookAgainAt);
     }
+
+    // #8835: with every newer release halted, the look comes back at the first halt to end, not the newest one's: an
+    // older release whose halt ends sooner is not left unplanned behind one halted for good. The newest is still said.
+    [Fact]
+    public void With_every_newer_release_halted_the_next_look_is_at_the_first_halt_to_end()
+    {
+        var both = See(State(N, Old, X), offered: Y, hosts: [HostOnN]) with { Folders = [.. See(State(N, Old, X), offered: Y).Folders, new(Y, true)],
+            Halted = [new("0.1.6", "pulled", null), new("0.1.5", "held back", Now.AddHours(2))] };
+        var nothing = Assert.IsType<Step.Nothing>(Reconcile.Next(both));
+        Assert.Contains("0.1.6 is halted (pulled)", nothing.Why);
+        Assert.Equal(Now.AddHours(2), nothing.LookAgainAt);
+    }
+
+    // #8835: a halted current is said to be halted even when every host already runs from it and nothing is to move.
+    [Fact]
+    public void A_halted_current_every_host_runs_from_is_said_to_be_halted_not_up_to_date()
+    {
+        var nothing = Assert.IsType<Step.Nothing>(Reconcile.Next(See(State(N), hosts: [HostOnN]) with { Halted = [new("0.1.4", "pulled", null)] }));
+        Assert.Contains("0.1.4 is halted (pulled)", nothing.Why);
+        Assert.DoesNotContain("up to date", nothing.Why);
+    }
 }
