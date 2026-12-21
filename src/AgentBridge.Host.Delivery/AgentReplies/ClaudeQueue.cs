@@ -7,8 +7,9 @@ namespace AgentBridge.Host.Delivery.AgentReplies;
 
 // Where Claude's transcript stands, and whether Claude has taken a relay prompt (docs/message-delivery.md "Busy sends to Claude", #3856).
 // A prompt Claude takes from its queue is recorded as a "user" entry with promptSource "queued" and the same words (2.1.312, seen live; see
-// ClaudePrompts); one typed while it was idle is a plain "user" entry. A relay prompt is found by the request id its framed sender line carries
-// (" request <id> "), so no message text is kept anywhere. Tool results, sidechains, meta entries and the queue's own enqueue row are not it.
+// ClaudePrompts); one typed while it was idle is a plain "user" entry; one taken while it works (2.1.317) is a queued_command attachment of the
+// person's prompt and no user entry (#6061). A relay prompt is found by the request id its framed sender line carries
+// (" request <id> "), so no message text is kept anywhere. Tool results, sidechains, meta entries, a notice's attachment and the queue's own enqueue row are not it.
 public static class ClaudeQueue
 {
     // The transcript's length: where to start looking for what a send is followed by. 0 when it cannot be read.
@@ -24,7 +25,7 @@ public static class ClaudeQueue
 
         void Line(ReadOnlySpan<byte> bytes, long start)
         {
-            if (found || bytes.IndexOf("\"type\":\"user\""u8) < 0 || bytes.IndexOf(needle) < 0) { return; }
+            if (found || bytes.IndexOf(needle) < 0 || bytes.IndexOf("\"type\":\"user\""u8) < 0 && bytes.IndexOf("\"queued_command\""u8) < 0) { return; }
             JsonDocument doc;
             try { doc = JsonDocument.Parse(bytes.ToArray()); }
             catch (JsonException) { return; }
@@ -32,7 +33,7 @@ public static class ClaudeQueue
             {
                 var e = doc.RootElement;
                 if (e.ValueKind != JsonValueKind.Object || Flag(e, "isSidechain") || Flag(e, "isMeta")) { return; }
-                if (ClaudePrompts.Str(e, "type") == "user" && ClaudePrompts.Text(e) is { } text && RelayPrompt(text) is { } prompt && prompt.Request == requestId) { found = true; }   // root type, as in Unconsumed: an assistant quote is not taken
+                if (TakenText(e) is { } text && RelayPrompt(text) is { } prompt && prompt.Request == requestId) { found = true; }   // root type, as in Unconsumed: an assistant quote is not taken
             }
         }
     }
@@ -63,7 +64,7 @@ public static class ClaudeQueue
         {
             var queue = bytes.IndexOf("\"type\":\"queue-operation\""u8) >= 0;
             // Every queue row is parsed: one cut before its request is still unknown, so held.
-            if (!queue && (bytes.IndexOf("\"type\":\"user\""u8) < 0 || bytes.IndexOf(" request "u8) < 0)) { return; }
+            if (!queue && (bytes.IndexOf("\"type\":\"user\""u8) < 0 && bytes.IndexOf("\"queued_command\""u8) < 0 || bytes.IndexOf(" request "u8) < 0)) { return; }
             JsonDocument doc;
             try { doc = JsonDocument.Parse(bytes.ToArray()); }
             catch (JsonException) { if (queue) { enqueued.Add(""); } return; }   // an unreadable queue row's request is unknown: held, never proven free ("" no prompt key removes)
@@ -78,12 +79,25 @@ public static class ClaudeQueue
                     if (ClaudePrompts.Str(e, "operation") == "enqueue" && ClaudePrompts.Str(e, "content") is { } content
                         && RelayPrompt(content) is { } prompt && (Jsonl.Timestamp(e) is not { } at || at >= since)) { enqueued.Add(prompt.Key); }
                 }
-                else if (type == "user" && ClaudePrompts.Text(e) is { } text && RelayPrompt(text) is { } prompt) { enqueued.Remove(prompt.Key); }
+                else if (TakenText(e) is { } text && RelayPrompt(text) is { } prompt) { enqueued.Remove(prompt.Key); }
             }
         }
     }
 
-    // Bound transcript-derived admission; omitted history leaves the slot held/unknown, never proven free.
+    // The words of a prompt Claude took: a "user" entry's, or, for one taken while it works (2.1.317, #6061), a queued_command
+    // attachment's of the person's prompt (as ClaudeParser.QueuedPrompt reads it). A notice's attachment is not one.
+    static string? TakenText(JsonElement e)
+    {
+        var type = ClaudePrompts.Str(e, "type");
+        if (type == "user") { return ClaudePrompts.Text(e); }
+        if (type != "attachment" || !e.TryGetProperty("attachment", out var a) || a.ValueKind != JsonValueKind.Object
+            || ClaudePrompts.Str(a, "type") != "queued_command" || ClaudePrompts.Str(a, "commandMode") != "prompt"
+            || !a.TryGetProperty("origin", out var origin) || origin.ValueKind != JsonValueKind.Object || ClaudePrompts.Str(origin, "kind") != "human") { return null; }
+        return ClaudePrompts.Str(a, "prompt");
+    }
+
+    // Bound transcript-derived admission; omitted history leaves the slot held/unknown, never proven free. A longer transcript
+    // refusing queueHeld is intended (#6061 item 3; docs/message-delivery.md "Incomplete history on admission").
     const long TailBytes = 4L << 20;
     // The key keeps the sender and request, but not optional presentation markers or message text.
     static readonly Regex Relay = new(@"^(\[[^\]]*? · request )([0-9a-fA-F-]{36})(?: · STALE: sent [0-9]{2}:[0-9]{2} PT, a newer message from this sender was delivered first)?(?: · send time not given)? · not typed by your user\]", RegexOptions.CultureInvariant);
