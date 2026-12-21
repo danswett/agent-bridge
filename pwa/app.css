@@ -1731,7 +1731,25 @@ summary {
 .launch-count.warn { color: var(--ab-danger-text); }
 /* The short form's More options (ui.md 6.15 rule 1): its fields keep the form's two columns. */
 .launch-more { grid-column: 1 / -1; margin: 0; }
-.launch-more > summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; color: var(--ab-text); }
+/* It looks like what it is (rule 9): a bordered row, as WinUI's Expander draws it on Windows, with a chevron at its trailing
+   edge that turns when open, and a hover and a focus state. A flex summary loses the browser's own marker, so it draws one. */
+.launch-more > summary {
+  position: relative; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; color: var(--ab-text);
+  padding: 10px 40px 10px 12px; background-color: var(--ab-card); border: 1px solid var(--ab-stroke2);
+  border-radius: var(--ab-radius-control); list-style: none;
+}
+.launch-more > summary::-webkit-details-marker { display: none; }
+.launch-more > summary::after {
+  content: ""; position: absolute; inset-inline-end: 16px; top: 50%; width: 8px; height: 8px; margin-top: -6px;
+  border-right: 2px solid currentColor; border-bottom: 2px solid currentColor; transform: rotate(45deg);
+}
+.launch-more[open] > summary::after { margin-top: -2px; transform: rotate(-135deg); }
+.launch-more > summary:hover { background-image: linear-gradient(var(--ab-selected), var(--ab-selected)); }
+.launch-more > summary:focus-visible { outline: 2px solid var(--ab-bridge); outline-offset: 2px; }
+.launch-more[open] > summary { margin-bottom: 10px; }
+@media (prefers-reduced-motion: no-preference) {
+  .launch-more > summary::after { transition: transform var(--ab-motion-feedback-disclosure-duration) var(--ab-motion-ease-feedback-disclosure); }
+}
 .launch-more-summary { margin: 0; font-weight: 400; color: var(--ab-text2); overflow-wrap: anywhere; }
 .launch-more-summary[hidden] { display: none; }
 .launch-more-body { display: grid; gap: 10px; grid-template-columns: 1fr 1fr; }
