@@ -720,18 +720,29 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.False(entered.Task.IsCompleted);
         Assert.IsType<TimeoutException>(error.InnerException);
     }
-    [Fact]
-    public async Task A_stop_that_finishes_before_its_wait_is_entered_fails_with_its_receipt_not_a_timeout()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stop_that_finishes_while_its_wait_is_pending_fails_with_its_outcome_not_a_timeout(bool faults)
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var run = Task.FromResult(new FleetStopReceipt(Guid.NewGuid(), Guid.NewGuid(), 1, "refused", "fixture", null, null, null));
+        var stop = new TaskCompletionSource<FleetStopReceipt>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var changed = false;
 
-        var error = await Assert.ThrowsAsync<Xunit.Sdk.XunitException>(() =>
-            ChangeAndRelease(entered.Task, release, () => { }, TimeSpan.FromMilliseconds(50), run));
+        var waiting = ChangeAndRelease(entered.Task, release, () => changed = true, TimeSpan.FromSeconds(30), stop.Task);
+        await Task.Yield();
+        Assert.False(waiting.IsCompleted);
+        Assert.False(release.Task.IsCompleted);
+        var cause = new InvalidOperationException("stop failed");
+        if (faults) { stop.SetException(cause); }
+        else { stop.SetResult(new FleetStopReceipt(Guid.NewGuid(), Guid.NewGuid(), 1, "refused", "fixture", null, null, null)); }
 
-        Assert.Contains("refused/fixture", error.Message);
+        if (faults) { Assert.Same(cause, await Assert.ThrowsAsync<InvalidOperationException>(() => waiting)); }
+        else { Assert.Contains("refused/fixture", (await Assert.ThrowsAsync<Xunit.Sdk.XunitException>(() => waiting)).Message); }
         Assert.True(release.Task.IsCompletedSuccessfully);
+        Assert.False(changed);
+        Assert.False(entered.Task.IsCompleted);
     }
     [Theory]
     [InlineData("working")]
@@ -764,13 +775,18 @@ public sealed partial class FleetStopTests : IDisposable
         async Task Wait() { entered.SetResult(); await release.Task; }
         if (injectorSlot) { injector.BeforeSlot = Wait; }
         else { source.BeforeEnding = Wait; }
-        var run = End();
+        // A clock that never advances, so the 10 ms typing budget cannot expire on a loaded runner before the hook (#8921).
+        var clock = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(DateTimeOffset.UtcNow);
+        var frozen = new StopService(deliveryGate, source, f.Processes, probe, injector, control,
+            new() { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = TimeSpan.FromMilliseconds(10), Time = clock });
+        var run = End(new(Folder, key, () => "123", Device, credentials, new(source, new(Device, "fixture", "windows", "1"), stops: frozen), source, frozen,
+            pid => new(control.Exited ? GrantProcessStatus.Exited : GrantProcessStatus.Live, new(pid, started))));
         await ChangeAndRelease(entered.Task, release, () =>
         {
             switch (change)
             {
                 case "revoke": Assert.True(store.Revoke(grant.Id, 1).Usable); break;
-                case "prompt": stops.LaunchHeld = _ => "startup question"; break;
+                case "prompt": frozen.LaunchHeld = _ => "startup question"; break;
                 case "question": Fixture.Append(Path.Combine(f.CopilotHome, "session-state", id, "events.jsonl"), Copilot.ToolStart("q9", "ask_user", new { message = "Which?" }, 5)); break;
                 case "working": source.Sessions[0] = source.Sessions[0] with { Status = SessionStatus.Working }; break;
                 case "held": source.Held = new("unknown", [AgentKind.Copilot]); break;
