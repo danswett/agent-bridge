@@ -428,6 +428,7 @@ suites:
 
   # #8419: docs/design/update-holds.md is under no_test_paths, and the update-hold tags it checks live in any source file
   # it scans, so neither selects quality-tool. This focused suite runs only its check on those changes (#8720's review).
+  # Any docs Markdown, not just the list: some holds name a doc as their Site (H37, H74, H77; #9178).
   - id: update-holds
     validation_plan: native
     kind: unit
@@ -436,7 +437,7 @@ suites:
     platforms: [win-x64, linux-x64]
     runner: local
     project: tests/AgentBridge.Quality.Tests
-    triggers: [docs/design/update-holds.md, 'src/**/*.cs', 'src/**/*.xaml', 'build/**/*.ps1', 'build/**/*.psm1', 'tools/**/*.cs', 'tools/**/*.ps1', 'tools/**/*.psm1', tests/AgentBridge.Quality.Tests/UpdateHoldsListTests.cs]
+    triggers: ['docs/**/*.md', 'src/**/*.cs', 'src/**/*.xaml', 'build/**/*.ps1', 'build/**/*.psm1', 'tools/**/*.cs', 'tools/**/*.ps1', 'tools/**/*.psm1', tests/AgentBridge.Quality.Tests/UpdateHoldsListTests.cs]
     command: dotnet test tests/AgentBridge.Quality.Tests -c Release --filter "FullyQualifiedName~UpdateHoldsListTests"
     where: ci.yml product
     status: exists
