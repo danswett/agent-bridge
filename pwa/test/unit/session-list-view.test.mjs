@@ -9,6 +9,7 @@ import { SessionsStore } from '../../js/sessions-store.js';
 import { matchesSessionId } from '../../js/session-id-search.js';
 import { displayName } from '../../js/protocol.js';
 import { sessionStatus } from '../../js/status.js';
+import { doorbells } from '../../js/fleet-doorbell.js';
 
 const document = { activeElement: null, addEventListener() {} };
 
@@ -104,6 +105,15 @@ test('a Fleet Running row says its state and model · effort · context, and no 
   assert.deepEqual(rows.map((row) => byClass(row, 'tile-running-detail').map(text)), [['model-a \u00b7 high \u00b7 long'], ['model-b'], []]);
 });
 
+test('a Fleet Running row ends its line with why its mail rings no doorbell (#8608)', () => {
+  const rows = byClass(runningTile([
+    held('working', { model: 'model-a', doorbell: 'doorbell off: never read inbox' }),
+    held('idle', { doorbell: 'doorbell: none (Codex)' }),
+  ]), 'tile-running-row');
+  assert.deepEqual(rows.map((row) => byClass(row, 'tile-running-detail').map(text)),
+    [['model-a \u00b7 doorbell off: never read inbox'], ['doorbell: none (Codex)']]);
+});
+
 test('a Fleet Running list shows the first five, then Show all N, and all once asked', () => {
   const sessions = Array.from({ length: 7 }, (_, i) => held('idle', { id: `s${i}` }));
   const folded = runningTile(sessions);
@@ -143,6 +153,7 @@ test('Fleet keeps reported names during reconnect grace, then clears stale or un
   const draw = vm.runInNewContext(`${pageSource}\nSessionsPage.prototype.drawMachines`, {
     renderMachines: (_list, options) => { shown = options.sessions('held-host'); return 1; },
     renderMachineTabs() {},
+    doorbells,
   }, { filename: 'sessions-page.js' });
   const page = {
     hosts: { staleOf: () => stale, link: () => linked ? { store: { list: () => sessions } } : null, away: () => [] },
@@ -162,6 +173,27 @@ test('Fleet keeps reported names during reconnect grace, then clears stale or un
   linked = false;
   draw.call(page);
   assert.equal(shown.length, 0, 'unheld machines do not invent session names');
+});
+
+test('Fleet takes each running session\'s doorbell words from the registry (#8608)', () => {
+  const pageSource = readFileSync(new URL('../../js/ui/sessions-page.js', import.meta.url), 'utf8')
+    .replace(/^import .*;\r?$/gm, '').replace(/^export /gm, '');
+  let shown;
+  const draw = vm.runInNewContext(`${pageSource}\nSessionsPage.prototype.drawMachines`, {
+    renderMachines: (_list, options) => { shown = options.sessions('m1'); return 1; },
+    renderMachineTabs() {},
+    doorbells,
+  }, { filename: 'sessions-page.js' });
+  const quiet = { id: 'ffff0000-0000-0000-0000-000000000000', title: 'Quiet' };
+  const deaf = { id: '0123abcd-4567-89ef-0123-456789abcdef', title: 'Deaf' };
+  const record = { sessions: [{ node: 'agent_bridge_0123abcd456789ef', doorbell: 'doorbellOff:neverReadInbox' }] };
+  const page = {
+    hosts: { staleOf: () => null, link: () => ({ store: { list: () => [quiet, deaf] } }), away: () => [] },
+    connection: { presence: [], registry: { snapshot: () => [{ id: 'm1', live: true, record }] } }, $: () => ({}),
+  };
+  draw.call(page);
+  assert.deepEqual(JSON.parse(JSON.stringify(shown)), [quiet, { ...deaf, doorbell: 'doorbell off: never read inbox' }]);
+  assert.equal(shown[0], quiet, 'a session with no doorbell words is passed on as it is');
 });
 
 test('Fleet keeps its controls when activity reorders otherwise unchanged sessions', () => {
