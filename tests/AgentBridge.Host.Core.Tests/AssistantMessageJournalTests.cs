@@ -41,32 +41,6 @@ public class AssistantMessageJournalTests
         Assert.Equal(["assistant receipt journal: torn-tail-recovered"], logs);
     }
 
-    // #9100: a history reader's mark is the durable count and the newest reply with words, as history
-    // shows it; a restart keeps the count at once and the hash once the transcript is replayed.
-    [Fact]
-    public void The_reply_mark_counts_durable_replies_and_hashes_the_newest_with_words_across_a_restart()
-    {
-        using var f = new Fixture();
-        var file = Path.Combine(f.Root, "receipts.jsonl");
-        void Replay(AssistantMessageJournal j)
-        {
-            j.Record("session", 0, 10, " First \n", Fixture.T0, deferFlush: true);
-            j.Record("session", 1, 20, "Second", Fixture.T0.AddSeconds(1), deferFlush: true);
-            j.Record("session", 1, 30, "  ", Fixture.T0.AddSeconds(2), deferFlush: true);
-        }
-        using (var journal = new AssistantMessageJournal(file, _ => { }))
-        {
-            Replay(journal);
-            Assert.Null(journal.Latest("session"));
-            journal.Flush();
-            Assert.Equal(new ReplyMark(3, Hash("Second"), Fixture.T0.AddSeconds(1)), journal.Latest("session"));
-        }
-        using var restarted = new AssistantMessageJournal(file, _ => { });
-        Assert.Equal(new ReplyMark(3, null, null), restarted.Latest("session"));
-        Replay(restarted);
-        Assert.Equal(new ReplyMark(3, Hash("Second"), Fixture.T0.AddSeconds(1)), restarted.Latest("session"));
-    }
-
     [Fact]
     public void Identical_messages_are_distinct_and_an_incomplete_last_line_waits_for_its_newline()
     {

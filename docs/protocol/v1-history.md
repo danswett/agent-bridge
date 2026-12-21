@@ -513,18 +513,18 @@ from the bytes as written.
 ### Replies
 
 So a reader can tell that it holds the agent's newest reply (#9100), a host listing
-`sessions.history.replies` adds two fields to a page when the request has `"replies": true` and
-no `before`. It adds neither to any other page, so a client that does not ask never sees them.
+`sessions.history.replies` adds these fields to a page when the request has `"replies": true` and
+no `before`. It adds none to any other page, so a client that does not ask never sees them.
 
 | Field | Notes |
 |---|---|
-| `replyCount` | The main agent's messages the host has recorded for the session, a whole number that only goes up. It counts every `assistant.message`, including one that only calls tools |
-| `lastReplyTurn` | The `id` of the turn on this page with a `response` part matching the newest recorded message that has words. Absent when none does: that message is older than the page, or the page cut or rewrote it |
+| `replyCount` | The main agent's messages with words in the session, each one a `response` part. A message that only calls tools is not counted |
+| `lastReply` | The id of the newest such message's transcript record. Each of its `response` parts has an `id` starting with this value followed by `.`, whatever page the reader holds |
+| `lastReplyTurn` | The `id` of the turn on this page holding that message. Absent when none does, because the message is older than the page |
 
-The journal keeps a SHA-256 of each message's text, never the text. When a page that should hold
-the newest message (none of its turns is cut, unreadable or a turn-error notice, and its oldest
-turn is no newer than the message) does not, the host logs `history: reply-gap` with the count
-and a hash prefix only. Today only Copilot sessions are journalled; others report `replyCount: 0`.
+All three are absent until the host has read the session's whole transcript once since it
+started. A later read that cannot get through the whole transcript leaves the last whole read's
+values in place. The host keeps no reply text for this. Today only Copilot sessions report replies.
 
 ## Versioning
 
@@ -532,7 +532,7 @@ and a hash prefix only. Today only Copilot sessions are journalled; others repor
   records above. Hosts never remove or rename a field within v1.
 * An older client never sends the op, and ignores `activity.turn` and `responseTurn`.
 * An older host does not list the capability; a client sending the op anyway gets `unknown op`.
-* Later: `sessions.history.replies`, the request's `replies` and the page's `replyCount` and
+* Later: `sessions.history.replies`, the request's `replies` and the page's `replyCount`, `lastReply` and
   `lastReplyTurn` (#9100). An older host ignores `replies`; a client that does not send it gets
   pages as before.
 * New part kinds, delegate events or outcomes may be added; a client skips a part or event it

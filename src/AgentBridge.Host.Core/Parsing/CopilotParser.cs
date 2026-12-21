@@ -744,7 +744,7 @@ internal sealed class CopilotParser(SessionState state, TimeProvider time, bool 
         if (attention.Kind == AttentionKind.SignInNeeded || S.Attention is not { Kind: AttentionKind.SignInNeeded }) { S.Attention = attention; }
     }
 
-    internal const string TurnErrorNoticeText = "\u26A0\uFE0F Turn error:";
+    const string TurnErrorNoticeText = "\u26A0\uFE0F Turn error:";
 
     // A permission request is asked of the person like a question, so it is one, of kind
     // approval, carrying in full what it would allow (CopilotPermission). A host with

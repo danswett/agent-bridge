@@ -50,7 +50,7 @@ public sealed record HistoryRequest
     public required string Id { get; init; }
     public string? Before { get; init; }
     public int? Limit { get; init; }
-    // True asks for ReplyCount and LastReplyTurn; only to a host that offers RepliesCapability (#9100).
+    // True asks for ReplyCount, LastReply and LastReplyTurn; only to a host that offers RepliesCapability (#9100).
     public bool? Replies { get; init; }
 }
 
@@ -69,9 +69,11 @@ public sealed record HistoryResult
     public bool? Missing { get; init; }
     public bool? Stale { get; init; }
     public string? Unavailable { get; init; }
-    // Only for a request with replies and no before: the main agent's replies the host has recorded
-    // for the session, and the id of the turn here holding the newest with words, absent when none does.
+    // Only for a request with replies and no before, once the host has read the session's transcript whole:
+    // how many of the main agent's replies had words, each a response part; the id of the newest one's
+    // record, which its parts' ids start with followed by "."; and the turn here holding it, absent when none does.
     public long? ReplyCount { get; init; }
+    public string? LastReply { get; init; }
     public string? LastReplyTurn { get; init; }
 
     public static readonly HistoryResult Gone = new() { Missing = true };
