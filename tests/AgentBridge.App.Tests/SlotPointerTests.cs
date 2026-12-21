@@ -296,7 +296,7 @@ public sealed partial class SlotPreparationTests
         };
         var lines = new List<string>();
         SlotPrune.Run(Root, lines.Add);
-        Assert.True(lines.Count <= 2, string.Join("\n", lines));
+        Assert.True(lines.Count <= 3, string.Join("\n", lines));
         return Directory.GetDirectories(Path.Combine(Root, "slots")).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray()!;
     }
 
@@ -314,6 +314,30 @@ public sealed partial class SlotPreparationTests
         SlotPrune.Run(Root, lines.Add);
         Assert.Equal(kept, Directory.GetDirectories(Path.Combine(Root, "slots")).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToArray());
         Assert.Equal(OperatingSystem.IsWindows() ? 0 : 1, lines.Count);
+    }
+
+    // #8570 review (Copilot, Q12): a retired slot's cached package goes with it; a package any kept slot (pointer, ledger,
+    // an MCP registration) or a held one still needs stays, and so does anything not named as a cached slot package.
+    [Theory]
+    [InlineData(null), InlineData("mcp"), InlineData("leftover")]
+    public void Pruning_reclaims_the_cached_packages_of_slots_that_are_gone(string? state)
+    {
+        var packages = Directory.CreateDirectory(Path.Combine(Root, "packages")).FullName;
+        string Package(char hash) => Path.Combine(packages, $"slot-SHA256-{new string(hash, 64)}{SlotMigration.Kept}");
+        foreach (var hash in "abcdef") { File.WriteAllText(Package(hash), "package"); }
+        File.WriteAllText(Path.Combine(packages, "other" + SlotMigration.Kept), "");
+        File.WriteAllText(Path.Combine(packages, $"slot-SHA256-{new string('e', 64)}.nupkg"), "");
+        string[] left;
+        using (new FileStream(Package('f'), FileMode.Open, FileAccess.Read, FileShare.Read)) { left = Pruned(state); }
+        var retired = OperatingSystem.IsWindows() && state is null or "leftover";
+        Assert.Equal(!retired, left.Any(name => name.StartsWith("0.2.0-", StringComparison.Ordinal)));
+        Assert.Equal(!retired, File.Exists(Package('b')));
+        Assert.False(File.Exists(Package('e')));
+        Assert.True(new[] { 'a', 'c', 'd' }.All(hash => File.Exists(Package(hash))));
+        // Only Windows refuses to delete a file another handle holds.
+        Assert.Equal(OperatingSystem.IsWindows(), File.Exists(Package('f')));
+        Assert.True(File.Exists(Path.Combine(packages, "other" + SlotMigration.Kept)));
+        Assert.True(File.Exists(Path.Combine(packages, $"slot-SHA256-{new string('e', 64)}.nupkg")));
     }
 
     // #8406: nothing writes update-txn.json, so one left on disk must not hold pruning. Before, a readable one skipped
