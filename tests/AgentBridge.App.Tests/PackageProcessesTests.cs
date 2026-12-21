@@ -380,7 +380,9 @@ public sealed class PackageProcessesTests
         { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
         try
         {
-            var image = child.MainModule!.FileName;
+            // #9205: MainModule is null until ping's loader has run; its first line says it has.
+            child.StandardOutput.ReadLine();
+            var image = Path.Combine(Environment.SystemDirectory, "ping.exe");
             var started = new DateTimeOffset(child.StartTime.ToUniversalTime(), TimeSpan.Zero);
             QueryLimitedOnly(child.SafeHandle);
             using var seen = System.Diagnostics.Process.GetProcessById(child.Id);
