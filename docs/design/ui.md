@@ -3964,6 +3964,9 @@ only, the same fields and rules; the native form is that track's decision.
    - **More options** is a button with its expanded or collapsed state (`aria-expanded`;
      ExpandCollapse on Windows), and rule 1's summary line as its description; opening and closing
      it keeps focus on it. **Resume a session** moves focus to Resume.
+   - **More options** looks clickable on both clients: a bordered row with a chevron at its
+     trailing edge that turns when it opens, and a hover and a focus state (WinUI's Expander on
+     Windows; the PWA draws the same on its disclosure). Never bare text.
    - A disabled machine says its reason in its accessible name; Account entries say their credits;
      the chosen machine is named with one machine too.
    - Errors (fleet name, a fallback note) are tied to their control. A refusal or failure line is
