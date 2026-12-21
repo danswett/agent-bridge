@@ -879,8 +879,10 @@ export class DemoHost {
     const s = this.sessions.get(data?.id);
     const q = s?.question ? readQuestion(s.question) : null;
     if (!q || q.id !== data.question) { return { outcome: 'stale', reason: 'the session is no longer asking that question' }; }
-    const problem = checkAnswer(q, data) ?? this.#escapedRefusal(q, data) ?? input?.reason;
-    if (problem && problem === input?.reason) { return { outcome: 'refused', reason: problem, code: input.code }; }
+    // The Input as the question stands now, not only as it was hashed: one changed meanwhile is refused (P6a).
+    const unshown = input?.code ? input : this.#inputMoved(q, data, input?.hashed);
+    const problem = checkAnswer(q, data) ?? this.#escapedRefusal(q, data) ?? unshown?.reason;
+    if (problem && problem === unshown?.reason) { return { outcome: 'refused', reason: problem, code: unshown.code }; }
     // With the code a host sends for a reason that has one, as AnswerService does.
     if (problem) { const code = answerReasonCode(problem); return { outcome: 'refused', reason: problem, ...(code ? { code } : {}) }; }
     const { outcome } = scripted;
@@ -914,13 +916,24 @@ export class DemoHost {
   }
 
   // As the host's AnswerService.InputRefusal (P6a), to one offering sessions.approveInput: Approve of an approval with Input only
-  // with inputShown naming that exact Input; Deny, and an approval without Input, need none. Resolves to { reason, code } or null.
+  // with inputShown naming that exact Input; Deny, and an approval without Input, need none. Resolves to { reason, code }, to
+  // { hashed } naming the Input its digest matched, or null. #decide checks that Input against the question as it then stands.
   async #inputRefusal(data) {
     const q = this.sessions.get(data?.id)?.question;
     if (!this.capabilities.includes(INPUT_CAPABILITY) || q?.id !== data.question || q.kind !== 'approval' || typeof q.input !== 'string' || data.fields?.decision !== 'approve') { return null; }
-    if (typeof data.inputShown !== 'string') { return { reason: 'this approval carries the call it lets run, which this app does not show: deny it, update the app, or answer at the machine', code: 'inputNotShown' }; }
-    return data.inputShown === await inputDigest(q.input) ? null : { reason: 'the call this approval lets run reads differently now from what was shown; read it again', code: 'inputChanged' };
+    if (typeof data.inputShown !== 'string') { return DemoHost.#notShown; }
+    const hashed = q.input;
+    return data.inputShown === await inputDigest(hashed) ? { hashed } : DemoHost.#changed;
   }
+
+  // Approve of an approval whose Input is not the one hashed (or none was): refused, synchronously before any key.
+  #inputMoved(q, data, hashed) {
+    if (!this.capabilities.includes(INPUT_CAPABILITY) || q.kind !== 'approval' || typeof q.input !== 'string' || data.fields?.decision !== 'approve' || q.input === hashed) { return null; }
+    return typeof data.inputShown === 'string' ? DemoHost.#changed : DemoHost.#notShown;
+  }
+
+  static #notShown = { reason: 'this approval carries the call it lets run, which this app does not show: deny it, update the app, or answer at the machine', code: 'inputNotShown' };
+  static #changed = { reason: 'the call this approval lets run reads differently now from what was shown; read it again', code: 'inputChanged' };
 
   confirmLog = [];
 

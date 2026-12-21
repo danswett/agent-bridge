@@ -185,16 +185,23 @@ function readField(raw) {
   };
 }
 
+// Question.input's limit (Limits.QuestionInput): UTF-8 bytes. One over it is read as truncated.
+export const INPUT_LIMIT = 8 * 1024;
+
 export function readQuestion(raw) {
   const q = obj(raw);
   if (!q) { return null; }
+  // A non-string Input drops the question (v1-sessions Question.input, strict); one over the limit is
+  // dropped and the question read as truncated, which offers no Approve.
+  if (q.input !== undefined && q.input !== null && typeof q.input !== 'string') { return null; }
+  const over = typeof q.input === 'string' && new TextEncoder().encode(q.input).length > INPUT_LIMIT;
   return {
     id: str(q.id) ?? '',
     kind: readQuestionKind(q.kind),
     message: str(q.message) ?? '',
     fields: Array.isArray(q.fields) ? q.fields.map(readField).filter(Boolean) : [],
     askedAt: str(q.askedAt),
-    truncated: q.truncated === true,
+    truncated: q.truncated === true || over,
     answerAtMachine: q.answerAtMachine === true,
     answerAtMachineReason: str(q.answerAtMachineReason),
     // The sub-agent that asked, when it is not the session's own question.
@@ -203,7 +210,7 @@ export function readQuestion(raw) {
     // each cover exactly one escape in this message are not read as the host's (marksExact).
     escaped: exactMarks(readEscaped(q.escaped), str(q.message) ?? ''),
     // An approval's Input (P6a): what Approve lets run, exactly as sent; null when the host sent none.
-    input: str(q.input),
+    input: over ? null : str(q.input),
     // How many permission prompts wait, this one first, when more than one does (#690).
     waiting: Number.isInteger(q.waiting) && q.waiting > 1 ? q.waiting : null,
   };

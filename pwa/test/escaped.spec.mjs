@@ -157,6 +157,30 @@ test('a confirmation already past its lifetime when it would be signed is never 
   await expect.poll(async () => (await log(page)).length).toBe(1);
 });
 
+test('a confirmation whose Input digest comes after its lifetime is never sent, and the sheet asks for the press again', async ({ page }) => {
+  await openDemo(page);
+  // The panel's digest of its Input, worked out as it is drawn, waits until released.
+  await page.evaluate(() => {
+    const real = crypto.subtle.digest.bind(crypto.subtle);
+    crypto.subtle.digest = (...a) => { crypto.subtle.digest = real; return new Promise((r) => { window.__releaseDigest = () => r(real(...a)); }); };
+  });
+  const q = await ask(page, { ...ESCAPED, input: 'git push --force origin main' });
+  await expect.poll(() => page.evaluate(() => typeof window.__releaseDigest)).toBe('function');
+  await q.getByRole('button', { name: 'Approve once…' }).click();
+  const sheet = page.getByRole('dialog', { name: 'Approve a command with hidden characters?' });
+  const confirm = sheet.getByRole('button', { name: "Approve once: I've read the escaped command" });
+  await expect(confirm).toBeEnabled();
+  await confirm.click();
+  // Signed by now (the demo signs at once); only the digest still waits.
+  await page.waitForTimeout(500);
+  await later_(page, 5 * 60 * 1000 + 1000);
+  await page.evaluate(() => window.__releaseDigest());
+
+  await expect(sheet.locator('.sheet-error')).toHaveText('Not sent: this confirmation is more than 5 minutes old. Press again.');
+  await expect(sheet).toBeVisible();
+  expect(await log(page)).toEqual([]);
+});
+
 test('wide, the sheet is as tall as a short command, and its held confirm in forced colours is the system disabled cue', async ({ page, browserName }) => {
   // A short command left an empty panel at 1440, and the held confirm in high contrast was a darker
   // accent fill, too close to the enabled one (the creative director's review of #836).

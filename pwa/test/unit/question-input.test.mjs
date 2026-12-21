@@ -22,7 +22,19 @@ test('the Input digest is the protocol vectors\' SHA-256 of its UTF-8 exactly as
 test('a question\'s Input is read exactly as sent, and is null when the host sent none', () => {
   assert.equal(approval('rm -rf ./cafe\u0301\r\n').input, 'rm -rf ./cafe\u0301\r\n');
   assert.equal(approval(undefined).input, null);
-  assert.equal(approval(42).input, null);
+});
+
+test('a non-string Input drops the question, and one over 8 KiB of UTF-8 is read as truncated with no Input', () => {
+  assert.equal(approval(42), null);
+  assert.equal(approval({ cmd: 'x' }), null);
+  assert.equal(approval(null).input, null);
+  const at = approval('a'.repeat(8 * 1024));
+  assert.equal(at.input, 'a'.repeat(8 * 1024));
+  assert.equal(at.truncated, false);
+  // 4097 two-byte characters: 8194 bytes, though only 4097 UTF-16 units.
+  const over = approval('\u00e9'.repeat(4097));
+  assert.equal(over.input, null);
+  assert.equal(over.truncated, true);
 });
 
 test('Approve of an approval with Input names the Input drawn, to a host that asks for it', async () => {

@@ -96,6 +96,24 @@ test('an Input changed at the machine after Approve went is refused, and the row
   await expect(q.locator('.answer-status')).toContainText('reads differently now from what was shown');
 });
 
+test('an Input changed at the machine while the host hashed what Approve named is refused, and nothing is typed', async ({ page }) => {
+  await openDemo(page);
+  const q = await ask(page, approval(PUSH));
+  await open(page, COPILOT);
+  await expect(q.locator('.question-input')).toContainText(PUSH);
+  // The next digest (the host's, of the Input it holds) waits until released.
+  await page.evaluate(() => {
+    const real = crypto.subtle.digest.bind(crypto.subtle);
+    crypto.subtle.digest = (...a) => { crypto.subtle.digest = real; return new Promise((r) => { window.__releaseDigest = () => r(real(...a)); }); };
+  });
+  await q.getByRole('button', { name: 'Approve once' }).tap();
+  await expect.poll(() => page.evaluate(() => typeof window.__releaseDigest)).toBe('function');
+  await page.evaluate((id) => { const s = window.agentBridgeDemo.host.sessions.get(id); s.question = { ...s.question, input: 'git push --force origin release' }; }, COPILOT);
+  await page.evaluate(() => window.__releaseDigest());
+  await expect(q.locator('.answer-status')).toContainText('reads differently now from what was shown');
+  expect(await page.evaluate(() => window.agentBridgeDemo.host.typed)).toEqual([]);
+});
+
 test('an Input this device cannot digest is said on Approve, and nothing goes', async ({ page }) => {
   await openDemo(page);
   await page.evaluate(() => { crypto.subtle.digest = () => Promise.reject(new Error('no digest')); });

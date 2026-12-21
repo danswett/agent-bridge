@@ -618,7 +618,10 @@ export class QuestionPanel {
         // signs afresh once the machine is back (#836 review 5780082443).
         const approve = { fields: { [q.fields[0].name]: 'approve' }, confirm };
         const answer = needsInputShown(q, approve, this.capabilities) ? withInputShown(q, approve, this.capabilities, await this.#inputDigest) : approve;
+        // The digest is awaited too: a tab suspended while it was worked out is checked again as after signing.
         if (cancelled()) { return false; }
+        if (stale()) { throw expired(); }
+        if (this.#quiet) { throw new Error(`${UPDATING} Press again in a moment`); }
         const entry = service.submit({ hostId, sessionId, questionId: q.id, answer, request });
         if (!entry) { throw new Error(`Not sent: ${this.machineName ?? 'the machine'} isn't connected now. Press again once it's back`); }
         this.state[q.fields[0].name].selected = 'approve';
