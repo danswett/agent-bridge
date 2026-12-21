@@ -97,3 +97,49 @@ test('the transport maps relay outcomes to order-sync states', async () => {
   assert.equal((await down.get()).status, 'error');
   assert.equal((await down.put({ version: 0, body: new Uint8Array(1) })).status, 'error');
 });
+
+test('a seal whose put never committed leaves the committed object readable (#8193 review)', async () => {
+  const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
+  const deviceId = 'cd'.repeat(16);
+  const sealer = await orderSealer({ key, account: ACCOUNT, deviceId, floors: memory(), now: () => 100 });
+  const committed = await sealer.seal(record());
+  assert.equal(await sealer.open(committed), record());
+  await sealer.seal(record()); // its put fails: the relay still holds the committed object
+  assert.equal(await sealer.open(committed), record(), 'the reserved counter is not a floor for what is read back');
+  const retry = await sealer.seal(record());
+  assert.equal(await sealer.open(retry), record());
+  await assert.rejects(sealer.open(committed), { code: 'backward-counter' }, 'a read raises the floor');
+});
+
+// Every get waits until a second get arrives (or a short wait passes), so two unserialized
+// read-modify-writes both read the same state; puts land in the order given by delay.
+function racingStore(delay = () => 0) {
+  let v = null, waiting = [];
+  return {
+    get: () => new Promise((resolve) => {
+      const go = () => resolve(v && structuredClone(v));
+      waiting.push(go);
+      if (waiting.length === 2) { waiting.splice(0).forEach((f) => f()); } else { setTimeout(() => { if (waiting.includes(go)) { waiting.splice(waiting.indexOf(go), 1); go(); } }, 30); }
+    }),
+    put: async (x) => { await new Promise((r) => setTimeout(r, delay(x))); v = structuredClone(x); },
+    delete: async () => { v = null; },
+  };
+}
+
+test('two sealers sharing one floor store neither reuse a counter nor lower a floor (#8193 review)', async () => {
+  const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
+  const deviceId = 'cd'.repeat(16), writer = 'ef'.repeat(16);
+  const at = async (n) => (await orderSealer({ key, account: ACCOUNT, deviceId: writer, floors: memory(), now: () => n })).seal(record());
+  const [ten, fifteen, twenty] = [await at(10), await at(15), await at(20)];
+
+  const shared = racingStore((x) => (x.seen?.[writer] === '10' ? 20 : 0));
+  const [a, b] = [await orderSealer({ key, account: ACCOUNT, deviceId, floors: shared }), await orderSealer({ key, account: ACCOUNT, deviceId, floors: shared })];
+  await Promise.all([a.open(ten), b.open(twenty)]);
+  assert.equal((await shared.get()).seen[writer], '20', 'the floor only rises');
+  await assert.rejects(a.open(fifteen), { code: 'backward-counter' });
+
+  const spent = racingStore();
+  const [c, d] = [await orderSealer({ key, account: ACCOUNT, deviceId, floors: spent, now: () => 200 }), await orderSealer({ key, account: ACCOUNT, deviceId, floors: spent, now: () => 200 })];
+  await Promise.all([c.seal(record()), d.seal(record())]);
+  assert.equal((await spent.get()).next, '202', 'each seal spends its own counter');
+});
