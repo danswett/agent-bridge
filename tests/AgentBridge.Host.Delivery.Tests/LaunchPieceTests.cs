@@ -1371,6 +1371,7 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal((Id, "Copilot session", @"C:\repos\app"), (found.Id, found.Summary, found.Folder));
     }
 
+
     [Fact]
     public void Agencys_listings_are_read_as_it_prints_them()
     {
@@ -1631,6 +1632,21 @@ public sealed class LaunchPieceTests : IDisposable
         using var doc = JsonDocument.Parse(json);
         return LaunchConfig.Read(doc.RootElement.Clone());
     }
+
+    [Theory]
+    [InlineData("""{}""", 0, 14, false)]
+    [InlineData("""{"resumableKeep":200,"resumableMinAgeDays":30}""", 200, 30, false)]
+    [InlineData("""{"resumableKeep":0}""", 0, 14, false)]
+    [InlineData("""{"resumableKeep":10}""", 0, 14, true)]
+    [InlineData("""{"resumableKeep":-1}""", 0, 14, true)]
+    [InlineData("""{"resumableKeep":60.5}""", 0, 14, true)]
+    [InlineData("""{"resumableMinAgeDays":0}""", 0, 14, true)]
+    public void Resumable_retention_is_off_unless_set_and_a_bad_value_is_left_out(string json, int keep, double days, bool warned)
+    {
+        var (config, problems) = Config(json);
+        Assert.Equal((keep, days, warned, 0, true), (config.ResumableKeep, config.ResumableMinAgeDays, config.RetentionWarnings.Count > 0, problems.Count, config.Enabled));
+    }
+
 
     [Fact]
     public void Worker_MCP_is_read_by_role_and_a_role_that_could_never_be_named_or_a_list_that_is_not_names_is_not_taken()
