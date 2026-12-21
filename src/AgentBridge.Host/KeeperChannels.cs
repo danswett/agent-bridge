@@ -20,11 +20,24 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     readonly ConcurrentDictionary<Guid, (IProtocolChannel Channel, DateTimeOffset First, DateTimeOffset Last)> between = new();
     public Action<string> Log { get; init; } = _ => { };
 
-    public void Registered(Guid request, IProtocolChannel channel)
+    // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
+    readonly ConcurrentDictionary<Guid, string?> releases = new();
+
+    public void Registered(Guid request, IProtocolChannel channel) => Register(request, channel, null);
+
+    // #8439: the registration the host composes, with the keeper's release, which the host's log says.
+    public void Registered(Guid request, IProtocolChannel channel, string? release)
+    {
+        Register(request, channel, release);
+        Log($"[keeper-release] launch {request:D} registered on release {release ?? "unknown"}");
+    }
+
+    void Register(Guid request, IProtocolChannel channel, string? release)
     {
         channels[request] = channel;
+        releases[request] = release;
         between.TryRemove(request, out _);
-        _ = channel.Closed.ContinueWith(_ => { if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); } }, CancellationToken.None,
+        _ = channel.Closed.ContinueWith(_ => { if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); releases.TryRemove(request, out var _); } }, CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
@@ -92,6 +105,24 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
 
     // The session has new work in the inbox; a hint (the keeper also drains on its timer).
     public Task<bool> WakeAsync(string session, CancellationToken ct) => SendAsync(session, KeeperServe.Wake, ct);
+
+    // A connected keeper's release, null when it was not read or the keeper is not connected.
+    public string? ReleaseOf(Guid request) => channels.ContainsKey(request) && releases.TryGetValue(request, out var release) ? release : null;
+
+    // #8439: the connected keepers on an older release than current (this host's), and how many have a release that could not be read (never
+    // counted as current). A prerelease ranks below the stable release of the same number, as FleetHostBuild ranks hosts.
+    public (IReadOnlyList<Guid> Older, int Unknown) Releases(string current)
+    {
+        var host = Fleet.FleetHostBuild.Numeric(current);
+        List<Guid> older = [];
+        var unknown = 0;
+        foreach (var (request, _) in channels)
+        {
+            if (!releases.TryGetValue(request, out var release) || release is null || Fleet.FleetHostBuild.Numeric(release) is not { } version) { unknown++; continue; }
+            if (host is not null && (version < host || version == host && release.Contains('-') && !current.Contains('-'))) { older.Add(request); }
+        }
+        return (older, unknown);
+    }
 
     // The launches whose keepers are connected now (an app update suspends these), and ending one by its launch.
     public IReadOnlyList<Guid> Connected() => [.. channels.Where(c => c.Value.IsOpen).Select(c => c.Key)];
