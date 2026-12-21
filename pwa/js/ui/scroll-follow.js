@@ -200,23 +200,27 @@ export class ScrollFollow {
     const fresh = this.#unreadTurns.filter((t) => !this.#announcedTurns.has(t.id));
     if (fresh.length) {
       for (const t of fresh) { this.#announcedTurns.add(t.id); }
-      // Any owner reply in the batch is the one worth naming.
-      const automatic = fresh.every((t) => ['scheduled', 'notification'].includes(t.kind) || ['schedule', 'notification'].includes(t.prompt?.from));
-      const count = this.#unreadTurns.length;
-      this.#say(`${automatic ? 'Scheduled run replied' : 'New reply'}. ${count} new ${count === 1 ? 'reply' : 'replies'}.`);
+      this.#say(fresh);
     }
   }
 
+  // Any owner reply in the batch is the one worth naming.
+  #announcement(turns) {
+    const automatic = turns.every((t) => ['scheduled', 'notification'].includes(t.kind) || ['schedule', 'notification'].includes(t.prompt?.from));
+    const count = this.#unreadTurns.length;
+    return `${automatic ? 'Scheduled run replied' : 'New reply'}. ${count} new ${count === 1 ? 'reply' : 'replies'}.`;
+  }
+
   // A live region filled as it is inserted can be taken for its first content and not said (receipt.js): a new one
-  // takes its words a moment after it is in.
-  #say(text) {
+  // takes its words a moment after it is in, built then from every reply unread so a later snapshot can't drop an owner's.
+  #say(fresh) {
     const line = this.#unreadAnnounce;
-    if (this.#announceReady) { line.textContent = text; return; }
+    if (this.#announceReady) { line.textContent = this.#announcement(fresh); return; }
     clearTimeout(this.#announceTimer);
     this.#announceTimer = setTimeout(() => {
       this.#announceTimer = null;
       this.#announceReady = true;
-      line.textContent = text;
+      line.textContent = this.#announcement(this.#unreadTurns);
     }, 100);
   }
 
