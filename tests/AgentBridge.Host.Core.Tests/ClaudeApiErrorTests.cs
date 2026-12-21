@@ -91,6 +91,26 @@ public sealed class ClaudeApiErrorTests
         Assert.Equal("Done.", answered.Activity.Response);
     }
 
+    // #8675 review: the fleet's durable error clears only on a model answer dated after it (Session.AnsweredAt, as Copilot's
+    // Answered), so the model's own text or tool request moves it, monotonically; the API's synthetic entry never does.
+    [Fact]
+    public async Task The_models_answer_after_an_api_error_is_recorded_as_answered_and_a_synthetic_entry_is_not()
+    {
+        await using var w = new Watched();
+        var failed = await w.After(Claude.User("Go", 1), ApiError(2, "rate_limit", 429));
+        Assert.Null(failed.AnsweredAt);
+
+        var tool = await w.After(Claude.User("Again", 3), Claude.Assistant(4, "tool_use", Claude.ToolUse("t1", "Bash", new JsonObject { ["command"] = "ls" })));
+        Assert.Equal(Fixture.T0.AddSeconds(4), tool.AnsweredAt);
+        Assert.True(tool.AnsweredAt > failed.Attention!.Since);
+
+        var text = await w.After(Claude.Assistant(6, "end_turn", Claude.Text("Done.")));
+        Assert.Equal(Fixture.T0.AddSeconds(6), text.AnsweredAt);
+
+        var again = await w.After(ApiError(8, "authentication_failed", 401), Claude.Assistant(5, "end_turn", Claude.Text("Late.")));
+        Assert.Equal(Fixture.T0.AddSeconds(6), again.AnsweredAt);
+    }
+
     [Fact]
     public async Task A_synthetic_entry_not_marked_an_api_error_and_a_delegates_api_error_raise_nothing()
     {

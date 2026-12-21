@@ -613,9 +613,11 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
             S.FailTurn(at);
             Failed(apiError);
         }
-        else if (!synthetic && (said || askedForTools) && S.Attention is { Kind: AttentionKind.SignInNeeded } signIn && at > signIn.Since)
+        else if (!synthetic && (said || askedForTools))
         {
-            S.Attention = null;
+            // As Copilot's Answered: the fleet's durable error clears only on an answer dated after it.
+            if (at is { } t && (S.AnsweredAt is null || t > S.AnsweredAt)) { S.AnsweredAt = t; }
+            if (S.Attention is { Kind: AttentionKind.SignInNeeded } signIn && at > signIn.Since) { S.Attention = null; }
         }
         S.Activity(at);
     }
