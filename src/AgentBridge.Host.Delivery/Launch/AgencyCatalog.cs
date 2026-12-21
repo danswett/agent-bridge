@@ -3,9 +3,9 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Delivery.Launch;
 
-// What Agency adds: its profiles, asked of Agency itself as agent-ha-bridge asks (Get-BridgeAgencyProfileList) and kept
-// for a while, since each is a process start, and the probes a launch runs in its final scope. Its session list is never
-// asked for: resumable sessions come from Copilot's own store (#7526), and the scan that asked was removed (#6719).
+// What Agency adds: its profiles, asked of Agency itself as agent-ha-bridge asks
+// (Get-BridgeAgencyProfileList) and kept for a while, since each ask is a process start. The
+// sessions it can resume are read from Copilot's own store instead (#7526).
 public sealed class AgencyCatalog(ICommandRunner runner, TimeProvider? time = null)
 {
     readonly TimeProvider time = time ?? TimeProvider.System;

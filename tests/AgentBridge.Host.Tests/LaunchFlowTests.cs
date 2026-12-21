@@ -2246,8 +2246,9 @@ public abstract partial class LaunchFlowFixture
             }
             var args = spec.Arguments.ToList();
             var id = args[args.IndexOf("--session-id") + 1];
-            f.CopilotSession(id, pid, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
-            f.Processes.Run(AgentKind.Copilot, pid, $"copilot --session-id {id}", DateTimeOffset.UtcNow);
+            var started = DateTimeOffset.UtcNow;
+            f.CopilotSession(id, pid, lockWrite: started.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, pid, $"copilot --session-id {id}", started);
         }
     }
 }

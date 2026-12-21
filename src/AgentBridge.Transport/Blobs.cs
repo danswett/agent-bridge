@@ -279,11 +279,27 @@ public static class BlobTransfer
     public static async Task<Sent> SendAsync(RelayClient relay, HttpClient http, string to, byte[] file, CancellationToken ct = default)
     {
         var slot = await relay.BlobPutAsync(to, BlobFormat.StoredSize(file.Length), ct);
-        var url = BlobHttp.Resolve(relay.Relay, slot.Url) ?? throw new BlobRefusedException("bad-url");
-        var key = BlobFormat.NewKey();
-        var stored = BlobFormat.Seal(file, key, BlobFormat.IdOf(slot.Blob) ?? throw new BlobRefusedException("bad-ticket"));
-        await BlobHttp.UploadAsync(http, url, new MemoryStream(stored), stored.Length, ct);
-        return new Sent(slot.Blob, key, SHA256.HashData(file), file.Length);
+        try
+        {
+            var url = BlobHttp.Resolve(relay.Relay, slot.Url) ?? throw new BlobRefusedException("bad-url");
+            var key = BlobFormat.NewKey();
+            var stored = BlobFormat.Seal(file, key, BlobFormat.IdOf(slot.Blob) ?? throw new BlobRefusedException("bad-ticket"));
+            await BlobHttp.UploadAsync(http, url, new MemoryStream(stored), stored.Length, ct);
+            return new Sent(slot.Blob, key, SHA256.HashData(file), file.Length);
+        }
+        catch
+        {
+            await AbandonAsync(relay, slot.Blob);
+            throw;
+        }
+    }
+
+    // #8433: an upload that failed may still have reached storage (its answer lost), so its ticket is deleted again, best effort,
+    // and never with the caller's token, which may be what ended it.
+    static async Task AbandonAsync(RelayClient relay, string blob)
+    {
+        try { await relay.BlobDeleteAsync(blob, CancellationToken.None); }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
     }
 
     // The same for a file on disk, sealed as it is uploaded, so a 200 MB session transfer is
@@ -295,6 +311,16 @@ public static class BlobTransfer
         var sha256 = await SHA256.HashDataAsync(file, ct);
         file.Position = 0;
         var slot = await relay.BlobPutAsync(to, BlobFormat.StoredSize(size), ct);
+        try { return await UploadFileAsync(relay, http, file, size, sha256, slot, ct); }
+        catch
+        {
+            await AbandonAsync(relay, slot.Blob);
+            throw;
+        }
+    }
+
+    static async Task<Sent> UploadFileAsync(RelayClient relay, HttpClient http, FileStream file, long size, byte[] sha256, BlobSlot slot, CancellationToken ct)
+    {
         var url = BlobHttp.Resolve(relay.Relay, slot.Url) ?? throw new BlobRefusedException("bad-url");
         var key = BlobFormat.NewKey();
         var id = BlobFormat.IdOf(slot.Blob) ?? throw new BlobRefusedException("bad-ticket");
