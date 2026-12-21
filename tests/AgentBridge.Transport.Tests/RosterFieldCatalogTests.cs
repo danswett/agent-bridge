@@ -29,6 +29,10 @@ public sealed class RosterFieldCatalogTests
             "laneHold",
             // Roster cut 14 (#5728), behind rosterLastToolV1 and rosterTurnV1.
             "lastTool", "turn",
+            // FABLE-TURNS-REVIEW step 2, behind rosterTurnHoldV1.
+            "turnHold",
+            // The exact session a launch replaces, behind rosterReplacesV1.
+            "replaces",
             // Roster cut 14 (#5728), behind rosterActivityTimesV1.
             "lastActivityAt", "lastProgressAt"]));
         Assert.All(RosterFieldCatalog.Fields, f => Assert.Contains(f.Freshness, "ESLVUT"));
@@ -44,7 +48,8 @@ public sealed class RosterFieldCatalogTests
             ["claim"] = "rosterClaimV1", ["metadata"] = "rosterMetadataV1", ["fieldObservedAt"] = "rosterFieldObservedAt",
             ["modelContext"] = "rosterModelContextV1", ["evidence"] = "rosterEvidence", ["laneErrors"] = "registryLaneErrors",
             ["screenProof"] = "rosterScreenProofV1", ["sessionHealth"] = "rosterSessionHealthV1", ["durableError"] = "rosterDurableErrorV1",
-            ["wait"] = "rosterWaitV1", ["executionIdentity"] = "rosterExecutionIdentityV1", ["laneHold"] = "rosterLaneHoldV1", ["lastTool"] = "rosterLastToolV1", ["turn"] = "rosterTurnV1", ["activityTimes"] = "rosterActivityTimesV1",
+            ["wait"] = "rosterWaitV1", ["executionIdentity"] = "rosterExecutionIdentityV1", ["laneHold"] = "rosterLaneHoldV1", ["lastTool"] = "rosterLastToolV1", ["turn"] = "rosterTurnV1", ["turnHold"] = "rosterTurnHoldV1",
+            ["replaces"] = "rosterReplacesV1", ["activityTimes"] = "rosterActivityTimesV1",
         };
         var groups = RosterFieldCatalog.Fields.Select(f => f.Group).Distinct().ToDictionary(g => g.Name, g => g.Capability);
         Assert.Equal(expected.OrderBy(p => p.Key), groups.OrderBy(p => p.Key));
@@ -94,6 +99,10 @@ public sealed class RosterFieldCatalogTests
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"waiting\"", ",\"wait\":{\"kind\":\"form\"}", "bad-record")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"waiting\"", ",\"wait\":{\"kind\":\"form\",\"since\":\"2026-12-11T00:00:00Z\",\"why\":\"x\"}", "bad-record")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"waiting\"", ",\"wait\":null", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"replaces\":\"0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0\"", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"replaces\":\"0b1c2d3e4f506172\"", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"replaces\":\"0B1C2D3E-4F50-6172-8394-A5B6C7D8E9F0\"", "bad-record")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"replaces\":null", "bad-record")]
     public void Every_vector_keeps_its_verdict(string id, string state, string extra, string verdict)
     {
         var json = $$"""{"v":1,"machine":"m1","epoch":"0123456789abcdef","seq":1,"at":"2026-12-11T00:00:00Z","truncated":false,"sessions":[{"id":{{id}},"node":"agent_bridge_aaaaaaaaaaaaaaaa","state":{{state}},"since":"2026-12-11T00:00:00Z"{{extra}}}]}""";

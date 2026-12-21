@@ -18,8 +18,8 @@ public sealed record LaunchConfig
     public string? DefaultWorkspace { get; init; }
     // "auto" (the first installed, in Launchers.All's order) or a launcher id.
     public string DefaultAgent { get; init; } = "auto";
-    // What a launch that does not say gets: "ask" (permission prompts) or "allowAll".
-    public string Permissions { get; init; } = LaunchProtocol.Ask;
+    // What a launch that does not say gets: "allowAll" (no permission prompts; Phase 1, ui.md 6.15 rule 4, #7711) or "ask".
+    public string Permissions { get; init; } = LaunchProtocol.AllowAll;
     public string WorktreeRoot { get; init; } = "~/repos/wt";
     // Managed worktrees per repository; 0 is no cap.
     public int WorktreeLimit { get; init; } = 10;
@@ -30,6 +30,13 @@ public sealed record LaunchConfig
     public IReadOnlyList<string> Profiles { get; init; } = [];
     public string? DefaultProfile { get; init; }
     public int ResumeCount { get; init; } = 12;
+    // launch.resumableKeep and resumableMinAgeDays (#6230, ResumableRetention): the newest Copilot sessions kept resumable,
+    // and how long one past them must be quiet before it would be archived. 0 is off. A pass only counts, for now (#8170 read).
+    public int ResumableKeep { get; init; }
+    public double ResumableMinAgeDays { get; init; } = 14;
+    // A retention value that was wrong, and so left as it was. Said (logged and shown), never one of Read's Problems: those
+    // stop launching and resuming, and retention is not worth that.
+    public IReadOnlyList<string> RetentionWarnings { get; init; } = [];
     public IReadOnlyDictionary<string, AgentConfig> Agents { get; init; } = new Dictionary<string, AgentConfig>();
     // Moving ended sessions between this account's machines (docs/host-transfer.md).
     public TransferConfig Transfer { get; init; } = TransferConfig.Default;
@@ -63,6 +70,7 @@ public sealed record LaunchConfig
     public static (LaunchConfig Config, IReadOnlyList<string> Problems) Read(JsonElement? launch)
     {
         var problems = new List<string>();
+        var retention = new List<string>();
         if (launch is not { } l || l.ValueKind == JsonValueKind.Null) { return (Default, problems); }
         if (l.ValueKind != JsonValueKind.Object) { return (Default with { Enabled = false }, ["launch is not an object" + SectionOff]); }
         try
@@ -80,7 +88,7 @@ public sealed record LaunchConfig
             }
             if (Get(l, "permissions") is { } p)
             {
-                var permissions = Text(p, "launch.permissions") ?? LaunchProtocol.Ask;
+                var permissions = Text(p, "launch.permissions") ?? LaunchProtocol.AllowAll;
                 if (permissions is not (LaunchProtocol.Ask or LaunchProtocol.AllowAll)) { throw new FormatException($"launch.permissions is not '{LaunchProtocol.Ask}' or '{LaunchProtocol.AllowAll}'"); }
                 config = config with { Permissions = permissions };
             }
@@ -94,6 +102,23 @@ public sealed record LaunchConfig
             if (Get(l, "profiles") is { } profiles) { config = config with { Profiles = Strings(profiles, "launch.profiles") }; }
             if (Get(l, "defaultProfile") is { } dp) { config = config with { DefaultProfile = Text(dp, "launch.defaultProfile") }; }
             if (Get(l, "resumeCount") is { } rc) { config = config with { ResumeCount = (int)Number(rc, "launch.resumeCount", 0, LaunchProtocol.MaxResumable, whole: true) }; }
+            // Retention is not worth turning launching off for: a bad value leaves it as it was.
+            if (Get(l, "resumableKeep") is { } rk)
+            {
+                try
+                {
+                    var keep = (int)Number(rk, "launch.resumableKeep", 0, 1_000_000, whole: true);
+                    if (keep is > 0 and < 50) { throw new FormatException("launch.resumableKeep is not 0 (off) or at least 50"); }
+                    config = config with { ResumableKeep = keep };
+                }
+                catch (FormatException e) { retention.Add(e.Message + "; ignored"); }
+            }
+            if (Get(l, "resumableMinAgeDays") is { } ra)
+            {
+                try { config = config with { ResumableMinAgeDays = Number(ra, "launch.resumableMinAgeDays", 1, 36_500) }; }
+                catch (FormatException e) { retention.Add(e.Message + "; ignored"); }
+            }
+
             if (Get(l, "transfer") is { } tr) { config = config with { Transfer = ReadTransfer(tr) }; }
             if (Get(l, "copilotAccount") is { } ca) { config = config with { CopilotAccount = Text(ca, "launch.copilotAccount") }; }
             if (Get(l, "sessionCaps") is { } caps)
@@ -139,7 +164,7 @@ public sealed record LaunchConfig
                 }
                 config = config with { Agents = map };
             }
-            return (config, problems);
+            return (retention.Count == 0 ? config : config with { RetentionWarnings = retention }, problems);
         }
         catch (FormatException e)
         {

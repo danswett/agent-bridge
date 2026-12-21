@@ -37,6 +37,6 @@ public static class SlotInstall
             start.ArgumentList.Add(copy.ManifestPath);
             return (copy, start);
         }
-        catch { copy.Dispose(); throw; }
+        catch { copy.Discard(); throw; }
     }
 }

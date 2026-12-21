@@ -125,6 +125,11 @@ public sealed partial class DeliveryLaneSchedulerTests
         { console.InterruptSubmit = true; console.SubmitUnknown = mode == "budget-unknown"; }
         await source.RefreshAsync();
         await lane.Screens.RefreshAsync(id);
+        // P0 (Dec 13): the first look at the whole paste only starts its settle window; the Enter needs the same box a second later.
+        await scheduler.DeliverNextAsync(id);
+        fixture.Time.Advance(AgentBridge.Host.Delivery.ReplyService.SettleTime);
+        await source.RefreshAsync();
+        await lane.Screens.RefreshAsync(id);
         var safe = mode is "busy" or "question" or "turn-end" or "budget-free" or "budget-spent" or "budget-idle" or "budget-nonqueued";
         var submits = safe || mode == "budget-nonqueued" ? 1 : 0;
         await scheduler.DeliverNextAsync(id);
@@ -146,6 +151,9 @@ public sealed partial class DeliveryLaneSchedulerTests
             Fixture.Append(events, mode == "attach-question" ? Copilot.ToolDone("q", 7)
                 : Copilot.Event("permission.completed", new { requestId = "r", result = new { kind = "cancelled" } }, 7));
             await source.RefreshAsync();
+            await lane.Screens.RefreshAsync(id);
+            await scheduler.DeliverNextAsync(id); // the fence's refusal started the settle window over
+            fixture.Time.Advance(AgentBridge.Host.Delivery.ReplyService.SettleTime);
             await lane.Screens.RefreshAsync(id);
             await scheduler.DeliverNextAsync(id);
             Assert.Equal((typed, 1, SubmitKey.Enter, 0), (console.Text, console.Submits, console.LastSubmit, replier.Steers.Count));
@@ -239,10 +247,11 @@ public sealed partial class DeliveryLaneSchedulerTests
             _ => null,
         };
         await source.RefreshAsync();
-        for (var pass = 0; pass < 4; pass++)
+        for (var pass = 0; pass < 5; pass++)
         {
             await lane.Screens.RefreshAsync(id);
             await scheduler.DeliverNextAsync(id);
+            fixture.Time.Advance(AgentBridge.Host.Delivery.ReplyService.SettleTime); // P0: a recovery Enter needs the same whole box on two looks a second apart
         }
         var safe = mode is "owner" or "normal" or "partial";
         // Owner A (Dec 12): an agent's send whose own text was taken back out is offered again, so it too is typed.
