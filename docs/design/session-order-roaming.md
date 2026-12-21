@@ -190,7 +190,8 @@ label leaves it out. While on, the PWA pulls on connect and every 30 s while vis
 1 s after the person's own edit (a roamed record never echoes back as a push). A pulled record is
 released only when the list reports itself quiet (`SessionListView.quiet`/`onQuiet`). The second
 line shows the §6 wording, and a relay that names no account is "Not fully synced". Turning the
-switch off or signing out forgets that account's key and floors on this device.
+switch off or signing out forgets that account's key and floors on this device, offline too: the
+relay account a local account last connected as is kept until it signs out.
 
 The order (rows, pins, groups, memberships and any staged record) and the switch are kept per
 account on a device, so another account signing in here starts from its own, empty if it has

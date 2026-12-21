@@ -31,6 +31,7 @@ export class OrderRoaming {
   #last = null;
   #serve = null;
   #pref;
+  #seen;
 
   // order: SessionOrder. quiet(): whether rows may move. redraw(): draw the list.
   // onStatus(line): the switch's second line, '' when there is nothing to say.
@@ -40,6 +41,10 @@ export class OrderRoaming {
     // Per account, as the order is: an order kept under no account (from before) never roams.
     this.#pref = order.account ? `agent-bridge.order-roam:${JSON.stringify(order.account)}` : null;
     try { this.#on = !!this.#pref && storage?.getItem(this.#pref) === 'on'; } catch { this.#on = false; }
+    // The relay account this local one last connected as, so a reload offline still knows whose
+    // key and floors to forget.
+    this.#seen = order.account ? `agent-bridge.order-roam-relay:${JSON.stringify(order.account)}` : null;
+    try { this.#last = (this.#seen && storage?.getItem(this.#seen)) || null; } catch { this.#last = null; }
     order.onChange(() => this.#edited());
   }
 
@@ -66,7 +71,10 @@ export class OrderRoaming {
   async connected({ records, identity, account }) {
     this.#end();
     this.#where = account ? { records, identity, account } : null;
-    if (account) { this.#last = account; }
+    if (account) {
+      this.#last = account;
+      try { if (this.#seen) { this.storage?.setItem(this.#seen, account); } } catch { /* kept for this page only */ }
+    }
     if (!this.#where) { this.#report(this.#on ? 'unavailable' : 'off'); return; }
     if (this.#on) { await this.#begin(); }
   }
@@ -79,6 +87,7 @@ export class OrderRoaming {
     this.#end();
     this.#where = null;
     this.#last = null;
+    try { if (this.#seen) { this.storage?.removeItem(this.#seen); } } catch { /* gone with the page */ }
     if (account) { await this.stop(roamStores(this.kv, account)); }
   }
 
