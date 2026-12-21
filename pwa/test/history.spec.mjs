@@ -277,7 +277,8 @@ test('a focused earlier reply time keeps its focus and popover while a later rep
   const v = await open(page, id);
   const first = v.locator('.response .reply-break').first().locator('.msg-time');
   await expect(v.locator('.response .reply-break')).toHaveCount(1);
-  await first.click();
+  // Focused, not clicked: WebKit, like Safari, does not focus a button on a click.
+  await first.focus();
   await expect(first).toBeFocused();
   await expect(page.locator('.msg-time-pop')).toBeVisible();
   await first.evaluate((b) => { window.heldTime = b; });
