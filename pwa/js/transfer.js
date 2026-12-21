@@ -114,8 +114,13 @@ export async function collectRemote(args) {
   try { return await collectEach(args); } finally { collecting -= 1; }
 }
 
-async function collectEach({ sources, deadlineMs = SOURCES_DEADLINE_MS }) {
+// onUpdate(list, pending), as each source settles: the list so far in the same shape, and the hostIds still waiting, so an answer
+// already kept shows at once rather than behind the slowest machine's deadline.
+async function collectEach({ sources, deadlineMs = SOURCES_DEADLINE_MS, onUpdate }) {
   const newest = (a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+  const settled = new Array(sources.length);
+  const done = new Set();
+  const publish = () => onUpdate?.(settled.filter(Boolean), sources.filter((_, i) => !done.has(i)).map((s) => s.hostId));
   const out = await Promise.all(sources.map(async (source) => {
     const { hostId, read } = source;
     let timer;
@@ -127,7 +132,7 @@ async function collectEach({ sources, deadlineMs = SOURCES_DEADLINE_MS }) {
     } catch {
       return { hostId, machineName: source.machineName, failed: true };
     } finally { clearTimeout(timer); }
-  }));
+  }).map((p, i) => p.then((entry) => { settled[i] = entry; done.add(i); publish(); return entry; })));
   return out.filter(Boolean);
 }
 

@@ -891,9 +891,13 @@ function begin(account) {
     opened: (open) => reading.open(open),
     blobs: () => (connection.relay ? new RelayBlobs(connection.relay) : null),
     relayMax: () => connection.relay?.blobs?.max ?? 0,
-    // The account's other machines' sessions, each signed for when picked.
+    // The account's other machines' sessions, each signed for when picked: only, one machine's again (null when it hands none on);
+    // kept, from what this page keeps of it, never asked; onUpdate, each answer as it comes.
     transfers: (targetId) => ({
-      remotes: () => collectRemote({ sources: page.transferSources(targetId, (hostId, machineName) => channelSource({ connection, hostId, machineName, makeClient: (ch) => new HostClient(ch) })) }),
+      remotes: ({ only = null, kept = false, onUpdate } = {}) => {
+        const sources = page.transferSources(targetId, (hostId, machineName) => channelSource({ connection, hostId, machineName, makeClient: (ch) => new HostClient(ch) }), { only, kept });
+        return only && sources.length === 0 ? Promise.resolve(null) : collectRemote({ sources, onUpdate });
+      },
       sign: (remote, session) => signTransfer({ key: identity.key, deviceId: identity.deviceId, machinePublic: remote.key, session, to: targetId }),
     }),    // Folder-trust questions answered from here, each with a command this device signs for the
     // machine on the other end of its channel, whose key the handshake proved, and sent there.

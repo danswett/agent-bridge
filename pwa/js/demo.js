@@ -180,6 +180,8 @@ export class DemoHost {
   remote = { hostId: '3f9a2c71b0de4a5f8c6d7e8f9a0b1c2d', machineName: 'Studio PC', resumable: demoRemoteResumable() };
   // How long Studio PC takes to say what it offers, for a test of a slow machine.
   remoteDelayMs = 0;
+  // How long the machines in remoteSilent take to be given up on, after Studio PC has answered.
+  remoteSilentDelayMs = 0;
   // launch.trust.answer: outcomes by request, every request as received, and the next outcomes.
   trustAnswers = new Map();
   trustLog = [];
@@ -1377,11 +1379,24 @@ export async function demoTransfers(host, targetId) {
   const studio = await P256KeyPair.generate();
   const deviceId = await deviceIdOf(me.public);
   return {
-    remotes: async () => {
-      await new Promise((r) => { setTimeout(r, host.remoteDelayMs); });
-      // Tests name machines in host.remoteSilent that did not answer, as collectRemote reports them.
-      return [{ hostId: host.remote.hostId, machineName: host.remote.machineName, key: studio.public, resumable: host.remote.resumable.map(({ bytes, ...r }) => r) },
-        ...(host.remoteSilent ?? []).map((machineName, i) => ({ hostId: `silent-${i}`, machineName, failed: true }))];
+    // As main.js: only, one machine's again; onUpdate, each answer as it comes (collectRemote).
+    remotes: async ({ only = null, onUpdate } = {}) => {
+      const wait = (ms) => new Promise((r) => { setTimeout(r, ms); });
+      const mine = (list) => list.filter((m) => !only || m.hostId === only);
+      await wait(host.remoteDelayMs);
+      // Tests name machines in host.remoteSilent that did not answer, as collectRemote reports them: Studio PC among them too.
+      const silent = host.remoteSilent ?? [];
+      const { hostId, machineName } = host.remote;
+      const answered = mine([silent.includes(machineName) ? { hostId, machineName, failed: true }
+        : { hostId, machineName, key: studio.public, resumable: host.remote.resumable.map(({ bytes, ...r }) => r) }]);
+      const quiet = mine(silent.map((name, i) => ({ hostId: `silent-${i}`, machineName: name, failed: true })).filter((m) => m.machineName !== machineName));
+      if (host.remoteSilentDelayMs && quiet.length) {
+        onUpdate?.(answered, quiet.map((m) => m.hostId));
+        await wait(host.remoteSilentDelayMs);
+      }
+      const all = [...answered, ...quiet];
+      onUpdate?.(all, []);
+      return all;
     },
     sign: (remote, session) => signTransfer({ key: me, deviceId, machinePublic: remote.key, session, to: targetId }),
   };

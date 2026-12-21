@@ -47,7 +47,10 @@ link while it is fresh ([v1-launch.md](v1-launch.md), `launch.options.changed`, 
 not show, which it keeps no link to, or whose open link proved no key or lacks `serve`, over a short channel
 of its own, closed at the deadline. A
 machine whose link is not up yet, whose read fails, or that has not answered within 15 seconds is
-named as not listed, never left out unsaid. The key a command is signed for is the one that link's
+named as not listed, never left out unsaid. Each machine's sessions show as soon as it answers, not
+behind the slowest; a session already picked from one that then fails stays picked, with its key,
+until that machine answers without it. A machine heard from again (a reconnect, a
+`launch.options.changed`, a renewed answer) is read again on its own. The key a command is signed for is the one that link's
 or channel's handshake proved for that machine.
 
 ## `session.launch` with a transfer

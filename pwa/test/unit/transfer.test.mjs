@@ -112,6 +112,20 @@ test('a machine that does not answer by the deadline is named as failed, on the 
   assert.equal(collectingRemote(), false);
 });
 
+// Review [36]: a kept answer is published at once, not held behind a silent machine's deadline; the silent one is named when it expires.
+test("a cached machine's sessions show before a silent machine's deadline, and the silent one is named when it passes", async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const s = { id: 'r', agent: 'copilot', launcher: 'copilot', title: 'r', updatedAt: '2026-12-01T00:00:00Z' };
+  const updates = [];
+  const asking = collectRemote({ sources: [remoteSource('silent', 'Silent', () => new Promise(() => {})), remoteSource('studio', 'Studio PC', async () => ({ resumable: [s] }))],
+    deadlineMs: 15000, onUpdate: (list, pending) => updates.push([list.map((m) => [m.hostId, m.failed === true]), pending]) });
+  await new Promise((r) => { setImmediate(r); });
+  assert.deepEqual(updates, [[[['studio', false]], ['silent']]], 'the kept answer, with the silent machine still waiting');
+  t.mock.timers.tick(15000);
+  assert.deepEqual((await asking).map((m) => [m.hostId, m.failed === true]), [['silent', true], ['studio', false]]);
+  assert.deepEqual(updates.at(-1), [[['silent', true], ['studio', false]], []]);
+});
+
 test('a machine this page has no link to is asked over a short channel, its key and name from that channel', async () => {
   const closed = [];
   const connection = { openChannel: async (id) => ({ id, hs: { remoteStatic: new Uint8Array(65).fill(7) }, close: () => closed.push(id) }) };

@@ -550,6 +550,43 @@ test.describe('bringing a session from another machine', () => {
     // The machines that did answer stay listed.
     await expect(field(page, 'resume').locator('option')).toHaveCount(4);
   });
+
+  test("a machine's sessions show as soon as it answers, not behind one that never does", async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await expect(field(page, 'resume').locator('option')).toHaveCount(4);
+    // Studio PC has since ended one of its sessions; Den PC will not answer for 6 s.
+    await page.evaluate(() => { const { host } = window.agentBridgeDemo; Object.assign(host, { remoteSilent: ['Den PC'], remoteSilentDelayMs: 6000 }); host.remote.resumable = host.remote.resumable.slice(0, 1); });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(field(page, 'resume').locator('option')).toHaveCount(3, { timeout: 3000 });
+    await expect(panel(page).locator('.launch-unlisted')).toBeHidden();
+    await expect(panel(page).locator('.launch-unlisted')).toHaveText(/^Sessions on Den PC are not listed/, { timeout: 10000 });
+  });
+
+  test('a session picked from a machine that then does not answer stays picked', async ({ page }) => {
+    await openDemo(page);
+    await openPanel(page);
+    await field(page, 'resume').selectOption(`@${STUDIO}/${AWAY}`);
+    await page.evaluate(() => { window.agentBridgeDemo.host.remoteSilent = ['Studio PC']; });
+    await panel(page).getByRole('button', { name: 'Reload choices' }).click();
+    await expect(panel(page).locator('.launch-unlisted')).toHaveText(/^Sessions on Studio PC are not listed/);
+    await expect(field(page, 'resume')).toHaveValue(`@${STUDIO}/${AWAY}`);
+    // Its other session goes: only the one picked, with its key, is kept until Studio PC says otherwise.
+    await expect(field(page, 'resume').locator('option')).toHaveText(['New session', 'Fix the flaky relay test · agent-bridge', 'Draft the transfer docs · on Studio PC']);
+  });
+
+  for (const heard of ['noticed', 'cacheChanged', 'reopened']) {
+    test(`a machine heard from again (${heard}) is listed again without Reload`, async ({ page }) => {
+      await openDemo(page);
+      await page.evaluate(() => { window.agentBridgeDemo.host.remoteSilent = ['Studio PC']; });
+      await openPanel(page);
+      await expect(panel(page).locator('.launch-unlisted')).toHaveText(/^Sessions on Studio PC are not listed/);
+      await expect(field(page, 'resume').locator('option')).toHaveCount(2);
+      await page.evaluate(([how, id]) => { window.agentBridgeDemo.host.remoteSilent = []; window.agentBridgeDemo.launchPanel[how](id); }, [heard, STUDIO]);
+      await expect(panel(page).locator('.launch-unlisted')).toBeHidden();
+      await expect(field(page, 'resume').locator('option')).toHaveCount(4);
+    });
+  }
   test('a resend after a lost response carries the same signed command', async ({ page }) => {
     await openDemo(page, '&timeout=1000&retry=200');
     await openPanel(page);
