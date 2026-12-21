@@ -20,6 +20,9 @@ public sealed partial class AgentAnswerFlowTests
         public string? Under;
         public readonly List<KeyPlan> Typed = [];
         public Action<int>? Entered;
+        // What the person does at the machine as the host reads the screen, and as each send is about to go.
+        public Action? OnRead;
+        public Action<int>? OnSend;
 
         public List<string> Rows() => !Shown ? ["› Ask Codex to do anything", "", "  GPT-6.1-Sol default · ~\\repo", "  ? for shortcuts"] :
         [
@@ -28,12 +31,24 @@ public sealed partial class AgentAnswerFlowTests
             "", "  tab to add notes | enter to submit answer | esc to interrupt", .. Under is null ? [""] : new[] { Under },
         ];
 
-        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(Rows(), null));
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default)
+        {
+            var screen = new ConsoleScreen(Rows(), null);
+            OnRead?.Invoke();
+            return Task.FromResult(screen);
+        }
 
+        // As the worker does: Proceed before it attaches, Final again before each send's screen read.
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken cancellationToken = default)
         {
+            if (plan.Proceed?.Invoke() is { } stop) { return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {stop}")); }
             for (var i = 0; i < plan.Sends.Count; i++)
             {
+                OnSend?.Invoke(i);
+                if (plan.Final?.Invoke() is { } why)
+                {
+                    return Task.FromResult(new InjectionResult(i == 0 ? InjectionStatus.NothingTyped : InjectionStatus.Interrupted, $"stopped before typing: {why}"));
+                }
                 var (send, rows) = (plan.Sends[i], Rows());
                 if ((send.Expect ?? []).Any(e => e.Row >= rows.Count || rows[e.Row].TrimEnd(' ') != e.Text) || (send.Checks ?? []).Any(c => !c.Passes(rows)))
                 {
@@ -130,6 +145,61 @@ public sealed partial class AgentAnswerFlowTests
         Assert.Equal(AnswerOutcome.Unconfirmed, interrupted.Outcome);
         Assert.Contains("interrupted", interrupted.Reason);
         Assert.Single(codex.Typed);
+    }
+
+    // #8041 review: the person answers the call at the machine and Codex asks the same question again under another call,
+    // drawn exactly as before. The screen cannot tell them apart; the rollout can, and is read again after the screen
+    // (no key goes) and as each key is about to go (none goes after that).
+    [Fact]
+    public async Task A_Codex_question_answered_at_the_machine_while_the_screen_is_read_takes_no_key_of_the_stale_answer()
+    {
+        await AskSizeAsync();
+        codex.OnRead = () =>
+        {
+            codex.OnRead = null;
+            Fixture.Append(rollout, SizeAnswered("Small"));
+            Fixture.Append(rollout, Codex.Item(new { type = "function_call", name = "request_user_input", arguments = SizeArguments, call_id = "call_size_2" }, second++));
+        };
+        var entered = false;
+        codex.Entered = _ => entered = true;
+
+        var result = await CodexAnswerer().AnswerAsync(Request(CodexId, "call_size", Large));
+
+        Assert.False(entered);
+        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Empty(codex.Typed);
+    }
+
+    [Fact]
+    public async Task A_Codex_question_answered_at_the_machine_as_the_keys_go_takes_no_further_key()
+    {
+        await AskSizeAsync();
+        codex.Marked = 0;
+        codex.OnSend = i => { if (i == 1) { Fixture.Append(rollout, SizeAnswered("Small")); } };
+        var entered = false;
+        codex.Entered = _ => entered = true;
+
+        var result = await CodexAnswerer().AnswerAsync(Request(CodexId, "call_size", Large));
+
+        Assert.False(entered);
+        Assert.NotEqual(AnswerOutcome.Delivered, result.Outcome);
+    }
+
+    // #8041 review: a Codex question is claimed by its call id, not read as an approval's generation, so its card shows it
+    // claimed; and once it has gone from the session, the answer's words go as Copilot's and Claude's do.
+    [Fact]
+    public async Task A_Codex_answer_left_unconfirmed_shows_claimed_and_its_words_go_once_its_question_has_gone()
+    {
+        await AskSizeAsync();
+        var result = await CodexAnswerer().AnswerAsync(Request(CodexId, "call_size", Large), sender: "phone");
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.True(new AttemptLedger(ledger, clock).IsClaimed(source.Get(CodexId)!));
+        Assert.True(File.Exists(Words));
+
+        Fixture.Append(rollout, SizeAnswered("Small"));
+        await source.RefreshAsync();
+        Assert.Null(source.Get(CodexId)?.Question);
+        await Until(() => !File.Exists(Words));
     }
 
     [Fact]
