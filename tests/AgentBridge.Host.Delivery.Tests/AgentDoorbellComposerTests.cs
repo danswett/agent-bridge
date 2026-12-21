@@ -143,6 +143,20 @@ public sealed class AgentDoorbellComposerTests
         Assert.Single(screen.Submitted); Assert.Equal(Ring, screen.Input);
     }
 
+    // #8543 review Gz5rd: the turn changes after recovery's screen read, right before its Enter (the person recalled the line meanwhile):
+    // the Enter fence holds the saved turn again, so no key goes, and the evidence is retired.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void A_turn_begun_during_recovery_gets_no_Enter_and_retires_the_evidence(AgentKind agent)
+    {
+        string? turn = "t1";
+        var (composer, screen, _) = Open(agent, turn: () => turn);
+        Assert.Equal(DoorbellKeys.Submitted, composer.Type(S, Ring, () => true, () => true));
+        screen.Input = Ring;
+        Assert.NotEqual(true, composer.ReenterOwn(S, Ring, () => { turn = "t2"; return true; }));
+        turn = "t1"; Assert.False(composer.ReenterOwn(S, Ring, () => true));
+        Assert.Single(screen.Submitted); Assert.Equal(Ring, screen.Input);
+    }
+
     // The idle proof is held again at the paste's own fence: a turn starting between the look and the keys types nothing.
     [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
     public void A_turn_starting_right_before_the_paste_types_no_key(AgentKind agent)

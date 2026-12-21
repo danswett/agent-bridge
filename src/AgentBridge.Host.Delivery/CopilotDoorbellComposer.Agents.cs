@@ -25,8 +25,8 @@ internal sealed partial class CopilotDoorbellComposer
     bool AgentIdle(string session, SessionProcess p) =>
         process(session) == p && target(session) is { Status: SessionStatus.Idle, Question: null } now && now.ProcessId == p.Id;
 
-    Func<bool> AgentHeld(string session, SessionProcess p, Func<bool> fence, bool paste) =>
-        () => fence() && AgentIdle(session, p) && (effect?.Invoke(session, p, paste) ?? true);
+    Func<bool> AgentHeld(string session, SessionProcess p, Func<bool> fence, bool paste, Func<bool>? same = null) =>
+        () => fence() && AgentIdle(session, p) && (same?.Invoke() ?? true) && (effect?.Invoke(session, p, paste) ?? true);
 
     static Composer? AgentFind(AgentKind agent, IReadOnlyList<string> rows, int? max = null, string? reserved = null, ScreenCell? cursor = null) =>
         agent == AgentKind.Claude ? ClaudeComposer.Find(rows, max, reserved, cursor) : CodexComposer.Find(rows, max, reserved);
@@ -82,10 +82,11 @@ internal sealed partial class CopilotDoorbellComposer
     bool? AgentReenterOwn(string session, string text, Func<bool> enter)
     {
         if (AgentBound(session) is not ({ } p, var agent) || !entered.TryGetValue(session, out var mine) || mine != (p, text)) { return false; }
-        if (!enteredTurn.TryGetValue(session, out var turn) || target(session)?.Activity.Turn != turn)
-        { entered.TryRemove(session, out _); enteredTurn.TryRemove(session, out _); return false; }
-        var sent = AgentSubmit(session, p, agent, text, enter, recovery: true);
-        if (sent?.Status != InjectionStatus.Typed && (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost)))
+        bool Same() => enteredTurn.TryGetValue(session, out var turn) && target(session)?.Activity.Turn == turn;
+        if (!Same()) { entered.TryRemove(session, out _); enteredTurn.TryRemove(session, out _); return false; }
+        // Gz5rd: held again inside the Enter fence, after the screen read, so a turn begun meanwhile (a recall) gets no key.
+        var sent = AgentSubmit(session, p, agent, text, enter, recovery: true, Same);
+        if (!Same() || sent?.Status != InjectionStatus.Typed && (sent?.Status != InjectionStatus.NothingTyped || ReferenceEquals(sent, Lost)))
         { entered.TryRemove(session, out _); enteredTurn.TryRemove(session, out _); }
         return sent?.Status switch { InjectionStatus.Typed => true, InjectionStatus.NothingTyped => false, _ => null };
     }
@@ -93,7 +94,7 @@ internal sealed partial class CopilotDoorbellComposer
     // Unheld: no Enter sent, the words still ours; Lost: a whole read of the box without them. A box still empty or drawing the start of
     // the words is read again up to Redraw (the agent may not have drawn the paste yet, and Codex takes keys in slowly while it streams);
     // recovery reads once.
-    InjectionResult? AgentSubmit(string session, SessionProcess p, AgentKind agent, string text, Func<bool> enter, bool recovery)
+    InjectionResult? AgentSubmit(string session, SessionProcess p, AgentKind agent, string text, Func<bool> enter, bool recovery, Func<bool>? same = null)
     {
         var started = Stopwatch.GetTimestamp();
         ConsoleScreen? screen; IReadOnlyList<string>? rows; Composer? found;
@@ -107,7 +108,7 @@ internal sealed partial class CopilotDoorbellComposer
         if (!ReplyService.AgentExact(agent, box, text)) { return Unheld; }
         var pinned = box.ForHandoff(agent, rows, requireIdle: true);
         if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor))) { return Unheld; }
-        return Inject(p.Id, new KeySend("", SubmitKey.Enter, 0, 0, pinned.Rows, pinned.Checks), AgentHeld(session, p, enter, paste: false));
+        return Inject(p.Id, new KeySend("", SubmitKey.Enter, 0, 0, pinned.Rows, pinned.Checks), AgentHeld(session, p, enter, paste: false, same));
     }
 
     IReadOnlyList<string>? ReadRows(int id) => ReadScreen(id)?.Rows;

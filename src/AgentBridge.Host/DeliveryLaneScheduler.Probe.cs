@@ -31,6 +31,9 @@ internal sealed partial class DeliveryLaneScheduler
     readonly List<(string Session, string Text)> flags = [];
     // Incarnations whose probe sits whole in the box without its Enter, to submit as the composer's own text.
     readonly HashSet<DoorbellTarget> leftover = [];
+    // #8543 review Gz5ry: incarnations whose leftover spent its tries with its words still in the box; until the box empties, each
+    // refused fresh probe restarts the Reprobe cooldown.
+    readonly HashSet<DoorbellTarget> blocked = [];
     // Chief S54 P0 (Dec 16): recoveries of a probe whose Enter went but still sits in an idle box past its window, per incarnation.
     readonly Dictionary<DoorbellTarget, int> swept = [];
     const int MaxSweeps = 2;
@@ -187,7 +190,11 @@ internal sealed partial class DeliveryLaneScheduler
                 if (landed || !fresh && keys is not (MailboxDelivery.ProbeKeys.Landed or MailboxDelivery.ProbeKeys.Cleared)) { swept[target] = swept.GetValueOrDefault(target) + 1; }
                 // Its tries spent, a leftover stops being one and its probe's Reprobe cooldown starts now: no selection or wake before it.
                 var spent = !fresh && !landed && leftover.Contains(target) && swept.GetValueOrDefault(target) >= MaxSweeps;
-                if (spent) { leftover.Remove(target); }
+                if (spent) { leftover.Remove(target); blocked.Add(target); }
+                blocked.RemoveWhere(k => k.Session == session && (k != target || keys != MailboxDelivery.ProbeKeys.None || screen(session) is not { Empty: false }));
+                // #8543 review Gz5ry: a fresh probe refused by the spent leftover's words, still in the box, restarts the cooldown, so the
+                // lane is not retried every pass. (A person's own draft is not blocked: the probe goes as soon as the box empties.)
+                spent |= fresh && blocked.Contains(target);
                 // A probe that does not fit this console, or one a recovery cleared, is tried again at the next Reprobe (the console may
                 // widen); its mail stays held, never typed.
                 if (keys is MailboxDelivery.ProbeKeys.Landed or MailboxDelivery.ProbeKeys.Cleared || fresh && keys == MailboxDelivery.ProbeKeys.Unfit || spent)

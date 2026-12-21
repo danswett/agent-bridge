@@ -100,18 +100,26 @@ public sealed partial class MailboxDeliveryTests
         Assert.False(rig.Lane.HasPending(S));
         Assert.True(rig.Lane.WakeAt(S) > time.GetUtcNow());
         Assert.Empty(typed); Assert.Single(composer.Typed); Assert.True(composer.Holding); // no partial text submitted
+        // #8543 review Gz5ry: past Reprobe the owed fresh probe is refused by the words still in the box; each refusal renews the
+        // cooldown, so the lane is not retried every pass, and nothing is typed.
+        var passes = await Pump(rig, 3 * DeliveryLaneScheduler.Reprobe);
+        Assert.InRange(passes, 1, 6);
+        Assert.False(rig.Lane.HasPending(S)); Assert.True(rig.Lane.WakeAt(S) > time.GetUtcNow());
+        Assert.Empty(typed); Assert.Single(composer.Typed); Assert.Equal(0, composer.Entered); Assert.True(composer.Holding);
     }
 
     // The dispatch pump's contract, without its timers: a pass while work is pending (retried on its backoff), else sleep until WakeAt.
-    async Task Pump(Rig rig, TimeSpan span)
+    // Returns the passes that delivered.
+    async Task<int> Pump(Rig rig, TimeSpan span)
     {
-        var end = time.GetUtcNow() + span;
+        var end = time.GetUtcNow() + span; var delivered = 0;
         for (var pass = 0; pass < 2000 && time.GetUtcNow() < end; pass++)
         {
-            if (rig.Lane.HasPending(S)) { await rig.Lane.DeliverNextAsync(S); time.Advance(TimeSpan.FromSeconds(2)); continue; }
+            if (rig.Lane.HasPending(S)) { delivered++; await rig.Lane.DeliverNextAsync(S); time.Advance(TimeSpan.FromSeconds(2)); continue; }
             var wake = rig.Lane.WakeAt(S) is { } at && at < end ? at : end;
             time.Advance(wake > time.GetUtcNow() ? wake - time.GetUtcNow() : TimeSpan.FromSeconds(1));
         }
+        return delivered;
     }
 
     [Fact]
