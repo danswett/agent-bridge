@@ -164,6 +164,25 @@ public sealed class RosterShardAssemblyTests
         Apply(mixed[1]);
         Assert.Equal(1, resyncs);
     }
+    // #9117 review: a shard row is checked with every group the host validates, not only the ones the relay advertises.
+    [Fact]
+    public void A_shard_row_carrying_any_validated_metadata_group_keeps_the_machine_and_its_metadata()
+    {
+        string[] metadata = [AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Shared, AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Provenance,
+            AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Meter];
+        var rows = metadata.Select((m, i) =>
+        {
+            var row = JsonNode.Parse(AgentBridge.Transport.Tests.RegistryRoleMetadataTests.Record(m, i == 0 ? "builder-7" : null).GetProperty("sessions")[0].GetRawText())!;
+            row["id"] = $"{i + 1:x16}";
+            row["node"] = $"agent_bridge_{i + 1:x16}";
+            return ($"session-{i + 1:x64}", row.ToJsonString());
+        }).ToList();
+        var machine = Read(Pages([.. rows, ("launch", """{"v":1}""")], pages: 2));
+        Assert.False(machine.Truncated);
+        Assert.Equal(3, machine.Sessions.Count);
+        Assert.All(machine.Sessions, s => Assert.NotNull(s.Metadata));
+    }
+
     [Theory]
     [InlineData("{}")]
     [InlineData("""{"id":"00000000000000aa","node":null,"state":"idle","since":"2026-12-12T08:00:00Z"}""")]

@@ -26,16 +26,31 @@ public static class RosterRoleMetadata
     public static IReadOnlySet<string> Advertised { get; } = new HashSet<string>(["displayRole"], StringComparer.Ordinal);
 
     // `named`: the row carries a top-level name, which a known name group describes.
-    public static JsonElement Read(JsonElement value, bool named, IReadOnlySet<string>? groups = null) =>
-        Envelope(value, "session", 1 + "\"metadata\":".Length, 1024, 7, Sources, (groups ?? Advertised).Contains, (group, payload, o) => Payload(group, payload, named, o));
+    // `reencoded`: the value has been rewritten since the relay measured it (RelayRegistryCache), so its budget is the shortest encoding.
+    public static JsonElement Read(JsonElement value, bool named, IReadOnlySet<string>? groups = null, bool reencoded = false) =>
+        Envelope(value, "session", 1 + "\"metadata\":".Length, 1024, 7, Sources, (groups ?? Advertised).Contains, (group, payload, o) => Payload(group, payload, named, o), reencoded);
+
+    static int Shortest(JsonElement e) => e.ValueKind switch
+    {
+        JsonValueKind.Object => 1 + e.EnumerateObject().Sum(p => Text(p.Name) + 2 + Shortest(p.Value)) + (e.EnumerateObject().Any() ? 0 : 1),
+        JsonValueKind.Array => 1 + e.EnumerateArray().Sum(v => Shortest(v) + 1) + (e.GetArrayLength() > 0 ? 0 : 1),
+        JsonValueKind.String => Text(e.GetString()!),
+        _ => e.GetRawText().Length,
+    };
+
+    static int Text(string s) => 2 + Encoding.UTF8.GetByteCount(s) + s.Sum(c => c is '"' or '\\' or '\b' or '\f' or '\n' or '\r' or '\t' ? 1 : c < ' ' ? 5 : 0);
 
     // The shared envelope: `o` plus closed groups, each [index, value] using an observation from that group's sources.
     // `charged` is the key, its colon and the comma before it; `admitted` filters the groups this caller accepts.
     internal static JsonElement Envelope(JsonElement value, string what, int charged, int budget, int maxObservations,
-        Dictionary<string, string[]> sources, Func<string, bool> admitted, Action<string, JsonElement, JsonElement> payload)
+        Dictionary<string, string[]> sources, Func<string, bool> admitted, Action<string, JsonElement, JsonElement> payload, bool reencoded = false)
     {
         var raw = value.GetRawText();
-        if (Encoding.UTF8.GetByteCount(raw) + charged > budget) { throw new InvalidDataException($"{what} metadata exceeds its byte budget"); }
+        int size;
+        // A re-encoder may escape what the wire sent plain (`+` as \u002B); the shortest encoding never exceeds what the relay measured.
+        try { size = reencoded ? Shortest(value) : Encoding.UTF8.GetByteCount(raw); }
+        catch (InvalidOperationException) { throw new InvalidDataException($"invalid {what} metadata text"); }
+        if (size + charged > budget) { throw new InvalidDataException($"{what} metadata exceeds its byte budget"); }
         try
         {
             using var doc = StrictJson.Parse(Encoding.UTF8.GetBytes(raw), "metadata");

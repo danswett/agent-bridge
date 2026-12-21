@@ -19,8 +19,9 @@ public static class RosterMachineMetadata
         ["counts"] = ["host-observed"],
     };
 
-    public static JsonElement Read(JsonElement value) =>
-        RosterRoleMetadata.Envelope(value, "machine", 1 + $"\"{Member}\":".Length, 512, 4, Sources, Sources.ContainsKey, Payload);
+    // `reencoded` as for session metadata (RosterRoleMetadata.Read).
+    public static JsonElement Read(JsonElement value, bool reencoded = false) =>
+        RosterRoleMetadata.Envelope(value, "machine", 1 + $"\"{Member}\":".Length, 512, 4, Sources, Sources.ContainsKey, Payload, reencoded);
 
     static void Payload(string group, JsonElement payload, JsonElement o)
     {
