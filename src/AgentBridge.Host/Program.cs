@@ -608,6 +608,8 @@ async Task<int> ServeAsync(HostHandover handover)
     // typist goes through one fence, so nothing typed or read acts on an inbox-owned session. A session is inbox-owned only once keeper.session
     // persists it (agents.headless.copilot on); until then no store exists and nothing changes.
     using var hostInbox = new HostInbox(Path.Combine(identity.Folder, "inbox"), () => identity.Account?.AccountId, () => DateTimeOffset.UtcNow, Log);
+    // #8568: the host acks its settled mail and collects it past retention itself, and raises attention if the store stays at its cap.
+    hostInbox.StartSweeping(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(15));
     var inputOwnership = new InboxInputOwnership(hostInbox.Owns, Log);
     // Before the source starts, so a headless session listed at start already reads as its fleet name. Only a title: a store that
     // can't be read leaves it the agent's own, where typing fails closed (InboxInputOwnership).
