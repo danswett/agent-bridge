@@ -128,6 +128,9 @@ test('launch options leave out launchers this app does not know and anything unr
   assert.equal(readLaunchOptions({ version: '4' }).version, undefined);
   assert.equal(readLaunchOptions({ headless: false }).headless, false);
   assert.equal(readLaunchOptions({ headless: 'true' }).headless, null);
+  // #8558: the permissions a headless launch needs, as the machine says them.
+  assert.equal(o.headlessPermissions, null);
+  assert.equal(readLaunchOptions({ headless: true, headlessPermissions: 'allowAll' }).headlessPermissions, 'allowAll');
   assert.deepEqual([o.agents[0].headless, o.agents[0].plan], [false, false]);
   const codex = readLaunchOptions({ agents: [{ id: 'codex', label: 'Codex', kind: 'codex', headless: true, plan: true }, { id: 'copilot', label: 'Copilot', kind: 'copilot', headless: 'yes', plan: 1 }] }).agents;
   assert.deepEqual(codex.map((a) => [a.headless, a.plan]), [[true, true], [false, false]]);

@@ -210,6 +210,7 @@ namespace AgentBridge.App
         public SessionView()
         {
             pinEnd = true;
+            pinLog = PinLines.Add;
             HistoryColumn = new() { Layout = () =>
             {
                 Scroller.ScrollableHeight = MeasuredExtent ?? 100 + historyShown.Count * 100;
@@ -218,6 +219,7 @@ namespace AgentBridge.App
             HookConversationInput(Scroller);
         }
         public Microsoft.UI.Xaml.Controls.ScrollViewer Scroller => ConversationScroll!;
+        public List<string> PinLines { get; } = [];
         public double? MeasuredExtent { get; set; }
         public Action? LayoutDuringMeasure { get; set; }
         public bool Pinned => pinEnd;

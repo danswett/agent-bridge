@@ -77,6 +77,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // process may be the session of (#3644). Null where nothing launches (a read-only command).
     public Func<IReadOnlyList<PendingCodexLaunch>>? PendingCodexLaunches { get; set; }
     public Func<IReadOnlyList<PendingCopilotLaunch>>? PendingCopilotLaunches { get; set; }
+    // #8665: the sessions headless keepers named, by the pid of the `copilot --acp` runtime running under each keeper. ACP session/load (a
+    // resume) takes no lock and the runtime's command line names no session, so this is the only link from that runtime to its session.
+    public Func<IReadOnlyList<AgentProcess>, IReadOnlyDictionary<int, string>>? HeadlessSessions { get; set; }
     public Func<string, QueueDeferral?>? QueueDeferral { get; set; }
     public Func<string, (string? Text, DateTimeOffset At)?>? DisplayTitle { get; set; }
     // The host's fleet name for a session: its title while the agent itself names it nothing (a headless
@@ -717,8 +720,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 && p.StartedAt >= l.StartedAt && _time.GetUtcNow() < l.Until)).Select(p => p.Id).ToHashSet();
             var holds = new List<string>();
             var relaunchWrappers = new HashSet<int>();
-            var sessions = CopilotDiscovery.Find(_options.CopilotHome, observed.Processes.Where(p => !preparing.Contains(p.Id)).ToList(), holds, observed.Unidentified,
-                observed.CopilotRelaunchOf, relaunchWrappers);
+            var listed = observed.Processes.Where(p => !preparing.Contains(p.Id)).ToList();
+            var runtimes = listed.Where(p => CommandLine.CopilotSessionId(p.CommandLine) is null && CommandLine.IsCopilotAcp(p.CommandLine)).ToList();
+            var keeperNamed = runtimes.Count > 0 ? HeadlessSessions?.Invoke(runtimes) : null;
+            var sessions = CopilotDiscovery.Find(_options.CopilotHome, listed, holds, observed.Unidentified,
+                observed.CopilotRelaunchOf, relaunchWrappers, keeperNamed);
             var accounted = sessions.Where(s => s.ProcessId is not null).Select(s => s.ProcessId!.Value).ToHashSet();
             // #7432: a CLI's self-relaunch wrapper is its session's once the child it waits on is accounted for (a chain of them, each in turn).
             for (var more = true; more;)

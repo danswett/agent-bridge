@@ -8,15 +8,24 @@ namespace AgentBridge.App.Core.FleetView
     // A Fleet page card (ui.md §6.6.1) as the page binds it: its words from the roster (FleetCard), the person's disclosure state, and the
     // machine's actions (launch, updates, diagnose, forget) from its existing row, matched by machine id. Actions call host commands; no word
     // on the card comes from them (owner rule, Dec 15).
-    public sealed class FleetCardViewModel(FleetCard card, bool narrow) : Observable
+    public sealed class FleetCardViewModel : Observable
     {
-        bool runningOpen = !narrow, showAll;
+        FleetCard card;
+        bool runningOpen, showAll;
         MachineRowViewModel? actions;
+        readonly ObservableCollection<FleetSessionRow> rows = [];
+
+        public FleetCardViewModel(FleetCard card, bool narrow)
+        {
+            this.card = card;
+            runningOpen = !narrow;
+            Reconcile();
+        }
 
         public FleetCard Card
         {
             get => card;
-            internal set { if (card != value) { card = value; RaiseAll(); } }
+            internal set { if (card != value) { card = value; Reconcile(); RaiseAll(); } }
         }
 
         public string Id => card.Id;
@@ -26,6 +35,7 @@ namespace AgentBridge.App.Core.FleetView
         public bool Online => card.Online;
         // Health is not in the roster yet (#4974, F3): its not-reported form, never a guess. Offline: when it was last seen (§6.6.1 rule 12).
         public string HealthText => card.Online ? "Not measured yet" : card.OfflineLine ?? "Offline";
+        public string HealthIcon => MachineTile.Health(!card.Online, null).Icon;
         public bool HasRunning => card.Running is not null;
         public string RunningLine => card.Running?.Line ?? "";
 
@@ -33,10 +43,40 @@ namespace AgentBridge.App.Core.FleetView
         public bool RunningOpen
         {
             get => runningOpen;
-            set { if (Set(ref runningOpen, value)) { Raise(nameof(RunningRows)); Raise(nameof(ShowAllText)); Raise(nameof(RunningName)); } }
+            set { if (Set(ref runningOpen, value)) { Reconcile(); Raise(nameof(ShowAllText)); Raise(nameof(RunningName)); Raise(nameof(PreviewSlots)); Resized(); } }
         }
 
-        public IReadOnlyList<FleetSessionRow> RunningRows => runningOpen && card.Running is { } r ? (showAll ? r.Rows : r.First) : [];
+        // Changes only when the person opens, closes or shows all: the preview keeps its footprint across a refresh (rule 14).
+        public int PreviewEpoch { get; private set; }
+
+        void Resized()
+        {
+            PreviewEpoch++;
+            Raise(nameof(PreviewEpoch));
+        }
+
+        // One collection for the card's life, its rows matched by node across a refresh: the page keeps each row it drew (and the focus
+        // on its button); only a row whose words changed is replaced, in place (rule 14).
+        public IReadOnlyList<FleetSessionRow> RunningRows => rows;
+
+        // The open preview's place: its five rows and Show all, held whatever the count, so a refresh never grows it (rule 14). After
+        // Show all the list is the person's to grow.
+        public int PreviewSlots => runningOpen && !showAll && card.Running is not null ? FleetRunning.Preview + 1 : 0;
+
+        void Reconcile()
+        {
+            IReadOnlyList<FleetSessionRow> want = runningOpen && card.Running is { } r ? (showAll ? r.Rows : r.First) : [];
+            for (var i = 0; i < want.Count; i++)
+            {
+                var at = -1;
+                for (var j = i; j < rows.Count; j++) { if (rows[j].Node == want[i].Node) { at = j; break; } }
+                if (at < 0) { rows.Insert(i, want[i]); continue; }
+                if (at != i) { rows.Move(at, i); }
+                if (rows[i] != want[i]) { rows[i] = want[i]; }
+            }
+            while (rows.Count > want.Count) { rows.RemoveAt(rows.Count - 1); }
+        }
+
         public string? ShowAllText => runningOpen && !showAll ? card.Running?.ShowAll : null;
         public string RunningName => $"Running, {RunningLine}, {(runningOpen ? "expanded" : "collapsed")}";
 
@@ -44,11 +84,24 @@ namespace AgentBridge.App.Core.FleetView
         {
             if (showAll) { return; }
             showAll = true;
-            Raise(nameof(RunningRows));
+            Reconcile();
             Raise(nameof(ShowAllText));
+            Raise(nameof(PreviewSlots));
+            Resized();
         }
 
         public MachineRowViewModel? Actions { get => actions; internal set => Set(ref actions, value); }
+    }
+
+    // The page's equal-width grid by the page's width (ui.md §6.6.1 rules 10 and 11): one column under 760 px, at most 640 px wide,
+    // two from 760, three from 1100 and four from 1500.
+    public static class FleetLayout
+    {
+        public const double NarrowUnder = 760, SingleMax = 640;
+
+        public static bool Narrow(double width) => width < NarrowUnder;
+
+        public static int Columns(double width) => width < NarrowUnder ? 1 : width < 1100 ? 2 : width < 1500 ? 3 : 4;
     }
 }
 
@@ -58,6 +111,9 @@ namespace AgentBridge.App.Core
     {
         public ObservableCollection<FleetCardViewModel> FleetCards { get; } = [];
         public string FleetPageSummary { get; private set; } = "";
+        // The cards show once a roster has been read; until then the page keeps its machine rows. fleet.list admits only connections
+        // that passed agent.hello, which this app's does not yet (#7737 review), so a refusal must not empty the page.
+        public bool FleetCardsShown => fleetRoster is not null;
 
         // The last roster read whole, and whether the latest read was. A failed read keeps the machines, every figure unconfirmed.
         FleetRoster? fleetRoster;
@@ -97,9 +153,18 @@ namespace AgentBridge.App.Core
             }
             catch (Exception e) when (e is HostErrorException or IOException or TimeoutException or InvalidOperationException or JsonException or OperationCanceledException) { }
             finally { Volatile.Write(ref rosterReading, 0); }
+            var shown = FleetCardsShown;
             if (read is not null) { fleetRoster = read; }
             rosterCurrent = read is not null;
             SyncFleetCards();
+            if (shown != FleetCardsShown) { Raise(nameof(FleetCardsShown)); }
+        }
+
+        // A Needs you row opened from its card: the session as the lane opens it (rule 5, §6.1), keyboard focus with it.
+        public void OpenFleetSession(FleetCardViewModel card, FleetSessionRow row)
+        {
+            if (!row.CanOpen) { return; }
+            Open(card.Id == LocalMachineId ? Machine.LocalKey : card.Id, row.SessionId, focus: true);
         }
 
         // The cards in the page's order; a card keeps its disclosure state, and takes its machine's actions from its row.
@@ -122,7 +187,8 @@ namespace AgentBridge.App.Core
                 if (at < 0) { FleetCards.Insert(i, want[i]); }
                 else if (at != i) { FleetCards.Move(at, i); }
             }
-            if (FleetPageSummary != page.Summary) { FleetPageSummary = page.Summary; Raise(nameof(FleetPageSummary)); }
+            var summary = FleetCardsShown ? page.Summary : FleetSummary;
+            if (FleetPageSummary != summary) { FleetPageSummary = summary; Raise(nameof(FleetPageSummary)); }
         }
     }
 }

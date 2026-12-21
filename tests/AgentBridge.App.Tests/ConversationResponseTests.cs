@@ -90,7 +90,7 @@ public sealed class ConversationResponseTests
                 bool ReaderScrolling => scrolling;
                 double? anchoring, keyTarget;
                 string shownHistory = "probe";
-                int pinReleases, responseAnchors;
+                int pinReleases, responseAnchors, endKeepsQueued;
                 object? restoreReading, navigationPending;
                 DrawTimer? historyDraw = null;
                 readonly HashSet<uint> scrollbarPointers = [];
@@ -99,6 +99,8 @@ public sealed class ConversationResponseTests
                 readonly Rows HistoryRows = new();
                 (string Id, double Top)? reading;
                 void SetEndPin(bool value) => pinEnd = value;
+                void EndKeepQueued() => endKeepsQueued++;
+                void EndKeepDone() => endKeepsQueued--;
                 bool UpdateConversationLayout(FrameworkElement content) { content.UpdateLayout(); return true; }
                 bool HistoryAtEnd() => atEnd;
                 (string Id, double Top)? ReadingHistory() => reading;

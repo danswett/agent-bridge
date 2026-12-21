@@ -15,6 +15,7 @@ namespace AgentBridge.Host;
 // Audited under the host's own principal. Not yet here: the expects-reply marker and the reaper effect adapter (#4887).
 // idleReviewer: a session whose current process an agent launched with displayRole reviewer (never a resume or a lead) ends the same way, held
 // ReviewerGrace instead, so one-off readers stop piling up without --end-when-idle and a reader paired with another keeps its pause.
+// A reviewer launched with endWhenIdle stated false is no idle reviewer and is never ended this way (Chief S55, Dec 19).
 // Both ends run unless the person states agents.endWhenIdle.enabled false (AgentPolicy.IdleEndOn): no owner press is needed (Chief S53
 // ruling, Dec 13, for reviewers; Chief S54, Dec 16, for --end-when-idle, whose opt-in left off kept headless sessions alive unsaid).
 // #6783 (Chief S54 ruling, Dec 15): a reviewer whose last turn ended on an agent error (Error attention: a provider decline, a model

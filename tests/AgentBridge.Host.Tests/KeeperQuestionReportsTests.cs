@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Threading.Channels;
 using AgentBridge.Host;
@@ -45,12 +46,13 @@ public sealed class KeeperQuestionReportsTests
         { Retry = TimeSpan.FromMilliseconds(10) };
         var events = Channel.CreateUnbounded<RuntimeEvent>();
         using var stop = new CancellationTokenSource();
-        var running = reports.RunAsync(events.Reader.ReadAllAsync(), stop.Token);
+        var handled = 0;
+        var running = reports.RunAsync(Counted(events.Reader, () => Interlocked.Increment(ref handled)), stop.Token);
 
         events.Writer.TryWrite(new(1, "question", null, "acp-turn-1", first, null));
         events.Writer.TryWrite(new(2, "question", null, "acp-turn-1", closed, null));
         events.Writer.TryWrite(new(3, "question-closed", null, null, closed, null));
-        await Until(() => { lock (log) { return log.Count >= 2; } });
+        await Until(() => { lock (log) { if (log.Count < 2) { return false; } } return Volatile.Read(ref handled) >= 3; }); // closed before the host is back
         current.Fails = false; // the host is back: the open form's report goes through, the closed one's never does
         await Until(() => current.Questions().Length > 0);
         Assert.Equal([first.ToString("D")], current.Questions());
@@ -60,13 +62,23 @@ public sealed class KeeperQuestionReportsTests
 
         events.Writer.TryWrite(new(4, "question", null, "acp-turn-1", second, null));
         events.Writer.TryWrite(new(5, "question-resolved", null, null, first, null));
-        await Until(() => current.Questions().Length == 2);
+        await Until(() => current.Questions().Length == 2 && Volatile.Read(ref handled) >= 5);
         var renamed = new Conn();
         await reports.ReportAllAsync(renamed, default);
         Assert.Equal([second.ToString("D")], renamed.Questions());
 
         stop.Cancel();
         await running;
+    }
+
+    // Counts each event once RunAsync has handled it (asked for the next), so the test acts only after an event has taken effect.
+    static async IAsyncEnumerable<RuntimeEvent> Counted(ChannelReader<RuntimeEvent> reader, Action handled, [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await foreach (var e in reader.ReadAllAsync(ct))
+        {
+            yield return e;
+            handled();
+        }
     }
 
     static async Task Until(Func<bool> done)

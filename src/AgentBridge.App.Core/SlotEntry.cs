@@ -59,10 +59,18 @@ public static class SlotEntry
 
     static Launch Current(string root, SlotPointer pointer, string entry, Action<string>? log)
     {
-        SlotPointer.Snapshot? snapshot;
-        try { snapshot = pointer.Read(log); }
-        catch (Exception e) when (SlotPointer.Damaged(e) || e is System.Text.Json.JsonException) { return LegacyFallback(root, entry, e, log); }
-        return snapshot is null ? Legacy(root, entry) : Pinned(snapshot, entry);
+        // A package that is there but held by another program (a scanner, a backup) is busy, not missing: tried again
+        // for a couple of seconds, then refused as busy, never as a slot to repair (#8385).
+        for (var attempt = 1; ; attempt++)
+        {
+            try { return pointer.Read(log) is { } snapshot ? Pinned(snapshot, entry) : Legacy(root, entry); }
+            catch (PackageMismatchException e) when (pointer.Busy())
+            {
+                if (attempt < 5) { Thread.Sleep(500); continue; }
+                throw new PackageMismatchException($"Slot package busy: another program holds it open, so the slot could not be verified ({e.Message}) Close what holds it, or try again in a moment.");
+            }
+            catch (Exception e) when (SlotPointer.Damaged(e) || e is System.Text.Json.JsonException) { return LegacyFallback(root, entry, e, log); }
+        }
     }
 
     static Launch LastHealthy(string root, SlotPointer pointer, SlotPointer.Target previous, string entry, Action<string>? log)
@@ -73,8 +81,12 @@ public static class SlotEntry
         return Pinned(snapshot, entry);
     }
 
+    // Never for a slot whose package is gone or changed and whose files no longer match their kept verification: legacy
+    // current is then the release from before slots, a silent downgrade the slot's host refuses (Dec 18, 2026).
     static Launch LegacyFallback(string root, string entry, Exception failure, Action<string>? log)
     {
+        if (failure is PackageMismatchException)
+        { throw new PackageMismatchException($"Slot package missing: repair needed ({failure.Message} The slot can't be verified or extracted again, and the older legacy current is not started in its place; reinstall, or put the package back.)"); }
         if (!File.Exists(Path.Combine(root, "current", entry))) { ExceptionDispatchInfo.Throw(failure); }
         log?.Invoke($"stable-entry fallback: no usable slot ({failure.GetType().Name}: {failure.Message}); starting legacy current\\{entry}");
         return Legacy(root, entry);
@@ -103,6 +115,18 @@ public static class SlotEntry
         if (root is null) { return null; }
         SlotPointer.NoLinks(root);
         return File.Exists(Path.Combine(root, "Update.exe")) ? root : null;
+    }
+
+    // The legacy app an app running from a slot moves onto once slots are off (#8860): an older host in current\ admits only
+    // current\AgentBridge.exe. Null for an app already in current\, one outside an installation, or no legacy app to run.
+    public static string? LegacyAppFor(string appFolder)
+    {
+        if (RootForPayload(appFolder) is not { } root) { return null; }
+        var current = Path.Combine(root, "current");
+        if (string.Equals(Path.TrimEndingDirectorySeparator(Path.GetFullPath(appFolder)), current, StringComparison.OrdinalIgnoreCase)) { return null; }
+        var app = Path.Combine(current, "AgentBridge.exe");
+        SlotPointer.NoLinks(app);
+        return File.Exists(app) ? app : null;
     }
 
     public static string? StablePath(string payload, string entry)

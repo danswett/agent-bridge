@@ -45,6 +45,25 @@ public sealed class CopilotStartupTests
         Assert.Empty(source.Snapshot());
     }
 
+    // #8665: a resumed keeper's `copilot --acp` names no session and ACP session/load takes no lock, so only its keeper says whose it is.
+    [Fact]
+    public async Task A_keepers_acp_runtime_without_a_lock_is_the_process_of_the_session_its_keeper_named()
+    {
+        using var f = new Fixture();
+        var at = f.Time.GetUtcNow();
+        const string Acp = @"""C:\Users\u\AppData\Local\GitHubCopilotCLI\copilot.exe"" --acp";
+        const string Console = @"""C:\Users\u\AppData\Local\GitHubCopilotCLI\copilot.exe""";
+        var listing = new Listing { Processes = [new("copilot", 100, at, Acp), new("copilot", 200, at, Console)] };
+        Fixture.Append(f.CopilotSession(Id, lockPid: null), Copilot.User("before the update", 1));
+        await using var source = new SessionSource(f.Options(), listing, f.Time);
+        var asked = new List<int>();
+        source.HeadlessSessions = runtimes => { asked.AddRange(runtimes.Select(p => p.Id)); return runtimes.ToDictionary(p => p.Id, _ => Id); };
+        await source.RefreshAsync();
+        Assert.Equal([100], asked);
+        Assert.Equal(Id, Assert.Single(source.Snapshot()).Id);
+        Assert.Equal(100, source.ProcessOf(Id)?.Id);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -12,8 +12,9 @@ internal sealed record PinFetch(RelayRoster? Roster, string? Account, string? Re
 // terminal typing the fingerprint they compared out of band; show reads back only what is pinned.
 internal static class RosterPinCommands
 {
-    public static CallerGuard Guard(Func<IReadOnlyList<KnownProcess>> known, Func<string?> processPath) =>
-        new(known, null, hostImage: processPath());
+    public static CallerGuard Guard(Func<IReadOnlyList<KnownProcess>> known, Func<string?> processPath, Func<int, uint?>? sessionOf = null, Func<int?>? scheduler = null) =>
+        new(known, null, hostImage: processPath(),
+            sessionOf: sessionOf ?? (OperatingSystem.IsWindows() ? CallerGuard.SessionOf : null), scheduler: scheduler ?? CallerGuard.SchedulerProcess);
 
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, Func<Caller> caller, bool credential, Func<string?>? typed,
         Func<string, CancellationToken, Task<PinFetch>> fetch, Func<TimeSpan> clock, TextWriter output, TextWriter error,

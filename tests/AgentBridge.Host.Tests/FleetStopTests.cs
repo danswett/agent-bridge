@@ -1276,6 +1276,20 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal(proven, FleetStopCommands.EndsWhenIdle(requests, id, launchedBy));
         Assert.Equal(proven ? key : null, FleetStopCommands.ReviewerRequest(requests, id, launchedBy));
     }
+    // Chief S55 (Dec 19): a reviewer launched with endWhenIdle stated false is kept; the reviewer idle end is only for one left unsaid (or true).
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void A_reviewer_launched_with_end_when_idle_false_is_no_idle_reviewer(bool? endWhenIdle, bool ends)
+    {
+        var requests = AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(Folder, requestClock).Store!;
+        var key = AgentPipeLaunch.Key("agent:fixture/launcher", "r-kept");
+        requests.Enqueue(key, "launch", new LaunchRequest { Request = "r-kept", EndWhenIdle = endWhenIdle, DisplayRole = "reviewer" });
+        Assert.True(requests.Begin(key) && requests.Fail(key, "unconfirmed"));
+        var launch = AgentPipeLaunch.LaunchIdOfRecord(key)!.Value;
+        Assert.Equal(ends ? key : null, FleetStopCommands.ReviewerRequest(requests, id, (request, session) => request == launch && session == id));
+    }
 
     // An agent has no override: only a person ends a standing worker (#6860); an includeStanding field is an unknown one.
     [Fact]

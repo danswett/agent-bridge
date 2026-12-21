@@ -41,6 +41,13 @@ public sealed class AgentSetupService(StandaloneHooks hooks, Func<string?> readO
         finally { mutations.Release(); }
     }
 
+    public IReadOnlyList<string> ReconcileMcp()
+    {
+        mutations.Wait(stopping);
+        try { return readOnly() is null ? hooks.ReconcileMcp() : []; }
+        finally { mutations.Release(); }
+    }
+
     public async Task<AgentSetupResult> ApplyAsync(AgentSetupRequest request)
     {
         var agent = request.Agent == "agency" ? "copilot" : request.Agent;

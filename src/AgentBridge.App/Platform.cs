@@ -190,6 +190,10 @@ sealed class VelopackUpdater(Func<bool> prereleases, IUiDispatcher ui, string pr
             ?? throw new PackageMismatchException($"the release feed gives no checksum for {target.Version}, so its package cannot be verified");
         var file = PackageFile(target) ?? throw new PackageMismatchException("the folder Velopack keeps packages in can't be told, so the package can't be verified");
         DownloadMark.DropMismatch(file, expected);
+        // Velopack's download deletes every other *.nupkg in its folder, a slot's cached package among them (Dec 18,
+        // 2026): those the pointer and ledger name are moved to a name it leaves alone first, or nothing is downloaded.
+        if (VelopackLocator.IsCurrentSet && VelopackLocator.Current.RootAppDir is { Length: > 0 } root && await Task.Run(() => SlotMigration.Relocate(root, log)) is { } why)
+        { throw new IOException($"{target.Version} was not downloaded: {why}"); }
         downloader.Report = (count, total) => ui.Post(() => bytes(count, total));
         try { await from.DownloadUpdatesAsync(release, p => ui.Post(() => progress(p))); }
         finally { downloader.Report = null; }

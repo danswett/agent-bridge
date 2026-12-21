@@ -4,6 +4,7 @@
 import { sleep } from './bytes.js';
 import { clearReplies, replyAccount, withReplies } from './reply-state.js';
 import { clearLaunches } from './launch-state.js';
+import { clearAnswers } from './answer-state.js';
 
 export async function startDeviceFlow(base) {
   const r = await fetch(`${base}/v1/auth/device`, { method: 'POST' });
@@ -51,7 +52,7 @@ export const accountStore = {
     return withReplies(storage, () => {
       const previous = replyAccount(this.load(storage));
       storage.setItem(ACCOUNT, JSON.stringify(account));
-      if (previous !== replyAccount(account)) { clearReplies(previous, storage); clearLaunches(previous, storage); }
+      if (previous !== replyAccount(account)) { clearReplies(previous, storage); clearLaunches(previous, storage); clearAnswers(previous, storage); }
     });
   },
   clear(storage = localStorage) {
@@ -60,6 +61,7 @@ export const accountStore = {
       storage.removeItem(ACCOUNT);
       clearReplies(previous, storage);
       clearLaunches(previous, storage);
+      clearAnswers(previous, storage);
     });
   },
 };

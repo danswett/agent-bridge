@@ -67,6 +67,15 @@
                        AutomationProperties.LiveSetting="Polite" Foreground="{x:Bind local:Ui.ToneBrush(Card.Window.StatusTone), Mode=OneWay}" />
         </StackPanel>
 
+        <StackPanel Spacing="4" Visibility="{x:Bind local:Ui.Some(Card.ClearInput), Mode=OneWay, FallbackValue=Collapsed}">
+            <Button Content="Clear input box" AutomationProperties.AutomationId="ClearSessionInput"
+                    IsEnabled="{x:Bind Card.ClearInput.CanPress, Mode=OneWay, FallbackValue=False}" Click="OnClearInput" />
+            <TextBlock Text="{x:Bind Card.ClearInput.StatusText, Mode=OneWay}" TextWrapping="Wrap" Style="{StaticResource AbTypeMeta}"
+                       local:ReceiptMarkView.Urgent="{x:Bind Card.ClearInput.AnnouncementUrgent, Mode=OneWay}"
+                       local:ReceiptMarkView.Announcement="{x:Bind Card.ClearInput.Announcement, Mode=OneWay}"
+                       AutomationProperties.LiveSetting="Polite" Foreground="{x:Bind local:Ui.ToneBrush(Card.ClearInput.StatusTone), Mode=OneWay}" />
+        </StackPanel>
+
         <StackPanel Spacing="8" Visibility="{x:Bind local:Ui.Some(Card.FleetName), Mode=OneWay, FallbackValue=Collapsed}">
             <TextBlock Text="{x:Bind Card.FleetName.Disclosure, Mode=OneWay}" TextWrapping="Wrap"
                        Style="{StaticResource AbTypeMeta}" AutomationProperties.AutomationId="FleetNameDisclosure" />

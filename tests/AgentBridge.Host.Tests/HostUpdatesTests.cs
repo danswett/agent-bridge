@@ -278,8 +278,10 @@ public sealed class HostUpdatesTests : IDisposable
 
         var sync = Assert.Throws<InvalidOperationException>(() => updates.ApplyAndRestart(release));
         var async = await Assert.ThrowsAsync<InvalidOperationException>(() => updates.ApplyAndRestartAsync(release));
+        // Nor is it downloaded for an install that is refused: Velopack's download deletes a slot's cached package.
+        var download = await Assert.ThrowsAsync<InvalidOperationException>(() => updates.DownloadAsync(release, _ => { }, CancellationToken.None));
 
-        foreach (var why in new[] { sync.Message, async.Message })
+        foreach (var why in new[] { sync.Message, async.Message, download.Message })
         {
             Assert.Equal(refused, why.Contains("install from the app", StringComparison.Ordinal));
         }

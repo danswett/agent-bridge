@@ -13,7 +13,17 @@ public class CriticalReleaseTests
     const string Override = "!(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train')";
     static readonly string Sha = new('a', 40);
 
-    static string Root => ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+    // #8662: found without git, so the untagged YAML facts start no process under Category!=Process.
+    static string Root
+    {
+        get
+        {
+            var root = AppContext.BaseDirectory;
+            while (!File.Exists(Path.Combine(root, "AgentBridge.slnx")))
+                root = Path.GetDirectoryName(root) ?? throw new InvalidOperationException("No AgentBridge.slnx above the test's output.");
+            return root;
+        }
+    }
 
     static YamlMappingNode Ci()
     {
@@ -56,6 +66,7 @@ public class CriticalReleaseTests
     }
 
     [Fact]
+    [Trait("Category", "Process")]
     public void A_critical_release_on_main_with_a_reason_passes_the_plan_guard_without_reading_anything()
     {
         var (code, output) = RunGuard("true", "the relay drops every message", "refs/heads/main");
@@ -64,6 +75,7 @@ public class CriticalReleaseTests
     }
 
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("true", "", "refs/heads/main", "false", "critical-release needs critical-reason")]
     [InlineData("true", " \t\n", "refs/heads/main", "false", "critical-release needs critical-reason")]
     [InlineData("true", "a reason", "refs/heads/fix", "false", "critical-release only on main")]
@@ -89,6 +101,7 @@ public class CriticalReleaseTests
     };
 
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("dev")]
     [InlineData("train")]
     public void A_release_dispatch_of_a_validated_unreleased_commit_passes_the_plan_guard(string release)
@@ -101,6 +114,7 @@ public class CriticalReleaseTests
     }
 
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("ci.yml/runs?head_sha=", "failure", "dev", "R0 (ci.yml's push run) for")]
     [InlineData("ci.yml/runs?head_sha=", "none", "train", "R0 (ci.yml's push run) for")]
     [InlineData("full.yml/runs", "none", "train", "R1 (full.yml, Full")]
@@ -121,6 +135,7 @@ public class CriticalReleaseTests
 
     // Fable plan 6.1: the train may name a commit behind main's head, which must be on main's line and follow the latest release.
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("train", "", "", null)]
     [InlineData("dev", "", "", "commit is the train's alone")]
     [InlineData("train", "abc", "", "commit is a full commit id")]
@@ -142,6 +157,7 @@ public class CriticalReleaseTests
 
     // The permanent win-arm64 waiver (#2454): Dec 15, one app-installer (win-arm64) failure in the daily ring held the train 20 hours.
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("app-installer (win-arm64)\nproduct (windows-11-arm)", true, "daily ring waived")]
     [InlineData("app-installer (win-arm64)\nproduct (ubuntu-latest, 2/4)", false, "the latest daily whole ring is failure")]
     [InlineData("", false, "the latest daily whole ring is failure")]
@@ -157,6 +173,7 @@ public class CriticalReleaseTests
     }
 
     [Fact]
+    [Trait("Category", "Process")]
     public void A_train_dispatch_is_not_counted_against_the_daily_cap()
     {
         var api = Green();
@@ -167,6 +184,7 @@ public class CriticalReleaseTests
 
     // A red dispatch whose publish job succeeded released all the same (attest failed after it, or a waived Arm64 leg).
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("777", false)]
     [InlineData("", true)]
     public void A_red_dev_dispatch_counts_against_the_cap_when_its_publish_job_succeeded(string publishJobs, bool passes)
@@ -192,6 +210,7 @@ public class CriticalReleaseTests
     };
 
     [Theory]
+    [Trait("Category", "Process")]
     // Dec 17, runs 50029613304 and 50029815534: one commit dispatched twice a minute apart; the first published while the second waited.
     [InlineData("v0.1.119", true, "2026-12-17T11:02:00Z", "0.1.120", "a second dispatch of the same commit")]
     [InlineData("v0.1.119", true, "2026-12-17T10:18:20Z", "0.1.120", "a second dispatch of the same commit")]
@@ -209,6 +228,7 @@ public class CriticalReleaseTests
     }
 
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("v0.1.119", false, "2026-12-17T11:02:00Z")] // another commit is the latest release: this one is new
     [InlineData("v0.1.99", false, "2026-12-17T11:02:00Z")]  // versions compare as numbers: 99 is below 120
     [InlineData("v0.1.119", true, "2026-12-17T09:00:00Z")]  // released before this dispatch: releasing it again was asked for (a critical repair)
@@ -223,6 +243,7 @@ public class CriticalReleaseTests
 
     // A critical release never waits on the API: a read that fails, or an answer that is no time, refuses nothing and says so.
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("/releases?", null, "couldn't read the releases")]
     [InlineData("/commits/v0.1.119", null, "couldn't read v0.1.119's commit")]
     [InlineData("/releases/tags/v0.1.119", null, "couldn't read when v0.1.119 was published")]
@@ -241,6 +262,7 @@ public class CriticalReleaseTests
         RunStep("publish", "A release dispatch publishes only", api, ("MAIN_HEAD", mainHead), ("MODE", "dev"));
 
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
     [InlineData("cccccccccccccccccccccccccccccccccccccccc")]
     public void Under_the_publish_lock_a_dispatch_publishes_while_main_is_its_commit_or_a_validated_one(string mainHead)
@@ -252,6 +274,7 @@ public class CriticalReleaseTests
 
     // Main moved to an unvalidated tip, or another run released this commit, after the plan guard passed (§3.10).
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("ci.yml/runs?head_sha=", "in_progress", "whose R0 is in_progress, not green")]
     [InlineData("full.yml/runs", "none", "whose R1 (Full cccccccccccccccccccccccccccccccccccccccc) is none")]
     [InlineData("full.yml/runs", null, "couldn't read R1 for main's head")]
@@ -270,6 +293,7 @@ public class CriticalReleaseTests
     // A train's commit behind a red head (Fable plan 6.1): the head's R0 and R1 don't hold it, but it must still be on main's
     // first-parent line with no revert after it, and follow the latest release.
     [Theory]
+    [Trait("Category", "Process")]
     [InlineData("", "Fix the relay", "", null)]
     [InlineData("off", "Fix the relay", "", "is not on main's first-parent line")]
     [InlineData("", "Revert \"Fix the relay\" (#9)", "", "a revert landed on main after")]

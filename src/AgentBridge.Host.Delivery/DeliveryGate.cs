@@ -388,7 +388,8 @@ public sealed class DeliveryGate
 
     public async Task WaitToTypeAsync(CancellationToken cancellationToken)
     {
-        var wait = typing.WaitAsync(cancellationToken);
+        // #8982: a free slot is taken at once; the caller's budget bounds only a queued wait, so a spent token never refuses a free slot.
+        var wait = typing.Wait(0) ? Task.CompletedTask : typing.WaitAsync(cancellationToken);
         if (!wait.IsCompleted) { TypingQueued?.TrySetResult(); }
         await wait;
         lock (state)

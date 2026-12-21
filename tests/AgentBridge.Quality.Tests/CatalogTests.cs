@@ -142,6 +142,28 @@ public class CatalogTests
         }
     }
 
+    // The folder's tests are mostly partials of classes named for other things, so "TypedDelivery" alone
+    // matched 20 of its 125 and the suite its triggers select skipped the rest.
+    [Fact]
+    public void The_typed_delivery_suite_filter_names_every_test_class_in_its_folder()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var suite = Assert.Single(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")).Suites, s => s.Id == "typed-delivery-contract");
+        var terms = Regex.Matches(suite.Command ?? "", @"FullyQualifiedName~([^|""]+)").Select(m => m.Groups[1].Value).ToList();
+        Assert.NotEmpty(terms);
+        var classes = Directory.EnumerateFiles(Path.Combine(root, "tests", "AgentBridge.Host.Tests", "TypedDelivery"), "*.cs")
+            .SelectMany(file =>
+            {
+                var text = File.ReadAllText(file);
+                var ns = Regex.Match(text, @"(?m)^namespace\s+([\w.]+)\s*;");
+                return Regex.Matches(text, @"\bclass\s+(\w+Tests)\b").Select(m => (ns.Success ? ns.Groups[1].Value + "." : "") + m.Groups[1].Value + ".");
+            })
+            .Distinct().ToList();
+        Assert.NotEmpty(classes);
+        var unmatched = classes.Where(c => !terms.Any(t => c.Contains(t, StringComparison.Ordinal))).ToList();
+        Assert.Empty(unmatched);
+    }
+
     [Fact]
     public void A_catalog_with_no_suites_is_refused_since_nothing_could_ever_be_selected()
     {

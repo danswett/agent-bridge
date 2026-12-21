@@ -21,7 +21,7 @@ static partial class SelfTest
     {
         window.ShowPage("machines");
         Grid? Row() => Find<Grid>(window.RootElement)
-            .FirstOrDefault(g => AutomationProperties.GetAutomationId(g) == "MachineRow" && g.ActualHeight > 0 && ById<TextBlock>(g, "MachineName")?.Text == remote.MachineName);
+            .FirstOrDefault(g => AutomationProperties.GetAutomationId(g) == "MachineRow" && Visible(g) && ById<TextBlock>(g, "MachineName")?.Text == remote.MachineName);
         bool Open() => Row() is { } g && ById<TextBox>(g, "MachineDiagnosisText") is { Visibility: Visibility.Visible, ActualHeight: > 0 };
         if (!await Until(() => Row() is { } g && ById<Button>(g, "DiagnoseMachine") is { Visibility: Visibility.Visible, IsEnabled: true }, TimeSpan.FromSeconds(10)))
         {

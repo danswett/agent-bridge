@@ -544,7 +544,7 @@ public sealed class AutoUpdater
         // Due, but held for a usage probe on the host (#238): without it, devices read the gap or
         // an install deadline while every look waited on the probe.
         return (discoveryHeld ? checksHeld : null) ?? StatusRetryWaiting ?? NeedsYou(now) ?? lastWhyNot
-            ?? (Pending is { } to && DeliveryRetryAt(to, now) is { } retry ? $"{DeliveryHold}; retrying at {retry.ToLocalTime():t}" : null)
+            ?? (Pending is { } to && DeliveryRetryAt(to, now) is { } retry ? $"{DeliveryHold}{deliveryHoldDetail}; retrying at {retry.ToLocalTime():t}" : null)
             ?? (lastProbe is { } probe ? $"{probe}; it installs once that is done" : null) ?? Busyness();
     }
 
@@ -2240,6 +2240,8 @@ public sealed class AutoUpdater
     public const string NotNow = "not now";
     public const string Interrupted = "the update was interrupted internally";
     public const string InterruptionCode = "interrupted";
+    // The host's last DeliveryBusy suffix (#8864: how many sessions were still in a turn), shown with the hold's retry.
+    string deliveryHoldDetail = "";
     public const string DeliveryHold = "a delivery or typing is still in progress on this machine";
     int claimed;
     int localRestart;
@@ -2372,7 +2374,11 @@ public sealed class AutoUpdater
                 handedOff = true;
                 JournalWrites.Wait(JournalFlushAtMost);
                 updater.ApplyAndRestart(to, HandedOver(prefs, save), mode);
-            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes, keepsHostRunning: keep);
+            }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes, keepsHostRunning: keep,
+                // A person's press lets headless turns finish rather than refusing at once (#8864); not once the host has
+                // committed an Update now's departure, which closed delivery, so no turn needing one could finish and the
+                // wait would only outlast the departure watchdog (#8945 a).
+                turnWait: (local || asked) && departed is null ? HostStopRequest.PersonTurnWait : null);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What
@@ -2439,8 +2445,11 @@ public sealed class AutoUpdater
         // running. Nothing failed and nothing typing is cut: an install going ahead by itself keeps
         // its press. Back off 1/2/4/5 minutes without recording a failed update. A local install
         // keeps its package and consent while waiting; an already departed Update now cannot retry.
-        catch (HostRefusedException e) when (departed is null && e.Message == HostStopRequest.DeliveryBusy)
+        // A person's press refused past its turn wait (#8864) carries how many sessions were still in a turn; it is shown with the hold.
+        catch (HostRefusedException e) when (departed is null && e.Message.StartsWith(HostStopRequest.DeliveryBusy, StringComparison.Ordinal))
         {
+            deliveryHoldDetail = e.Message[HostStopRequest.DeliveryBusy.Length..];
+            var hold = DeliveryHold + deliveryHoldDetail;
             var p = prefs();
             var previous = p.UpdateDeliveryRetry;
             var attempts = previous?.Release == to && previous.Source == sourceKey ? Math.Clamp(previous.Attempts, 0, 3) + 1 : 1;
@@ -2457,7 +2466,7 @@ public sealed class AutoUpdater
             lastProbe = DeliveryHold;
             if (deliveryHoldLoggedFor != to)
             {
-                log($"auto-update: waiting to install {to}: {DeliveryHold}");
+                log($"auto-update: waiting to install {to}: {hold}");
                 deliveryHoldLoggedFor = to;
             }
             HoldOver(); Changed(); return local ? DeliveryHold : NotNow;

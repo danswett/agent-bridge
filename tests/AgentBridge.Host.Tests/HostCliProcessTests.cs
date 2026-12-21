@@ -6,11 +6,11 @@ using AgentBridge.Protocol;
 using Xunit;
 using Xunit.Abstractions;
 
-[Trait("Category", "Process")]
 public sealed class HostCliProcessTests(ITestOutputHelper output)
 {
     const string Id = "88888888-8888-4888-8888-888888888888";
 
+    [Trait("Category", "Process")]
     [Fact]
     public async Task Cli_sessions_command_prints_fixture_sessions_and_leaves_roots_unchanged()
     {
@@ -18,11 +18,9 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
         using var agent = StartFixtureAgent(fixture);
         try
         {
-            var ready = await agent.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10));
-            if (ready != "ready")
-            {
-                throw new InvalidOperationException($"Fixture agent did not become ready: {await agent.StandardError.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(10))}");
-            }
+            // Discovery reads only the pid's name, start time, parent and command line, all set once Process.Start
+            // returns; the child then blocks on our open stdin. No wall-clock wait for its output (#6323).
+            Assert.False(agent.HasExited, "The fixture agent exited before discovery could see it.");
             Fixture.Append(fixture.CopilotSession(Id, agent.Id, "Fixture CLI session", DateTimeOffset.UtcNow),
                 Copilot.User("Fixture request", 1), Copilot.Assistant("Fixture response", 2), Copilot.TurnEnd(3));
             var observation = new SystemProcessInspector().Observe(AgentKind.Copilot);
@@ -46,6 +44,7 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
         }
     }
 
+    [Trait("Category", "Process")]
     [Fact]
     public async Task Cli_get_without_a_known_session_exits_nonzero_with_the_reason_on_stderr()
     {
@@ -57,6 +56,7 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
         Assert.Contains("not found", result.Error, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Trait("Category", "Process")]
     [Theory]
     [InlineData("launch")]
     [InlineData("end")]
@@ -70,6 +70,7 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
         Assert.Contains($"fleet {verb}:", result.Error, StringComparison.Ordinal);
     }
 
+    [Trait("Category", "Process")]
     [Fact]
     public async Task Cli_process_tests_start_the_product_host_executable_not_the_rehearsal_parser()
     {
@@ -92,9 +93,11 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
     [InlineData("--codex-home")]
     [InlineData("--profile")]
     [InlineData("command")]
-    public async Task Cli_read_root_refuses_ambiguous_roots_before_reading_sessions(string refusal)
+    public void Cli_read_root_refuses_ambiguous_roots_before_reading_sessions(string refusal)
     {
+        // In-process: these refusals are decided before any read, so they need no CLI process start (#6320-#6322).
         using var fixture = new Fixture();
+        Directory.CreateDirectory(Path.Combine(fixture.Root, "home"));
         string[] arguments = refusal switch
         {
             "missing" => ["sessions", "--read-root"],
@@ -104,7 +107,19 @@ public sealed class HostCliProcessTests(ITestOutputHelper output)
                 ["sessions", "--read-root", Path.Combine(fixture.Root, "home"), refusal, "conflict"],
             _ => ["usage", "--read-root", Path.Combine(fixture.Root, "home")],
         };
-        var result = await RunCli(fixture, arguments, addRoot: false);
+        var before = fixture.Listing();
+        var refused = Assert.Throws<ArgumentException>(() => ReadCommandRoots.Resolve(arguments,
+            () => throw new InvalidOperationException("A refused read must not consult current-user roots.")));
+        Assert.Contains("--read-root", refused.Message, StringComparison.Ordinal);
+        Assert.Equal(before, fixture.Listing());
+    }
+
+    [Trait("Category", "Process")]
+    [Fact]
+    public async Task Cli_read_root_refusal_exits_2_with_the_reason_on_stderr_and_nothing_on_stdout()
+    {
+        using var fixture = new Fixture();
+        var result = await RunCli(fixture, ["sessions", "--read-root", "relative-home"], addRoot: false);
         Assert.Equal(2, result.ExitCode);
         Assert.Empty(result.Output);
         Assert.Contains("--read-root", result.Error, StringComparison.Ordinal);
