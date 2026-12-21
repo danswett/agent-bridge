@@ -1611,7 +1611,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsTurnHold: relay.Capabilities.Contains(RosterTurnHold.RelayCapability),
                 relaySupportsReplaces: relay.Capabilities.Contains(RosterReplaces.RelayCapability),
                 // #4972 R4a: the envelope and its launch group, both on this connection.
-                relaySupportsMetadataLaunch: relay.Capabilities.Contains(RegistryStreamProtocol.MetadataCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.LaunchCapability),
+                relaySupportsMetadataLaunch: AgentBridge.Host.Fleet.FleetPublisher.LaunchGroupOffered(relay.Capabilities),
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),

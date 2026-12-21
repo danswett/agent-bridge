@@ -35,6 +35,20 @@ public sealed class LaunchOriginTests : IDisposable
         Assert.Null(reopened.LaunchOf(Guid.NewGuid().ToString(), Process));
     }
 
+    // A resume keeps the session's agent origin for admission, but the launch group names who asked for this launch (#9130 review).
+    [Theory]
+    [InlineData(true, false, "person")]
+    [InlineData(false, true, "agent")]
+    public void A_resume_names_its_own_caller_while_keeping_the_sessions_origin(bool keptOrigin, bool agentCaller, string kind)
+    {
+        var store = Open();
+        var request = Guid.NewGuid();
+        store.Preparing(request, Session, agentOrigin: keptOrigin, agentCaller: agentCaller);
+        store.Bound(request, Session, Process);
+        var reopened = Open();
+        Assert.Equal(new LaunchOrigin(request, kind), reopened.LaunchOf(Session, Process));
+    }
+
     [Fact]
     public void A_reserved_fleet_launch_is_an_agent_launch()
     {
