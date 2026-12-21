@@ -286,6 +286,11 @@ public sealed partial class SessionView
         }
         // Compensate a prepend before input can land between insertion and correction.
         if (earlierExtent is not null) { Restore(); }
+        else if (atEnd || pinEnd)
+        {
+            EndKeepQueued();
+            if (!DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { try { Restore(); } finally { EndKeepDone(); } })) { EndKeepDone(); }
+        }
         else { DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore); }
     }
 
