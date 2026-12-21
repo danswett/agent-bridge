@@ -9,6 +9,12 @@ public enum DoorOutcome { Arguments, RefusedBeforeSend, Refused, Unavailable, Fa
 public static class DoorOutcomes
 {
     // sessions/get/usage (SessionCommands): 2 for bad arguments, 1 for anything the host refuses or cannot answer.
+    // send exits 1 for every failure before sending (usage, credential, not sent); after sending, its outcomes are results.
+    static readonly Dictionary<DoorOutcome, int> Send = new()
+    {
+        [DoorOutcome.Arguments] = 1, [DoorOutcome.RefusedBeforeSend] = 1, [DoorOutcome.Refused] = 1, [DoorOutcome.Unavailable] = 1, [DoorOutcome.Failed] = 1,
+    };
+
     static readonly Dictionary<DoorOutcome, int> Session = new()
     {
         [DoorOutcome.Arguments] = 2, [DoorOutcome.RefusedBeforeSend] = 1, [DoorOutcome.Refused] = 1, [DoorOutcome.Unavailable] = 1, [DoorOutcome.Failed] = 1,
@@ -33,6 +39,7 @@ public static class DoorOutcomes
         ["read_agent_usage"] = Session,
         ["resume_agent_session"] = Door,
         ["wait_for_launch"] = Door,
+        ["send_to_agent_session"] = Send,
         ["list_fleet_sessions"] = Fleet,
         ["find_fleet_session"] = Fleet,
         ["get_launch_options"] = Fleet,
