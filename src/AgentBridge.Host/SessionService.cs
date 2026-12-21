@@ -504,7 +504,7 @@ public sealed class SessionService
             case Ops.SessionsFocus:
                 return Focus(channel, data);
             case HistoryProtocol.Op when source.ServesHistory:
-                return await HistoryAsync(data, Person());
+                return await HistoryAsync(data, Person);
             case ThumbnailProtocol.Op when source.ServesHistory && Thumbnails is not null:
                 return await ThumbnailAsync(data);
             default:
@@ -514,7 +514,8 @@ public sealed class SessionService
 
     // session.history (docs/protocol/v1-history.md), read strictly as every request a client sends:
     // a request with a field missing, of the wrong type or out of range fails as a request.
-    async Task<HistoryResult> HistoryAsync(JsonElement data, bool person)
+    // person is asked after the read, so a reader that stopped being the person while it was pending gets the redacted page.
+    async Task<HistoryResult> HistoryAsync(JsonElement data, Func<bool> person)
     {
         if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.history needs a session id"); }
         var request = data.Deserialize<HistoryRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.history needs a session id");
@@ -522,7 +523,7 @@ public sealed class SessionService
         var page = await source.HistoryAsync(request.Id, request.Before, request.Limit ?? HistoryLimits.DefaultTurns);
         // Only a reader that asked sees the new fields (#9100): a stricter one never meets them.
         var result = request.Replies == true && request.Before is null && source.ServesReplies ? source.WithReplies(request.Id, page) : page;
-        return person || result.Turns is not { Count: > 0 } turns ? result : result with { Turns = [.. turns.Select(SensitiveFields.ForOthers)] };
+        return person() || result.Turns is not { Count: > 0 } turns ? result : result with { Turns = [.. turns.Select(SensitiveFields.ForOthers)] };
     }
 
     async Task<ThumbnailResult> ThumbnailAsync(JsonElement data)

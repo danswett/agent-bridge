@@ -78,7 +78,7 @@ public sealed class QuestionInputFeedTests
         Assert.DoesNotContain(channel.Sent, s => s.Contains(Secret, StringComparison.Ordinal));
     }
 
-    sealed class HistorySource(HistoryTurn turn) : ISessionSource
+    sealed class HistorySource(HistoryTurn turn, Action? reading = null) : ISessionSource
     {
         readonly FleetPublisherTests.Source inner = new() { Sessions = [Waiting()] };
         public event EventHandler<SessionChange>? Changed { add { } remove { } }
@@ -91,8 +91,11 @@ public sealed class QuestionInputFeedTests
         public SessionSubscription Subscribe() => inner.Subscribe();
         public Task RefreshAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
         public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
-        public Task<HistoryResult> HistoryAsync(string id, string? before, int limit, CancellationToken cancellationToken = default) =>
-            Task.FromResult(new HistoryResult { Turns = [turn] });
+        public Task<HistoryResult> HistoryAsync(string id, string? before, int limit, CancellationToken cancellationToken = default)
+        {
+            reading?.Invoke();
+            return Task.FromResult(new HistoryResult { Turns = [turn] });
+        }
     }
 
     [Theory]
@@ -110,6 +113,23 @@ public sealed class QuestionInputFeedTests
         Assert.Equal(person, sent.Contains(Secret, StringComparison.Ordinal));
     }
 
+    // The person is asked after the history read, not before it: a pipe that becomes credentialed (agent.hello) while the
+    // read is pending gets the turns stripped.
+    [Fact]
+    public async Task History_asks_whether_the_reader_is_the_person_after_the_read()
+    {
+        var at = DateTimeOffset.UnixEpoch;
+        var turn = new HistoryTurn { Id = "t1", At = at, Parts = [new() { Id = "p1", Kind = HistoryPartKind.Question, At = at, Question = Waiting().Question }] };
+        var person = true;
+        var sessions = new SessionService(new HistorySource(turn, () => person = false), new MachineInfo("machine", "Test", "windows", "0.1.0"));
+        var data = JsonSerializer.SerializeToElement(new { id = Waiting().Id });
+
+        var result = await sessions.HandleAsync(new Capture(), HistoryProtocol.Op, data, null, null, null, null, personNow: () => person);
+
+        var sent = JsonSerializer.Serialize(result, ProtocolJson.Options);
+        Assert.Contains("private question text", sent);
+        Assert.DoesNotContain(Secret, sent, StringComparison.Ordinal);
+    }
     // Home Assistant, notifications, and the diagnostics, crash, feedback and debug-dump paths (Eng, R3 a).
     [Fact]
     public void No_notification_home_assistant_or_diagnostics_path_reads_question_input()
