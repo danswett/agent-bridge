@@ -1085,7 +1085,7 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.True(Folders.IsSystemDirectory(Path.GetPathRoot(root)!));
         Assert.True(Folders.IsSystemDirectory(Path.Combine(Path.GetTempPath(), "x")) || !OperatingSystem.IsWindows());
         if (OperatingSystem.IsWindows()) { Assert.True(Folders.IsSystemDirectory(Path.Combine(Environment.GetEnvironmentVariable("WINDIR")!, "System32"))); }
-        // Not the runner's own profile: a service account's lives under WINDIR (VM7 ab-ci runs as NetworkService).
+        // Not the runner's own profile: a service account's lives under WINDIR (a NetworkService runner).
         Assert.False(Folders.IsSystemDirectory(Path.Combine(Path.GetPathRoot(root)!, "Users", "someone", "repos", "app")));
     }
 
