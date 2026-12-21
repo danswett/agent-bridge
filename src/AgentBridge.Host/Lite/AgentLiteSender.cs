@@ -331,6 +331,8 @@ public sealed partial class AgentLiteSender(
         }
         var watcher = WatchAsync();
         LiteOutcome Unconfirmed(string code) => Out(LiteKind.Unconfirmed, switchedOff || !Open() ? ModeSwitchedOff : code);
+        // A receiver refusal: an expects-reply caller reads it unconfirmed (it may follow typing), so its record is kept for a lookup.
+        LiteOutcome Refusal(string code) => input.ExpectsReply ? Remember(new(LiteKind.Refused, code, request), from, peerId, input.Session, issuedAt, data, keep: true) : new(LiteKind.Refused, code, request);
         try
         {
             var message = new Dictionary<string, object?>
@@ -346,7 +348,7 @@ public sealed partial class AgentLiteSender(
             if (switchedOff || !Open()) { return Out(LiteKind.Unconfirmed, ModeSwitchedOff); }
             // An off receiver refuses before parsing the envelope, so it has no verified request id.
             // Still a receiver refusal, so NothingSent stays false like the "refused" arm below (#5910).
-            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return new(LiteKind.Refused, LiteReceiver.Off, request); }
+            if (ack.Request == "" && ack.Status == "refused" && ack.Code == LiteReceiver.Off) { return Refusal(LiteReceiver.Off); }
             if (ack.Request != request) { return Out(LiteKind.Unconfirmed, BadAck); }
             if (input.ReplyTo is not null && ack.ReplyTo != input.ReplyTo && ack.Status is "delivered" or "pending" or "queued")
             { return Out(LiteKind.Unconfirmed, BadAck); }
@@ -357,7 +359,7 @@ public sealed partial class AgentLiteSender(
                 "queued" => Out(LiteKind.Queued, ack.Code),
                 "unconfirmed" => Out(LiteKind.Unconfirmed, ack.Code),
                 // The receiver's refusal is not proof nothing was typed (a fault or MayHaveBeenSent refusal), so NothingSent stays false.
-                "refused" => new(LiteKind.Refused, ack.Code ?? "refused", request),
+                "refused" => Refusal(ack.Code ?? "refused"),
                 _ => Out(LiteKind.Unconfirmed, BadAck),
             }) with { Attention = AgentBridge.Protocol.LaneDeliveryStop.IsText(ack.Attention) ? ack.Attention : null, ReplyTo = ack.ReplyTo };
         }

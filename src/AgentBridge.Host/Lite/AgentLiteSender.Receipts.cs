@@ -77,10 +77,10 @@ public sealed partial class AgentLiteSender : ILiteReceipts
         finally { watching.Cancel(); await watcher.ConfigureAwait(false); }
     }
 
-    // Keeps the record of an agent's send that ended unconfirmed; a script's send is never looked up.
-    LiteOutcome Remember(LiteOutcome outcome, LiteSender from, string peer, string session, long issuedAt, byte[] data)
+    // Keeps the record of an agent's send that ended unconfirmed, or that its caller reads as unconfirmed (keep); a script's send is never looked up.
+    LiteOutcome Remember(LiteOutcome outcome, LiteSender from, string peer, string session, long issuedAt, byte[] data, bool keep = false)
     {
-        if (outcome.Kind == LiteKind.Unconfirmed && from.Kind == "agent")
+        if ((keep || outcome.Kind == LiteKind.Unconfirmed) && from.Kind == "agent")
         { receipts.Add(new(from, outcome.Request, peer, session, issuedAt, EnvelopeBody.HashOf(data))); }
         return outcome;
     }

@@ -67,6 +67,30 @@ public partial class AgentLiteSenderTests
         Assert.Equal(new LiteReceiptReply(outcome, expected, sent.Request), await sender.ReceiptAsync(Caller, sent.Request, default));
     }
 
+    // An expects-reply receiver refusal reads unconfirmed to its caller (it may follow typing), so it keeps a record to look up;
+    // the refusal itself is unchanged, and a plain send's refusal keeps none.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public async Task An_expects_reply_receiver_refusal_keeps_a_record_and_stays_a_refusal(bool off, bool expects)
+    {
+        using var r = new Rig();
+        var calls = 0;
+        r.Link.Reply = (message, _) => Task.FromResult(++calls == 1
+            ? off ? new LiteAck("refused", LiteReceiver.Off, "", 0) : new LiteAck("refused", "busy", RequestOf(message), 0)
+            : new LiteAck("unknown", null, RequestOf(message), 0));
+        var sender = Probing(r);
+        var sent = await sender.SendAsync(Caller, new LiteSendInput(Other, "agent-b2", "hello") { ExpectsReply = expects }, default);
+        Assert.Equal((LiteKind.Refused, off ? LiteReceiver.Off : "busy", false), (sent.Kind, sent.Code, sent.NothingSent));
+
+        var reply = await sender.ReceiptAsync(Caller, sent.Request, default);
+
+        Assert.Equal(expects ? new LiteReceiptReply("unknown", null, sent.Request) : null, reply);
+        Assert.Equal(expects ? 2 : 1, calls);
+    }
+
     [Theory]
     [InlineData("timeout", AgentLiteSender.LookupTimeout)]
     [InlineData("off", AgentLiteSender.LookupOff)]

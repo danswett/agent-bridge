@@ -582,6 +582,7 @@ public sealed class LiteAgentSendTests : IDisposable
             var reply = Assert.IsType<LiteSendReply>(await Expect(caller, markers));
             Assert.Equal(kind.ToString().ToLowerInvariant(), reply.Outcome);
             var written = Assert.Single(before);
+            Assert.True(Assert.Single(sender.Calls).Input.ExpectsReply);
             Assert.Equal(kept ? Guid.Parse(written) : null, reply.Correlation);
             Assert.Equal(kind == LiteKind.Refused ? true : null, reply.NothingSent);
         }

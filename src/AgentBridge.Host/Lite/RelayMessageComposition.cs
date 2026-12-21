@@ -70,7 +70,7 @@ internal sealed class RelayMessageComposition : IAsyncDisposable
         ILiteBlobs? blobs = null) => relay is null
         ? AgentLiteSender.ForHost(folder, mode, link, credentials, staticPublic, outbox, files, blobs)
         : new(mode, OperatingSystem.IsWindows() ? new CustodialLiteLink(link, outbox ?? new LiteSenderOutbox(folder)) : link,
-            c => credentials?.IsLive(c) == true, AgentLiteSender.HostSigner(folder, mode), staticPublic) { Relay = relay.Sender, Files = files, Blobs = blobs, Requests = link as IFleetLaunchLink };
+            c => credentials?.IsLive(c) == true, AgentLiteSender.HostSigner(folder, mode), staticPublic) { Relay = relay.Sender, Files = files, Blobs = blobs, Requests = link as IFleetLaunchLink, Probes = link };
 
     // Binds a fresh message connection to the relay loop's signed-in socket and subscribes. The relay loop owns the
     // socket: the connection borrows it and never closes it. A reconnect attaches again, which resubscribes.

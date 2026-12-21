@@ -20,6 +20,8 @@ public sealed record LiteSendInput(string Machine, string Session, string Text, 
     public RoleSeatPut? Seat { get; init; }
     // Agent attachments (S1, LiteAttachments): full paths of files to send with the text, to a headless session here or on another machine present now.
     public IReadOnlyList<string> Files { get; init; } = [];
+    // agent.send --expects-reply: a receiver refusal then reads unconfirmed to the caller, so its record is kept for a receipt lookup.
+    public bool ExpectsReply { get; init; }
 }
 // Holder: the seat holder's full session id, which the relay admits against; the put still routes to its node.
 public sealed record RoleSeatPut(string RoleId, int Epoch, string Holder);
