@@ -189,6 +189,37 @@ public class BlobStoreTests
 
     static async Task<string> RefusedAsync(Func<Task> request) => (await Assert.ThrowsAsync<BlobRefusedException>(request)).Reason;
 
+    // Storage took the upload but its answer never came back: the sender cannot tell, so it deletes its ticket.
+    sealed class AnswerLost() : DelegatingHandler(new SocketsHttpHandler())
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            using var answer = await base.SendAsync(request, cancellationToken);
+            throw new IOException("the answer was lost");
+        }
+    }
+
+    // #8433: an upload that fails after its ticket was taken deletes that ticket, so nothing waits in storage for its expiry.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_upload_whose_answer_is_lost_deletes_its_ticket()
+    {
+        await using var relay = await StartAsync();
+        var token = relay.TokenFor(1, "octo");
+        var phone = await relay.ConnectAsync(token, "phone", "pwa");
+        var host = await relay.ConnectAsync(token, "host", "host");
+        using var http = new HttpClient(new AnswerLost());
+        var path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllBytesAsync(path, RandomNumberGenerator.GetBytes(10_000));
+            await Assert.ThrowsAsync<IOException>(() => BlobTransfer.SendFileAsync(phone.Relay, http, host.Id, path));
+            await Assert.ThrowsAsync<IOException>(() => BlobTransfer.SendAsync(phone.Relay, http, host.Id, RandomNumberGenerator.GetBytes(10_000)));
+            Assert.Empty(Store(relay).Stored);
+        }
+        finally { File.Delete(path); }
+    }
+
     static async Task<HttpStatusCode> PutAsync(HttpClient http, TestRelay relay, string url, byte[] body)
     {
         using var req = new HttpRequestMessage(HttpMethod.Put, BlobHttp.Resolve(relay.Url, url)) { Content = new ByteArrayContent(body) };
