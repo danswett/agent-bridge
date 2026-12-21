@@ -143,3 +143,32 @@ test('two sealers sharing one floor store neither reuse a counter nor lower a fl
   await Promise.all([c.seal(record()), d.seal(record())]);
   assert.equal((await spent.get()).next, '202', 'each seal spends its own counter');
 });
+
+test('floor updates through distinct handles serialize, or refuse without Web Locks (#8193 review)', async () => {
+  const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
+  const deviceId = 'cd'.repeat(16), writer = 'ef'.repeat(16);
+  const at = async (n) => (await orderSealer({ key, account: ACCOUNT, deviceId: writer, floors: memory(), now: () => n })).seal(record());
+  const [ten, fifteen, twenty] = [await at(10), await at(15), await at(20)];
+  const handles = () => {
+    const shared = racingStore((x) => (x.seen?.[writer] === '10' ? 20 : 0));
+    return [shared, { get: () => shared.get(), put: (x) => shared.put(x), delete: () => shared.delete() }];
+  };
+
+  const [one, two] = handles();
+  const [a, b] = [await orderSealer({ key, account: ACCOUNT, deviceId, floors: one }), await orderSealer({ key, account: ACCOUNT, deviceId, floors: two })];
+  await Promise.all([a.open(ten), b.open(twenty)]);
+  assert.equal((await one.get()).seen[writer], '20', 'one Web Lock per account covers every handle');
+  await assert.rejects(a.open(fifteen), { code: 'backward-counter' });
+
+  const real = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true, writable: true });
+  try {
+    const [three] = handles();
+    const c = await orderSealer({ key, account: ACCOUNT, deviceId, floors: three, now: () => 5 });
+    await assert.rejects(c.open(ten), { code: 'no-lock' });
+    await assert.rejects(c.seal(record()), { code: 'no-lock' });
+    assert.equal(await three.get(), null, 'nothing is written without a lock');
+  } finally {
+    if (real) { Object.defineProperty(globalThis, 'navigator', real); } else { delete globalThis.navigator; }
+  }
+});
