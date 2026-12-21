@@ -1,0 +1,83 @@
+using System.Text.Json;
+
+namespace AgentBridge.App.Core;
+
+// U4 N2a of #6367 (no-restart-update-architecture.md section 5 steps 1 and 3-7): the root observer's loop. Each look
+// reads the durable records and takes the one act they call for: a recovery already begun is carried on (a relaunched
+// observer resumes it from the journal), terminal failed recovery is left as it is, and anything else is reconciled
+// under the package lock (an unpublished switch whose owner died or expired is aborted), where a published switch still
+// pending health is completed (SwitchCompletion: exit, health gate, then commit or recovery). The observer process holds
+// the singleton (UpdateObserver.Take) around it; the adapters say how this machine's processes are asked, found and
+// stopped. No caller yet.
+public sealed class UpdateObserverLoop(string root, string profileFolder, TimeProvider time, Action<string> log)
+{
+    public TimeSpan Poll { get; init; } = TimeSpan.FromSeconds(1);
+    public TimeSpan LockWait { get; init; } = TimeSpan.FromSeconds(2);
+    // How often a switch in progress looks at its pairs and health files.
+    public TimeSpan SwitchPoll { get; init; } = TimeSpan.FromMilliseconds(250);
+    // Recovery's share of the update deadline (rollback, shutdown, reap and the watchdog's relaunch); U5 measures it.
+    public TimeSpan RollbackReserve { get; init; } = TimeSpan.FromSeconds(20);
+    // Called after each look's first read of the transaction, before the lock (diagnostics and tests).
+    public Action? Looked { get; init; }
+
+    // LauncherPassesSwitch: the recorded old launcher is a slot hostw the root alias started (from its image and start),
+    // so it passes 75 up as Switch; HelperRunning: whether the registered committer helper still runs.
+    public sealed record Adapters(SwitchCompletion.Hosts Hosts, UpdateReconciler.RecoveryActions Recovery,
+        Func<UpdateTransaction.Pair, bool> LauncherPassesSwitch, Func<int, long, bool> HelperRunning);
+
+    public async Task RunAsync(Adapters adapters, CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            var did = await StepAsync(adapters, ct);
+            if (did is not ("idle" or "owner-live")) { log($"update observer: {did}"); }
+            await Task.Delay(Poll, time, ct);
+        }
+    }
+
+    // One look: what it found or did.
+    public async Task<string> StepAsync(Adapters adapters, CancellationToken ct)
+    {
+        UpdateTransaction.Record? transaction;
+        try { transaction = new UpdateTransaction(root, time).Read(); }
+        catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return "unreadable"; }
+        Looked?.Invoke();
+        var completion = new SwitchCompletion(root, profileFolder, time, log) { Poll = SwitchPoll, LockWait = LockWait };
+        switch (transaction?.Phase)
+        {
+            case UpdateTransaction.Phase.Recovering:
+                return await completion.ResumeRecoveryAsync(transaction, RollbackReserve, adapters.Hosts, adapters.Recovery, ct);
+            case UpdateTransaction.Phase.FailedRecovery:
+                return "failed-recovery";
+        }
+        string found;
+        UpdateTransaction.Record? published = null;
+        try
+        {
+            using var held = new WriterIntent(root, time).Recover(LockWait, adapters.Hosts.Alive);
+            if (held is null) { return "lock-held"; }
+            found = new UpdateReconciler(root, time, adapters.HelperRunning).Reconcile(held);
+            if (found == "idle")
+            {
+                // An admitted helper that has not handed off yet: while it runs it has its turn; once it has provably
+                // ended, its intent goes (no-handoff reconciliation), so it never blocks the next update.
+                var intents = new WriterIntent(root, time);
+                WriterIntent.Record? admitted;
+                try { admitted = intents.Read(); }
+                catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return "unreadable"; }
+                if (admitted is not null) { return intents.Clear(held, admitted, adapters.HelperRunning) is null ? "intent-cleared" : "helper-admitted"; }
+            }
+            // The switch completed is the one reconciliation judged, read under the same hold, never the earlier look.
+            if (found == "published")
+            {
+                try { published = new UpdateTransaction(root, time).Read(); }
+                catch (Exception e) when (e is InvalidDataException or JsonException or IOException or UnauthorizedAccessException) { return "unreadable"; }
+            }
+        }
+        // Quarantined for this process (its helper may still run): only a relaunched observer may prove otherwise.
+        catch (InvalidOperationException e) when (e.Message == "package-lock-abandoned") { return "lock-abandoned"; }
+        if (published is not { Phase: UpdateTransaction.Phase.PendingHealth }) { return found; }
+        return await completion.RunAsync(published, adapters.LauncherPassesSwitch(published.OldPair), published.UpdateDeadline - RollbackReserve,
+            RollbackReserve, adapters.Hosts, adapters.Recovery, ct);
+    }
+}
