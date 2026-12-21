@@ -368,7 +368,7 @@ public sealed partial class FleetStopCommands(string folder, P256KeyPair key, Fu
             }
             var result = await stops.StopAuditedAsync(new() { Id = target!.Session, Request = input.Request.ToString() },
                 (pid, at) => Dispatch(pid, at, false), principal: principal, onReplay: () => replayed = true,
-                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true), voidDispatch: Void, force: forced, agentEnd: byRecord && !recovery);
+                personConfirmation: false, fleetRecovery: recovery, beforeTreeDispatch: (pid, at) => Dispatch(pid, at, true), voidDispatch: Void, force: forced, agentEnd: byRecord && !recovery, byRecord: byRecord);
             var uncertainRecovery = recovery && intent is not null && result.Outcome != StopOutcome.Ended;
             var reason = uncertainRecovery ? denial == "audit-unavailable" ? denial : "still-running"
                 : denial ?? (result.Outcome == StopOutcome.Confirm || result.Reason == StopService.ComposerRefusal ? "person-required"

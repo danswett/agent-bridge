@@ -1694,6 +1694,18 @@ public sealed partial class FleetStopTests : IDisposable
         // One with no launch record (owner, Dec 15) is ended as a forced end: terminated, nothing typed, no recovery hold.
         Assert.Equal(expect == "person" ? ("ended", null, 0, 0) : ("ended", null, 1, injector.Calls), (receipt.Outcome, receipt.Reason, control.Trees, injector.Calls));
     }
+    // #9141 review: a discovery hold does not stop the record recovery of a known hung or errored worker either.
+    [Theory]
+    [InlineData(AttentionKind.NotResponding)]
+    [InlineData(AttentionKind.Error)]
+    public async Task A_discovery_hold_does_not_stop_a_record_recovery_of_a_known_hung_or_errored_worker(AttentionKind kind)
+    {
+        Own(); Hung(kind);
+        control.ExitOnTyping = false;
+        source.Held = new("an unrecognised claude process (pid 1)", [AgentKind.Claude, AgentKind.Copilot]);
+        var receipt = await EndByRecord(Provenance((_, process) => process is { Id: 700 }));
+        Assert.Equal(("ended", null, 1), (receipt.Outcome, receipt.Reason, control.Trees));
+    }
     [Theory]
     [InlineData("recovered")]
     [InlineData("provenance")]
