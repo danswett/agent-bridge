@@ -65,7 +65,14 @@ public sealed partial class ReplyService
             catch (Exception e) { log($"could not read the screen to take back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
             // #9003: Claude's box is proven against what the sends provably wrote, so a dialog phrase inside it is its own words.
             var reserved = t.Agent == AgentKind.Claude ? t.Owned[..Math.Clamp(t.Typed, 0, t.Owned.Length)] : t.Owned;
-            if (screen.Rows is not { } rows || Find(t.Agent, rows, rows.Count, reserved, screen.Cursor) is not { } box) { return "composer-unverified"; }
+            if (screen.Rows is not { } rows) { return "composer-unverified"; }
+            if (Find(t.Agent, rows, rows.Count, reserved, screen.Cursor) is not { } box)
+            {
+                // #9061 review: a box found only against the whole plan shows more than was written, so it is someone else's
+                // now. The whole plan only marks that loss; nothing is ever pressed through it.
+                if (reserved.Length < t.Owned.Length && Find(t.Agent, rows, rows.Count, t.Owned, screen.Cursor) is { Empty: false }) { t.Lost = true; return ForeignDraft; }
+                return "composer-unverified";
+            }
             if (box.Empty) { return !t.Pressed || t.Lost ? EmptiedUnpressed : t.Unchanged() ? null : TranscriptAdvanced; }
             // #8527: once the box held someone else's words it is never pressed on again, whatever it shows later.
             if (t.Lost) { return ForeignDraft; }

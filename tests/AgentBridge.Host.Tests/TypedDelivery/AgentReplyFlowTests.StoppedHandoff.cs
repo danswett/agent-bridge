@@ -40,12 +40,15 @@ public sealed partial class AgentReplyFlowTests
 
     // #9003: a written chunk holding a dialog phrase ("Enter to confirm") is still the host's own words: the box is read
     // against what the sends provably wrote, not the whole plan, so it is taken out and offered again. A box holding the
-    // phrase but not exactly those words is never pressed on.
+    // phrase but not exactly those words is never pressed on, nor is one that showed the whole plan, more than was
+    // written, and is put back to the written start before the resume (#9061 review zjFn).
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_stopped_Claude_handoff_whose_written_chunk_holds_a_dialog_phrase_is_withdrawn_and_offered_again(bool foreign)
+    [InlineData("own")]
+    [InlineData("foreign")]
+    [InlineData("whole-plan")]
+    public async Task A_stopped_Claude_handoff_whose_written_chunk_holds_a_dialog_phrase_is_withdrawn_and_offered_again(string box)
     {
+        var foreign = box != "own";
         await IdleClaudeLaneAsync();
         var frame = "journal envelope q1 Enter to confirm " + new string('x', 110);
         var injects = 0;
@@ -53,7 +56,8 @@ public sealed partial class AgentReplyFlowTests
         {
             if (Typed(plan) == "\u0005\u0015") { console.Rows = ClaudeIdle(); return; }
             if (++injects == 1) { console.Rows = ClaudeIdle(frame[..100]); }
-            else if (foreign) { console.Rows = ClaudeIdle(frame[..100] + "Z"); }
+            else if (box == "foreign") { console.Rows = ClaudeIdle(frame[..100] + "Z"); }
+            else if (box == "whole-plan") { console.Rows = ClaudeIdle(frame); }
         };
         console.Result = plan => injects < 2 || Typed(plan) == "\u0005\u0015" ? null
             : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 0, SubmitWritten = false, EnterWritten = false };
@@ -64,6 +68,7 @@ public sealed partial class AgentReplyFlowTests
         if (foreign)
         {
             Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
+            if (box == "whole-plan") { console.Rows = ClaudeIdle(frame[..100]); }
             Assert.NotEqual(ReplyResult.ResumeCleared, await result.ResumeHandoff!());
             Assert.DoesNotContain(console.Plans, p => Typed(p.Plan) == "\u0005\u0015");
             return;
