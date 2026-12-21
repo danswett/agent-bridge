@@ -1759,7 +1759,10 @@ one compiled in that shard. Each of the six steps tolerates its own failure (a w
 cut short by its timeout or a cancel is removed, file by file from the tar's own list, before the build; what they cost in
 time and disk still counts against the job. `CiPlan` fails if another `ci.yml` job could download the artifact: a
 `download-artifact` step with no name, or a name or pattern (`*`, `?`, sets; expressions by the strings they quote) that
-could match either system's, or a `gh run download`. It does not see other ways of calling the artifacts API. Main
+could match either system's (a negated or escaped selector counts as a match), or a `gh run download`, a run naming an artifact's zip
+or `archive_download_url`, a reusable workflow, or a local action outside the two it has checked for artifact access. The
+product job's token reads only contents and actions, and a taker runs `dotnet restore` in place of the build, so packages
+a maker's build put in its own NuGet folder, which the tar does not carry, are there for `--no-build` tests and `publish`. Main
 pushes, dispatches, the daily ring, self-hosted and Arm64 legs never look for one.
 
 #### Cache-key preparation; T2 wiring pending
@@ -2641,7 +2644,10 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   that upload is not evidence the tests passed. Publishing still requires the existing gates,
   both architectures' artifacts and the Arm64 SBOM. But one self-test flake (#2026) should not
   hold a release: the smallest safe change, proposed to Quality in the B3b PR, retries only that step,
-  once, on win-arm64, with a warning naming #2026. `publish-gate` is unchanged; two failures still block.
+  once, on win-arm64, with a warning naming #2026. `publish-gate` is unchanged. Two failures do not block: the job
+  (`app (win-arm64)` or `app-installer (win-arm64)`) ends red, the permanent waiver above has `app-gate` count that as
+  success, and the Arm64 package, which `app-pack` uploaded before the self-test ran, is published with its self-test failed
+  twice whenever `publish-gate`'s other requirements hold.
   A crash can leave high contrast on, so the retry would skip the contrast transition: on CI,
   `build/app-self-test.ps1` records the setting before the first attempt, and a later attempt stops
   what is left of the app, puts the setting back and refuses to run if it cannot

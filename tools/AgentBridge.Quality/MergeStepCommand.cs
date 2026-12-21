@@ -16,10 +16,12 @@ static class MergeStepCommand
               Every open same-repository pull request into main that is armed, or ready with merge-rule green:
               disarm it if armed, and merge it (SQUASH, expectedHeadOid the head arm-check judged) only on
               arm-check's yes, a CLEAN or UNSTABLE merge state, and main's head and merge-rule-generation
-              checkpoint, read again just before the merge, still those the snapshot judged. A green pull
+              checkpoint, read again just before the merge, still those the snapshot judged, and main's generation,
+              recomputed from its CI evidence with MERGE_STEP_READ_TOKEN (never GH_TOKEN), still the checkpoint's. A green pull
               request GitHub won't merge is named in FILE (--summary). --output gets merged=<JSON list of
               pr, head, main, generation, commit> and those five of its one merge. It merges one pull request a run:
-              the new main has no checkpoint until it is recorded. Exit 1 if a pull request couldn't be read or disarmed.
+              the new main has no checkpoint until it is recorded. Exit 1 if a pull request couldn't be read or disarmed,
+              or main's generation couldn't be recomputed.
               One arm-check refuses only as stale (FRESHNESS_RULE=on) is closed and reopened so CI retests it on
               today's main, with one comment saying why, when FRESHNESS_REFRESH=on (else the log says it would):
               never a draft, a stack base or one whose CI is running; at most FRESHNESS_REFRESH_MAX (default 2) a run.
@@ -49,8 +51,33 @@ static class MergeStepCommand
         foreach (var signal in new[] { PosixSignal.SIGINT, PosixSignal.SIGTERM })
             try { caught.Add(PosixSignalRegistration.Create(signal, context => { context.Cancel = true; stop.Cancel(); })); }
             catch (PlatformNotSupportedException) { }
-        try { return Run(args, output, a => GhCli.RunProcess(a, null), cancelled: () => stop.IsCancellationRequested); }
+        try { return Run(args, output, a => GhCli.RunProcess(a, null),
+            (dir, repository) => Recompute(dir, repository, output, Environment.GetEnvironmentVariable, GhCli.RunProcess),
+            cancelled: () => stop.IsCancellationRequested); }
         finally { caught.ForEach(c => c.Dispose()); }
+    }
+
+    // Late carry (Fable's handover, "Recomputation"): main's generation recomputed from its CI evidence just before a merge,
+    // read with the merge job's own GITHUB_TOKEN (MERGE_STEP_READ_TOKEN; actions, checks and statuses: read), never GH_TOKEN,
+    // the App's. Null, so no merge, when the token is missing or main's CI can't be read.
+    internal static string? Recompute(string dir, string repository, TextWriter output, Func<string, string?> variable,
+        Func<IReadOnlyList<string>, string?, (int Exit, string Out, string Err)> exec)
+    {
+        if (variable("MERGE_STEP_READ_TOKEN") is not { Length: > 0 } token)
+        {
+            output.WriteLine("::warning::merge-step: MERGE_STEP_READ_TOKEN is not set, so main's generation can't be recomputed");
+            return null;
+        }
+        try
+        {
+            return MergeRuleCommand.MainGeneration(new GhCli((a, _) => exec(a, token), log: output.WriteLine), Path.Combine(dir, "quality", "merge-rule.yml"), repository, variable, output);
+        }
+        catch (Exception e) when (e is InvalidOperationException or JsonException or KeyNotFoundException or FormatException or IOException
+            or UnauthorizedAccessException or YamlDotNet.Core.YamlException)
+        {
+            output.WriteLine($"::warning::merge-step: main's generation could not be recomputed ({e.Message})");
+            return null;
+        }
     }
 
     // D6 (Fable; Engineering R3, Dec 18): a pull request refused only for a stale tested base, its newest CI run done and older
@@ -60,7 +87,7 @@ static class MergeStepCommand
     internal const string StackBase = "query($owner: String!, $name: String!, $head: String!) { repository(owner: $owner, name: $name) { pullRequests(states: OPEN, baseRefName: $head, first: 1) { totalCount } } }";
 
     internal static int Run(IReadOnlyList<string> args, TextWriter output, Func<IReadOnlyList<string>, (int Exit, string Out, string Err)> gh,
-        Func<string, string?>? variable = null, Func<bool>? cancelled = null)
+        Func<string, string, string?> recompute, Func<string, string?>? variable = null, Func<bool>? cancelled = null)
     {
         variable ??= Environment.GetEnvironmentVariable;
         cancelled ??= () => false;
@@ -339,6 +366,19 @@ static class MergeStepCommand
             {
                 output.WriteLine($"::warning::#{pr} not merged at {head}: main's checkpoint was not posted by the merge rule's status poster");
                 Unmerged(pr, head, "main's merge-rule-generation checkpoint was not posted by the merge rule's status poster");
+                return true;
+            }
+            // Late carry: a checkpoint can name a generation main has left (a late G1 posted over G2). Merge only when main's
+            // evidence, recomputed now, still hashes to it; otherwise the sweep restores the recomputed one.
+            var recomputed = recompute(dir, repository);
+            if (recomputed is null)
+            {
+                output.WriteLine($"::warning::#{pr} not merged at {head}: main's generation could not be recomputed");
+                return false;
+            }
+            if (recomputed != generation)
+            {
+                output.WriteLine($"#{pr} not merged at {head}: superseded: main's evidence now hashes to generation {MergeRule.Printable(recomputed[..Math.Min(16, recomputed.Length)])}, not the checkpoint's {generation[..16]}");
                 return true;
             }
             var merge = Gh("api", "graphql", "-f", "id=" + id, "-f", "head=" + head, "-f", "query=" + Merge, "--jq", ".data.mergePullRequest.pullRequest.mergeCommit.oid // \"\"");
