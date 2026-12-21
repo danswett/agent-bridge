@@ -1435,8 +1435,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
             keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel),
             clearEnded: d => source.Held is not null ? throw new InvalidOperationException("refused: discovery is held, so which sessions ended is unknown; try again shortly")
-                : hostInbox.ClearEnded(d, s => source.Get(s) is not null
-                || headless.Channels.Connected().Any(k => headless.Named(k) == s)))), Log); }
+                : hostInbox.ClearEnded(d, s => source.Get(s) is not null, headless.Channels.Connected))), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);

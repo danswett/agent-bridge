@@ -240,6 +240,27 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(new (string, int)[] { (suspended, 1) }, store.HeldSessions());
     }
 
+    // #9051 Gx7Bp: a connected keeper's named session is kept, resolved from the open store by its request (never by reopening the store
+    // under its gate, which inverts the gate order against an account switch); a keeper not connected leaves its session ended.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void Clear_ended_keeps_a_connected_keepers_session_by_its_request()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now, logged.Add);
+        var store = inbox.OrCreate()!;
+        var (request, nonce, named) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        Assert.Null(store.BeginLaunch(request, nonce));
+        Assert.Null(store.Register(request, nonce, "keeper-1"));
+        Assert.Null(store.NameSession(request, "keeper-1", named));
+        foreach (var s in new[] { named, "gone" }) { Assert.Null(Admit(store, s).Refused); }
+        IReadOnlyCollection<Guid> connected = [request];
+        var preview = System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { }), _ => false, () => connected));
+        Assert.Equal(1, preview.GetProperty("ops").GetInt32());
+        inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { apply = true, expect = preview.GetProperty("expect").GetString() }), _ => false, () => connected);
+        Assert.Equal(new (string, int)[] { (named, 1) }, store.HeldSessions());
+        connected = [];
+        Assert.Equal(1, System.Text.Json.JsonSerializer.SerializeToElement(inbox.ClearEnded(System.Text.Json.JsonSerializer.SerializeToElement(new { }), _ => false, () => connected)).GetProperty("ops").GetInt32());
+    }
+
     // #7218 verdict follow-up: an agent's headless launch keeps its authenticated agent origin on the first prompt (never a person's), as an
     // agent's later mail does; a person's launch stays a person's.
     [Theory]

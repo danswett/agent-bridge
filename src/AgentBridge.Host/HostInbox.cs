@@ -126,7 +126,9 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
     // those operations, only while that digest still names the ended set (#8593: a count alone accepts a different set of the same size).
     internal const string ClearEndedOp = "inbox.clear-ended";
 
-    internal object ClearEnded(JsonElement data, Func<string, bool> live)
+    // connected: the requests of the keepers connected now. Their sessions are read from this open store (#9051 Gx7Bp): kept() runs under
+    // the store's gate in ClearSessions, so reopening the store there (HostInbox.Open) inverts the gate order against an account switch.
+    internal object ClearEnded(JsonElement data, Func<string, bool> live, Func<IReadOnlyCollection<Guid>>? connected = null)
     {
         if (data.ValueKind != JsonValueKind.Object || data.EnumerateObject().Any(p => p.Name is not ("apply" or "expect"))
             || data.TryGetProperty("apply", out var a) && a.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
@@ -136,7 +138,8 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
         var store = Open(who) ?? throw new InvalidOperationException("refused: no account is signed in, so there is no inbox store");
         // Gdnac: a suspended launch's session (an update stopped its keeper; a resume loads it again) has no keeper and is not discovered,
         // but its mail waits for the resume, so it has not ended; re-read per check, as ClearSessions re-checks per batch.
-        bool kept(string s) => live(s) || store.LaunchOf(s) is { } r && store.Launch(r) is { Suspended: true };
+        bool kept(string s) => live(s) || store.LaunchOf(s) is { } r
+            && (store.Launch(r) is { Suspended: true } || connected?.Invoke().Contains(r) == true);
         var ended = store.HeldSessions().Where(s => !kept(s.Session)).Select(s => (s.Session, Ops: store.OpsOf(s.Session))).ToList();
         var ops = ended.Sum(s => s.Ops.Count);
         var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
