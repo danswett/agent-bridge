@@ -16,6 +16,12 @@ name: CodeQL
 # not found"): it never claims that language has no alerts. Nothing on main is closed either,
 # because main's own runs still upload every language. A draft runs nothing; ready for review
 # runs it on the same head (ci.yml's fast ring, quality/README.md §2).
+#
+# Main pushes and the weekly run analyse each language in its own job (the matrix). A pull request
+# analyses all its languages in ONE job (one multi-language init, build-mode none), which holds one
+# hosted runner instead of up to three (P0, Dec 21: hosted runners at the cap of 40, CodeQL holding
+# 8). It still uploads one SARIF per language, under the same /language:X category main's jobs use,
+# so code scanning's CodeQL check compares each language with main's as before.
 
 on:
   push:
@@ -45,6 +51,8 @@ jobs:
       pull-requests: read # list the pull request's changed files
     outputs:
       languages: ${{ steps.pick.outputs.languages }}
+      # analyze's matrix: one language per job, or on a pull request one job for them all.
+      matrix: ${{ steps.pick.outputs.matrix }}
     steps:
       - id: pick
         env:
@@ -56,6 +64,7 @@ jobs:
           all='["csharp","javascript-typescript","actions"]'
           if [ "$EVENT" != pull_request ]; then
             echo "languages=$all" >> "$GITHUB_OUTPUT"
+            echo "matrix=$all" >> "$GITHUB_OUTPUT"
             echo "All languages: a $EVENT run analyses everything." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
@@ -81,6 +90,7 @@ jobs:
           fi
           json=$(printf '%s\n' "${picked[@]}" | jq -R . | jq -sc 'map(select(length > 0))')
           echo "languages=$json" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(jq -c '[join(",")]' <<< "$json")" >> "$GITHUB_OUTPUT"
           {
             echo "Pull request #$PR changes $count file(s); analysing: ${picked[*]:-nothing}."
             echo "A language left out uploads nothing, and code scanning's CodeQL check reports it as not found on this pull request."
@@ -99,15 +109,16 @@ jobs:
       fail-fast: false
       matrix:
         # build-mode none everywhere: C# is analysed from source, so this needs none of the
-        # product's build steps (some of which only run on Windows).
-        language: ${{ fromJSON(needs.languages.outputs.languages) }}
+        # product's build steps (some of which only run on Windows). On a pull request this is a
+        # single entry, the picked languages comma-separated, which init takes as they are.
+        language: ${{ fromJSON(needs.languages.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Without a build, CodeQL still resolves the C# projects' NuGet references to name types
       # it would otherwise guess at; that needs the SDK the projects target.
-      - if: matrix.language == 'csharp'
+      - if: contains(matrix.language, 'csharp')
         uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: '10.0.x'
@@ -116,7 +127,29 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: none
           # Only trusted main pushes populate C# dependencies; PRs and schedules never save.
-          dependency-caching: ${{ matrix.language == 'csharp' && (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'full' || 'restore') || 'none' }}
+          dependency-caching: ${{ contains(matrix.language, 'csharp') && (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'full' || 'restore') || 'none' }}
+      # On main and the weekly run, analyze uploads its one language under /language:X. One
+      # category covers every language a job analyses, so a pull request's job uploads nothing
+      # here: it writes one SARIF per language (<language>.sarif), and the steps below upload each
+      # under the /language:X main's jobs use (with no category, the SARIF carries no automation
+      # id, and upload-sarif sets it from its own category).
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
-          category: /language:${{ matrix.language }}
+          category: ${{ github.event_name != 'pull_request' && format('/language:{0}', matrix.language) || '' }}
+          upload: ${{ github.event_name == 'pull_request' && 'never' || 'always' }}
+          output: ${{ runner.temp }}/codeql-sarif
+      - if: github.event_name == 'pull_request' && contains(fromJSON(needs.languages.outputs.languages), 'csharp')
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/codeql-sarif/csharp.sarif
+          category: /language:csharp
+      - if: github.event_name == 'pull_request' && contains(fromJSON(needs.languages.outputs.languages), 'javascript-typescript')
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/codeql-sarif/javascript-typescript.sarif
+          category: /language:javascript-typescript
+      - if: github.event_name == 'pull_request' && contains(fromJSON(needs.languages.outputs.languages), 'actions')
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: ${{ runner.temp }}/codeql-sarif/actions.sarif
+          category: /language:actions

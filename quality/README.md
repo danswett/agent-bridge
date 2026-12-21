@@ -781,7 +781,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - CodeQL on a pull request analyses only the languages the change reaches (`codeql.yml`
      `languages`, #464): C# for `.cs`, `.csproj`, `Directory.*` and the like; JavaScript for
      scripts, pages, npm manifests and `pwa/`; Actions for `.github/`. `main` and the weekly
-     run analyse every language. C# uses the pinned init action's dependency cache: only a
+     run analyse every language, one job per language. A pull request analyses its languages
+     in one job (one multi-language init, P0 Dec 21: one hosted runner, not three) and uploads
+     each language's SARIF under the same `/language:X` category main's jobs use. C# uses the pinned init action's dependency cache: only a
      push to `main` restores and saves (`full`); every other C# context, including fork PRs
      and the weekly run, only restores (`restore`). Other languages disable that cache.
      This caches dependencies, not a scan: every selected language still analyses the
