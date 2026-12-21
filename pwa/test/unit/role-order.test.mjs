@@ -246,6 +246,34 @@ test('a row adopted before another machine lists the same session id gets its ow
   }
 });
 
+test('a live holder\'s own pin and group survive another role cycling through 300 successors, and ended ones are forgotten', () => {
+  const storage = new MemoryStorage();
+  const o = new SessionOrder({ storage });
+  const mine = entry(PRED, 2, 'h1');
+  o.arrange([mine]);
+  const g = o.createGroup('Mine');
+  o.setGroup(orderKey('h1', PRED), g);
+  o.setPinned(orderKey('h1', PRED), true);
+  const other = `${ACCT}/33333333-3333-4333-8333-333333333333`;
+  const ended = [];
+  for (let i = 0; i < 450; i++) {
+    const x = entry(`x${i}`, 1);
+    o.setHolders(new Map([[PRED, `${ACCT}/${ROLE}`]]));
+    o.arrange([mine, x]);
+    o.setHolders(new Map([[PRED, `${ACCT}/${ROLE}`], [`x${i}`, other]]));
+    o.arrange([mine, x]);
+    if (i % 3 === 0) { o.observe({ type: 'remove', hostId: 'h1', session: { id: `x${i}` } }); ended.push(orderKey('h1', `x${i}`)); }
+  }
+  const adopted = JSON.parse(storage.getItem('agent-bridge.app.order')).adopted;
+  assert.equal(ended.some((k) => k in adopted), false, 'ended sessions keep no backup');
+  assert.equal(orderKey('h1', PRED) in adopted, true, 'the live holder keeps its backup');
+
+  // Another machine lists the same session id: the live holder's row is its own again.
+  o.arrange([mine, entry(PRED, 9, 'h2')]);
+  assert.equal(o.isPinned(orderKey('h1', PRED)), true);
+  assert.equal(o.groupFor(orderKey('h1', PRED)), g);
+});
+
 test('a role\'s group outlasts a vacancy longer than 30 days, so its successor still joins it', () => {
   let now = Date.UTC(2026, 11, 1);
   const o = new SessionOrder({ storage: new MemoryStorage(), now: () => now });
