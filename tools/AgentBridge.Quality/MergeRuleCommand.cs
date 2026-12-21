@@ -2480,11 +2480,16 @@ static partial class MergeRuleCommand
                 checks.Add(new CheckFact(workflow, "pending", status?.ToLowerInvariant()));
             // A fast-ring attempt names its gate "quality-gate (fast ring)"; the full re-run that
             // promotes it (#8337) names it "quality-gate". Grouping by name would keep the retired
-            // fast-ring gate's failure next to the green full gate, so a later full gate retires it.
+            // fast-ring gate's failure next to the green full gate, so a later full gate retires it,
+            // but only once it is green: a pending or red full gate leaves the fast-ring gate standing.
             var fullGate = runs.Where(cr => cr.GetProperty("name").GetString() == QualityGate)
-                .Select(cr => cr.GetProperty("databaseId").GetInt64()).DefaultIfEmpty(long.MinValue).Max();
+                .OrderByDescending(cr => cr.GetProperty("databaseId").GetInt64()).FirstOrDefault();
+            var retiredBelow = fullGate.ValueKind == JsonValueKind.Object
+                && fullGate.GetProperty("status").GetString() == "COMPLETED"
+                && fullGate.GetProperty("conclusion").GetString() == "SUCCESS"
+                    ? fullGate.GetProperty("databaseId").GetInt64() : long.MinValue;
             var jobs = runs.Where(cr => cr.GetProperty("name").GetString() != FastRingGate
-                    || cr.GetProperty("databaseId").GetInt64() > fullGate)
+                    || cr.GetProperty("databaseId").GetInt64() > retiredBelow)
                 .GroupBy(cr => cr.GetProperty("name").GetString() ?? "")
                 .Select(g => Classify(g.Key, g.MaxBy(cr => cr.GetProperty("databaseId").GetInt64())))
                 .Select(c => arm64Waiver && id > 0 && workflow == "CI"

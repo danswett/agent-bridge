@@ -1785,18 +1785,20 @@ public partial class MergeRuleTests
     }
 
     // #9161: promoting a fast-ring run to full (#8337) re-runs the same workflow run, and the gate's name changes.
-    // A later full gate retires the fast-ring gate; a fast-ring gate alone still counts.
+    // Only a newer, green full gate on the head retires the fast-ring gate; a pending or red one, or none, leaves it standing.
     [Theory]
-    [InlineData("FAILURE", true, "quality-gate success")]
-    [InlineData("CANCELLED", true, "quality-gate success")]
-    [InlineData("FAILURE", false, "quality-gate (fast ring) failure")]
-    public void A_full_gate_retires_the_fast_ring_gate_it_promoted(string fastRing, bool promoted, string expected)
+    [InlineData("FAILURE", "COMPLETED", "SUCCESS", "quality-gate success")]
+    [InlineData("CANCELLED", "COMPLETED", "SUCCESS", "quality-gate success")]
+    [InlineData("FAILURE", "IN_PROGRESS", null, "quality-gate (fast ring) failure, quality-gate pending")]
+    [InlineData("FAILURE", "COMPLETED", "FAILURE", "quality-gate (fast ring) failure, quality-gate failure")]
+    [InlineData("FAILURE", null, null, "quality-gate (fast ring) failure")]
+    public void A_green_full_gate_retires_the_fast_ring_gate_it_promoted(string fastRing, string? fullStatus, string? fullConclusion, string expected)
     {
-        object[] jobs = promoted
-            ? [Job(400, "quality-gate (fast ring)", "COMPLETED", fastRing), Job(401, "quality-gate", "COMPLETED", "SUCCESS")]
-            : [Job(400, "quality-gate (fast ring)", "COMPLETED", fastRing)];
+        object[] jobs = fullStatus is null
+            ? [Job(400, "quality-gate (fast ring)", "COMPLETED", fastRing)]
+            : [Job(400, "quality-gate (fast ring)", "COMPLETED", fastRing), Job(401, "quality-gate", fullStatus, fullConclusion)];
         using var doc = JsonDocument.Parse(GraphQLPullRequest(Head,
-            extraSuites: [Suite("github-actions", Workflow(40, "CI"), "COMPLETED", promoted ? "SUCCESS" : "FAILURE", jobs)]));
+            extraSuites: [Suite("github-actions", Workflow(40, "CI"), "COMPLETED", fullConclusion ?? "FAILURE", jobs)]));
 
         var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
 
