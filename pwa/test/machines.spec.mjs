@@ -418,6 +418,38 @@ test.describe('live load wiring', () => {
     await expect(page).toHaveURL(/#\/sessions$/);
   });
 
+  // Q13 P3: on a phone the note sits in a narrow column; however long it is, the slot keeps its
+  // height so a record arriving mid-press still leaves the button where the press began.
+  for (const [width, scale] of [[320, 100], [360, 100], [320, 200]]) {
+    for (const [name, record] of [['fresh', {}], ['stale', { ageMs: 15001 }], ['measured', { measuredAgoMs: 59 * 60000 }]]) {
+      test(`at ${width}px and ${scale}% text a ${name} load record drawn mid-press leaves the button where it was`, async ({ page }) => {
+        await page.setViewportSize({ width, height: 800 });
+        await openDemo(page);
+        await page.evaluate((scale) => document.documentElement.style.setProperty('--text-scale', scale / 100), scale);
+        await go(page, 'machines');
+        await attach(page, 'load.subscribe', 'load.get');
+        await page.evaluate(({ measuredAgoMs, ...r }) => {
+          window.loadRecord = { ...window.loadRecord, ...r, ...(measuredAgoMs ? { readAt: Date.now() - measuredAgoMs } : {}) };
+        }, record);
+        await expect.poll(() => ops(page)).toEqual(['load.get']);
+        const action = tile(page).locator('.machine-view');
+        await action.scrollIntoViewIfNeeded();
+        const box = await action.boundingBox();
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+        await page.mouse.down();
+        await page.evaluate(() => window.heldLoad());
+        await expect(tile(page).locator('.machine-load')).toHaveCount(2);
+        expect(await action.boundingBox()).toEqual(box);
+        for (const track of await tile(page).locator('.machine-load-track').all()) { expect((await track.boundingBox()).width).toBeGreaterThan(8); }
+        for (const note of await tile(page).locator('.machine-load-note').all()) {
+          expect((await note.boundingBox()).height).toBeLessThanOrEqual(await note.evaluate((el) => parseFloat(getComputedStyle(el).lineHeight)) + 1);
+        }
+        await page.mouse.up();
+        await expect(page).toHaveURL(/#\/sessions$/);
+      });
+    }
+  }
+
   test('a press survives the load record going on a refused subscription, its button not moved', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 1000 });
     await openDemo(page);
