@@ -91,7 +91,7 @@ public static class HostOps
     public const string EnrollFinish = "host.enroll.finish";
 }
 
-public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool PlannedReplacement = false)
+public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool PlannedReplacement = false, TimeSpan? TurnWait = null)
 {
     // The host's refusal while a delivery or typing outlasts its stop fence: the app's updater
     // keeps the install it was carrying and tries again, rather than failing it (#6493).
@@ -102,6 +102,18 @@ public sealed record HostStopRequest(bool AbandonUsageProbes = false, bool Plann
     // after a planned stop's 15 s; ReplacementCall is how long the app waits for the host's answer.
     public static readonly TimeSpan ReplacementFence = TimeSpan.FromSeconds(90);
     public static readonly TimeSpan ReplacementCall = ReplacementFence + TimeSpan.FromSeconds(25);
+
+    // A person's Update (TurnWait, #8864): headless keepers between turns are held at once and those in a turn get
+    // this long to finish it (never cut), retried on the host's clock; past it the stop is refused DeliveryBusy and
+    // every held keeper is given back. The host takes no longer than this whatever the app asks; the app's call
+    // waits ReplacementCall beyond it.
+    public static readonly TimeSpan PersonTurnWait = TimeSpan.FromMinutes(10);
+    public static TimeSpan? TurnWaitFor(TimeSpan? asked) =>
+        asked is { } wait && wait > TimeSpan.Zero ? (wait < PersonTurnWait ? wait : PersonTurnWait) : null;
+
+    // The refusal past it: DeliveryBusy (the app retries on that prefix), with how many sessions were still in a turn.
+    public static string TurnsBusy(int busy, TimeSpan wait) =>
+        $"{DeliveryBusy} ({busy} headless session{(busy == 1 ? "" : "s")} still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted, and every session held was resumed)";
 }
 
 // host.update.depart's request: the press (an Update now's request) the app is carrying. KeepRunning (D3c, a slot install,
@@ -170,8 +182,17 @@ public sealed record FleetPublicationStatus(string Result, int SkippedInvalidIds
 
 public sealed record HostSigningStatus(string Result, string? Storage = null, string? KeyId = null);
 
-// A device-flow sign-in the host is running: the code to enter, and where.
-public sealed record SignInStatus(SignInState State, string? UserCode = null, string? VerificationUri = null, DateTimeOffset? ExpiresAt = null, string? Error = null);
+// A device-flow sign-in the host is running: the code to enter, and where. A failed one also says why as a closed reason
+// (and the relay's HTTP status where it answered with one), which the app keeps in its diagnostics journal (#7608): Error is
+// the text a person reads, never journalled. Attempt numbers this host run's sign-ins (0 before the first), the same on every
+// status of one, so a reader that missed an attempt's Pending still knows a new one ended.
+public sealed record SignInStatus(SignInState State, string? UserCode = null, string? VerificationUri = null, DateTimeOffset? ExpiresAt = null, string? Error = null,
+    SignInFailure? Failure = null, int? HttpStatus = null, int Attempt = 0);
+
+// Unreachable: the relay did not answer. Refused: it answered with an HTTP error. Denied: the device flow ended with GitHub's
+// or the relay's refusal. Expired: the code ran out. Cancelled: the person cancelled, or the host's 20 minutes ran out.
+[UnknownAs(Other)]
+public enum SignInFailure { Other, Unreachable, Refused, Denied, Expired, Cancelled }
 
 // What the host's config.json says now. A change takes effect when the host restarts, which
 // RestartRequired on the status says.
@@ -285,7 +306,9 @@ public sealed record SettingsRequest(bool? RemoteApproval = null, string? Name =
     IReadOnlyList<string>? RemoteFolderTrustDevicesWas = null, bool? DevBoxKeepAwake = null, bool? PhoneSignIn = null, string? FleetLaunchRule = null,
     string? AgentMessagingScope = null, bool RegisterMcp = false);
 
-public sealed record SettingsResult(HostSettingsView Settings, bool RestartRequired, bool Conflict = false, AgentMcpRegistrationNotice? McpRegistration = null);
+public sealed record SettingsResult(HostSettingsView Settings, bool RestartRequired, bool Conflict = false, AgentMcpRegistrationNotice? McpRegistration = null,
+    // Everything asked for was saved, but the MCP entry could not be brought up to date: what was found, for the person to read.
+    string? McpProblem = null);
 
 public sealed record AgentSetupRequest(string Agent, string Action, bool RegisterMcp = false);
 
