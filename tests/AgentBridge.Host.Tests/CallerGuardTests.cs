@@ -174,6 +174,7 @@ public sealed class CallerGuardTests
     [InlineData(false, 0, "conhost|scheduler|sshd")]
     [InlineData(false, 0, "conhost|svchost|sshd")]
     [InlineData(false, 0, "conhost|unreadable|sshd")]
+    [InlineData(false, 0, "conhost|nameonly|sshd")]
     [InlineData(false, 0, "conhost|spoofed|sshd")]
     [InlineData(false, 0, "conhost|spoofed|services")]
     public void An_ssh_login_counts_through_a_console_opened_inside_it(bool person, int session, string above)
@@ -192,6 +193,8 @@ public sealed class CallerGuardTests
                 // Only the image Windows OpenSSH installs counts, not any file named sshd.exe.
                 "spoofed" => P(id--, @"C:\Users\me\tools\OpenSSH\sshd.exe", 2),
                 "unreadable" => new PeerProcess(id--, T0, null),
+                // An image query that failed leaves the snapshot's bare name (ProcessChain.Windows).
+                "nameonly" => new PeerProcess(id--, T0, "cmd.exe"),
                 _ => P(id--, $@"C:\Windows\System32\{name}.exe", 2),
             });
         }
