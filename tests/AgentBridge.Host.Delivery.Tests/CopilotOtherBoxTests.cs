@@ -111,6 +111,8 @@ public class CopilotOtherBoxTests
 
         var submit = CopilotPlanner.OtherSubmit(box, "  violet,\tplease \r\n")!;
         Assert.Equal(("", true), (submit.Text, submit.Enter));
+        // Enter goes in the same read that holds the box to the words: no pause after it in which the person's edit would be Entered.
+        Assert.Equal(0, submit.EnterDelayMs);
         Assert.Equal("❯ violet, please", submit.Expect!.Single(r => r.Row == BoxRow + 1).Text);
         Assert.Equal(box.Held.Where(r => r.Row != BoxRow + 1), submit.Expect!.Where(r => r.Row != BoxRow + 1));
         // The caret straight after the fourteen cells typed.

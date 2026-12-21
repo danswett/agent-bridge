@@ -951,6 +951,9 @@ public abstract class AnswerFlowTests : IAsyncLifetime
         Assert.Contains(words.Checks!, c => c.Kind == ScreenCheck.CursorAt && c.Values is ["2"]);
         Assert.Contains(words.Expect!, e => e.Text == "❯ Type your answer...");
         Assert.Equal(("", true), (enter.Text, enter.Enter));
+        // The Enter goes in the read that holds the box to the words, and only while the question is still asked as the key lands.
+        Assert.Equal(0, enter.EnterDelayMs);
+        Assert.NotNull(injector.Plans[2].Plan.Final);
         Assert.Contains(enter.Checks!, c => c.Kind == ScreenCheck.CursorAt && c.Values is ["8"]);
         Assert.Contains(enter.Expect!, e => e.Text == "❯ " + OwnWords);
         Assert.Empty(injector.Refused);
