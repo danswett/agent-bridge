@@ -304,7 +304,10 @@ blank clears. The result is `{ "id", "displayTitle" }`, with `displayTitle: null
 Fresh caller classification refuses agents, MCP children and credentialed script principals.
 Unlike `session.rename`, a relay device of the owner's account may also call it:
 with pin enforcement on, it needs a current person pin; with pins off, the relay must
-list it as a person app (`app`, `pwa` or `phone`).
+list it as a person app (`app`, `pwa` or `phone`). While `agents.restrictions` is `off`
+(#9067), another machine of the account may set one too: with pins on it needs a current
+host pin, with pins off the relay must list it as a `host`. The service role and `test`
+devices stay refused, and an unreadable setting counts as on.
 See [the session-title contract](v1-sessions.md#sessiontitle) for validation, durable storage and
 cross-device snapshots: the fleet name and the display title are separate.
 
