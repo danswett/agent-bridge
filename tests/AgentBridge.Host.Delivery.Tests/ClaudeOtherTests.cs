@@ -265,6 +265,9 @@ public class ClaudeOtherTests
         Assert.False(Holds(s[3], Listed(r => { r[8] = "  > 3. [ ] Type something else"; })));
         Assert.True(Holds(s[4], typed));
         Assert.False(Holds(s[4], Listed(r => { r[8] = "  > 3. [√] a goldfis"; r[11] = OnOther; })));
+        // Another list in the same layout, asked in its place, takes neither the words nor their Enter (#9124 review).
+        Assert.False(Holds(s[3], Listed(r => { r[3] = "  Which pets do you want to rehome?"; r[4] = "    1. [ ] Cat"; r[6] = "    2. [√] Dog"; r[8] = "  > 3. [ ] Type something else"; r[11] = OnOther; })));
+        Assert.False(Holds(s[4], Listed(r => { r[3] = "  Which pets do you want to rehome?"; r[4] = "    1. [ ] Cat"; r[6] = "    2. [√] Dog"; r[8] = "  > 3. [√] a goldfish"; r[11] = OnOther; })));
         Assert.True(Holds(s[5], onSubmit));
         Assert.False(Holds(s[5], typed));
         // #9102 review, Q16: Enter on Submit sends whatever is ticked then, so a tick or the words changed at the machine in
@@ -374,6 +377,8 @@ public class ClaudeOtherTests
         const string Confirming = "  ↑/↓ to navigate · enter to confirm · ctrl+g to edit in Notepad · esc to cancel";
         Assert.True(Held(tops[4], Topping(r => { r[4] = "    1. [√] Cheese"; r[10] = "  > 4. [ ] Type something else"; r[13] = Confirming; })));
         Assert.True(Held(tops[5], Topping(r => { r[4] = "    1. [√] Cheese"; r[10] = "  > 4. [√] extra basil"; r[13] = Confirming; })));
+        Assert.False(Held(tops[4], Topping(r => { r[3] = "  Pick sauces"; r[4] = "    1. [√] Cheese"; r[10] = "  > 4. [ ] Type something else"; r[13] = Confirming; })));
+        Assert.False(Held(tops[5], Topping(r => { r[3] = "  Pick sauces"; r[4] = "    1. [√] Cheese"; r[10] = "  > 4. [√] extra basil"; r[13] = Confirming; })));
         Assert.True(Held(tops[6], Topping(r => { r[4] = "    1. [√] Cheese"; r[10] = "    4. [√] extra basil"; r[11] = "  >    Next"; r[13] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
         // Next is held to every row as answered too (#9102 review, Q16): a tick changed at the machine in the gap is never sent.
         Assert.False(Held(tops[6], Topping(r => { r[4] = "    1. [√] Cheese"; r[6] = "    2. [√] Ham"; r[10] = "    4. [√] extra basil"; r[11] = "  >    Next"; r[13] = "  ↑/↓ to navigate · enter to confirm · esc to cancel"; })));
