@@ -113,6 +113,10 @@ public static class Limits
     // activity.background.shells (v1-sessions.md "Background"): a shell whose latest start or "still running"
     // mark is older than this stops counting, so a finished session whose shell never reported back reads idle (#1108).
     public static readonly TimeSpan BackgroundShellStale = TimeSpan.FromHours(4);
+    // A background agent whose run ended still counts this long while its starter has not taken the notice of that end: an idle
+    // starter is woken by it within seconds, so the session is not idle in that gap (owner P0, Dec 12: end-when-idle ended a reader
+    // between its sub-agent finishing and the reader taking the result). A notice that never comes stops counting after it.
+    public static readonly TimeSpan BackgroundNoticeOwed = TimeSpan.FromMinutes(2);
     // Free text in an answer (session.answer's text, or a field's other) is as long as a reply (#2752): a person can paste diagnostics. The request
     // is that text plus an envelope for what is around it (the ids, the request UUID, the flags), so a maximum answer fits whole.
     public const int AnswerText = ReplyText;
