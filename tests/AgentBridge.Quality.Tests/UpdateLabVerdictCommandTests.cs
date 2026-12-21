@@ -40,7 +40,7 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         using var output = new StringWriter();
         var summaryFile = Path.Combine(scratch, "summary.md");
         File.WriteAllText(summaryFile, "before\n");
-        var exit = Program.Run(["update-lab-verdict", "--run", runFile, "--samples", samplesFile, "--mode", mode, "--out", resultFile, "--summary", summaryFile, .. more], output);
+        var exit = Program.Run(["update-lab-verdict", "--run", runFile, "--samples", samplesFile, "--mode", mode, "--out", resultFile, "--summary", summaryFile, .. more, .. more.Contains("--settle-ms") ? [] : (string[])["--settle-ms", "1"]], output);
         // The job log gets what the summary gets, and after it only a warning for the run's page.
         var (said, summary) = (output.ToString(), File.ReadAllText(summaryFile)["before\n".Length..]);
         Assert.StartsWith(summary, said, StringComparison.Ordinal);
@@ -54,7 +54,7 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         {"schemaVersion":1,"arch":"x64","versions":{"published":"0.1.1","candidate":"abc123"},"notes":{"sessions":"not-run: needs credentials"},
          "setup":[{"name":"install","outcome":"pass","detail":"0.1.1"}],
          "updates":[{"name":"n","target":"0.1.2","offeredUtc":"2026-12-18T09:00:00.2000000Z","reachedUtc":"2026-12-18T09:00:00.7000000Z","waitSeconds":1200,"appAfter":"0.1.2","hostAfter":"0.1.2"}],
-         "after":[{"name":"uninstall","outcome":"pass","detail":""}]}
+         "after":[{"name":"probe-alive","outcome":"pass","detail":""},{"name":"uninstall","outcome":"pass","detail":""}]}
         """;
     static string Readings(string states) => string.Join('\n', states.Select((c, i) =>
         UpdateLabProbe.Line(new(i * 100, Start.AddMilliseconds(i * 100), c != 'h', c != 'h', true))));
@@ -78,6 +78,19 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
             + "Sessions: not-run: needs credentials.\n", summary);
     }
 
+    // #8399: by default the probe must keep reading 30 s past the last arrival, and say it was alive at the end.
+    [Fact]
+    public void A_run_the_probe_did_not_watch_to_the_end_is_invalid_and_blocks_nothing()
+    {
+        var (exit, _, result) = Verdict("gate", Run, Readings("...hh....."), "--settle-ms", "30000");
+        Assert.Equal((0, "invalid"), (exit, result.GetProperty("verdict").GetString()));
+        Assert.Equal("the lab did not watch the whole update: the readings stopped 200 ms after n arrived (at least 30000 ms)",
+            Assert.Single(result.GetProperty("reasons").EnumerateArray()).GetString());
+        var (_, _, unseen) = Verdict("gate", Run.Replace("""{"name":"probe-alive","outcome":"pass","detail":""},""", ""), Readings("...hh....."));
+        Assert.Equal("the lab did not watch the whole update: the probe was not seen alive at the end",
+            Assert.Single(unseen.GetProperty("reasons").EnumerateArray()).GetString());
+    }
+
     [Fact]
     public void A_fail_fails_the_job_only_under_gate_and_says_what_it_saw()
     {
@@ -96,6 +109,21 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
     [InlineData("{", "", "the harness left no run record that can be read")]
     [InlineData("""{"setup":[],"updates":[]}""", "", "the harness left no run record that can be read")]
     [InlineData("null", "", "the harness left no run record that can be read")]
+    // JSON that says null where the record has a list or a text is no record either, and never an exception.
+    [InlineData("""{"setup":null,"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":null,"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[],"after":null}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[null],"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[null],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[],"after":[null]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[{"name":null,"outcome":"fail"}],"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[{"name":"install","outcome":null}],"updates":[],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[],"after":[{"name":"uninstall","outcome":"fail","detail":null}]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":null,"target":"0.1.2","offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":"","hostAfter":""}],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":"n","target":null,"offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":"","hostAfter":""}],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":"n","target":"0.1.2","offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":null,"hostAfter":""}],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":"n","target":"0.1.2","offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":"","hostAfter":null}],"after":[]}""", "", "the harness left no run record that can be read")]
+    [InlineData("""{"setup":[],"updates":[{"name":"n","target":"0.1.2","offeredUtc":"2026-12-18T09:00:00Z","reachedUtc":null,"waitSeconds":1,"appAfter":"","hostAfter":"","from":null}],"after":[]}""", "", "the harness left no run record that can be read")]
     [InlineData("", null, "the outside probe recorded nothing")]
     [InlineData("", "{\n{\n", "line 1 of the probe's readings is not a reading")]
     [InlineData("", """{"t":5,"utc":"2026-12-18T09:00:00Z","hostProcess":true,"hostPipe":true,"window":true}""" + "\n"

@@ -26,7 +26,8 @@
 # fails the job; under `gate` only a failure the case does not expect does. The cases, their
 # staging and both expectations are in tools/AgentBridge.Quality/UpdateLabCases.cs.
 #
-# By hand only, never on a pull request, so it never runs a pull request's own code by itself. No
+# By hand only and from main only (a dispatch on another ref is skipped), never on a pull request, so
+# it never runs a pull request's own code by itself and no other ref's lab writes a verdict. No
 # secrets, no environment, contents: read; the job's tokens are cleared before the candidate is
 # built or the product runs, and the job neither restores nor saves an Actions cache.
 #
@@ -55,7 +56,8 @@ concurrency:
 jobs:
   lab:
     name: lab (${{ matrix.arch }}, ${{ matrix.case }})
-    if: vars.AB_UPDATE_LAB == 'record' || vars.AB_UPDATE_LAB == 'gate'
+    # Main's lab only: the lab that judges is the dispatched ref's own, so a dispatch on any other ref is skipped.
+    if: github.ref == 'refs/heads/main' && (vars.AB_UPDATE_LAB == 'record' || vars.AB_UPDATE_LAB == 'gate')
     runs-on: ${{ matrix.runner }}
     # A pack (about ten minutes), two waits of at most twenty (one of forty, where a feed comes back),
     # and the install either side of them.
@@ -79,9 +81,17 @@ jobs:
       LAB_CASE: ${{ matrix.case }}
       LAB_ATTEMPT: 1
     # One list of steps for both attempts: after `decide`, every step runs only if it said go.
+    # The first step stops anything but main exactly: the job's if: compares without case, so a branch named Main would pass it.
     # The lab that judges is this workflow's own ref; the candidate is checked out beside it.
     # (No comment between the anchor and its first step: zizmor 1.32's template-injection audit fails on one.)
     steps: &attempt
+      - name: Main only, exactly
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -cne 'refs/heads/main') {
+            Write-Host "::error::The update lab runs only from refs/heads/main, not '$env:GITHUB_REF'."
+            exit 1
+          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -156,7 +166,8 @@ jobs:
     needs: lab
     # Also after a first attempt that failed its job (a fail under gate on one architecture, a
     # runner that died): each leg's own `decide` step says whether there is anything to run again.
-    if: ${{ !cancelled() && (vars.AB_UPDATE_LAB == 'record' || vars.AB_UPDATE_LAB == 'gate') }}
+    # Main's lab only, as for the first attempt.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (vars.AB_UPDATE_LAB == 'record' || vars.AB_UPDATE_LAB == 'gate') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     permissions: *read-only
