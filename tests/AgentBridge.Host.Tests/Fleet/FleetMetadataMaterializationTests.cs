@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Host.Fleet;
+using AgentBridge.Roster;
 using AgentBridge.Transport;
 using AgentBridge.Transport.Tests;
 using Microsoft.Extensions.Time.Testing;
@@ -101,4 +102,35 @@ public sealed class FleetMetadataMaterializationTests
         Assert.False(machine.Sessions[0].Metadata!.Value.TryGetProperty("future", out _));
         Assert.False(machine.MachineMetadata!.Value.TryGetProperty("future", out _));
         Assert.DoesNotContain("future", JsonSerializer.Serialize(machine), StringComparison.Ordinal);
-    }}
+    }
+
+    // #9118 review: a dropped group takes any observation only it used, so what the host holds reads again; with no
+    // known group left the metadata is absent and the publication still stands.
+    [Fact]
+    public void A_dropped_group_takes_its_own_observation_and_what_remains_reads_again()
+    {
+        var at = JsonDocument.Parse(RegistryRoleMetadataTests.Shared).RootElement.GetProperty("o")[0][1].GetString();
+        var own = $"[1,\"{at}\",\"host-observed\",\"untrusted\",\"known\"]";
+        const string Future = ",\"future\":[0,{\"x\":1}]";
+        var session = RegistryRoleMetadataTests.Shared.Replace("\"o\":[", "\"o\":[" + own + ",").Replace("\"displayRole\":[0", "\"displayRole\":[1")
+            .Replace("\"lifecycle\":[0", "\"lifecycle\":[1").Replace("\"name\":[1", "\"name\":[2");
+        var small = Machine[..Machine.IndexOf(",\"counts\"", StringComparison.Ordinal)] + "}";
+        var machine = small.Replace("\"o\":[", "\"o\":[" + own + ",").Replace("\"identity\":[0", "\"identity\":[1")
+            .Replace("\"load\":[1", "\"load\":[2").Replace("\"connectivity\":[1", "\"connectivity\":[2");
+        var record = Rec(1, machine.Insert(machine.Length - 1, Future));
+        record["sessions"]![0]!["metadata"] = JsonNode.Parse(session.Insert(session.Length - 1, Future));
+        var read = Assert.Single(RelayFleetRoster.Parse([Frame(record)]));
+        Assert.Equal(RegistryRoleMetadataTests.Shared, read.Sessions[0].Metadata!.Value.GetRawText());
+        Assert.Equal(small, read.MachineMetadata!.Value.GetRawText());
+        Assert.NotNull(RosterRoleMetadata.Read(read.Sessions[0].Metadata!.Value, named: true, RosterRoleMetadata.Groups));
+        Assert.NotNull(RosterMachineMetadata.Read(read.MachineMetadata!.Value));
+
+        var foreignOnly = "{\"o\":[" + own + "]" + Future + "}";
+        record = Rec(1, foreignOnly);
+        record["sessions"]![0]!["metadata"] = JsonNode.Parse(foreignOnly);
+        read = Assert.Single(RelayFleetRoster.Parse([Frame(record)]));
+        Assert.Equal("session", Assert.Single(read.Sessions).Name);
+        Assert.Null(read.Sessions[0].Metadata);
+        Assert.Null(read.MachineMetadata);
+    }
+}

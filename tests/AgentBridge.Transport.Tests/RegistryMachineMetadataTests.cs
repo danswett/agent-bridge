@@ -44,7 +44,7 @@ public sealed class RegistryMachineMetadataTests
     public void Machine_metadata_is_retained_losslessly(string machine)
     {
         using var doc = JsonDocument.Parse(machine);
-        Assert.Equal(machine, RosterMachineMetadata.Read(doc.RootElement).GetRawText());
+        Assert.Equal(machine, RosterMachineMetadata.Read(doc.RootElement)?.GetRawText());
     }
 
     [Theory]

@@ -521,8 +521,10 @@ proof grants nothing: a deliverer still reads the screen itself before typing.
   validates, untrusted, on its internal rows; malformed metadata in a baseline or
   delta refuses that publication until a valid replacement, which never merges an
   omitted group back from an earlier revision. A group the host does not know (a newer
-  relay's) keeps the publication: the host drops that group from its row and never shows it,
-  where the relay refuses it. Negotiated record/frame/session limits are unchanged.
+  relay's) keeps the publication: the host drops that group, and any observation only it used, from its row and
+  never shows it, where the relay refuses it. Shard-carrier rows are read the same way. A host re-reading a record it
+  has re-encoded measures each metadata budget on the shortest encoding, never more than the relay measured.
+  Negotiated record/frame/session limits are unchanged.
   The signed size test measures even 64 nameless rows with the shortest role
   and a canonical role ID at 17,787 bytes (96-character signature reserve);
   maximum names/roles need 23,099. Neither fits the legacy 16 KiB budget.

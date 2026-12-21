@@ -19,9 +19,9 @@ public static class RosterMachineMetadata
         ["counts"] = ["host-observed"],
     };
 
-    // `retain`: as for session metadata, a host keeps the record and drops a group it does not know (Refs #8996).
-    public static JsonElement Read(JsonElement value, bool retain = false) =>
-        RosterRoleMetadata.Envelope(value, "machine", 1 + $"\"{Member}\":".Length, 512, 4, Sources, Sources.ContainsKey, Payload, retain);
+    // `retain` and `reencoded`: as for session metadata (RosterRoleMetadata.Read).
+    public static JsonElement? Read(JsonElement value, bool retain = false, bool reencoded = false) =>
+        RosterRoleMetadata.Envelope(value, "machine", 1 + $"\"{Member}\":".Length, 512, 4, Sources, Sources.ContainsKey, Payload, retain, reencoded);
 
     static void Payload(string group, JsonElement payload, JsonElement o)
     {
