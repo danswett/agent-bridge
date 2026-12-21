@@ -45,6 +45,8 @@ in `content` is as before. A tool with no row yet, or no CLI verb, carries no `e
 "Refused before sending" means the MCP connection's own check refused the call (no
 credential, scope or session) before anything reached the operation. `send_to_agent_session`
 keeps its `exit_code` on non-error results ([local-pipe.md](local-pipe.md#agentsend-ap5-lite)).
+The Node server (`mcp/src/server.mjs`) adds the same `exit_code` for the tools it shares with a row:
+`list_agent_sessions`, `read_agent_session`, `read_agent_usage` and `get_launch_options`.
 `DoorOutcomes` holds the table; `DoorParityTests` fails a new tool with a CLI verb and no row,
 except the tools in its shrink-only `UnmappedOutcomes` list.
 ## `fleet.list`
