@@ -295,10 +295,12 @@ public static class BlobTransfer
     }
 
     // #8433: an upload that failed may still have reached storage (its answer lost), so its ticket is deleted again, best effort,
-    // and never with the caller's token, which may be what ended it.
+    // and never with the caller's token, which may be what ended it. #8655: its own bound covers the whole delete, the wait for its
+    // turn to send included; a ticket it could not delete in time expires in storage.
     static async Task AbandonAsync(RelayClient relay, string blob)
     {
-        try { await relay.BlobDeleteAsync(blob, CancellationToken.None); }
+        using var bound = new CancellationTokenSource(relay.BlobRequestFor);
+        try { await relay.BlobDeleteAsync(blob, bound.Token); }
         catch (Exception e) when (e is not OutOfMemoryException) { }
     }
 
