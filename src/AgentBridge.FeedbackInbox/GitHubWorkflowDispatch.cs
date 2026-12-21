@@ -79,12 +79,22 @@ public sealed class GitHubWorkflowDispatch(long appId, long installationId, Func
         // The grant must be exactly what was asked: Actions write (GitHub adds Metadata read), on that one repository.
         var root = json.RootElement;
         if (!root.TryGetProperty("token", out var t) || t.GetString() is not { Length: > 0 } token) { throw new InvalidOperationException("installation token: none returned"); }
-        var granted = root.TryGetProperty("permissions", out var p) && p.ValueKind == JsonValueKind.Object
-            && p.EnumerateObject().All(x => x.Name == "actions" && x.Value.GetString() == "write" || x.Name == "metadata" && x.Value.GetString() == "read")
-            && p.TryGetProperty("actions", out _)
-            && root.TryGetProperty("repositories", out var r) && r.ValueKind == JsonValueKind.Array && r.GetArrayLength() == 1
-            && r[0].TryGetProperty("full_name", out var name) && name.GetString() == repository;
-        return (token, granted);
+        return (token, Granted(root, repository));
+    }
+
+    // Any wrong shape (a non-string value, a non-object repository) is a wrong grant, never an exception: the token is
+    // already live, and only a returned grant reaches the caller's revoke (#7449, #7510).
+    static bool Granted(JsonElement root, string repository)
+    {
+        try
+        {
+            return root.TryGetProperty("permissions", out var p) && p.ValueKind == JsonValueKind.Object
+                && p.EnumerateObject().All(x => x.Name == "actions" && x.Value.GetString() == "write" || x.Name == "metadata" && x.Value.GetString() == "read")
+                && p.TryGetProperty("actions", out _)
+                && root.TryGetProperty("repositories", out var r) && r.ValueKind == JsonValueKind.Array && r.GetArrayLength() == 1
+                && r[0].TryGetProperty("full_name", out var name) && name.GetString() == repository;
+        }
+        catch (InvalidOperationException) { return false; }
     }
 
     // A Storage BlobCreated event for a bundle in the feedback container, and nothing else, starts the inbox.
