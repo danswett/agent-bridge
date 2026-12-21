@@ -1911,9 +1911,11 @@ public partial class MergeRuleTests
     //   Upload release halt policy  push to main and dispatch; its one job runs only on refs/heads/main, so a dispatch
     //                               on a pull request's branch ends skipped, which the judge counts as passing.
     //   Infra deploy                the same: push to main and dispatch, every job only on refs/heads/main.
+    //   CI after review             status only: a status run belongs to the default branch's tip, never a pull request's head;
+    //                               it re-runs CI, whose own finish re-judges (merge-rule.yml's workflow_run of CI).
     // None of them posts a commit status or a check by API (no statuses: write or checks: write). A workflow that is not
     // here and not listed in merge-rule.yml fails A_finished_run_of_every_other_workflow_has_the_merge_rule_judge_again.
-    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "Full", "Full red", "Infra deploy", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
+    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "CI after review", "Full", "Full red", "Infra deploy", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
 
     // The second set: workflows with no pull_request, pull_request_target or push trigger, only schedule, workflow_call, a
     // workflow_run of CI on main, or workflow_dispatch. Their scheduled and workflow_run runs sit on the default branch's tip,
@@ -1931,7 +1933,7 @@ public partial class MergeRuleTests
     //   ab-ci smoke (dispatch only: proves an ab-ci runner's environment by hand, judges no pull request, #4104).
     //   Stale PWA alarm (schedule every 4 h and dispatch, on main: reads the served site and main's history, judges no pull request, #4369).
     //   Merge-rule freeze alarm (schedule every 15 min and dispatch, on main: reads merge-rule's own runs, judges no pull request).
-    //   Publish pending release (schedule every 5 min, CI-on-main workflow_run, dispatch: re-runs a deferred publish job of main's, judges no pull
+    //   Publish pending release (schedule every 5 min, CI-on-main and train/<sha> FULL workflow_run, dispatch: re-runs a deferred publish job of main's, judges no pull
     //   request; docs/app-windows.md, "Spacing").
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
@@ -2007,6 +2009,11 @@ public partial class MergeRuleTests
                 Assert.Equal(["main"], ((YamlSequenceNode)push.Children[new YamlScalarNode("branches")]).Children.Select(n => n.ToString()));
                 Assert.Contains("is an open pull request's head", File.ReadAllText(file!), StringComparison.Ordinal);
             }
+            else if (name == "CI after review")
+            {
+                Assert.Equal(["status", "workflow_run"], triggers);
+                Assert.Equal(["CI"], ((YamlSequenceNode)((YamlMappingNode)on.Children[new YamlScalarNode("workflow_run")]).Children[new YamlScalarNode("workflows")]).Children.Select(n => n.ToString()));
+            }
             else
             {
                 Assert.Equal(["workflow_run"], triggers);
@@ -2023,7 +2030,9 @@ public partial class MergeRuleTests
             if (on.Children.TryGetValue(new YamlScalarNode("workflow_run"), out var run))
             {
                 var branches = ((YamlSequenceNode)((YamlMappingNode)run).Children[new YamlScalarNode("branches")]).Children.Select(n => n.ToString());
-                Assert.Equal(["main"], branches);
+                // publish-pending also wakes on the train's FULL run by hand on train/<sha>, a ref it makes at a main commit; its job
+                // takes only push runs and workflow_dispatch runs there (#9170).
+                Assert.Equal(name == "Publish pending release" ? ["main", "train/**"] : ["main"], branches);
             }
             Assert.DoesNotMatch(@"(statuses|checks):\s*write", File.ReadAllText(file!));
         }
