@@ -3,7 +3,8 @@ import { canonical, fromMergeForm, LIMITS, parseOrder, toMergeForm } from './ord
 
 // Unwired C1 boundary (session-order-roaming.md §§4-7). All dependencies are explicit:
 // order.read()/write(text) persist canonical S2 plaintext synchronously/atomically; applyBatch(text)
-// alone changes the drawn list. sealer.seal(text)/open(Uint8Array) are asynchronous.
+// alone changes the drawn list; optional order.staged() says a written record is still undrawn, so a
+// new engine releases it too. sealer.seal(text)/open(Uint8Array) are asynchronous.
 // transport.get() returns {status:'ok',version,body}; absent is version 0/body null.
 // put({version,body}) returns {status:'ok',version} or {status:'conflict'}.
 // clock.now() is monotonic milliseconds. No timers: pull() retries queued work on reconnect
@@ -23,7 +24,7 @@ export function createOrderSync({ transport, sealer, order, clock }) {
       throw new TypeError('Explicit order-sync dependencies are required.');
     }
   }
-  let version = 0, remoteText = null, staged = false, flight = null, again = false;
+  let version = 0, remoteText = null, staged = order.staged?.() === true, flight = null, again = false;
   let result = Object.freeze({ state: 'waiting', reason: null }), writes = [], lastTime = -Infinity;
   const report = (state, reason = null) => { result = Object.freeze({ state, reason }); return result; };
   const fail = (reason) => report('not-fully-synced', reason);

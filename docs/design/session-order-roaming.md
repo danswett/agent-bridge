@@ -178,6 +178,8 @@ keying unkeyed rows of that list in drawn order (or re-keying it when keys disag
 and ended-session drops stay local. `write` only stages the merged record, and `applyBatch` folds
 it in and redraws: registered rows take their register's order in the slots they hold, and
 unregistered rows stay put. A move made while a record is staged wins the list it moves in.
+`staged` says a record still waits to draw, so an engine made after a reconnect or reload
+releases it too.
 
 A remote change never moves a row under the pointer, during a drag, or with a row menu open, and
 never while a row is grabbed (#1209). It applies as one batch when the pointer leaves the list or on

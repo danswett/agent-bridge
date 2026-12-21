@@ -508,7 +508,7 @@ export class SessionOrder {
   // The order store order-sync.js reconciles (session-order-roaming.md §7). read() is this
   // device's registers, drawn and staged, as a canonical S2 record; write() stages a merged
   // record without changing the list; applyBatch() draws it. Registers only grow by merge, so
-  // a local edit made while a record is staged survives the batch.
+  // a local edit made while a record is staged survives the batch. staged() says one waits to draw.
   syncStore({ nowDay = () => Math.floor(this.now() / 86400000) } = {}) {
     const s = this.#state;
     const kept = () => { if (!this.#usable) { throw new OrderRecordError('unavailable'); } };
@@ -529,6 +529,7 @@ export class SessionOrder {
         this.#save(false);
         kept();
       },
+      staged: () => s.staged !== null,
       applyBatch: (text) => {
         kept();
         const remote = toMergeForm(parseOrder(text));
