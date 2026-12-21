@@ -851,10 +851,15 @@
                                                         Click="OnDelegateEvent">
                                                         <TextBlock Text="{x:Bind Text}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
                                                     </HyperlinkButton>
+                                                    <!-- "N more" meets A11 with a pointer (ui.md §5.3 D3): its text stays small, a 32×32
+                                                         hit area reaches past it, and the margin keeps the line its meta leading. -->
                                                     <HyperlinkButton
                                                         VerticalAlignment="Center"
                                                         Padding="0"
-                                                        MinHeight="0"
+                                                        MinWidth="32"
+                                                        MinHeight="32"
+                                                        Margin="0,-8,0,-8"
+                                                        Background="Transparent"
                                                         FontSize="12"
                                                         Content="{x:Bind Text}"
                                                         AutomationProperties.Name="{x:Bind Label, Mode=OneWay}"

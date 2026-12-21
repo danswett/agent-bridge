@@ -252,9 +252,9 @@ public sealed partial class SessionView : UserControl
         get => layout;
         set
         {
-            if (layout is not null) { layout.PropertyChanged -= OnLayout; layout.QuestionWanted -= OnQuestionWanted; layout.ConversationShifted -= GuardAnswer; }
+            if (layout is not null) { layout.PropertyChanged -= OnLayout; layout.QuestionWanted -= OnQuestionWanted; layout.ConversationShifted -= OnConversationShifted; }
             layout = value;
-            if (layout is not null) { layout.PropertyChanged += OnLayout; layout.QuestionWanted += OnQuestionWanted; layout.ConversationShifted += GuardAnswer; }
+            if (layout is not null) { layout.PropertyChanged += OnLayout; layout.QuestionWanted += OnQuestionWanted; layout.ConversationShifted += OnConversationShifted; }
             TabDelegate.Layout = value;
             Bindings.Update();
             ShowTab();
@@ -878,9 +878,17 @@ public sealed partial class SessionView : UserControl
         return false;
     }
 
-    void GuardAnswer()
+    void OnConversationShifted() => GuardAnswer();
+
+    // For the self-test's failure text only (HoldProbe.Cause): which of this view's methods last held the question, and
+    // when, and the last move the watch found. Kept, never read by the app.
+    internal (string By, DateTimeOffset At) Guarded { get; private set; } = ("nothing", DateTimeOffset.MinValue);
+    internal (AnswerLook? Before, AnswerLook After, DateTimeOffset At)? AnswerMove => answers.Found;
+
+    void GuardAnswer([System.Runtime.CompilerServices.CallerMemberName] string by = "")
     {
         if (questionView is null) { return; }
+        Guarded = (by, DateTimeOffset.UtcNow);
         guard.Arm(DateTimeOffset.UtcNow);
         questionView.IsHitTestVisible = false;
         guardTimer ??= NewGuardTimer();

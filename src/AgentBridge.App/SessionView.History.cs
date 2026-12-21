@@ -237,13 +237,18 @@ public sealed partial class SessionView
 
     void OnHistoryEarlier(object sender, RoutedEventArgs e) => LoadEarlier();
 
+    // The newest reply's first block laid out with its top inside the view: the start a growing reply keeps in view (#7937).
+    bool ReplyStartShown() => blocks.Count > 0 && ConversationScroll is { } scroll
+        && ConversationList.ContainerFromIndex(0) is FrameworkElement first && Top(first, scroll) is var top && top >= -0.5 && top < scroll.ViewportHeight;
+
     // Content changed in the conversation can reflow it, so the place is put back once layout has settled:
     // the end if pinned, else the stored turn's screen position through a prepend (#1593).
     // Without a visible stored turn, keep the previous offset if the layout moved it up (#1635).
     // Skipped if another session was opened, or the person took the view, meanwhile.
     // arrived: a new reply came whole under a view following the end. One too tall for the view is shown from its start
     // and the end let go (ConversationKeep.ArrivalStart; owner, Dec 16): the reader reads down from there, and scrolling
-    // to the end follows it again. One that fits, and a reply growing as it streams, follow the end as before.
+    // to the end follows it again. One that fits follows the end as before. Also a reply whose start was in view as it grew
+    // (#7937): following stops where it would push that start above the view. Back at the end its start is out of view, so it follows.
     void KeepPlace(bool atEnd, double offset, (string Id, double Top)? reading = null, double? earlierExtent = null, bool opening = false, bool arrived = false)
     {
         if (navigationPending is not null || scrollbarPointers.Count > 0 || panning || ReaderScrolling && anchoring is null || keyTarget is not null) { return; }
@@ -301,6 +306,11 @@ public sealed partial class SessionView
         }
         // Compensate a prepend before input can land between insertion and correction.
         if (earlierExtent is not null) { Restore(); }
+        else if (atEnd || pinEnd)
+        {
+            EndKeepQueued();
+            if (!DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => { try { Restore(); } finally { EndKeepDone(); } })) { EndKeepDone(); }
+        }
         else { DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, Restore); }
     }
 

@@ -645,6 +645,36 @@ public sealed class DelegatesTests : IAsyncLifetime
         Assert.True(TestUi.Read(() => later.Parts.Contains(more)));
     }
 
+    // A start line another joins (review on #8893): one that started within the minute but already reported back
+    // leaves it with one name, still the line it was, so its link keeps its focus.
+    [Fact]
+    public async Task A_start_line_joined_by_one_that_already_reported_back_is_kept_in_place()
+    {
+        var d = await Show(Of("join", 1, Delegate("a", "A", started: -9)));
+        var start = TestUi.Read(() => d.Events.Single());
+        var name = TestUi.Read(() => start.Parts.Single(p => p.IsName));
+
+        await Show(Of("join", 2, Delegate("a", "A", started: -9), Delegate("b", "B", status: SubagentStatus.Ended, started: -8.8) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-2) }));
+        Assert.Equal(("b|a", null, "Started delegate A · 9m"), Lines(d)[0]);
+        Assert.Same(start, TestUi.Read(() => d.Events[0]));
+        Assert.Same(name, TestUi.Read(() => start.Parts.Single(p => p.IsName)));
+    }
+
+    // A name that moves within its line as another leaves it (review on #8893: B from the third piece to the first name)
+    // is the same piece moved, not a new one, so its link keeps its focus.
+    [Fact]
+    public async Task A_name_that_moves_within_its_line_is_the_same_piece()
+    {
+        var d = await Show(Of("move", 1, Delegate("a", "A", started: -9), Delegate("b", "B", started: -8.8), Delegate("c", "C", started: -8.6)));
+        var line = TestUi.Read(() => d.Events.Single());
+        var b = TestUi.Read(() => line.Parts.Single(p => p.AgentId == "b"));
+
+        await Show(Of("move", 2, Delegate("a", "A", status: SubagentStatus.Ended, started: -9) with { Outcome = SubagentOutcome.Done, EndedAt = Now.AddMinutes(-2) },
+            Delegate("b", "B", started: -8.8), Delegate("c", "C", started: -8.6)));
+        Assert.Equal("Started B and C · 8m", TestUi.Read(() => line.Text));
+        Assert.Same(b, TestUi.Read(() => line.Parts.Single(p => p.AgentId == "b")));
+    }
+
     static List<(string Key, string Text)> Lines(DelegateLines g) => TestUi.Read(() => g.Events.Select(e => (e.Key, e.Text)).ToList());
 
     // Gaps between the messages shown (#661 D1/D4), as the PWA's delegateGaps: a start goes after the last message sent at or
