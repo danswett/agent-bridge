@@ -371,6 +371,7 @@ public sealed class PackageProcessesTests
 
     // #9013: an elevated process of the same user opens only for query-limited information, which is enough to say what it is.
     [Fact]
+    [Trait("Category", "Process")]
     public void A_process_open_only_for_query_limited_information_is_still_identified()
     {
         if (!OperatingSystem.IsWindows()) { return; }

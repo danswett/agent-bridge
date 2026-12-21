@@ -907,7 +907,8 @@ public sealed class AutoUpdater
         lock (settleGate)
         {
             settle?.Dispose();
-            settle = time.CreateTimer(_ => ui.Post(() => _ = TickAsync()), null, left, Timeout.InfiniteTimeSpan);
+            var gen = clockGen;
+            settle = time.CreateTimer(_ => ui.Post(() => Ticks(gen)), null, left, Timeout.InfiniteTimeSpan);
         }
     }
 
@@ -920,15 +921,28 @@ public sealed class AutoUpdater
     // which stopped for hours after a layout cycle the app survived, so an install's restart could end the updates until the next.
     public static readonly TimeSpan TickEvery = TimeSpan.FromMinutes(1);
     ITimer? clock;
+    int clockGen;
 
     public void StartClock()
     {
-        lock (settleGate) { clock ??= time.CreateTimer(_ => ui.Post(() => _ = TickAsync()), null, TickEvery, TickEvery); }
+        lock (settleGate)
+        {
+            var gen = clockGen;
+            clock ??= time.CreateTimer(_ => ui.Post(() => Ticks(gen)), null, TickEvery, TickEvery);
+        }
     }
 
     public void StopClock()
     {
-        lock (settleGate) { clock?.Dispose(); clock = null; }
+        lock (settleGate) { clock?.Dispose(); clock = null; clockGen++; }
+    }
+
+    // Disposing a timer does not retract a tick it already posted to a busy UI thread, so StopClock (Quit) voids those
+    // by generation. Both run on the UI thread, so no tick starts between this check and Quit's StopClock.
+    void Ticks(int gen)
+    {
+        lock (settleGate) { if (gen != clockGen) { return; } }
+        _ = TickAsync();
     }
 
     // The app calls this on start and every minute, and a press from another device at once.
