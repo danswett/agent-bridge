@@ -1084,6 +1084,9 @@ async Task<int> ServeAsync(HostHandover handover)
         launchOrigin: launcher.LaunchOf, shareMetadata: () => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.RosterShareMetadata: true },
         // #4972 R4b: the row activation's held assignment, under the same consent.
         assignmentOf: fleetAssignments.Read,
+        // #8951 R4c: the person's lifecycle-policy.json and the reaper's keep list, read fresh for each publish (null keep list: all protected).
+        recordedLifecycle: launcher.LifecycleOf, lifecyclePolicy: () => AgentBridge.Host.Fleet.FleetLifecyclePolicy.Load(identity.Folder,
+            HostSettings.Load(identity.Folder) is (var current, null) ? current.Reaper.ProtectedIds : null),
         // Audit item 5: a lane that stopped delivering rides the signed health until it resumes (published at the next 20 s heartbeat).
         health: now => updates.RosterHealth(now) with
         {
@@ -1782,6 +1785,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 // #4972 R4a: the envelope and its launch group, both on this connection.
                 relaySupportsMetadataLaunch: AgentBridge.Host.Fleet.FleetPublisher.LaunchGroupOffered(relay.Capabilities),
                 relaySupportsMetadataAssignment: AgentBridge.Host.Fleet.FleetPublisher.AssignmentGroupOffered(relay.Capabilities),
+                relaySupportsMetadataLifecycle: AgentBridge.Host.Fleet.FleetPublisher.LifecycleGroupOffered(relay.Capabilities),
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
