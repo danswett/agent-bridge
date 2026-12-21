@@ -5,7 +5,9 @@ namespace AgentBridge.Quality;
 
 static class RunnerPoolPolicy
 {
-    const string PoolKey = "AB_CI_AUTOMATION_APP_PRIVATE_KEY";
+    // The pool's own read-only App key, and the automation App's key it falls back to until the owner sets the
+    // first (the merge step needs that one only in its merge-step environment).
+    static readonly string[] PoolKeys = ["AB_CI_RUNNER_POOL_APP_KEY", "AB_CI_AUTOMATION_APP_PRIVATE_KEY"];
     const string WorkflowEnvironment = """
         APP_VERSION: 0.1.${{ github.run_number }}
         APP_RELEASE: ${{ github.event_name != 'pull_request' && github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && !inputs.critical-release && inputs.release != 'dev' && inputs.release != 'train') && github.ref == 'refs/heads/main' && github.repository == 'danswett/agent-bridge' }}
@@ -28,18 +30,18 @@ static class RunnerPoolPolicy
             if: vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
             shell: pwsh
             env:
-              HAS_POOL_KEY: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}
+              HAS_POOL_KEY: ${{ (secrets.AB_CI_RUNNER_POOL_APP_KEY || secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY) != '' }}
             run: |
               "available=$env:HAS_POOL_KEY" >> $env:GITHUB_OUTPUT
-              if ($env:HAS_POOL_KEY -ne 'true') { '::warning title=runner pool::AB_CI_AUTOMATION_APP_PRIVATE_KEY absent; inventory-admitted shards stay hosted' }
+              if ($env:HAS_POOL_KEY -ne 'true') { '::warning title=runner pool::no runner pool key (AB_CI_RUNNER_POOL_APP_KEY or AB_CI_AUTOMATION_APP_PRIVATE_KEY); inventory-admitted shards stay hosted' }
           - id: pool-token
             if: steps.pool-credentials.outputs.available == 'true'
             continue-on-error: true
             timeout-minutes: 1
             uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
             with:
-              app-id: '6005029'
-              private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
+              app-id: ${{ secrets.AB_CI_RUNNER_POOL_APP_KEY != '' && vars.AB_CI_RUNNER_POOL_APP_ID || '6005029' }}
+              private-key: ${{ secrets.AB_CI_RUNNER_POOL_APP_KEY || secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
               permission-administration: read
           - id: runner-pool
             if: steps.pool-token.outcome == 'success'
@@ -258,7 +260,7 @@ static class RunnerPoolPolicy
 
     static bool ReferencesKey(YamlNode node) => node switch
     {
-        YamlScalarNode scalar => scalar.Value?.Contains(PoolKey, StringComparison.OrdinalIgnoreCase) == true,
+        YamlScalarNode scalar => PoolKeys.Any(k => scalar.Value?.Contains(k, StringComparison.OrdinalIgnoreCase) == true),
         YamlMappingNode map => map.Children.Any(p => ReferencesKey(p.Key) || ReferencesKey(p.Value)),
         YamlSequenceNode sequence => sequence.Children.Any(ReferencesKey),
         _ => false,

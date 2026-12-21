@@ -95,6 +95,37 @@ public sealed class ClaudeTitleTests
         Assert.Equal(("one two\nthree", "C:\\x"), (parsed.Name, parsed.Cwd));
     }
 
+    // #4795: a set name written on a sidechain (a subagent's record) is not the session's name.
+    [Fact]
+    public async Task A_rename_on_a_sidechain_does_not_change_the_title()
+    {
+        const string Sidechain = """{"type":"custom-title","customTitle":"Subagent's name","isSidechain":true}""";
+        using var alone = new Fixture();
+        using var after = new Fixture();
+
+        var never = await Read(alone, 1024 * 1024, Claude.User("first words", 1), AiTitle("Claude's own"), Sidechain);
+        var kept = await Read(after, 1024 * 1024, Claude.User("first words", 1), Renamed("My name"), Sidechain);
+
+        Assert.Equal(("Claude's own", (string?)null), (never.Title, never.NamedTitle));
+        Assert.Equal(("My name", "My name"), (kept.Title, kept.NamedTitle));
+    }
+
+    // #4795: control characters (C0, DEL, C1, so an escape sequence's ESC) show as a space and bidirectional controls are dropped,
+    // so a name cannot restyle or reorder what is drawn around it. Other format characters (an emoji's ZWJ) are kept.
+    [Theory]
+    [InlineData("custom-title", "customTitle")]
+    [InlineData("ai-title", "aiTitle")]
+    public async Task Control_and_bidi_characters_in_a_title_are_not_shown(string type, string field)
+    {
+        using var f = new Fixture();
+        var raw = $$"""{"type":"{{type}}","{{field}}":"\u001b[31mRed\u0007 \u202Eevil\u202C\nnext\u0085\u2066x\u2069 \ud83d\udc68\u200d\ud83d\udcbb"}""";
+
+        var s = await Read(f, 1024 * 1024, Claude.User("first words", 1), raw);
+
+        Assert.Equal("[31mRed evil next x 👨‍💻", s.Title);
+        Assert.Equal(type == "custom-title" ? s.Title : null, s.NamedTitle);
+    }
+
     [Fact]
     public async Task An_ai_title_alone_still_names_the_session()
     {
