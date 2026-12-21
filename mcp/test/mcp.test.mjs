@@ -169,7 +169,7 @@ test('usage host refusals remain errors rather than empty reports', async (t) =>
   const refused = await client.callTool({ name: 'read_agent_usage', arguments: {} });
   assert.equal(refused.isError, true);
   assert.match(refused.content[0].text, /usage permission revoked/);
-  assert.equal(refused.structuredContent, undefined);
+  assert.deepEqual(refused.structuredContent, { exit_code: 1 }); // #8966: only the CLI exit code, never an empty report
 });
 
 test('the server tells agents to prefer Slipgates messaging', async () => {
@@ -469,4 +469,23 @@ test('endSession maps a lost pipe to unknown (same request kept) and a host erro
   assert.deepEqual([lost.outcome, lost.request], ['unknown', 'r-1']);
   const refused = await endSession({ request: async () => { throw new PipeError('no', 'refused'); } }, SESSION);
   assert.equal(refused.outcome, 'refused');
+});
+
+// #8966: the same exit_code the native server adds, from the tool's CLI verb; a tool with no row (reply) carries none.
+test('a failure carries the exit code its CLI verb gives the same outcome', async (t) => {
+  const host = await fakeHost({ hello: () => ({ capabilities: ['sessions.read'] }), 'agent.hello': () => ({ principal: 'p' }) });
+  t.after(() => host.close());
+  const { client, connection } = await clientFor(host);
+  t.after(() => connection.close());
+  const code = async (c, name, args) => {
+    const r = await c.callTool({ name, arguments: args });
+    assert.equal(r.isError, true);
+    return r.structuredContent?.exit_code;
+  };
+  assert.deepEqual([await code(client, 'read_agent_session', {}), await code(client, 'read_agent_session', { session_id: 's1' }),
+    await code(client, 'get_launch_options', {}), await code(client, 'reply_to_agent_session', { session_id: 's1', text: 'x' })], [2, 1, 5, undefined]);
+  const none = await clientFor(null);
+  t.after(() => none.connection.close());
+  const absent = none.client;
+  assert.deepEqual([await code(absent, 'list_agent_sessions', {}), await code(absent, 'get_launch_options', {})], [1, 6]);
 });
