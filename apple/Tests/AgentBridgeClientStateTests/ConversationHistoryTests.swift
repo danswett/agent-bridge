@@ -152,6 +152,8 @@ struct ConversationHistoryTests {
         try #expect(replay.shown(history, turn: 2, responseTurn: 2) == Array(replay.texts[..<3]))
 
         try #expect(replay.shown(history, turn: 3, responseTurn: 2) == Array(replay.texts[..<3]))
+        try history.merge(page([replay.raw(0), replay.raw(1), replay.raw(2), replay.raw(3, answered: false)]), older: false)
+        try #expect(replay.shown(history, turn: 3, responseTurn: 2) == Array(replay.texts[..<3]))
         try #expect(replay.shown(history, turn: 3, responseTurn: 3, text: "Fourth") == Array(replay.texts[..<3]) + ["Fourth"])
         try #expect(replay.shown(history, turn: 3, responseTurn: 3) == replay.texts)
 
