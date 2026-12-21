@@ -97,10 +97,10 @@ public class ClaudeOtherTests
         Assert.Equal(screen!.Rows, sends[0].Expect);
         // 2. The words, never with a control character, only once the free-text row is selected and the footer submits.
         Assert.Equal(("violet, please", false), (sends[1].Text, sends[1].Enter));
-        Assert.Equal([new ScreenRow(17, "  > 4. Type something else")], sends[1].Expect);
+        Assert.Equal([new ScreenRow(10, "  " + Question), new ScreenRow(17, "  > 4. Type something else")], sends[1].Expect);
         // 3. Enter alone, only once that row reads as the words.
         Assert.Equal(("", true), (sends[2].Text, sends[2].Enter));
-        Assert.Equal([new ScreenRow(17, "  > 4. violet, please")], sends[2].Expect);
+        Assert.Equal([new ScreenRow(10, "  " + Question), new ScreenRow(17, "  > 4. violet, please")], sends[2].Expect);
 
         // The screen as captured after each step passes the next send's checks; the step before it does not.
         var moved = With(r => { r[11] = "    1. Red"; r[17] = "  > 4. Type something else"; r[19] = "  ↑/↓ to navigate · Enter to submit · ctrl+g to edit in Notepad · Esc to cancel"; });
@@ -116,6 +116,9 @@ public class ClaudeOtherTests
         // Half the words on the row, or more than them, is not the answer: no Enter.
         Assert.False(Holds(sends[2], With(r => { r[17] = "  > 4. violet, pleas"; r[19] = moved[19]; })));
         Assert.False(Holds(sends[2], With(r => { r[17] = "  > 4. violet, please do"; r[19] = moved[19]; })));
+        // Another question in the same layout, asked in its place, is not answered.
+        Assert.False(Holds(sends[1], With(r => { r[10] = "  Which colour should the border be?"; r[11] = "    1. Red"; r[17] = "  > 4. Type something else"; r[19] = moved[19]; })));
+        Assert.False(Holds(sends[2], With(r => { r[10] = "  Which colour should the border be?"; r[11] = "    1. Red"; r[17] = "  > 4. violet, please"; r[19] = moved[19]; })));
         // The words are never in the log.
         Assert.DoesNotContain("violet", plan.Keys.Describe());
     }
@@ -397,6 +400,7 @@ public class ClaudeOtherTests
         Assert.Equal([(KeyPlan.Down, false), ("", true)], size.Select(s => (s.Text, s.Enter)));
         Assert.True(Held(size[1], Sizing(r => { r[4] = "    1. Small"; r[6] = "  > 2. Large"; })));
         Assert.False(Held(size[1], Sizing()));
+        Assert.False(Held(size[1], Sizing(r => { r[3] = "  Pick a crust"; r[4] = "    1. Small"; r[6] = "  > 2. Large"; })));
 
         // A list with no words of its own steps past its free-text row and is held, at Next, to every row as answered.
         var plain = Ordered(new { other = "medium-ish" }, new object[] { "Ham" });

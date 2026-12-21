@@ -781,7 +781,9 @@ order, committed with its own Enter:
   that row, the footer). Then three sends, each held to the screen by the worker just
   before its first key: Down once per option, while every row from the question to the
   footer still reads as it was read; the words, once that row is the selected one and the
-  footer offers to submit; Enter, once the row reads as exactly the words. A send whose
+  footer offers to submit; Enter, once the row reads as exactly the words. The words and
+  the Enter are each held to the question's own row too, so a question in the same layout
+  asked in its place is not answered. A send whose
   rows do not hold types nothing more: the answer is refused if no key had gone, and
   unconfirmed otherwise, with the prompt left for the person at the machine. Refused before any key: more than 64 characters (whether
   a long answer wraps or scrolls has not been captured), and any character not proved to be
@@ -821,7 +823,8 @@ order, committed with its own Enter:
   first step only if the screen is that question as captured (or nothing is typed and the
   answer is refused); each later one once the screen has changed and reads the same twice
   running; a question answered with an option is Down to it and Enter, held to its row
-  selected; and last a single Enter on the review, held to every answer reading back as
+  selected and to the question's own row; and last a single Enter on the review, held to
+  every answer reading back as
   Claude will record it and to "Submit answers" selected. Every question needs a header to
   be read back by, so a form with one that has none offers no `allowOther`; a list needs
   at least one tick or words (one submitted empty records nothing for it). Each question's
