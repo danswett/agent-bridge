@@ -4,8 +4,7 @@ using Xunit;
 
 namespace AgentBridge.Transport.Tests;
 
-// S2b-1: review-record writes come only from the reader's own host, for a reader session it publishes; the holder is derived from
-// the socket and the session, and kill and revocation refuse every write.
+// S2b-1: writes only from the reader's own host for a session it publishes; holder from socket+session; kill and revocation refuse.
 public sealed class ReviewRecordIngressTests
 {
     const string Account = "account-a", HostA = "host-a", HostB = "host-b", Session = "reader-1", Other = "reader-2";
@@ -32,6 +31,16 @@ public sealed class ReviewRecordIngressTests
     }
 
     static string? Error(JsonElement r) => r.GetProperty("error").GetString();
+
+    // gpt #7288 P2: a summary that cannot be decoded is refused, never stored as absent on a final verdict.
+    [Fact]
+    public async Task An_undecodable_summary_is_refused_and_the_record_stays_open()
+    {
+        Assert.Null(Error(await Send(HostA, "review-claim", extra: new { model = "gpt-6.1-sol" })));
+        var raw = JsonDocument.Parse($$"""{"t":"review-verdict","id":3,"repository":"danswett/agent-bridge","pr":7286,"head":"{{Head}}","family":"gpt","readerSession":"{{Session}}","verdict":"NOT CLEAN","summary":"\uD800"}""").RootElement;
+        Assert.Equal("bad-request", Error(await ingress.HandleAsync(Account, HostA, "host", false, raw)));
+        Assert.Null(Error(await Send(HostA, "review-verdict", extra: new { verdict = "NOT CLEAN", summary = "P1: decodable" })));
+    }
 
     Task<JsonElement> Claim(string device, string session = Session, string family = "gpt") => Send(device, "review-claim", session, family, new { model = "gpt-6.1-sol" });
 
@@ -73,7 +82,6 @@ public sealed class ReviewRecordIngressTests
         Assert.Equal("bad-request", Error(await Send(HostA, "review-claim", extra: new { model = "m", extra = 1 })));
         Assert.Null(Error(await Claim(HostA)));
         Assert.Equal("bad-request", Error(await Send(HostA, "review-verdict", extra: new { verdict = "CLEAN", summary = 5 })));
-
         killed = true;
         Assert.Equal("not-allowed", Error(await Send(HostA, "review-verdict", extra: new { verdict = "CLEAN" })));
         killed = false;

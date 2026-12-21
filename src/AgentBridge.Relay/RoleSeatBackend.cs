@@ -20,7 +20,7 @@ public sealed class RoleSeatBackend
         Store = Create(options);
         Reviews = CreateReviews(options);
         // The account kill is the seat fence's; it is mirrored onto the review fence before a kill or unkill completes.
-        if (Store is { } seats && Reviews is { } reviews) { seats.KillChanged = (account, ct) => MirrorAsync(seats, reviews, account, ct); }
+        if (Store is { } seats && Reviews is { } reviews) { seats.AuthorityChanged = (account, ct) => MirrorAsync(seats, reviews, account, ct); }
         var roles = (options.ReviewRecords.ReadAllRoles ?? "chief,quality").Split(',', StringSplitOptions.TrimEntries);
         ReviewReadAllSeats = roles.All(r => AgentBridge.Protocol.LaunchProtocol.IsRole(r)) ? [.. roles.Select(RoleSeatIdOf).Distinct()] : [];
     }
@@ -35,7 +35,7 @@ public sealed class RoleSeatBackend
     }
 
     internal static async Task<bool> MirrorAsync(TableRoleSeatStore seats, TableReviewRecordStore reviews, string account, CancellationToken ct) =>
-        await seats.KillStateAsync(account, ct) is { } state && await reviews.MirrorKillAsync(account, state.Killed, state.Version, ct);
+        await seats.AuthorityStateAsync(account, ct) is { } state && await reviews.MirrorAuthorityAsync(account, state.Killed, state.Version, ct);
 
     static TableReviewRecordStore? CreateReviews(RelayOptions o)
     {

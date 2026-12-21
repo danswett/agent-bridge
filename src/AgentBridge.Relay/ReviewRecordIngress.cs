@@ -2,10 +2,8 @@ using System.Text.Json;
 
 namespace AgentBridge.Relay;
 
-// Review-record writes (review-records.md, S2b-1; Eng ruling Dec 14), behind Relay:ReviewRecords. Only the reader's own host
-// sends them, for a session it publishes: the holder is that socket's authenticated device and the reader session, never a name
-// the caller supplies, and the family is the host's word from its launch-status row for that session. The account kill (the seat
-// fence) and the device's admission are checked inside every fenced attempt, so a killed account or removed device writes nothing.
+// Review-record writes (review-records.md, S2b-1; Eng ruling Dec 14), behind Relay:ReviewRecords, from the reader's own host for a
+// session it publishes; holder = authenticated device + reader session. Kill and admission are checked in every fenced attempt.
 public sealed class ReviewRecordIngress
 {
     public const string RelayCapability = "reviewRecordsV1";
@@ -51,7 +49,9 @@ public sealed class ReviewRecordIngress
         string? Text(string name) => RoleSeatIngress.Text(message, name);
         if (Text("repository") is not { } repository || RoleSeatIngress.Long(message, "pr") is not { } pr || pr is < 1 or > int.MaxValue || Text("head") is not { } head
             || Text("family") is not ("gpt" or "claude") || Text("readerSession") is not { Length: > 0 and <= 128 } session || session.Contains('/')
-            || message.TryGetProperty("summary", out var s) && s.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+            || message.TryGetProperty("summary", out var s) && (s.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)
+                // A summary that cannot be decoded (a lone surrogate) is refused, never stored as absent on a final verdict (gpt #7288 P2).
+                || s.ValueKind == JsonValueKind.String && Text("summary") is null))
         { return Reply(id, "bad-request"); }
         var key = new TableReviewRecordStore.Key(repository, (int)pr, head, Text("family")!);
         var holder = device + "/" + session;
