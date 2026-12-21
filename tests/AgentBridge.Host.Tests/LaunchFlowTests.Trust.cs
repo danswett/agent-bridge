@@ -593,6 +593,27 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         Assert.Equal("f393d5816894840d6761ac363bc00517e4167be73f44358bbda66b5053082f11", TrustProtocol.BypassShown);
     }
 
+    // #1008, Phase 1: with key pins off (restrictions off, the default) a person's device is any device of the account the relay lists as a
+    // phone, browser or Windows app; no pin is needed for the offer. Pins on, the same unpinned device is not offered it.
+    [Fact]
+    public async Task With_pins_off_any_signed_in_persons_device_is_offered_Bypass_without_a_pin()
+    {
+        ServeTrust(Trusting());
+        var pins = new TrustedPeerStore(Path.Combine(f.Root, "bypass-pins"), host.Key.Public, () => host.Relay.AccountId);
+        pins.Reset();
+        async Task<bool> Offered(bool pinsOn)
+        {
+            using var trust = new RemoteAuthorization(pinsOn, pins);
+            var answers = new FolderTrustAnswers(host.Key, trustLauncher) { Trust = trust };
+            answers.Attach(host.Relay);
+            host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers }.HandleAsync;
+            return (await RequestAsync(await OpenAsync(), LaunchProtocol.Options, new { })).TryGetProperty("bypass", out var b) && b.GetBoolean();
+        }
+
+        Assert.True(await Offered(pinsOn: false));
+        Assert.False(await Offered(pinsOn: true));
+    }
+
     // #995, Creative 6680283740: a worker that did not start is not a window that changed. The
     // refusal says so in fixed words, never the exception's, and the question stays answerable.
     [Fact]
