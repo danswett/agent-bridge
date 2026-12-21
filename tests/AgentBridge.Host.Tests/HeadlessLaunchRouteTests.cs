@@ -49,12 +49,17 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
-    // The launch form offers its Headless tick only while the host has its headless path, composed, and the person's switch is on.
+    // The launch form offers its Headless tick only while the host has its headless path, composed, and the person's switch is on; and (#8558)
+    // only with permissions Allow all, which the options say beside it.
     [Fact]
     public async Task Launch_options_offer_headless_only_with_the_path_composed_and_the_switch_on()
     {
-        Assert.True((await Launcher(Config(), headless: new Taken(), headlessOn: () => true).OptionsAsync()).Headless);
-        Assert.Null((await Launcher(Config(), headless: new Taken(), headlessOn: () => false).OptionsAsync()).Headless);
+        var offered = await Launcher(Config(), headless: new Taken(), headlessOn: () => true).OptionsAsync();
+        Assert.True(offered.Headless);
+        Assert.Equal(LaunchProtocol.AllowAll, offered.HeadlessPermissions);
+        var off = await Launcher(Config(), headless: new Taken(), headlessOn: () => false).OptionsAsync();
+        Assert.Null(off.Headless);
+        Assert.Null(off.HeadlessPermissions);
         Assert.Null((await Launcher(Config(), headlessOn: () => true).OptionsAsync()).Headless);
         Assert.Null((await Launcher(Config(), headless: new Taken { Composed = false }, headlessOn: () => true).OptionsAsync()).Headless);
         Assert.Null((await Launcher(Config(), headless: new Taken { Refuses = "the headless launch store has no room (backpressure: launches)" }, headlessOn: () => true).OptionsAsync()).Headless);
@@ -192,10 +197,11 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     public async Task A_typed_session_converts_to_headless_through_its_console_exit_and_a_resume(string how, string? expected)
     {
         const string Typed = "5b6c7d8e-9f0a-4b1c-8d2e-3f4a5b6c7d8e";
-        var events = f.CopilotSession(Typed, 7200, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
+        var started = DateTimeOffset.UtcNow;
+        var events = f.CopilotSession(Typed, 7200, lockWrite: started.AddSeconds(1));
         Resumable(Typed, app, "typed");
         Fixture.Append(events, Copilot.Event("session.start", new { sessionId = Typed, selectedModel = "gpt-6.1-sol" }, 0));
-        f.Processes.Run(AgentKind.Copilot, 7200, "copilot", DateTimeOffset.UtcNow);
+        f.Processes.Run(AgentKind.Copilot, 7200, "copilot", started);
         await source.RefreshAsync();
         Assert.Equal(app, source.Get(Typed)?.Cwd);
         var converting = new Converting { AdoptAnswer = how == "not-adopted" ? "backpressure: launches" : null, ResumeAnswer = how == "resume-fails" ? expected : null };
@@ -245,8 +251,11 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             if (KeeperEnds) { start.Ended?.Invoke(); }
             if (Answer != LaunchOutcome.Started) { return Task.FromResult(new LaunchResult(Answer, "the headless launch was refused (test)")); }
             start.Spawned?.Invoke(7000, DateTimeOffset.UtcNow);
-            f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
-            f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+            // One instant for the lock and its process. Read twice, a runner stalled over 2 s between them left the lock older than its
+            // process (Discovery's OfGeneration), so the session never registered and the frozen clock's follow polled forever.
+            var started = DateTimeOffset.UtcNow;
+            f.CopilotSession(Session, 7100, lockWrite: started.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started);
             if (!NoCommit) { start.Committed?.Invoke(Session); }
             return Task.FromResult(new LaunchResult(LaunchOutcome.Started) { Session = Session });
         }
@@ -281,8 +290,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         var file = new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { });
         foreach (var key in new[] { named, unnamed }) { file.Preparing(key, "", "fleet", headless: true); }
         file.Preparing(console, "", "fleet");
-        f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
-        f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+        var started = DateTimeOffset.UtcNow;
+        f.CopilotSession(Session, 7100, lockWrite: started.AddSeconds(1));
+        f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started);
         var launcher = Launcher(Config(), headless: new Recovering(new Playing(f) { NamedBefore = Session }, named));
 
         launcher.RecoverHeadless();
@@ -314,8 +324,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
     {
         var key = Guid.NewGuid();
         new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Preparing(key, "", "fleet", headless: true);
-        f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
-        f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+        var started = DateTimeOffset.UtcNow;
+        f.CopilotSession(Session, 7100, lockWrite: started.AddSeconds(1));
+        f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started);
         var later = new NamingLater(new Playing(f)) { Alive = alive };
         var launcher = Launcher(Config(), headless: later, follow: TimeSpan.FromSeconds(30));
 
@@ -616,8 +627,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         if (unfinished)
         {
             new LaunchProvenance(Path.Combine(f.Root, "profile", "launch-provenance.json"), _ => { }).Preparing(key, "", "fleet", headless: true);
-            f.CopilotSession(Session, 7100, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
-            f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", DateTimeOffset.UtcNow);
+            var started = DateTimeOffset.UtcNow;
+            f.CopilotSession(Session, 7100, lockWrite: started.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started);
         }
         var launcher = Launcher(Config(), headless: playing);
         var registered = new List<string>();
