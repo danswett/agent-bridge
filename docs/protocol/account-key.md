@@ -262,9 +262,15 @@ In both, `dh` is the raw 65-byte point, `account` its UTF-8 digits, and `epoch` 
 `commitment` their raw 16 and 32 bytes. Reference: `pwa/js/account-keyring.js`.
 Order records use section 3's record key with kind `order`, id `p1`, sealed per
 order-records.md §2; the writer is the device id, and counters persist with the key.
-A counter is spent before its object is sealed, and is never below the device's last seen
-own counter or the current time in milliseconds, so a device whose storage was cleared still
-counts up past its earlier objects. Reference: `pwa/js/order-roam.js`.
+A counter is spent before its object is sealed, and is never below the device's reservation,
+its last seen own counter or the current time in milliseconds. Turning sync off keeps the
+reservation, so off and on never reuses a counter. If storage itself is lost, only the clock
+and a read of its own latest object recover it: a clock set back below an earlier counter can
+leave peers refusing that device's objects until the clock passes it. Per-writer floors rise
+only from opened objects, and every floor update runs under one Web Lock per account; without
+Web Locks it is refused. Turning sync off fences every start, engine and sealer of the account,
+waits for kept-key writes already begun, and clears floors under that same lock.
+Reference: `pwa/js/order-roam.js`.
 
 **Flow.** A device turns sync on from its own Settings toggle; it is off by default.
 1. Read the manifest. If it is absent, draw `K_epoch` and `epoch`, then create it with CAS

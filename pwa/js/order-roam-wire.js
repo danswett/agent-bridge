@@ -17,7 +17,7 @@ export function roamStores(kv, account) {
     const key = `order-roam.${name}.${account}`;
     return { get: () => kv.get(key), put: (value) => kv.put(key, value), delete: () => kv.delete(key) };
   };
-  return { kept: store('keyring'), floors: store('floors') };
+  return { account, kept: store('keyring'), floors: store('floors') };
 }
 
 export class OrderRoaming {

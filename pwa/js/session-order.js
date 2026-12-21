@@ -193,6 +193,8 @@ export class SessionOrder {
     const s = this.#state;
     const list = (s.pinned.includes(key) ? s.pinned : s.order).filter((k) => !k.startsWith('\n'));
     if (!list.includes(key)) { return; }
+    // The person placed it again, so it is theirs to draw, not a row this device saw end.
+    s.endedRows = s.endedRows.filter((k) => k !== key);
     const all = this.#all();
     const pinned = s.pinned.includes(key);
     const keys = list.map((k) => {
