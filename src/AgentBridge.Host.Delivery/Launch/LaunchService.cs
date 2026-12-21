@@ -357,6 +357,71 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     }
 
     LaunchConfig Config => options.CurrentWorkspaces is { } current ? options.Config with { Workspaces = current() } : options.Config;
+
+    // ResumableRetention, when launch.resumableKeep turns it on: a dry run, counting only; moving comes with a cross-process hold
+    // that every profile sharing the Copilot home honours (#8170 read). Null, deciding nothing, while discovery is held (a session
+    // missing from it may still be live) or suspended sessions cannot be read. Protected: every live session, every one a launch
+    // here started or is starting, and every headless one suspended or inbox-owned, in any profile. Launches and discovery are
+    // checked again as each folder is decided: a pass is minutes long, and either may change meanwhile.
+    public RetentionResult? RetainResumable()
+    {
+        if (Config.ResumableKeep == 0 || source.Held is not null) { return null; }
+        var live = new HashSet<string>(source.Snapshot().Select(s => s.Id), StringComparer.OrdinalIgnoreCase);
+        IReadOnlySet<string> suspended = new HashSet<string>();
+        if (options.Headless is { } headless)
+        {
+            if (headless.SuspendedSessions() is not { } read)
+            {
+                log("resumable retention: suspended sessions could not be read; nothing archived");
+                return null;
+            }
+            suspended = read;
+        }
+        try
+        {
+            return new ResumableRetention(new CopilotResumableFolders(options.CopilotHome), options.Time, log)
+                .Prune(new RetentionLimits(Config.ResumableKeep, TimeSpan.FromDays(Config.ResumableMinAgeDays), DryRun: true),
+                    id => live.Contains(id) || suspended.Contains(id) || RetentionProtects(id));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            log($"resumable retention: could not list sessions ({e.GetType().Name})");
+            return null;
+        }
+    }
+
+
+    // Discovery is read outside pendingGate: SessionSource takes its own lock for it. Get finds a session resumed since the pass's snapshot.
+    bool RetentionProtects(string id) => source.Held is not null || source.Get(id) is not null || LaunchHolds(id);
+
+    internal bool LaunchHolds(string id)
+    {
+        lock (pendingGate)
+        {
+            return launchedOn.ContainsKey(id)
+                || string.Equals(creatingConsole?.SessionId, id, StringComparison.OrdinalIgnoreCase)
+                || pending.Any(p => string.Equals(p.SessionId, id, StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+
+    public async Task RetainResumableAsync(TimeSpan first, TimeSpan every, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(first, options.Time, ct);
+            using var timer = new PeriodicTimer(every, options.Time);
+            do
+            {
+                try { await Task.Run(RetainResumable, ct); }
+                // One failed pass must not end the watch.
+                catch (Exception e) when (e is not OperationCanceledException) { log($"resumable retention failed: {e.GetType().Name}"); }
+            }
+            while (await timer.WaitForNextTickAsync(ct));
+        }
+        catch (OperationCanceledException) { }
+    }
+
     public IReadOnlyList<LaunchStatus> LaunchStatuses() => statusLedger.Read();
     public void PublishAlias(string principal, string request, LaunchRequest source, LaunchResult result)
     {
@@ -1407,6 +1472,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     const string HeldPrefix = "held: ";
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
     {
+
         var account = await CheckAccount(s.Key, ct);
         if (account.Refusal is { } refused) { headless.GiveUpResume(s.Key, s.Session, refused); return refused; }
         var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome, options.CodexHome, options.ClaudeConfigDirExplicit,
@@ -1902,6 +1968,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Pending? preparing = null;
         LaunchedWith launched;
         var queueLeft = new StrongBox<Func<TimeSpan>?>();
+
         var (turn, early) = await TakeTurnAsync(plan, key, agentPrincipal is not null, dispatch, ct, queueLeft);
         // queue-full, queue-timeout or refused while waiting: a proven no-start, which settles a role launch's reservation (FleetRoleLaunchAdapter).
         if (early is not null) { RequestNotStarted?.Invoke(key); return early; }
