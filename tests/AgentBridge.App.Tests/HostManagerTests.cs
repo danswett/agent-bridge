@@ -1600,7 +1600,7 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.Empty(processes.Killed);
     }
 
-    // VM1, Dec 20 (#8992): the host replayed a 22.7k-record journal and answered on its pipe 30 s after it started;
+    // One VM, Dec 20 (#8992): the host replayed a 22.7k-record journal and answered on its pipe 30 s after it started;
     // the app had given up at 20 s, logged "the host did not start", and the update tick then refused it NotRunning.
     // The default start timeout covers a host that slow, as AutoUpdater.HostStartWait already does.
     [Fact]
