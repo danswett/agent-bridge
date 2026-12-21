@@ -93,23 +93,26 @@ public sealed class HostSwitcher(IHostProcesses hosts, Func<InstallState, Instal
         var reading = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // One read at a time: a read that never comes back is waited on, never asked again beside itself.
         Task<Proof?>? read = null;
-        while (started is not null && hosts.Alive(started.Pid, started.Started) && ProofWithin - time.GetElapsedTime(since) is { } left && left > TimeSpan.Zero)
+        try
         {
-            read ??= ReadAsync(started, reading.Token, ct);
-            if (!read.IsCompleted)
+            while (started is not null && hosts.Alive(started.Pid, started.Started) && ProofWithin - time.GetElapsedTime(since) is { } left && left > TimeSpan.Zero)
             {
-                using var waiting = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                await Task.WhenAny(read, Task.Delay(left < Poll ? left : Poll, time, waiting.Token)).ConfigureAwait(false);
-                waiting.Cancel();
-                ct.ThrowIfCancellationRequested();
-                continue;
+                read ??= ReadAsync(started, reading.Token, ct);
+                if (!read.IsCompleted)
+                {
+                    using var waiting = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    await Task.WhenAny(read, Task.Delay(left < Poll ? left : Poll, time, waiting.Token)).ConfigureAwait(false);
+                    waiting.Cancel();
+                    ct.ThrowIfCancellationRequested();
+                    continue;
+                }
+                proof = await read.ConfigureAwait(false) ?? proof;
+                read = null;
+                if (proof is { Serving: true }) { break; }
+                await Task.Delay(left < Poll ? left : Poll, time, ct).ConfigureAwait(false);
             }
-            proof = await read.ConfigureAwait(false) ?? proof;
-            read = null;
-            if (proof is { Serving: true }) { break; }
-            await Task.Delay(left < Poll ? left : Poll, time, ct).ConfigureAwait(false);
         }
-        Release(reading);
+        finally { Release(reading); }
 
         if (proof is { Serving: true })
         {
