@@ -23,6 +23,49 @@ public sealed partial class ReplyService
     // Sessions whose box may still hold words of a stopped handoff that could not be taken out, with the process they
     // were typed into: every later send to that process is refused as occupied until its box reads empty.
     readonly ConcurrentDictionary<string, (int Pid, string Words)> fragments = new(StringComparer.Ordinal);
+    // #8623: the marks are kept on disk so a host restart does not forget them; one read back is obeyed only for the same
+    // process (id and start time) and only to refuse, and is dropped otherwise.
+    IFragmentMarks? kept;
+    readonly ConcurrentDictionary<string, FragmentMark> restored = new(StringComparer.Ordinal);
+
+    public void UseMarks(IFragmentMarks marks)
+    {
+        kept = marks;
+        try { foreach (var mark in marks.All()) { restored[mark.Session] = mark; } }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"stopped-handoff marks could not be read back: {e.GetType().Name}"); }
+    }
+
+    void Mark(string session, int pid, string words)
+    {
+        fragments[session] = (pid, words);
+        restored.TryRemove(session, out _);
+        if (kept is null) { return; }
+        if (source.ProcessOf(session) is not { StartedAt: { } started } process || process.Id != pid)
+        { log($"a stopped handoff's mark for {Short(session)} is kept in memory only: its process start is not known"); return; }
+        try { kept.Save(new FragmentMark(session, pid, started)); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"a stopped handoff's mark for {Short(session)} could not be kept: {e.GetType().Name}"); }
+    }
+
+    void Unmark(string session)
+    {
+        if (!(fragments.TryRemove(session, out _) | restored.TryRemove(session, out _)) || kept is null) { return; }
+        try { kept.Drop(session); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log($"a stopped handoff's mark for {Short(session)} could not be removed: {e.GetType().Name}"); }
+    }
+
+    // Adopts a mark read back after a restart only for the process it was made in; one for any other process is dropped.
+    void Restore(string session, int pid)
+    {
+        if (fragments.ContainsKey(session) || !restored.TryGetValue(session, out var mark)) { return; }
+        if (mark.ProcessId == pid && source.ProcessOf(session) is { Id: var id, StartedAt: { } s } && id == pid && s.UtcTicks == mark.ProcessStarted.UtcTicks)
+        {
+            fragments[session] = (pid, "");
+            restored.TryRemove(session, out _);
+            log($"a stopped handoff's mark for {Short(session)} was restored after a host restart");
+            return;
+        }
+        Unmark(session);
+    }
     // Stopped handoffs per session since its last whole one, which bounds the stop, take out and offer again loop.
     readonly ConcurrentDictionary<string, int> withdrawals = new(StringComparer.Ordinal);
 
@@ -110,7 +153,7 @@ public sealed partial class ReplyService
                     // P1: emptied without a press, its words may have been sent: the lane goes on unconfirmed, nothing offered again.
                     if (left == EmptiedUnpressed)
                     {
-                        fragments.TryRemove(session.Id, out _);
+                        Unmark(session.Id);
                         log($"a stopped lane handoff {requestId} left {Short(session.Id)}'s box without the host taking it out; not offered again");
                         return null;
                     }
@@ -122,7 +165,7 @@ public sealed partial class ReplyService
                     }
                     if (left is not null) { return left; }
                     cleared = true;
-                    fragments.TryRemove(session.Id, out _);
+                    Unmark(session.Id);
                     log($"took back a stopped lane handoff {requestId} from {Short(session.Id)}");
                     return ReplyResult.ResumeCleared;
                 }

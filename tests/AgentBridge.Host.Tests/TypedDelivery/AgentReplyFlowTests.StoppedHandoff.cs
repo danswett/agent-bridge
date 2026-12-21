@@ -37,4 +37,56 @@ public sealed partial class AgentReplyFlowTests
         var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
     }
+
+    // #8623: the occupied mark of a stopped Codex handoff outlives a host restart for the same process (id and start time),
+    // so the restarted host still refuses to type on the end of the words it could not take out; a mark kept for an
+    // earlier process that had the same id is dropped, not obeyed.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_stopped_handoffs_occupied_mark_outlives_a_host_restart_for_the_same_process_only(bool sameProcess)
+    {
+        Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
+        await source.RefreshAsync();
+        console.Rows = CodexIdle();
+        var marks = new MemoryMarks();
+        if (sameProcess)
+        {
+            var frame = "journal envelope q1 " + new string('x', 110);
+            var typed = "";
+            console.OnInject = plan => { typed += Typed(plan); console.Rows = CodexIdle(typed[..^10]); };
+            var before = Replier();
+            before.UseMarks(marks);
+            Assert.Equal(AnswerOutcome.Unconfirmed, (await HandOffAsync(before, CodexId, frame)).Outcome);
+            Assert.Single(marks.Kept.Values);
+        }
+        else
+        {
+            marks.Save(new FragmentMark(CodexId, 400, Fixture.T0.AddHours(-3)));
+        }
+        console.OnInject = null;
+        var plans = console.Plans.Count;
+        var restarted = Replier();
+        restarted.UseMarks(marks);
+        var next = await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        if (sameProcess)
+        {
+            Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+            Assert.Equal(plans, console.Plans.Count);
+            Assert.Single(marks.Kept.Values);
+        }
+        else
+        {
+            Assert.NotEqual(ReplyRefusal.Occupied, next.Refusal);
+            Assert.Empty(marks.Kept);
+        }
+    }
+
+    sealed class MemoryMarks : IFragmentMarks
+    {
+        public readonly System.Collections.Concurrent.ConcurrentDictionary<string, FragmentMark> Kept = new(StringComparer.Ordinal);
+        public void Save(FragmentMark mark) => Kept[mark.Session] = mark;
+        public void Drop(string session) => Kept.TryRemove(session, out _);
+        public IReadOnlyList<FragmentMark> All() => [.. Kept.Values];
+    }
 }
