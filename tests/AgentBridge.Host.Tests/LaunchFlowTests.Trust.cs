@@ -4,6 +4,7 @@ using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // launch.trust end to end: a person answering a launched agent's folder-trust question from their
@@ -75,10 +76,10 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         "╰──────────────────────────╯",
     ];
 
-    FolderTrustAnswers ServeTrust(LaunchConfig config, TimeSpan? trustConfirm = null, TimeSpan? follow = null)
+    FolderTrustAnswers ServeTrust(LaunchConfig config, TimeSpan? trustConfirm = null, TimeSpan? follow = null, TimeProvider? time = null)
     {
         var launcher = trustLauncher = Launcher(config, trustConfirm: trustConfirm, follow: follow);
-        var answers = new FolderTrustAnswers(host.Key, launcher);
+        var answers = new FolderTrustAnswers(host.Key, launcher, time: time);
         answers.Attach(host.Relay);
         host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: launcher) { TrustAnswers = answers }.HandleAsync;
         return answers;
@@ -550,6 +551,33 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(id, Bypass(ch, client.Key, id)));
         var args = Assert.Single(starter.Specs).Arguments;
         Assert.Equal(["--dangerously-skip-permissions", "--settings", Launchers.SkipBypassWarning], args.SkipWhile(a => a != "--dangerously-skip-permissions").Take(3));
+    }
+
+    // #9086 review: the yes lives 5 minutes, a client resends for longer. A resend of a launch that already started, its answer lost, gets
+    // that launch's outcome once the yes has expired; a new launch with an expired yes is still refused.
+    [Fact]
+    public async Task A_resend_after_the_Bypass_yes_expired_gets_the_launchs_own_outcome_and_a_new_launch_is_still_refused()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        ServeTrust(Trusting(), time: time);
+        var ch = await OpenAsync();
+        var id = Guid.NewGuid().ToString();
+        var launch = ClaudeLaunch(id, Bypass(ch, client.Key, id));
+        var first = await RequestAsync(ch, LaunchProtocol.Launch, launch);
+        Assert.NotEqual("refused", first.GetProperty("outcome").GetString());
+
+        time.Advance(TimeSpan.FromMinutes(6));
+        var again = await RequestAsync(ch, LaunchProtocol.Launch, launch);
+        Assert.Equal(first.GetProperty("outcome").GetString(), again.GetProperty("outcome").GetString());
+        Assert.Single(starter.Specs);
+
+        var other = Guid.NewGuid().ToString();
+        var late = await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(other, Bypass(ch, client.Key, other)));
+        Assert.Equal(("refused", "the command has expired; press again"), (late.GetProperty("outcome").GetString(), late.GetProperty("reason").GetString()));
+        Assert.Single(starter.Specs);
     }
 
     [Fact]

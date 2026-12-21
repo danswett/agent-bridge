@@ -479,6 +479,22 @@ test.describe('on a phone', () => {
     expect(body).toMatchObject({ action: 'launch.bypass:accept', request: sent.request, target: { session: sent.request, shown: 'f393d5816894840d6761ac363bc00517e4167be73f44358bbda66b5053082f11' } });
   });
 
+  test('a presence update for the same machine while the warning is open does not drop the accepted launch', async ({ page }) => {
+    await openDemo(page);
+    await withClaude(page, true);
+    await openPanel(page);
+    await field(page, 'agent').selectOption('claude');
+    await field(page, 'permissions').selectOption('allowAll');
+    await launchButton(page).tap();
+    await expect(bypassSheet(page)).toHaveCount(1);
+    await page.evaluate(() => window.agentBridgeDemo.retarget());
+    await bypassSheet(page).getByRole('button', { name: 'Yes, I accept' }).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ agent: 'claude', permissions: 'allowAll' });
+    expect(sent.bypass).toBeTruthy();
+  });
+
   test("a machine that would not take this device's yes shows no warning, and sends none", async ({ page }) => {
     await openDemo(page);
     await withClaude(page, false);
