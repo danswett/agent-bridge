@@ -189,10 +189,81 @@ for (const automatic of ['scheduled', 'notification']) {
       follow.following = false;
       follow.display({ activity: { turn: 't3' } });
       follow.snapshot({ turns: [turn(1, 'person'), turn(2, 'person'), turn(3, automatic === 'scheduled' ? 'schedule' : 'notification', automatic)] });
-      const announced = document.querySelector('.conversation-unread-announce').textContent;
+      const line = document.querySelector('.conversation-unread-announce');
+      const first = line.textContent;
+      await new Promise((r) => setTimeout(r, 300));
+      const announced = line.textContent;
       follow.dispose();
-      return announced;
+      return [first, announced];
     }, automatic);
-    expect(text).toBe('New reply. 2 new replies.');
+    // #9101 review (r4998171396): filled as it is inserted, a live region's first words can go unsaid.
+    expect(text).toEqual(['', 'New reply. 2 new replies.']);
   });
 }
+
+const overlaps = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+
+// #9101 review (r4998171318): on a phone the unread button and Question waiting both sit over the reply area.
+test('the unread button stacks above Question waiting on a phone', async ({ page }) => {
+  const pane = await start(page);
+  await scrollUp(page, pane);
+  await say(page, 13, 30);
+  const v = page.locator(`.session-view[data-id="${ID}"]`);
+  const jump = v.getByRole('button', { name: '1 new · Jump to first unread' });
+  await expect(jump).toBeVisible();
+  await v.locator('.question-waiting').evaluate((el) => { el.hidden = false; });
+  const waiting = await v.locator('.question-waiting').boundingBox();
+  expect(overlaps(await jump.boundingBox(), waiting)).toBe(false);
+});
+
+// #9101 review (r4998171365): a carried notice must not freeze the owner's turn while that turn is still live.
+test('the held owner turn keeps updating while it is still the live turn after a carried notice', async ({ page }) => {
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const texts = await page.evaluate(async () => {
+    const { ScrollFollow } = await import(new URL('js/ui/scroll-follow.js', location.href));
+    const pane = document.createElement('div');
+    pane.style.cssText = 'height: 200px; overflow: auto';
+    document.body.append(pane);
+    const at = new Date().toISOString();
+    const turn = (id, text, from = 'person') => ({
+      id, at, kind: null, prompt: { text: `Message ${id}`, from },
+      parts: [{ id: `r-${id}`, kind: 'response', at, text }], partsMore: 0, truncated: false, unreadable: false,
+    });
+    const follow = new ScrollFollow(pane, { canDefer: () => true });
+    follow.display({ activity: { turn: 't1' } });
+    follow.snapshot({ turns: [turn('t1', 'Draft')] });
+    follow.following = false;
+    follow.display({ activity: { turn: 't1' } });
+    follow.snapshot({ turns: [turn('t1', 'Draft'), turn('n2', 'Notice', 'notification')] });
+    follow.display({ activity: { turn: 't1' } });
+    const live = follow.snapshot({ turns: [turn('t1', 'Draft, then more'), turn('n2', 'Notice', 'notification')] });
+    follow.display({ activity: { turn: 't3' } });
+    const moved = follow.snapshot({ turns: [turn('t1', 'Draft, then more and more'), turn('n2', 'Notice', 'notification'), turn('t3', 'Next')] });
+    follow.dispose();
+    return [live, moved].map((s) => s.turns.find((t) => t.id === 't1').parts[0].text);
+  });
+  expect(texts).toEqual(['Draft, then more', 'Draft, then more']);
+});
+
+test.describe('on a desktop', () => {
+  test.use({
+    viewport: { width: 1280, height: 800 }, hasTouch: false,
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
+  });
+
+  // #9101 review (r4998171274): from 760 the reply area is in flow under the conversation; the button must stay over the transcript.
+  test('the unread button sits over the transcript, not the reply box', async ({ page }) => {
+    const pane = await start(page);
+    await scrollUp(page, pane);
+    await say(page, 13, 30);
+    const v = page.locator(`.session-view[data-id="${ID}"]`);
+    const jump = v.getByRole('button', { name: '1 new · Jump to first unread' });
+    await expect(jump).toBeVisible();
+    const box = await jump.boundingBox();
+    const scroller = await pane.boundingBox();
+    expect(box.y + box.height).toBeLessThanOrEqual(scroller.y + scroller.height);
+    const reply = await v.locator('.reply-slot').boundingBox();
+    if (reply) { expect(overlaps(box, reply)).toBe(false); }
+  });
+});
