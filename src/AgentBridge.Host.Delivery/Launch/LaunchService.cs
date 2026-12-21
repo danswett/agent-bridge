@@ -395,6 +395,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // is decided; a handler that throws costs only itself.
     public event Action<string, LaunchedWith>? SessionStarted;
 
+    // #9135: a headless session resumed by a new keeper (after an app update, or converted), raised once that keeper's runtime registers.
+    public event Action<string, LaunchedWith>? SessionResumed;
+
     // The launching principal of a started session, told once with it (session watch S1b, #4262): the AUTHENTICATED principal of the
     // launch call, never a request field. The owner record keeps only an agent principal.
     public event Action<string, string>? SessionOwned;
@@ -1427,7 +1430,38 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         string? failed = "its resume stopped";
         try { failed = await headless.ResumeAsync(start, s.Session, ct); }
         finally { if (failed is not null) { DropCredential(s.Key, failed, provisional); } }
+        if (failed is null) { _ = FollowResumedAsync(headless, s, ct); }
         return failed;
+    }
+
+    // #9135: a resumed (or converted) session's new keeper runtime is a launch of this host: once it registers under that keeper, the
+    // launch record that admits deliveries to it is made again (SessionResumed), as its first launch's was, or every delivery to it is
+    // refused once the old process's record is pruned. Not the restore record's SessionStarted: that keeps its first launch's settings.
+    async Task FollowResumedAsync(IHeadlessLauncher headless, HeadlessSuspended s, CancellationToken ct)
+    {
+        try
+        {
+            var until = options.Time.GetUtcNow() + options.FollowFor;
+            while (!ct.IsCancellationRequested)
+            {
+                try { await source.RefreshAsync(); } catch (Exception e) when (e is not OutOfMemoryException) { }
+                if (source.Get(s.Session) is not null && source.ProcessOf(s.Session) is { StartedAt: not null } process && headless.Owns(s.Key, process))
+                {
+                    SessionResumed?.Invoke(s.Session, new LaunchedWith { Agent = "copilot", Resume = s.Session, Cwd = s.Directory, Model = s.Model,
+                        Permissions = s.AllowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask });
+                    log($"launch {Short(s.Key)}: resumed session {Short(s.Session)} registered (pid {process.Id})");
+                    return;
+                }
+                if (options.Time.GetUtcNow() >= until)
+                {
+                    log($"launch {Short(s.Key)}: resumed session {Short(s.Session)} was not seen registering under its keeper; deliveries to it are refused");
+                    return;
+                }
+                await Task.Delay(options.PollInterval, options.Time, ct);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"launch {Short(s.Key)}: following its resumed session stopped: {e.GetType().Name}"); }
     }
 
     // Convert to headless (inbox-contract §7.6): a typed Copilot session this host sees is ended at its console and resumed by a keeper that

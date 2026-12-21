@@ -462,19 +462,35 @@ public sealed class LiteDeliver(
         Durable = status.State == DeliveryOfferState.Queued,
     };
 
-    // Any gate allowing is enough; one that throws allows nothing.
+    // Any gate allowing is enough; one that throws allows nothing. #9135: a refusal a later gate overrides (restrictions off) is logged once
+    // per target, gate and reason, not on every send (one VM logged 232); refused by every gate, each refusal is logged.
+    readonly HashSet<string> overridden = [];
     async Task<bool> AllowedAsync(VerifiedEnvelope envelope, string target)
     {
+        List<(string Line, string Once)>? refused = null;
         foreach (var gate in gates)
         {
+            var line = $"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: ";
             try
             {
                 var decision = await gate.CheckAsync(envelope, target);
-                log($"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: {(decision.Allowed ? "allowed" : "refused")}{(decision.Reason is { } reason ? ": " + Clean(reason) : "")}");
-                if (decision.Allowed) { return true; }
+                var reason = decision.Reason is { } r ? ": " + Clean(r) : "";
+                if (decision.Allowed)
+                {
+                    foreach (var (refusal, once) in refused ?? [])
+                    {
+                        bool first;
+                        lock (overridden) { if (overridden.Count >= 4096) { overridden.Clear(); } first = overridden.Add(once); }
+                        if (first) { log(refusal + " (overridden; logged once for this session)"); }
+                    }
+                    log(line + "allowed" + reason);
+                    return true;
+                }
+                (refused ??= []).Add((line + "refused" + reason, $"{target}\n{gate.GetType().Name}\n{reason}"));
             }
-            catch (Exception e) when (e is not OperationCanceledException) { log($"lite deliver: to {Clean(target)} request {Clean(envelope.Body.Request)} gate {gate.GetType().Name}: failed: {e.GetType().Name}"); }
+            catch (Exception e) when (e is not OperationCanceledException) { (refused ??= []).Add((line + "failed: " + e.GetType().Name, $"{target}\n{gate.GetType().Name}\n{e.GetType().Name}")); }
         }
+        foreach (var (line, _) in refused ?? []) { log(line); }
         return false;
     }
 

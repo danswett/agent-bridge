@@ -626,4 +626,52 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal(unfinished ? [Session] : [], registered);
         if (unfinished) { Assert.True(launcher.LaunchedSession(Session, source.ProcessOf(Session))); }
     }
+
+    // #9135: a session an app update's resume loads into a new keeper is a launch of this host again once that keeper's runtime
+    // registers (SessionResumed, with the permissions it was launched with), so deliveries to it are not refused for want of a launch record.
+    // A runtime the keeper does not run is never taken for it.
+    sealed class Resuming(Fixture f, Guid key, bool allowAll) : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public bool OwnsIt = true;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
+        public IReadOnlyList<HeadlessSuspended> Suspended() => [new(key, Session, @"C:\work", "gpt-6.1-sol", allowAll, 1)];
+        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct)
+        {
+            var started = DateTimeOffset.UtcNow;
+            f.CopilotSession(Session, 7100, lockWrite: started.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, 7100, "copilot --acp", started);
+            start.Committed?.Invoke(session);
+            return Task.FromResult<string?>(null);
+        }
+        public bool Owns(Guid k, SessionProcess process) => OwnsIt && k == key && process.Id == 7100;
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task A_session_resumed_after_an_update_is_a_launch_of_this_host_once_its_keeper_registers(bool allowAll, bool owned)
+    {
+        var resuming = new Resuming(f, Guid.NewGuid(), allowAll) { OwnsIt = owned };
+        var launcher = Launcher(Config(), headless: resuming, follow: TimeSpan.FromMilliseconds(300));
+        var resumed = new List<(string Session, LaunchedWith With)>();
+        var started = 0;
+        launcher.SessionResumed += (s, w) => { lock (resumed) { resumed.Add((s, w)); } };
+        launcher.SessionStarted += (_, _) => Interlocked.Increment(ref started);
+
+        launcher.ResumeSuspended(CancellationToken.None);
+
+        var settled = owned ? "resumed session" : "was not seen registering";
+        Assert.True(SpinWait.SpinUntil(() => logged.Any(l => l.Contains(settled) && (owned ? l.Contains("registered (pid 7100)") : true)), TimeSpan.FromSeconds(10)), string.Join(" | ", logged));
+        await Task.Delay(50);
+        lock (resumed)
+        {
+            if (!owned) { Assert.Empty(resumed); return; }
+            var (session, with) = Assert.Single(resumed);
+            Assert.Equal((Session, "copilot", Session, allowAll ? LaunchProtocol.AllowAll : LaunchProtocol.Ask), (session, with.Agent, with.Resume, with.Permissions));
+        }
+        // The restore record keeps its first launch's settings: a resume is not told to it as a start.
+        Assert.Equal(0, started);
+    }
 }

@@ -436,6 +436,22 @@ public sealed partial class AgentLiteDeliveryTests
         Assert.DoesNotContain(f.Log, line => line.Contains(text, StringComparison.Ordinal));
     }
 
+    // #9135: with restrictions off, a target without a launch record is refused by the allowlist gate on every send; that refusal is
+    // logged once for the session (one VM logged 232 of them), while each delivery still logs the gate that allowed it.
+    [Fact]
+    public async Task An_overridden_refusal_is_logged_once_per_session_not_on_every_send()
+    {
+        const string text = "hi";
+        var f = new Fixture();
+        AgentMessagingSettings Settings() => new() { Remote = f.Remote, AllowAllLaunchedTargets = true };
+        var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(f.Launches, Settings), new RestrictionsOffGate(() => true, Settings)],
+            f, f, f, f.Log.Add, f.Clock);
+        for (var i = 0; i < 3; i++)
+            Assert.Equal(new LiteDelivery(true, null), await deliver.DeliverAsync(Envelope(text, Guid.NewGuid().ToString()), text, default));
+        Assert.Single(f.Log, l => l.Contains("AllowlistedAllTargetsGate: refused", StringComparison.Ordinal));
+        Assert.Equal(3, f.Log.Count(l => l.Contains("RestrictionsOffGate: allowed", StringComparison.Ordinal)));
+    }
+
     [Fact]
     public void Recovery_cannot_authorize_an_ask_target_from_persisted_permission_text()
     {
