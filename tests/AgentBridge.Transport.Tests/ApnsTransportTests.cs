@@ -17,9 +17,11 @@ public class ApnsTransportTests
     sealed class FakeApns(Func<HttpRequestMessage, HttpResponseMessage> answer) : HttpMessageHandler
     {
         public List<HttpRequestMessage> Seen { get; } = [];
+        public List<string> Bodies { get; } = [];
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancel)
         {
             Seen.Add(request);
+            Bodies.Add(request.Content!.ReadAsStringAsync(cancel).GetAwaiter().GetResult());
             return Task.FromResult(answer(request));
         }
     }
@@ -60,7 +62,7 @@ public class ApnsTransportTests
         Assert.Equal("5", sent.Headers.GetValues("apns-priority").Single());
         Assert.Equal("q-7", sent.Headers.GetValues("apns-collapse-id").Single());
         Assert.Equal(clock.GetUtcNow().AddMinutes(30).ToUnixTimeSeconds().ToString(), sent.Headers.GetValues("apns-expiration").Single());
-        Assert.Equal("{\"aps\":{}}", await sent.Content!.ReadAsStringAsync());
+        Assert.Equal("{\"aps\":{}}", Assert.Single(apns.Bodies));
 
         var parts = Jwt(sent).Split('.');
         Assert.Equal(3, parts.Length);
