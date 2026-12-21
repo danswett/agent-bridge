@@ -537,5 +537,38 @@ public sealed class ProcessAncestryTests
         Assert.True(chain.Complete);
         Assert.Equal([58968, 64128, 69052, 3112, 1624, 1480, 1396], chain.Processes.Select(p => p.Id));
     }
+
+    [Fact]
+    public void A_process_whose_agent_parent_has_gone_or_whose_parent_id_was_reused_reads_as_complete_and_agent_free_unless_the_session_variable_says_otherwise()
+    {
+        // The accepted residual of #8488: a lost parent ends the walk at its natural end, so a
+        // detached child of an agent looks like one started from nothing. Only the session
+        // variable, which survives detaching, still finds it.
+        var t = new DateTimeOffset(2026, 12, 16, 10, 0, 0, TimeSpan.Zero);
+        var table = new Dictionary<int, ProcessChain.Listed>
+        {
+            [10] = new(1, t, "copilot.exe"),
+            [11] = new(10, t.AddMinutes(1), "pwsh.exe"),
+            [12] = new(11, t.AddMinutes(2), "AgentBridge.exe"),
+            [20] = new(19, t.AddMinutes(3), "AgentBridge.exe"),
+            [30] = new(31, t.AddMinutes(4), "AgentBridge.exe"),
+            [31] = new(10, t.AddMinutes(5), "explorer.exe"),
+        };
+        var agents = () => (IReadOnlyList<KnownProcess>)[new KnownProcess(10, t, "the copilot session 1a2b3c4d")];
+
+        Assert.Equal("inside the copilot session 1a2b3c4d (pid 10)", AgentAncestry.Inside(null, ProcessChain.Walk(12, table), agents));
+
+        var orphan = ProcessChain.Walk(20, table);
+        Assert.True(orphan.Complete);
+        Assert.Equal([20], orphan.Processes.Select(p => p.Id));
+        Assert.Null(AgentAncestry.Inside(null, orphan, agents));
+        Assert.StartsWith("inside a session", AgentAncestry.Inside("5b0e", orphan, agents));
+
+        // 31 now holds the id the agent's child had, but started after 30, so the walk stops at 30.
+        var reused = ProcessChain.Walk(30, table);
+        Assert.True(reused.Complete);
+        Assert.Equal([30], reused.Processes.Select(p => p.Id));
+        Assert.Null(AgentAncestry.Inside(null, reused, agents));
+    }
 }
 
