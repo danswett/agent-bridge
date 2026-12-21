@@ -391,15 +391,15 @@ public sealed class HostSettingsTests : IDisposable
 
         Assert.Equal(0, Run("config", "set", "launch.queue.waitSeconds", "120"));
         Assert.Equal(TimeSpan.FromMinutes(2), HostSettings.Load(folder).Settings.Launch.QueueWait);
-        Assert.Equal(0, Run("config", "set", "launch.permissions", "allowAll"));
+        Assert.Equal(0, Run("config", "set", "launch.permissions", "ask"));
         Assert.Equal(0, Run("config", "set", "launch.agents.copilot.models", "[\"gpt-6.1-sol\",\"claude-opus-5.5\"]"));
         Assert.Equal(0, Run("config", "set", "launch.worktrees.limit", "3"));
         var settings = HostSettings.Load(folder).Settings;
-        Assert.Equal(("allowAll", 3, false), (settings.Launch.Permissions, settings.Launch.WorktreeLimit, settings.RemoteApproval));
+        Assert.Equal(("ask", 3, false), (settings.Launch.Permissions, settings.Launch.WorktreeLimit, settings.RemoteApproval));
         Assert.Equal(["gpt-6.1-sol", "claude-opus-5.5"], settings.Launch.Agent("copilot").Models);
 
         Assert.Equal(0, Run("config", "unset", "launch.permissions"));
-        Assert.Equal("ask", HostSettings.Load(folder).Settings.Launch.Permissions);
+        Assert.Equal("allowAll", HostSettings.Load(folder).Settings.Launch.Permissions);
 
         // Notifications are turned off at the machine the same way, and only with true or false.
         Assert.Equal(1, Run("config", "set", "push.enabled", "no"));

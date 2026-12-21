@@ -261,6 +261,25 @@ public sealed class McpToolsTests
         if (watched == "watch-refused") { Assert.Contains("did not answer", (string?)answer["reason"]); }
     }
 
+    // Owner (Dec 15): end_agent_session ends any session, here or on another of the account's machines (the host's remote route), and a
+    // working one only with force; the host decides, the tool passes the pin and the flag through.
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("0123456789abcdef0123456789abcdef", true)]
+    public async Task An_end_passes_the_machine_pin_and_force_through_to_the_hosts_fleet_end(string? machine, bool force)
+    {
+        var host = new FakeHost { Answer = (_, d) => new JsonObject { ["request"] = d!["request"]!.DeepClone(), ["grant"] = Guid.Empty.ToString("D"),
+            ["generation"] = 0, ["outcome"] = "refused", ["reason"] = "working" } };
+        var answer = await McpTools.EndAsync(host, "11111111-1111-4111-8111-111111111111", null, default, machine, force);
+        var (op, data) = host.Calls.Single();
+        Assert.Equal(("fleet.end", machine, force ? true : null), (op, (string?)data!["target"], (bool?)data["force"]));
+        Assert.Equal(("refused", "working", machine), ((string?)answer["outcome"], (string?)answer["reason"], (string?)answer["machine"]));
+        Assert.Equal(machine is null ? null : TimeSpan.FromSeconds(45), host.Timeouts[0]);
+        // A remote end that timed out is unconfirmed at the host: the tool says unknown, to resend the same request.
+        host.Answer = (_, d) => new JsonObject { ["request"] = d!["request"]!.DeepClone(), ["grant"] = Guid.Empty.ToString("D"), ["generation"] = 0, ["outcome"] = "unconfirmed", ["reason"] = "unavailable" };
+        Assert.Equal("unknown", (string?)(await McpTools.EndAsync(host, "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222", default, machine, force))["outcome"]);
+    }
+
     // Owner (Dec 15): launch_agent_session resumes a stored session by its id, with no workspace, as fleet launch --resume.
     [Fact]
     public async Task A_launch_resumes_a_stored_session_with_no_workspace()

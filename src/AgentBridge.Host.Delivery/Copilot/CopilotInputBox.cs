@@ -22,10 +22,13 @@ namespace AgentBridge.Host.Delivery.Copilot;
 //     while empty in shell mode, "@ files · # issues" while it holds text, and first, in vim
 //     mode, "-- NORMAL --" or "-- INSERT --" (`Zlt`/`XDn`). In vim's normal mode typed keys are
 //     commands, and a paste is swallowed.
+//   * Under the idle footer an empty box may draw the CLI's hint in place of words (Hint).
 public sealed record CopilotInputBox(IReadOnlyList<ScreenRow> Rows, string Content)
 {
     public bool Empty => Content.Length == 0;
     public int ViewportHeight { get; init; }
+    // What an empty box drew under the idle footer: the CLI's own hint, which the box must read back replaced by the typed words before an Enter.
+    public string Hint { get; init; } = "";
 }
 
 // What the screen shows of the one input box it holds, whatever is in it, for a caller that
@@ -60,7 +63,7 @@ public static partial class CopilotInputBoxReader
     const string Glyph = "\u276F";
     const string ShellGlyph = "!";
     // What the box shows, empty, in shell mode (`W`).
-    const string ShellPlaceholder = "Execute shell command";
+    internal const string ShellPlaceholder = "Execute shell command";
     // How much of what is in the box a refusal shows.
     public const int ShownLength = 500;
 
@@ -109,7 +112,12 @@ public static partial class CopilotInputBoxReader
         {
             return (null, "Copilot's input box at the machine is in shell mode, where a reply would run as a shell command; leave shell mode there (Esc) first, or reply at the machine", true, state);
         }
-        if (!box.Empty)
+        // An idle footer lists the commands only while the box is empty (`rDo`; 1.0.128 draws "@ files" for words or a single space,
+        // seen live), so text drawn under it is the CLI's own hint, not words (an idle 1.0.127 box read 72 minutes as a draft, Dec 16).
+        // Only one line under a footer with no "@ files" or "# issues" part counts; a torn redraw can still show a draft under the old
+        // footer, so a reply typed over a hint gets its Enter only once the box reads back exactly its words (InjectHandoffAsync).
+        var hint = !box.Empty && !working && box.Rows.Count == 3 && Has(footer, "/ commands") && !Has(footer, "@ files") && !Has(footer, "# issues");
+        if (!box.Empty && !hint)
         {
             return (null, AgentBridge.Protocol.ReplyReasons.Draft(box.Content, Shown(box.Content)), true, state);
         }
@@ -127,7 +135,7 @@ public static partial class CopilotInputBoxReader
         {
             return (null, "Couldn't check Copilot's input box at the machine, so nothing was typed; reply at the machine", false, state);
         }
-        return (box with { ViewportHeight = rows.Count }, null, true, state);
+        return (box with { Content = hint ? "" : box.Content, Hint = hint ? box.Content : "", ViewportHeight = rows.Count }, null, true, state);
     }
 
     // What is in the box, as a person is shown it: hidden characters escaped (ShownText.Reveal),
@@ -315,6 +323,12 @@ public static partial class CopilotInputBoxReader
     }
 
     static bool IsRule(string row) => row.Trim(' ') is { Length: > 2 } r && r.All(c => c == Rule);
+
+    // Whether the screen ends in a plain box (Plain): nothing under it but one row, its footer,
+    // and blank rows. For launch's ready check, which cannot ask for a known footer: 1.0.125's
+    // footer (" ● …") carries none of FooterParts.
+    public static bool PlainAtBottom(IReadOnlyList<string> rows) =>
+        Plain(rows).Any(b => !rows.Skip(b.Below + 1).Any(r => r.Trim(' ').Length > 0));
 
     // The box's lines, without the blank ones the box pads itself with at either end.
     static string Text(List<string> lines)

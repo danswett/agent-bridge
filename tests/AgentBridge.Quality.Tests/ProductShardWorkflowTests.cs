@@ -43,7 +43,7 @@ public sealed class ProductShardWorkflowTests
         Assert.Equal(expected, of);
         Assert.Equal(of, plan.Shards);
         Assert.Equal(of, CiPlan.ProductShards(os));
-        Assert.Equal(Enumerable.Range(1, of), legs);
+        Assert.Equal(Enumerable.Range(1, of), legs.Order());
     }
 
     // While a release of main is in flight (plan's release output), AB_CI_PR_RELEASE_MAX_PARALLEL (unset 3) replaces the PR cap.
@@ -59,17 +59,22 @@ public sealed class ProductShardWorkflowTests
     [InlineData("pull_request", "4", 4, "false", "2")]
     [InlineData("pull_request", "4", 4, "", "2")]
     [InlineData("push", null, 13, "true", "2")]
+    [InlineData("pull_request", "4", 13, null, null, "fixes-main")]
+    [InlineData("pull_request", "4", 13, "true", "2", "fixes-main")]
+    [InlineData("pull_request", "4", 13, "true", "2", "hold,fixes-main")]
+    [InlineData("pull_request", "4", 4, null, null, "hold")]
     public void Only_PR_runs_limit_product_parallelism_below_the_full_matrix(string eventName, string? prCap, int expected,
-        string? release = null, string? releaseCap = null)
+        string? release = null, string? releaseCap = null, string? labels = null)
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
         var yaml = new YamlStream();
         yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "ci.yml"))));
         var jobs = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["jobs"];
         var strategy = (YamlMappingNode)((YamlMappingNode)jobs["product"])["strategy"];
-        var expression = strategy["max-parallel"].ToString().Replace("${{", "", StringComparison.Ordinal).Replace("}}", "", StringComparison.Ordinal);
+        var expression = strategy["max-parallel"].ToString().Replace("${{", "", StringComparison.Ordinal).Replace("}}", "", StringComparison.Ordinal)
+            .Replace("github.event.pull_request.labels.*.name", "pr_labels", StringComparison.Ordinal);
         Assert.Equal(expected, Assert.IsType<int>(MergeRuleTests.IfExpression.Value(expression, new Dictionary<string, string?> { ["github.event_name"] = eventName, ["vars.AB_CI_PR_MAX_PARALLEL"] = prCap,
-            ["needs.plan.outputs.release"] = release, ["vars.AB_CI_PR_RELEASE_MAX_PARALLEL"] = releaseCap })));
+            ["needs.plan.outputs.release"] = release, ["vars.AB_CI_PR_RELEASE_MAX_PARALLEL"] = releaseCap, ["pr_labels"] = labels })));
         Assert.Equal("false", strategy["fail-fast"].ToString());
     }
 
@@ -95,7 +100,9 @@ public sealed class ProductShardWorkflowTests
     }
 
     [Theory]
-    [InlineData("shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]", "shard: [1, 2, 3, 4, 5, 6]")]
+    [InlineData("shard: [5, 6, 7, 8, 9, 1, 2, 3, 4]", "shard: [5, 6, 7, 8, 9, 1]")]
+    [InlineData("shard: [5, 6, 7, 8, 9, 1, 2, 3, 4]", "shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]")]
+    [InlineData("shard: [5, 6, 7, 8, 9, 1, 2, 3, 4]\n        os: ${{ fromJSON(needs.plan.outputs.product-os) }}", "os: ${{ fromJSON(needs.plan.outputs.product-os) }}\n        shard: [5, 6, 7, 8, 9, 1, 2, 3, 4]")]
     [InlineData("- { os: ubuntu-latest, shard: 9 }", "- { os: ubuntu-latest, shard: 4 }")]
     [InlineData("- { os: windows-11-arm, shard: 4 }", "- { os: windows-11-arm, shard: 1 }")]
     [InlineData("needs: [plan, product]", "needs: [product]")]

@@ -321,6 +321,21 @@ public sealed partial class HostManagerTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Network")]
+    public async Task A_start_asked_for_before_a_stop_that_finished_first_starts_nothing()
+    {
+        processes.OnStart = () => host.Start();
+        var asked = manager.Stops;
+        await manager.StopAsync();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => manager.StartAsync(asked));
+        Assert.Empty(processes.Started);
+
+        await manager.StartAsync(manager.Stops);
+        Assert.Single(processes.Started);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
     public async Task Starting_a_running_host_starts_nothing_more()
     {
         host.Start();
@@ -764,6 +779,26 @@ public sealed partial class HostManagerTests : IAsyncLifetime
 
         Assert.True(applied);
         Assert.True(planned);
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_persons_update_asks_the_host_to_let_turns_finish_and_an_automatic_one_does_not()
+    {
+        var asked = new List<string?>();
+        host.On(HostOps.Stop, data =>
+        {
+            asked.Add(data.TryGetProperty("turnWait", out var wait) && wait.ValueKind == System.Text.Json.JsonValueKind.String ? wait.GetString() : null);
+            throw new InvalidOperationException(HostStopRequest.DeliveryBusy);
+        });
+        host.Start();
+
+        await Assert.ThrowsAsync<HostRefusedException>(() =>
+            manager.StopAndApplyAsync(() => { }, () => Assert.Fail("a refused stop must not apply"), abandonUsageProbes: true, turnWait: HostStopRequest.PersonTurnWait));
+        await Assert.ThrowsAsync<HostRefusedException>(() =>
+            manager.StopAndApplyAsync(() => { }, () => Assert.Fail("a refused stop must not apply"), abandonUsageProbes: true));
+
+        Assert.Equal(["00:10:00", null], asked);
     }
 
     [Fact]

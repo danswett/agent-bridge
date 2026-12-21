@@ -56,6 +56,8 @@ public sealed class SessionService
     public TimeProvider Time { get; init; } = TimeProvider.System;
     public Fleet.FleetNames? FleetNames { get; init; }
     public Fleet.SessionTitles? SessionTitles { get; init; }
+    // session.pause and session.paused (Pauses): null where this host does not pause sessions.
+    public PausedSessions? Paused { get; init; }
     internal Func<string, string?, string?, SessionQueue>? PendingQueue { get; init; }
     internal OwnerReplyQueue? OwnerReplies { get; init; }
     internal Func<IProtocolChannel, ReplyIntent, OwnerReplyAuthority?>? OwnerAuthority { get; init; }
@@ -171,6 +173,9 @@ public sealed class SessionService
     // The Chief (#6860): a person's launch recorded the role agents.chiefRole names on this credential's own session, whose live process is a lead.
     internal bool IsChief(AgentCredential caller, string chiefRole) => launcher is { } l && l.LaunchRole(caller.Session) == chiefRole
         && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
+    // A lead (FABLE-TURNS-REVIEW owner decision 2): a launch recorded a role on this credential's own session, whose live process is a lead.
+    internal bool IsLead(AgentCredential caller) => launcher is { } l && l.LaunchRole(caller.Session) is not null
+        && l.SessionRoleOf(caller.Session, new(caller.RootPid, caller.RootStartUtc)) == SessionRoles.Lead;
     internal bool IsAgentLaunched(string session) => launcher?.IsAgentLaunched(session, source.ProcessOf(session)) == true;
     internal bool IsAgentLaunched(Fleet.Grants.StopTarget target) => launcher?.IsAgentLaunched(target.Session,
         new(target.ProcessInstance.Pid, target.ProcessInstance.StartedAt)) == true;
@@ -282,16 +287,23 @@ public sealed class SessionService
 
     // diagnostics.get, through the relay only, to a device pinned as a person's (RemoteDiagnostics).
     public RemoteDiagnostics? Diagnostics { get; init; }
+    // session.attachment.thumbnail, served with history to the same readers; null where no codec runs.
+    public AttachmentThumbnails? Thumbnails { get; init; }
     // The client the host's verified roster says a relay channel's device is, for the audit rows; unset or null, a row carries none.
     internal Func<SecureChannel, ClientIdentity?>? ClientOf { get; init; }
     public Lite.LiteReceiver? LiteReceiver { get; init; }
     public Lite.LiteKill? LiteKill { get; init; }
+    // Agent attachments S2: another host of this account staging its agent's files here before the message that names them.
+    public Lite.LiteAttachments.Receiver? LiteAttach { get; init; }
     // #5551 S3 row 2: answers a target host's start-slot revalidation for a launch this host forwarded; set where the credential store exists.
     public Lite.LaunchSlotResponder? LaunchSlotResponder { get; set; }
     public Lite.FleetFlags? FleetFlags { get; init; } // fleet.flags.set (#6873), LocalApi admits only the person; agent.fleet.flags from peers
     public Func<SessionProcess, Task<ShowWindowResult>>? ShowSessionWindow { get; init; }
     // Owner P0 (Dec 14): a person's remote clear of a Copilot input box (SessionInputClear); null where the host cannot type.
     public Func<ClearInputRequest, Task<ClearInputResult>>? ClearInput { get; init; }
+    // Convert to headless (inbox-contract §7.6): null once the session's keeper loaded it, otherwise why not; null where this host
+    // cannot convert (not Windows).
+    public Func<string, Task<string?>>? ToHeadless { get; init; }
     // The person's inbox verbs (#5868) for a relay device a current person pin names (#5970, RemoteAuthorization);
     // null until the mailbox is activated (#5865), as on the pipe.
     internal Func<JsonElement, object>? Inbox { get; init; }
@@ -301,6 +313,7 @@ public sealed class SessionService
     // G9: fleet.launch from another host of this account, through the relay only (never this machine's pipe).
     // Set once by FleetRemoteLaunch.Wire after the launch pipeline exists (the service is built before it).
     public FleetRemoteLaunch? FleetRemoteLaunch { get; internal set; }
+    public FleetRemoteEnd? FleetRemoteEnd { get; internal set; }
 
     public SessionService(ISessionSource source, MachineInfo machine, Action<string>? log = null, ISessionAnswerer? answers = null,
         ISessionReplier? replies = null, PushNotifier? push = null, AttachmentStore? attachments = null, ISessionStopper? stops = null,
@@ -372,6 +385,10 @@ public sealed class SessionService
                 return Attach(channel, op, data);
             case Ops.SessionStop:
                 return await StopAsync(channel, data, actionAudit);
+            case Pauses.Op:
+                return await PauseAsync(channel, data, actionAudit);
+            case Pauses.ListOp:
+                return Paused?.List() ?? new PausedList([]);
             case SessionWindows.Show:
                 if (data.ValueKind != JsonValueKind.Object
                     || data.Deserialize<ShowWindowRequest>(ProtocolJson.Options) is not { Id: { Length: > 0 and <= 256 } } windowRequest)
@@ -385,6 +402,13 @@ public sealed class SessionService
                 { throw new ArgumentException("session.input.clear needs a session id"); }
                 if (ClearInput is null) { return new ClearInputResult(ClearInputOutcome.Refused, "this host cannot clear input boxes"); }
                 return source.Get(clearRequest.Id) is null ? new ClearInputResult(ClearInputOutcome.Refused, "no such session") : await ClearInput(clearRequest);
+            case SessionHeadless.Op:
+                if (data.ValueKind != JsonValueKind.Object || data.Deserialize<ToHeadlessRequest>(ProtocolJson.Options) is not { Id: { Length: > 0 and <= 256 } } headlessRequest)
+                { throw new ArgumentException("session.to-headless needs a session id"); }
+                if (ToHeadless is null) { return new ToHeadlessResult(ToHeadlessOutcome.Refused, "this host cannot convert sessions to headless"); }
+                if (source.Get(headlessRequest.Id) is null) { return new ToHeadlessResult(ToHeadlessOutcome.Refused, "no such session"); }
+                return await ToHeadless(headlessRequest.Id) is { } notConverted
+                    ? new ToHeadlessResult(ToHeadlessOutcome.Refused, notConverted) : new ToHeadlessResult(ToHeadlessOutcome.Converted);
             case AgentSignIn.Start:
                 return SignInEntrypointApproved && SignIn is not null ? SignIn.Start(channel, data)
                     : new { outcome = "refused", reason = "agent sign-in is not enabled" };
@@ -416,8 +440,12 @@ public sealed class SessionService
                 return await LiteReceiver.ServeAsync(secure, data, CancellationToken.None);
             case FleetRemoteLaunch.Op when FleetRemoteLaunch is not null && channel is SecureChannel secure:
                 return await FleetRemoteLaunch.ReceiveAsync(Lite.LiteChannel.Of(secure), data, secure.Closed);
+            case FleetRemoteEnd.Op when FleetRemoteEnd is not null && channel is SecureChannel secure:
+                return await FleetRemoteEnd.ReceiveAsync(Lite.LiteChannel.Of(secure), data);
             case FleetAutoLaunch.Op when FleetAutoLaunch is not null && channel is SecureChannel secure:
                 return await FleetAutoLaunch.ProbeAsync(Lite.LiteChannel.Of(secure), data);
+            case Lite.LiteAttachments.Op when LiteAttach is not null && channel is SecureChannel secure:
+                return LiteAttach.Serve(Lite.LiteChannel.Of(secure), data);
             case Lite.LiteKill.Op when LiteKill is not null && channel is SecureChannel secure:
                 return LiteKill.HandleKill(Lite.LiteChannel.Of(secure), data);
             case Lite.LaunchSlotResponder.Op when LaunchSlotResponder is not null && channel is SecureChannel secure:
@@ -473,6 +501,8 @@ public sealed class SessionService
                 return Focus(channel, data);
             case HistoryProtocol.Op when source.ServesHistory:
                 return await HistoryAsync(data);
+            case ThumbnailProtocol.Op when source.ServesHistory && Thumbnails is not null:
+                return await ThumbnailAsync(data);
             default:
                 return null;
         }
@@ -485,7 +515,17 @@ public sealed class SessionService
         if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.history needs a session id"); }
         var request = data.Deserialize<HistoryRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.history needs a session id");
         if (HistoryProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
-        return await source.HistoryAsync(request.Id, request.Before, request.Limit ?? HistoryLimits.DefaultTurns);
+        var page = await source.HistoryAsync(request.Id, request.Before, request.Limit ?? HistoryLimits.DefaultTurns);
+        // Only a reader that asked sees the new fields (#9100): a stricter one never meets them.
+        return request.Replies == true && request.Before is null && source.ServesReplies ? source.WithReplies(request.Id, page) : page;
+    }
+
+    async Task<ThumbnailResult> ThumbnailAsync(JsonElement data)
+    {
+        if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.attachment.thumbnail needs a session and a ref"); }
+        var request = data.Deserialize<ThumbnailRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.attachment.thumbnail needs a session and a ref");
+        if (ThumbnailProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
+        return await Thumbnails!.GetAsync(request, before => source.HistoryAsync(request.Session, before, HistoryLimits.MaxTurns));
     }
 
     // A channel has one subscription. A second subscribe (a client recovering from a gap)
@@ -871,6 +911,8 @@ public sealed class SessionService
         if (DevicesOffered(channel)) { offered.Add(AgentSignIn.DevicesCapability); }
         // Who may read history is narrowed by the channel's caller (LocalApi, RemoteAuthorization).
         if (source.ServesHistory) { offered.Add(HistoryProtocol.Capability); }
+        if (source.ServesHistory && source.ServesReplies) { offered.Add(HistoryProtocol.RepliesCapability); }
+        if (source.ServesHistory && Thumbnails is not null) { offered.Add(ThumbnailProtocol.Capability); }
         if (answers?.Available == true) { offered.Add(Capabilities.SessionsAnswer); }
         if (answers?.ApprovesPermissions == true) { offered.Add(Capabilities.SessionsApprove); }
         if (replies?.Available == true) { offered.Add(Capabilities.SessionsReply); }
@@ -881,8 +923,10 @@ public sealed class SessionService
         if (attachments is not null && replies?.TakesAttachments == true && channel is SecureChannel && attachments.BlobBytes > 0) { offered.Add(Capabilities.SessionsAttachBlob); }
         if (attachments is not null && replies?.TakesAttachments == true && Direct(channel)) { offered.Add(Capabilities.SessionsAttachDirect); }
         if (stops?.Available == true) { offered.Add(Capabilities.SessionsStop); }
+        if (stops?.Available == true && Paused is not null) { offered.Add(Pauses.Capability); }
         if (ShowSessionWindow is not null) { offered.Add(SessionWindows.Capability); }
         if (ClearInput is not null) { offered.Add(SessionInput.Capability); }
+        if (ToHeadless is not null) { offered.Add(SessionHeadless.Capability); }
         // Web Push is for devices through the relay; an app on this machine has its own toasts.
         if (push is not null && channel is SecureChannel) { offered.Add(Capabilities.Push); }
         if (usage is not null) { offered.Add(UsageProtocol.Capability); }
@@ -968,6 +1012,25 @@ public sealed class SessionService
             ? await StopAudit.StopAsync(audited, source, audit, request, Direct(channel) ? "local" : "relay",
                 Direct(channel) ? "person:local" : $"person:{channel.PeerId}", client: channel is SecureChannel relayed ? ClientOf?.Invoke(relayed) : null)
             : await stops.StopAsync(request);
+    }
+
+    // Whether session.pause would be taken for this session: an agent this host can resume with --resume, a folder to resume
+    // it in, and a host that ends sessions. Whether it can be ended now is the stop path's, as for session.stop.
+    public bool Pausable(string id) => Paused is not null && stops?.Available == true
+        && source.Get(id) is { Agent: not AgentKind.Unknown, Cwd.Length: > 0 } && source.ProcessOf(id) is not null;
+
+    // session.pause: session.stop's path, press for press and audited as a stop, then marked paused once it has ended.
+    async Task<StopResult> PauseAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit)
+    {
+        if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.pause needs an id and a request"); }
+        var request = data.Deserialize<StopRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.pause needs an id and a request");
+        if (Paused is null || stops is null) { return new StopResult(StopOutcome.Refused, "this host does not pause sessions"); }
+        // A session already gone is the stop path's to answer (stale), as session.stop would.
+        if (string.IsNullOrEmpty(request.Id) || source.Get(request.Id) is not { } session) { return await StopAsync(channel, data, audit); }
+        if (!Pausable(session.Id)) { return new StopResult(StopOutcome.Refused, "this session can't be paused and resumed here; end it instead"); }
+        var result = await StopAsync(channel, data, audit);
+        if (result.Outcome == StopOutcome.Ended) { Paused.Add(session, Time.GetUtcNow()); }
+        return result;
     }
 
 async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data, AgentAuditLog? audit, GateLaunchIngress? ingress)

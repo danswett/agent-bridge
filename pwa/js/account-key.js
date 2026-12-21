@@ -139,6 +139,12 @@ export async function verifyEpochManifest(wrapper, { roster, pinnedHash, readHis
   }
 }
 
+// Section 3's key commitment, for a manifest that names it (section 6's Phase 1 profile).
+export async function keyCommitment(epochKey, c) {
+  const key = fixed(epochKey, 32);
+  try { return await commitment(context(c), key); } finally { key.fill(0); }
+}
+
 // Context uses protocol lowercase hex strings; keys, points and sealed objects are Uint8Arrays.
 export async function deriveRecordKey(epochKey, c) {
   const ctx = context(c), kind = c.kind, id = c.id;
