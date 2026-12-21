@@ -417,5 +417,9 @@ public class ClaudeOtherTests
         Assert.Contains("comma", ClaudeOther.Form(Pizza, Ordered("Large", new object[] { new { other = "basil, oil" } })).Problem);
         // A list's answer reading as the review's placeholder for an empty list could not be told from one cleared (#9125 review).
         Assert.Contains("Not answered", ClaudeOther.Form(Pizza, Ordered("Large", new object[] { new { other = "Not answered" } })).Problem);
+        // Ticks whose joined answer reads the same as another choice ("Cheese" and "Ham", or "Cheese, Ham") could not be told
+        // apart on the review, so such a form is refused at its first step, before a key (#9125 review, P2).
+        var joined = new ClaudeForm([Size, Toppings with { Options = ["Cheese", "Ham", "Cheese, Ham"] }]);
+        Assert.Contains("joined together", ClaudeOther.Step(joined, answer, 0, Sizing()).Problem);
     }
 }

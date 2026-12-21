@@ -227,6 +227,10 @@ public static partial class ClaudeOther
     {
         var (plan, refused) = Form(form, answer);
         if (plan is null) { return (null, refused); }
+        // A list whose joined answer could read the same for another choice of its options cannot be told apart on the review,
+        // so its Enter could submit a selection changed at the machine (#9125 review, P2): such a form is refused before any key.
+        if (plan.Ambiguous is { Count: > 0 } ambiguous)
+        { return (null, $"\"{ambiguous.Order(StringComparer.Ordinal).First()}\": its choices could read the same joined together on Claude's review; answer at the machine"); }
         if (step == form.Fields.Count) { return Review(form, plan, rows); }
         var field = form.Fields[step];
         var (screen, problem) = Read(rows, field, inForm: true);

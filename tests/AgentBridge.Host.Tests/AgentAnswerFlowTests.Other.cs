@@ -105,6 +105,30 @@ public sealed partial class AgentAnswerFlowTests
         Assert.Equal(0, typed);
     }
 
+    // #9125 review, P1: the admission checks hold for the first step only. A call interrupted, or agent-ha-bridge started, once
+    // that step is typed stops the form there, even when the next screen reads as planned (a replacement asking the same):
+    // nothing more is typed, and what was typed is unconfirmed, never typed again.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_form_stops_after_a_step_once_its_call_is_interrupted_or_agent_ha_bridge_starts(bool interrupted)
+    {
+        injector.Screen = DatabaseStep();
+        injector.OnInject = _ =>
+        {
+            injector.Screen = injector.Plans.Count == 1 ? FeaturesStep() : ReviewStep("Auth, Audit");
+            if (injector.Plans.Count > 1) { return; }
+            if (interrupted) { Fixture.Append(claude, Claude.User("[Request interrupted by user]", second++)); }
+            else { probe.Answers = new Queue<string?>(["agent-ha-bridge is running for this user"]); }
+        };
+
+        var result = await Answerer().AnswerAsync(Request(ClaudeId, "toolu_1", Written));
+
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Contains("finish it at the machine", result.Reason);
+        Assert.Single(injector.Plans);
+    }
+
     [Fact]
     public async Task A_form_with_words_is_refused_with_nothing_typed_when_its_first_question_is_not_on_the_screen()
     {

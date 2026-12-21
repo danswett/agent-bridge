@@ -1907,7 +1907,7 @@ public sealed class AnswerService : ISessionAnswerer
             (plan, from) = (planned, call.ScannedTo);
 
             if (Claim(attempt, request, by, new("claude", transcript, question.Id, from), question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
-            typed = formRows is null ? await TypeAsync(pid, plan.Keys, timeline) : await ClaudeFormAsync(pid, form, request, formRows, timeline);
+            typed = formRows is null ? await TypeAsync(pid, plan.Keys, timeline) : await ClaudeFormAsync(session.Id, pid, form, request, formRows, (transcript, question.Id, from), timeline);
         }
         finally { gate.DoneTyping(); }
 
@@ -1928,7 +1928,8 @@ public sealed class AnswerService : ISessionAnswerer
 
     // A form's steps, each planned from the screen once the step before it has changed it and it reads the same twice
     // running. Anything that does not hold after the first step stops the typing there, as part of the answer typed.
-    async Task<InjectionResult> ClaudeFormAsync(int pid, ClaudeForm form, AnswerRequest request, IReadOnlyList<string> rows, DeliveryTimeline timeline)
+    async Task<InjectionResult> ClaudeFormAsync(string sessionId, int pid, ClaudeForm form, AnswerRequest request, IReadOnlyList<string> rows,
+        (string Transcript, string ToolUseId, long From) call, DeliveryTimeline timeline)
     {
         InjectionResult typed = new(InjectionStatus.NothingTyped, "");
         for (var step = 0; step <= form.Fields.Count; step++)
@@ -1941,6 +1942,9 @@ public sealed class AnswerService : ISessionAnswerer
             }
             var (keys, problem) = ClaudeOther.Step(form, request, step, rows);
             if (keys is null) { return step == 0 ? new(InjectionStatus.NothingTyped, problem!) : Unfinished(problem!); }
+            // The admission checks held for the first step only: a later step, the review's Enter included, is typed only while
+            // the same call is still asked and unanswered, by the same process, with agent-ha-bridge not running (#9125 review, P1).
+            if (step > 0 && StillAsked(sessionId, pid, call) is { } gone) { return Unfinished(gone); }
             log($"form step {step + 1} of {form.Fields.Count + 1}: {keys.Describe()}");
             // Only the review's Enter, the form's own submit, is every key gone (#9125 review): an earlier step is not typed yet.
             typed = AfterPart(await TypeAsync(pid, keys, timeline, final: step == form.Fields.Count), step > 0);
@@ -1949,6 +1953,20 @@ public sealed class AnswerService : ISessionAnswerer
         return typed;
 
         static InjectionResult Unfinished(string why) => new(InjectionStatus.Interrupted, $"{why}; the rest of the answer was not typed; finish it at the machine");
+    }
+
+    string? StillAsked(string sessionId, int pid, (string Transcript, string ToolUseId, long From) call)
+    {
+        if (probe.Active() is { } active) { return active; }
+        var state = ClaudeTranscript.Since(call.Transcript, call.ToolUseId, call.From);
+        if (!state.Readable) { return "the session's transcript could not be read"; }
+        if (state.Answer is not null || state.Interrupted) { return "the question was answered or interrupted while the form was being typed"; }
+        if (source.Get(sessionId)?.Question?.Id != call.ToolUseId) { return "the session is no longer asking that question"; }
+        if (!processes.GetAgentProcesses(AgentKind.Claude).Any(p => p.Id == pid) || guard.Refuse(pid) is not null)
+        {
+            return "the session's process changed while the form was being typed";
+        }
+        return null;
     }
 
     // A Claude answer reported unconfirmed, read again, as LateCopilot.
