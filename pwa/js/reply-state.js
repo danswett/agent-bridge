@@ -44,7 +44,8 @@ export class ReplyState {
           if (entry.unreadable === true) { return this.#marker(k, entry); }
           if (!['hostId', 'sessionId', 'request', 'text'].every((p) => typeof entry[p] === 'string')
             || entry.questionId !== '' || !Array.isArray(entry.attachments) || entry.attachments.some((id) => typeof id !== 'string')
-            || !Number.isFinite(entry.firstSentAt) || entry.firstSentAt < 0 || key(this.account, entry) !== k) { throw new Error('invalid pending reply'); }
+            || !Number.isFinite(entry.firstSentAt) || entry.firstSentAt < 0 || key(this.account, entry) !== k
+            || (entry.unconfirmed !== undefined && typeof entry.unconfirmed !== 'string')) { throw new Error('invalid pending reply'); }
         } catch {
           if (!slotOf(this.account, k)) { throw new Error('unplaceable pending reply'); }
           this.storage.setItem(k, JSON.stringify({ unreadable: true, since: this.now() }));
@@ -118,6 +119,11 @@ export class ReplyState {
         }
         else if (saved?.request === entry.request && entry.outcome === 'queued' && !saved.queued) {
           this.storage.setItem(key(this.account, entry), JSON.stringify({ ...saved, queued: true }));
+        }
+        // Unconfirmed with no stage is terminal (#5796): nothing asks the host about it again, so a reload must not either. Its reason is
+        // kept, and it comes back as it was, with its identity still held until the host's memory of it lapses.
+        else if (saved?.request === entry.request && entry.outcome === 'unconfirmed' && entry.detail?.stage == null && saved.unconfirmed === undefined) {
+          this.storage.setItem(key(this.account, entry), JSON.stringify({ ...saved, unconfirmed: entry.reason ?? '' }));
         }
       });
     } catch { console.error('The saved reply could not be cleared; its identity is still required before another send.'); }

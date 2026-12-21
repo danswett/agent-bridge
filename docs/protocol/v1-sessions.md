@@ -85,6 +85,7 @@ with the wrong type):
 | `Session` | `id`, `machine` | |
 | `PendingMessage` | `request` | `sender` |
 | `SessionLoad` ([v1-machine-load.md](v1-machine-load.md)) | `session` | |
+| `PausedSession` | `id` | |
 | `Subagent` | `id` | |
 | `ToolCall` | `id` | |
 | `Activity` | | `source`, `userMessageFrom` |
@@ -341,6 +342,7 @@ once whenever `machine.readOnly`, `machine.restore`, `machine.fleetFlags` or `ca
 | `sessions.stop` | `session.stop`. Left out on the same terms as `sessions.answer`. A client then offers no End session |
 | `sessions.window.show` | `session.window.show`: show a session's console for person takeover ([Show window](#sessionwindowshow)). On the pipe, offered only to the unscoped local app; through the relay, only to a currently pinned person device |
 | `sessions.input.clear` | `session.input.clear`: clear a Copilot session's input box ([Clear input](#sessioninputclear)). Offered on Windows hosts on the same terms as `sessions.window.show` |
+| `sessions.to-headless` | `session.to-headless`: move a typed Copilot session off its console into a keeper ([Convert to headless](#sessionto-headless)). Offered on Windows hosts on the same terms as `sessions.window.show` |
 | `inbox.person` | `inbox.person`: a session's mailbox verbs `show`, `spill`, `purge` and `ring` ([design §6](../design/doorbell-mailbox-delivery.md#6-person-only-inbox-commands)). Through the relay, offered and served only to a currently pinned person device, once the mailbox is active (#5865); each call the host's handler receives writes a host-log row |
 | `sessions.approve` | Copilot permission prompts are approved or denied with `session.answer` ([Copilot permission prompts](#copilot-permission-prompts)). Offered only with `sessions.answer`, by a host whose `permissions.remoteApproval` is on (the default). Without it, every Copilot permission prompt is `answerAtMachine`, and a client says approving from the phone is turned off on that machine |
 | `sessions.approveEscaped` | Approve on an approval with `escaped` may go from this device, as a two-step confirmation ([Escaped approvals](#escaped-approvals)). Offered with `sessions.answer` on a channel through the relay from a person's device (the PWA or the Windows app) that this machine approved, while its `permissions.escapedApproval` is `confirm`. Advisory: every answer is checked again. Without it, a client offers Deny only for such an approval and says why |
@@ -1601,6 +1603,21 @@ holds it against answers and replies (`busy`), which share the per-session seria
 The terminal window or tab the agent ran in is left open: the person may have other work in
 it.
 
+### `session.pause` and `session.paused` (Relieve)
+
+`session.pause` frees a session's memory and keeps it resumable (ui.md 6.6.1 rule 7). Its
+request, outcomes, two-press rule, refusals and graceful `/exit` are exactly `session.stop`'s,
+and so is its audit row, whose action reads `session.stop`. Offered with the capability
+`sessions.pause`, to the app and persons, never to an agent's own session. It is refused
+when the host could not resume the session: no known agent, no working folder, or no process.
+On `ended`, the host also records the session as paused, in its own folder, so it survives
+a restart.
+
+`session.paused` (no `data`) lists them, newest first, at most 64:
+`{ "sessions": [{ "id", "agent", "title"?, "cwd"?, "pausedAt" }] }`. A session leaves the list
+as soon as it is live again. There is no resume op: resume is `session.launch` with `resume`
+set to the id, with that op's gate and audit.
+
 ### `session.window.show`
 
 Shows a session's existing Windows console for a person to take over at the keyboard.
@@ -1642,6 +1659,26 @@ Result is `{ "outcome", "reason"?, "confirm"?, "chars"? }` (`ClearInputResult`):
 or `failed` (keys may have gone; look at the session). Unknown outcomes read as
 `failed`. The host log records the session's short id, the outcome and the count, never
 the words. A parked doorbell retires once the box stays empty and the lane rings again.
+
+### `session.to-headless`
+
+Moves a typed Copilot session off its console into a keeper this host runs, so it keeps
+working with no console window ([inbox-contract §7.6](inbox-contract.md)). Request `data`
+is `{ "id": "<session id>" }` (`ToHeadlessRequest`); callers are those of
+`session.window.show`, and on the pipe also the person's own terminal
+(`agent-bridge-host fleet headless <session> [--profile <name>]`; JSON result, exit 0
+converted, 4 refused, 1 result unavailable, 2 invalid arguments). The host refuses unless headless launches are on, launching is on
+(`kill-switch`), Home Assistant's reply path is ready when it is on (`reply-path-not-ready`), the session's
+folder is known, the account check passes, and the session is idle and ready with nothing
+asking. It then types `/exit`, waits up to 30 s for the console to exit, adopts the session
+as a launch and resumes it headless in the same folder with the same model. Allow all
+carries over only if this host launched the session with it; a session started by hand asks.
+
+Result is `{ "outcome", "reason"? }` (`ToHeadlessResult`): `converted` once the keeper
+loaded the session, or `refused` with a reason. A reason from before `/exit` (such as
+`in-turn`, `asking` or `headless-unavailable`) means the session is untouched; one saying
+its console exited means it has ended and is resumed at the machine. Unknown outcomes read
+as `refused`.
 
 ### `push.subscribe`
 
@@ -2672,7 +2709,7 @@ both are sent.
 
 | Field | Type | Notes |
 |---|---|---|
-| `agents` | number | Background agents still working: Copilot `task` agents started in background mode, including one woken again by a later message, at any depth. One between runs (a `subagents` entry `idle`) is not counted |
+| `agents` | number | Background agents still working: Copilot `task` agents started in background mode, including one woken again by a later message, at any depth. One between runs (a `subagents` entry `idle`) is not counted, except that a run which ended while its starter has not yet taken its end notice (Copilot `agent_idle`) still counts for up to 2 minutes (`Limits.BackgroundNoticeOwed`), so the session does not read `idle` between its agent finishing and the starter taking the result |
 | `shells` | number | Background shell commands still running: started async, or started sync and left running in the background. A shell counts from its latest start or "still running" mark, from the session's current process only, and stops counting once that mark is 4 hours old. Copilot refreshes a mark each time it says the command is "still running"; **Claude Code writes no such mark, so a Claude command is never refreshed and stops counting 4 hours after its start, running or not** (`Limits.BackgroundShellStale`): one whose end the transcript never shows would otherwise keep a finished session out of `idle` for ever, and a stuck reader still clears the same day (#1108, #1396). The host drops it only when both clocks agree: the wall clock against the mark, and the host's own monotonic clock against when it first saw that mark, so a clock step (a resumed VM, a time sync) can never end a running shell and a host that starts late counts it until it has watched the limit pass itself; nothing is written to the transcript. **Risk, accepted:** a command that runs silently for more than 4 hours, with no new start or "still running" mark, stops counting and its session reads `idle`. The host adds no process check (a transcript holds no shell process id), and an agent's End still needs the launcher's or Quality's attestation; what a person's End then stops is the person's decision. **What stays unaged:** the shown, relayed and busy-checked `background` is aged, but an AGENT's End (`StopService`, the `person-required` rule) still reads the host-only, never-sent `Session.BackgroundUnaged` and refuses a session holding a shell that merely aged out, so a command that still runs is never ended by an agent as idle |
 
 **`status` is unchanged by it.** A session whose own turn has ended is `idle`, truthfully;
