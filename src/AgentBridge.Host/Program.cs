@@ -566,7 +566,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var hostMeter = new HostMeter();
     using var trustedPeers = new RemoteAuthorization(settings.TrustedPeers,
         new TrustedPeerStore(identity.Folder, identity.Key.Public, () => identity.Account?.AccountId,
-            log: settings.TrustedPeers ? Log : null));
+            log: settings.TrustedPeers ? Log : null),
+        restrictionsOff: () => HostSettings.RestrictionsOff(identity.Folder));
     if (trustedPeers.Enabled) { Log("trusted-peer enforcement is on; only explicit full-key pins grant remote authority"); }
 
     var deliveryGate = new DeliveryGate();
