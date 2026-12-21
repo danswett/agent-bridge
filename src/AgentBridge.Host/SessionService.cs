@@ -503,6 +503,8 @@ public sealed class SessionService
                 return await HistoryAsync(data);
             case ThumbnailProtocol.Op when source.ServesHistory && Thumbnails is not null:
                 return await ThumbnailAsync(data);
+            case QuestionProtocol.Op when answers?.Available == true:
+                return WholeQuestion(data);
             default:
                 return null;
         }
@@ -524,6 +526,19 @@ public sealed class SessionService
         var request = data.Deserialize<ThumbnailRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.attachment.thumbnail needs a session and a ref");
         if (ThumbnailProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
         return await Thumbnails!.GetAsync(request, before => source.HistoryAsync(request.Session, before, HistoryLimits.MaxTurns));
+    }
+
+    // session.question (#1010): the question as the host holds it, before the listing's budget cut it.
+    QuestionResult WholeQuestion(JsonElement data)
+    {
+        if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.question needs a session id and a question id"); }
+        var request = data.Deserialize<QuestionRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.question needs a session id and a question id");
+        if (QuestionProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
+        if (source.GetUnbudgeted(request.Id)?.Question is not { } whole || whole.Id != request.Question) { return new() { Outcome = QuestionProtocol.NotAsking }; }
+        if (whole.Truncated == true) { return new() { Outcome = QuestionProtocol.Cut }; }
+        var result = new QuestionResult { Question = whole, Digest = QuestionProtocol.Digest(whole) };
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(result, ProtocolJson.Options).Length;
+        return bytes <= QuestionProtocol.MaxBytes ? result : new() { Outcome = QuestionProtocol.TooLarge, Bytes = bytes, MaxBytes = QuestionProtocol.MaxBytes };
     }
 
     // A channel has one subscription. A second subscribe (a client recovering from a gap)
@@ -910,7 +925,7 @@ public sealed class SessionService
         // Who may read history is narrowed by the channel's caller (LocalApi, RemoteAuthorization).
         if (source.ServesHistory) { offered.Add(HistoryProtocol.Capability); }
         if (source.ServesHistory && Thumbnails is not null) { offered.Add(ThumbnailProtocol.Capability); }
-        if (answers?.Available == true) { offered.Add(Capabilities.SessionsAnswer); }
+        if (answers?.Available == true) { offered.Add(Capabilities.SessionsAnswer); offered.Add(QuestionProtocol.Capability); }
         if (answers?.ApprovesPermissions == true) { offered.Add(Capabilities.SessionsApprove); }
         if (replies?.Available == true) { offered.Add(Capabilities.SessionsReply); }
         if (offered.Contains(Capabilities.SessionsAnswer) || offered.Contains(Capabilities.SessionsReply)) { offered.Add(Capabilities.SessionsProgress); }

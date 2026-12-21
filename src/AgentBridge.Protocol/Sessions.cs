@@ -856,6 +856,10 @@ public sealed record AnswerRequest
     // With Approve on a question that has Escaped: the command the person's device signed when they
     // pressed the confirmation (EscapedApproval). Only a host's relay channel acts on one.
     public SignedCommand? Confirm { get; init; }
+    // The Digest of the whole question (session.question) the person answered, when the one listed
+    // was cut to fit: the host then checks the answer against that whole question (#1010). Sent only
+    // to a host offering sessions.question.
+    public string? Whole { get; init; }
 }
 
 public sealed record AnswerResult(AnswerOutcome Outcome, string? Reason = null, AnswerStage? Stage = null)

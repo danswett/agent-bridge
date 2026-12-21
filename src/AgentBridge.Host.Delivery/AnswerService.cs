@@ -291,7 +291,8 @@ public sealed class AnswerService : ISessionAnswerer
         {
             if (options.InboxAnswered?.Invoke(request, sender) is { } known) { return known; }
             if (source.GetForDelivery(request.Id) is not { } session) { return Stale("the session has ended"); }
-            if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            if (session.Question is not { } listed || listed.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            var question = Whole(session, listed, request);
             if (session.Agent != AgentKind.Copilot || question.Kind != QuestionKind.Form) { return Refused("inbox:answer-unsupported: only a form is answered for a headless session"); }
             if (Answers.Check(question, request) is { } invalid) { return Refused(invalid); }
             Action<AnswerOutcome>? terminal = null;
@@ -629,7 +630,8 @@ public sealed class AnswerService : ISessionAnswerer
             var session = source.GetForDelivery(request.Id);
             trace.Observe(session, request.Question);
             if (session is null) { return Stale("the session has ended"); }
-            if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            if (session.Question is not { } listed || listed.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            var question = Whole(session, listed, request);
             var permission = session.Agent == AgentKind.Copilot && question.Kind == QuestionKind.Approval;
             if (permission && !options.CopilotRemoteApproval)
             {
@@ -667,6 +669,13 @@ public sealed class AnswerService : ISessionAnswerer
             return Failed(AnswerOutcome.Refused, $"answer {key.ToString()[..8]} to {Short(request.Id)} failed before typing", e);
         }
     }
+
+    // A question the listing's budget cut (SessionBudget.Fit) is answered as the whole one the person
+    // fetched (session.question, #1010) when the answer names that whole question's digest; whether
+    // it is answered at the machine stays as listed. One the machine itself cut stays truncated.
+    Question Whole(Session session, Question listed, AnswerRequest request) =>
+        listed.Truncated == true && request.Whole is { } digest && source.GetUnbudgeted(session.Id)?.Question is { Truncated: not true } whole
+            && whole.Id == listed.Id && QuestionProtocol.Digest(whole) == digest ? whole with { AnswerAtMachine = listed.AnswerAtMachine } : listed;
 
     // Why a Copilot form held to be answered at the machine is held there, from its own schema:
     // the field, and what about it the keys cannot drive (CopilotFieldSchema), as typing it would

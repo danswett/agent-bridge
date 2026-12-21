@@ -765,6 +765,7 @@ Answers a session's pending question. Request `data`:
 | `text` | Instead of `fields`, for a question with no fields: the free-text answer |
 | `progress` | Optional, `true` from a client that saw `sessions.progress`: it hears the answer's progress before its result ([Progress](#progress)). Absent, nothing changes |
 | `confirm` | With `{ "decision": "approve" }` on a question with `escaped`, and nowhere else: the command the person's device signed when they pressed the confirmation ([Escaped approvals](#escaped-approvals)) |
+| `whole` | Optional: the `digest` from [`session.question`](#sessionquestion) for a question listed `truncated`. When it matches the question as the agent asked it, the host checks the answer against that whole question instead of refusing it as truncated |
 
 A field's value, by type:
 
@@ -814,6 +815,25 @@ An `unconfirmed` answer also carries `stage`, how far it is known to have got
 |---|---|
 | `typed` | The keys were typed into the prompt, or may have been before the host stopped, and the session has recorded nothing for that question since. It may not have been submitted: Copilot's form once took an answer's last Enter as a new line in its text field |
 | `recorded` | The session recorded an answer to that very question, but not the one typed (or the call ended in an error) |
+
+### `session.question`
+
+Fetches the whole of a pending question that a host listed `truncated` only because it cut the
+session to fit its budget ([#1010](https://github.com/danswett/agent-bridge/issues/1010)), so the
+person can answer it from their device instead of at the machine. Offered as the capability
+`sessions.question`, alongside `sessions.answer`; a client sends it only when the host advertises
+it (an older host answers an unknown op with `ok: false` and keeps the connection). It is a
+person's read, like `session.history`: a local agent caller and the HA connector are refused.
+
+Request `data`: `{ "id": "<session id>", "question": "<question id>" }` (ids at most 64 and 256
+bytes; anything else is malformed). Result, one of:
+
+| Result | Meaning |
+|---|---|
+| `{ "question": {...}, "digest": "<hex>" }` | The whole question, never `truncated`, and the SHA-256 of its JSON without `answerAtMachine`. Send `digest` as `whole` with the answer |
+| `{ "outcome": "not-asking" }` | The session is gone or no longer asking that question |
+| `{ "outcome": "cut" }` | The agent's own question is too large to send whole; it stays answerable only at the machine |
+| `{ "outcome": "too-large", "bytes": n, "maxBytes": m }` | The whole question is `n` bytes, over the `m` a response can carry. Never cut silently |
 
 ### Answer reasons
 

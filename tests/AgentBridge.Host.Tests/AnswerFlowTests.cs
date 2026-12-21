@@ -1956,6 +1956,94 @@ public abstract class AnswerFlowTests : IAsyncLifetime
         "9. Anything else the owner wants asked before the work starts?",
     ];
 
+    // The session as a host lists it once SessionBudget.Fit has cut its question to fit (#1010),
+    // over the session as the machine gave it: whole, cut by the machine itself, or too large to send.
+    sealed class Cut(ISessionSource inner, Func<Question, Question>? unbudgeted = null) : ISessionSource
+    {
+        public long Revision => inner.Revision;
+        public event EventHandler<SessionChange>? Changed { add => inner.Changed += value; remove => inner.Changed -= value; }
+        static Session? Fitted(Session? s) => s?.Question is { } q ? s with { Question = q with { Message = "Which", Fields = [], Truncated = true } } : s;
+        public IReadOnlyList<Session> Snapshot() => [.. inner.Snapshot().Select(s => Fitted(s)!)];
+        public SessionList List(string? cursor = null) => inner.List(cursor);
+        public Session? Get(string id) => Fitted(inner.Get(id));
+        public Session? GetForDelivery(string id) => Fitted(inner.GetForDelivery(id));
+        public Session? GetUnbudgeted(string id) => inner.Get(id) is { Question: { } q } s && unbudgeted is not null ? s with { Question = unbudgeted(q) } : inner.Get(id);
+        public SessionFiles? Files(string id) => inner.Files(id);
+        public SessionProcess? ProcessOf(string id) => inner.ProcessOf(id);
+        public DiscoveryHeld? Held => inner.Held;
+        public SessionSubscription Subscribe() => inner.Subscribe();
+        public Task RefreshAsync(CancellationToken cancellationToken = default) => inner.RefreshAsync(cancellationToken);
+        public Task StartAsync(CancellationToken cancellationToken = default) => inner.StartAsync(cancellationToken);
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
+    void ServeCut(Func<Question, Question>? unbudgeted = null)
+    {
+        var cut = new Cut(source, unbudgeted);
+        var answers = new AnswerService(cut, f.Processes, probe, new NoGuard(), injector, new AnswerOptions
+        {
+            CopilotHome = f.CopilotHome, PlatformSupported = true, CopilotRemoteApproval = true,
+            ConfirmTimeout = TimeSpan.FromSeconds(2), PollInterval = TimeSpan.FromMilliseconds(25), ResumeWait = TimeSpan.Zero,
+        }, _ => { });
+        host.Hub.Handler = new SessionService(cut, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), answers: answers) { ReadOnly = () => probe.Reason }.HandleAsync;
+    }
+
+    static async Task<JsonElement> WholeAsync(SecureChannel ch, string question = "q1")
+    {
+        var response = await ch.RequestAsync(QuestionProtocol.Op, new { id = Id, question });
+        Assert.True(response.GetProperty("ok").GetBoolean(), response.GetRawText());
+        return response.GetProperty("result");
+    }
+
+    public sealed partial class Early : AnswerFlowTests
+    {
+    [Fact]
+    public async Task A_question_the_listing_cut_is_fetched_whole_and_answered_against_it()
+    {
+        ServeCut();
+        injector.OnInject = () => { if (Enters() == 1) { Fixture.Append(events, Recorded("q1", new { pick = "b" })); } };
+        var ch = await OpenAsync();
+        Assert.Contains(QuestionProtocol.Capability, await CapabilitiesAsync(ch));
+
+        var (refused, why) = await AnswerAsync(ch, new { pick = "b" });
+        Assert.Equal("refused", refused);
+        Assert.Contains("too large to show in full", why);
+
+        var whole = await WholeAsync(ch);
+        Assert.False(whole.TryGetProperty("outcome", out _));
+        var question = whole.GetProperty("question");
+        Assert.Equal(("Which one?", "pick"), (question.GetProperty("message").GetString(), question.GetProperty("fields")[0].GetProperty("name").GetString()));
+        Assert.False(question.TryGetProperty("truncated", out _));
+        var digest = whole.GetProperty("digest").GetString()!;
+
+        var wrong = await ch.RequestAsync(Ops.SessionAnswer, new { id = Id, question = "q1", request = Guid.NewGuid().ToString(), fields = new { pick = "b" }, whole = new string('0', 64) });
+        Assert.Equal("refused", wrong.GetProperty("result").GetProperty("outcome").GetString());
+        Assert.Empty(injector.Plans);
+
+        var answered = await ch.RequestAsync(Ops.SessionAnswer, new { id = Id, question = "q1", request = Guid.NewGuid().ToString(), fields = new { pick = "b" }, whole = digest });
+        Assert.Equal("delivered", answered.GetProperty("result").GetProperty("outcome").GetString());
+    }
+
+    [Fact]
+    public async Task The_whole_question_is_refused_typed_when_the_machine_cut_it_or_it_is_too_large_or_gone()
+    {
+        ServeCut(q => q with { Truncated = true });
+        var ch = await OpenAsync();
+        Assert.Equal(QuestionProtocol.Cut, (await WholeAsync(ch)).GetProperty("outcome").GetString());
+
+        ServeCut(q => q with { Message = new string('x', ProtocolJson.MaxMessageBytes) });
+        var large = await WholeAsync(ch);
+        Assert.Equal(QuestionProtocol.TooLarge, large.GetProperty("outcome").GetString());
+        Assert.True(large.GetProperty("bytes").GetInt32() > ProtocolJson.MaxMessageBytes);
+        Assert.Equal(QuestionProtocol.MaxBytes, large.GetProperty("maxBytes").GetInt32());
+        Assert.False(large.TryGetProperty("question", out _));
+
+        Assert.Equal(QuestionProtocol.NotAsking, (await WholeAsync(ch, "q0")).GetProperty("outcome").GetString());
+        var bad = await ch.RequestAsync(QuestionProtocol.Op, new { id = Id });
+        Assert.False(bad.GetProperty("ok").GetBoolean());
+    }
+    }
+
     public sealed partial class Early : AnswerFlowTests
     {
     [Theory]
