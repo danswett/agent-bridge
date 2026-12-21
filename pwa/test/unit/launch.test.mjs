@@ -133,6 +133,21 @@ test('launch options leave out launchers this app does not know and anything unr
   assert.deepEqual(codex.map((a) => [a.headless, a.plan]), [[true, true], [false, false]]);
 });
 
+test('launch options read each agent\'s accounts by name only, leaving out anything not a name', () => {
+  const o = readLaunchOptions({
+    agents: [
+      { id: 'copilot', label: 'Copilot', kind: 'copilot', accounts: ['login', 'work', 'bad name', 7], defaults: { account: 'work' } },
+      { id: 'claude', label: 'Claude', kind: 'claude' },
+    ],
+    defaults: {},
+  });
+  assert.deepEqual(o.agents[0].accounts, ['login', 'work']);
+  assert.equal(o.agents[0].defaults.account, 'work');
+  assert.equal(o.agents[1].accounts, null);
+  assert.equal(checkLaunch({ agent: 'copilot', account: 'work' }), null);
+  assert.match(checkLaunch({ agent: 'copilot', account: 'work\nforged' }), /the account is not login or a token name/);
+});
+
 test('launch options keep well-formed resumable omissions without requiring a known reason', () => {
   for (const reason of ['deadline', 'a future reason', undefined]) {
     const raw = { omitted: 2, reason, title: 'private title', path: 'private path' };

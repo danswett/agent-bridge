@@ -35,6 +35,7 @@ export const readLaunchOutcome = (v) => (LaunchOutcomes.includes(v) ? v : 'uncon
 const utf8 = (s) => new TextEncoder().encode(s).length;
 const cut = (s) => { let out = ''; for (const ch of s) { if (utf8(out + ch) > 64) { break; } out += ch; } return out; };
 const isControl = (c) => /[\u0000-\u001f\u007f-\u009f]/.test(c);
+const ACCOUNT = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const commandPart = (s, max) => typeof s === 'string' && s.length > 0 && s.length <= max && !/[^A-Za-z0-9_-]/.test(s);
 
 // Null when the launch can be sent; otherwise why not, in the host's words.
@@ -56,6 +57,8 @@ export function checkLaunch(l) {
     const v = l[name];
     if (v && !TUNING.test(v)) { return `'${cut(v)}' is not a ${name} any agent offers`; }
   }
+  // `login` or a named token's name (docs/design/agent-accounts.md), as the host takes it; never echoed.
+  if (l.account != null && !ACCOUNT.test(l.account)) { return 'the account is not login or a token name (1-64 of A-Za-z0-9 . _ -, starting with a letter or digit)'; }
   if (l.resume != null && l.workspace != null) { return 'a resumed session reopens in its own folder; name a workspace or a session to resume, not both'; }
   if (l.resume === '') { return 'the session to resume is empty'; }
   if (l.transfer != null) {
@@ -113,7 +116,9 @@ export function readLaunchOptions(raw) {
       efforts: strings(x.efforts),
       contexts: strings(x.contexts),
       profiles: Array.isArray(x.profiles) ? strings(x.profiles) : null,
-      defaults: { model: str(d.model), effort: str(d.effort), context: str(d.context), profile: str(d.profile) },
+      // Copilot and Agency: `login`, then named tokens, by name only.
+      accounts: Array.isArray(x.accounts) ? strings(x.accounts).filter((v) => ACCOUNT.test(v)) : null,
+      defaults: { model: str(d.model), effort: str(d.effort), context: str(d.context), profile: str(d.profile), account: str(d.account) },
       attachments: x.attachments === true,
       needsPrompt: x.needsPrompt === true,
       // The host would admit a headless launch of it now, and may be asked for Plan mode with one (v1-launch.md).
