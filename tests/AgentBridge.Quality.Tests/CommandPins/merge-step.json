@@ -3,8 +3,10 @@
   "      Every open same-repository pull request into main that is armed, or ready with merge-rule green:",
   "      disarm it if armed, and merge it (SQUASH, expectedHeadOid the head arm-check judged) only on",
   "      arm-check's yes, a CLEAN or UNSTABLE merge state, and main's head and merge-rule-generation",
-  "      checkpoint, read again just before the merge, still those the snapshot judged. A green pull",
+  "      checkpoint, read again just before the merge, still those the snapshot judged, and main's generation,",
+  "      recomputed from its CI evidence with MERGE_STEP_READ_TOKEN (never GH_TOKEN), still the checkpoint's. A green pull",
   "      request GitHub won't merge is named in FILE (--summary). --output gets merged=<JSON list of",
   "      pr, head, main, generation, commit> and those five of its one merge. It merges one pull request a run:",
-  "      the new main has no checkpoint until it is recorded. Exit 1 if a pull request couldn't be read or disarmed."
+  "      the new main has no checkpoint until it is recorded. Exit 1 if a pull request couldn't be read or disarmed,",
+  "      or main's generation couldn't be recomputed."
 ]}

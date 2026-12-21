@@ -14,6 +14,8 @@ on:
     paths:
       - 'src/AgentBridge.Relay/**'
       - 'src/AgentBridge.Transport/**'
+      - 'src/AgentBridge.Protocol/**'
+      - 'src/AgentBridge.Roster/**'
       - 'tools/AgentBridge.RelaySmoke/**'
       - 'infra/**'
       - 'nuget.config'
@@ -26,6 +28,8 @@ on:
     paths:
       - 'src/AgentBridge.Relay/**'
       - 'src/AgentBridge.Transport/**'
+      - 'src/AgentBridge.Protocol/**'
+      - 'src/AgentBridge.Roster/**'
       - 'tools/AgentBridge.RelaySmoke/**'
       - 'infra/**'
       - 'nuget.config'
@@ -115,7 +119,7 @@ jobs:
           if [ -z "$running" ] || ! git cat-file -e "$running^{commit}" 2> /dev/null; then
             echo "deploy=true" >> "$GITHUB_OUTPUT"; echo "Production's version is unknown here; deploying $GITHUB_SHA."; exit 0
           fi
-          if git diff --quiet "$running" "$GITHUB_SHA" -- src/AgentBridge.Relay src/AgentBridge.Transport \
+          if git diff --quiet "$running" "$GITHUB_SHA" -- src/AgentBridge.Relay src/AgentBridge.Transport src/AgentBridge.Protocol src/AgentBridge.Roster \
             tools/AgentBridge.RelaySmoke infra nuget.config .github/workflows/relay.yml; then
             echo "deploy=false" >> "$GITHUB_OUTPUT"; echo "No relay change since production's $running."
           else
