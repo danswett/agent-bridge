@@ -140,11 +140,12 @@ public static partial class ClaudeOther
         var row = $"{screen.Marked}{(field.Options.Count + 1).ToString(CultureInfo.InvariantCulture)}. ";
         // Either case of the footer (above). There is no "contains, ignoring case" check, so the two spellings seen are named.
         ScreenRowCheck[] submits = [new(screen.FooterRow, ScreenCheck.WithAny, ["Enter to submit", "enter to submit"]), new(screen.FooterRow, ScreenCheck.WithNoneIgnoreCase, ["enter to select"])];
+        // Each send also holds the question's own row, so a same-layout question asked in its place is not answered (#9124 review, Q16).
         return
         [
             new(string.Concat(Enumerable.Repeat(KeyPlan.Down, field.Options.Count)), false, 0, MoveMs, screen.Rows),
-            new(words, false, 0, WordsMs, [new(screen.OtherRow, row + Label)], submits),
-            new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, [new(screen.OtherRow, row + words)], submits),
+            new(words, false, 0, WordsMs, [screen.Rows[0], new(screen.OtherRow, row + Label)], submits),
+            new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, [screen.Rows[0], new(screen.OtherRow, row + words)], submits),
         ];
     }
 
@@ -231,7 +232,7 @@ public static partial class ClaudeOther
         var sends = new List<KeySend>();
         if (index > 0) { sends.Add(new(string.Concat(Enumerable.Repeat(KeyPlan.Down, index)), false, 0, MoveMs, screen.Rows)); }
         sends.Add(new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs,
-            index > 0 ? [new(screen.OptionRows[index], $"{screen.Marked}{(index + 1).ToString(CultureInfo.InvariantCulture)}. {field.Options[index]}")] : screen.Rows, selects));
+            index > 0 ? [screen.Rows[0], new(screen.OptionRows[index], $"{screen.Marked}{(index + 1).ToString(CultureInfo.InvariantCulture)}. {field.Options[index]}")] : screen.Rows, selects));
         return (new KeyPlan(sends), null);
     }
 

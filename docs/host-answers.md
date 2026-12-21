@@ -782,7 +782,9 @@ order, committed with its own Enter:
   that row, the footer). Then three sends, each held to the screen by the worker just
   before its first key: Down once per option, while every row from the question to the
   footer still reads as it was read; the words, once that row is the selected one and the
-  footer offers to submit; Enter, once the row reads as exactly the words. A send whose
+  footer offers to submit; Enter, once the row reads as exactly the words. The words and
+  the Enter are each held to the question's own row too, so a question in the same layout
+  asked in its place is not answered. A send whose
   rows do not hold types nothing more: the answer is refused if no key had gone, and
   unconfirmed otherwise, with the prompt left for the person at the machine. Refused before any key: more than 64 characters (whether
   a long answer wraps or scrolls has not been captured), and any character not proved to be

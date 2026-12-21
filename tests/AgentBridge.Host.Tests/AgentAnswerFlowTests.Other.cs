@@ -63,7 +63,7 @@ public sealed partial class AgentAnswerFlowTests
         Assert.Equal([(KeyPlan.Down + KeyPlan.Down + KeyPlan.Down, false), ("violet", false), ("", true)], plan.Sends.Select(s => (s.Text, s.Enter)));
         // Every send is held to rows of the screen read in this typing turn: nothing of it goes blind.
         Assert.All(plan.Sends, s => Assert.NotEmpty(s.Expect!));
-        Assert.Equal(new ScreenRow(11, "  > 4. violet"), Assert.Single(plan.Sends[2].Expect!));
+        Assert.Equal([new ScreenRow(4, "  Which colour should the banner be?"), new ScreenRow(11, "  > 4. violet")], plan.Sends[2].Expect!);
         Assert.DoesNotContain(logged, l => l.Contains("violet", StringComparison.Ordinal));
     }
 
