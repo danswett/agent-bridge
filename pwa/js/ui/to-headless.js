@@ -86,14 +86,14 @@ export class ToHeadless {
   }
   #draw() { this.button.disabled = !this.pressable; }
   #show(text, tone) { this.status.dataset.tone = tone; this.status.textContent = text; }
-  #say(text, tone) {
-    const key = this.#key;
+  // Said under the key the press was for: the card may have been rebound to another session meanwhile.
+  #say(text, tone, key = this.#key) {
     if (key === null) { this.#show(text, tone); return; }
     outcomes.delete(key);
     outcomes.set(key, { text, tone });
     if (outcomes.size > MAX_KEPT) { outcomes.delete(outcomes.keys().next().value); }
     const view = shown.get(key);
-    (view ?? this).#show(text, tone);
+    (view ?? (key === this.#key ? this : null))?.#show(text, tone);
     if (view && view !== this) { view.#draw(); }
   }
   async press() {
@@ -104,16 +104,18 @@ export class ToHeadless {
     if (key !== null) { converting.add(key); }
     this.#draw();
     try {
-      if (!await this.confirm(this.#gone.signal) || this.#gone.signal.aborted) { this.#say('Not converted.', 'ok'); return; }
-      this.#say(`Converting on ${this.machineName}...`, 'progress');
+      if (!await this.confirm(this.#gone.signal) || this.#gone.signal.aborted) { this.#say('Not converted.', 'ok', key); return; }
+      // The sheet named one session; convert() acts on whichever the card holds now, so refuse if that changed.
+      if ((this.key() ?? null) !== key || this.#key !== key) { this.#say('Not converted: the card moved to another session; open it again.', 'warn', key); return; }
+      this.#say(`Converting on ${this.machineName}...`, 'progress', key);
       const result = await this.convert();
       const reason = typeof result?.reason === 'string' ? headlessReason(result.reason) : null;
-      if (result?.outcome === 'converted') { this.#say(`Converted to headless on ${this.machineName}.`, 'ok'); }
-      else { this.#say(`Not converted: ${reason ?? 'the machine refused'}.`, 'warn'); }
+      if (result?.outcome === 'converted') { this.#say(`Converted to headless on ${this.machineName}.`, 'ok', key); }
+      else { this.#say(`Not converted: ${reason ?? 'the machine refused'}.`, 'warn', key); }
     } catch (error) {
       const why = error?.reason ?? error?.message ?? 'the connection failed';
       const lost = error?.fromHost === false; // no answer came back, so the console may have gone
-      this.#say(lost ? `Not confirmed: ${why}; look at the session on ${this.machineName}.` : `Not converted: ${why}.`, lost ? 'warn' : 'bad');
+      this.#say(lost ? `Not confirmed: ${why}; look at the session on ${this.machineName}.` : `Not converted: ${why}.`, lost ? 'warn' : 'bad', key);
     } finally {
       this.#pending = false;
       if (key !== null) { converting.delete(key); shown.get(key)?.#draw(); }
