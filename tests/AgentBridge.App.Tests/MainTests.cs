@@ -627,6 +627,28 @@ public sealed class MainTests : IAsyncLifetime
         Assert.Equal(TimeSpan.FromSeconds(1), TestUi.Read(() => main.NextDue));
     }
 
+    // Idle off screen the timer is stopped; a catch-up that throws on the way back must still re-arm it.
+    [Fact]
+    public async Task Back_on_screen_the_timer_is_rearmed_even_when_catching_up_throws()
+    {
+        await SnapshotAsync();
+        clock.Advance(ToastPlanner.QuestionDelay);
+        TestUi.Read(() => { main.Tick(); main.OnScreen = false; return 0; });
+        Assert.Null(TestUi.Read(() => main.NextDue));
+        var told = 0;
+        TestUi.Read(() =>
+        {
+            main.DueChanged += () => told++;
+            main.Sessions.Single(c => c.Id == "old").PropertyChanged += (_, _) => throw new InvalidOperationException("a binding failed");
+            return 0;
+        });
+        clock.Advance(TimeSpan.FromMinutes(30));
+
+        Assert.Throws<InvalidOperationException>(() => TestUi.Read(() => { main.OnScreen = true; return 0; }));
+        Assert.Equal(1, TestUi.Read(() => told));
+        Assert.Equal(TimeSpan.FromSeconds(1), TestUi.Read(() => main.NextDue));
+    }
+
     [Fact]
     public async Task A_question_pending_when_the_app_connects_is_toasted_but_a_turn_finished_before_is_not()
     {
