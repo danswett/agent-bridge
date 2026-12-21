@@ -12,6 +12,8 @@ export const sessionMembers = Object.freeze([
   "laneHold",
   "lastTool",
   "turn",
+  "turnHold",
+  "replaces",
   "lastActivityAt",
   "lastProgressAt",
   "model",

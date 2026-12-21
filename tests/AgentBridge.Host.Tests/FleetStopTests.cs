@@ -705,6 +705,21 @@ public sealed partial class FleetStopTests : IDisposable
     [InlineData("workspace")]
     public async Task Changes_while_waiting_for_the_injector_refuse_agent_stop_without_keys(string change)
         => await ChangedBeforeTyping(change, injectorSlot: true);
+    [Fact]
+    public async Task An_entered_wait_timeout_releases_the_stop_gate_without_changing_the_target()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var changed = false;
+
+        var error = await Assert.ThrowsAsync<TimeoutException>(() =>
+            ChangeAndRelease(entered.Task, release, () => changed = true, TimeSpan.Zero));
+
+        Assert.True(release.Task.IsCompletedSuccessfully);
+        Assert.False(changed);
+        Assert.False(entered.Task.IsCompleted);
+        Assert.IsType<TimeoutException>(error.InnerException);
+    }
     [Theory]
     [InlineData("working")]
     [InlineData("question")]
@@ -737,8 +752,7 @@ public sealed partial class FleetStopTests : IDisposable
         if (injectorSlot) { injector.BeforeSlot = Wait; }
         else { source.BeforeEnding = Wait; }
         var run = End();
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        try
+        await ChangeAndRelease(entered.Task, release, () =>
         {
             switch (change)
             {
@@ -751,13 +765,21 @@ public sealed partial class FleetStopTests : IDisposable
                 case "policy": File.WriteAllText(Path.Combine(Folder, HostSettings.FileName), """{"agents":{"enabled":false}}"""); break;
                 case "workspace": Settings("other"); break;
             }
-        }
-        finally { release.SetResult(); }
+        }, TimeSpan.FromSeconds(5));
         var result = await run;
         Assert.Equal("refused", result.Outcome);
         if (change == "revoke") { Assert.Equal("grant-revoked", result.Reason); }
         Assert.Equal(0, injector.Calls);
         Assert.Equal(0, control.Terminations);
+    }
+    static async Task ChangeAndRelease(Task entered, TaskCompletionSource release, Action change, TimeSpan timeout)
+    {
+        try
+        {
+            await TestTimeoutDiagnostics.WaitAsync(entered, timeout);
+            change();
+        }
+        finally { release.SetResult(); }
     }
     [Theory]
     [InlineData(false)]
@@ -1253,6 +1275,20 @@ public sealed partial class FleetStopTests : IDisposable
         Assert.Equal(reason, receipt.Reason);
         Assert.Equal(proven, FleetStopCommands.EndsWhenIdle(requests, id, launchedBy));
         Assert.Equal(proven ? key : null, FleetStopCommands.ReviewerRequest(requests, id, launchedBy));
+    }
+    // Chief S55 (Dec 19): a reviewer launched with endWhenIdle stated false is kept; the reviewer idle end is only for one left unsaid (or true).
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public void A_reviewer_launched_with_end_when_idle_false_is_no_idle_reviewer(bool? endWhenIdle, bool ends)
+    {
+        var requests = AgentBridge.Host.Core.Launch.LaunchRequestStore.Open(Folder, requestClock).Store!;
+        var key = AgentPipeLaunch.Key("agent:fixture/launcher", "r-kept");
+        requests.Enqueue(key, "launch", new LaunchRequest { Request = "r-kept", EndWhenIdle = endWhenIdle, DisplayRole = "reviewer" });
+        Assert.True(requests.Begin(key) && requests.Fail(key, "unconfirmed"));
+        var launch = AgentPipeLaunch.LaunchIdOfRecord(key)!.Value;
+        Assert.Equal(ends ? key : null, FleetStopCommands.ReviewerRequest(requests, id, (request, session) => request == launch && session == id));
     }
 
     // An agent has no override: only a person ends a standing worker (#6860); an includeStanding field is an unknown one.

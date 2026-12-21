@@ -77,11 +77,16 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // process may be the session of (#3644). Null where nothing launches (a read-only command).
     public Func<IReadOnlyList<PendingCodexLaunch>>? PendingCodexLaunches { get; set; }
     public Func<IReadOnlyList<PendingCopilotLaunch>>? PendingCopilotLaunches { get; set; }
+    // #8665: the sessions headless keepers named, by the pid of the `copilot --acp` runtime running under each keeper. ACP session/load (a
+    // resume) takes no lock and the runtime's command line names no session, so this is the only link from that runtime to its session.
+    public Func<IReadOnlyList<AgentProcess>, IReadOnlyDictionary<int, string>>? HeadlessSessions { get; set; }
     public Func<string, QueueDeferral?>? QueueDeferral { get; set; }
     public Func<string, (string? Text, DateTimeOffset At)?>? DisplayTitle { get; set; }
     // The host's fleet name for a session: its title while the agent itself names it nothing (a headless
     // session's ACP Copilot takes no --name), so it reads as its fleet name and not its first prompt.
     public Func<string, string?>? FleetTitle { get; set; }
+    // A headless session's Error attention its keeper raised (keeper.attention): shown while the transcript names none of its own.
+    public Func<string, Attention?>? KeeperAttention { get; set; }
     // The most a Codex nothing accounts for keeps a registration naming no process held, from when
     // it was written: a backstop where what launched what cannot be read (macOS), so nothing
     // that only looks like a session holds discovery for good.
@@ -124,6 +129,9 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public string Json = "";
         public DateTimeOffset? LastEmit;
         public ITimer? Timer;
+        // What hears its process end (WatchExit), and for which process it was asked; null when unheard.
+        public IDisposable? ExitWatch;
+        public (int Pid, DateTimeOffset? Started)? Watched;
         public bool Dirty;
         // The revision of the commit that made ListForm what it is, and of the first commit not yet
         // emitted (null when none waits): what a resumed subscription and its watermark go by.
@@ -134,6 +142,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public QueueDeferral? CommittedDeferral;
         public (string? Text, DateTimeOffset At)? CommittedTitle;
         public string? CommittedFleetTitle;
+        public Attention? CommittedKeeperAttention;
         public (DateTimeOffset? Touched, DateTimeOffset? Ending, DriverKind? Driver, string? Principal, bool AgentsPrompt, string? AgentLabel, SessionRestored? Restored, DateTimeOffset? Boundary, bool Prompted, SessionStatus Turn, bool PhoneSignIn, bool Attempted) CommittedWith;
         // The turns whose prompt the host showed as an agent's (#489), newest last, as many as
         // history serves: the transcript does not mark them, and history shows them as live did.
@@ -456,10 +465,54 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     TimeSpan DiscoveryDelay(long now)
     {
         if (_lastDiscovery is not { } last) { return TimeSpan.Zero; }
-        var active = _entries.Count > 0 || _held is not null ||
+        var active = _held is not null || _entries.Values.Any(e => !Settled(e)) ||
             (_lastActivity is { } activity && _time.GetElapsedTime(activity, now) < ActiveAfterEvent);
         var remaining = (active ? _options.PollInterval : IdleRecovery) - _time.GetElapsedTime(last, now);
         return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+    }
+
+    // Under _gate. A session nothing changes without a file event or its process's exit, both of
+    // which wake the loop: one working (Not responding comes from the clock) or with background
+    // work (a shell ages out), or one whose files or exit go unheard, is polled as before.
+    bool Settled(Entry e) =>
+        _watchers.Count > 0 && e.ExitWatch is not null && !_ending.ContainsKey(e.ListForm.Id) && !_recovery.ContainsKey(e.ListForm.Id) &&
+        e.ListForm is { Status: SessionStatus.Idle or SessionStatus.Waiting, Activity.Background: null };
+
+    // On the pass, after discovery: each session's process watched for its exit, once per process.
+    void WatchExits()
+    {
+        if (_options.WatchExit is not { } watch) { return; }
+        List<(Entry Entry, int Pid, DateTimeOffset? Started)> wanted;
+        lock (_gate)
+        {
+            wanted = [.. _entries.Values
+                .Where(e => e.Tracker.Discovered is { ProcessId: { } pid } d && e.Watched != (pid, d.ProcessStartedAt))
+                .Select(e => (e, e.Tracker.Discovered.ProcessId!.Value, e.Tracker.Discovered.ProcessStartedAt))];
+        }
+        foreach (var (entry, pid, started) in wanted)
+        {
+            IDisposable? handle = null;
+            try { handle = watch(pid, started, OnProcessExit); }
+            catch (Exception e) when (e is not OutOfMemoryException) { }
+            IDisposable? old;
+            lock (_gate)
+            {
+                // Removed, or the source disposed, while it was asked: nothing keeps it.
+                if (_stop.IsCancellationRequested || !_entries.TryGetValue(entry.ListForm.Id, out var current) || current != entry) { old = handle; }
+                else
+                {
+                    old = entry.ExitWatch;
+                    (entry.ExitWatch, entry.Watched) = (handle, (pid, started));
+                }
+            }
+            old?.Dispose();
+        }
+    }
+
+    void OnProcessExit()
+    {
+        _discoverRequested = true;
+        Wake(activity: false);
     }
 
     internal bool DiscoveryDue(bool woke)
@@ -593,7 +646,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
         if (release) { SetHeld(held); }
-        if (discover) { Save(); }
+        if (discover) { WatchExits(); Save(); }
     }
 
     SessionTracker NewTracker(DiscoveredSession discovered)
@@ -673,8 +726,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 && p.StartedAt >= l.StartedAt && _time.GetUtcNow() < l.Until)).Select(p => p.Id).ToHashSet();
             var holds = new List<string>();
             var relaunchWrappers = new HashSet<int>();
-            var sessions = CopilotDiscovery.Find(_options.CopilotHome, observed.Processes.Where(p => !preparing.Contains(p.Id)).ToList(), holds, observed.Unidentified,
-                observed.CopilotRelaunchOf, relaunchWrappers);
+            var listed = observed.Processes.Where(p => !preparing.Contains(p.Id)).ToList();
+            var runtimes = listed.Where(p => CommandLine.CopilotSessionId(p.CommandLine) is null && CommandLine.IsCopilotAcp(p.CommandLine)).ToList();
+            var keeperNamed = runtimes.Count > 0 ? HeadlessSessions?.Invoke(runtimes) : null;
+            var sessions = CopilotDiscovery.Find(_options.CopilotHome, listed, holds, observed.Unidentified,
+                observed.CopilotRelaunchOf, relaunchWrappers, keeperNamed);
             var accounted = sessions.Where(s => s.ProcessId is not null).Select(s => s.ProcessId!.Value).ToHashSet();
             // #7432: a CLI's self-relaunch wrapper is its session's once the child it waits on is accounted for (a chain of them, each in turn).
             for (var more = true; more;)
@@ -1262,6 +1318,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 entry.Touched = now;
             }
             Commit(entry, entry.Full);
+            // Polled again at once if it was settled (Settled): the loop may be in its longer wait.
+            Wake(activity: false);
         }
         finally { _pass.Release(); }
     }
@@ -1270,6 +1328,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     // it is something a client shows.
     void OnDriverChanged(string id) => _ = RecommitDriverAsync(id);
     public Task DisplayTitleChangedAsync(string id) => RecommitDriverAsync(id);
+    public Task KeeperAttentionChangedAsync(string id) => RecommitDriverAsync(id);
 
     public async Task SetSignInRecoveryAsync(string id, DateTimeOffset errorAt, string generation, RecoveryState state, bool begin = false, CancellationToken cancellationToken = default)
     {
@@ -1287,6 +1346,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 entry.Touched = _time.GetUtcNow();
             }
             Commit(entry, entry.Full);
+            // Polled again at once if it was settled (Settled): the loop may be in its longer wait.
+            Wake(activity: false);
         }
         finally { _pass.Release(); }
     }
@@ -1459,6 +1520,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var deferral = QueueDeferral?.Invoke(full.Id);
         var title = DisplayTitle?.Invoke(full.Id);
         var fleetTitle = full.NamedTitle is null ? FleetTitle?.Invoke(full.Id) : null;
+        var keeperAttention = KeeperAttention?.Invoke(full.Id);
         var inputs = (entry.Touched, endingSince, driver.Kind, driver.Principal, agentsPrompt, agentLabel, restored, boundary, prompted, turn, phoneSignIn, attempted);
         // The tracker hands back the very session it built last when nothing it reads changed.
         // Fitting and serialising it again (about 37 MB/min, #608) found the same JSON every time.
@@ -1466,7 +1528,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         // Pending), and the clearing of one gone stale, is decided below and nowhere else, often
         // with the same session and the same time (#634 review, H2). It is held only while a
         // sign-in is under way.
-        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle)
+        if (ReferenceEquals(full, entry.CommittedFull) && inputs == entry.CommittedWith && deferral == entry.CommittedDeferral && title == entry.CommittedTitle && fleetTitle == entry.CommittedFleetTitle && keeperAttention == entry.CommittedKeeperAttention)
         {
             lock (_gate)
             {
@@ -1479,6 +1541,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         entry.CommittedFleetTitle = fleetTitle;
         if (title is { } display) { shown = shown with { DisplayTitle = display.Text, UpdatedAt = display.At > shown.UpdatedAt ? display.At : shown.UpdatedAt }; }
         entry.CommittedTitle = title;
+        if (keeperAttention is not null && shown.Attention is null) { shown = shown with { Attention = keeperAttention }; }
+        entry.CommittedKeeperAttention = keeperAttention;
         lock (_gate)
         {
             if (_recovery.TryGetValue(full.Id, out var recovery))
@@ -1656,6 +1720,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             _drivers?.Forget(id);
             entry.Timer?.Dispose();
             entry.Timer = null;
+            entry.ExitWatch?.Dispose();
+            (entry.ExitWatch, entry.Watched) = (null, null);
             if (keepRow) { return; }
             _revision++;
             var mark = Watermark();
@@ -1744,7 +1810,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         {
             foreach (var w in _watchers) { w.Dispose(); }
             _watchers.Clear();
-            foreach (var e in _entries.Values) { e.Timer?.Dispose(); e.Timer = null; }
+            foreach (var e in _entries.Values) { e.Timer?.Dispose(); e.Timer = null; e.ExitWatch?.Dispose(); e.ExitWatch = null; }
             subscribers = [.. _subscribers];
         }
         foreach (var s in subscribers) { s.Dispose(); }

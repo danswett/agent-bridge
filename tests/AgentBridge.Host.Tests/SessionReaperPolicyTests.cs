@@ -178,4 +178,17 @@ public sealed class SessionReaperPolicyTests
         Assert.True(settings.Reaper.Live);
         Assert.Equal("held", Assert.Single(settings.Reaper.ProtectedIds));
     }
+
+    [Fact]
+    public void Next_due_is_the_earliest_later_idle_or_verdict_threshold_and_none_once_all_have_passed()
+    {
+        var builder = Builder() with { IdleSince = Now.AddMinutes(-25) };
+        var reviewer = Builder(Second) with { Role = ReaperRole.Reviewer, IdleSince = Now.AddMinutes(-70),
+            Verdict = ReaperVerdict.NotClean, VerdictAt = Now.AddMinutes(-58) };
+        Assert.Equal(Now.AddMinutes(2), SessionReaperPolicy.NextDue(Snapshot(builder, reviewer), Now));
+        Assert.Equal(Now.AddMinutes(5), SessionReaperPolicy.NextDue(Snapshot(builder), Now));
+        Assert.Equal(Now.AddMinutes(1), SessionReaperPolicy.NextDue(Snapshot(Builder() with { IdleSince = Now.AddMinutes(1) }), Now));
+        Assert.Null(SessionReaperPolicy.NextDue(Snapshot(Builder()), Now));
+        Assert.Null(SessionReaperPolicy.NextDue(Snapshot(Builder() with { IdleSince = Now.AddMinutes(-10).ToOffset(TimeSpan.FromHours(1)) }), Now));
+    }
 }
