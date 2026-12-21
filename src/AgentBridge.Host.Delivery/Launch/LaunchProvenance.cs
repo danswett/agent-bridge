@@ -98,7 +98,7 @@ internal sealed class LaunchProvenance
                 && origins.Where(o => o.Key != request && string.Equals(o.Value.Session, session, StringComparison.OrdinalIgnoreCase)).Select(o => o.Value).ToArray() is { Length: > 0 } fleetEarlier
                 && fleetEarlier.All(o => o.Grant == "fleet" && o.Process is not null && !o.RecoveryPending))
             { superseding.Add(request); }
-            origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet", Headless: headless, Replaces: replaces, LauncherKind: agentOrigin || grant == "fleet" ? "agent" : "person", Lifecycle: lifecycle ?? LaunchProtocol.ManualLifecycle, EndWhenIdle: endWhenIdle == true);
+            origins[request] = new(session, null, grant, role, Depth: depth, SessionRole: sessionRole, DisplayRole: displayRole, Scope: scope, AgentOrigin: agentOrigin || grant == "fleet", Headless: headless, Replaces: replaces, LauncherKind: agentOrigin || grant == "fleet" ? "agent" : "person", Lifecycle: LaunchProtocol.RecordedLifecycle(lifecycle), EndWhenIdle: endWhenIdle == true);
             Save();
             prepared[request] = time.GetTimestamp();
         }
@@ -120,7 +120,7 @@ internal sealed class LaunchProvenance
             { return $"fleet launch limit: {limits.PerHour} an hour on this machine; the next slot opens when the oldest of them is an hour old (limits in force: {limits.PerHour} an hour, {limits.Live} live{(limits.Note is null ? "" : "; " + limits.Note)})"; }
             if (fleet.Count(o => o.RecoveryPending || o.Process is null || o.Session.Length > 0 && processOf(o.Session) == o.Process) >= limits.Live)
             { return $"fleet launch limit: {limits.Live} live fleet workers on this machine; one must end first (limits in force: {limits.PerHour} an hour, {limits.Live} live{(limits.Note is null ? "" : "; " + limits.Note)})"; }
-            origins[request] = new(session, null, "fleet", role, now, Depth: 1, SessionRole: sessionRole, DisplayRole: displayRole, AgentOrigin: true, Replaces: replaces, LauncherKind: "agent", Lifecycle: lifecycle ?? LaunchProtocol.ManualLifecycle, EndWhenIdle: endWhenIdle == true);
+            origins[request] = new(session, null, "fleet", role, now, Depth: 1, SessionRole: sessionRole, DisplayRole: displayRole, AgentOrigin: true, Replaces: replaces, LauncherKind: "agent", Lifecycle: LaunchProtocol.RecordedLifecycle(lifecycle), EndWhenIdle: endWhenIdle == true);
             Save();
             prepared[request] = time.GetTimestamp();
             return null;

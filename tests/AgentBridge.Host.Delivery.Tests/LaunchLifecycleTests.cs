@@ -22,7 +22,9 @@ public sealed class LaunchLifecycleTests : IDisposable
     [InlineData("builder-assignment", false, "builder-assignment", false)]
     [InlineData("manual", true, "manual", true)]
     [InlineData(null, null, "manual", false)]
-    public void The_claimed_class_and_end_when_idle_are_recorded_and_a_missing_claim_is_manual(string? claimed, bool? endWhenIdle, string recorded, bool ends)
+    [InlineData("ephemeral", true, "manual", true)]
+    [InlineData("Persistent", null, "manual", false)]
+    public void The_claimed_class_and_end_when_idle_are_recorded_and_a_missing_or_unknown_claim_is_manual(string? claimed, bool? endWhenIdle, string recorded, bool ends)
     {
         var store = Open();
         var request = Guid.NewGuid();
@@ -99,12 +101,13 @@ public sealed class LaunchLifecycleTests : IDisposable
     }
 
     [Theory]
-    [InlineData("ephemeral", null, false)]
-    [InlineData("Manual", null, false)]
+    [InlineData("ephemeral", null, true)]
+    [InlineData("Manual", null, true)]
     [InlineData("persistent", "abc", false)]
+    [InlineData("ephemeral", "abc", false)]
     [InlineData("persistent", null, true)]
     [InlineData(null, "abc", true)]
-    public void A_launch_claims_only_a_policy_class_and_only_for_a_new_session(string? lifecycle, string? resume, bool accepted)
+    public void A_launch_claims_a_class_only_for_a_new_session_and_an_unknown_one_is_not_refused(string? lifecycle, string? resume, bool accepted)
     {
         var problem = LaunchProtocol.Check(new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Lifecycle = lifecycle, Resume = resume });
         Assert.Equal(accepted, problem is null);

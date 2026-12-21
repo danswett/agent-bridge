@@ -3,17 +3,18 @@ using AgentBridge.Host;
 using AgentBridge.Protocol;
 using Xunit;
 
-// #8951: a fleet launch may claim a lifecycle class from the policy's closed set, for a new session only; a missing claim is manual.
+// #8951: a fleet launch may claim a lifecycle class for a new session only; a missing or unknown claim is recorded manual (#4972 ruling).
 public sealed class FleetLifecycleClaimTests
 {
     [Theory]
     [InlineData("builder-assignment", null, true)]
     [InlineData("manual", null, true)]
     [InlineData(null, null, true)]
-    [InlineData("ephemeral", null, false)]
-    [InlineData("Persistent", null, false)]
+    [InlineData("ephemeral", null, true)]
+    [InlineData("Persistent", null, true)]
     [InlineData("persistent", "a1b2c3", false)]
-    public void A_launch_claims_only_a_policy_class_and_never_with_a_resume(string? lifecycle, string? resume, bool valid)
+    [InlineData("ephemeral", "a1b2c3", false)]
+    public void A_launch_may_claim_any_class_but_never_with_a_resume(string? lifecycle, string? resume, bool valid)
     {
         var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.Empty, "next", resume is null ? "App" : "", "claude",
             Permissions: "ask", Resume: resume, Lifecycle: lifecycle);
