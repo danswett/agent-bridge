@@ -61,8 +61,11 @@ One person-held setting replaces owner-only AP5-lite as the thing a person sees 
   are unchanged and are not scopes: they decide which of the person's sessions accept text, not whose.
 - **Kill and re-enable.** `agents lite kill` writes `agentMessaging.remote: "off"` and a kill epoch (`lite-kill-epoch.json`), not `scope`.
   **The one rule: after a recorded kill, the only thing that turns messaging back on is a person setting `agentMessaging.remote` to
-  `own-account` at that machine.** `agentMessaging.scope` (even `"same-person"`), an absent key and `config unset agentMessaging.remote`
-  never do, in any order. Off from either key still wins. Before any kill, an explicit `scope: "same-person"` counts as the explicit on that
+  `own-account` at that machine.** That is `config set` by a person, or (owner ruling Dec 12, 2026, 17:0x PT) the person turning
+  "Let my agents message" on in the app, which writes `scope: "same-person"` and `remote: "own-account"` together, is logged
+  (`agent messaging remote set to own-account by the person in the app ...`) and is the local app's path only: an agent cannot.
+  `agentMessaging.scope` (even `"same-person"`) written any other way, an absent key and `config unset agentMessaging.remote`
+  never do, in any order. Off from either key still wins. A held kill record (its off the setting did not take) still keeps it off. Before any kill, an explicit `scope: "same-person"` counts as the explicit on that
   `allowAllTargets`, `allowAllTargetSessions`, `allowAllLaunchedTargets`, `laneDelivery` and `claudeBusyQueue` need.
   The commands that read the mode once, outside a running host (the `peers` commands and the kill's own post-check), ask the same question
   as the host (`LiteKill.IsOn`), never the setting alone: after a recorded kill an explicit scope, or the default, does not make them act as if
@@ -152,6 +155,7 @@ mailbox acknowledgement still waits for the MCP result to flush.
 | `read_launch_result` | MCP-local result ledger | Returns only a launch made through this server; no host call. |
 | `get_launch_options` | `launch.options` | |
 | `read_agent_usage` | `usage.get` | only with the exact `usage` capability |
+| `read_machine_load` | `load.read` | `{machine?}`, an exact device id; this machine's load, or another host's over the end-to-end channel only ([v1-machine-load.md](../protocol/v1-machine-load.md#loadread-the-users-agents-read_machine_load)); needs an accepted principal |
 | `end_agent_session` | `fleet.end`, sending `{version: 1, request, grant: all-zero UUID, session}`; never `session.stop` | **Proposed in agent-bridge PR 4286 (C4-LaunchStop, open when this was written; today Node has seven tools and a test that the surface has no stop tool, #4063); the .NET server must carry it too once it merges. PR7 does not start until PR 4286 has merged.** Input `{session_id: full UUID, request?: UUID, machine?: device id, force?: boolean}` (owner, Dec 15: any session, on this or another of the account's machines; a working one only with `force`); a fresh random UUID `request` by default. Needs the `sessions.launch` capability and an agent principal; not listed without a principal. Local refusals, with no pipe call: `session_id` missing or not a full UUID (16-hex short ids refused), a `request` that is not a UUID. Output `{id, request, outcome, reason?}`, `outcome` one of `ended`, `refused`, `unknown`. `unknown` (pipe unavailable, or the host reports unconfirmed) means resend the SAME `request`, never a new one. Host reasons, as `refused` plus `reason`: working, scope, policy, kill-switch, bad-argument, duplicate-id, audit-unavailable, target-offline, peer-not-trusted. All rules are the host's. PR6 to PR8 take its contract cases from PR 4286 |
 
 Port size: see section 6. Its PRs come before PR3's registration step and are sent to the Engineering Lead as their own estimate.
