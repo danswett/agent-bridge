@@ -25,13 +25,22 @@ public sealed class AcpClient(IAcpLines lines)
     // An agent-to-client request: its id (as sent, number or string), method and params. Answer it with RespondAsync.
     public event Action<JsonElement, string, JsonElement>? Requested;
     public event Action? Closed;
+    // A response this client could not decode, not an error the agent sent.
+    public const string MalformedResponse = "acp:malformed-response";
     public Task RunAsync() => Task.Run(async () =>
     {
         try
         {
             while (await lines.ReadLineAsync(default) is { } line)
             {
-                using var doc = JsonDocument.Parse(line);
+                // #7800: the runtime's stdout can carry a line that is no message (a banner, a stray log line, a blank). Parsing it
+                // threw, the loop ended, and every later prompt read as transport-closed while the runtime ran on with nobody
+                // reading it. Such a line is passed over; a message that is JSON but wrongly shaped still ends the read as before.
+                JsonDocument doc;
+                try { doc = JsonDocument.Parse(line); }
+                catch (JsonException) { continue; }
+                using var parsed = doc;
+                if (doc.RootElement.ValueKind != JsonValueKind.Object) { continue; }
                 var (m, hasId) = (doc.RootElement, doc.RootElement.TryGetProperty("id", out var id));
                 if (m.TryGetProperty("method", out var method))
                 {
@@ -42,9 +51,9 @@ public sealed class AcpClient(IAcpLines lines)
                 else if (hasId && id.ValueKind == JsonValueKind.Number && pending.TryRemove(id.GetInt64(), out var call))
                 {
                     // Removed from pending, so any decoding failure must fault the call rather than strand it.
-                    try { _ = m.TryGetProperty("error", out var e) ? call.TrySetException(new AcpException(e.GetProperty("code").GetInt32(), e.GetProperty("message").GetString() ?? ""))
-                        : call.TrySetResult(m.GetProperty("result").Clone()); }
-                    catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException) { call.TrySetException(new AcpException(-32603, "acp:malformed-response")); }
+                    try { _ = m.TryGetProperty("error", out var e) == m.TryGetProperty("result", out var r) ? throw new FormatException() : e.ValueKind != JsonValueKind.Undefined ? call.TrySetException(new AcpException(e.GetProperty("code").GetInt32(), e.GetProperty("message").GetString() ?? ""))
+                        : call.TrySetResult(r.Clone()); }
+                    catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException) { call.TrySetException(new AcpException(-32603, MalformedResponse)); }
                 }
             }
         }
@@ -86,7 +95,13 @@ public sealed class AcpClient(IAcpLines lines)
 // Request shapes: https://agentclientprotocol.com/protocol/v1/initialization, /session-setup, /prompt-turn (ContentBlock, session/cancel).
 public sealed record AcpInitialize(int ProtocolVersion, AcpClientCapabilities ClientCapabilities, AcpImplementation ClientInfo);
 public sealed record AcpClientCapabilities(AcpFs Fs, bool Terminal,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AcpElicitation? Elicitation = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AcpElicitation? Elicitation = null,
+    [property: JsonPropertyName("_meta"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AcpClientMeta? Meta = null);
+// Copilot's ACP extension (its "Foreground activity notifications", protocol version 1): the session events the client subscribes to, sent as
+// github.com/copilot/sessionEvent notifications, and whether a person is at the client. interactive:false is what Copilot assumes of any client it
+// does not know as a first-party integration; it is stated, not left to that default.
+public sealed record AcpClientMeta([property: JsonPropertyName("github.com/copilot")] AcpCopilotMeta Copilot);
+public sealed record AcpCopilotMeta(IReadOnlyList<string> Events, bool Interactive);
 // https://agentclientprotocol.com/rfds/elicitation: form support is a present, non-null `form` object (url mode is not offered).
 public sealed record AcpElicitation(AcpElicitationForm Form);
 public sealed record AcpElicitationForm;
@@ -105,12 +120,16 @@ public sealed record AcpContent(string Type,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? Size = null);
 public sealed record AcpPrompt(string SessionId, IReadOnlyList<AcpContent> Prompt);
 public sealed record AcpCancel(string SessionId);
+// _session/steering (Copilot CLI 1.0.128, pre-standard): text into the running turn. promptRequired: an idle session answers so and starts no turn.
+public sealed record AcpSteering(string SessionId, IReadOnlyList<AcpContent> Prompt, [property: JsonPropertyName("_meta")] AcpSteeringMeta Meta);
+public sealed record AcpSteeringMeta(AcpSteeringIdle Steering);
+public sealed record AcpSteeringIdle(string IdleBehavior);
 // https://agentclientprotocol.com/protocol/v1/tool-calls#requesting-permission: the client's answer to session/request_permission.
 public sealed record AcpPermissionOutcome(string Outcome, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? OptionId);
 public sealed record AcpPermissionResult(AcpPermissionOutcome Outcome);
 // The client's answer to elicitation/create: "accept" with the form's content (field name to value), or "decline" or "cancel" without it.
 public sealed record AcpElicitationResult(string Action, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JsonElement? Content = null);
-[JsonSerializable(typeof(AcpInitialize)), JsonSerializable(typeof(AcpNewSession)), JsonSerializable(typeof(AcpLoadSession)), JsonSerializable(typeof(AcpPrompt)), JsonSerializable(typeof(AcpCancel)),
+[JsonSerializable(typeof(AcpInitialize)), JsonSerializable(typeof(AcpNewSession)), JsonSerializable(typeof(AcpLoadSession)), JsonSerializable(typeof(AcpPrompt)), JsonSerializable(typeof(AcpCancel)), JsonSerializable(typeof(AcpSteering)),
  JsonSerializable(typeof(AcpPermissionResult)), JsonSerializable(typeof(AcpElicitationResult))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 public sealed partial class AcpJson : JsonSerializerContext;

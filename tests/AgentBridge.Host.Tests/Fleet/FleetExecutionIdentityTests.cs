@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AgentBridge.Host.Core;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
 using AgentBridge.Relay;
@@ -12,7 +13,7 @@ public sealed class FleetExecutionIdentityTests
     readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 14, 9, 0, 0, TimeSpan.Zero));
     readonly FleetPublisherTests.Source source = new();
     readonly List<JsonElement> sent = [];
-    string? hostVersion = "0.1.13500";
+    string? hostVersion = "0.1.13500", cli;
 
     Task Put(JsonElement record, CancellationToken ct)
     {
@@ -24,7 +25,7 @@ public sealed class FleetExecutionIdentityTests
     JsonElement Row(int i = 0) => sent[^1].GetProperty("sessions")[i];
 
     FleetPublisher Publisher() => new(source, "machine", time: time,
-        health: at => new MachineHealth(hostVersion is null ? null : new HealthObservation(hostVersion, at), null));
+        health: at => new MachineHealth(hostVersion is null ? null : new HealthObservation(hostVersion, at), null), cliVersion: (_, _) => cli);
 
     Task<bool> Publish(bool on) => Publisher().PublishAsync(Put, force: true, relaySupportsHealth: true, relaySupportsExecutionIdentity: on);
 
@@ -75,5 +76,69 @@ public sealed class FleetExecutionIdentityTests
         Assert.False(RosterExecutionIdentity.ValidRow(R(new { hostVersion = "0.1\n" })));
         Assert.Equal("unknown", RosterExecutionIdentity.KindOf(AgentKind.Unknown));
         Assert.Contains(RosterFieldCatalog.Fields, f => f.Name == "cliVersion" && f.Group.Capability == RosterExecutionIdentity.RelayCapability);
+    }
+    // Cut 7b: a Copilot row carries its CLI's version; other agents have no producer, and an unusable version is left out.
+    [Fact]
+    public async Task A_copilot_row_carries_its_cli_version_and_no_other_agent_does()
+    {
+        source.Sessions = [FleetPublisherTests.NewSession(1), FleetPublisherTests.NewSession(2) with { Agent = AgentKind.Claude }];
+        source.Binding = _ => new SessionProcess(10, time.GetUtcNow());
+        cli = "1.0.75";
+        Assert.True(await Publish(on: true));
+        var rows = sent[^1].GetProperty("sessions").EnumerateArray().ToList();
+        Assert.Equal("1.0.75", rows.Single(r => r.GetProperty("agentKind").GetString() == "copilot").GetProperty("cliVersion").GetString());
+        Assert.False(rows.Single(r => r.GetProperty("agentKind").GetString() == "claude").TryGetProperty("cliVersion", out _));
+        Assert.True(await Publish(on: false));
+        Assert.All(sent[^1].GetProperty("sessions").EnumerateArray(), r => Assert.False(r.TryGetProperty("cliVersion", out _)));
+        cli = new string('1', RosterExecutionIdentity.MaxVersion + 1);
+        Assert.True(await Publish(on: true));
+        Assert.All(sent[^1].GetProperty("sessions").EnumerateArray(), r => Assert.False(r.TryGetProperty("cliVersion", out _)));
+    }
+    [Fact]
+    public void The_cli_version_is_this_executions_read_once_per_binding_and_retried_while_unknown()
+    {
+        var reads = new List<string>();
+        (string, DateTimeOffset)? start = null;
+        var home = Path.Combine(Path.GetTempPath(), "copilot-home");
+        var versions = new FleetCliVersions(home, time, path => { reads.Add(path); return start; });
+        var began = time.GetUtcNow();
+        var first = new SessionProcess(10, began);
+        Assert.Null(versions.Of("s1", first));                                          // no transcript yet
+        start = ("1.0.75", began.AddSeconds(3));
+        Assert.Null(versions.Of("s1", first));                                          // unknown is kept a while
+        time.Advance(FleetCliVersions.RetryUnknown);
+        Assert.Equal("1.0.75", versions.Of("s1", first));
+        Assert.Equal("1.0.75", versions.Of("s1", first));
+        Assert.Equal(2, reads.Count);
+        Assert.Equal(Path.Combine(home, "session-state", "s1", "events.jsonl"), reads[0]);
+
+        // Resumed by a later process: the transcript's start is an earlier execution's, so the version is unknown.
+        Assert.Null(versions.Of("s1", new SessionProcess(11, began + FleetCliVersions.StartSkew + TimeSpan.FromSeconds(4))));
+        Assert.Equal(3, reads.Count);
+        Assert.Null(versions.Of("..", first));
+        Assert.Null(versions.Of("a/b", first));
+        Assert.Null(versions.Of("s2", null));
+        Assert.Null(new FleetCliVersions(null, time, _ => start).Of("s1", first));
+        Assert.Equal(3, reads.Count);
+    }
+
+    [Fact]
+    public void Only_a_session_start_object_with_a_plain_version_and_its_time_is_read()
+    {
+        var file = Path.Combine(Path.GetTempPath(), "cli-" + Guid.NewGuid().ToString("N") + ".jsonl");
+        try
+        {
+            (string, DateTimeOffset)? Read(string first) { File.WriteAllText(file, first + "\n{\"type\":\"user.message\"}\n"); return FleetCliVersions.Start(file); }
+            Assert.Equal(("1.0.75", new DateTimeOffset(2026, 12, 14, 9, 0, 0, TimeSpan.Zero)),
+                Read("{\"type\":\"session.start\",\"timestamp\":\"2026-12-14T09:00:00Z\",\"data\":{\"copilotVersion\":\"1.0.75\"}}"));
+            Assert.Null(Read("[]"));
+            Assert.Null(Read("\"x\""));
+            Assert.Null(Read("{\"type\":\"session.resume\",\"timestamp\":\"2026-12-14T09:00:00Z\",\"data\":{\"copilotVersion\":\"1.0.75\"}}"));
+            Assert.Null(Read("{\"type\":\"session.start\",\"data\":{\"copilotVersion\":\"1.0.75\"}}"));
+            Assert.Null(Read("{\"type\":\"session.start\",\"timestamp\":\"2026-12-14T09:00:00Z\",\"data\":{\"copilotVersion\":\"1 0\"}}"));
+            Assert.Null(Read("not json"));
+            Assert.Null(FleetCliVersions.Start(file + ".missing"));
+        }
+        finally { File.Delete(file); }
     }
 }

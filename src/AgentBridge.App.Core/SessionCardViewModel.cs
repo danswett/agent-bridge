@@ -26,6 +26,8 @@ public sealed class CardContext
     // 256 KiB (sessions.attach.blob). Null for this machine, whose pipe takes them.
     public IBlobStore? Blobs { get; init; }
     public string? BlobsFor { get; init; }
+    // The machine's key, which names what its host made for this device (sent-image thumbnails).
+    public string MachineKey { get; init; } = "";
     public Func<string, Task<Session?>>? FetchDetail { get; init; }
     // session.get { id, agent }: one delegate in full (Attribution.FetchDelegateAsync); null once
     // it has gone. Throws as the connection does.
@@ -68,6 +70,7 @@ public sealed partial class SessionCardViewModel : Observable
     ReplyViewModel? reply;
     EndSessionViewModel? end;
     SessionWindowViewModel? window;
+    ClearInputViewModel? clearInput;
     FleetNameViewModel? fleetName;
     string? orphanText;
     string? orphanNote;
@@ -123,6 +126,13 @@ public sealed partial class SessionCardViewModel : Observable
         result.Changed += OnStoredChanged;
         return result;
     }
+    // A sent image's thumbnail from the host (reference: "@<path>"); null when it cannot be asked.
+    public Task<SentThumbnail>? AskThumbnail(string reference) =>
+        ctx.Host is { State: LinkState.Connected } host && host.Can(ThumbnailProtocol.Capability)
+            ? SentThumbnailFetcher.Shared.FetchAsync(host, reference, ct => host.CallAsync<ThumbnailResult?>(ThumbnailProtocol.Op,
+                new ThumbnailRequest { Session = session.Id, Ref = reference }, TimeSpan.FromSeconds(15), ct))
+            : null;
+    public string HostKey => ctx.MachineKey;
     // Its delegates (ui.md §6.3): the strip, the Delegates tab, the inspector and the
     // conversation's one-line events.
     public DelegatesViewModel Delegates { get; }
@@ -247,7 +257,17 @@ public sealed partial class SessionCardViewModel : Observable
     // carries the main agent's, and own's stands in when the top-level text is absent
     // (docs/design/subagents.md, "New clients"; Attribution.MainVoiceOf, the PWA's rule). A
     // delegate's words are only ever on its own row, strip item or inspector (Delegates).
-    MainVoice Voice => Attribution.MainVoiceOf(session);
+    // Read by most of the pane's properties, so once for each record, as Rules (#7703 P8).
+    MainVoice Voice
+    {
+        get
+        {
+            if (!ReferenceEquals(voiceFor, session)) { voice = Attribution.MainVoiceOf(session); voiceFor = session; }
+            return voice!;
+        }
+    }
+    Session? voiceFor;
+    MainVoice? voice;
     bool ResponseByDelegate => !string.IsNullOrEmpty(session.Activity.Source?.Response) || string.IsNullOrEmpty(session.Activity.Response);
     // Whether the host says whose the words are (pwa/js/attribution.js): source, own or a delegate
     // list. A host that doesn't (Claude and Codex until #84's later slices, an older host on another
@@ -365,6 +385,7 @@ public sealed partial class SessionCardViewModel : Observable
     public ReplyViewModel? Reply { get => reply; private set => Set(ref reply, value); }
     public EndSessionViewModel? End { get => end; private set => Set(ref end, value); }
     public SessionWindowViewModel? Window { get => window; private set => Set(ref window, value); }
+    public ClearInputViewModel? ClearInput { get => clearInput; private set => Set(ref clearInput, value); }
     public FleetNameViewModel? FleetName { get => fleetName; private set => Set(ref fleetName, value); }
 
     // An answer typed for a question that changed or went before it was sent: kept, not lost.
@@ -521,6 +542,7 @@ public sealed partial class SessionCardViewModel : Observable
         reply?.Refresh();
         end?.Refresh();
         window?.Refresh();
+        clearInput?.Refresh();
         fleetName?.Refresh();
         RaiseAll();
     }
@@ -617,6 +639,15 @@ public sealed partial class SessionCardViewModel : Observable
         }
         else if (!windows && window is not null) { window.Dispose(); Window = null; }
         window?.Refresh();
+        var clears = caps.Contains(SessionInput.Capability) && session.Agent == AgentKind.Copilot;
+        if (clears && clearInput is null)
+        {
+            ClearInput = new(confirm => ctx.Host is { } host ? host.CallAsync(SessionInput.Clear, new { id = session.Id, confirm }, TimeSpan.FromSeconds(15))
+                : Task.FromException<System.Text.Json.JsonElement>(new IOException("the machine is not connected")),
+                () => ctx.Current() && ctx.SnapshotCurrent() && ctx.Host?.State == LinkState.Connected, ctx.MachineName);
+        }
+        else if (!clears && clearInput is not null) { clearInput.Dispose(); ClearInput = null; }
+        clearInput?.Refresh();
         var enrollment = LocalPersonEligibility.CanEnroll(ctx.EnrollmentOrigin, session.Agent, EnrollmentCaller.App, readOnly: false);
         if (enrollment && fleetName is null && ctx.Host is { } localHost)
         {
@@ -774,6 +805,7 @@ public sealed partial class SessionCardViewModel : Observable
         reply?.Detach();
         end?.Dispose();
         window?.Dispose();
+        clearInput?.Dispose();
         fleetName?.Dispose();
         receipt?.Dispose();
         EndClosed();

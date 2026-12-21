@@ -34,6 +34,7 @@ public sealed partial class ReplyClaimLedger
     readonly Action<string, byte[]> write;
     readonly Action<string> sync;
     readonly Action<string, string, string> replace;
+    readonly Action<TimeSpan>? wait;
     readonly TimeProvider time;
     readonly int maxClaims, maxBytes;
     readonly long compactBytes;
@@ -45,8 +46,9 @@ public sealed partial class ReplyClaimLedger
         : this(profileFolder, key, log, time, null) { }
     internal ReplyClaimLedger(string profileFolder, P256KeyPair key, Action<string> log, TimeProvider? time,
         Action<string, byte[]>? write, int maxClaims = 4096, Action<string>? sync = null, long compactBytes = MaxBytes / 2,
-        Action<string, string, string>? replace = null, int maxBytes = MaxBytes)
+        Action<string, string, string>? replace = null, int maxBytes = MaxBytes, Action<TimeSpan>? wait = null)
     {
+        this.wait = wait;
         if (maxBytes is < 1 or > MaxBytes) { throw new ArgumentOutOfRangeException(nameof(maxBytes)); }
         this.maxBytes = maxBytes;
         this.compactBytes = compactBytes; this.replace = replace ?? ((source, target, backup) => File.Replace(source, target, backup));
@@ -56,7 +58,8 @@ public sealed partial class ReplyClaimLedger
         migrationPath = Path.Combine(profile, MigrationName);
         binding = Hash(Encoding.UTF8.GetBytes(OperatingSystem.IsWindows() ? profile.ToUpperInvariant() : profile));
         this.key = key; this.log = log; this.time = time ?? TimeProvider.System; this.maxClaims = maxClaims;
-        this.write = write ?? ((file, bytes) => DeviceMacFile.Write(file, bytes, log, writeThrough: true));
+        // The replace is atomic (a fresh temporary, then one rename), so trying it again after a sharing violation repeats nothing.
+        this.write = write ?? ((file, bytes) => Briefly(() => { DeviceMacFile.Write(file, bytes, log, writeThrough: true); return 0; }));
         this.sync = sync ?? SyncDirectory;
     }
 
@@ -160,17 +163,29 @@ public sealed partial class ReplyClaimLedger
         lock (gate)
         {
             if (failed) { return unavailable; }
-            try { PrivateFolder.Ensure(profile); using var held = AgentAuditLog.Lock(markerPath); return operation(); }
+            var locked = false;
+            try { PrivateFolder.Ensure(profile); using var held = AgentAuditLog.Lock(markerPath); locked = true; return operation(); }
             catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException
                 or JsonException or System.Security.SecurityException)
-            { failed = true; log($"reply claim ledger unavailable ({e.GetType().Name}); delivery must hold"); return unavailable; }
+            {
+                // #7789: with the profile lock not taken, nothing was read or written, so only this call holds and the next
+                // asks again. Latching here let one busy lock file refuse every person reply until the host restarted.
+                if (!locked && e is IOException or UnauthorizedAccessException)
+                { log($"reply claim ledger busy ({e.GetType().Name}); this reply holds"); return unavailable; }
+                failed = true; log($"reply claim ledger unavailable ({e.GetType().Name}); delivery must hold"); return unavailable;
+            }
         }
     }
+
+    // #7789: a scanner, indexer or backup briefly holds a file it has just seen written. An open changes nothing, so it is
+    // tried again for the same bounded wait the answer ledger uses (#1389), rather than failing the transaction and, through
+    // the latch above, every reply after it. A missing file is not transient; a failure that outlasts the wait still holds.
+    T Briefly<T>(Func<T> open) => AgentBridge.Host.Delivery.AttemptLedger.Transient(open, wait);
 
     Replay Load(Control marker, string? file = null)
     {
         file ??= path; CheckPrivate(file); CheckPrivate(folder);
-        using var stream = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Read); // writable, so Flush(true) reaches disk
+        using var stream = Briefly(() => new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Read)); // writable, so Flush(true) reaches disk
         if (stream.Length > maxBytes) { throw new InvalidDataException("journal bound"); }
         var tip = marker with { Sequence = 0, Hash = Genesis };
         var covered = marker.Sequence == 0 && marker.Hash == Genesis;
@@ -223,7 +238,7 @@ public sealed partial class ReplyClaimLedger
         row = row with { Sequence = state.Tip.Sequence + 1, Previous = state.Tip.Hash };
         var bytes = JsonSerializer.SerializeToUtf8Bytes(row, Json);
         CheckPrivate(path);
-        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None))
+        using (var stream = Briefly(() => new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None)))
         {
             if (stream.Length > maxBytes - bytes.Length - 36) { throw new IOException("journal full; compaction required"); }
             stream.Seek(0, SeekOrigin.End);
@@ -238,7 +253,7 @@ public sealed partial class ReplyClaimLedger
     {
         try { CheckPrivate(file); }
         catch (FileNotFoundException) { return null; }
-        using var stream = File.OpenRead(file);
+        using var stream = Briefly(() => File.OpenRead(file));
         if (stream.Length is < 33 or > 1024) { throw new InvalidDataException("control size"); }
         var bytes = new byte[(int)stream.Length]; stream.ReadExactly(bytes);
         var body = bytes[..^32];

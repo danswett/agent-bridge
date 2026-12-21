@@ -17,6 +17,30 @@ public sealed class FleetAutoLaunchTests
         new(1, "", DateTimeOffset.UtcNow, 20, null, 4, null, 1, null, queue, null),
         new(id, DateTimeOffset.UtcNow, true, true, false, true, true));
 
+    // Owner (Dec 14): an ungranted placement whose selected row cannot be written is still sent; a grant's still refuses.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task An_unwritable_selected_row_refuses_only_a_granted_placement(bool ungranted)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, ungranted ? AgentProtocol.ScopeReadReply : AgentProtocol.ScopeReadReplyLaunch, depth: ungranted ? 1 : 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var sends = 0;
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), ungranted ? Guid.Empty : Guid.NewGuid(), "worker", "repo", "claude", "auto",
+            LaunchProfile: "default", Permissions: "ask");
+        var adapter = new FleetAutoLaunch(new Link(), credentials, new Mode(), new(f.Root, maxBytes: 0), LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!,
+            (_, _) => Task.FromResult(Candidate(Self, 2)), (_, _) =>
+            {
+                sends++;
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed), null, false, null, null, null));
+            });
+        var receipt = await adapter.RunAsync(caller, input);
+        Assert.Equal(ungranted ? (1, (string?)null) : (0, "audit-unavailable"), (sends, receipt.Reason));
+    }
+
     [Theory]
     [InlineData(null, false)]
     [InlineData(null, true)]
@@ -162,6 +186,89 @@ public sealed class FleetAutoLaunchTests
         var receipt = await adapter.RunAsync(caller, new(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto"));
         Assert.Equal(LaunchOutcome.Refused, receipt.Result.Outcome);
         Assert.Equal("target-offline", receipt.Reason);
+    }
+
+    // #7793: one host that could not be observed refused the whole placement, though another could take the launch.
+    [Theory]
+    [InlineData("offline", true, null)]
+    [InlineData("untrusted", true, null)]
+    [InlineData("binding", true, null)]
+    [InlineData("local", true, null)]
+    [InlineData("offline", false, "target-offline")]
+    [InlineData("untrusted", false, "peer-not-trusted")]
+    [InlineData("binding", false, "unavailable")]
+    // #8650: a log sink that throws while the unobserved host is logged does not refuse a placement another host can take.
+    [InlineData("offline", true, null, true)]
+    public async Task A_host_that_cannot_be_observed_is_passed_over_and_its_failure_answers_only_when_no_other_host_can_be_chosen(
+        string failure, bool anotherCanTakeIt, string? reason, bool brokenLog = false)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
+        var sent = new List<string?>();
+        var log = new List<string>();
+        var local = 0;
+        var adapter = new FleetAutoLaunch(new Link { Failure = failure == "local" ? null : failure }, credentials, new Mode(), new(f.Root),
+            LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!, (_, _) =>
+            {
+                if (failure == "local" && ++local == 1) { throw new InvalidOperationException("fleet placement discovery busy"); }
+                return Task.FromResult(anotherCanTakeIt ? Candidate(Self) : Candidate(Self) with { Load = null });
+            }, (_, launch) =>
+            {
+                sent.Add(launch.Target);
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed), null, false, null, null, null));
+            }, log: line => { log.Add(line); if (brokenLog) { throw new IOException("log sink full"); } });
+
+        var receipt = await adapter.RunAsync(caller, input);
+
+        Assert.Equal(reason, receipt.Reason);
+        Assert.Equal(anotherCanTakeIt ? [failure == "local" ? Peer : Self] : [], sent);
+        Assert.Equal(anotherCanTakeIt ? LaunchOutcome.Unconfirmed : LaunchOutcome.Refused, receipt.Result.Outcome);
+        Assert.Contains(log, line => line.Contains("could not be observed"));
+    }
+
+    // #7834: every presence message is a new snapshot, so a phone coming or going mid-placement refused the launch.
+    [Theory]
+    [InlineData("phone-arrived", true)]
+    [InlineData("same-again", true)]
+    [InlineData("host-left", false)]
+    [InlineData("host-arrived", false)]
+    public async Task A_presence_message_during_placement_refuses_only_when_the_hosts_present_have_changed(string change, bool launches)
+    {
+        using var f = new Fixture();
+        var credentials = new AgentCredentials(f.Root, Self);
+        var now = DateTimeOffset.UtcNow;
+        var token = credentials.Mint(Guid.NewGuid().ToString("D"), "person-launch", 100, now, AgentProtocol.ScopeReadReplyLaunch, depth: 0);
+        var caller = credentials.Check(token, new([new PeerProcess(100, now, "agent.exe")], true)).Accepted!;
+        var link = new Link();
+        PresenceEntry host = new(Peer, "fixture", "host", now), phone = new(new('c', 32), "fixture", "client", now);
+        var input = new FleetLaunchInput(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto");
+        var sends = 0;
+        var adapter = new FleetAutoLaunch(link, credentials, new Mode(), new(f.Root),
+            LaunchRequestStore.Open(f.Root, TimeProvider.System).Store!, (_, _) =>
+            {
+                link.Replaced = new(change switch
+                {
+                    "phone-arrived" => [host, phone],
+                    "same-again" => [host],
+                    "host-left" => [phone],
+                    _ => [host, phone with { Kind = "host" }],
+                }, null);
+                return Task.FromResult(Candidate(Self));
+            }, (_, _) =>
+            {
+                sends++;
+                return Task.FromResult(new FleetLaunchReceipt(input.Request, input.Grant, 1, new(LaunchOutcome.Unconfirmed), null, false, null, null, null));
+            });
+
+        var receipt = await adapter.RunAsync(caller, input);
+
+        Assert.Equal(launches ? 1 : 0, sends);
+        Assert.Equal(launches ? null : "target-offline", receipt.Reason);
+        Assert.Equal(launches ? LaunchOutcome.Unconfirmed : LaunchOutcome.Refused, receipt.Result.Outcome);
     }
 
     [Theory]
@@ -373,6 +480,9 @@ public sealed class FleetAutoLaunchTests
         Assert.Equal("unavailable", receipt.Reason);
     }
 
+    // Bounds only a failure: fake time drives the deadline, while entry and completion need pool threads under CI load.
+    static readonly TimeSpan BlockedProbeBound = TimeSpan.FromSeconds(60);
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -405,9 +515,11 @@ public sealed class FleetAutoLaunchTests
             new(1, Guid.NewGuid(), Guid.NewGuid(), "worker", "repo", "claude", "auto")));
         try
         {
-            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // #5393: the 30 s deadline is armed before the worker enters, so only real-time bounds remain. Under thread-pool
+            // starvation a 5 s entry bound failed before Advance; the finally then released the gate and its dispatch masked that.
+            await entered.Task.WaitAsync(BlockedProbeBound);
             time.Advance(TimeSpan.FromSeconds(31));
-            var receipt = await pending.WaitAsync(TimeSpan.FromSeconds(2));
+            var receipt = await pending.WaitAsync(BlockedProbeBound);
             Assert.Equal(LaunchOutcome.Refused, receipt.Result.Outcome);
             Assert.Equal("unavailable", receipt.Reason);
             Assert.Equal(recheck ? Self : null, receipt.Target);
@@ -442,9 +554,10 @@ public sealed class FleetAutoLaunchTests
         var pending = Task.Run(() => adapter.ProbeAsync(channel, query));
         try
         {
-            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // #7501: as in #5393, a starved pool missed the 5 s entry bound and the finally's clean completion masked it.
+            await entered.Task.WaitAsync(BlockedProbeBound);
             time.Advance(TimeSpan.FromSeconds(31));
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(2)));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(BlockedProbeBound));
         }
         finally
         {
@@ -537,7 +650,8 @@ public sealed class FleetAutoLaunchTests
         public string Account => "fixture-account";
         public bool Connected { get; set; } = true;
         readonly PresenceSnapshot snapshot = new([new(Peer, "fixture", "host", DateTimeOffset.UtcNow)], null);
-        public PresenceSnapshot? AuthenticatedPresence => Connected ? snapshot : null;
+        public PresenceSnapshot? Replaced { get; set; }
+        public PresenceSnapshot? AuthenticatedPresence => Connected ? Replaced ?? snapshot : null;
         public IReadOnlyList<PresenceEntry> Presence => [new(Peer, "fixture", "host", DateTimeOffset.UtcNow)];
         public string? Failure { get; init; }
         public Func<int, FleetPlacementCandidate, FleetPlacementCandidate>? Placement { get; init; }

@@ -28,7 +28,8 @@ public sealed class AgentPipeLaunch
     readonly LocalApi.RefusalAudits refusals;
     readonly TimeProvider clock;
     readonly Dictionary<Guid, (string Principal, string Request, string Key, FleetLaunchContext? Fleet)> unconfirmed = [];
-    // The host log: a fleet launch refused 'policy' says which check it was here, as the reply carries only the fixed code.
+    // The host log: a refused fleet launch names its request and its cause here, and a 'policy' refusal says which check it was,
+    // since the receipt and audit carry only the fixed code.
     public Action<string>? Log { get; set; }
 
     public AgentPipeLaunch(string folder, AgentCredentials credentials, SessionService sessions,
@@ -101,7 +102,7 @@ public sealed class AgentPipeLaunch
     internal string AuditRemoteRefusal(string device, FleetLaunchInput input, string reason)
     {
         try { LocalApi.AuditRefusal(AgentProtocol.Principal(device, "unmatched"), [], LaunchProtocol.Launch, JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-        catch (InvalidOperationException) { return "audit-unavailable"; }
+        catch (InvalidOperationException) { Log?.Invoke($"fleet launch {input.Request.ToString("N")[..8]}: refused {reason}; its refusal audit row was not written"); }
         return reason;
     }
     async Task<FleetLaunchReceipt> GrantedAsync(LaunchCaller caller, JsonElement data,
@@ -123,12 +124,32 @@ public sealed class AgentPipeLaunch
         {
             if (context?.Starting == true) { return fleetGrants!.Finish(context, new(LaunchOutcome.Unconfirmed)); }
             var reason = e is FleetLaunchDenied ? e.Message : e is JsonException ? "bad-argument" : "policy";
-            if (e is not FleetLaunchDenied && reason == "policy") { Log?.Invoke($"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused policy ({e.Message})"); }
+            if (reason == "policy") { Write(Log, $"fleet launch refused: request={input?.Request.ToString("D") ?? "none"} principal={Clean(caller.Principal)} reason={reason} cause={Cause(e)}"); }
+            if (e is not FleetLaunchDenied && reason == "policy") { Write(Log, $"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused policy ({e.Message})"); }
             try { LocalApi.AuditRefusal(caller.Principal, caller.Chain, LaunchProtocol.Launch, data, audit, reason, refusals); }
-            catch (InvalidOperationException) { reason = "audit-unavailable"; }
+            // Owner (Dec 14): nothing launches either way, so an unwritten refusal row is logged and the refusal keeps its own reason.
+            catch (InvalidOperationException) { Log?.Invoke($"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused {reason}; its refusal audit row was not written"); }
             return context?.Admitted == true ? fleetGrants!.Finish(context, new(LaunchOutcome.Refused, reason))
                 : FleetGrantLaunch.Receipt(context, new(LaunchOutcome.Refused), input, reason);
         }
+    }
+    // Only fixed host-side text: a denial's own detail, or a refusal's message. A JSON error may quote the request, so only its type is named.
+    static string Cause(Exception e)
+    {
+        var text = e is FleetLaunchDenied denied ? denied.Detail ?? e.Message : e is InvalidOperationException ? e.Message : e.GetType().Name;
+        return Clean(text.StartsWith("refused: ", StringComparison.Ordinal) ? text[9..] : text);
+    }
+    // A diagnostic line is best-effort: a failed log write never changes the audit, the receipt or the launch.
+    internal static void Write(Action<string>? log, string line)
+    {
+        try { log?.Invoke(line); }
+        catch (Exception e) when (e is IOException or ObjectDisposedException or UnauthorizedAccessException or System.Text.EncoderFallbackException) { }
+    }
+    // A remote principal carries the sender's stated session text: one line, at most 200 characters, no surrogates (a lone one fails UTF-8).
+    internal static string Clean(string text)
+    {
+        text = new string([.. text.Select(c => char.IsControl(c) || char.IsSurrogate(c) || c is '\u2028' or '\u2029' ? ' ' : c)]);
+        return text.Length > 200 ? text[..200] : text;
     }
     async Task<FleetLaunchReceipt> WatchUngrantedAsync(LaunchCaller caller, FleetLaunchContext context, Task? closed)
     {
@@ -146,7 +167,7 @@ public sealed class AgentPipeLaunch
         await watching;
         fleetGrants!.CheckWatch(context, caller.Credential);
         var record = store.Get(key) ?? throw new FleetLaunchDenied("scope");
-        var receipt = fleetGrants!.Finish(context, Told(record));
+        var receipt = fleetGrants!.Finish(context, Told(record, LaunchId(caller.Principal, input.Request.ToString("D"))));
         // The launch's own recorded refusal is terminal: no reason code, so the CLI reports it refused instead of pending.
         return record.State == LaunchRequestState.Refused ? receipt with { Reason = null } : receipt;
     }
@@ -164,7 +185,7 @@ public sealed class AgentPipeLaunch
         if (request is null || !Guid.TryParseExact(request.Request, "D", out var asked))
         { throw Refusal("a launch needs its own request id, a UUID"); }
         // The seat role never travels in this request's JSON; a fleet launch restores it from its own trusted, parsed input.
-        request = request with { Request = asked.ToString("D"), SeatRole = fleet?.Request?.SeatRole, SeatClass = fleet?.Request?.SeatClass };
+        request = request with { Request = asked.ToString("D"), SeatRole = fleet?.Request?.SeatRole, SeatClass = fleet?.Request?.SeatClass, Replaces = fleet?.Request?.Replaces };
         var (settings, settingsProblem) = HostSettings.Load(folder);
         var (policy, policyProblem) = HostSettings.CurrentAgents(folder);
         if (settingsProblem is not null || policyProblem is not null) { throw Refusal("the launch settings cannot be read safely"); }
@@ -198,7 +219,7 @@ public sealed class AgentPipeLaunch
         try { held = store.Enqueue(key, binding, request); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         { throw Refusal("the launch request record could not be written; nothing was launched"); }
-        if (held.Status == EnqueueStatus.Existing) { return Told(held.Record!); }
+        if (held.Status == EnqueueStatus.Existing) { return Told(held.Record!, LaunchId(principal, request.Request)); }
         if (held.Status != EnqueueStatus.Added)
         {
             throw Refusal(held.Status switch
@@ -347,6 +368,17 @@ public sealed class AgentPipeLaunch
     // A launch service refusal's fixed code, kept on the request's record so a repeat of it is told the same code.
     static readonly string[] KeptCodes = [LaunchService.StartFailedCode, LaunchService.CredentialCode, LaunchService.KillSwitchCode,
         LaunchService.WorkspaceCode, LaunchService.BadArgumentCode];
+    // #7799: an unfinished record this host is still queueing, starting or following is said to be starting, so a caller follows it
+    // by its id instead of launching again under a new one. One left launching by a restart reads failed ("restarted") on load.
+    LaunchResult Told(LaunchRequestRecord r, Guid id)
+    {
+        bool live;
+        lock (unconfirmed) { live = unconfirmed.ContainsKey(id); }
+        return !r.Finished && live
+            ? new(LaunchOutcome.Unconfirmed, "starting: this request is still starting on this machine; it is not launched again, so follow it by this request id")
+            { Code = LaunchService.StartingCode }
+            : Told(r);
+    }
     static LaunchResult Told(LaunchRequestRecord r) => r.State switch
     {
         LaunchRequestState.Launched => new(LaunchOutcome.Started) { Session = r.Session },
