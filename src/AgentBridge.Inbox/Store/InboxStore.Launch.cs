@@ -164,24 +164,31 @@ public sealed partial class InboxStore
 
     // An app update suspends a registered keeper whose session is named (between turns: the caller asks the keeper first). The nonce turns
     // over, so the stopping keeper never registers again; the session stays inbox-owned, and what arrives for it waits for the resume.
-    public bool Suspend(Guid requestId, string keeper) => Progress(() =>
+    public bool Suspend(Guid requestId, string keeper) => Suspend(requestId, keeper, out _);
+
+    // Suspended: the fresh nonce it was suspended at, which an Unsuspend must still find (a resume meanwhile turns it over).
+    public bool Suspend(Guid requestId, string keeper, out Guid suspended)
     {
-        using var t = Begin();
-        if (Launch(requestId) is not { Registered: true, Session: { } session } row || row.Keeper != keeper) { return false; }
-        Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", requestId, $"{LaunchRow.SuspendedMark} {session}", Guid.NewGuid(),
-            $"{keeper} {session}");
-        Commit();
-        return true;
-    });
+        var fresh = suspended = Guid.NewGuid();
+        return Progress(() =>
+        {
+            using var t = Begin();
+            if (Launch(requestId) is not { Registered: true, Session: { } session } row || row.Keeper != keeper) { return false; }
+            Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", requestId, $"{LaunchRow.SuspendedMark} {session}", fresh,
+                $"{keeper} {session}");
+            Commit();
+            return true;
+        });
+    }
 
     // A stuck turn's suspension undone because its keeper could not be asked to end (Eng R5): registered again to the same keeper at the nonce
     // it was registered with, so it goes on as before. False when the row is no longer that session's suspension (a resume, a give-up).
-    public bool Unsuspend(Guid requestId, string keeper, Guid nonce) => Progress(() =>
+    public bool Unsuspend(Guid requestId, string keeper, Guid nonce, Guid suspended) => Progress(() =>
     {
         using var t = Begin();
         if (Launch(requestId) is not { Suspended: true, Session: { } session }) { return false; }
-        if (Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", requestId, $"{keeper} {session}", nonce,
-            $"{LaunchRow.SuspendedMark} {session}") != 1) { return false; }
+        if (Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3 AND nonce = $4", requestId, $"{keeper} {session}", nonce,
+            $"{LaunchRow.SuspendedMark} {session}", suspended) != 1) { return false; }
         Commit();
         return true;
     });

@@ -470,7 +470,7 @@ internal sealed class SessionTracker
         }
         _lastStatus = effective;
         _lastSince = since;
-        if (_state.EffectiveSince >= since) { _undated = false; }
+        if (_state.StatusDated && _state.EffectiveSince >= since) { _undated = false; }
 
         var ws = _workspace;
         var title = d.Agent switch
