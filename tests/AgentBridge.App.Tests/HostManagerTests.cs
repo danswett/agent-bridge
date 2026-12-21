@@ -289,6 +289,27 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(await manager.IsRunningAsync());
     }
 
+    // #8992: after an update VM1's host replayed a 22.7k-record journal and first answered 21-30 s
+    // after its start (12:49:43 -> 12:50:13); a 20 s wait logged "the host did not start" for it.
+    [Fact]
+    public async Task A_host_replaying_its_journal_for_30_s_after_an_update_is_started_not_failed()
+    {
+        var clock = new FakeTimeProvider(Make.T0);
+        var m = new HostManager(manager.Layout, tasks, processes, _ =>
+        {
+            clock.Advance(TimeSpan.FromSeconds(1));
+            if (clock.GetUtcNow() - Make.T0 < TimeSpan.FromSeconds(30)) { throw new IOException("not listening yet"); }
+            // Answering, as a host waiting on the TPM does (IsRunningAsync), without a real pipe.
+            throw new HostErrorException("TPM not ready (0x80090030)");
+        }, userId: @"PC\dana", userSid: "S-1-5-21-1-2-3-1001") { Time = clock, Poll = TimeSpan.FromMilliseconds(1) };
+        Hermetic(m);
+        m.SetStartAtSignIn(true);
+
+        await m.StartAsync();
+
+        Assert.Equal([m.TaskName], tasks.Ran);
+    }
+
     [Fact]
     [Trait("Category", "Network")]
     public async Task Without_a_task_starting_runs_the_launcher_with_the_profile()

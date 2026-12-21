@@ -229,7 +229,9 @@ public sealed partial class HostManager
         PackageKeepers = () => [.. NativeHostProcesses.Keepers(layout.AppFolder, NativeHostProcesses.Running()).Select(p => p.Pid)];
     }
 
-    public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(20);
+    // 60 s: after an update a host replays its delivery journal before it answers; VM1's took
+    // 21-30 s for 22.7k records (#8992), past the old 20 s, and the app logged a failed start.
+    public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(60);
     public TimeSpan StopTimeout { get; init; } = TimeSpan.FromSeconds(10);
     public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(250);
     public TimeSpan RecoveryReportTimeout { get; init; } = TimeSpan.FromMinutes(10);
