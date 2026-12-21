@@ -249,6 +249,29 @@ public sealed partial class DemoHost : IAsyncDisposable
         };
     }
 
+    // fleet.list {"canRun":true} for the Fleet page's Can run sections: this machine's and the Build server's agents; the spare reports
+    // none, so its section is hidden.
+    object CanRun(DateTimeOffset now) => new
+    {
+        machines = new object[]
+        {
+            new
+            {
+                machine = MachineId, observedAt = now,
+                agents = new object[]
+                {
+                    new { id = "copilot", models = new[] { "claude-sonnet-4.5", "gpt-5", "gpt-5-mini" }, efforts = new[] { "low", "medium", "high" }, contexts = new[] { "default", "long_context" } },
+                    new { id = "claude", models = new[] { "claude-sonnet-4.5", "claude-opus-4.1" }, efforts = Array.Empty<string>(), contexts = Array.Empty<string>() },
+                },
+            },
+            new
+            {
+                machine = RemoteId, observedAt = now,
+                agents = new object[] { new { id = "codex", models = new[] { "gpt-5" }, efforts = new[] { "medium", "high" }, contexts = Array.Empty<string>() } },
+            },
+        },
+    };
+
     Task<object?> HandleAsync(IProtocolChannel ch, string op, JsonElement data)
     {
         var now = DateTimeOffset.UtcNow;
@@ -270,6 +293,7 @@ public sealed partial class DemoHost : IAsyncDisposable
             case UsageProtocol.Get or UsageProtocol.Subscribe:
                 return Done(remote ? RemoteUsage(now) : Usage(now));
             case "fleet.list" when !remote:
+                if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("canRun", out _)) { return Done(CanRun(now)); }
                 lock (gate) { return Done(Roster(now)); }
             case Ops.SessionsSubscribe:
                 {

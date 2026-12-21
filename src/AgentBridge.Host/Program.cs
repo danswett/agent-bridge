@@ -566,7 +566,8 @@ async Task<int> ServeAsync(HostHandover handover)
     var hostMeter = new HostMeter();
     using var trustedPeers = new RemoteAuthorization(settings.TrustedPeers,
         new TrustedPeerStore(identity.Folder, identity.Key.Public, () => identity.Account?.AccountId,
-            log: settings.TrustedPeers ? Log : null));
+            log: settings.TrustedPeers ? Log : null),
+        restrictionsOff: () => HostSettings.RestrictionsOff(identity.Folder));
     if (trustedPeers.Enabled) { Log("trusted-peer enforcement is on; only explicit full-key pins grant remote authority"); }
 
     var deliveryGate = new DeliveryGate();
@@ -611,6 +612,11 @@ async Task<int> ServeAsync(HostHandover handover)
     // #8568: the host acks its settled mail and collects it past retention itself, and raises attention if the store stays at its cap.
     hostInbox.StartSweeping(TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(15));
     var inputOwnership = new InboxInputOwnership(hostInbox.Owns, Log);
+    // A headless session's keeper raising or clearing its Error attention (keeper.attention) shows it again.
+    var keeperAttentions = new KeeperAttentions { Changed = id => _ = source.KeeperAttentionChangedAsync(id).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted) };
+    // Shown only while the session is inbox-owned: not once released, nor under another account's store.
+    source.KeeperAttention = id => keeperAttentions.Get(id) is { } raised && Owned(id) ? raised : null;
+    bool Owned(string id) { try { return hostInbox.Owns(id); } catch (Exception) { return false; } }
     // Before the source starts, so a headless session listed at start already reads as its fleet name. Only a title: a store that
     // can't be read leaves it the agent's own, where typing fails closed (InboxInputOwnership).
     source.FleetTitle = fleetNames.HeadlessTitle(id => { try { return hostInbox.Owns(id); } catch (Exception) { return false; } });
@@ -660,7 +666,8 @@ async Task<int> ServeAsync(HostHandover handover)
                 return keeper.Process;
             }, Log);
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
-        terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; });
+        terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; })
+    { Profiles = Path.GetDirectoryName(identity.Folder) };
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.
@@ -776,6 +783,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var launcher = Launcher(source, g5, attachments, transfers, deliveryGate, restore, agentCredentials, diagnosticsJournal, machine.Name, agentAudit, id => hooksNotSetUp(id), Fenced, inputOwnership, headless);
     // A headless launch a restart left unfinished is bound once its session registers, or given up (its audit's replay never reaches it).
     launcher.RecoverHeadless();
+    _ = launcher.RetainResumableAsync(TimeSpan.FromMinutes(10), TimeSpan.FromHours(6), stop.Token);
     launcher.SessionStarted += restore.Launched;
     // A Codex's registration that names no process is told to be a launch's by what the launch knows (#3644).
     source.PendingCodexLaunches = launcher.PendingCodexLaunches;
@@ -1430,6 +1438,7 @@ async Task<int> ServeAsync(HostHandover handover)
                 details: headless.Details, registered: headless.Channels.Registered),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
+            keeperAttention: new KeeperAttentionOp(headless.Launch, keeperAttentions),
             keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel))), Log); }
     catch (EndpointInUseException e)
     {
@@ -1716,7 +1725,7 @@ async Task<int> ServeAsync(HostHandover handover)
 // of its own on this desktop, so the host must run here, as the user, unelevated.
 LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, AttachmentStore? attachments, SessionTransfers transfers, DeliveryGate deliveryGate, IRestorePending restore, ILaunchCredentials? credentials, IDiagnosticsJournal journal, string machineName, AgentAuditLog audit, Func<string, bool> hooksNotSetUp, Func<IConsoleInjector, IConsoleInjector> fenced, IInputOwnership owners, HeadlessLauncher headless)
 {
-    foreach (var problem in settings.LaunchProblems) { Log($"config.json: {problem}"); }
+    foreach (var problem in settings.LaunchProblems.Concat(settings.Launch.RetentionWarnings)) { Log($"config.json: {problem}"); }
     IAgentStarter starter = OperatingSystem.IsWindows()
         ? new WindowsAgentStarter(settings.Launch.HiddenConsole, settings.Launch.SessionCaps, Log)
         : new UnsupportedPlatformStarter();
@@ -1724,7 +1733,7 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
     IConsoleInjector injector = fenced(OperatingSystem.IsWindows() ? new WorkerInjector(log: Log) : new NoScreens());
     // Lives as long as the launcher; the 15 s is the HTTP client's last-resort timeout for the account check.
     var launchHttp = new UsageHttp(TimeSpan.FromSeconds(15));
-    var launcher = new LaunchService(deliveryGate, source, probe, injector, starter, agentLocator, new AgencyCatalog(new BatchFileRunner(new CommandRunner()), log: Log), new LaunchServiceOptions
+    var launcher = new LaunchService(deliveryGate, source, probe, injector, starter, agentLocator, new AgencyCatalog(new BatchFileRunner(new CommandRunner())), new LaunchServiceOptions
     {
         MachineName = machineName,
         CoordinatorRoles = () => HostSettings.CurrentAgents(serveFolder!).Policy.ResumeRoles,
