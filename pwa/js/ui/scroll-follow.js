@@ -41,11 +41,14 @@ export class ScrollFollow {
   #tail = null;
   #rendered = null;
   #unreadButton = null;
+  #unreadAnchor = null;
   #unreadMarker = null;
   #unreadTurns = [];
   #knownTurns = new Set();
   #unreadAnnounce = null;
   #announcedTurns = new Set();
+  #announceTimer = null;
+  #announceReady = false;
 
   constructor(element, { input = element, content = () => element.children, scroll = (fn) => fn(), visible = () => element.getClientRects().length > 0, canFollow = () => true, canDefer = () => true, onFollow = () => {} } = {}) {
     Object.assign(this, { element, content, scroll, visible, canFollow, canDefer, onFollow });
@@ -152,7 +155,8 @@ export class ScrollFollow {
       }
     }
     this.#knownTurns = new Set(snapshot.turns.map((t) => t.id));
-    if (!this.#pending.size || this.#rendered?.id !== id) {
+    // The held turn is kept as drawn only once activity has moved past it; until then it is still the live turn.
+    if (!this.#pending.size || this.#rendered?.id !== id || this.#latest?.activity.turn === id) {
       this.#rendered = { id, turn: snapshot.turns.find((t) => t.id === id) };
     }
     const head = !this.#pending.size ? snapshot.turns : snapshot.turns.flatMap((t) => t.id === id ? (this.#rendered.turn ? [this.#rendered.turn] : []) : [t]);
@@ -160,6 +164,7 @@ export class ScrollFollow {
     if (!this.#tail) {
       const view = new HistoryView();
       this.#unreadAnnounce = h('span', { class: 'sr-only conversation-unread-announce', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
+      this.#announceReady = false;
       this.#tail = { view, root: h('div', { class: 'stream' }, this.#unreadAnnounce, view.element) };
       this.#tail.root.style.marginBlockStart = 'var(--ab-space-6)';
       this.element.append(this.#tail.root);
@@ -186,7 +191,9 @@ export class ScrollFollow {
         // Keep the held live exchange: rejoining here would jump past the first unread answer.
         this.appScroll(() => this.scroll(() => target.scrollIntoView({ block: 'start', behavior: 'instant' })))();
       } });
-      this.element.before(this.#unreadButton);
+      // Right under the scroller: from 760 the reply area is in flow below it, and the button stays over the transcript.
+      this.#unreadAnchor = h('div', { class: 'conversation-unread-anchor' }, this.#unreadButton);
+      this.element.after(this.#unreadAnchor);
     }
     this.#unreadButton.textContent = `${this.#unreadTurns.length} new \u00b7 Jump to first unread`;
     this.#unreadButton.disabled = !this.#unreadMarker;
@@ -196,14 +203,30 @@ export class ScrollFollow {
       // Any owner reply in the batch is the one worth naming.
       const automatic = fresh.every((t) => ['scheduled', 'notification'].includes(t.kind) || ['schedule', 'notification'].includes(t.prompt?.from));
       const count = this.#unreadTurns.length;
-      this.#unreadAnnounce.textContent = `${automatic ? 'Scheduled run replied' : 'New reply'}. ${count} new ${count === 1 ? 'reply' : 'replies'}.`;
+      this.#say(`${automatic ? 'Scheduled run replied' : 'New reply'}. ${count} new ${count === 1 ? 'reply' : 'replies'}.`);
     }
   }
 
+  // A live region filled as it is inserted can be taken for its first content and not said (receipt.js): a new one
+  // takes its words a moment after it is in.
+  #say(text) {
+    const line = this.#unreadAnnounce;
+    if (this.#announceReady) { line.textContent = text; return; }
+    clearTimeout(this.#announceTimer);
+    this.#announceTimer = setTimeout(() => {
+      this.#announceTimer = null;
+      this.#announceReady = true;
+      line.textContent = text;
+    }, 100);
+  }
+
   #clearUnread() {
+    clearTimeout(this.#announceTimer);
+    this.#announceTimer = null;
     this.#unreadMarker?.removeAttribute('data-first-unread');
     this.#unreadMarker = null;
-    this.#unreadButton?.remove();
+    this.#unreadAnchor?.remove();
+    this.#unreadAnchor = null;
     this.#unreadButton = null;
     this.#unreadTurns = [];
     this.#announcedTurns.clear();

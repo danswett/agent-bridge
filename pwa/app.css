@@ -1370,8 +1370,10 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 .history-top [hidden] { display: none; }
 .history-load { min-height: 44px; padding: 0 var(--ab-space-4); font: inherit; color: inherit; background: none; border: 1px solid var(--ab-stroke2); border-radius: var(--ab-radius-card); cursor: pointer; }
 .history-load:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+/* Zero height, straight after the scroller: its button rides over the transcript's foot (#9101 review). */
+.conversation-unread-anchor { position: relative; flex: none; height: 0; }
 .conversation-unread {
-  position: absolute; z-index: 2; inset-inline-start: 50%; transform: translateX(-50%);
+  position: absolute; z-index: 2; inset-inline-start: 50%; transform: translateX(-50%); width: max-content;
   bottom: calc(var(--foot-h, 0px) + var(--ab-space-4)); max-width: calc(100% - var(--ab-space-4));
   background: var(--ab-card); box-shadow: 0 8px 24px var(--ab-shadow);
 }
@@ -1488,6 +1490,8 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 .question-waiting[hidden] { display: none; }
 @media (max-width: 759px) {
   .question-waiting { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(var(--foot-h) + var(--ab-space-2)); margin: 0; z-index: 3; }
+  /* Both over the reply area: the unread button stands above the bar (#9101 review). */
+  .conversation:has(> .question-waiting:not([hidden])) .conversation-unread { bottom: calc(var(--foot-h, 0px) + var(--ab-space-2) + 36px + var(--ab-space-2)); }
 }
 /* What the main agent is doing now: the tool's glyph, its name and arguments, in mono. */
 .tool-line { margin: var(--ab-space-2) 0 0; display: flex; gap: var(--ab-space-2); align-items: baseline; min-width: 0; font-size: var(--type-meta); line-height: var(--type-meta-line); }
