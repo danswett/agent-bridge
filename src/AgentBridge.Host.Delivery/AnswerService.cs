@@ -236,11 +236,26 @@ public sealed class AnswerService : ISessionAnswerer
     {
         ArgumentNullException.ThrowIfNull(settle);
         if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
+        var by = new AttemptLedger.Owner(sender, request.Id, request.Question);
+        Task<AnswerResult> AsAnother() => HeldAsync(request with { Request = Guid.NewGuid().ToString("D") }, sender, settle, watch);
+        // After a restart, as SameAnswerBefore does: the ledger's receipt or claim is its owner's alone, and an unowned one is nobody's.
+        if (!requests.Knows(key) && ledger.Known(key, out var kept) && kept != by) { return AsAnother(); }
         // The same memory and owner a typed answer's request has, so one the prompt no longer lists goes to AnswerAsync and is given this outcome.
-        return requests.Once(key, watch, () => new DeliveryTimeline(options.Time, "answer", key, log), _ => Task.FromResult(settle(key)),
+        return requests.Once(key, watch, () => new DeliveryTimeline(options.Time, "answer", key, log), _ => Task.FromResult(Held()),
             result => log($"held answer {key.ToString()[..8]} to {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Reason is null ? "" : $" ({result.Reason})")}"),
-            owner: new AttemptLedger.Owner(sender, request.Id, request.Question),
-            foreign: () => HeldAsync(request with { Request = Guid.NewGuid().ToString("D") }, sender, settle, watch));
+            owner: by, foreign: AsAnother);
+
+        // Claimed before the broker is given the verdict, as a typed answer is before its first key: one released is then never
+        // reported refused for want of a write (the claim keeps it unconfirmed), and one the broker did not take leaves the prompt open.
+        AnswerResult Held()
+        {
+            var at = source?.GetForDelivery(request.Id)?.Question is { } asked && asked.Id == request.Question ? asked.AskedAt : (DateTimeOffset?)null;
+            var attempt = AttemptLedger.Key("claude", request.Id, request.Question);
+            if (ledger.Claim(attempt, key, new AttemptLedger.Admission(by, AnswerDigest.Of(request), Asked: at)) is { } problem) { return Refused(problem); }
+            var result = settle(key);
+            if (result.Outcome != AnswerOutcome.Delivered) { ledger.Release(attempt); }
+            return result;
+        }
     }
 
     Task<AnswerResult> AnswerOnceAsync(AnswerRequest request, CancellationToken cancellationToken, DeliveryWatch? watch, IEscapedConfirmation? confirmed, string? sender, Func<Guid, Session, Question, Action<AnswerOutcome>?>? prepare)

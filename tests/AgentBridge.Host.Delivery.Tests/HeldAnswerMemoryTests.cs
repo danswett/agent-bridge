@@ -75,6 +75,78 @@ public sealed class HeldAnswerMemoryTests : IDisposable
         Assert.Equal(1, settled);
     }
 
+    // #9077 review: the decision is admitted to the ledger before the broker is given it, so a verdict released is never later reported refused.
+    [Fact]
+    public async Task A_held_answer_whose_outcome_cannot_be_written_after_its_verdict_went_is_unconfirmed_not_refused()
+    {
+        var ledger = Path.Combine(f.Root, "attempts.json");
+        var (answers, _, request, source) = await Start(ledger);
+        await using var _ = source as IAsyncDisposable;
+        var settled = 0;
+
+        var result = await answers.HeldAsync(request, "phone", _ =>
+        {
+            settled++;
+            // A scanner takes the ledger's temporary file once the verdict has gone to Claude.
+            Directory.CreateDirectory(ledger + ".tmp");
+            return new(AnswerOutcome.Delivered);
+        });
+        Directory.Delete(ledger + ".tmp");
+
+        Assert.Equal(1, settled);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Equal(DeliveryReasons.CouldNotDeliver, result.Reason);
+    }
+
+    [Fact]
+    public async Task A_held_answer_that_cannot_be_admitted_to_the_ledger_never_reaches_the_broker()
+    {
+        var ledger = Path.Combine(f.Root, "attempts.json");
+        var (answers, _, request, source) = await Start(ledger);
+        await using var _ = source as IAsyncDisposable;
+        var settled = 0;
+        Directory.CreateDirectory(ledger + ".tmp");
+
+        var result = await answers.HeldAsync(request, "phone", _ => { settled++; return new(AnswerOutcome.Delivered); });
+        Directory.Delete(ledger + ".tmp");
+
+        Assert.Equal(0, settled);
+        Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+    }
+
+    // #9077 review: after a restart, a saved request UUID is given its outcome only by the sender, session and question it was admitted for.
+    [Theory]
+    [InlineData("tablet", null, null)]
+    [InlineData(null, "7a2e5c10-3d4b-4f6a-9e8d-1c2b3a4d5e6f", null)]
+    [InlineData(null, null, "q2")]
+    public async Task After_a_restart_a_held_request_reused_by_another_sender_session_or_question_is_not_given_its_outcome(string? sender, string? session, string? question)
+    {
+        var ledger = Path.Combine(f.Root, "attempts.json");
+        var (answers, injector, request, source) = await Start(ledger);
+        await using var _ = source as IAsyncDisposable;
+        Assert.Equal(AnswerOutcome.Delivered, (await answers.HeldAsync(request, "phone", _ => new(AnswerOutcome.Delivered))).Outcome);
+
+        ISessionAnswerer restarted = new AnswerService(new DeliveryGate(), source, f.Processes, new NoBridge(), new NoGuard(), injector,
+            new AnswerOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, AttemptLedgerPath = ledger });
+        var reused = request with { Id = session ?? request.Id, Question = question ?? request.Question };
+        Guid? settledAs = null;
+        var result = await restarted.HeldAsync(reused, sender ?? "phone", key => { settledAs = key; return new(AnswerOutcome.Stale, "the session is no longer asking that question"); });
+
+        // Its own request under a new UUID: the same prompt is refused as answered once already, another one is settled afresh.
+        Assert.NotEqual(Guid.Parse(request.Request), settledAs);
+        if (sender is not null)
+        {
+            Assert.Null(settledAs);
+            Assert.Equal(AnswerOutcome.Refused, result.Outcome);
+            Assert.Equal(AttemptLedger.AlreadyTyped, result.Reason);
+        }
+        else
+        {
+            Assert.NotNull(settledAs);
+            Assert.Equal(AnswerOutcome.Stale, result.Outcome);
+        }
+    }
+
     [Theory]
     [InlineData("7")]
     [InlineData("0b7f3a529c1e4d2a8f615e4b3c2a1d90")]
