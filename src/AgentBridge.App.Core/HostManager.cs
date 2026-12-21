@@ -229,7 +229,9 @@ public sealed partial class HostManager
         PackageKeepers = () => [.. NativeHostProcesses.Keepers(layout.AppFolder, NativeHostProcesses.Running()).Select(p => p.Pid)];
     }
 
-    public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(20);
+    // A host replaying a large journal answers late: 30 s on VM1 (#8992), where 20 s called a slow start a failed one.
+    // As long as AutoUpdater.HostStartWait, which bounds the update tick's own start of the host.
+    public TimeSpan StartTimeout { get; init; } = TimeSpan.FromSeconds(60);
     public TimeSpan StopTimeout { get; init; } = TimeSpan.FromSeconds(10);
     public TimeSpan Poll { get; init; } = TimeSpan.FromMilliseconds(250);
     public TimeSpan RecoveryReportTimeout { get; init; } = TimeSpan.FromMinutes(10);
