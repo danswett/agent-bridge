@@ -357,6 +357,22 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         finally { _historyReads.Release(); }
     }
 
+    public bool ServesReplies => _assistantJournal is not null;
+
+    // The newest page is told how many replies with words the session holds and which record is the newest's,
+    // once the host has read the transcript whole; the turn here holding a part of it, if any (#9100).
+    public HistoryResult WithReplies(string id, HistoryResult page)
+    {
+        if (_assistantJournal?.Latest(id) is not { } mark || page.Turns is not { } turns) { return page; }
+        string? found = null;
+        if (mark.Line is { } line)
+        {
+            var parts = line + ".";
+            found = turns.LastOrDefault(t => t.Parts.Any(p => p.Kind == HistoryPartKind.Response && p.Id.StartsWith(parts, StringComparison.Ordinal)))?.Id;
+        }
+        return page with { ReplyCount = mark.Count, LastReply = mark.Line, LastReplyTurn = found };
+    }
+
     public SessionSubscription Subscribe() => Subscribe(null);
 
     // A run's revisions only go up and every live session is in memory, so resuming needs no
