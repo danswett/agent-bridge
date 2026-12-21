@@ -358,8 +358,10 @@ public sealed class SessionService
         HandleAsync(channel, op, data, shape, null);
 
     internal async Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data, Func<HelloResult, HelloResult>? shape,
-        AgentAuditLog? actionAudit, GateLaunchIngress? launchIngress = null, Func<ReplyIntent>? replyIntent = null, bool person = false)
+        AgentAuditLog? actionAudit, GateLaunchIngress? launchIngress = null, Func<ReplyIntent>? replyIntent = null, bool person = false, Func<bool>? personNow = null)
     {
+        // Asked when it is used, never kept: a pipe that takes a credential (agent.hello) is no longer the person's.
+        bool Person() => personNow?.Invoke() ?? person;
         switch (op)
         {
             case DisplayTitles.Op:
@@ -474,14 +476,14 @@ public sealed class SessionService
                 return await Load.HandleAsync(channel, op);
             // [Sensitive] fields (question.input) only to the person's own surfaces (SensitiveFields).
             case Ops.SessionsList:
-                return person ? source.List(String(data, "cursor")) : SensitiveFields.ForOthers(source.List(String(data, "cursor")));
+                return Person() ? source.List(String(data, "cursor")) : SensitiveFields.ForOthers(source.List(String(data, "cursor")));
             case Ops.SessionGet:
                 {
                     var id = String(data, "id") ?? throw new ArgumentException("session.get needs an id");
                     if (String(data, "agent") is { } agent) { return (object?)await source.GetAgentAsync(id, agent) ?? new { missing = true }; }
                     var session = source.Get(id);
                     if (session is null) { return new { missing = true }; }
-                    if (!person) { session = SensitiveFields.ForOthers(session); }
+                    if (!Person()) { session = SensitiveFields.ForOthers(session); }
                     if (String(data, "include") != "queue") { return session; }
                     string? Option(string name)
                     {
@@ -498,11 +500,11 @@ public sealed class SessionService
                         with { Queue = queue };
                 }
             case Ops.SessionsSubscribe:
-                return await SubscribeAsync(channel, data, person);
+                return await SubscribeAsync(channel, data, Person);
             case Ops.SessionsFocus:
                 return Focus(channel, data);
             case HistoryProtocol.Op when source.ServesHistory:
-                return await HistoryAsync(data, person);
+                return await HistoryAsync(data, Person());
             case ThumbnailProtocol.Op when source.ServesHistory && Thumbnails is not null:
                 return await ThumbnailAsync(data);
             default:
@@ -517,7 +519,9 @@ public sealed class SessionService
         if (data.ValueKind != JsonValueKind.Object) { throw new ArgumentException("session.history needs a session id"); }
         var request = data.Deserialize<HistoryRequest>(ProtocolJson.Options) ?? throw new ArgumentException("session.history needs a session id");
         if (HistoryProtocol.Check(request) is { } problem) { throw new ArgumentException(problem); }
-        var result = await source.HistoryAsync(request.Id, request.Before, request.Limit ?? HistoryLimits.DefaultTurns);
+        var page = await source.HistoryAsync(request.Id, request.Before, request.Limit ?? HistoryLimits.DefaultTurns);
+        // Only a reader that asked sees the new fields (#9100): a stricter one never meets them.
+        var result = request.Replies == true && request.Before is null && source.ServesReplies ? source.WithReplies(request.Id, page) : page;
         return person || result.Turns is not { Count: > 0 } turns ? result : result with { Turns = [.. turns.Select(SensitiveFields.ForOthers)] };
     }
 
@@ -532,7 +536,7 @@ public sealed class SessionService
     // A channel has one subscription. A second subscribe (a client recovering from a gap)
     // stops the first before answering, so nothing from the old one can follow the new
     // response, and the new snapshot covers whatever the old one never sent.
-    async Task<object> SubscribeAsync(IProtocolChannel channel, JsonElement data, bool person)
+    async Task<object> SubscribeAsync(IProtocolChannel channel, JsonElement data, Func<bool> person)
     {
         // Read strictly, as every request a client sends, but only an object is a request: clients
         // before patches send {} or nothing at all.
@@ -912,6 +916,7 @@ public sealed class SessionService
         if (DevicesOffered(channel)) { offered.Add(AgentSignIn.DevicesCapability); }
         // Who may read history is narrowed by the channel's caller (LocalApi, RemoteAuthorization).
         if (source.ServesHistory) { offered.Add(HistoryProtocol.Capability); }
+        if (source.ServesHistory && source.ServesReplies) { offered.Add(HistoryProtocol.RepliesCapability); }
         if (source.ServesHistory && Thumbnails is not null) { offered.Add(ThumbnailProtocol.Capability); }
         if (answers?.Available == true) { offered.Add(Capabilities.SessionsAnswer); }
         if (answers?.ApprovesPermissions == true) { offered.Add(Capabilities.SessionsApprove); offered.Add(QuestionInputs.Capability); }
@@ -1078,7 +1083,7 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
     static string? String(JsonElement data, string name) =>
         data.ValueKind == JsonValueKind.Object && data.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
 
-    internal sealed class Feed(SessionSubscription subscription, bool patch, Subscriber state, TimeProvider time, TimeSpan quiet, bool useHandles = false, bool person = false)
+    internal sealed class Feed(SessionSubscription subscription, bool patch, Subscriber state, TimeProvider time, TimeSpan quiet, bool useHandles = false, Func<bool>? person = null)
     {
         // Put in the subscription's own queue, so what was held goes in order with everything else:
         // Tick when the quiet interval is up, Refocused when the client shows another session.
@@ -1127,7 +1132,7 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
                 await foreach (var arrived in subscription.Events.ReadAllAsync(stop.Token))
                 {
                     // Stripped before it is held, compared or remembered: nothing this sends carries it.
-                    var ev = !person && arrived.Data is Session raw ? arrived with { Data = SensitiveFields.ForOthers(raw) } : arrived;
+                    var ev = Strip(arrived);
                     if (ReferenceEquals(ev.Data, Tick) || ReferenceEquals(ev.Data, Refocused))
                     {
                         await ReleaseAsync(channel, log, all: ReferenceEquals(ev.Data, Tick));
@@ -1199,6 +1204,10 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
 
         long? Cap(long? revision) => revision is { } r ? Math.Min(r, held.Values.Min(h => h.Floor)) : null;
 
+        // Asked again at every send: a caller that became credentialed after subscribing (#8481 review) is sent nothing
+        // sensitive from then on, held changes and patches included.
+        SessionEvent Strip(SessionEvent ev) => person?.Invoke() != true && ev.Data is Session raw ? ev with { Data = SensitiveFields.ForOthers(raw) } : ev;
+
         void Hold(string id, SessionEvent ev, long floor, DateTimeOffset now)
         {
             held[id] = (ev, held.TryGetValue(id, out var before) ? before.Floor : floor);
@@ -1237,6 +1246,7 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
 
         async Task SendAsync(IProtocolChannel channel, SessionEvent ev, Action<string> log)
         {
+            ev = Strip(ev);
             var (name, data, id, json) = Shape(ev);
             if (name is null) { return; }
             try
