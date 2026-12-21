@@ -32,8 +32,20 @@ export function orderTransport(records) {
   });
 }
 
-// floors: { get(), put(value) } keeping { next, seen } per account and epoch, so this device's
-// counter never goes back and an older object from any writer is refused (order-records.md §2).
+// Each floor read-modify-write runs alone: across tabs under a Web Lock per account, and
+// within one context in order per floors store.
+const chains = new WeakMap();
+function exclusive(floors, account, fn) {
+  const run = () => (globalThis.navigator?.locks ? navigator.locks.request(`order-roam-floors/${account}`, fn) : fn());
+  const done = (chains.get(floors) ?? Promise.resolve()).then(run, run);
+  chains.set(floors, done.catch(() => {}));
+  return done;
+}
+const highest = (a, b) => (b !== undefined && BigInt(b) > BigInt(a ?? '0') ? b : a);
+
+// floors: { get(), put(value) } keeping { next, seen } per account and epoch. next is this device's
+// spent counter reservation; seen holds only counters authenticated by open, so an object whose put
+// failed never fences the committed one, and an older object from any writer is refused (order-records.md §2).
 export async function orderSealer({ key, account, deviceId, floors, now = Date.now }) {
   const recordKey = await deriveRecordKey(key.epochKey, { account, generation: P1.generation, epoch: key.epoch, ...RECORD });
   const context = { account, ...RECORD };
@@ -45,25 +57,38 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
     return s?.epoch === key.epoch ? { epoch: key.epoch, next: s.next, seen: { ...s.seen } } : { epoch: key.epoch, next: '1', seen: {} };
   };
   const counters = (s) => new Map(Object.entries(s.seen).map(([w, c]) => [w, BigInt(c)]));
+  // Floors only rise, whatever another writer of the store put in between.
+  const raise = async (s) => {
+    const now = await state();
+    const seen = { ...now.seen };
+    for (const [w, c] of Object.entries(s.seen)) { seen[w] = highest(seen[w], c); }
+    await floors.put({ epoch: key.epoch, next: highest(now.next, s.next), seen });
+  };
   return Object.freeze({
     async seal(text) {
-      const s = await state();
-      // The clock keeps a device whose floors were cleared ahead of its own earlier objects.
-      let counter = BigInt(s.next);
-      for (const floor of [BigInt(s.seen[deviceId] ?? '0') + 1n, BigInt(Math.floor(now()))]) { if (floor > counter) { counter = floor; } }
-      const fields = await chainFields({ writer, counter }, { counters: counters(s), lastSealed });
-      // The counter is spent before the object exists, so no two objects share one.
-      await floors.put({ ...s, next: String(counter + 1n), seen: { ...s.seen, [deviceId]: String(counter) } });
+      const fields = await exclusive(floors, account, async () => {
+        const s = await state();
+        // The clock keeps a device whose floors were cleared ahead of its own earlier objects.
+        let counter = BigInt(s.next);
+        for (const floor of [BigInt(s.seen[deviceId] ?? '0') + 1n, BigInt(Math.floor(now()))]) { if (floor > counter) { counter = floor; } }
+        const f = await chainFields({ writer, counter }, { counters: counters(s), lastSealed });
+        // The counter is spent before the object exists, so no two objects share one.
+        await raise({ next: String(counter + 1n), seen: {} });
+        return f;
+      });
       const body = await seal(recordKey, { ...context, epochId, ...fields }, new TextEncoder().encode(text));
       lastSealed = body;
       return body;
     },
     async open(body) {
-      const s = await state();
-      const r = await open(recordKey, context, body, { counters: counters(s) });
-      if (hex(r.epochId) !== key.epoch) { throw new Error('epoch'); }
-      const w = hex(r.writer);
-      if (BigInt(s.seen[w] ?? '0') < r.counter) { await floors.put({ ...s, seen: { ...s.seen, [w]: String(r.counter) } }); }
+      const r = await exclusive(floors, account, async () => {
+        const s = await state();
+        const o = await open(recordKey, context, body, { counters: counters(s) });
+        if (hex(o.epochId) !== key.epoch) { throw new Error('epoch'); }
+        const w = hex(o.writer);
+        if (BigInt(s.seen[w] ?? '0') < o.counter) { await raise({ seen: { [w]: String(o.counter) } }); }
+        return o;
+      });
       lastSealed = body;
       return new TextDecoder('utf-8', { fatal: true }).decode(r.plaintextBytes);
     },
