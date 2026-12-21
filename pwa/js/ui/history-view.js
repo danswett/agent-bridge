@@ -146,14 +146,14 @@ export function shownParts(t) {
   return [...t.parts, { kind: 'response', text: t.live.response, truncated: t.live.responseTruncated === true }];
 }
 
-// The live turn's replies, each { text, at } (at null when not yet stored).
+// The live turn's replies, each { id, text, at } (id and at null when not known).
 export function currentReplies(snapshot, session) {
   const voice = liveVoice(session);
   if (!voice.response) { return []; }
   const turn = snapshot?.turns.find((t) => t.id === session.activity.responseTurn);
-  const only = [{ text: voice.response, at: null }];
+  const only = [{ id: null, text: voice.response, at: null }];
   if (!turn) { return only; }
-  const replies = (parts) => parts.filter((p) => p.kind === 'response' && p.text).map((p) => ({ text: p.text, at: p.at ?? null }));
+  const replies = (parts) => parts.filter((p) => p.kind === 'response' && p.text).map((p) => ({ id: p.id ?? null, text: p.text, at: p.at ?? null }));
   // Replies kept as parts by id read together. With no id (#3649) they read together only up to the last id-less live part the store held: a stored
   // part after it is deferred, and a lone id-less reply is just the live words.
   if (session.activity.responseId) { return replies(shownParts(turn)); }
@@ -166,19 +166,26 @@ export const currentReply = (snapshot, session) => currentReplies(snapshot, sess
 // The live replies, each earlier one ended by its time and a rule (#4581): a turn the agent went on
 // with after a notice, which is no prompt, would otherwise read as one reply. Drawn into parent in
 // place: a reply whose words are unchanged keeps its nodes, and a rule keeps its time button, so a
-// time the person focused while a later reply streams stays focused with its popover open.
+// time the person focused while a later reply streams stays focused with its popover open. Both
+// follow a reply by its id, not its place: the oldest kept reply can drop (#8836 review).
 const drawnReplies = new WeakMap();
+const replyId = (r, i) => (r.id == null ? `#${i}` : `id:${r.id}`);
 export function drawReplies(parent, replies) {
   const was = drawnReplies.get(parent) ?? [];
+  const texts = new Map(was.map((w) => [w.key, w]));
+  const rules = new Map(was.filter((w) => w.rule).map((w) => [w.after, w.rule]));
   const now = replies.map((r, i) => {
-    const held = was[i];
+    const key = replyId(r, i);
+    const held = texts.get(key);
     const nodes = held?.text === r.text ? held.nodes : [...renderMarkdown(r.text).childNodes];
     let rule = null;
+    let after = null;
     if (i) {
-      rule = held?.rule ?? h('div', { class: 'reply-break msg-time-row' });
+      after = replyId(replies[i - 1], i - 1);
+      rule = rules.get(after) ?? h('div', { class: 'reply-break msg-time-row' });
       setTime(rule, replies[i - 1].at);
     }
-    return { text: r.text, nodes, rule };
+    return { key, text: r.text, nodes, rule, after };
   });
   drawnReplies.set(parent, now);
   const nodes = now.flatMap((r) => (r.rule ? [r.rule, ...r.nodes] : r.nodes));

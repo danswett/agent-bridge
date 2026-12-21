@@ -124,9 +124,9 @@ test('the live card keeps each reply of its turn apart with the time it was sent
   const live = saySession('c', 'Still streaming');
   store.live('h', live);
   assert.deepEqual(currentReplies(store.get('h', ID), live), [
-    { text: 'The watcher is running again.', at: '2026-11-21T22:00:01Z' },
-    { text: 'Here is where things stand.', at: '2026-11-21T22:05:00Z' },
-    { text: 'Still streaming', at: null },
+    { id: 'a', text: 'The watcher is running again.', at: '2026-11-21T22:00:01Z' },
+    { id: 'b', text: 'Here is where things stand.', at: '2026-11-21T22:05:00Z' },
+    { id: 'c', text: 'Still streaming', at: null },
   ]);
   assert.equal(currentReply(store.get('h', ID), live), 'The watcher is running again.\n\nHere is where things stand.\n\nStill streaming');
 });

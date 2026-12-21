@@ -1794,6 +1794,9 @@ export class SessionCard {
     const s = this.#follow.shown ?? this.#s;
     const t = this.turns.latest;
     const focus = [e.userTime, e.promptAge, e.agentAge].map(holdTimeFocus);
+    // A focused time between two live replies: the stored reply sent then takes it if the live ones hide.
+    const active = e.response.ownerDocument.activeElement;
+    const replyAt = e.response.contains(active) ? active.closest('.reply-break .msg-time')?.dataset.at ?? null : null;
     const voice = liveVoice(s);
     const response = currentReplies(this.historyStore?.get(this.hostId, s.id), s);
     this.#drawResponse(response, false, replyTurn(s));
@@ -1806,8 +1809,14 @@ export class SessionCard {
     e.dropped.hidden = !voice.responseDropped;
     e.agentBlock.hidden = e.response.hidden && e.reasoning.hidden && !voice.responseDropped && !s.activity.currentTool && e.events.hidden;
     e.speaker.hidden = e.agentBlock.hidden;
-    if (t && focus.some(Boolean)) {
-      const stored = [...this.turns.element.children].find((n) => n.dataset.turn === t.id) ?? this.turns.element;
+    const stored = t ? [...this.turns.element.children].find((n) => n.dataset.turn === t.id) ?? this.turns.element : null;
+    if (stored && replyAt && e.response.hidden) {
+      const target = [...stored.querySelectorAll('.history-block .msg-time[data-at]')].find((b) => b.dataset.at === replyAt)
+        ?? [...stored.querySelectorAll('.history-block')].at(-1) ?? stored;
+      if (!target.matches('.msg-time')) { target.tabIndex = -1; }
+      target.focus({ preventScroll: true });
+    }
+    if (stored && focus.some(Boolean)) {
       const prompt = stored.querySelector('.history-prompt, .prompt-origin') ?? stored;
       focus[0]?.(prompt);
       focus[1]?.(prompt);
