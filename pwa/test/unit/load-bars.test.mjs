@@ -74,3 +74,16 @@ test('unknown states and invalid figures cannot look like measured load', () => 
   assert.equal(v.state, 'partial');
   noFigures(v);
 });
+
+// #8940: a record from the five-minute look, not a live feed, keeps its figures but says how old
+// they are, greyed, never Fresh.
+test('a looked-at record shows its figures by their age, never as live', () => {
+  const v = loadBars({ ...sample(), readAt: 1000 }, { now: 1000 + 238000 });
+  assert.equal(v.state, 'measured');
+  assert.equal(v.word, 'Last measured 4 min ago');
+  assert.equal(v.cpu.percent, 37.5);
+  assert.equal(v.memory.percent, 75);
+  assert.equal(loadBars({ ...sample(), readAt: 0 }, { now: 3000 }).word, 'Last measured 5 s ago');
+  noFigures(loadBars({ ...sample({ state: 'unavailable' }), readAt: 0 }, { now: 1000 }));
+  assert.equal(loadBars({ ...sample(), readAt: 0 }, { online: false, now: 1 }).state, 'offline');
+});

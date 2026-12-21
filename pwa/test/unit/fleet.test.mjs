@@ -652,3 +652,34 @@ test('who can sign Copilot in is read from each machine that offers it, and drop
   fleet.clear();
   assert.equal(fleet.signIns('b'), null);
 });
+// #8940: a machine not shown has no load channel, so its five-minute look reads load.get once; the
+// reading keeps the time it was read, to be drawn by its age, never as a live figure.
+test('a machine not shown has its load read once with the look, kept with when it was read, and dropped when it stops offering it', async () => {
+  let now = 1000;
+  const record = { state: 'fresh', ageMs: 2000, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 } };
+  const { connection, fleet } = fleetWith({
+    a: { machine: {}, capabilities: ['sessions.read', 'load'], answer: (op) => (op === 'load.get' ? record : null) },
+    b: { machine: {}, capabilities: ['sessions.read'] },
+  }, { now: () => now });
+  fleet.probe();
+  await fleet.idle();
+
+  assert.deepEqual(connection.hosts.a.requests.map((r) => r.op), ['load.get']);
+  assert.deepEqual(fleet.probedLoad('a'), { state: 'fresh', ageMs: 2000, staleAfterMs: 15000, cpu: { percent: 40 }, memory: { totalBytes: 1000, availableBytes: 250 }, readAt: 1000 });
+  assert.equal(fleet.probedLoad('b'), null);
+  assert.equal(connection.hosts.b.requests, undefined);
+
+  connection.hosts.a.capabilities = ['sessions.read'];
+  now += 60000;
+  fleet.probe();
+  await fleet.idle();
+  assert.equal(fleet.probedLoad('a'), null);
+
+  connection.hosts.a.capabilities = ['sessions.read', 'load'];
+  now += 60000;
+  fleet.probe();
+  await fleet.idle();
+  assert.notEqual(fleet.probedLoad('a'), null);
+  fleet.forget('a');
+  assert.equal(fleet.probedLoad('a'), null);
+});
