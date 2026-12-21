@@ -915,6 +915,25 @@ reported epoch and turn and wakes the keeper ([inbox-contract.md](inbox-contract
 form closing on the runtime is still appended, since the entry outlives the form, and the keeper's fence settles it `stale:question`. Windows
 only.
 
+**What a question asks: the keeper's sending side only.** The host's side (saying it takes this, accepting the member, showing the question)
+is not in this slice: the host above refuses a sixth member `bad-argument`, and never says it takes one. A keeper whose adapter can say what
+its questions ask (`IQuestionSource`, [inbox-contract.md](inbox-contract.md) §6) reads the `keeper.session` ack of each connection it names
+its session on. Only an ack carrying `"questionContent": true` (JSON true; absent, false or any other kind is a host that does not take it)
+makes the keeper add one optional member to the reports it sends on that connection, until it names its session again:
+
+```json
+"asked": { "nativeId": "<1 to 256 printable characters>", "kind": "form" | "approval", "message": "<at most 8 KiB of UTF-8>", "fields": [ { "name": "<non-empty>", "title": "<string>", "description": "<string>", "type": "choice" | "multi" | "text", "options": [ { "value": "<non-empty>", "description": "<string>" } ], "allowOther": false } ], "input": "<at most 16 KiB of UTF-8>" }
+```
+
+`title`, `description` and `input` are absent when there is none, never null. There are 1 to 8 fields with distinct names and 0 to 16 options
+a field; `input` is present exactly when `kind` is `approval`, which is the one field `decision` of type `choice` with the options `Allow` and
+`Deny` and `allowOther` false. The content is read from the adapter once, when the question opens, and that same content is sent again on
+every later connection whose ack says the host takes it. A question whose content is absent, cannot be shown whole
+(`AskedQuestion.Invalid()`), is over a cap, or is larger than one message once escaped is reported with the five members only, never cut to
+fit, with one log line naming the question and the reason and nothing of the content. On a connection whose ack did not say so the keeper
+sends exactly the five members. A refusal of a report with `asked`, `bad-argument` included, is logged and not retried: the keeper never
+sends the question again without its content, because a version difference is told by the ack, not guessed from a refusal.
+
 ### `inbox.register` (#6156)
 
 How the bridge MCP server proves its session's reader ([design §5](../design/doorbell-mailbox-delivery.md#5-fallback-and-migration), proven reader).
