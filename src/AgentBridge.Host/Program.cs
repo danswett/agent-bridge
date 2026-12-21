@@ -667,7 +667,7 @@ async Task<int> ServeAsync(HostHandover handover)
             }, Log);
         }, log: Log, alive: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open is { HasExited: false }; },
         terminate: keeper => { using var open = AgentBridge.Inbox.Launch.KeeperProcesses.Open(keeper); return open?.Terminate() == true; })
-    { Presence = keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Presence(keeper) };
+    { Presence = keeper => AgentBridge.Inbox.Launch.KeeperProcesses.Presence(keeper), Profiles = Path.GetDirectoryName(identity.Folder) };
     // A restart's launches still starting are given up after the grace; keepers that outlived the host reconnect meanwhile (dark when off).
     headless.Recover();
     // L5 activation cut 2: replies, lane mail and the first prompt to an inbox-owned session are inbox appends, and its keeper is woken.
@@ -783,6 +783,7 @@ async Task<int> ServeAsync(HostHandover handover)
     var launcher = Launcher(source, g5, attachments, transfers, deliveryGate, restore, agentCredentials, diagnosticsJournal, machine.Name, agentAudit, id => hooksNotSetUp(id), Fenced, inputOwnership, headless);
     // A headless launch a restart left unfinished is bound once its session registers, or given up (its audit's replay never reaches it).
     launcher.RecoverHeadless();
+    _ = launcher.RetainResumableAsync(TimeSpan.FromMinutes(10), TimeSpan.FromHours(6), stop.Token);
     launcher.SessionStarted += restore.Launched;
     // A Codex's registration that names no process is told to be a launch's by what the launch knows (#3644).
     source.PendingCodexLaunches = launcher.PendingCodexLaunches;
@@ -1724,7 +1725,7 @@ async Task<int> ServeAsync(HostHandover handover)
 // of its own on this desktop, so the host must run here, as the user, unelevated.
 LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, AttachmentStore? attachments, SessionTransfers transfers, DeliveryGate deliveryGate, IRestorePending restore, ILaunchCredentials? credentials, IDiagnosticsJournal journal, string machineName, AgentAuditLog audit, Func<string, bool> hooksNotSetUp, Func<IConsoleInjector, IConsoleInjector> fenced, IInputOwnership owners, HeadlessLauncher headless)
 {
-    foreach (var problem in settings.LaunchProblems) { Log($"config.json: {problem}"); }
+    foreach (var problem in settings.LaunchProblems.Concat(settings.Launch.RetentionWarnings)) { Log($"config.json: {problem}"); }
     IAgentStarter starter = OperatingSystem.IsWindows()
         ? new WindowsAgentStarter(settings.Launch.HiddenConsole, settings.Launch.SessionCaps, Log)
         : new UnsupportedPlatformStarter();

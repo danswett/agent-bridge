@@ -1,3 +1,5 @@
+using Microsoft.Data.Sqlite;
+
 namespace AgentBridge.Inbox.Store;
 
 // Starting while Keeper is null; registered once an authenticated keeper identity is committed for the row's current nonce. Session: the
@@ -237,6 +239,36 @@ public sealed partial class InboxStore
 
     public IReadOnlyList<(Guid Request, string Session)> SuspendedLaunches() => Rows($"SELECT request, keeper FROM launches WHERE keeper LIKE '{LaunchRow.SuspendedMark} %'",
         r => (r.GetGuid(0), r.GetString(1)[(LaunchRow.SuspendedMark.Length + 1)..]));
+
+    // #6230: the sessions a store's launches keep suspended or failed to resume, and (#8170 read) every session the inbox owns, held from
+    // its keeper's Register until the end releases it, read like HasSessionRow (read-only by path, any account's store, nothing given up).
+    // A store from before launches (user_version 1-2) keeps none, one before the ownership gate (3-4) only its launches' rows;
+    // an unknown schema or anything unreadable throws.
+    public static IReadOnlyList<string> SuspendedSessions(string file)
+    {
+        if (!File.Exists(file)) { throw new FileNotFoundException("no inbox store file", file); }
+        using var db = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = file, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        db.Open();
+        using var command = db.CreateCommand();
+        command.CommandText = "PRAGMA query_only=1";
+        command.ExecuteNonQuery();
+        command.CommandText = "PRAGMA user_version";
+        var version = (long)command.ExecuteScalar()!;
+        if (version is 1 or 2) { return []; }
+        if (version is not (>= 3 and <= 6)) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
+        command.CommandText = $"SELECT keeper FROM launches WHERE keeper LIKE '{LaunchRow.SuspendedMark} %' OR keeper LIKE '{LaunchRow.FailedMark} %'";
+        var found = new List<string>();
+        using var reader = command.ExecuteReader();
+        while (reader.Read()) { found.Add(reader.GetString(0)[2..]); }
+        reader.Close();
+        if (version >= 5)
+        {
+            command.CommandText = "SELECT session FROM sessions";
+            using var owned = command.ExecuteReader();
+            while (owned.Read()) { found.Add(owned.GetString(0)); }
+        }
+        return [.. found.Distinct(StringComparer.OrdinalIgnoreCase)];
+    }
 
     // Convert to headless: a typed session, once its console has exited between turns, becomes a launch born suspended at this nonce, its
     // input inbox-owned, in one transaction. The caller then resumes the row like an update's (Resume, then the new keeper's Register).
