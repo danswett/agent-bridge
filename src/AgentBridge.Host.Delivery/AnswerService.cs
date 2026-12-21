@@ -701,7 +701,7 @@ public sealed class AnswerService : ISessionAnswerer
     {
         if (question.Kind != QuestionKind.Approval || Decision(request.Fields) != true) { return null; }
         if (question.Escaped is not { } escaped) { return request.Confirm is null && confirmed is null ? null : Changed; }
-        if (question.Truncated == true) { return "part of this approval didn't fit in the message from the machine, so it can only be approved at the machine"; }
+        if (question.Truncated == true) { return InputCut; }
         if (escaped.Approve == EscapedApproval.TooMany)
         {
             return "this approval holds too many hidden characters to show on another device, so it can only be approved at the machine; deny it from here, or answer at the machine";
@@ -721,11 +721,16 @@ public sealed class AnswerService : ISessionAnswerer
 
     internal const string Changed = "the approval reads differently now from what was confirmed; read it again";
 
+    internal const string InputCut = "part of this approval didn't fit in the message from the machine, so it can only be approved at the machine";
+
     // P6a: why Approve on an approval that carries Input cannot go, or null. Deny, and an approval without Input (none was produced, or
     // a restart lost it), need nothing. Asked where EscapedRefusal is, so a question whose Input changed meanwhile stops it at the slot.
     internal static string? InputRefusal(Question question, AnswerRequest request)
     {
-        if (question.Kind != QuestionKind.Approval || Decision(request.Fields) != true || question.Input is not { } input) { return null; }
+        if (question.Kind != QuestionKind.Approval || Decision(request.Fields) != true) { return null; }
+        // A budget cut (SessionBudget.Older) clears Input and marks the question Truncated: that is not an approval without Input.
+        if (question.Truncated == true) { return InputCut; }
+        if (question.Input is not { } input) { return null; }
         if (request.InputShown is not { } shown) { return QuestionInputs.NotShown; }
         return string.Equals(shown, QuestionInputs.Shown(input), StringComparison.Ordinal) ? null : QuestionInputs.Changed;
     }
