@@ -22,6 +22,10 @@ public sealed class FleetDoorbellTests
         return Task.CompletedTask;
     }
 
+    // #8562 review renamed the receipt's code to readerUnproven; the roster publishes the mailbox's code, so it must be that same code.
+    [Fact]
+    public void The_roster_takes_the_code_a_send_receipt_gives() => Assert.True(RosterDoorbell.IsCode(AgentBridge.Host.Lite.LiteDoorbell.Unproven));
+
     [Fact]
     public async Task The_doorbell_reaches_only_a_relay_with_the_capability_and_agentKind_stays_behind_execution_identity()
     {
