@@ -1858,6 +1858,27 @@ public partial class MergeRuleTests
         Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(ConfigYaml.Replace(".github/workflows/auto-arm.yml", "../auto-arm.yml", StringComparison.Ordinal)));
     }
 
+    // Owner ruling Dec 18: Copilot's own review run (a dynamic run, which only GitHub starts) never holds the verdict,
+    // queued or not. A workflow the pull request could start, or a dynamic run with any other job, still counts.
+    [Theory]
+    [InlineData("dynamic", "copilot-pull-request-reviewer", "QUEUED", null, false)]
+    [InlineData("dynamic", "copilot-pull-request-reviewer", "COMPLETED", "FAILURE", false)]
+    [InlineData("pull_request", "copilot-pull-request-reviewer", "QUEUED", null, true)]
+    [InlineData("pull_request_target", "copilot-pull-request-reviewer", "COMPLETED", "FAILURE", true)]
+    [InlineData("dynamic", "other-agent", "QUEUED", null, true)]
+    public void Only_copilots_dynamic_review_run_is_left_out_of_the_checks(string trigger, string job, string status, string? conclusion, bool blocks)
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head, extraSuites:
+        [
+            Suite("github-actions", new { databaseId = 41L, @event = trigger, workflow = new { name = "Copilot" }, file = (object?)null },
+                status, conclusion, Job(410, job, status, conclusion)),
+        ]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.Equal(blocks, facts.Checks.Any(c => (c.Name == "Copilot" || c.Name == job) && c.State != "success"));
+    }
+
     // apple.yml (#260) sits outside quality-gate: a red native-clients must hold the merge on its own.
     [Fact]
     public void A_red_native_clients_job_fails_the_merge_rule_though_quality_gate_passed()
@@ -1906,6 +1927,7 @@ public partial class MergeRuleTests
     //   verdict and a finished one needn't re-judge anything, #2454),
     //   Release feed deploy (dispatch only, main only: it deploys the release feed Worker and judges no pull request).
     //   FULL app preparation (uncalled workflow_call only, main-guarded; never gates a merge).
+    //   Attest train provenance (dispatch only, by CI's attest job on a release tag: attests a train behind main's head, #9009).
     //   ab-ci smoke (dispatch only: proves an ab-ci runner's environment by hand, judges no pull request, #4104).
     //   Stale PWA alarm (schedule every 4 h and dispatch, on main: reads the served site and main's history, judges no pull request, #4369).
     //   Merge-rule freeze alarm (schedule every 15 min and dispatch, on main: reads merge-rule's own runs, judges no pull request).
@@ -1913,7 +1935,7 @@ public partial class MergeRuleTests
     //   request; docs/app-windows.md, "Spacing").
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
-        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Beta acceptance", "Flake hunt", "Lab nightly (held)", "Lab release verification (held)",
+        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "Flake hunt", "Lab nightly (held)", "Lab release verification (held)",
         "FULL app preparation", "Merge rule sweep", "Merge-rule freeze alarm", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
     ];
 

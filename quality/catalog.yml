@@ -292,7 +292,8 @@ suites:
 
   # Required and never skipped, retried or quarantined (owner Q1, Dec 6, #4791): untagged, so ring 0 and every product
   # shard run it; native product-test-retry never retries it; its guard test fails the build on any Skip, Category trait or
-  # CI exclusion. The host suite runs it with its project; these triggers name the delivery files it guards.
+  # CI exclusion. The host suite runs it with its project; these triggers name the delivery files it guards. The filter
+  # names every test class in TypedDelivery/, since most are partials not named for it (CatalogTests guards the list).
   - id: typed-delivery-contract
     validation_plan: native
     kind: component
@@ -302,7 +303,7 @@ suites:
     platforms: [win-x64, win-arm64, linux-x64]
     runner: local
     triggers: [src/AgentBridge.Host/DeliveryLaneScheduler*.cs, src/AgentBridge.Host/DeliveryDispatchPump.cs, src/AgentBridge.Host/Lite/Lane*.cs, src/AgentBridge.Host/Lite/LiteDeliver.cs, src/AgentBridge.Host.Delivery/**, tests/AgentBridge.Host.Tests/TypedDelivery/**]
-    command: dotnet test tests/AgentBridge.Host.Tests -c Release --filter "FullyQualifiedName~TypedDelivery"
+    command: dotnet test tests/AgentBridge.Host.Tests -c Release --filter "FullyQualifiedName~TypedDelivery|FullyQualifiedName~AgentBridge.Host.Tests.AgentLiteDeliveryTests.|FullyQualifiedName~AgentBridge.Host.Tests.AuditStorageBoundTests.|FullyQualifiedName~AgentReplyFlowTests.|FullyQualifiedName~DeliveryLaneSchedulerTests.|FullyQualifiedName~LiteDurableQueuedContractTests.|FullyQualifiedName~MailboxActivationTests.|FullyQualifiedName~MailboxDeliveryTests.|FullyQualifiedName~OrphanPayloadCollisionTests.|FullyQualifiedName~OwnerPriorityTests.|FullyQualifiedName~PersonReplyMailboxTests.|FullyQualifiedName~ReplyPatienceTests.|FullyQualifiedName~ResumedReplyTargetTests."
     where: ci.yml product
     status: exists
 
@@ -1576,7 +1577,7 @@ suites:
     # CycloneDX SBOMs on every build; provenance and SBOM attestations on main (#433). Still to do:
     # a check that an installed copy's binaries match them.
     command: see ci.yml app-pack (trivy fs --format cyclonedx), ci.yml attest and relay.yml scan, attest (actions/attest)
-    where: ci.yml app-pack, attest; relay.yml scan, attest; pr-result-attest.yml attest-result
+    where: ci.yml app-pack, attest; attest-train.yml attest; relay.yml scan, attest; pr-result-attest.yml attest-result
     status: partial
 
   # ---------------------------------------------------------------- accessibility
