@@ -162,6 +162,34 @@ public class TranscriptFileSizeTests
         Assert.Equal((SessionStatus.Idle, new FileInfo(path).Length), (tracker.Update(discovered).Status, tracker.TranscriptConsumed));
     }
 
+    // Q8's P1 at dfb20a52, again on #8458's threads: a metadata event (session.start, session.resume) changes no status, so the default Idle it
+    // dates is not the runtime's own idle. A cold start or a reset transcript that holds only metadata gives no consumed length.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Metadata_alone_never_dates_the_default_idle(bool reset)
+    {
+        using var f = new Fixture();
+        const string id = "67676767-6767-4676-8676-676767676767";
+        var path = f.CopilotSession(id, 100);
+        var discovered = new DiscoveredSession(id, AgentKind.Copilot, path, Path.GetDirectoryName(path), 100);
+        var tracker = new SessionTracker(discovered, f.Options(), f.Time);
+        if (reset)
+        {
+            Fixture.Append(path, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.TurnEnd(3));
+            tracker.Update(discovered);
+            Assert.NotNull(tracker.TranscriptConsumed);
+            File.WriteAllText(path, "");
+        }
+        Fixture.Append(path, Copilot.Event("session.start", new { selectedModel = "m" }, 10), Copilot.Event("session.resume", new { selectedModel = "m" }, 11));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(SessionStatus.Idle, tracker.Update(discovered).Status);
+        Assert.Null(tracker.TranscriptConsumed);
+        Fixture.Append(path, Copilot.TurnStart(12), Copilot.TurnEnd(13));
+        f.Time.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal((SessionStatus.Idle, new FileInfo(path).Length), (tracker.Update(discovered).Status, tracker.TranscriptConsumed));
+    }
+
     [Fact]
     public async Task Published_transcript_sizes_stay_bound_to_the_right_sessions_and_host()
     {
