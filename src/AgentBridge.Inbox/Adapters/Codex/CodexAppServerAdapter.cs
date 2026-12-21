@@ -295,7 +295,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             (current, writing, op.Now.Turn, op.Now.State) = (new(id, op, new(TaskCreationOptions.RunContinuationsAsynchronously)), null, id, seen ? RuntimeIngested : ProviderAdmitted);
             Emit("turn-start", op, ProviderAdmitted); if (seen) { Emit("ingested", op, RuntimeIngested); }
             CloseQuestions(id, others: true);
-            foreach (var s in secretOnly.Where(s => s.Turn == id)) { Skip(s.Id, s.Question, op); }
+            foreach (var s in secretOnly.Where(s => s.Turn == id && !earlyEnd.ContainsKey(id))) { Skip(s.Id, s.Question, op); }
             secretOnly.Clear();
             endedEarly = earlyEnd.GetValueOrDefault(id);
         }
@@ -316,7 +316,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             if (endedOrder.Count > capacity && endedOrder.Dequeue() is var old) { ended.Remove(old); cancels.Remove(old); }
             Emit("turn-end:" + status, t.Op, status == "completed" ? Processed : null);
             CloseQuestions(id);
-            foreach (var key in resolving.Where(r => r.Value.Turn == id).Select(r => r.Key).ToArray()) { resolving.Remove(key); }
+            foreach (var key in resolving.Where(r => r.Value.Turn == id && !r.Value.Seen).Select(r => r.Key).ToArray()) { resolving.Remove(key); }
         }
         t.End.TrySetResult(status);
         _ = PumpAsync();
@@ -383,6 +383,7 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
                     if (r.Written) { Resolved(answered.GetRawText(), r); } else { r.Seen = true; }
                     return;
                 }
+                if (Prop(p, "requestId") is { ValueKind: JsonValueKind.String or JsonValueKind.Number } gone) { secretOnly.RemoveAll(s => s.Id.GetRawText() == gone.GetRawText()); }
                 if (Prop(p, "requestId") is { ValueKind: JsonValueKind.String or JsonValueKind.Number } settled
                     && questions.Values.FirstOrDefault(q => q.NativeId.GetRawText() == settled.GetRawText()) is { } done)
                 {
