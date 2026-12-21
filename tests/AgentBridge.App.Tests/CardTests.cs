@@ -41,9 +41,9 @@ public sealed class CardTests : IAsyncLifetime
         Time = clock,
     };
 
-    CardContext Whole(HostConnection c) => new()
+    CardContext Whole(HostConnection c, IUiDispatcher? ui = null) => new()
     {
-        Deliveries = deliveries, Folds = new FoldStore(folds), Capabilities = () => c.Capabilities, MachineName = () => "Test PC", Host = c, Time = clock,
+        Deliveries = deliveries, Folds = new FoldStore(folds), Capabilities = () => c.Capabilities, MachineName = () => "Test PC", Host = c, Time = clock, Ui = ui,
     };
 
     QuestionViewModel Question(Question q, IReadOnlyList<string>? caps = null) => new(q, "s1", AgentKind.Copilot, caps ?? connection.Capabilities, deliveries, "Test PC");
@@ -2720,6 +2720,38 @@ public sealed class CardTests : IAsyncLifetime
             card.Update(session);
             await Wait.UntilAsync(() => card.Question?.Answerable == false && card.Question.ReadOnlyNote.Contains("only part"), "cut after reconnecting");
             Assert.Equal(3, Volatile.Read(ref asked));
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    public async Task A_whole_question_from_an_old_connection_arriving_late_does_not_overwrite_the_new_answer()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var asked = 0;
+        var answer = new QuestionResult { Question = Make.Choice() with { Message = "Which database? All of it." }, Digest = "abc" };
+        host.On(QuestionProtocol.Op, _ => { Interlocked.Increment(ref asked); return Volatile.Read(ref answer); });
+        var ui = new HoldingDispatcher();
+        ui.Hold();
+        var session = Make.Session(question: Make.Choice() with { Truncated = true });
+        var card = new SessionCardViewModel(session, Whole(c, ui));
+        try
+        {
+            var before = ui.QueuedCount;
+            await Wait.UntilAsync(() => Volatile.Read(ref asked) == 1 && ui.QueuedCount > before, "the first connection's whole question, posted");
+            var late = ui.TakeHeld();
+
+            // The host restarts and now gives only part; the first connection's whole lands after that.
+            Volatile.Write(ref answer, new QuestionResult { Outcome = QuestionProtocol.Cut });
+            await Reconnect(c, 2);
+            card.Update(session);
+            await Wait.UntilAsync(() => card.Question?.ReadOnlyNote.Contains("only part") == true, "cut on the new connection");
+            foreach (var a in late) { ui.Post(a); }
+
+            Assert.False(card.Question?.Answerable);
+            Assert.Contains("only part", card.Question?.ReadOnlyNote);
         }
         finally { card.Detach(); }
     }

@@ -578,7 +578,7 @@ public sealed partial class SessionCardViewModel : Observable
         if (ctx.Host is { State: LinkState.Connected } host && host.Can(QuestionProtocol.Capability) && wholeAskedOn != host.ConnectionNumber)
         {
             wholeAskedOn = host.ConnectionNumber;
-            _ = FetchWholeAsync(host, wholeListed);
+            _ = FetchWholeAsync(host, wholeListed, wholeAskedOn);
         }
         if (wholeQuestion is not null)
         {
@@ -587,14 +587,15 @@ public sealed partial class SessionCardViewModel : Observable
         return (listed, null, wholeWhy);
     }
 
-    async Task FetchWholeAsync(HostConnection host, Question listed)
+    async Task FetchWholeAsync(HostConnection host, Question listed, long askedOn)
     {
         QuestionResult? result;
         try { result = await host.CallAsync<QuestionResult?>(QuestionProtocol.Op, new QuestionRequest { Id = session.Id, Question = listed.Id }, TimeSpan.FromSeconds(15)); }
         catch (Exception e) when (e is not OutOfMemoryException) { return; }
         (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
         {
-            if (!ReferenceEquals(wholeListed, listed) || result is null) { return; }
+            // Only the latest ask: an answer from an earlier connection, landing late, says nothing now.
+            if (!ReferenceEquals(wholeListed, listed) || wholeAskedOn != askedOn || result is null) { return; }
             // Only the same question, whole, and no more than the app draws (ReceivedLimits, #493).
             if (result.Question is { } whole && result.Digest is { Length: > 0 } digest && whole.Id == listed.Id && whole.Truncated != true
                 && ReferenceEquals(ReceivedLimits.Fit(session with { Question = whole }).Question, whole))
