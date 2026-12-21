@@ -757,6 +757,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
             // Before the turn checks: a schedule is the session's whatever turn is running. Load's replay comes before sessionId is set, so
             // a replayed history never records a schedule again.
             notice = sessionId is null || Text(p, "sessionId") != sessionId ? null : ScheduleOf(sessionId, Text(p, "type"), data);
+            // #8303 HIAAC: a schedule made shows the prompt ran, so an error answering it never sends it again (that would make it twice).
+            if (notice is { Fired: false } && (current ?? writing) is { } at) { at.Acted = true; }
         }
         if (notice is not null) { Scheduled?.Invoke(notice); return; }
         lock (gate)

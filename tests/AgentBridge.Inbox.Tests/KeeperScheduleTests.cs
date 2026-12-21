@@ -116,4 +116,22 @@ public sealed class KeeperScheduleTests : IDisposable
         using var s = Open();
         Assert.Equal((1L, (DateTimeOffset?)now.AddMinutes(1)), s.Schedules("sess") is [var only] ? (only.RuntimeId, only.LastFiredAt) : default);
     }
+
+    // #8303 GUsFm/HH_9i: an orderly stop (Complete) writes every notice already posted before the recorder ends; a later one is dropped.
+    [Fact]
+    public async Task Completing_the_recorder_writes_every_notice_already_posted()
+    {
+        var recorder = new KeeperSchedules();
+        var gate = new TaskCompletionSource();
+        var run = recorder.RunAsync(() => { gate.Task.Wait(); return Open(); }, _ => { }, default);
+        for (var i = 1; i <= 20; i++) { recorder.Post(new("sess", epoch, i, false, "p", 60_000, true, now)); }
+        var done = recorder.CompleteAsync(TimeSpan.FromSeconds(10));
+        recorder.Post(new("sess", epoch, 99, false, "late", 60_000, true, now));
+        Assert.False(done.IsCompleted);
+        gate.SetResult();
+        await done.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(run.IsCompleted);
+        using var s = Open();
+        Assert.Equal(Enumerable.Range(1, 20).Select(i => (long)i), s.Schedules("sess").Select(x => x.RuntimeId).Order());
+    }
 }

@@ -1442,6 +1442,20 @@ public sealed class CopilotAcpAdapterTests
         await adapter.SendAsync(Env("second"), default);
         await Prompted("second");
     }
+    // #8303 HIAAC: a schedule the prompt made shows it ran, so an error answering it never sends it again (that would make the schedule twice).
+    [Fact]
+    public async Task A_prompt_that_made_a_schedule_is_never_sent_again_after_an_error()
+    {
+        Clocked();
+        await Ready();
+        await adapter.SendAsync(Env("/every 1h report"), default);
+        var prompt = await Prompted("/every 1h report");
+        Runtime("session.schedule_created", """{"id":1,"intervalMs":3600000,"prompt":"report","recurring":true}""");
+        Fail(prompt);
+        Assert.Equal<string>(["negotiated", "turn-start", "turn-end:error"], await Events(3));
+        await adapter.SendAsync(Env("second"), default);
+        await Prompted("second");
+    }
     // An error answering a prompt being cancelled (it may come instead of "cancelled") ends it: the cancel is not undone by sending it again.
     [Fact]
     public async Task A_cancelled_prompt_answered_with_an_error_is_not_sent_again()
