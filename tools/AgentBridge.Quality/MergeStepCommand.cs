@@ -205,17 +205,20 @@ static class MergeStepCommand
             }
             // Review, Dec 19: the reopen follows the close at once, and a run whose reopen fails closes nothing more. The comment,
             // with the head marker Recent reads, is posted after the reopen. Residual: a runner lost between the two calls.
+            // Review, Dec 21: a close gh reports failed may still have been applied (the answer lost, or gh killed by the
+            // run's cancellation), so the reopen is sent either way; it changes nothing on a pull request still open.
             var endpoint = $"repos/{repository}/pulls/{pr}";
-            if (Gh("api", "-X", "PATCH", endpoint, "-f", "state=closed").Exit != 0)
-            {
-                output.WriteLine($"::warning::#{pr} not refreshed at {head}: GitHub refused to close it");
-                return false;
-            }
+            var was = Gh("api", "-X", "PATCH", endpoint, "-f", "state=closed").Exit == 0 ? "was closed" : "may have been closed";
             if (Gh("api", "-X", "PATCH", endpoint, "-f", "state=open").Exit != 0)
             {
                 stuck = true;
-                output.WriteLine($"::error::#{pr} was closed to refresh its CI and could not be reopened: reopen it by hand");
-                Summary($"- #{pr} was closed to refresh its CI at {head} and could NOT be reopened: reopen it by hand\n");
+                output.WriteLine($"::error::#{pr} {was} to refresh its CI and could not be reopened: reopen it by hand");
+                Summary($"- #{pr} {was} to refresh its CI at {head} and could NOT be reopened: reopen it by hand\n");
+                return false;
+            }
+            if (was != "was closed")
+            {
+                output.WriteLine($"::warning::#{pr} not refreshed at {head}: GitHub did not confirm the close, so it was reopened in case");
                 return false;
             }
             if (Gh("api", $"repos/{repository}/issues/{pr}/comments", "-f", $"body=Closed and reopened by the merge step so CI runs again on today's main: {reason}. Nothing is needed from you. {Marker(head)}").Exit != 0)

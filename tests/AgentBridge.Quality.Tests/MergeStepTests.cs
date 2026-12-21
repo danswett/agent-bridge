@@ -303,7 +303,9 @@ public sealed class MergeStepTests : IDisposable
 
     // Not closed is a failed run; closed and not reopened is an error and a summary line naming it; an unposted comment is a warning.
     [Theory]
-    [InlineData("close", 1, "stack marks stack close", "::warning::#7 not refreshed at " + Head + ": GitHub refused to close it\n", "")]
+    [InlineData("close", 1, "stack marks stack close reopen", "::warning::#7 not refreshed at " + Head + ": GitHub did not confirm the close, so it was reopened in case\n", "")]
+    [InlineData("close reopen", 1, "stack marks stack close reopen", "::error::#7 may have been closed to refresh its CI and could not be reopened: reopen it by hand\n",
+        "- #7 may have been closed to refresh its CI at " + Head + " and could NOT be reopened: reopen it by hand\n")]
     [InlineData("reopen", 1, "stack marks stack close reopen", "::error::#7 was closed to refresh its CI and could not be reopened: reopen it by hand\n",
         "- #7 was closed to refresh its CI at " + Head + " and could NOT be reopened: reopen it by hand\n")]
     [InlineData("comment", 0, "stack marks stack close reopen comment", "::warning::#7 refreshed, but its comment could not be posted\n", "- #7 refreshed at " + Head + ": " + Reason + "\n")]
@@ -353,10 +355,12 @@ public sealed class MergeStepTests : IDisposable
         Assert.DoesNotContain(made, m => m.Contains("number=8", StringComparison.Ordinal));
     }
 
-    [Fact]
-    public void A_run_whose_reopen_fails_closes_nothing_more()
+    [Theory]
+    [InlineData("reopen")]
+    [InlineData("close reopen")]
+    public void A_run_whose_reopen_fails_closes_nothing_more(string failing)
     {
-        var run = Run(Stale, vars: Fresh(), list: "7\n8\n", failing: "reopen");
+        var run = Run(Stale, vars: Fresh(), list: "7\n8\n", failing: failing);
 
         Assert.Equal((1, 1), (run.Exit, made.Count(m => m.StartsWith("close ", StringComparison.Ordinal))));
         Assert.Contains($"#8 not refreshed at {Head}: this run closed a pull request it could not reopen\n", run.Log, StringComparison.Ordinal);

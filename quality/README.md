@@ -2047,7 +2047,8 @@ A green run says nothing about a main it never saw.
   judges it again: arm-check must still refuse it only as stale at the same head, and the guards and the stack-base read must
   still pass, so a push, CI run, hold or failed receipt since the snapshot is not closed; GitHub's close takes no expected head, so a push
   in the moment between that read and the close is the residual. It reopens it at once and then posts its comment; a run whose
-  reopen fails (an `::error::` and a summary line) closes nothing more. The step execs merge-step, so a cancelled run's signal
+  reopen fails (an `::error::` and a summary line) closes nothing more. A close that reports failure may still have been applied,
+  so the reopen is sent then too and the run fails. The step execs merge-step, so a cancelled run's signal
   reaches it: it then judges no further pull request and starts no close, and reopens one it has closed. A runner lost between
   the close and the reopen is the residual.
   Turn it on after `FRESHNESS_RULE=on` and `MERGE_STEP=on`; to stop, set it to `off`.
