@@ -43,6 +43,9 @@ public sealed partial class FleetFindTests
         Assert.Equal("notFound", Text(await Follow(Op(On(Row(X, "ended")), untrusted), X), "result"));
         var refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(On()), new { role = "chief", followSuccessor = true }));
         Assert.StartsWith("refused: fleet.find followSuccessor", refusal.Message);
+        // A custody holder is held, never routed elsewhere (#6865), so it is never followed to a successor either.
+        refusal = await Assert.ThrowsAsync<InvalidOperationException>(() => Find(Op(On()), new { roleClass = "builder", subject = Pr, followSuccessor = true }));
+        Assert.StartsWith("refused: fleet.find followSuccessor", refusal.Message);
     }
 
     // Pins today's documented limit (Eng R7b ruling on #8236): each row carries one replaces id and a removed session leaves the

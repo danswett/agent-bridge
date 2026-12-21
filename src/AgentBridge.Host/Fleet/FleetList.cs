@@ -618,7 +618,7 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         var follow = false;
         if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("followSuccessor", out var f))
         {
-            if (f.ValueKind is not (JsonValueKind.True or JsonValueKind.False) || f.GetBoolean() && (discovery is not null || role is not null))
+            if (f.ValueKind is not (JsonValueKind.True or JsonValueKind.False) || f.GetBoolean() && (discovery is not null || role is not null || custody is not null))
             { throw new InvalidOperationException("refused: fleet.find followSuccessor is a boolean and needs a sessionId"); }
             follow = f.GetBoolean();
         }
