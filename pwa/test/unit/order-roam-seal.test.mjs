@@ -4,6 +4,14 @@ import { orderSealer, orderTransport, startOrderRoam, stopOrderRoam } from '../.
 import { canonical, fromMergeForm } from '../../js/order-record.js';
 import { hex } from '../../js/roster/codec.js';
 
+// Node 22 (CI) has no Web Locks, and the sealer refuses to write floors without one. This queues each
+// name's tasks in turn, as a browser's exclusive lock does.
+if (!globalThis.navigator?.locks) {
+  const tails = new Map();
+  const request = (name, fn) => { const run = (tails.get(name) ?? Promise.resolve()).then(() => fn()); tails.set(name, run.catch(() => {})); return run; };
+  Object.defineProperty(globalThis.navigator, 'locks', { value: { request }, configurable: true });
+}
+
 const ACCOUNT = '12345';
 const GROUP = '0f8fad5b-d9cb-469f-a165-70867728950e';
 
