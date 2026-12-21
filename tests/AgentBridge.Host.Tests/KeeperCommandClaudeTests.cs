@@ -20,7 +20,6 @@ public sealed class KeeperCommandClaudeTests
 
         Assert.Equal((@"C:\tools\claude.exe", @"C:\work"), (info.FileName, info.WorkingDirectory));
         Assert.Equal(ClaudePermissions.Arguments(Session, "claude-opus-5.5"), info.ArgumentList);
-        // What KeeperMain then checks is exactly this line, which grants nothing.
         Assert.Same(info, ClaudePermissions.Apply(info, AcpPermissions.Ask));
     }
 
@@ -39,7 +38,6 @@ public sealed class KeeperCommandClaudeTests
         if (!OperatingSystem.IsWindows()) { return; }
         var claudeOnly = Json(new { result = "registered", account = "acct", store = @"C:\store", claude = @"C:\tools\claude.exe" });
 
-        // The host names a Copilot CLI to every keeper, as it always has.
         Assert.Equal((null, "bad-ack"), KeeperCommand.ReadAck(claudeOnly));
         var both = Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", claude = @"C:\tools\claude.exe" });
         Assert.Equal((new KeeperHostDetails("acct", @"C:\store", @"C:\tools\copilot.exe", @"C:\tools\claude.exe"), (string?)null), KeeperCommand.ReadAck(both));
@@ -67,7 +65,6 @@ public sealed class KeeperCommandClaudeTests
         Assert.Equal(ClaudePermissions.Arguments(Session, "claude-opus-5.5", config), info.ArgumentList);
         Assert.Equal(["--mcp-config", config], info.ArgumentList.TakeLast(2));
         Assert.Same(info, ClaudePermissions.Apply(info, AcpPermissions.Ask));
-
         Assert.Equal((null, "bad-ack"), KeeperCommand.ReadAck(Json(new { result = "registered", account = "acct", store = @"C:\store", copilot = @"C:\tools\copilot.exe", mcp = server })));
         foreach (var bad in new object?[] { null, "x", new { command = "agent-bridge-mcp", args = Array.Empty<string>(), env = new { } }, new { command = server.command, args = Array.Empty<string>(), env = new { }, url = "http://x" } })
         {

@@ -279,7 +279,6 @@ public sealed class KeeperClaudeTests
                 p.StandardInput.Close();
                 _ = p.StandardOutput.ReadToEndAsync();
                 _ = p.StandardError.ReadToEndAsync();
-                
                 if (!p.WaitForExit(TimeSpan.FromSeconds(90))) { p.Kill(true); p.WaitForExit(TimeSpan.FromSeconds(30)); }
                 return (File.Exists(Path.Combine(dir, "ours")), File.Exists(Path.Combine(dir, "stale")), File.Exists(Path.Combine(dir, "other")));
             }
