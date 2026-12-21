@@ -2174,7 +2174,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             {
                 provenance.Preparing(key, sessionId, fleet || worker ? "fleet" : null,
                     provenance.RoleFor(plan.CoordinatorRole, agentPrincipal) ?? (restoring && plan.Resume is not null ? provenance.RoleKept(sessionId) : null), supersedes: fleetResume, supersedesFleet: workerResume, depth: depth, sessionRole: sessionRole, displayRole: displayRole, scope: plan.AgentScope, agentOrigin: agentOrigin, replaces: replaces,
-                    lifecycle: lifecycle, endWhenIdle: endWhenIdle);
+                    lifecycle: lifecycle, endWhenIdle: endWhenIdle, agentCaller: agentPrincipal is not null);
             }
             // A session whose id the agent chooses (Codex) has none to bind a credential to yet.
             var credentialIssued = false;

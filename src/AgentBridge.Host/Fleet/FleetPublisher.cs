@@ -34,6 +34,11 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     internal bool LastSentHeld { get; private set; }
     internal TimeSpan UntilHeartbeat => lastSent is { } at ? TimeSpan.FromSeconds(20) - clock.GetElapsedTime(at) : TimeSpan.FromSeconds(20);
 
+    // Whether this connection may publish the launch metadata group (#4972 R4a). An older reader refuses a whole publication on a group
+    // it does not know, and no relay yet omits groups a reader did not advertise (#8996), so the group stays unpublished whatever today's
+    // relay offers; #8996 replaces this with the reader-negotiated gate.
+    public static bool LaunchGroupOffered(IReadOnlySet<string> relayCapabilities) => false;
+
     // The connection owner coalesces source events; force the first snapshot on each new connection.
     // Refusals, timeouts and cancellation propagate to the host's diagnostics owner.
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,

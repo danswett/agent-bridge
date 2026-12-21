@@ -51,6 +51,15 @@ public sealed class FleetLaunchMetadataTests
         Assert.False(rows[HaContract.NodeId(source.Sessions[1].Id)].TryGetProperty("metadata", out _));
     }
 
+    // #9130 review: an older reader refuses the whole publication on a group it does not know, and no relay yet omits one for it
+    // (#8996), so a host keeps the group unpublished whatever today's relay advertises.
+    [Fact]
+    public void A_relay_offering_the_envelope_and_group_is_not_enough_before_readers_negotiate_groups()
+    {
+        IReadOnlySet<string> offered = new HashSet<string> { AgentBridge.Protocol.RegistryStreamProtocol.MetadataCapability, AgentBridge.Protocol.RegistryStreamProtocol.LaunchCapability };
+        Assert.False(FleetPublisher.LaunchGroupOffered(offered));
+    }
+
     [Theory]
     [InlineData(false, true)]
     [InlineData(true, false)]
