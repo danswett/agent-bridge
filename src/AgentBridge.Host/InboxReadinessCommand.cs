@@ -7,7 +7,8 @@ using AgentBridge.Transport;
 namespace AgentBridge.Host;
 
 // Says whether this host could turn messageDelivery.mailbox on (#5943): its build, the setting, whether a mailbox
-// route is wired behind the reader ops, whether those ops answer, and proven-reader state.
+// route is wired behind the reader ops, whether those ops answer, its profile, and proven-reader state.
+// Only the default profile mailboxes (LiteReplyGate.MailboxMode): a named profile's reader answers, but its messages stay typed.
 // The probe is an inbox.read whose data is not an object: the host refuses it "request" before any read or commit
 // when a route is wired, and "unavailable" when none is, so the probe reads and commits nothing.
 // Every verdict has its own exit code; nothing the host says is echoed, only closed words.
@@ -43,16 +44,16 @@ public static partial class InboxReadinessCommand
         // On Linux and macOS a socket path too long for the OS throws ArgumentOutOfRangeException from UnixDomainSocketEndPoint.
         catch (Exception e) when (Failure(e) || !connected && e is ArgumentException)
         {
-            return Report(output, error, null, mailbox, Route.Unknown);
+            return Report(output, error, null, mailbox, Route.Unknown, profile);
         }
     }
 
     internal static async Task<int> ExecuteAsync(IReadOnlyList<string> args, TextWriter output, TextWriter error,
         Func<string, object?, Task<JsonElement>> request, string? mailbox)
     {
-        if (Parse(args) is null) { error.WriteLine("usage: " + Usage); return Exit.Usage; }
+        if (Parse(args) is not { } profile) { error.WriteLine("usage: " + Usage); return Exit.Usage; }
         try { await request(Ops.Hello, null); }
-        catch (Exception e) when (Failure(e)) { return Report(output, error, null, mailbox, Route.Unknown); }
+        catch (Exception e) when (Failure(e)) { return Report(output, error, null, mailbox, Route.Unknown, profile); }
         string? build = null;
         try { build = Version(await request(HostOps.Status, null)); }
         catch (Exception e) when (Failure(e)) { }
@@ -68,11 +69,12 @@ public static partial class InboxReadinessCommand
         }
         catch (HostErrorException e) when (e.Message.StartsWith("unknown op " + InboxReadOps.Read, StringComparison.Ordinal)) { route = Route.NotInBuild; }
         catch (Exception e) when (Failure(e)) { route = Route.Unknown; }
-        return Report(output, error, build, mailbox, route);
+        return Report(output, error, build, mailbox, route, profile);
     }
 
-    static int Report(TextWriter output, TextWriter error, string? build, string? mailbox, Route route)
+    static int Report(TextWriter output, TextWriter error, string? build, string? mailbox, Route route, string profile)
     {
+        var named = profile != "default";
         var (code, verdict, next) =
             mailbox is null ? (Exit.Unreadable, "unreadable", "next: fix config.json so the host can read messageDelivery.mailbox")
             : route == Route.Unknown ? (Exit.Unreadable, "unreadable", "next: start the host, or update it if it is not answering as expected, and check again")
@@ -81,11 +83,13 @@ public static partial class InboxReadinessCommand
                 ? "next: messageDelivery.mailbox is off; a route is wired, so turning it on would deliver to mailboxes"
                 : "next: turning messageDelivery.mailbox on would leave it inert; this build wires no mailbox route")
             : route == Route.NotWired ? (Exit.Inert, "inert", "next: messageDelivery.mailbox is on but inert; this build wires no mailbox route, so messages keep their old path")
+            : named ? (Exit.Inert, "inert", "next: messageDelivery.mailbox is on but inert; only the default profile is mailboxed, so this profile's messages stay typed")
             : (Exit.Ready, "ready", "next: nothing on this host blocks messageDelivery.mailbox");
         output.WriteLine($"build: {build ?? "unknown"}");
         output.WriteLine($"messageDelivery.mailbox: {mailbox ?? "unreadable"}");
         output.WriteLine("mailbox route: " + route switch { Route.Wired => "wired", Route.NotWired => "not wired", Route.NotInBuild => "not wired", _ => "unknown" });
         output.WriteLine("reader ops: " + route switch { Route.Wired => "answering", Route.NotWired => "not answering", Route.NotInBuild => "not in this build", _ => "unknown" });
+        output.WriteLine("profile routing: " + (named ? "named profile, never mailboxed" : "default profile"));
         output.WriteLine("proven readers: none reported (this build has no reader advert source)");
         output.WriteLine("readiness: " + verdict);
         output.WriteLine(next);
