@@ -43,7 +43,7 @@ async function device(records, order = textStore()) {
   const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
   const pub = new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey));
   const deviceId = hex(new Uint8Array(await crypto.subtle.digest('SHA-256', pub)).subarray(0, 16));
-  const d = { deviceId, kept: memory(), floors: memory(), order };
+  const d = { account: ACCOUNT, deviceId, kept: memory(), floors: memory(), order };
   d.start = () => startOrderRoam({ records, account: ACCOUNT, identity: { deviceId, key: { privateKey: kp.privateKey, public: pub } },
     kept: d.kept, floors: d.floors, order, clock: { now: () => 0 } });
   return d;
@@ -226,4 +226,50 @@ test('turning roaming off and on never counts below the device\'s earlier object
   const peer = await orderSealer({ key, account: ACCOUNT, deviceId: 'ef'.repeat(16), floors: memory() });
   await peer.open(old);
   await assert.doesNotReject(peer.open(after), 'a peer that kept the old floor accepts the new object');
+});
+
+const gate = () => { let open, reached; const held = new Promise((r) => { open = r; }), arrived = new Promise((r) => { reached = r; }); return { held, arrived, open, reached }; };
+
+test('a seal that a stop overtakes while it encrypts returns nothing (#8193 review)', async () => {
+  const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
+  const kept = memory(), floors = memory(), put = floors.put;
+  let stopping;
+  floors.put = async (x) => { await put(x); stopping ??= stopOrderRoam({ account: ACCOUNT, kept, floors }); };
+  const sealer = await orderSealer({ key, account: ACCOUNT, deviceId: 'cd'.repeat(16), floors, now: () => 5 });
+  await assert.rejects(sealer.seal(record()), { code: 'stopped' });
+  await stopping;
+});
+
+test('a stop through one floor handle fences and waits for a write through another (#8193 review)', async () => {
+  const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
+  const shared = memory(), g = gate();
+  const one = { get: () => shared.get(), put: (x) => shared.put(x), delete: () => shared.delete() };
+  const two = { get: async () => { g.reached(); await g.held; return shared.get(); }, put: (x) => shared.put(x), delete: () => shared.delete() };
+  const sealer = await orderSealer({ key, account: ACCOUNT, deviceId: 'cd'.repeat(16), floors: two, now: () => 5 });
+  const sealing = sealer.seal(record());
+  await g.arrived;
+  const stopping = stopOrderRoam({ account: ACCOUNT, kept: memory(), floors: one });
+  g.open();
+  await assert.rejects(sealing, { code: 'stopped' });
+  await stopping;
+  assert.deepEqual(Object.keys(await shared.get() ?? {}).filter((k) => k !== 'next'), [], 'no floors outlive the stop');
+  await assert.rejects(sealer.seal(record()), { code: 'stopped' });
+});
+
+test('a keyring pull that a stop overtook keeps no key once the stop resolves (#8193 review)', async () => {
+  const records = relayRecords(), a = await device(records), staged = gate(), published = gate();
+  const keep = a.kept.put, put = records.put;
+  a.kept.put = async (x) => { if (x.staged) { staged.reached(); await staged.held; } return keep(x); };
+  records.put = async (...args) => { if (args[0] === 'manifest') { published.reached(); await published.held; } return put(...args); };
+  const starting = a.start();
+  await staged.arrived;
+  const stopping = stopOrderRoam(a);
+  staged.open();
+  // The old start is still blocked: publishing its manifest, or refused before it.
+  await Promise.race([published.arrived, starting]);
+  await stopping;
+  assert.equal(await a.kept.get(), null, 'nothing kept once the stop resolves');
+  published.open();
+  assert.notEqual((await starting).state, 'ready');
+  assert.equal(await a.kept.get(), null);
 });
