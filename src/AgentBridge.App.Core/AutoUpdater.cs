@@ -916,6 +916,21 @@ public sealed class AutoUpdater
         lock (asks) { return kind == UpdateAskKind.Install ? installRequest : checkRequest; }
     }
 
+    // #8992: the minute tick, on the updater's own clock (a thread pool timer posted to the UI) rather than a XAML DispatcherTimer,
+    // which stopped for hours after a layout cycle the app survived, so an install's restart could end the updates until the next.
+    public static readonly TimeSpan TickEvery = TimeSpan.FromMinutes(1);
+    ITimer? clock;
+
+    public void StartClock()
+    {
+        lock (settleGate) { clock ??= time.CreateTimer(_ => ui.Post(() => _ = TickAsync()), null, TickEvery, TickEvery); }
+    }
+
+    public void StopClock()
+    {
+        lock (settleGate) { clock?.Dispose(); clock = null; }
+    }
+
     // The app calls this on start and every minute, and a press from another device at once.
     // Checks when one is due, and installs when it may. A press arriving while a tick runs gets
     // another straight after it.
@@ -2377,8 +2392,10 @@ public sealed class AutoUpdater
             }, preflight, waitForFiles: false, fileBudget: fileBudget, abandonUsageProbes: abandonProbes, keepsHostRunning: keep,
                 // A person's press lets headless turns finish rather than refusing at once (#8864); not once the host has
                 // committed an Update now's departure, which closed delivery, so no turn needing one could finish and the
-                // wait would only outlast the departure watchdog (#8945 a).
-                turnWait: (local || asked) && departed is null ? HostStopRequest.PersonTurnWait : null);
+                // wait would only outlast the departure watchdog (#8945 a). An unattended install holds each session as
+                // it goes idle too, for a shorter wait: with none, a busy fleet is never idle at one instant (#2866).
+                turnWait: departed is not null ? null
+                    : local || asked ? HostStopRequest.PersonTurnWait : HostStopRequest.AutoTurnWait);
             return null;
         }
         // Replaced while the host stopped: nothing failed, and the host is back (HostManager). What
