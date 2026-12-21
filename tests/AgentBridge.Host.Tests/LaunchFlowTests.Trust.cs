@@ -491,6 +491,81 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         Assert.Empty(screens.Typed);
     }
 
+    // #1008: what a phone sends with a Claude launch once its person has said yes to the Bypass Permissions warning it showed.
+    static SignedCommand Bypass(SecureChannel ch, P256KeyPair signer, string request, string? action = null, string? shown = null, string? launch = null)
+    {
+        var now = DateTimeOffset.UtcNow;
+        return SignedCommands.Sign(signer, ch.PeerStatic!, new CommandBody
+        {
+            V = 1,
+            Action = action ?? TrustProtocol.Bypass,
+            Request = launch ?? request,
+            Principal = new CommandPrincipal { Kind = "user", Device = Wire.DeviceId(signer.Public) },
+            Target = new CommandTarget { Machine = ch.PeerId, Session = request, Shown = shown ?? TrustProtocol.BypassShown },
+            To = ch.PeerId,
+            IssuedAt = now.ToUnixTimeSeconds(),
+            ExpiresAt = now.AddMinutes(5).ToUnixTimeSeconds(),
+        });
+    }
+
+    static JsonElement ClaudeLaunch(string request, SignedCommand? bypass)
+    {
+        var data = JsonSerializer.SerializeToNode(new { agent = "claude", workspace = "App", prompt = "go", permissions = LaunchProtocol.AllowAll }, ProtocolJson.Options)!.AsObject();
+        data["request"] = request;
+        if (bypass is not null) { data["bypass"] = JsonSerializer.SerializeToNode(bypass, ProtocolJson.Options); }
+        return JsonSerializer.SerializeToElement(data, ProtocolJson.Options);
+    }
+
+    [Fact]
+    public async Task Claude_starts_without_its_Bypass_Permissions_warning_only_on_the_persons_own_yes_from_an_approved_device_for_that_launch()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        var answers = ServeTrust(Trusting());
+        var ch = await OpenAsync();
+        var id = Guid.NewGuid().ToString();
+        async Task<string?> Refusal(SignedCommand bypass)
+        {
+            var r = await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(id, bypass));
+            return r.GetProperty("outcome").GetString() == "refused" ? r.GetProperty("reason").GetString() : null;
+        }
+
+        Assert.Equal("the command is for launch.trust:trust, not launch.bypass:accept", await Refusal(Bypass(ch, client.Key, id, action: TrustProtocol.Action(TrustProtocol.Trust))));
+        Assert.Equal("the command is for another launch", await Refusal(Bypass(ch, client.Key, id, launch: Guid.NewGuid().ToString())));
+        Assert.Equal("the command is not for the Bypass Permissions warning this machine shows", await Refusal(Bypass(ch, client.Key, id, shown: EscapedApproval.Shown("Allow all"))));
+        trustLauncher.TrustDevices = [];
+        Assert.Equal(LaunchService.NotApproved(Wire.DeviceId(client.Key.Public)), await Refusal(Bypass(ch, client.Key, id)));
+        trustLauncher.TrustDevices = [Wire.DeviceId(client.Key.Public)];
+        trustLauncher.RemoteFolderTrust = false;
+        Assert.StartsWith("Bypass Permissions is confirmed from a device only while launch.remoteFolderTrust is on", await Refusal(Bypass(ch, client.Key, id)));
+        trustLauncher.RemoteFolderTrust = true;
+        // Never through this machine's pipe, where agents and the MCP server are.
+        var piped = await new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers }
+            .HandleAsync(new PipeChannel(), LaunchProtocol.Launch, ClaudeLaunch(id, Bypass(ch, client.Key, id)));
+        Assert.Equal((LaunchOutcome.Refused, "Claude's Bypass Permissions warning is confirmed only from a person's device, through the relay"),
+            (Assert.IsType<LaunchResult>(piped).Outcome, ((LaunchResult)piped!).Reason));
+        Assert.Empty(starter.Specs);
+
+        await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(id, Bypass(ch, client.Key, id)));
+        var args = Assert.Single(starter.Specs).Arguments;
+        Assert.Equal(["--dangerously-skip-permissions", "--settings", Launchers.SkipBypassWarning], args.SkipWhile(a => a != "--dangerously-skip-permissions").Take(3));
+    }
+
+    [Fact]
+    public async Task A_Claude_launch_with_no_yes_from_a_device_keeps_its_Bypass_Permissions_warning()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        ServeTrust(Trusting());
+        var ch = await OpenAsync();
+        await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(Guid.NewGuid().ToString(), null));
+        var args = Assert.Single(starter.Specs).Arguments;
+        Assert.Contains("--dangerously-skip-permissions", args);
+        Assert.DoesNotContain("--settings", args);
+    }
+
     // #995, Creative 6680283740: a worker that did not start is not a window that changed. The
     // refusal says so in fixed words, never the exception's, and the question stays answerable.
     [Fact]

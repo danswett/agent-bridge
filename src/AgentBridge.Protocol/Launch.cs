@@ -214,6 +214,13 @@ public sealed record LaunchRequest
     // from the start and its first prompt sent through the inbox, never typed. Only an explicit new Copilot session; the host admits it only
     // while its person-set agents.headless.copilot is on.
     public bool? Headless { get; init; }
+    // #1008: with Allow all on Claude, the person's yes to its Bypass Permissions warning, signed by their device (TrustProtocol.Bypass).
+    // Only through the relay, from a device launch.remoteFolderTrustDevices lists: a bad one is refused there, and on any other path it confirms nothing.
+    [Strict(Strictness.Security)]
+    public SignedCommand? Bypass { get; init; }
+    // Set by the host only, once Bypass checks out: the device that gave it. In process only, so no client can claim it.
+    [JsonIgnore]
+    public string? BypassBy { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
     public DateTimeOffset? QueueDeadline { get; init; }
     [JsonConverter(typeof(LaunchDeadlineConverter))]
