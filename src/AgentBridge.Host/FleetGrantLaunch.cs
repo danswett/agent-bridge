@@ -113,7 +113,7 @@ public sealed class FleetGrantLaunch(string folder, P256KeyPair key, Func<string
     }
     internal Task<FleetLaunchContext> PrepareAsync(AgentCredential caller, FleetLaunchInput input) =>
         PrepareAsync(Subject(credentials, account() ?? "", device, caller, input.Grant == Guid.Empty
-            && (input.WatchUntil is not null || HostSettings.RestrictionsOff(folder))), caller.Session, input);
+            && (input.WatchUntil is not null || HostSettings.LaunchRestrictionsOff(folder))), caller.Session, input);
 
     // G9: a subject another host of this account attested after the receiver verified the signed envelope and own-peer
     // trust. It never reaches a local credential path; a local source host, another account or a malformed tuple refuses.

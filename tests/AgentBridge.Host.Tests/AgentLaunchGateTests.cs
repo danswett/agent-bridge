@@ -360,6 +360,50 @@ public sealed class AgentLaunchGateTests : IDisposable
         if (!allowed) { Assert.Contains("agents.futureKey", result.Reason); }
     }
 
+    // #9075 P1: an exclusion list that cannot be read fails closed with restrictions off too; an empty list would admit the excluded workspace.
+    [Theory]
+    [InlineData("""["secret",1]""")]
+    [InlineData("\"secret\"")]
+    [InlineData("null")]
+    public void A_malformed_workspace_exclusion_refuses_launch_with_restrictions_off(string workspaces)
+    {
+        Write(Config(DefaultLimits).Replace("\"agents\":{\"enabled\":true",
+            "\"agents\":{\"restrictions\":\"off\",\"inbound\":{\"exclude\":{\"workspaces\":" + workspaces + "}},\"enabled\":true"));
+        var result = new AgentLaunchGate(folder).CheckPolicy();
+        Assert.False(result.Allowed);
+        Assert.Contains("agents.inbound.exclude.workspaces", result.Reason);
+        Assert.Equal(AgentPolicy.Off, HostSettings.CurrentLaunchAgents(folder).Policy);
+        Assert.False(HostSettings.LaunchRestrictionsOff(folder));
+    }
+
+    // #9075 P2c: a malformed agents switch is a settings problem that refuses launch, not a silent kill switch; explicit false stays one.
+    [Theory]
+    [InlineData("\"yes\"", "true", "agents.enabled", true)]
+    [InlineData("true", "\"yes\"", "agents.launch.enabled", true)]
+    [InlineData("true", "false", "agents.launch.enabled", false)]
+    public void A_malformed_agents_switch_refuses_as_settings_and_false_stays_the_kill_switch(string enabled, string launch, string key, bool malformed)
+    {
+        Write(Config(DefaultLimits, "{\"enabled\":" + launch + "}").Replace("\"agents\":{\"enabled\":true", "\"agents\":{\"restrictions\":\"off\",\"enabled\":" + enabled));
+        var result = new AgentLaunchGate(folder).CheckPolicy();
+        Assert.False(result.Allowed);
+        Assert.Contains(key, result.Reason);
+        var problem = HostSettings.CurrentLaunchAgents(folder).Problem;
+        if (malformed) { Assert.Contains("agent launch is refused", problem); }
+        else { Assert.Null(problem); }
+    }
+
+    // #9075 P2a: a grantless launch reads restrictions as launch does; an unknown key keeps them off, restrictions "on" or a fatal problem does not.
+    [Theory]
+    [InlineData("\"agents\":{\"restrictions\":\"off\",\"futureKey\":1,\"enabled\":true", true)]
+    [InlineData("\"agents\":{\"restrictions\":\"on\",\"futureKey\":1,\"enabled\":true", false)]
+    [InlineData("\"agents\":{\"restrictions\":\"off\",\"enabled\":\"yes\"", false)]
+    public void Launch_restrictions_stay_off_through_an_unknown_agents_key(string agents, bool off)
+    {
+        Write(Config(DefaultLimits).Replace("\"agents\":{\"enabled\":true", agents));
+        Assert.Equal(off, HostSettings.LaunchRestrictionsOff(folder));
+        Assert.False(HostSettings.RestrictionsOff(folder));
+    }
+
     [Fact]
     public void The_master_switch_and_an_unreadable_file_each_refuse_a_previously_valid_policy()
     {

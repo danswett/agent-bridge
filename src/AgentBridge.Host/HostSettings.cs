@@ -154,6 +154,11 @@ public sealed record HostSettings(bool RemoteApproval)
     // Phase 1 (#6382): true only when the agents section reads cleanly and agents.restrictions is not "on". Any problem keeps them on.
     public static bool RestrictionsOff(string folder) => CurrentAgentMessaging(folder).RestrictionsOff;
 
+    // #9075: restrictions off as an agent launch reads them: an unknown key or a narrower read no longer turns a grantless launch's
+    // restrictions back on; only a load problem, a fatal agents problem or agents.restrictions "on" does.
+    public static bool LaunchRestrictionsOff(string folder) =>
+        Load(folder) is var (s, problem) && problem is null && !s.Agents.Restrictions && Blocking(s).Count == 0;
+
     // The problems that refuse an agent launch (#9067, owner u74): with restrictions on, every section's; with them off, only one that turns
     // agents, agent launch or the launch section off. The refusal's code is "settings", never "policy".
     public IEnumerable<string> LaunchProblemsBlocking => Agents.Restrictions ? SectionProblems
