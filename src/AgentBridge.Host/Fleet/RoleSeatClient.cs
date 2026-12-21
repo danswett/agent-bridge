@@ -108,8 +108,8 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
                 held[roleId] = new(roleId, sessionId, activationId, epoch, time.GetUtcNow(), RoleClass: roleClass);
                 return new(null, roleId, epoch);
             }
-            // A recovery takes back only its own pending binding (the relay refuses that once quiesced or ended); at the epoch read, so a
-            // kill or a vacate since then is stale.
+            // A recovery, or a take-back after a lost renewal (#9246), claims only its own pending binding (the relay refuses that once
+            // quiesced or ended), at the epoch read: a seat a person or a kill vacated, or another session took, is never claimed afresh.
             if (recover && !(state == "quiescing" && own)) { return new("gone", roleId, 0); }
             var claimed = await RequestAsync(id => new { t = "seat-claim", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct);
             if (Error(claimed) is not { } failed)
@@ -254,7 +254,8 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
             } is var next && (error is "stale" or "closed" or "killed" || next.Lapsed(now)) ? null : next) is null)
         {
             log?.Invoke($"role seat: binding lost ({error})");
-            // Not ended by the session: taken back once if it only lapsed (a quiesced or otherwise held seat refuses that, and the
+            // Not ended by the session: taken back once if it only lapsed, its own binding still held or pending (a vacated seat, or one
+            // another took, is left alone; a quiesced or otherwise held seat refuses the claim, and the
             // session runs unseated; its end still ends the pending binding from the relay's record). Never after its end was asked for.
             if (wasHeld && error != "killed" && b.RoleClass.Length > 0)
             {
@@ -263,7 +264,7 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
                 try
                 {
                     if (!held.ContainsKey(b.RoleId) && !ended.ContainsKey((b.RoleId, b.SessionId, null)) && !ended.ContainsKey((b.RoleId, b.SessionId, b.ActivationId)))
-                    { await ClaimLockedAsync(b.RoleId, b.RoleClass, b.SessionId, b.ActivationId, default); }
+                    { await ClaimLockedAsync(b.RoleId, b.RoleClass, b.SessionId, b.ActivationId, default, recover: true); }
                 }
                 catch (Exception e) when (e is KeyNotFoundException or InvalidOperationException or FormatException) { }
                 finally { gate.Release(); }
