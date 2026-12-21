@@ -23,8 +23,9 @@ path off it:
 
 - #6154 designs a Copilot queue key while working (mapped, still `Unknown` and unqualified);
   no equivalent is designed for Claude or Codex.
-- The mailbox (DMD section 5, Q5 "Copilot CLI first, Claude later") routes only Copilot sessions;
-  Claude and Codex sessions stay on the typed route whatever `messageDelivery.mailbox` says.
+- The mailbox (DMD section 5, Q5 "Copilot CLI first, Claude later") routed only Copilot sessions
+  until Chief S54 brought Claude Code on (see "Mailbox reader for Claude and Codex" below); Codex
+  sessions stay on the typed route whatever `messageDelivery.mailbox` says.
 
 ## Current state (fresh main f5b8ba907)
 
@@ -114,7 +115,10 @@ ASCII line typed under the usual fences, followed by `inbox read`. The gate is t
    no new setting. `messageDelivery.mailbox` keeps its values, and `fleet`/`all` start covering an
    agent only when the release containing that slice is installed. The DMD Q5 owner answer
    ("Claude later") is the gate. The Claude reader leaf is filed only once Copilot is proven in
-   the fleet (#5943 rollout check, #5865 activation).
+   the fleet (#5943 rollout check, #5865 activation). **Claude done (Chief S54):** a Claude Code
+   incarnation whose reader is proven (MCP `inbox-reader v1` or an `inbox read`) is mailboxed and
+   rung under the composer's agents rules, its keys behind its reply fence (launch, guard, the
+   running Claude process). An unproven one gets no probe and stays typed. Codex is still typed.
 4. **Launch prompt.** The fleet launch text that asks the agent to run `inbox read` once (#5942)
    gains the Claude and Codex launch paths.
 5. **Doorbell key.** On a working Claude the doorbell is typed and queued by Claude like any

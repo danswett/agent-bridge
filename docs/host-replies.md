@@ -26,6 +26,10 @@ direct path, without claiming queue acceptance; a saved UUID never falls through
 one already delivered whose payload was collected (its journal record answers `unconfirmed`;
 an unreadable journal fails closed).
 App/PWA queued wording and bounded redacted screen samples are the separate second slice.
+The PWA treats `queued` as accepted, not final (#7843): it keeps the request UUID across a reload
+for the reply memory's 8 minutes (then it stays as last said) and asks the host again with that UUID on reconnect and when the
+session's status or turn moves. Only `delivered`, `unconfirmed`, `refused` or `stale` moves it on;
+one refused or stale puts its words back into an empty reply box.
 Older clients conservatively render the new outcome as unconfirmed.
 
 If a transient redraw stops Enter after an owner-urgent paste, a complete, exact
@@ -108,7 +112,9 @@ An interrupted Ctrl+Q attempt now offers clear-only recovery at safe points. Nat
 count/hash proof that no submit key went is still required: uncertain submission
 or a person's edited draft gets no recovery key. A proven partial paste is cleared
 even after the session becomes idle, never submitted as a truncated message.
-Only a complete paste from the Enter path remains eligible for a recovery Enter.
+Only a complete paste from the Enter path remains eligible for a recovery Enter, and only once the same whole box shows on two looks
+`RecoverySettle` (1 s) apart; an absorbed recovery Enter (not recorded, ours still in the box) is cleared once at idle, never re-entered
+([interrupted-composer-recovery.md](design/interrupted-composer-recovery.md)).
 Removal uses the existing fenced Ctrl+End, Ctrl+U path, with the same exact-own-text,
 visible-row-cap, footer, authority, question and worker checks; a generating turn
 waits. Nothing is retyped, and the original send stays unconfirmed unless recorded.
@@ -214,7 +220,10 @@ command", or as the footer's "Shell" label or "esc exit shell mode" hint. The re
   drawn as plain text, so the agent can print rows that look like the box and its footer;
   printed above the real box, or above a dialog in its place, they are not anchored there.
   An empty box must also show "/ commands" in the footer, which the CLI draws only while
-  the box is empty. While a turn runs, the footer's place holds the turn's own row (spinner,
+  the box is empty. Under that idle footer the CLI may draw a hint inside the empty box. One
+  line of text under a footer with "/ commands" and no "@ files" or "# issues" is read as
+  that hint, not a draft; the reply is typed over it and its Enter goes only once the box
+  reads back exactly the reply, and a stop types no `/exit` into such a box. While a turn runs, the footer's place holds the turn's own row (spinner,
   "esc interrupt" or another Esc hint, "ctrl+q enqueue"; `LMe`'s activity layout) instead,
   never with "/ commands". CLI 1.0.106 uses "ctrl+c interrupt" or "ctrl+c stop agents"
   when the box is empty (captured live and checked against its rendering code); the Esc

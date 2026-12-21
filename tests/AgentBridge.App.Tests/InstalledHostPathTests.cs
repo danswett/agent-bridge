@@ -150,6 +150,52 @@ public sealed class InstalledHostPathTests
         Assert.Equal(0, storage.Notifications);
     }
 
+    // #6842: after slot migration the entry follows the root alias, in place, once; other entries untouched.
+    [Fact]
+    public void After_slot_migration_the_entry_moves_to_the_root_once_and_keeps_the_others()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "abpath-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            var current = Path.Combine(root, "current");
+            var storage = new FakePath { Value = $@"C:\Tools;{current};%SDK_HOME%\bin" };
+            InstalledHostPath.ForRoot(root, storage, installed: true, portable: false);
+            Assert.Equal(0, storage.Writes);
+
+            File.WriteAllText(Path.Combine(root, "agent-bridge-hostw.exe"), "");
+            File.WriteAllText(Path.Combine(root, "agent-bridge-host.exe"), "");
+            InstalledHostPath.ForRoot(root, storage, installed: true, portable: false);
+            InstalledHostPath.ForRoot(root, storage, installed: true, portable: false);
+            Assert.Equal($@"C:\Tools;{root};%SDK_HOME%\bin", storage.Value);
+            Assert.Equal(1, storage.Writes);
+
+            storage.Value += ";" + current;
+            InstalledHostPath.ForRoot(root, storage, installed: false, portable: false);
+            Assert.Equal(@"C:\Tools;%SDK_HOME%\bin", storage.Value);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    // The entry never moves to a root that lacks a command current served: agent-bridge-host keeps working.
+    [Fact]
+    public void A_root_without_agent_bridge_host_keeps_the_entry_on_current_and_says_so()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "abpath-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(root, "agent-bridge-hostw.exe"), "");
+            var before = $@"C:\Tools;{Path.Combine(root, "current")}";
+            var storage = new FakePath { Value = before };
+            var log = new List<string>();
+            InstalledHostPath.ForRoot(root, storage, installed: true, portable: false, log.Add);
+
+            Assert.Equal(before, storage.Value);
+            Assert.Equal(0, storage.Writes);
+            Assert.Contains("agent-bridge-host.exe", Assert.Single(log));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     sealed class FakePath : IUserPath
     {
         public string? Value;
