@@ -108,7 +108,6 @@ public sealed record CodexQuestionPlan(KeyPlan Keys, string Id, IReadOnlyList<st
 public static class CodexQuestionPlanner
 {
     public const int MoveMs = 240;
-    public const int EnterDelayMs = 120;
 
     // The keys for one of the question's own options. Down, and only Down, from the row marked on the screen as read to
     // the chosen one (the list wraps, so that is always some number of Downs under its length), held to that screen; then
@@ -122,7 +121,9 @@ public static class CodexQuestionPlanner
         var downs = (target - screen.Marked + screen.Count) % screen.Count;
         var sends = new List<KeySend>();
         if (downs > 0) { sends.Add(new(string.Concat(Enumerable.Repeat(KeyPlan.Down, downs)), false, 0, MoveMs, screen.Rows, screen.Below)); }
-        sends.Add(new("", true, EnterDelayMs, 0, screen.With(target), screen.Below));
+        // No delay on the Enter: the worker sleeps it after its checks, an unchecked gap. The walk's MoveMs settles the mark
+        // before those checks instead.
+        sends.Add(new("", true, 0, 0, screen.With(target), screen.Below));
         return (new(new KeyPlan(sends), ask.Id, [label]), null);
     }
 }
@@ -163,8 +164,9 @@ public static class CodexQuestionRollout
         void Line(ReadOnlySpan<byte> bytes, long start)
         {
             var named = bytes.IndexOf(id) >= 0;
-            // The turn over, by the person's Esc or by its own end: the prompt is gone with it.
-            var over = !named && (bytes.IndexOf("\"turn_aborted\""u8) >= 0 || bytes.IndexOf("\"task_complete\""u8) >= 0);
+            // The turn over, by the person's Esc or by its own end: the prompt is gone with it. Told by the parsed payload's
+            // type, whether or not the call id appears in the line too (a last message that quotes it, say).
+            var over = bytes.IndexOf("\"turn_aborted\""u8) >= 0 || bytes.IndexOf("\"task_complete\""u8) >= 0;
             if (!named && !over) { return; }
             JsonDocument doc;
             try { doc = JsonDocument.Parse(bytes.ToArray()); }
@@ -173,7 +175,7 @@ public static class CodexQuestionRollout
             {
                 if (doc.RootElement.ValueKind != JsonValueKind.Object || !doc.RootElement.TryGetProperty("payload", out var p) || p.ValueKind != JsonValueKind.Object) { return; }
                 var type = CodexQuestionForm.Str(p, "type");
-                if (over) { if (started && type is "turn_aborted" or "task_complete") { ended = true; } return; }
+                if (type is "turn_aborted" or "task_complete") { if (started) { ended = true; } return; }
                 if (CodexQuestionForm.Str(p, "call_id") != callId) { return; }
                 if (type == "function_call" && arguments is null && CodexQuestionForm.Str(p, "name") == Tool)
                 {
@@ -204,7 +206,10 @@ public static class CodexQuestionRollout
         foreach (var q in all.EnumerateObject())
         {
             if (q.Value.ValueKind != JsonValueKind.Object || !q.Value.TryGetProperty("answers", out var given) || given.ValueKind != JsonValueKind.Array) { continue; }
-            recorded[q.Name] = [.. given.EnumerateArray().Select(a => a.ValueKind == JsonValueKind.String ? a.GetString() ?? "" : a.GetRawText())];
+            // Codex records labels as strings; anything else is not what it records, and matches nothing (never coerced:
+            // true or 123 would otherwise pass for an option labelled "true" or "123").
+            if (given.EnumerateArray().Any(a => a.ValueKind != JsonValueKind.String)) { continue; }
+            recorded[q.Name] = [.. given.EnumerateArray().Select(a => a.GetString()!)];
         }
         return recorded;
     }
