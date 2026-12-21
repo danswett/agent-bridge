@@ -85,8 +85,8 @@ The roster's `Finished` evidence has no producer today (`SessionTracker` sets `F
 A session has **delivered** when `Status` goes from `Working` or `Waiting` to `Idle` with a non-empty MAIN agent response (never delegate text),
 without `Error` or `SignInNeeded` attention. As in `PushNotifier`, a delegate wait preserves the main-turn baseline: resolving it counts only
 if the main turn was running before the wait or its own answer changed. First seeing a delegate wait is not evidence that the main turn ran.
-Delivery belongs to that `StatusSince` idle episode. A new idle episode between samples needs a changed main answer; otherwise delivery is
-unknown. Working or failed-turn attention clears delivery; removing attention alone does not restore it.
+Delivery belongs to that `StatusSince` idle episode. A new idle episode between samples needs a changed main answer; until one arrives in
+that episode, delivery is pending. Working or failed-turn attention clears delivery; removing attention alone does not restore it.
 So R4 fires only for delivered sessions, and R2 only for sessions that never delivered (a launched builder that never started
 or stalled). After a host restart the flag is unknown until the next transition, and while it is unknown NEITHER R2 nor R4 fires (a restart
 must not alarm on 150 finished sessions). Test: a session with `Finished` Unknown and a delivered turn is R4, never R2. A later slice may add

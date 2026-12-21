@@ -34,7 +34,8 @@ public sealed record WatchSettings
 // end is explained (a stop or `fleet end` on record, or a clean exit); with no end source (null) R3 stays off.
 public sealed class SessionWatch(WatchSettings settings, Func<string, string?> ownerOf, Func<string, bool>? ended = null)
 {
-    enum Delivery { Unknown, No, Yes }
+    // Pending: a new idle episode first seen with the previous answer; unlike Unknown (a restart), a later answer resolves it.
+    enum Delivery { Unknown, No, Yes, Pending }
 
     sealed record Tracked(bool DelegateWait, Delivery Delivery, DateTimeOffset IdleSince, string MainResponse, bool MainRunning);
     readonly Dictionary<string, Tracked> seen = [];
@@ -128,7 +129,9 @@ public sealed class SessionWatch(WatchSettings settings, Func<string, string?> o
         else if (s.Status == SessionStatus.Idle && turnRan)
             delivery = string.IsNullOrWhiteSpace(response) ? Delivery.No : Delivery.Yes;
         else if (s.Status == SessionStatus.Idle && known && s.StatusSince != was.IdleSince)
-            delivery = changed && !string.IsNullOrWhiteSpace(response) ? Delivery.Yes : Delivery.Unknown;
+            delivery = changed && !string.IsNullOrWhiteSpace(response) ? Delivery.Yes : Delivery.Pending;
+        else if (s.Status == SessionStatus.Idle && was.Delivery == Delivery.Pending && changed && !string.IsNullOrWhiteSpace(response))
+            delivery = Delivery.Yes;
         var mainVisible = s.WaitingOn is null;
         seen[s.Id] = new(s.Status == SessionStatus.Waiting && !mainVisible, delivery,
             s.Status == SessionStatus.Idle ? s.StatusSince : was.IdleSince,
