@@ -62,6 +62,14 @@ struct SessionActions: View {
                 }
                 if let attempt {
                     receipt(attempt, slot: slot)
+                } else if let mark = host.unconfirmedReplies[sessionID] {
+                    Section("Last reply or answer") {
+                        Text("Unconfirmed").font(.headline)
+                        Text("Sent, but not confirmed. Check the conversation before sending it again.")
+                        if let reason = mark.reason {
+                            Text(reason)
+                        }
+                    }
                 }
                 if let stopAttempt {
                     receipt(stopAttempt, slot: stopSlot)

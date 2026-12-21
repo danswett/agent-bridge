@@ -402,7 +402,7 @@ ui.md §2.2 rule 7 becomes an overlay after rules 1–6 while rule 8 refines rul
 ## 6. Open issues by theme
 
 - **Parity gaps:**
-  - #42: Claude free text and an empty multi-select;
+  - #42: Claude free text beyond one question of one option (that case: #7947) and an empty multi-select;
   - #45: MCP server retargeted to the host;
   - #47: Dev Box keep-awake: shipped in #224 (0.1.977) and on since the recorded Dev Box migration (11-02);
   - #48: macOS and Linux tmux delivery;
