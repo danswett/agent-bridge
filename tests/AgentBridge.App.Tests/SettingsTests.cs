@@ -2997,6 +2997,13 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Empty(moved);
         Assert.Contains("its host was not restarted", stayed, StringComparison.Ordinal);
     }
+    // #8886: the app moved onto current\ comes back as it ran, so one started in the background is not brought forward.
+    [Fact]
+    public void Slots_off_restarts_the_app_with_its_profile_and_keeps_it_in_the_background()
+    {
+        Assert.Equal(["--profile", "work", "--background"], SettingsViewModel.SlotsOffRestartArguments("work", background: true));
+        Assert.Equal(["--profile", "default"], SettingsViewModel.SlotsOffRestartArguments("default", background: false));
+    }
     [Fact]
     public async Task A_switch_set_to_what_it_already_says_installs_or_sends_nothing()
     {

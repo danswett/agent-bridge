@@ -71,10 +71,12 @@ public sealed partial class ReplyService
             // #8527 review (r4987542642): a box showing every planned word still claims only what was provably written.
             // #8742 P1 (Q17): Codex too needs the exact written words; a respaced or longer box is a person's edit.
             if (!box.BeginsExactly(t.Agent, t.Owned, t.Typed)) { t.Lost = true; return ForeignDraft; }
+            // #8527 review (GsvUR): read before any reason not to press (a moved box or fence, the last round), so words
+            // that may have been sent are never parked as unverified and offered again.
+            if (!t.Unchanged()) { return TranscriptAdvanced; }
             // Codex draws no rules round its box, so one that moved may have taken in rows above it: it is left alone.
             if (t.Agent == AgentKind.Codex && t.Was.Count > 0 && box.Rows[0].Row != t.Was[0].Row) { return "composer-unverified"; }
             if (round == WithdrawRounds || t.Fence() is not null) { return "composer-unverified"; }
-            if (!t.Unchanged()) { return TranscriptAdvanced; }
             var pinned = box.ForHandoff(t.Agent, rows, t.RequireIdle);
             if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor))) { return "composer-unverified"; }
             string? Fenced() => t.Fence() ?? (t.Unchanged() ? null : "the transcript moved");
