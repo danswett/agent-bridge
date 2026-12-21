@@ -24,6 +24,10 @@ export class Relay {
   // Forget requests waiting for their forget-result, by id.
   #forgets = new Map();
   #nextForget = 0;
+  #nextRegistry = 0;
+  // Account record requests waiting for their result, by request number.
+  #records = new Map();
+  #nextRecord = 0;
   // Liveness probes waiting for any frame from the relay (probe()).
   #probes = new Set();
   // When the latest frame of any kind came from the relay (Date.now()), 0 before the first.
@@ -32,11 +36,14 @@ export class Relay {
   blobs = null;
   // Largest stored feedback envelope the relay accepts, or 0 when feedback is disabled.
   feedbackMaxBytes = 0;
+  capabilities = [];
   onData = null;      // (fromDeviceId, payload: Uint8Array) => Promise|void
   // (devices: {id, name, kind, since}[], known: {id, name, kind, lastSeen}[] | null) => void.
   // known: the account's machines that are offline, from the relay's roster
   // (docs/protocol/roster.md); null from a relay that keeps none.
   onPresence = null;
+  // (frame) => void, for each `registry` and `registry-changed` frame (docs/protocol/roster.md); see watchRegistry().
+  onRegistry = null;
   onClose = null;     // ({code, reason}) => void, once, after ready
   onReceive = null;   // () => void, as each frame arrives, before it is handled
   onLog = null;
@@ -48,7 +55,7 @@ export class Relay {
   get open() { return this.#ws?.readyState === OPEN; }
 
   // Whether a blob or forget request awaits the relay's answer.
-  get busy() { return this.#storageRequests.size > 0 || this.#forgets.size > 0; }
+  get busy() { return this.#storageRequests.size > 0 || this.#forgets.size > 0 || this.#records.size > 0; }
 
   // Resolves once the relay has accepted the proof; rejects if the socket closes first.
   connect(token) {
@@ -59,7 +66,7 @@ export class Relay {
       const ws = new WebSocket(`${this.base.replace(/^http/, 'ws')}/v1/ws?admit=1`);
       this.#ws = ws;
       ws.binaryType = 'arraybuffer';
-      ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', token, pub: hex(this.key.public), name: this.name, kind: this.kind }));
+      ws.onopen = () => ws.send(JSON.stringify({ t: 'hello', token, pub: hex(this.key.public), name: this.name, kind: this.kind, registry: { maxFrameBytes: 131072 } }));
       ws.onerror = () => {};
       ws.onclose = (e) => {
         const info = { code: e.code, reason: e.reason ?? '' };
@@ -67,6 +74,8 @@ export class Relay {
         this.#storageRequests.clear();
         for (const [, p] of this.#forgets) { p.reject(new Error('the relay connection ended')); }
         this.#forgets.clear();
+        for (const [, p] of this.#records) { p.reject(new Error('the relay connection ended')); }
+        this.#records.clear();
         for (const settle of [...this.#probes]) { settle(false); }
         if (!ready) { reject(Object.assign(new Error(`the relay closed the connection (${e.code}${e.reason ? ` ${e.reason}` : ''})`), info)); }
         else { this.onClose?.(info); }
@@ -101,16 +110,25 @@ export class Relay {
       } else if (m.t === 'ready') {
         if (m.device !== this.deviceId) { this.close(4000, 'wrong device'); throw new Error('the relay assigned a different device id'); }
         this.login = m.login;
+        this.capabilities = Array.isArray(m.capabilities) ? m.capabilities.filter((c) => typeof c === 'string') : [];
         this.blobs = m.blobs && Number.isFinite(m.blobs.max) && m.blobs.max > 0 ? { max: m.blobs.max } : null;
         this.feedbackMaxBytes = m.feedback && Number.isSafeInteger(m.feedback.max) && m.feedback.max > 0 ? m.feedback.max : 0;
         ready();
       } else if (m.t === 'presence') {
         this.onPresence?.(Array.isArray(m.devices) ? m.devices : [], Array.isArray(m.known) ? m.known : null);
+      } else if (m.t === 'registry' || m.t === 'registry-changed') {
+        this.onRegistry?.(m, utf8.encode(data).byteLength);
       } else if (m.t === 'forget-result') {
         const p = this.#forgets.get(m.id);
         if (p) {
           this.#forgets.delete(m.id);
           p.resolve(typeof m.error === 'string' ? m.error : null);
+        }
+      } else if (m.t === 'records.get-result' || m.t === 'records.put-result') {
+        const p = this.#records.get(m.request);
+        if (p?.result === m.t) {
+          this.#records.delete(m.request);
+          p.resolve(recordResult(m));
         }
       } else if (m.t === 'blob-result' || m.t === 'feedback-result') {
         const p = this.#storageRequests.get(m.id);
@@ -182,6 +200,27 @@ export class Relay {
     });
   }
 
+  // An account record (AccountRecords.cs): resolves to { error, version, body }, where error is
+  // null, or the relay's word for a normal outcome (not-found, conflict) or a refusal
+  // (needs-device-approval, unavailable, too-large, bad-request); body is the stored bytes.
+  recordGet(kind, id) { return this.#recordRequest({ t: 'records.get', kind, id }, 'records.get-result'); }
+
+  // Replaces the record if it is still at expectedVersion (0: absent). A conflict's version is the winner's.
+  recordPut(kind, id, expectedVersion, body) {
+    return this.#recordRequest({ t: 'records.put', kind, id, expectedVersion, body: base64(body) }, 'records.put-result');
+  }
+
+  #recordRequest(message, result, timeoutMs = 30000) {
+    if (!this.open) { return Promise.reject(new Error('not connected to the relay')); }
+    const request = ++this.#nextRecord;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { if (this.#records.delete(request)) { reject(new Error('the relay did not answer the record request')); } }, timeoutMs);
+      this.#records.set(request, { result, resolve: (r) => { clearTimeout(timer); resolve(r); }, reject: (e) => { clearTimeout(timer); reject(e); } });
+      // The relay reads a large records.put by its first bytes, so t stays first.
+      this.#ws.send(JSON.stringify({ ...message, request }));
+    });
+  }
+
   // Asks the relay to forget one of the account's machines that is offline. Resolves to null
   // once forgotten, or the relay's reason (not-allowed, online, not-found, rate-limited,
   // disabled). The relay takes it only from a person's device: this one is.
@@ -195,7 +234,32 @@ export class Relay {
     });
   }
 
+  // The subscription first, then the get: the get's reply proves the subscription is already in place, so
+  // nothing changes between them unseen. A relay from before the registry ignores both frames. subscribe false: the get alone, again.
+  watchRegistry(subscribe = true) {
+    if (!this.open) { return; }
+    if (subscribe) { this.#ws.send(JSON.stringify({ t: 'registry-subscribe' })); }
+    const id = ++this.#nextRegistry;
+    this.#ws.send(JSON.stringify({ t: 'registry-get', id }));
+    return id;
+  }
+
   close(code = 1000, reason = '') {
     try { this.#ws?.close(code, reason); } catch { /* already closing */ }
   }
+}
+
+function base64(bytes) {
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) { text += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); }
+  return btoa(text);
+}
+
+export function recordResult(m) {
+  const version = Number.isSafeInteger(m.version) && m.version >= 0 ? m.version : 0;
+  let body = null;
+  if (typeof m.body === 'string') {
+    try { body = Uint8Array.from(atob(m.body), (c) => c.charCodeAt(0)); } catch { return { error: 'bad-response', version: 0, body: null }; }
+  }
+  return { error: typeof m.error === 'string' ? m.error : null, version, body };
 }

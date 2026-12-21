@@ -121,6 +121,7 @@ namespace Microsoft.UI.Xaml.Input
 namespace Microsoft.UI.Xaml.Controls
 {
     public enum ItemsUpdatingScrollMode { KeepItemsInView, KeepLastItemInView }
+    public enum ScrollIntoViewAlignment { Default, Leading }
     public sealed class ItemsStackPanel
     {
         public ItemsUpdatingScrollMode ItemsUpdatingScrollMode { get; set; }
@@ -209,6 +210,7 @@ namespace AgentBridge.App
         public SessionView()
         {
             pinEnd = true;
+            pinLog = PinLines.Add;
             HistoryColumn = new() { Layout = () =>
             {
                 Scroller.ScrollableHeight = MeasuredExtent ?? 100 + historyShown.Count * 100;
@@ -217,6 +219,7 @@ namespace AgentBridge.App
             HookConversationInput(Scroller);
         }
         public Microsoft.UI.Xaml.Controls.ScrollViewer Scroller => ConversationScroll!;
+        public List<string> PinLines { get; } = [];
         public double? MeasuredExtent { get; set; }
         public Action? LayoutDuringMeasure { get; set; }
         public bool Pinned => pinEnd;
@@ -253,6 +256,15 @@ namespace AgentBridge.App
         public void LapseWheelForProbe() { foreach (var timer in DispatcherQueue.Timers.Where(t => t.Interval == WheelStart).ToList()) { timer.Elapse(); } }
         public void KeepPlaceForProbe() => KeepPlace(false, Scroller.VerticalOffset);
         public void ReplyForProbe() => KeepPlace(HistoryAtEnd(), Scroller.VerticalOffset);
+        // A new reply arrived whole: its first block drawn at `top` in the viewport, or not laid out at all (null).
+        public void ArrivalForProbe(double? top)
+        {
+            if (blocks.Count == 0) { blocks.Add(new object()); }
+            (ConversationList.Available, ConversationList.BlockTop) = (top is not null, top ?? 0);
+            KeepPlace(HistoryAtEnd(), Scroller.VerticalOffset, arrived: true);
+            DrainForProbe();
+        }
+        public int LedToStartForProbe => ConversationList.Led.Count;
         public void GestureForProbe(string gesture)
         {
             panning = gesture == "pan";
@@ -302,6 +314,8 @@ namespace AgentBridge.App
             public double BlockTop { get; set; } = 40;
             public object? ContainerFromIndex(int index) => Available ? new Microsoft.UI.Xaml.FrameworkElement { Top = BlockTop } : null;
             public void ScrollIntoView(object item) => Scrolled?.Invoke();
+            public List<object> Led { get; } = [];
+            public void ScrollIntoView(object item, Microsoft.UI.Xaml.Controls.ScrollIntoViewAlignment alignment) { Led.Add(item); Scrolled?.Invoke(); }
             public Action? Scrolled { get; set; }
         }
         sealed class ProbeRows

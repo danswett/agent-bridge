@@ -67,8 +67,19 @@ public sealed class AgentLiteSender(
     }
 
     internal RelayMessageSender? Relay { get; init; }
+    // A lost ack is looked up before it is reported (Eng, Dec 14): a few signed receipt probes, each bounded. Delivered or held durably by
+    // the receiver answers delivered or queued; anything else leaves the send uncertain. Never a resend, never a new request id.
+    public int LookupTries { get; init; } = 3;
+    public TimeSpan LookupGap { get; init; } = TimeSpan.FromSeconds(1);
+    public TimeSpan LookupWait { get; init; } = TimeSpan.FromSeconds(3);
     // Agent attachments (S1): this host's attachment store, which a send to a session here puts its files in. Null takes none.
     public Func<AttachmentStore?>? Files { get; init; }
+    // S2: the relay's blob store a send to another machine seals its files into, and the link that asks that host to fetch them.
+    public ILiteBlobs? Blobs { get; init; }
+    public IFleetLaunchLink? Requests { get; init; }
+    // How often a send asks the target host how far its files have got, and for how long (a whole 100 MiB fetch is seconds on a desktop's link).
+    internal TimeSpan StagePoll { get; init; } = TimeSpan.FromSeconds(1);
+    internal TimeSpan StageFor { get; init; } = TimeSpan.FromMinutes(20);
     // e-s: the target supervisor's availability answer (inbox-contract §7.2); null (production today) asks nothing.
     public ILiteAvailability? Availability { get; init; }
     // The contract's code for a send held while its target host updates; not acceptance (InboxHost.Updating).
@@ -104,12 +115,14 @@ public sealed class AgentLiteSender(
         var relayed = input.Machine != link.Self;
         bool Open() => relayed && mode is FleetMode fleet ? fleet.RelayOn : mode.On;
         if (!Open()) { return Out(LiteKind.Off, "off"); }
-        // Files go only from an agent to a session on this machine for now: another machine has no copy of them (slice S2).
-        if (input.Files.Count > 0 && (relayed || script)) { return Out(LiteKind.Refused, $"{LiteAttachments.Unsupported}: {LiteAttachments.Remote}"); }
-        if (input.Files.Count > 0 && Files?.Invoke() is null) { return Out(LiteKind.Refused, $"{LiteAttachments.Unsupported}: this host takes no attachments now; nothing was sent"); }
+        // Files go from an agent's session credential only: a script's principal is no session the inbox could name them by.
+        if (input.Files.Count > 0 && script) { return Out(LiteKind.Refused, $"{LiteAttachments.Unsupported}: a script's send takes no attachments; nothing was sent"); }
+        if (input.Files.Count > 0 && !relayed && Files?.Invoke() is null) { return Out(LiteKind.Refused, $"{LiteAttachments.Unsupported}: this host takes no attachments now; nothing was sent"); }
+        if (input.Files.Count > 0 && relayed && (Blobs is not { MaxBytes: > 0 } || Requests is null))
+        { return Out(LiteKind.Refused, $"{LiteAttachments.Unsupported}: this host cannot reach the relay's blob store now; nothing was sent"); }
         // X2b: a composed relay route takes another machine's plain agent message whether or not the target is present now.
         // O1: it carries the same signed lite envelope a direct send would, so the receiver checks it against this host's pinned key.
-        if (Relay is { } relay && !script && input is { Priority: "normal", Reason: null, Topic: null, SentAt: null, ReplyTo: null } && input.Machine != link.Self && !string.IsNullOrEmpty(account))
+        if (Relay is { } relay && !script && input.Files.Count == 0 && input is { Priority: "normal", Reason: null, Topic: null, SentAt: null, ReplyTo: null } && input.Machine != link.Self && !string.IsNullOrEmpty(account))
         {
             // Signed only when the outbox prepares a new capsule: a retry of one it holds re-puts that capsule without the key.
             var relayFrom = From(account, caller, script);
@@ -122,6 +135,8 @@ public sealed class AgentLiteSender(
         var ids = input.Machine == link.Self ? [link.Self]
             : link.Presence.Where(p => p.Kind == "host" && p.Id == input.Machine).Select(p => p.Id).Distinct().ToList();
         if (string.IsNullOrEmpty(account)) { return Out(LiteKind.Undeliverable, OfflineText); }
+        // S2: files go only to a host present now, which fetches them while this send waits; a held message could not carry them.
+        if (input.Files.Count > 0 && ids.Count == 0) { return Out(LiteKind.Refused, MachineRefusal(input.Machine, NoSuchMachine, "is not present now; a message with attachments is not held, and nothing was sent")); }
         // #6952: an agent's send to a host present lately but away now (restarting, updating) is held in custody, not refused; a retry of a
         // request custody already holds is answered from that custody (held or unconfirmed), however long ago the host was seen.
         Func<string, string, object, CancellationToken, Task<LiteAck>> send = link.SendAsync;
@@ -145,6 +160,11 @@ public sealed class AgentLiteSender(
 
         var from = From(account, caller, script);
         if (input.Files.Count == 0) { return await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter).ConfigureAwait(false); }
+        if (relayed)
+        {
+            var (staged, refused) = await StageAsync(caller, input, request, peerId, account, Open, ct).ConfigureAwait(false);
+            return staged is null ? refused! : await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter, staged).ConfigureAwait(false);
+        }
         // Put in the store under the principal the receiver names this sender by, so only this agent's message can claim them.
         var store = Files!.Invoke() ?? throw new InvalidOperationException();
         var peer = LiteAttachments.Peer(link.Self, caller.Session);
@@ -163,6 +183,101 @@ public sealed class AgentLiteSender(
         // Kept only where the receiver may have taken them: one it claimed is its own, and Discard leaves it.
         if (sent.Kind is not (LiteKind.Delivered or LiteKind.Queued or LiteKind.Unconfirmed)) { LiteAttachments.Discard(store, peer, files); }
         return sent;
+    }
+
+    // S2: seals each file into the relay's blob store for the target host, then asks that host (LiteAttachments.Op, on its own channel) to
+    // fetch them under this sender's principal, until every one has arrived. Null files and a refusal when any cannot: nothing was signed.
+    async Task<(IReadOnlyList<LiteFile>? Files, LiteOutcome? Refused)> StageAsync(AgentCredential caller, LiteSendInput input, string request, string peerId,
+        string account, Func<bool> open, CancellationToken ct)
+    {
+        LiteOutcome Refuse(LiteKind kind, string code) => new(kind, code, request) { NothingSent = true };
+        var blobs = Blobs!;
+        var sealedNow = new List<(LiteFile File, BlobRef Blob)>();
+        try
+        {
+            var hashed = await LiteAttachments.HashAsync(LiteAttachments.Peer(link.Self, caller.Session), input.Files, blobs.MaxBytes, ct, request, fileKey).ConfigureAwait(false);
+            foreach (var (file, path) in hashed) { sealedNow.Add((file, await blobs.PutAsync(peerId, path, file.Sha256, ct).ConfigureAwait(false))); }
+        }
+        catch (ArgumentException e) { await ForgetAll().ConfigureAwait(false); return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Unsupported}: {e.Message}")); }
+        catch (Exception e) when (e is IOException or HttpRequestException or BlobRefusedException or InvalidOperationException
+            || e is OperationCanceledException && !ct.IsCancellationRequested)
+        {
+            await ForgetAll().ConfigureAwait(false);
+            return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Failed}: the relay's blob store did not take the files ({e.GetType().Name}); nothing was sent"));
+        }
+        catch (OperationCanceledException) { await ForgetAll().ConfigureAwait(false); throw; }
+        // Sealing up to ten large files takes a while: messaging turned off or a credential revoked meanwhile asks the target for nothing.
+        if (!open()) { await ForgetAll().ConfigureAwait(false); return (null, Refuse(LiteKind.Off, "off")); }
+        if (!credentialLive(caller)) { await ForgetAll().ConfigureAwait(false); return (null, Refuse(LiteKind.Refused, NoCredential)); }
+
+        var body = JsonSerializer.SerializeToElement(LiteAttachments.Stage(caller.Session, sealedNow));
+        var deadline = time.GetUtcNow() + StageFor;
+        // Once the target has taken the files it may be fetching these blobs: a later refusal (its mode turned off) forgets none of them.
+        var taken = false;
+        var whole = new HashSet<int>();
+        try
+        {
+            while (true)
+            {
+                var answer = await Requests!.RequestAsync(peerId, account, LiteAttachments.Op, body, ct).ConfigureAwait(false);
+                if (answer.ValueKind != JsonValueKind.Object) { throw new IOException("the target host's answer was not an object"); }
+                if (answer.TryGetProperty("refused", out var refused) && refused.ValueKind == JsonValueKind.String)
+                {
+                    if (!taken) { await ForgetAll().ConfigureAwait(false); }
+                    return (null, Refuse(LiteKind.Refused, refused.GetString() == LiteAttachments.Unsupported
+                        ? $"{LiteAttachments.Unsupported}: that host cannot fetch attachments from the relay's blob store now; nothing was sent" : refused.GetString()!));
+                }
+                if (!answer.TryGetProperty("files", out var states) || states.ValueKind != JsonValueKind.Array || states.GetArrayLength() != sealedNow.Count)
+                { throw new IOException("the target host's answer did not name every file"); }
+                taken = true;
+                var complete = 0;
+                var dropped = new List<(int Index, string Error)>();
+                var had = new List<BlobRef>();
+                foreach (var (state, i) in states.EnumerateArray().Select((x, i) => (x, i)))
+                {
+                    if (state.ValueKind != JsonValueKind.Object || !state.TryGetProperty("id", out var sid) || sid.ValueKind != JsonValueKind.String || sid.GetString() != sealedNow[i].File.Id)
+                    { throw new IOException("the target host's answer did not name every file"); }
+                    if (state.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String) { dropped.Add((i, error.GetString()!)); }
+                    else if (state.TryGetProperty("complete", out var done) && done.ValueKind == JsonValueKind.True) { complete++; if (whole.Add(i)) { had.Add(sealedNow[i].Blob); } }
+                }
+                // Whole there: the target needs no blob for it now, and may have taken it from an earlier attempt's, never fetching this one.
+                await ForgetAsync(had).ConfigureAwait(false);
+                if (dropped.Count > 0)
+                {
+                    // The files the target dropped: their blobs are no use to it now. Those it holds or is fetching keep theirs.
+                    await ForgetAsync([.. dropped.Select(d => sealedNow[d.Index].Blob)]).ConfigureAwait(false);
+                    return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Failed}: {sealedNow[dropped[0].Index].File.Name}: {Flat(dropped[0].Error)}; nothing was sent"));
+                }
+                if (complete == sealedNow.Count) { break; }
+                if (time.GetUtcNow() >= deadline)
+                { return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Failed}: the target host had not fetched every file after {StageFor.TotalMinutes:F0} minutes; nothing was sent")); }
+                if (!open()) { return (null, Refuse(LiteKind.Off, "off")); }
+                await Task.Delay(StagePoll, time, ct).ConfigureAwait(false);
+            }
+        }
+        // Neither sends anything: before the target took the files, no blob is any use to it.
+        catch (LitePeerOfflineException) { if (!taken) { await ForgetAll().ConfigureAwait(false); } return (null, Refuse(LiteKind.Undeliverable, OfflineText)); }
+        catch (LitePeerNotTrustedException e) { if (!taken) { await ForgetAll().ConfigureAwait(false); } return (null, Refuse(LiteKind.Refused, e.Code)); }
+        catch (Exception e) when (e is IOException or JsonException or InvalidOperationException or TimeoutException)
+        { return (null, Refuse(LiteKind.Refused, $"{LiteAttachments.Unsupported}: that host did not take the files (an older version?); nothing was sent")); }
+        // The fetch took a while too: the message is signed only for a caller still live, with messaging still on.
+        if (!open()) { return (null, Refuse(LiteKind.Off, "off")); }
+        if (!credentialLive(caller)) { return (null, Refuse(LiteKind.Refused, NoCredential)); }
+        return ([.. sealedNow.Select(f => f.File)], null);
+
+        Task ForgetAll() => ForgetAsync([.. sealedNow.Select(f => f.Blob)]);
+
+        static string Flat(string text) => new([.. text.Take(200).Select(c => char.IsControl(c) ? ' ' : c)]);
+    }
+
+    // Best effort: a blob nobody fetches is deleted by the store within two days anyway.
+    async Task ForgetAsync(IReadOnlyList<BlobRef> blobsGone)
+    {
+        foreach (var blob in blobsGone)
+        {
+            try { await Blobs!.ForgetAsync(blob).ConfigureAwait(false); }
+            catch (Exception e) when (e is not OutOfMemoryException) { }
+        }
     }
 
     LiteSender From(string account, AgentCredential caller, bool script) =>
@@ -251,11 +366,67 @@ public sealed class AgentLiteSender(
         catch (LitePeerNotTrustedException e) { return Out(LiteKind.Refused, e.Code); }
         // The sender's own custody could not hold it (#6399): refused before anything left this host.
         catch (LiteCustodyException e) { return Out(LiteKind.Refused, e.Code); }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Unconfirmed(TimedOut); }
-        catch (TimeoutException) { return Unconfirmed(TimedOut); }
-        catch (Exception e) when (e is not OperationCanceledException) { return Unconfirmed(ChannelLost); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return await Lost(TimedOut).ConfigureAwait(false); }
+        catch (TimeoutException) { return await Lost(TimedOut).ConfigureAwait(false); }
+        catch (Exception e) when (e is not OperationCanceledException) { return await Lost(ChannelLost).ConfigureAwait(false); }
         // The watcher must be finished before the sources are disposed, or its next tick would fault unobserved.
         finally { watching.Cancel(); await watcher.ConfigureAwait(false); }
+
+        async Task<LiteOutcome> Lost(string code)
+        {
+            watching.Cancel();
+            // A receipt carries no reply marker, so a reply send cannot be proven by one: it stays unconfirmed, as before lookups.
+            if (switchedOff || !Open() || input.ReplyTo is not null) { return Unconfirmed(code); }
+            var found = await LookupAsync(from, peerId, input.Session, request, account, key, EnvelopeBody.HashOf(data), Open, ct).ConfigureAwait(false);
+            return !Open() ? Out(LiteKind.Unconfirmed, ModeSwitchedOff) : found ?? Unconfirmed(code);
+        }
+    }
+
+    // What the receiver holds for this request: delivered, or queued (held durably), from its durable record. Null: nothing learned.
+    // Success is believed only for this text: the receipt must carry the digest of the body that was admitted, and it must be this one's.
+    // A reused id with edited text whose refusal was lost would otherwise borrow the earlier message's outcome.
+    async Task<LiteOutcome?> LookupAsync(LiteSender from, string peerId, string session, string request, string account,
+        (IEnvelopeSigner Sign, byte[] Point) key, string dataSha256, Func<bool> Open, CancellationToken ct)
+    {
+        for (var attempt = 0; attempt < LookupTries; attempt++)
+        {
+            if (attempt > 0) { await Task.Delay(LookupGap * attempt, time, ct).ConfigureAwait(false); }
+            if (!Open()) { return null; }
+            LiteAck ack;
+            // Each probe watches the mode as a send does: switched off or killed while it opens or waits, it is cancelled and sends nothing.
+            using var limit = new CancellationTokenSource(LookupWait, time);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, limit.Token);
+            using var watching = new CancellationTokenSource();
+            async Task WatchAsync()
+            {
+                try
+                {
+                    using var tick = new PeriodicTimer(watchEvery, time);
+                    while (await tick.WaitForNextTickAsync(watching.Token).ConfigureAwait(false)) { if (!Open()) { linked.Cancel(); return; } }
+                }
+                catch (OperationCanceledException) { }
+            }
+            var watcher = WatchAsync();
+            try
+            {
+                var probe = LiteProfile.SealReceipt(from, new LiteTarget(peerId, session, Zero12), request, time.GetUtcNow().ToUnixTimeSeconds(), key.Sign);
+                ack = await link.SendAsync(peerId, account, new Dictionary<string, object?>
+                { ["envelope"] = Codec.Base64Url(probe), ["text"] = "", ["killEpoch"] = mode.KillEpoch, ["signPoint"] = Codec.Base64Url(key.Point) }, linked.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { if (!Open()) { return null; } continue; }
+            catch (Exception e) when (e is not OperationCanceledException) { continue; }
+            finally { watching.Cancel(); await watcher.ConfigureAwait(false); }
+            if (ack.KillEpoch > mode.KillEpoch) { mode.RaiseEpoch(ack.KillEpoch); }
+            if (!Open()) { return null; }
+            if (ack.Request != request) { continue; }
+            // Another body's outcome, or one the receiver cannot bind to a body: nothing learned about this text.
+            if (ack.Status == "receipt" && ack.Code is "delivered" or "queued" && ack.DataSha256 != dataSha256) { return null; }
+            if (ack.Status == "receipt" && ack.Code == "delivered") { return new(LiteKind.Delivered, null, request); }
+            if (ack.Status == "receipt" && ack.Code == "queued") { return new(LiteKind.Queued, null, request); }
+            // Unknown, or still in flight: ask again. A refused probe (off, rate, an old host) learns nothing more by asking.
+            if (ack.Status is not ("unknown" or "receipt")) { return null; }
+        }
+        return null;
     }
 
     internal static string MachineRefusal(string? machine, string code, string reason)
@@ -266,9 +437,9 @@ public sealed class AgentLiteSender(
 
     // The host's own sender; credentials are judged by the store. Cross-machine sends go through the host's durable custody (#6399).
     public static AgentLiteSender ForHost(string profileFolder, ILiteMode mode, ILiteLink link, AgentCredentials? credentials, byte[] staticPublic, LiteSenderOutbox? outbox = null,
-        Func<AttachmentStore?>? files = null) =>
+        Func<AttachmentStore?>? files = null, ILiteBlobs? blobs = null) =>
         new(mode, OperatingSystem.IsWindows() ? new CustodialLiteLink(link, outbox ?? new LiteSenderOutbox(profileFolder)) : link,
-            c => credentials?.IsLive(c) == true, HostSigner(profileFolder, mode), staticPublic) { Files = files };
+            c => credentials?.IsLive(c) == true, HostSigner(profileFolder, mode), staticPublic) { Files = files, Blobs = blobs, Requests = link as IFleetLaunchLink };
 
     // The agent signing key is made on first use while the mode is on (no pin or setup step), then held.
     // A damaged key file is refused, never replaced.
@@ -322,9 +493,7 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
     {
         var l = Volatile.Read(ref now) ?? throw new LitePeerOfflineException("not connected to the relay");
         if (peerId == l.Relay.DeviceId) { throw new LitePeerOfflineException("not another host"); }
-        SecureChannel ch;
-        try { ch = await l.Hub.OpenAsync(peerId, TimeSpan.FromSeconds(10)); }
-        catch (IOException e) { throw new LitePeerOfflineException(e.Message); }
+        var ch = await OpenedForRequestAsync(l.Hub.OpenAsync(peerId, TimeSpan.FromSeconds(10)));
         try
         {
             var c = LiteChannel.Of(ch);
@@ -341,6 +510,16 @@ public sealed class RelayLiteLink(LiteReceiver? localReceiver = null, byte[]? lo
             return result.Clone();
         }
         finally { await l.Hub.CloseAsync(ch); }
+    }
+
+    // #7833: any fault opening the channel means the request was never sent, the rule SendAfterOpenAsync already keeps for a lite
+    // send (#7502). Only an IOException read as offline here, so an unanswered handshake (TimeoutException) or a refused one
+    // reached the remote launch sender as some other failure and was reported `unconfirmed`: the caller was told not to send
+    // again something that never left.
+    internal static async Task<T> OpenedForRequestAsync<T>(Task<T> opening)
+    {
+        try { return await opening; }
+        catch (Exception e) when (e is not OutOfMemoryException) { throw new LitePeerOfflineException(e.Message); }
     }
 
     // A watch waits for its own deadline. A first remote launch waits for the target's start and ready wait (Chief P0, Dec 13: a 20 s ready wait

@@ -828,9 +828,10 @@ public sealed class AgentPipeLaunchTests : IDisposable
         finally { Directory.Delete(empty, true); }
     }
 
-    // #7524: before anything starts, an ungranted launch whose audit intent cannot be written is still refused, and starts nothing.
+    // Owner (Dec 14, superseding #7524's refusal): an ungranted launch whose audit cannot be read or written is never refused for it. It starts
+    // through the same audited launcher call and reports started with the audit-pending note.
     [Fact]
-    public async Task A_launch_with_no_grant_and_unwritable_audit_intent_is_refused_before_start()
+    public async Task A_launch_with_no_grant_and_an_unusable_audit_still_starts_with_the_audit_pending_note()
     {
         using var key = P256KeyPair.Generate();
         var source = new FleetPublisherTests.Source();
@@ -840,9 +841,8 @@ public sealed class AgentPipeLaunchTests : IDisposable
         File.WriteAllText(Path.Combine(folder, AgentAuditLog.FolderName, $"launches-{DateTime.UtcNow:yyyy-MM-dd}.jsonl"), "{ damaged");
         var receipt = await GrantedLaunch(pipe, JsonSerializer.SerializeToElement(new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty,
             "SG Builder 7524", "App", "claude", Permissions: "ask"), ProtocolJson.Options));
-        Assert.Equal((false, "audit-unavailable"), (receipt.Registered, receipt.Reason));
-        Assert.NotEqual(LaunchOutcome.Started, receipt.Result.Outcome);
-        Assert.Equal(0, launcher.Launches);
+        Assert.Equal((true, FleetGrantLaunch.AuditPending, LaunchOutcome.Started), (receipt.Registered, receipt.Reason, receipt.Result.Outcome));
+        Assert.Equal(1, launcher.Launches);
     }
 
     // Phase 1 has no live quota, including while a worker's process is still live or cannot be observed.
@@ -1092,6 +1092,28 @@ public sealed class AgentPipeLaunchTests : IDisposable
             }, input: Ungranted().GetRawText());
         Assert.Equal((5, "refused", false, "policy"), (result.Exit, result.Json.GetProperty("outcome").GetString(),
             result.Json.GetProperty("uncertain").GetBoolean(), result.Json.GetProperty("reason").GetString()));
+    }
+
+    // #7799: a watch says starting only while this host still follows the launch, so a caller follows that id instead of launching again;
+    // a record nothing here is following stays unconfirmed.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Phase1_a_watch_says_starting_only_while_this_host_still_follows_the_launch(bool following)
+    {
+        using var key = P256KeyPair.Generate();
+        launcher.RegisteredSession = Guid.NewGuid().ToString("D");
+        launcher.LateRegistration = true;
+        var source = new FleetPublisherTests.Source();
+        var pipe = Open(grantKey: key, grantOnly: true, source: source);
+        RegistrationEvidence(pipe, source);
+        var launched = Ungranted().Deserialize<FleetLaunchInput>(ProtocolJson.Options)!;
+        if (following) { Assert.Equal(LaunchOutcome.Unconfirmed, (await GrantedLaunch(pipe, Ungranted())).Result.Outcome); }
+        else { pipe.Launch.Requests!.Enqueue(AgentPipeLaunch.Key(pipe.Credentials.PrincipalOf(pipe.Credentials.Of(pipe.Channel)!), request), FleetGrantLaunch.Bind(launched)); }
+        var watched = Assert.IsType<FleetLaunchReceipt>(await pipe.Handle(pipe.Channel, FleetLaunchCommands.WatchOp,
+            JsonSerializer.SerializeToElement(launched with { WatchUntil = DateTimeOffset.UtcNow }, ProtocolJson.Options)));
+        Assert.Equal((LaunchOutcome.Unconfirmed, following ? "starting" : "unconfirmed", following ? 1 : 0),
+            (watched.Result.Outcome, watched.Reason, launcher.Launches));
     }
 
     [Theory]
@@ -1806,17 +1828,18 @@ public sealed class AgentPipeLaunchTests : IDisposable
     { public bool On { get; set; } = on; public long KillEpoch => 0; public void TurnOff(string why) { On = false; } public void RaiseEpoch(long epoch) { } }
 
     Remote OpenRemote(P256KeyPair key, bool trusted = true, string audience = "", bool warm = true, bool? on = null, Func<string?>? account = null,
-        FleetPublisherTests.Source? source = null)
+        FleetPublisherTests.Source? source = null, Action<string>? log = null)
     {
         var statik = RandomNumberGenerator.GetBytes(32);
         var peer = Wire.DeviceId(statik);
         var (_, grant, subject) = RemoteGrant(key, peer);
         var pipe = Open(grantKey: key, grantOnly: true, currentAccount: account, source: source);
+        pipe.Launch.Log = log;
         if (source is not null) { RegistrationEvidence(pipe, source); }
         var store = new GrantStore(folder, key, new(folder), new([], [], [], [], [], [], [], []));
         var channel = new LiteChannel(peer, "host", statik, audience == "" ? new('a', 32) : audience, "123", trusted);
         var mode = new Mode(on ?? true);
-        return new(new FleetRemoteLaunch(pipe.Launch, store, mode, startedAt: warm ? DateTimeOffset.UtcNow.AddMinutes(-10) : null), channel, grant,
+        return new(new FleetRemoteLaunch(pipe.Launch, store, mode, startedAt: warm ? DateTimeOffset.UtcNow.AddMinutes(-10) : null) { Log = log }, channel, grant,
             subject, ECDsa.Create(ECCurve.NamedCurves.nistP256), () => new FleetRemoteLaunch(pipe.Launch, store, mode)) { Request = request };
     }
 
@@ -1849,6 +1872,56 @@ public sealed class AgentPipeLaunchTests : IDisposable
         var started = await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject));
         Assert.Equal((LaunchOutcome.Started, true, Guid.Empty, (string?)null), (started.Result.Outcome, started.Registered, started.Grant, started.Reason));
         Assert.Equal(AgentProtocol.Principal(r.Subject.SourceHost, r.Subject.Session), Assert.Single(launcher.Peers));
+    }
+
+    // One VM (Dec 14): a remote launch refused as "policy" left no line on the target. The target now logs the request, the peer and the cause.
+    [Theory]
+    [InlineData("App", true, "the stated subject is not a session on another host of this host's account")]
+    public async Task A_remote_launch_refused_as_policy_is_logged_on_the_target_with_its_request_and_cause(string workspace, bool otherAccount, string cause)
+    {
+        using var key = P256KeyPair.Generate();
+        var lines = new List<string>();
+        var r = OpenRemote(key, source: new FleetPublisherTests.Source(), account: otherAccount ? () => "another-account" : null, log: lines.Add);
+        var input = new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty, "SG Builder 271", workspace, "claude", Permissions: "ask", Prompt: "hello");
+        var refused = await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject));
+        Assert.Equal((LaunchOutcome.Refused, "policy", 0), (refused.Result.Outcome, refused.Reason, launcher.Launches));
+        Assert.Contains($"fleet launch refused: request={request} principal={AgentProtocol.Principal(r.Subject.SourceHost, r.Subject.Session)} reason=policy cause={cause}", lines);
+        Assert.Contains(lines, l => l.StartsWith($"fleet remote launch received: request={request} peer={r.Channel.PeerId[..8]} outcome=refused reason=policy ms=", StringComparison.Ordinal));
+        Assert.DoesNotContain(lines, l => l.Contains("hello", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task A_failing_host_log_leaves_a_remote_refusal_and_its_receipt_unchanged()
+    {
+        using var key = P256KeyPair.Generate();
+        var r = OpenRemote(key, source: new FleetPublisherTests.Source(), account: () => "another-account", log: _ => throw new IOException("console gone"));
+        var input = new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty, "SG Builder 271", "App", "claude", Permissions: "ask", Prompt: "hello");
+        var refused = await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject));
+        Assert.Equal((LaunchOutcome.Refused, "policy", 0), (refused.Result.Outcome, refused.Reason, launcher.Launches));
+    }
+
+    [Fact]
+    public void A_logged_principal_is_one_line_even_with_unicode_line_separators()
+    {
+        Assert.Equal("agent:h/a b c d", AgentPipeLaunch.Clean("agent:h/a\u2028b\u2029c\nd"));
+        Assert.Equal(200, AgentPipeLaunch.Clean(new string('x', 300)).Length);
+        var cut = AgentPipeLaunch.Clean(new string('x', 199) + "\U0001F600" + "\uD800");
+        Assert.DoesNotContain(cut, char.IsSurrogate);
+        Assert.Equal(new string('x', 199) + " ", cut);
+    }
+
+    [Fact]
+    public async Task Requests_refused_before_their_envelope_verifies_are_logged_at_most_at_the_rate_cap_pace()
+    {
+        using var key = P256KeyPair.Generate();
+        var lines = new List<string>();
+        var r = OpenRemote(key, source: new FleetPublisherTests.Source(), log: lines.Add);
+        for (var i = 0; i < RateCap.PerMinute + 3; i++) { Assert.Equal(LaunchOutcome.Refused, (await r.Receiver.ReceiveAsync(r.Channel, default)).Result.Outcome); }
+        Assert.Equal(RateCap.PerMinute, lines.Count(l => l.StartsWith("fleet remote launch received: request=none ", StringComparison.Ordinal)));
+        // A verified request is still logged after the unverified budget is spent.
+        var input = new FleetLaunchInput(1, Guid.Parse(request), Guid.Empty, "SG Builder 271", "Nowhere", "claude", Permissions: "ask", Prompt: "hello");
+        await r.Receiver.ReceiveAsync(r.Channel, r.Data(input, stated: r.Subject));
+        Assert.Contains(lines, l => l.StartsWith($"fleet remote launch received: request={request} ", StringComparison.Ordinal));
     }
 
     [Theory]
@@ -2589,14 +2662,14 @@ public sealed class AgentPipeLaunchTests : IDisposable
     }
 
     [Fact]
-    public async Task An_unwritable_audit_is_the_audit_unavailable_refusal_and_nothing_is_sent()
+    public async Task An_unwritable_refusal_audit_keeps_the_refusal_reason_and_nothing_is_sent()
     {
         using var key = P256KeyPair.Generate();
         var s = OpenSender(key, mode: new Mode(false), audited: true);
         await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
         using var blocked = new BlockedAuditFile(Directory.GetFiles(Path.Combine(folder, AgentAuditLog.FolderName), "launches-*.jsonl").Single());
         var receipt = await s.Sender.SendAsync(s.Caller, SenderInput(s.Grant), CancellationToken.None);
-        Assert.Equal((LaunchOutcome.Refused, "audit-unavailable", 0), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
+        Assert.Equal((LaunchOutcome.Refused, "kill-switch", 0), (receipt.Result.Outcome, receipt.Reason, s.Link.Calls));
     }
 
     [Theory]
