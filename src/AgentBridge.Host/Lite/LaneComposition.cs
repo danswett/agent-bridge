@@ -45,6 +45,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     readonly ConcurrentQueue<LaneNoticeEvent> pending = new();
     DeliveryJournal? journal;
     DeliveryJournal? priorityJournal;
+    PriorityRun? priorityRun;
     MailboxDelivery? mailbox;
     ITimer? orphanSweep; // #8315
     long? recoveryProbe;
@@ -76,8 +77,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         TypingRate = new(Time);
         this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log, Time));
         this.open = Attached(this.open);
-        // Option A: fresh authority/quota each host run; old run files remain audit evidence only.
-        this.openPriority = openPriority ?? (() => new DeliveryJournal(Path.Combine(folder, "priority", Guid.NewGuid().ToString("N"), "diagnostics-journal.jsonl"), log));
+        // Fresh authority per run; only settled, authenticated predecessor evidence can be retired.
+        this.openPriority = openPriority ?? (() => (priorityRun = new(folder, journal!, log, Time)).Journal);
     }
 
     public TimeProvider Time { get; }
@@ -205,6 +206,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
                 StopSweep();
                 journal?.Dispose();
                 priorityJournal?.Dispose();
+                priorityRun?.Dispose();
                 priorityJournal = null;
                 journal = null;
                 scheduler = null;
@@ -484,7 +486,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         catch (Exception e) when (e is not OutOfMemoryException) { log($"lane subscriber failed ({e.GetType().Name}); delivery is unaffected"); }
     }
 
-    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; StopSweep(); journal?.Dispose(); priorityJournal?.Dispose(); } }
+    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; StopSweep(); journal?.Dispose(); priorityJournal?.Dispose(); priorityRun?.Dispose(); } }
     void ReaderChanged(string session)
     {
         bool owed; DeliveryLaneScheduler? lane;
