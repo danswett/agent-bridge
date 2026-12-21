@@ -289,6 +289,9 @@ public static class FleetLaunchCommands
         { throw new ArgumentRefused($"role {role} launches with brief role {classBrief}, not {briefRole}"); }
         if (briefRole is not null && roleLaunch?.Brief is { Length: > 0 }) { throw new ArgumentRefused("--brief-role takes no catalog role brief; launch with one brief"); }
         var launchBrief = briefRole ?? roleLaunch?.BriefRole;
+        // shared-launch-brief.md: a resume is not a new assignment, so it takes no launch brief.
+        if ((launchBrief is not null || provider is not null) && values.ContainsKey("resume"))
+        { throw new ArgumentRefused("--resume reopens a session, not a new assignment; leave out the launch brief and --provider"); }
         if (launchBrief is not null && provider is null) { throw new ArgumentRefused("a launch brief needs --provider github or ado"); }
         if (launchBrief is null && provider is not null) { throw new ArgumentRefused("--provider goes with --brief-role or a catalog role that has a briefRole"); }
         if (launchBrief is not null)
