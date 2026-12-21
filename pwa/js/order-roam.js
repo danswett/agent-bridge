@@ -87,9 +87,8 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
         await raise({ next: String(counter + 1n), seen: {} });
         return f;
       });
-      const body = await seal(recordKey, { ...context, epochId, ...fields }, new TextEncoder().encode(text));
-      lastSealed = body;
-      return body;
+      // Its put may never commit, so only a read sets the next predecessor (order-records.md §2).
+      return seal(recordKey, { ...context, epochId, ...fields }, new TextEncoder().encode(text));
     },
     async open(body) {
       const r = await exclusive(floors, account, async () => {
