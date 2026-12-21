@@ -542,6 +542,24 @@ public sealed class LaunchPieceTests : IDisposable
     }
 
     [Fact]
+    public void A_damaged_cached_copy_is_copied_again_never_trusted_by_its_name()
+    {
+        var source = Directory.CreateDirectory(Path.Combine(root, "package")).FullName;
+        File.WriteAllText(Path.Combine(source, "agent-bridge-host.deps.json"), """{"runtimeTarget":{"name":"fixture"},"targets":{"fixture":{"host/1":{"runtime":{"agent.dll":{}}}}}}""");
+        foreach (var file in new[] { "agent-bridge-host.exe", "agent-bridge-host.dll", "agent-bridge-host.runtimeconfig.json", "agent.dll" })
+        { File.WriteAllText(Path.Combine(source, file), file); }
+        var image = SessionConsoleImage.Describe(source, Path.Combine(root, "cache"));
+        using (SessionConsoleImage.Prepare(image)) { }
+        File.WriteAllText(Path.Combine(image.Folder, "agent-bridge-host.exe"), "");
+        File.Delete(Path.Combine(image.Folder, "agent.dll"));
+        Assert.False(SessionConsoleImage.Intact(image));
+        using (SessionConsoleImage.Prepare(image)) { }
+        Assert.True(SessionConsoleImage.Intact(image));
+        Assert.Equal("agent-bridge-host.exe", File.ReadAllText(image.Executable));
+        Assert.Equal("agent.dll", File.ReadAllText(Path.Combine(image.Folder, "agent.dll")));
+    }
+
+    [Fact]
     public void Prepare_after_the_manifest_drops_an_obsolete_asset_and_the_old_cache_is_pruned_copies_the_new_list()
     {
         var runtime = new CachedConsoleRuntime(root);
@@ -1588,6 +1606,17 @@ public sealed class LaunchPieceTests : IDisposable
     {
         Assert.True(StartupQuestions.CopilotReady(["  Current   Sessions", "╻▄▄▄▄▄▄", "┃", "╹▀▀▀▀▀▀"]));
         Assert.True(StartupQuestions.CopilotReady([" ← open sidebar · Interactive · Allow All · / commands · ? help · tab next tab"]));
+        // 1.0.125's plain box, as the fleet's sessions draw it (composer samples): a '❯' row
+        // between '─' rules, its footer with no "/ commands" under it, then blank rows.
+        string[] plain = ["  Current   Sessions", "", " ~\\repos  main", "────────", "❯", "────────", " ● Claude Opus · 1x", "", ""];
+        Assert.True(StartupQuestions.CopilotReady(plain));
+        Assert.True(StartupQuestions.CopilotReady(plain[..6]));
+        Assert.True(StartupQuestions.CopilotInputBoxSeen(plain));
+        Assert.True(StartupQuestions.CopilotReady([.. plain[..4], "! ls", .. plain[5..]]));
+        // The same rows in output, with more drawn below them, are not its box; nor is a ruled
+        // row with no prompt glyph.
+        Assert.False(StartupQuestions.CopilotReady([.. plain[..7], " more output", " and more"]));
+        Assert.False(StartupQuestions.CopilotReady([.. plain[..4], " text", .. plain[5..]]));
         // Before its window is drawn, and while it asks about the folder (1.0.105, seen live).
         Assert.False(StartupQuestions.CopilotReady(["  Current   Sessions   Issues   Pull requests   Gists"]));
         Assert.False(StartupQuestions.CopilotReady(["╭─────╮", "│ Confirm folder trust", "│ Do you trust the files in this folder?", "│ ❯ 1. Yes", "│ ↑/↓ to navigate · enter to select · esc to cancel", "╰─────╯"]));
