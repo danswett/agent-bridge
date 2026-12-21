@@ -36,7 +36,9 @@ export function orderTransport(records) {
 // it uses; without Web Locks it fails closed. Within one context it also runs in order per store.
 const chains = new WeakMap();
 function exclusive(floors, account, fn) {
+  // A stop (no account) only clears this context's floors, so it needs no Web Lock.
   const run = () => {
+    if (account === undefined) { return fn(); }
     if (!globalThis.navigator?.locks) { throw Object.assign(new Error('no-lock'), { code: 'no-lock' }); }
     return navigator.locks.request(`order-roam-floors/${account}`, fn);
   };
@@ -44,12 +46,17 @@ function exclusive(floors, account, fn) {
   chains.set(floors, done.catch(() => {}));
   return done;
 }
+// Each stop bumps its stores' generation; work begun under an older one does not persist.
+const stops = new WeakMap();
+const generation = (store) => stops.get(store) ?? 0;
+const refuseStopped = () => { throw Object.assign(new Error('stopped'), { code: 'stopped' }); };
+
 const highest = (a, b) => (b !== undefined && BigInt(b) > BigInt(a ?? '0') ? b : a);
 
 // floors: { get(), put(value) } keeping { next, seen } per account and epoch. next is this device's
 // spent counter reservation; seen holds only counters authenticated by open, so an object whose put
 // failed never fences the committed one, and an older object from any writer is refused (order-records.md §2).
-export async function orderSealer({ key, account, deviceId, floors, now = Date.now }) {
+export async function orderSealer({ key, account, deviceId, floors, now = Date.now, fence = generation(floors) }) {
   const recordKey = await deriveRecordKey(key.epochKey, { account, generation: P1.generation, epoch: key.epoch, ...RECORD });
   const context = { account, ...RECORD };
   const writer = unhex(deviceId);
@@ -70,6 +77,7 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
   return Object.freeze({
     async seal(text) {
       const fields = await exclusive(floors, account, async () => {
+        if (generation(floors) !== fence) { refuseStopped(); }
         const s = await state();
         // The clock keeps a device whose floors were cleared ahead of its own earlier objects.
         let counter = BigInt(s.next);
@@ -85,6 +93,7 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
     },
     async open(body) {
       const r = await exclusive(floors, account, async () => {
+        if (generation(floors) !== fence) { refuseStopped(); }
         const s = await state();
         const o = await open(recordKey, context, body, { counters: counters(s) });
         if (hex(o.epochId) !== key.epoch) { throw new Error('epoch'); }
@@ -101,17 +110,30 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
 // One person's roaming order: { state, reason, sync }. state is 'ready' with sync the
 // order-sync.js engine, 'waiting' for a device no holder has wrapped to yet, or 'unavailable'.
 export async function startOrderRoam({ records, identity, account, kept, floors, order, clock }) {
+  const began = generation(kept), fence = generation(floors);
+  // A stop that overtook this start wins: drop what the pull kept and do not come up.
+  const overtaken = async () => {
+    if (generation(kept) === began) { return false; }
+    await kept.delete();
+    return true;
+  };
+  const stopped = { state: 'unavailable', reason: 'stopped', sync: null };
   let got;
   try {
     got = await new Keyring({ records, identity, account, store: kept }).pull();
-  } catch { return { state: 'unavailable', reason: 'keyring', sync: null }; }
+  } catch { return (await overtaken()) ? stopped : { state: 'unavailable', reason: 'keyring', sync: null }; }
+  if (await overtaken()) { return stopped; }
   if (got.state !== 'ready') { return { state: got.state, reason: got.reason ?? null, sync: null }; }
-  const sealer = await orderSealer({ key: got.key, account, deviceId: identity.deviceId, floors });
+  const sealer = await orderSealer({ key: got.key, account, deviceId: identity.deviceId, floors, fence });
+  if (await overtaken()) { return stopped; }
   return { state: 'ready', reason: null, sync: createOrderSync({ transport: orderTransport(records), sealer, order, clock }) };
 }
 
 // Turning roaming off forgets this device's key and floors; the record stays for other devices.
+// It fences any start or sealer begun before it; floors clear after any floor write in flight.
 export async function stopOrderRoam({ kept, floors }) {
+  stops.set(kept, generation(kept) + 1);
+  stops.set(floors, generation(floors) + 1);
   await kept.delete();
-  await floors.delete();
+  await exclusive(floors, undefined, () => floors.delete());
 }
