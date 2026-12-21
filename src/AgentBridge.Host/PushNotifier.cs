@@ -258,7 +258,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     public Func<IReadOnlyList<TrustQuestion>>? TrustQuestions { get; set; }
 
     public PushNotifier(ISessionSource source, MachineInfo machine, PushStore store, PushOptions? options = null, Action<string>? log = null, TimeProvider? time = null,
-        RemoteAuthorization? trust = null)
+        RemoteAuthorization? trust = null, ApnsStore? apns = null)
     {
         this.source = source;
         this.machine = machine;
