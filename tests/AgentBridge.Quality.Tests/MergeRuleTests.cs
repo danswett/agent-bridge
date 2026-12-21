@@ -1805,6 +1805,20 @@ public partial class MergeRuleTests
         Assert.Equal(expected, string.Join(", ", facts.Checks.Where(c => c.Name.StartsWith("quality-gate", StringComparison.Ordinal)).Select(c => $"{c.Name} {c.State}")));
     }
 
+    // #9161: a green full gate on another commit retires nothing: only the head's checks are read.
+    [Fact]
+    public void A_green_full_gate_on_another_head_does_not_retire_the_fast_ring_gate()
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head, commitOid: Older,
+            extraSuites: [Suite("github-actions", Workflow(40, "CI"), "COMPLETED", "SUCCESS",
+                Job(400, "quality-gate (fast ring)", "COMPLETED", "FAILURE"), Job(401, "quality-gate", "COMPLETED", "SUCCESS"))]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.False(facts.FullyRead);
+        Assert.DoesNotContain(facts.Checks, c => c.Name == "quality-gate" && c.State == "success");
+    }
+
     // Dec 15 (#7337 and armed others held on failure): a newer CI run, cancelled, never hides an older run of the same
     // workflow that finished otherwise (here its green re-run); a newer run still going does, and with every run cancelled
     // the newest counts.
