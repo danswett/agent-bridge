@@ -207,3 +207,11 @@ test('a sealer from before a stop writes no floors after it (#9057)', async () =
   await assert.rejects(sealer.open(body), { code: 'stopped' });
   assert.equal(await floors.get(), null);
 });
+
+test('a seal after no read names no predecessor, even after an uncommitted seal (#8193 review)', async () => {
+  const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
+  const sealer = await orderSealer({ key, account: ACCOUNT, deviceId: 'cd'.repeat(16), floors: memory(), now: () => 100 });
+  await sealer.seal(record()); // its put fails before committing: the record is still absent
+  const retry = await sealer.seal(record());
+  assert.deepEqual(retry.slice(46, 78), new Uint8Array(32), 'the predecessor is the last object read, and none was');
+});
