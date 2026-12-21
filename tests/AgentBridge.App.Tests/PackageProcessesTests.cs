@@ -368,4 +368,46 @@ public sealed class PackageProcessesTests
 
         Assert.Null(PackageProcesses.Others(Root, "default", 10, null, [observed]));
     }
+
+    // #9013: an elevated process of the same user opens only for query-limited information, which is enough to say what it is.
+    [Fact]
+    public void A_process_open_only_for_query_limited_information_is_still_identified()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        using var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            Path.Combine(Environment.SystemDirectory, "ping.exe"), "-n 60 127.0.0.1")
+        { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true })!;
+        try
+        {
+            var image = child.MainModule!.FileName;
+            var started = new DateTimeOffset(child.StartTime.ToUniversalTime(), TimeSpan.Zero);
+            QueryLimitedOnly(child.SafeHandle);
+            using var seen = System.Diagnostics.Process.GetProcessById(child.Id);
+
+            var observed = PackageProcesses.Observe(seen, "agent-bridge-host");
+
+            Assert.NotNull(observed);
+            Assert.Equal(image, observed.Image, ignoreCase: true);
+            Assert.Equal(started, observed.StartedAt);
+            Assert.Contains("127.0.0.1", observed.CommandLine, StringComparison.Ordinal);
+        }
+        finally { child.Kill(); }
+    }
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    // Leaves the process's DACL granting this user only PROCESS_QUERY_LIMITED_INFORMATION and SYNCHRONIZE.
+    static void QueryLimitedOnly(Microsoft.Win32.SafeHandles.SafeProcessHandle process)
+    {
+        var acl = new System.Security.AccessControl.RawAcl(System.Security.AccessControl.RawAcl.AclRevision, 1);
+        acl.InsertAce(0, new System.Security.AccessControl.CommonAce(System.Security.AccessControl.AceFlags.None,
+            System.Security.AccessControl.AceQualifier.AccessAllowed, 0x1000 | 0x100000,
+            System.Security.Principal.WindowsIdentity.GetCurrent().User!, false, null));
+        var dacl = new byte[acl.BinaryLength];
+        acl.GetBinaryForm(dacl, 0);
+        Assert.Equal(0u, SetSecurityInfo(process, 6, 4, IntPtr.Zero, IntPtr.Zero, dacl, IntPtr.Zero));
+    }
+
+    [System.Runtime.InteropServices.DllImport("advapi32.dll")]
+    static extern uint SetSecurityInfo(Microsoft.Win32.SafeHandles.SafeProcessHandle handle, int objectType, int securityInfo,
+        IntPtr owner, IntPtr group, byte[] dacl, IntPtr sacl);
 }

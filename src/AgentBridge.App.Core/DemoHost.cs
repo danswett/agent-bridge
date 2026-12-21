@@ -244,7 +244,7 @@ public sealed partial class DemoHost : IAsyncDisposable
                 new { machine = MachineId, state = "online", machineName = MachineName, complete = true },
                 new { machine = RemoteId, state = "online", machineName = "Build server", complete = true },
                 new { machine = "demo-spare", state = "online", machineName = "Spare desktop", complete = true },
-                new { machine = "demo-away", state = "offline", machineName = "Travel laptop", complete = false, lastSeen = now.AddHours(-3) },
+                new { machine = "d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f", state = "offline", machineName = "Travel laptop", complete = false, lastSeen = now.AddDays(-3) },
             },
             sessions = here.Concat(there).ToArray(),
         };
