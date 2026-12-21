@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using AgentBridge.Host.Core.Parsing;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Delivery.Launch;
@@ -145,10 +146,12 @@ public sealed class ResumableStore(string copilotHome, string claudeHome, string
             {
                 if (!line.Contains("\"custom-title\"", StringComparison.Ordinal) && !line.Contains("\"ai-title\"", StringComparison.Ordinal) && !line.Contains("\"user\"", StringComparison.Ordinal)) { continue; }
                 if (Parse(line) is not { } r || Str(r, "type") is not { } type) { continue; }
+                // A title as the host's parser takes it (ClaudeTitle, #4795): a sidechain's is not the session's, a blank one changes nothing.
+                var sidechain = r.TryGetProperty("isSidechain", out var side) && side.ValueKind == JsonValueKind.True;
                 switch (type)
                 {
-                    case "custom-title": custom = Str(r, "customTitle") ?? custom; break;
-                    case "ai-title": ai = Str(r, "aiTitle") ?? ai; break;
+                    case "custom-title" when !sidechain: custom = ClaudeTitle.Clean(Str(r, "customTitle")) ?? custom; break;
+                    case "ai-title" when !sidechain: ai = ClaudeTitle.Clean(Str(r, "aiTitle")) ?? ai; break;
                     case "user":
                         if (folder.Length == 0) { folder = Str(r, "cwd") ?? ""; }
                         var meta = r.TryGetProperty("isMeta", out var m) && m.ValueKind == JsonValueKind.True;
