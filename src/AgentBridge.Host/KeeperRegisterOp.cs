@@ -15,7 +15,7 @@ namespace AgentBridge.Host;
 public sealed record KeeperHostDetails(string Account, string Store, string Copilot);
 
 public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration?> registration, Func<IProtocolChannel, KeeperProcess?>? client = null,
-    Func<KeeperHostDetails?>? details = null, Action<Guid, IProtocolChannel>? registered = null)
+    Func<KeeperHostDetails?>? details = null, Action<Guid, IProtocolChannel>? registered = null, Func<Guid, IDisposable>? registering = null)
 {
     public const string Op = "keeper.register";
     public const string HeadlessOff = "headless-off";
@@ -46,10 +46,14 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
         // A client the host cannot read is refused as one before the host says anything of its own availability.
         if (this.client(channel) is not { } keeper) { return Refused(KeeperRegistration.NotSpawned, "the keeper process could not be read"); }
         if (details?.Invoke() is not { } host) { return Refused("unavailable", "headless launch is not available on this host yet"); }
-        var refused = await admit.RegisterAsync(request, nonce, keeper, ct);
-        if (refused is not null) { return Refused(refused, "the registration was refused"); }
-        // L4: the host reaches this keeper on this connection (KeeperChannels).
-        registered?.Invoke(request, channel);
+        // #9051 lifecycle fence: held from before the store commit until the connection is recorded (KeeperChannels.Registering).
+        using (registering?.Invoke(request))
+        {
+            var refused = await admit.RegisterAsync(request, nonce, keeper, ct);
+            if (refused is not null) { return Refused(refused, "the registration was refused"); }
+            // L4: the host reaches this keeper on this connection (KeeperChannels).
+            registered?.Invoke(request, channel);
+        }
         return new { result = "registered", account = host.Account, store = host.Store, copilot = host.Copilot };
     }
 

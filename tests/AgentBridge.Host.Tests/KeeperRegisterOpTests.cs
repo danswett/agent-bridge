@@ -130,6 +130,28 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(InputOwner.Legacy, store!.OwnerOf(Session));
     }
 
+    // #9051 lifecycle fence: from the store commit until its connection is recorded, a registering keeper's launch is one clear-ended keeps.
+    [Fact]
+    public async Task A_registering_keepers_launch_is_kept_from_its_commit_until_its_connection_is_recorded()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var channels = new KeeperChannels(_ => null);
+        bool? committedAndKept = null;
+        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details,
+            (r, c) => { committedAndKept = store!.Launch(r)!.Keeper is not null && channels.Kept().Contains(r); channels.Registered(r, c); },
+            channels.Registering);
+
+        Assert.Equal("registered", Of(await op.HandleAsync(new Chan(), Body(request, nonce)), "result"));
+        Assert.True(committedAndKept);
+        Assert.Equal([request], channels.Kept());
+
+        var refused = new KeeperChannels(_ => null);
+        await new KeeperRegisterOp(() => true, () => registration, _ => Keeper with { Pid = 4343 }, () => Details, refused.Registered, refused.Registering)
+            .HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Empty(refused.Kept());
+    }
+
     static JsonElement Body(Guid request, Guid nonce, int version = KeeperRegisterOp.Version) =>
         JsonSerializer.SerializeToElement(new { request = request.ToString("D"), nonce = nonce.ToString("D"), version });
 

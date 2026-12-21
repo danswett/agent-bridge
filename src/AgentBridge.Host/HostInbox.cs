@@ -126,8 +126,9 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
     // those operations, only while that digest still names the ended set (#8593: a count alone accepts a different set of the same size).
     internal const string ClearEndedOp = "inbox.clear-ended";
 
-    // connected: the requests of the keepers connected now. Their sessions are read from this open store (#9051 Gx7Bp): kept() runs under
-    // the store's gate in ClearSessions, so reopening the store there (HostInbox.Open) inverts the gate order against an account switch.
+    // connected: the requests of the keepers connected now or registering (KeeperChannels.Kept, the #9051 lifecycle fence).
+    // Their sessions are read from this open store (#9051 Gx7Bp): kept() runs under the store's gate in ClearSessions, so reopening
+    // the store there (HostInbox.Open) inverts the gate order against an account switch.
     // held: discovery is held, so which sessions ended is unknown (#9051 GepwN): refused up front and, re-read per batch, every session is
     // kept while it is held.
     internal object ClearEnded(JsonElement data, Func<string, bool> live, Func<IReadOnlyCollection<Guid>>? connected = null, Func<bool>? held = null)

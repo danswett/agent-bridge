@@ -79,6 +79,25 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     // The launches whose keepers are connected now (an app update suspends these), and ending one by its launch.
     public IReadOnlyList<Guid> Connected() => [.. channels.Where(c => c.Value.IsOpen).Select(c => c.Key)];
 
+    // #9051 lifecycle fence: a keeper.register is held from before its store commit until its connection is recorded, so clear-ended,
+    // which checks Kept() under the store's gate, never sees a reconnected keeper's resumed launch with no connection yet.
+    readonly ConcurrentDictionary<Guid, int> registering = new();
+
+    public IDisposable Registering(Guid request)
+    {
+        registering.AddOrUpdate(request, 1, (_, n) => n + 1);
+        return new Release(() => { if (registering.AddOrUpdate(request, 0, (_, n) => n - 1) == 0) { registering.TryRemove(new(request, 0)); } });
+    }
+
+    // The launches clear-ended keeps: those connected now and those registering.
+    public IReadOnlyCollection<Guid> Kept() => [.. Connected(), .. registering.Keys];
+
+    sealed class Release(Action release) : IDisposable
+    {
+        int done;
+        public void Dispose() { if (Interlocked.Exchange(ref done, 1) == 0) { release(); } }
+    }
+
     public Task<bool> EndAsync(Guid request, CancellationToken ct) => SendAsync(request, KeeperServe.End, ct);
 
     Task<bool> SendAsync(string session, string name, CancellationToken ct) =>
