@@ -67,6 +67,23 @@ public sealed partial class CopilotPermissionFlowTests
         Assert.Equal(QuestionInputs.Changed, AnswerService.InputRefusal(approval, Answer("approve") with { InputShown = QuestionInputs.Shown(Call).ToUpperInvariant() }));
     }
 
+    // SessionBudget.Older keeps the question's id but clears Input and sets Truncated. Re-read at the typing slot (where Answers.Check
+    // is not asked), that is not "no Input was produced": Approve is refused there, Deny still goes.
+    [Fact]
+    public void Approve_on_an_approval_whose_Input_a_budget_cut_away_is_refused_at_the_slot()
+    {
+        var cut = new Question { Id = "q", Kind = QuestionKind.Approval, Message = "Run git push?", AskedAt = DateTimeOffset.UnixEpoch, Fields = [], Truncated = true };
+        AnswerRequest Answer(string decision) => new()
+        {
+            Id = Id, Question = "q", Request = Guid.NewGuid().ToString(),
+            Fields = new Dictionary<string, JsonElement> { ["decision"] = JsonSerializer.SerializeToElement(decision) },
+        };
+        Assert.Equal(AnswerService.InputCut, AnswerService.InputRefusal(cut, Answer("approve")));
+        Assert.Equal(AnswerService.InputCut, AnswerService.InputRefusal(cut, Answer("approve") with { InputShown = QuestionInputs.Shown(Call) }));
+        Assert.Null(AnswerService.InputRefusal(cut, Answer("deny")));
+        Assert.Null(AnswerService.InputRefusal(cut with { Truncated = null }, Answer("approve")));
+    }
+
     [Fact]
     public void An_old_clients_Approve_which_names_no_InputShown_is_refused_as_not_shown()
     {
