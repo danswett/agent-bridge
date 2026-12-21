@@ -21,11 +21,12 @@ public sealed class ClaudeClientTests
         public bool FailWrites; // the stream stays open but writes fail
         public Exception? FailWith; // the write throws this, whatever it is
         public volatile bool Holding; // a write reached Hold and waits there
+        public readonly TaskCompletionSource Reached = new(TaskCreationOptions.RunContinuationsAsynchronously); // completes as Holding is set
         public Task? Hold; // while set and not complete, a write waits here, holding the client's write lock
         public readonly List<string> Written = []; // every line the client wrote, in order
         public async ValueTask WriteLineAsync(string line, CancellationToken ct)
         {
-            if (Hold is { } held) { Holding = true; await held; }
+            if (Hold is { } held) { Holding = true; Reached.TrySetResult(); await held; }
             if (FailWith is { } thrown) { throw thrown; }
             if (FailWrites) { throw new IOException("write failed"); }
             while (toClient.Reader.Count > 0) { await Task.Delay(5, ct); } // a line is read only after earlier ones were taken

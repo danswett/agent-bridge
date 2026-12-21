@@ -163,6 +163,40 @@ public sealed class ClaudeReviewFixTests
         Assert.Equal((Outcome.Refused, "claude:write-failed", true, 0), (later.Outcome, later.Reason, later.ProvenNoEffect, (await Now()).OpenQuestions.Count));
     }
 
+    [Fact] // Review, Dec 21: a cancel whose interrupt write blocked could not be ended by its token, and hung.
+    public async Task A_cancel_whose_interrupt_write_blocks_ends_with_its_token_and_the_line_still_goes_out_whole_once()
+    {
+        var turn = await InATurn(adapter, claude);
+        var hold = new TaskCompletionSource();
+        claude.Hold = hold.Task;
+        using var stop = new CancellationTokenSource();
+        var cancel = Cancel(turn, stop.Token);
+        await claude.Reached.Task.WaitAsync(Within); // the interrupt's own write holds the line
+        stop.Cancel();
+        var result = await cancel.WaitAsync(Within);
+        Assert.Equal((Outcome.CancelUnknown, turn, S.CancelUnknown), (result.Outcome, result.NativeId, result.State));
+        Assert.Equal(result, await Cancel(turn).WaitAsync(Within)); // spent: its line is going out
+        var send = adapter.SendAsync(Mail("after"), default); // waits behind the held write, never interleaved with it
+        (claude.Hold, _) = (null, hold.TrySetResult());
+        Assert.Contains(Interrupt, await claude.Next());
+        Assert.Contains("after", await claude.Next()); // not taken down: the line went out whole
+        Assert.False(send.IsFaulted);
+        Assert.Equal(1, claude.Written.Count(l => l.Contains(Interrupt)));
+    }
+
+    [Fact] // Review, Dec 21: a writer's own OperationCanceledException is a failed write, not the caller's cancel.
+    public async Task A_writer_that_throws_a_cancellation_not_the_callers_takes_the_adapter_down()
+    {
+        var turn = await InATurn(adapter, claude);
+        claude.FailWith = new OperationCanceledException("the writer's own");
+        using var caller = new CancellationTokenSource(); // never cancelled
+        var result = await Cancel(turn, caller.Token).WaitAsync(Within);
+        Assert.Equal((Outcome.CancelUnknown, "outcome-unknown:OperationCanceledException", S.CancelUnknown), (result.Outcome, result.Reason, result.State));
+        claude.FailWith = null;
+        var later = await adapter.SendAsync(Mail("after"), default).WaitAsync(Within);
+        Assert.Equal((Outcome.Refused, "claude:write-failed", true), (later.Outcome, later.Reason, later.ProvenNoEffect));
+    }
+
     [Fact]
     public async Task An_answer_whose_text_is_not_valid_is_refused_cleanly_and_the_question_stays_open()
     {

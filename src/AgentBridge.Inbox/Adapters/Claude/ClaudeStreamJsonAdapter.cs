@@ -399,8 +399,10 @@ public sealed class ClaudeStreamJsonAdapter(ClaudeClient client, string sessionI
                         // The line was going out. A caller that stops waiting, or an answer other than success, leaves a whole line
                         // behind; anything else is the write failing, whatever it threw, and may have left part of one: nothing more
                         // is written, as after any failed write (review, Dec 18: only an IOException took the adapter down, so the
-                        // questions were closed while it stayed up).
-                        if (e is not (OperationCanceledException or ClaudeException)) { dropped = Broken(); }
+                        // questions were closed while it stayed up). A cancellation is the caller's only when it is this cancel's own
+                        // token (review, Dec 21: one the writer threw passed for the caller's and left the adapter up).
+                        var callers = e is OperationCanceledException oce && ct.IsCancellationRequested && oce.CancellationToken == ct;
+                        if (!callers && e is not ClaudeException) { dropped = Broken(); }
                     }
                 }
             }

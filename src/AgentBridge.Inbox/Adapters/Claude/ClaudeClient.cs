@@ -112,19 +112,27 @@ public sealed class ClaudeClient(IAcpLines lines)
     public Task<bool> RespondAsync(string requestId, string response, CancellationToken ct, Func<bool>? still = null) =>
         response.AsSpan().IndexOfAny('\r', '\n') >= 0 ? throw new ArgumentException("claude: a response is one line", nameof(response)) :
         WriteAsync($"{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",\"request_id\":\"{JsonEncodedText.Encode(requestId)}\",\"response\":{response}}}}}", ct, still);
-    // ct ends the wait for the line and nothing else: a write that has begun is never abandoned part-way (review, Dec 18: a cancel's
-    // token reached the line writer).
+    // ct ends the waits and never the write: a write that has begun is never abandoned part-way (review, Dec 18: a cancel's token
+    // reached the line writer). A caller that stops waiting on a write that blocks (review, Dec 21: a cancel could hang on it) leaves it
+    // holding the line until it ends, so nothing is written alongside it; if it then fails, part of a line may be on the stream, and
+    // every later write fails as after the stream closed.
     async Task<bool> WriteAsync(string line, CancellationToken ct, Func<bool>? still = null)
     {
         // Request ids are fixed ASCII or encoded, and the JSON is unindented with control characters escaped, so the line has no embedded newline.
         await writes.WaitAsync(ct);
+        Task? write = null;
         try
         {
             if (still?.Invoke() == false) { return false; }
-            await (closed ? throw new IOException("claude transport closed") : lines.WriteLineAsync(line, CancellationToken.None));
+            write = closed ? throw new IOException("claude transport closed") : lines.WriteLineAsync(line, CancellationToken.None).AsTask();
+            await write.WaitAsync(ct);
             return true;
         }
-        finally { writes.Release(); }
+        finally
+        {
+            if (write is null || write.IsCompleted) { writes.Release(); }
+            else { _ = write.ContinueWith(t => { if (!t.IsCompletedSuccessfully) { _ = t.Exception; closed = true; } writes.Release(); }, TaskScheduler.Default); }
+        }
     }
     static JsonElement Prop(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) ? v : default;
     static string? Text(JsonElement e, string name) => Prop(e, name) is { ValueKind: JsonValueKind.String } v ? v.GetString() : null;
