@@ -82,7 +82,8 @@ public sealed partial class ReplyService
             InjectionResult result;
             try { result = await ResumeKeysAsync(t.Pid, plan); }
             catch (Exception e) { log($"the injector failed taking back a stopped handoff: {e.GetType().Name}"); return "composer-unverified"; }
-            if (result.Status != InjectionStatus.Typed) { return "composer-unverified"; }
+            // #8624: a press its own fence stopped because the transcript moved meets a moved transcript, never offered again.
+            if (result.Status != InjectionStatus.Typed) { return t.Unchanged() ? "composer-unverified" : TranscriptAdvanced; }
             t.Pressed = true;
             await Task.Delay(options.PollInterval, options.Time);
         }
