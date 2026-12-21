@@ -262,18 +262,25 @@ internal sealed partial class DeliveryLaneScheduler
             var latest = demoted.Length > 0 && record.State == "demoted" ? null :
                 state == DeliveryOfferState.Unconfirmed && record.Reason is { } typed && (typed == TypedUnconfirmed || typed.StartsWith(TypedUnconfirmed + "; ", StringComparison.Ordinal))
                     ? $"unconfirmed: {TypedUnconfirmed} since {record.RecordedAt:O}{typed[TypedUnconfirmed.Length..]}" : record.Reason;
+            var refusal = state == DeliveryOfferState.Queued ? TargetRefusal?.Invoke(target) : null;
             var text = (demoted + (latest ?? (state == DeliveryOfferState.Pending ? "Memory only; not durable acceptance." :
+                refusal is not null ? "held: " + refusal :
                 state == DeliveryOfferState.Queued ? DraftHeld(target) ? HeldText : QueuedText :
                 state == DeliveryOfferState.Dropped ? "Restart: pending payload unavailable." : null))).Trim();
             var overdue = state is DeliveryOfferState.Queued or DeliveryOfferState.Pending && time.GetUtcNow() - record.Header.At > OverdueAfter;
             return new(state, text.Length > 0 ? text : null,
                 terminal?.Code ?? (terminal?.Outcome == "targetEnded" ||
                     state == DeliveryOfferState.Dropped && record.Reason == "targetEnded" ? "targetEnded" : null), terminal?.At)
-            { Overdue = overdue, Deferral = overdue ? LaneDeferral(target) : null };
+            {
+                Overdue = overdue,
+                Deferral = !overdue ? null : refusal is not null ? new("targetRefusesInput", refusedSince.GetValueOrDefault(target, record.Header.At)) : LaneDeferral(target),
+            };
         }
     }
 
     internal const string QueuedText = "accepted; typing at next safe point";
+    // #9085: when dispatch first found the target refusing input (elevated); cleared once it accepts. Guarded by sync.
+    readonly Dictionary<string, DateTimeOffset> refusedSince = new(StringComparer.Ordinal);
     // R7: a lane held two minutes by text in the target's input box says so, not "accepted", so the sender sees the real state.
     internal const string HeldText = "held: input box not empty";
     static readonly TimeSpan OverdueAfter = TimeSpan.FromSeconds(30);
@@ -316,7 +323,7 @@ internal sealed partial class DeliveryLaneScheduler
         lanes.Urgent.RemoveAll(i => i.Header.Id == id);
         lanes.Queueable.RemoveAll(i => i.Header.Id == id);
         oversize.Remove(id);
-        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); }
+        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); refusedSince.Remove(session); }
     }
 
     // Damage or a held UUID refuses admission: the item leaves the lane unwritten, nothing latches, and Query (even after a repair) says mailbox-damaged.
@@ -433,7 +440,7 @@ internal sealed partial class DeliveryLaneScheduler
                         lanes.Urgent.RemoveAll(pending => settled.Contains(pending.Header.Id));
                         lanes.Queueable.RemoveAll(pending => settled.Contains(pending.Header.Id));
                         // A drained lane ends any parked episode, as RemoveItem does (#6335 review).
-                        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); }
+                        if (lanes.Urgent.Count + lanes.Queueable.Count == 0) { deferrals.Remove(session); refusedSince.Remove(session); }
                     }
                     NoteReadiness(session, (null, null), ready: true);
                     return LaneResult.Waiting;
@@ -445,6 +452,9 @@ internal sealed partial class DeliveryLaneScheduler
                 }
                 // Mailbox-default PR2: agent and system mail waits for its probe (ProbeReady types it) and through the probe's window.
                 if (Probing(session) is not null || Unfiled(session)) { return LaneResult.Waiting; }
+                // #9085: the host never types into a session it may not (elevated); the queue waits, and status says why.
+                if (TargetRefusal?.Invoke(session) is not null) { refusedSince.TryAdd(session, time.GetUtcNow()); return LaneResult.Waiting; }
+                refusedSince.Remove(session);
                 var box = screen(session);
                 agent = Adapter(session);
                 var selected = QueueSubmitPolicy.Select(agent, DeliveryTerminalKind.Unknown, box.Idle, box.Empty, head.Header.Priority == "urgent");

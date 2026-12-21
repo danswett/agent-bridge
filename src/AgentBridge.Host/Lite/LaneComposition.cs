@@ -106,6 +106,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal Func<bool>? MailboxOff { get; init; }
     // A stuck mailbox hold's flag (stuck session, text), offered to this host's Chief session if it runs one (LiteComposition).
     internal Action<string, string>? Flag { get; init; }
+    // #9085: the target guard's refusal for a session (elevated, or unreadable), so its queue waits and says why.
+    internal Func<string, string?>? TargetRefusal { get; init; }
     internal TargetTypingRate TypingRate { get; }
 
     // The screen snapshots the scheduler admits from; a pump awaits Screens.RefreshAsync(target) before it asks for a delivery.
@@ -194,7 +196,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
                 queue?.CollectScratch(journal, log);
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, RefreshScreen = session => Screens.RefreshAsync(session), QueueStore = queue, Log = log, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled), Flag = Flag };
+                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, RefreshScreen = session => Screens.RefreshAsync(session), QueueStore = queue, Log = log, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, TargetRefusal = TargetRefusal, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled), Flag = Flag };
                 if (mailbox is not null) { mailbox.ReaderChanged += ReaderChanged; }
                 if (queue is not null)
                 { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = item.Owner is not null ? OwnerRecovery?.Invoke(item) : recovery?.Invoke(item); return (() => Enabled() && fence?.Current() == true, () => fence?.Revoked() != false); }); orphanSweep = scheduler.StartOrphanSweep(); }
