@@ -126,7 +126,7 @@ export class Relay {
         this.onPresence?.(Array.isArray(m.devices) ? m.devices : [], Array.isArray(m.known) ? m.known : null, m.pending === true);
       } else if (m.t === 'roster') {
         const p = this.#rosters.get(m.id);
-        if (p) {
+        if (typeof p === 'function') {
           this.#rosters.delete(m.id);
           p({ mode: typeof m.mode === 'string' ? m.mode : null });
         }
