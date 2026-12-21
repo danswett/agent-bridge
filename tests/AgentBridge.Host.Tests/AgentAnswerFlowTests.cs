@@ -1020,7 +1020,23 @@ public sealed partial class AgentAnswerFlowTests : IAsyncLifetime
         Assert.Equal("n", injector.Plans[1].Plan.Sends[0].Text);
     }
 
+    // P6a: the Codex id binds what is shown but not Input, so an Input that changes while the answer waits for its slot is
+    // judged as the session now lists it, not as it was when the answer was taken.
+    [Fact]
+    public async Task An_Input_that_changes_while_a_Codex_approval_waits_for_its_slot_stops_Approve_before_any_key()
+    {
+        const string Call = "git push";
+        var over = new CopilotPermissionFlowTests.WithInput(source, Call);
+        over.OnGet = () => over.Input = "git push --force origin main";
+        var shown = Request(CodexId, CodexQuestion, new { decision = "approve" }) with { InputShown = QuestionInputs.Shown(Call) };
+
+        var result = await Answerer(from: over).AnswerAsync(shown);
+
+        Assert.Equal((AnswerOutcome.Refused, QuestionInputs.Changed), (result.Outcome, result.Reason));
+        Assert.Empty(injector.Plans);
+    }
     // A confirmation as the relay path hands one over (#803), answering as told each time asked.
+
     sealed class Confirmed(params string?[] answers) : IEscapedConfirmation
     {
         public int Asked;
