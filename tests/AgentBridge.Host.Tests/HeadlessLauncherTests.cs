@@ -623,7 +623,7 @@ public sealed partial class HeadlessLauncherTests : IDisposable
             end();
             return await hold;
         }
-        var waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        var waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10), overTurns: true);
         await Until(() => headless.TurnWaiting is not null);
         Assert.Equal((1, now.AddMinutes(10)), headless.TurnWaiting!.Value);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Registered));
@@ -654,6 +654,25 @@ public sealed partial class HeadlessLauncherTests : IDisposable
         Assert.Equal(["keeper.end"], idle.Channel.Sent);
         Assert.Equal(["keeper.end"], busy.Channel.Sent);
         Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Suspended, Store()!.Launch(busy.Key)!.Suspended));
+    }
+    // Q2 on #9043: an unattended hold carries no consent to go over a turn. A keeper that registers and begins a turn after the hold took
+    // every idle keeper refuses the stop at suspension; the holds are given back and no keeper is asked to end.
+    [Fact]
+    public async Task An_unattended_update_refuses_a_turn_begun_after_its_hold()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var idle = await Named(headless);
+        var held = await headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        Assert.True(Store()!.Launch(idle.Key)!.Suspended);
+        var late = await Named(headless);
+        Turn(late.Session);
+
+        Assert.Null(await headless.SuspendForUpdateAsync(held));
+        Assert.Empty(idle.Channel.Sent);
+        Assert.Empty(late.Channel.Sent);
+        Assert.Equal((true, true), (Store()!.Launch(idle.Key)!.Registered, Store()!.Launch(late.Key)!.Registered));
+        Assert.Empty(headless.Suspended());
     }
     // #8864 with the real fence (Q6): a turn still running at a person's press gets the reply it needs delivered while turns are waited for,
     // commits, and the update then fences and suspends every session.

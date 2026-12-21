@@ -560,9 +560,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             else
             {
                 holds.AddRange(held.Take());
-                var (_, late) = current.SuspendIdle([.. keepers.Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
+                var (busy, late) = current.SuspendIdle([.. keepers.Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
                 holds.AddRange(late);
                 Holding(late);
+                // Q2: a keeper that registered and began a turn after an unattended hold refuses the stop; no turn is cut without a press.
+                if (!held.OverTurns && busy.Count > 0)
+                {
+                    log($"not stopping for the update yet: {busy.Count} headless session(s) began a turn while it waited");
+                    GiveBack(current, holds);
+                    return null;
+                }
                 foreach (var h in holds) { keepers[h.Request] = h.Keeper; }
                 suspended = [.. holds.Select(h => h.Request)];
                 var inTurn = keepers.Where(k => !suspended.Contains(k.Key)).ToList();
@@ -607,7 +614,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // turn left to SuspendForUpdateAsync; an unattended install gives every hold back and throws TurnsBusyException. Disposing gives them back.
     public async Task<TurnHold> HoldTurnsAsync(TimeSpan wait, CancellationToken ct = default, bool overTurns = false)
     {
-        if (Existing() is not { } current) { return new(this, null, []); }
+        if (Existing() is not { } current) { return new(this, null, [], overTurns); }
         List<KeeperHold> holds = [];
         try
         {
@@ -624,14 +631,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                         throw new TurnsBusyException(busy, wait);
                     }
                     log($"stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min");
-                    return new(this, current, holds);
+                    return new(this, current, holds, overTurns);
                 }
                 var (inTurn, held) = current.SuspendIdle([.. Connected(current).Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
                 holds.AddRange(held);
                 Holding(held);
                 busy = inTurn.Count;
                 TurnWaiting = busy == 0 ? null : (busy, until);
-                if (busy == 0) { return new(this, current, holds); }
+                if (busy == 0) { return new(this, current, holds, overTurns); }
                 await Task.Delay(KeeperCheck, ct);
             }
         }
@@ -639,8 +646,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         finally { TurnWaiting = null; }
     }
 
-    public sealed class TurnHold(HeadlessLauncher owner, InboxStore? store, List<KeeperHold> holds) : IDisposable
+    // OverTurns: a person's press, consent to go over a turn (Q2). Without it a turn found at suspension refuses the stop, as before #9043.
+    public sealed class TurnHold(HeadlessLauncher owner, InboxStore? store, List<KeeperHold> holds, bool overTurns = false) : IDisposable
     {
+        internal bool OverTurns { get; } = overTurns;
         List<KeeperHold>? holds = holds;
         internal IReadOnlyList<KeeperHold> Take() => Interlocked.Exchange(ref holds, null) ?? [];
         public void Dispose() { if (Interlocked.Exchange(ref holds, null) is { } given && store is not null) { owner.GiveBack(store, given); } }
