@@ -310,6 +310,35 @@
                                                         <FontIcon Glyph="{x:Bind HealthIcon, Mode=OneWay}" FontSize="14" VerticalAlignment="Top" Margin="0,2,0,0" Foreground="{ThemeResource AbText2}" AutomationProperties.AccessibilityView="Raw" />
                                                         <TextBlock Grid.Column="1" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" TextWrapping="Wrap" Text="{x:Bind HealthText, Mode=OneWay}" />
                                                     </Grid>
+                                                    <!-- The host's figures, a figure it did not send left out; the last ones measured greyed (AbText3) with
+                                                         "Last measured …" saying so in words. Then the measurement and its age, from the record.
+                                                         Over the widest of them, unseen, so the card keeps its height whatever they say (rule 14). -->
+                                                    <Grid>
+                                                    <TextBlock Style="{StaticResource AbTypeMeta}" TextWrapping="Wrap" Opacity="0" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw" Text="{x:Bind HealthReserve}" />
+                                                    <StackPanel>
+                                                    <TextBlock
+                                                        Style="{StaticResource AbTypeMeta}"
+                                                        Foreground="{ThemeResource AbText2}"
+                                                        TextWrapping="Wrap"
+                                                        AutomationProperties.AutomationId="MachineFigures"
+                                                        Text="{x:Bind HealthFigures, Mode=OneWay}"
+                                                        Visibility="{x:Bind local:Ui.Show(FiguresShown), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                    <TextBlock
+                                                        Style="{StaticResource AbTypeMeta}"
+                                                        Foreground="{ThemeResource AbText3}"
+                                                        TextWrapping="Wrap"
+                                                        AutomationProperties.AutomationId="MachineFiguresGreyed"
+                                                        Text="{x:Bind HealthFigures, Mode=OneWay}"
+                                                        Visibility="{x:Bind local:Ui.Show(FiguresGreyed), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                    <TextBlock
+                                                        Style="{StaticResource AbTypeMeta}"
+                                                        Foreground="{ThemeResource AbText2}"
+                                                        TextWrapping="Wrap"
+                                                        AutomationProperties.AutomationId="MachineMeasured"
+                                                        Text="{x:Bind HealthNote, Mode=OneWay}"
+                                                        Visibility="{x:Bind local:Ui.Some(HealthNote), Mode=OneWay, FallbackValue=Collapsed}" />
+                                                    </StackPanel>
+                                                    </Grid>
                                                     <!-- Can run: the host's agents, models, efforts and contexts; hidden when not reported (rule 4). -->
                                                     <StackPanel Spacing="2" Margin="0,4,0,0" AutomationProperties.AutomationId="MachineCanRun" Visibility="{x:Bind local:Ui.Show(HasCanRun), Mode=OneWay}">
                                                         <local:DisclosureButton
