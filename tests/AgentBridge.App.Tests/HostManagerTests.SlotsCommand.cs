@@ -1,5 +1,6 @@
 using AgentBridge.App.Core;
 using AgentBridge.HostLauncher;
+using AgentBridge.Local;
 using Xunit;
 
 // `agent-bridge-hostw slots on|off|status` (C6): the person's command-line form of the slot-install switch.
@@ -51,6 +52,8 @@ public sealed partial class HostManagerTests
         Assert.Equal(0, await SlotsMode.RunAsync(["slots", "off"], m, off, new StringWriter(), () => null));
         Assert.False(SlotActivation.IsOn(root));
         Assert.StartsWith("slots: off.", off.ToString());
+        // #8860: an app still running from a slot is refused by an older host in current\, so the person is told to restart it.
+        Assert.Contains("quit Slipgates and start it from the Start menu", off.ToString(), StringComparison.Ordinal);
         Assert.Contains(logs, l => l.StartsWith("slots turned on", StringComparison.Ordinal));
         Assert.Contains(logs, l => l.StartsWith("slots turned off", StringComparison.Ordinal));
         status = new StringWriter();
@@ -77,5 +80,28 @@ public sealed partial class HostManagerTests
         Assert.Contains("refused", error.ToString());
         Assert.Contains("agent session", error.ToString());
         Assert.False(File.Exists(Path.Combine(root, SlotActivation.FileName)));
+    }
+
+    // hostw is not the app, so a running host refuses its restart: off still turns slots off, but says the host was not
+    // moved and exits 3, never "done".
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task Slots_off_says_a_host_that_refused_its_restart_was_not_moved_and_exits_3()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var root = Path.Combine(app, "install");
+        var m = ActivatedInstall(root);
+        host.Start();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException("refused: stopping and restarting are for the person, from the Agent Bridge app"));
+        var output = new StringWriter();
+        var error = new StringWriter();
+
+        Assert.Equal(3, await SlotsMode.RunAsync(["slots", "off"], m, output, error, () => null));
+
+        Assert.False(SlotActivation.IsOn(root));
+        Assert.Contains("0 host(s) restarted", output.ToString());
+        Assert.Contains("1 running host(s) were NOT restarted", error.ToString());
+        Assert.Contains("for the person", error.ToString());
+        Assert.Empty(processes.Started);
     }
 }
