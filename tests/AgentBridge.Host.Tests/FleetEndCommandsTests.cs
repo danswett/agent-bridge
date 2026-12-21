@@ -278,6 +278,39 @@ public sealed class FleetEndCommandsTests
         Assert.Equal(2, result.Exit);
         Assert.Empty(calls);
         Assert.DoesNotContain(file, result.Output + result.Error);
+        Assert.Contains("fleet end: --session-ids-file could not be read", result.Error);
+        Assert.Contains("error=ArgumentRefused", result.Error);
+    }
+
+    // #9080 review: batch validation names the selector that carried the ids, never the file path.
+    [Theory]
+    [InlineData("fleet end: --session-ids-file needs 1 to 200 session ids", "")]
+    [InlineData("fleet end: --session-ids-file has an invalid session id", "bogus")]
+    [InlineData("fleet end: --session-ids-file has duplicate or ambiguous session ids", "0000000112344567\n0000000112344567")]
+    public async Task Ids_file_validation_failures_name_the_file_flag(string expected, string content)
+    {
+        var file = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(file, content);
+            var result = await Run(["--session-ids-file", file, "--json"]);
+            Assert.Equal(2, result.Exit);
+            Assert.Empty(calls);
+            Assert.Contains(expected, result.Error);
+            Assert.DoesNotContain(file, result.Output + result.Error);
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Theory]
+    [InlineData("fleet end: --session-id has an invalid session id", "--session-id", "invalid")]
+    [InlineData("fleet end: --session-id has duplicate or ambiguous session ids",
+        "--session-id", "0000000112344567", "--session-id", "0000000112344567")]
+    public async Task Session_id_validation_failures_name_the_flag(string expected, params string[] args)
+    {
+        var result = await Run([.. args, "--json"]);
+        Assert.Equal(2, result.Exit);
+        Assert.Contains(expected, result.Error);
     }
 
     [Theory]

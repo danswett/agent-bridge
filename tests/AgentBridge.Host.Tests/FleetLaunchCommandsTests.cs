@@ -401,6 +401,10 @@ public sealed class FleetLaunchCommandsTests
             (_, _) => throw new InvalidOperationException("sent"), new StringReader("")));
         Assert.StartsWith("usage: fleet launch ", output.ToString());
         Assert.Contains("--request", output.ToString());
+        // #9080 review: the exclusive modes are alternatives, not one combined synopsis.
+        Assert.Contains("(--name <name> --workspace <name|path> | --resume <session id> [--name <name>])", output.ToString());
+        Assert.Contains("or: fleet launch --json <file|-> [--profile <name>] [--wait [seconds]]", output.ToString());
+        Assert.DoesNotContain("[--resume", output.ToString());
         Assert.Empty(error.ToString());
     }
 

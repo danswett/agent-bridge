@@ -181,11 +181,12 @@ public static class FleetLaunchCommands
     // A refusal before any send that names its argument; fleet end (#9072) uses it too.
     internal sealed class ArgumentRefused(string why) : ArgumentException(why);
 
-    internal const string Usage = "usage: fleet launch [--grant <uuid>] --request <uuid> --name <name> --workspace <name|path> --agent <id>"
-        + " [--target <node id>] [--resume <session id>] [--replaces <session id>] [--role <class>] [--model <id>] [--effort <level>]"
+    internal const string Usage = "usage: fleet launch [--grant <uuid>] --request <uuid>"
+        + " (--name <name> --workspace <name|path> | --resume <session id> [--name <name>]) --agent <id>"
+        + " [--target <node id>] [--replaces <session id>] [--role <class>] [--model <id>] [--effort <level>]"
         + " [--context <tier>] [--permissions <mode>] [--launch-profile <name>] [--display-role <role>] [--claim <text>]"
         + " [--prompt <text> | --prompt-file <path|->] [--isolated] [--end-when-idle] [--headless | --typed] [--wait [seconds]]"
-        + " [--profile <name>] [--json <file|->]";
+        + " [--profile <name>]\n   or: fleet launch --json <file|-> [--profile <name>] [--wait [seconds]]";
 
     static async Task<(FleetLaunchInput Input, string Profile, TimeSpan? Wait)> ParseAsync(IReadOnlyList<string> args, TextReader input,
         Func<string, Stream>? openPromptFile, Func<Stream>? standardInput, string root)

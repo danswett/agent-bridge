@@ -163,16 +163,39 @@ public static class FleetEndCommands
         if (seen.Contains("--session-id") && seen.Contains("--session-ids-file")) { Refuse("--session-id cannot be combined with --session-ids-file"); }
         if (values.TryGetValue("session-ids-file", out var file))
         {
-            if (string.IsNullOrWhiteSpace(file) || new FileInfo(file).Length > 16384) { Refuse("--session-ids-file must name a file of at most 16384 bytes"); }
-            using var reader = File.OpenText(file);
-            // Bound the actual read too: the file may grow after the metadata check.
-            var text = new char[16385];
-            var count = reader.ReadBlock(text, 0, text.Length);
-            if (count > 16384) { Refuse("--session-ids-file must name a file of at most 16384 bytes"); }
-            using var lines = new StringReader(new string(text, 0, count));
+            if (string.IsNullOrWhiteSpace(file)) { Refuse("--session-ids-file must name a file of at most 16384 bytes"); }
+            string? content = null;
+            try
+            {
+                if (new FileInfo(file).Length <= 16384)
+                {
+                    using var reader = File.OpenText(file);
+                    // Bound the actual read too: the file may grow after the metadata check.
+                    var text = new char[16385];
+                    var count = reader.ReadBlock(text, 0, text.Length);
+                    if (count <= 16384) { content = new string(text, 0, count); }
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException
+                or ArgumentException and not FleetLaunchCommands.ArgumentRefused)
+            {
+                // The path is the caller's, so it is never echoed back.
+                Refuse("--session-ids-file could not be read");
+            }
+            if (content is null) { Refuse("--session-ids-file must name a file of at most 16384 bytes"); }
+            using var lines = new StringReader(content!);
             while (lines.ReadLine() is { } line) { sessions.Add(line); }
         }
-        IReadOnlyList<string>? targets = batch ? AgentBridge.Protocol.FleetEndBatchRequest.Create(sessions).Sessions : null;
+        IReadOnlyList<string>? targets = null;
+        if (batch)
+        {
+            try { targets = AgentBridge.Protocol.FleetEndBatchRequest.Create(sessions).Sessions; }
+            catch (System.Text.Json.JsonException e) when (e.Message.StartsWith("batch end", StringComparison.Ordinal))
+            {
+                // Name the flag the caller used, not the wire request's "batch end".
+                Refuse((file is null ? "--session-id" : "--session-ids-file") + e.Message["batch end".Length..]);
+            }
+        }
         if (!Identity.IsValidProfile(profile)) { Refuse("--profile is not a valid profile name"); }
         if (request is null) { Refuse("missing --request"); }
         if (!Guid.TryParseExact(request, "D", out var requestId) || requestId == Guid.Empty) { Refuse("--request must be a non-zero uuid"); }
