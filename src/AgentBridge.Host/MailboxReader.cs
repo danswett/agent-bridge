@@ -57,6 +57,9 @@ internal sealed class MailboxReader
     internal MailboxReader(MailboxStore store, DeliveryJournal journal, DeliveryQueueStore queue, Func<DeliveryQueueItem, bool> authorized,
         Func<IReadOnlyList<InboxSession>> live, Action<string> log) : this(store, journal, queue.TryLoad, authorized, live, log) { }
 
+    // Whether a message with no retained offer fence (a restart's recovery) may be read: what the composition wired.
+    internal bool Authorized(DeliveryQueueItem item) => authorized(item);
+
     // Unread messages only, up to `through`; nothing is committed until the reader sends the page token back.
     internal InboxReply Read(string? session, ProcessAncestry caller, string? through = null, Action<InboxSession>? served = null) => Locked(session, caller, (bound, alive) =>
     {
@@ -195,7 +198,14 @@ internal sealed class MailboxReader
                 : new MailboxChange(e.Id, "read-part", Part: page.Part, End: e.Ends![page.Part - 1]))
             .Concat(entries.Where(e => e is { State: "dropped", Reason: "ttl", Page: null } && expired.Contains(e.Id))
                 .Select(e => new MailboxChange(e.Id, "reported", Page: evidence))).ToArray();
-        if (changes.Length > 0) { store.Commit(bound.Id, changes); }
+        if (changes.Length > 0)
+        {
+            store.Commit(bound.Id, changes);
+            // The one place a read advances: ids and counts only, so a lost range can be traced to the read that took it.
+            var read = changes.Where(c => c.State is "read" or "read-part").Select(c => entries.First(e => e.Id == c.Id).M).Order().ToArray();
+            log(string.Create(CultureInfo.InvariantCulture,
+                $"inbox read advanced: session={bound.Id} through={page.Reply.Through} read={(read.Length == 0 ? "none" : string.Join(',', read.Select(m => "m" + m)))}{(page.Part > 0 ? $" part={page.Part}" : "")} reported={changes.Length - read.Length} page={token}"));
+        }
         page.Committed = true;
         return new InboxReply(Page: token);
     });
@@ -259,10 +269,10 @@ internal sealed class MailboxReader
         var reason = caller.Processes.Count == 0 || !caller.Complete || sessions.Any(s => caller.Processes.Any(p => p.Id == s.Process.Id &&
                 (p.StartedAt is null || s.Process.StartedAt is null))) ? "ancestry-unreadable"
             : matches.Length > 1 ? "ancestry-ambiguous"
-            : matches.Length == 0 || matches[0].Id != session ? "session-mismatch" : null;
+            : matches.Length == 0 || !FleetSessionId.Names(session, matches[0].Id) ? "session-mismatch" : null;
         if (reason is null) { refused = new(); return matches[0]; }
         // A named id is logged only when it is a live session's, never as the caller typed it.
-        var named = sessions.Any(s => s.Id == session) ? session : "unknown";
+        var named = sessions.FirstOrDefault(s => FleetSessionId.Names(session, s.Id))?.Id ?? "unknown";
         refused = Refuse(reason, $"session={named} ancestry={string.Join(',', matches.Select(m => m.Id))}");
         return null;
     }
@@ -337,7 +347,7 @@ internal sealed class MailboxReader
 
     // Escaped ASCII, at most 64 bytes, so 17 summary lines stay well inside the 4 KiB fixed cap.
     static string Clip(string sender) => Uri.EscapeDataString(sender) is var s && s.Length > 64 ? s[..64] : s;
-    static string Heading(string cls) => $"[ab:section={cls}]\n{Sections.First(s => s.Class == cls).Heading}\n\n";
+    internal static string Heading(string cls) => $"[ab:section={cls}]\n{Sections.First(s => s.Class == cls).Heading}\n\n";
     static string End(string token, long through, bool more) =>
         string.Create(CultureInfo.InvariantCulture, $"end page={token} through=m{through} more={(more ? "true" : "false")}");
     static string HeldLine(int[] tally) => tally.Sum(t => (long)t) is var n and > 0 ? string.Create(CultureInfo.InvariantCulture,

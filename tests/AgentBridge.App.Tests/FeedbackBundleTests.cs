@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using System.Text.Json;
 using AgentBridge.App.Core.Feedback;
 using Xunit;
@@ -23,7 +23,11 @@ public class FeedbackBundleTests
         public bool IgnoreCancel;
         public bool FailTurns;
         public IReadOnlyList<string>? Journal;
+        public IReadOnlyList<string>? WideJournal;
+        public string? LastState;
         public IReadOnlyList<string>? Crashes;
+        public IReadOnlyList<string>? Wer;
+        public IReadOnlyList<string>? Events;
         public IReadOnlyList<FeedbackSessionTurn>? Turns;
         public FeedbackEnvironment? Env;
         public IReadOnlyList<FeedbackAgent>? Agents;
@@ -41,19 +45,24 @@ public class FeedbackBundleTests
         {
             if (Hang) { await Task.Delay(Timeout.Infinite, ct); }
             if (IgnoreCancel) { await Task.Delay(Timeout.Infinite); }
-            if (Junk) { return Enumerable.Repeat(new string((char)1, 400), 200).ToList(); }
+            if (Junk) { return Enumerable.Repeat(string.Join(' ', Enumerable.Repeat(new string('\u0378', 99), 4)), 200).ToList(); }
             if (FailJournal) { throw new IOException(@"C:\Users\alice\secret.log"); }
             if (Journal is not null) { return Journal; }
             return ["connected", $"Authorization: Bearer {Secret}", @"opened C:\Users\alice\repos\x", "mail bob@example.com"];
         }
-        public Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>(Crashes ?? (Junk ? Enumerable.Repeat(new string((char)1, 8000), 5).ToList() : [$"System.Exception: boom token={Secret} at C:\\Users\\alice\\a.cs"]));
+        public async Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, bool wide, CancellationToken ct) => new(wide && WideJournal is not null ? WideJournal : await JournalTailAsync(FeedbackLimits.MaxJournalLines, ct), LastState);
+        public Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>(Crashes ?? (Junk ? Enumerable.Repeat(new string((char)1, 8000), 5).ToList() : [$"2026-11-08T01:59:00.0000000-08:00 System.InvalidOperationException 0x80131509\n   at AgentBridge.App.Core.Feedback.Probe.Run(String x) in C:\\Users\\alice\\a.cs:line 4\nboom token={Secret}"]));
         public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int max, CancellationToken ct) => FailTurns ? throw new IOException("x") : Task.FromResult(Turns);
+        public Task<IReadOnlyList<string>?> WerRecordsAsync(int max, CancellationToken ct) => Task.FromResult(Wer);
+        public Task<IReadOnlyList<string>?> EventLogRecordsAsync(int max, CancellationToken ct) => Task.FromResult(Events);
     }
 
     static Task<FeedbackGatherResult> Gather(Fake f, FeedbackRequest? r = null, TimeSpan? timeout = null, CancellationToken ct = default)
         => new FeedbackBundleSource(f, () => new DateTimeOffset(2026, 11, 8, 10, 0, 0, TimeSpan.Zero), timeout).GatherAsync(r ?? new FeedbackRequest(), null, ct);
 
     static FeedbackBundle Ready(FeedbackGatherResult r) => Assert.IsType<FeedbackGatherResult.Ready>(r).Bundle;
+
+    static string[] Journal(JsonDocument doc) => [.. doc.RootElement.GetProperty("journal").EnumerateArray().Select(l => l.GetString()!)];
 
     [Fact]
     public async Task A_random_bundle_id_that_spells_a_credential_is_replaced_before_preview()
@@ -142,7 +151,7 @@ public class FeedbackBundleTests
     }
 
     [Fact]
-    public async Task Sensitive_journal_and_crash_classes_are_omitted_whole()
+    public async Task Sensitive_journal_entries_are_masked_in_place_and_crash_records_send_no_free_text()
     {
         var source = new Fake
         {
@@ -151,23 +160,23 @@ public class FeedbackBundleTests
         };
         var bundle = Ready(await Gather(source));
         using var doc = JsonDocument.Parse(bundle.Text);
-        Assert.Equal(FeedbackBundleSource.JournalOmitted, doc.RootElement.GetProperty("journal").GetString());
-        Assert.Equal(FeedbackBundleSource.CrashOmitted, doc.RootElement.GetProperty("crashes").GetString());
+        // Untimed lines are one entry, so the whole of it is masked.
+        Assert.Equal([FeedbackBundleSource.LineMasked], Journal(doc));
+        Assert.All(doc.RootElement.GetProperty("crashes").EnumerateArray(), c => Assert.Equal("time unknown\nno exception recognized", c.GetString()));
         Assert.DoesNotContain("safe stack frame", bundle.Text);
-        Assert.Contains("left out", bundle.Items.Single(i => i.Id == "journal").Summary);
-        Assert.Contains("left out", bundle.Items.Single(i => i.Id == "crashes").Summary);
+        Assert.Contains("app's own code", bundle.Items.Single(i => i.Id == "crashes").Summary);
         Assert.DoesNotContain("TAIL", bundle.Text);
         Assert.DoesNotContain("q7R2", bundle.Text);
         Assert.False(FeedbackRedactor.BundleHasSecret(bundle.Text));
     }
 
     [Fact]
-    public async Task A_sensitive_name_before_the_journal_tail_omits_the_whole_journal()
+    public async Task A_sensitive_name_masks_its_whole_log_entry_with_its_continuation_lines()
     {
-        var source = new Fake { Journal = ["password=", "MapleBoat7!", .. Enumerable.Repeat("connected", 199)] };
+        var source = new Fake { Journal = ["password=", "MapleBoat7!", .. Enumerable.Repeat("connected", 250)] };
         var bundle = Ready(await Gather(source));
         using var doc = JsonDocument.Parse(bundle.Text);
-        Assert.Equal(FeedbackBundleSource.JournalOmitted, doc.RootElement.GetProperty("journal").GetString());
+        Assert.Equal([FeedbackBundleSource.LineMasked], Journal(doc));
         Assert.DoesNotContain("MapleBoat7!", bundle.Text);
     }
 
@@ -187,13 +196,12 @@ public class FeedbackBundleTests
         var source = new Fake { Journal = [], Crashes = ["failure\npassword=", "MapleBoat7!", "safe"] };
         var bundle = Ready(await Gather(source));
         using var doc = JsonDocument.Parse(bundle.Text);
-        Assert.Equal(FeedbackBundleSource.CrashOmitted, doc.RootElement.GetProperty("crashes").GetString());
-        Assert.Equal(FeedbackBundleSource.CrashOmitted, bundle.Items.Single(i => i.Id == "crashes").Summary);
+        Assert.Equal(3, doc.RootElement.GetProperty("crashes").GetArrayLength());
         Assert.DoesNotContain("MapleBoat7!", bundle.Text);
     }
 
     [Fact]
-    public async Task Sensitive_names_split_across_adjacent_items_omit_each_whole_class()
+    public async Task Sensitive_names_split_across_adjacent_items_are_not_sent()
     {
         var source = new Fake
         {
@@ -204,8 +212,7 @@ public class FeedbackBundleTests
         };
         var bundle = Ready(await Gather(source, new FeedbackRequest { SessionTurnsFor = "s" }));
         using var doc = JsonDocument.Parse(bundle.Text);
-        Assert.Equal(FeedbackBundleSource.JournalOmitted, doc.RootElement.GetProperty("journal").GetString());
-        Assert.Equal(FeedbackBundleSource.CrashOmitted, doc.RootElement.GetProperty("crashes").GetString());
+        Assert.Equal([FeedbackBundleSource.LineMasked], Journal(doc));
         Assert.Equal(FeedbackBundleSource.TurnsOmitted, doc.RootElement.GetProperty("sessionTurns").GetString());
         Assert.DoesNotContain("journal-value", bundle.Text);
         Assert.DoesNotContain("crash-value", bundle.Text);
@@ -213,7 +220,7 @@ public class FeedbackBundleTests
     }
 
     [Fact]
-    public async Task Each_class_is_omitted_if_any_item_exceeds_its_bound()
+    public async Task The_turn_class_is_omitted_if_any_item_exceeds_its_bound_and_a_long_log_line_is_masked_and_cut()
     {
         var source = new Fake
         {
@@ -223,10 +230,10 @@ public class FeedbackBundleTests
         };
         var bundle = Ready(await Gather(source, new FeedbackRequest { SessionTurnsFor = "s" }));
         using var doc = JsonDocument.Parse(bundle.Text);
-        Assert.Equal(FeedbackBundleSource.JournalOmitted, doc.RootElement.GetProperty("journal").GetString());
-        Assert.Equal(FeedbackBundleSource.CrashOmitted, doc.RootElement.GetProperty("crashes").GetString());
+        Assert.Equal(["connected", "[redacted]"], Journal(doc));
+        Assert.DoesNotContain("bbbb", bundle.Text);
         Assert.Equal(FeedbackBundleSource.TurnsOmitted, doc.RootElement.GetProperty("sessionTurns").GetString());
-        Assert.All(bundle.Items.Where(i => i.Id is "journal" or "crashes" or "sessionTurns"), i => Assert.Contains("left out", i.Summary));
+        Assert.Contains("left out", bundle.Items.Single(i => i.Id == "sessionTurns").Summary);
     }
 
     [Fact]
@@ -277,7 +284,7 @@ public class FeedbackBundleTests
     [InlineData("ｐａｓｓｗｏｒｄ：")]
     [InlineData("pass\u200bword=")]
     [InlineData("\\u0070assword\\u003d")]
-    public async Task Sensitive_names_omit_the_entire_journal_and_crash_class(string key)
+    public async Task Sensitive_names_mask_their_log_entry_and_never_reach_the_crash_fields(string key)
     {
         var source = new Fake
         {
@@ -286,8 +293,8 @@ public class FeedbackBundleTests
         };
         var bundle = Ready(await Gather(source));
         using var doc = JsonDocument.Parse(bundle.Text);
-        Assert.Equal(FeedbackBundleSource.JournalOmitted, doc.RootElement.GetProperty("journal").GetString());
-        Assert.Equal(FeedbackBundleSource.CrashOmitted, doc.RootElement.GetProperty("crashes").GetString());
+        Assert.Equal([FeedbackBundleSource.LineMasked], Journal(doc));
+        Assert.Equal("time unknown\nno exception recognized", doc.RootElement.GetProperty("crashes")[0].GetString());
         Assert.DoesNotContain("journal-value", bundle.Text);
         Assert.DoesNotContain("crash-value", bundle.Text);
         Assert.False(FeedbackRedactor.BundleHasSecret(bundle.Text));
@@ -296,13 +303,12 @@ public class FeedbackBundleTests
     [Fact]
     public async Task Items_without_sensitive_names_keep_line_redaction()
     {
-        var source = new Fake { Journal = ["connected", "mail person@example.com"], Crashes = ["failure\nmail person@example.com\nstack frame"] };
+        var source = new Fake { Journal = ["connected", "mail person@example.com"] };
         var bundle = Ready(await Gather(source));
         using var doc = JsonDocument.Parse(bundle.Text);
         var journal = doc.RootElement.GetProperty("journal");
         Assert.Equal("connected", journal[0].GetString());
-        Assert.Equal("mail [redacted]", journal[1].GetString());
-        Assert.Equal("failure\nmail [redacted]\nstack frame", doc.RootElement.GetProperty("crashes")[0].GetString());
+        Assert.Equal("mail <email>", journal[1].GetString());
     }
 
     [Fact]
@@ -321,7 +327,8 @@ public class FeedbackBundleTests
     [Fact]
     public async Task A_bundle_over_the_cap_is_refused_as_too_large()
     {
-        // Control characters stay as they are when redacted but take six bytes each as JSON escapes.
+        // Control characters stay as they are when redacted but take six bytes each as JSON escapes; the log, which masking
+        // strips of them, is filled with an unassigned character, which JSON also escapes in six bytes.
         var big = new byte[FeedbackLimits.MaxScreenshotBytes];
         Array.Copy(Png, big, Png.Length);
         var turns = Enumerable.Range(0, 20).Select(i => new FeedbackSessionTurn("user", new string((char)1, 2000), DateTimeOffset.UnixEpoch)).ToList();
@@ -392,6 +399,55 @@ public class FeedbackBundleTests
         public Task<IReadOnlyList<string>> JournalTailAsync(int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>([]);
         public Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>([]);
         public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<FeedbackSessionTurn>?>(null);
+    }
+
+    // The owner's hang (#6312): the dialog gathers from the UI thread; with a long session's turns included, no read,
+    // redaction or encoding may run there.
+    [Fact]
+    public async Task Gathering_with_a_huge_session_never_runs_on_the_callers_ui_thread()
+    {
+        using var ui = new UiThread();
+        var sources = new Watched(ui.Thread);
+        var gathered = new TaskCompletionSource<Task<FeedbackGatherResult>>();
+        ui.Post(_ => gathered.SetResult(new FeedbackBundleSource(sources).GatherAsync(
+            new FeedbackRequest { Note = "Testing feedbac", ScreenshotPng = Png, SessionTurnsFor = "s54" }, null, default)), null);
+        var result = await (await gathered.Task.WaitAsync(TimeSpan.FromSeconds(10))).WaitAsync(TimeSpan.FromSeconds(30));
+
+        Assert.IsType<FeedbackGatherResult.Ready>(result);
+        Assert.Equal(6, sources.Reads);
+        Assert.False(sources.OnUi);
+    }
+
+    sealed class UiThread : SynchronizationContext, IDisposable
+    {
+        readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback, object?)> queue = new();
+        public Thread Thread { get; }
+        public UiThread()
+        {
+            Thread = new Thread(() => { SetSynchronizationContext(this); foreach (var (d, s) in queue.GetConsumingEnumerable()) { d(s); } }) { IsBackground = true };
+            Thread.Start();
+        }
+        public override void Post(SendOrPostCallback d, object? state) => queue.Add((d, state));
+        public void Dispose() => queue.CompleteAdding();
+    }
+
+    sealed class Watched(Thread ui) : IFeedbackSources
+    {
+        int reads;
+        public int Reads => reads;
+        public bool OnUi { get; private set; }
+        void Read() { Interlocked.Increment(ref reads); OnUi |= Thread.CurrentThread == ui; }
+        public FeedbackEnvironment Environment() { Read(); return new("0.1.42", "beta", "Windows 11", "x64", 1, []); }
+        public Task<IReadOnlyList<FeedbackAgent>> DetectAgentsAsync(CancellationToken ct) { Read(); return Task.FromResult<IReadOnlyList<FeedbackAgent>>([]); }
+        public Task<IReadOnlyDictionary<string, string>> ConfigAsync(CancellationToken ct) { Read(); return Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>()); }
+        public Task<IReadOnlyList<string>> JournalTailAsync(int max, CancellationToken ct) { Read(); return Task.FromResult<IReadOnlyList<string>>(Enumerable.Repeat("connected to the host", max).ToList()); }
+        public Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken ct) { Read(); return Task.FromResult<IReadOnlyList<string>>([]); }
+        public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int max, CancellationToken ct)
+        {
+            Read();
+            return Task.FromResult<IReadOnlyList<FeedbackSessionTurn>?>(Enumerable.Range(0, max)
+                .Select(i => new FeedbackSessionTurn(i % 2 == 0 ? "user" : "assistant", string.Join(' ', Enumerable.Repeat("words of a long turn", FeedbackLimits.MaxTurnChars / 21)), DateTimeOffset.UnixEpoch.AddMinutes(i))).ToList());
+        }
     }
 
     [Fact]
@@ -798,6 +854,303 @@ public class FeedbackBundleTests
         var text = Encoding.UTF8.GetString(Ready(await Gather(f)).CanonicalBytes.Span);
         Assert.DoesNotContain("KEYMATERIAL", text);
         Assert.DoesNotContain("xampleOnly", text);
+    }
+
+    [Fact]
+    public async Task The_default_report_has_every_field_the_diagnostics_ruling_lists()
+    {
+        var f = new Fake { Journal = ["2026-11-08T09:59:30.0000000+00:00 relay connected"], LastState = "UI hang: the last UI state, 3 s before the freeze was seen: Settings" };
+        var bundle = Ready(await Gather(f, new FeedbackRequest { Note = "it froze" }));
+        using var doc = JsonDocument.Parse(bundle.Text);
+        var root = doc.RootElement;
+        Assert.Equal("2026-11-08T10:00:00Z", root.GetProperty("createdAt").GetString());
+        Assert.Equal("0.1.42", root.GetProperty("versions").GetProperty("app").GetString());
+        Assert.Equal("Windows 11", root.GetProperty("versions").GetProperty("os").GetString());
+        Assert.Equal("it froze", root.GetProperty("note").GetString());
+        Assert.Equal(f.LastState, root.GetProperty("lastState").GetString());
+        Assert.Equal(["2026-11-08T09:59:30.0000000+00:00 relay connected"], Journal(doc));
+        Assert.True(root.TryGetProperty("diagnostics", out _));
+        Assert.Contains("200 lines", bundle.Items.Single(i => i.Id == "journal").Summary);
+        Assert.Contains("60 s before", bundle.Items.Single(i => i.Id == "journal").Summary);
+        Assert.Equal("none recorded", JsonDocument.Parse(Ready(await Gather(new Fake { Journal = [] })).Text).RootElement.GetProperty("lastState").GetString());
+    }
+
+    [Fact]
+    public async Task A_log_full_of_paths_emails_and_tokens_has_none_left_after_masking()
+    {
+        string[] originals = [@"C:\Users\alice\repos\x\a.cs", "bob@example.com", Pat, Aws, Jwt, "https://example.com/a?b=c", "10.1.2.3", "ALICE-PC"];
+        var f = new Fake { Journal = [.. originals.Select((o, i) => $"2026-11-08T09:59:{i:00}.0000000+00:00 saw {o} here")] };
+        var source = new FeedbackBundleSource(f, () => new DateTimeOffset(2026, 11, 8, 10, 0, 0, TimeSpan.Zero), null, ["alice", "ALICE-PC"]);
+        var bundle = Ready(await source.GatherAsync(new FeedbackRequest(), null, default));
+        foreach (var original in originals) { Assert.DoesNotContain(original, bundle.Text, StringComparison.OrdinalIgnoreCase); }
+        Assert.DoesNotContain("alice", bundle.Text, StringComparison.OrdinalIgnoreCase);
+        using var doc = JsonDocument.Parse(bundle.Text);
+        Assert.Equal(originals.Length, Journal(doc).Length);
+        Assert.All(Journal(doc), l => Assert.Matches(@"saw (<\w+>|\[redacted\]).* here$", l));
+        Assert.False(FeedbackRedactor.BundleHasSecret(bundle.Text));
+    }
+
+    [Fact]
+    public async Task A_masking_failure_refuses_the_report_and_nothing_is_built()
+    {
+        var source = new FeedbackBundleSource(new Fake { Journal = ["connected"] }) { Masker = _ => throw new InvalidOperationException("mask broke") };
+        var result = await source.GatherAsync(new FeedbackRequest { Note = "hello" }, null, default);
+        Assert.Equal(FeedbackRefusalReason.RedactionFailed, Assert.IsType<FeedbackGatherResult.Refused>(result).Reason);
+    }
+
+    const string Busy = "busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy busy";
+
+    [Fact]
+    public async Task Additional_diagnostic_data_adds_only_the_additional_log_and_its_caps_hold()
+    {
+        var wide = Enumerable.Range(0, 2600).Select(i => $"2026-11-08T09:{i / 60 % 60:00}:{i % 60:00}.0000000+00:00 step {i} at C:\\Users\\alice\\x " + Busy).ToList();
+        var off = Ready(await Gather(new Fake { WideJournal = wide }));
+        var on = Ready(await Gather(new Fake { WideJournal = wide }, new FeedbackRequest { IncludeAdditional = true }));
+
+        Assert.Equal(["additionalLog", "werRecords", "eventLog"], on.Items.Select(i => i.Id).Except(off.Items.Select(i => i.Id)));
+        Assert.True(on.Items.Single(i => i.Id == "additionalLog").Optional);
+        using var offDoc = JsonDocument.Parse(off.Text);
+        using var onDoc = JsonDocument.Parse(on.Text);
+        Assert.False(offDoc.RootElement.TryGetProperty("additionalLog", out _));
+        Assert.False(offDoc.RootElement.GetProperty("additionalDiagnostics").GetBoolean());
+        Assert.True(onDoc.RootElement.GetProperty("additionalDiagnostics").GetBoolean());
+        Assert.Equal(offDoc.RootElement.EnumerateObject().Select(p => p.Name).Append("additionalLog").Append("werRecords").Append("eventLog"), onDoc.RootElement.EnumerateObject().Select(p => p.Name));
+        Assert.Equal("unavailable", onDoc.RootElement.GetProperty("werRecords").GetString());
+        Assert.Equal("unavailable", onDoc.RootElement.GetProperty("eventLog").GetString());
+        var lines = onDoc.RootElement.GetProperty("additionalLog").EnumerateArray().Select(l => l.GetString()!).ToList();
+        Assert.InRange(lines.Count, 1, FeedbackLimits.MaxAdditionalLogLines - 1);
+        Assert.EndsWith("step 2599 at <path> " + Busy, lines[^1]);
+        Assert.InRange(Encoding.UTF8.GetByteCount(onDoc.RootElement.GetProperty("additionalLog").GetRawText()), 0, FeedbackLimits.MaxAdditionalLogBytes);
+        Assert.DoesNotContain("alice", on.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.False(FeedbackRedactor.BundleHasSecret(on.Text));
+    }
+
+    [Fact]
+    public async Task Additional_diagnostic_data_that_exactly_fills_256_KB_of_lines_still_fits_with_its_brackets()
+    {
+        // 1024 lines of 248 characters: 256 bytes each as written, so the array's brackets leave room for only 1023.
+        var body = string.Concat(Enumerable.Repeat(" busy", 41)) + " end";
+        var wide = Enumerable.Range(0, 1100).Select(i => $"2026-11-08T09:00:00.0000000+00:00 s{i:0000}" + body).ToList();
+        Assert.All(wide, l => Assert.Equal(248, l.Length));
+        // The public mask's credential patterns stop after 1 s of wall time and then refuse the report (fail closed). Masking
+        // 1100 lines on a loaded Arm runner once ran one out and the report came back Refused (#8024,
+        // https://github.com/danswett/agent-bridge/issues/8024). These lines have nothing to mask, and this test is of the byte budget.
+        var source = new FeedbackBundleSource(new Fake { WideJournal = wide }, () => new DateTimeOffset(2026, 11, 8, 10, 0, 0, TimeSpan.Zero)) { Masker = line => line };
+        var on = Ready(await source.GatherAsync(new FeedbackRequest { IncludeAdditional = true }, null, default));
+        using var doc = JsonDocument.Parse(on.Text);
+        var log = doc.RootElement.GetProperty("additionalLog");
+        Assert.Equal(1023, log.GetArrayLength());
+        Assert.All(log.EnumerateArray(), l => Assert.Equal(248, l.GetString()!.Length));
+        Assert.InRange(Encoding.UTF8.GetByteCount(log.GetRawText()), FeedbackLimits.MaxAdditionalLogBytes - 256, FeedbackLimits.MaxAdditionalLogBytes);
+    }
+
+    [Fact]
+    public async Task Additional_diagnostic_data_with_a_line_cap_only_keeps_the_newest_2000_lines()
+    {
+        var wide = Enumerable.Range(0, 2600).Select(i => $"2026-11-08T09:00:00.0000000+00:00 s{i}").ToList();
+        var on = Ready(await Gather(new Fake { WideJournal = wide }, new FeedbackRequest { IncludeAdditional = true }));
+        using var doc = JsonDocument.Parse(on.Text);
+        var lines = doc.RootElement.GetProperty("additionalLog").EnumerateArray().Select(l => l.GetString()!).ToList();
+        Assert.Equal(FeedbackLimits.MaxAdditionalLogLines, lines.Count);
+        Assert.EndsWith(" s600", lines[0]);
+    }
+
+    [Fact]
+    public async Task Additional_diagnostic_data_masks_a_credential_entry_and_the_entry_after_it()
+    {
+        var wide = new List<string> { "2026-11-08T09:00:00.0000000+00:00 started", "2026-11-08T09:00:01.0000000+00:00 password=", "  MapleBoat7!", "2026-11-08T09:00:02.0000000+00:00 connected" };
+        var on = Ready(await Gather(new Fake { WideJournal = wide }, new FeedbackRequest { IncludeAdditional = true }));
+        using var doc = JsonDocument.Parse(on.Text);
+        var lines = doc.RootElement.GetProperty("additionalLog").EnumerateArray().Select(l => l.GetString()!).ToList();
+        Assert.Equal(3, lines.Count);
+        Assert.EndsWith(" started", lines[0]);
+        Assert.Equal(FeedbackBundleSource.LineMasked, lines[1]);
+        Assert.Equal(FeedbackBundleSource.LineMasked, lines[2]);
+        Assert.DoesNotContain("MapleBoat7", on.Text);
+    }
+
+    // A Report.wer as Windows writes it, with the paths, modules and UI text that must never leave the machine.
+    internal static string WerText(string program = "AgentBridge.exe", string type = "APPCRASH", long eventTime = 134101188000000000, string module = "KERNELBASE.dll") => string.Join("\r\n",
+        "Version=1", $"EventType={type}", $"EventTime={eventTime}", "ReportIdentifier=0f0e0d0c-0b0a-4908-0706-050403020100",
+        $"NsAppName={program}", "Sig[0].Name=Application Name", $"Sig[0].Value={program}", "Sig[1].Name=Application Version", "Sig[1].Value=0.1.13795.0",
+        "Sig[3].Name=Fault Module Name", $"Sig[3].Value={module}", "Sig[6].Name=Exception Code", "Sig[6].Value=e0434352",
+        "Sig[7].Name=Exception Offset", "Sig[7].Value=000000000003a839", "Sig[8].Name=Custom Field", "Sig[8].Value=zelda-secret-value",
+        "DynamicSig[1].Name=OS Version", "DynamicSig[1].Value=10.0.26100.2.0.0.256.48", @"LoadedModule[0]=C:\Users\zelda\AppData\Local\Slipgates\AgentBridge.exe",
+        @"AppPath=C:\Users\zelda\AppData\Local\Slipgates\AgentBridge.exe", "UI[2]=Slipgates stopped working for zelda", "");
+
+    [Fact]
+    public async Task Additional_diagnostic_data_keeps_only_closed_fields_of_windows_error_reports()
+    {
+        var on = Ready(await Gather(new Fake { Wer = [WerText(), WerText("notepad.exe", "Exotic", 0, @"C:\Users\zelda\x.dll")] }, new FeedbackRequest { IncludeAdditional = true }));
+        using var doc = JsonDocument.Parse(on.Text);
+        var records = doc.RootElement.GetProperty("werRecords").EnumerateArray().Select(r => r.GetString()!).ToList();
+        Assert.Equal(["2025-12-13T17:00:00Z APPCRASH AgentBridge.exe\n  Application Version: 0.1.13795.0\n  Fault Module Name: KERNELBASE.dll\n  Exception Code: e0434352\n  Exception Offset: 000000000003a839",
+            "time unknown <type masked> <program masked>\n  Application Version: 0.1.13795.0\n  Fault Module Name: <value masked>\n  Exception Code: e0434352\n  Exception Offset: 000000000003a839"], records);
+        Assert.DoesNotContain("zelda", on.Text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("10.0.26100", on.Text);
+        Assert.Contains("2 recent Windows error reports", on.Items.Single(i => i.Id == "werRecords").Summary);
+        Assert.False(JsonDocument.Parse(Ready(await Gather(new Fake { Wer = [WerText()] })).Text).RootElement.TryGetProperty("werRecords", out _));
+    }
+
+    [Theory]
+    [InlineData("ContosoPayrollPlugin.dll", "<value masked>")]
+    [InlineData("zelda.dll", "<value masked>")]
+    [InlineData("Microsoft.ContosoPayroll.dll", "<value masked>")]
+    [InlineData("System.Contoso.dll", "<value masked>")]
+    [InlineData("StackHash_7a1f", "StackHash_7a1f")]
+    [InlineData("ntdll.dll", "ntdll.dll")]
+    [InlineData("AgentBridge.App.Core.dll", "AgentBridge.App.Core.dll")]
+    [InlineData("System.Private.CoreLib.dll", "System.Private.CoreLib.dll")]
+    public void Windows_error_reports_name_only_slipgates_windows_and_dotnet_modules(string module, string expected)
+    {
+        var clr = string.Join("\n", "EventType=CLR20r3", "NsAppName=AgentBridge.exe", "Sig[3].Name=Problem Signature 04", $"Sig[3].Value={module}",
+            "Sig[7].Name=Problem Signature 08", "Sig[7].Value=1f", "Sig[8].Name=Problem Signature 09", "Sig[8].Value=Contoso.Payroll.SalaryException");
+        Assert.Contains($"  Fault Module Name: {expected}", WerReport.Fields(WerText(module: module)));
+        Assert.Equal($"time unknown CLR20r3 AgentBridge.exe\n  Problem Signature 04: {expected}\n  Problem Signature 08: 1f\n  Problem Signature 09: <value masked>", WerReport.Fields(clr));
+        Assert.EndsWith("Problem Signature 09: System.IO.IOException", WerReport.Fields(clr.Replace("Contoso.Payroll.SalaryException", "System.IO.IOException")));
+    }
+
+    // Application event-log XML as Windows renders it, with the paths, ids and message text that must never leave the machine.
+    internal static string EventXml(string provider, int id, params string[] data) =>
+        "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>"
+        + $"<Provider Name='{provider}'/><EventID Qualifiers='0'>{id}</EventID><TimeCreated SystemTime='2026-12-14T09:30:00.1234567Z'/>"
+        + "<Computer>ZELDA-PC</Computer><Security UserID='S-1-5-21-1-2-3-1001'/></System><EventData>"
+        + string.Concat(data.Select(d => $"<Data>{System.Security.SecurityElement.Escape(d)}</Data>")) + "</EventData></Event>";
+
+    internal static string AppError(string program = "AgentBridge.exe", string module = "KERNELBASE.dll") => EventXml("Application Error", 1000,
+        program, "0.1.13795.0", "6750a1b2", module, "10.0.26100.1", "f1e2d3c4", "0xc0000005", "0x000000000003a839", "0x1f2c", "0x01db4e0a",
+        @"C:\Users\zelda\AppData\Local\Slipgates\AgentBridge.exe", @"C:\Users\zelda\x.dll", "0f0e0d0c-0b0a-4908-0706-050403020100", "", "");
+
+    internal static string RuntimeError(string program = "AgentBridge.exe", string type = "System.InvalidOperationException") => EventXml(".NET Runtime", 1026,
+        $"Application: {program}\nCoreCLR Version: 10.0.125.57005\n.NET Version: 10.0.1\nDescription: The process was terminated due to an unhandled exception.\n"
+        + $"Exception Info: {type}: zelda's token=MapleBoat7! at C:\\Users\\zelda\n   at AgentBridge.App.Core.Hidden.Spin()\n");
+
+    [Fact]
+    public async Task Additional_diagnostic_data_keeps_only_closed_fields_of_event_log_entries()
+    {
+        var events = new[] { AppError(), EventXml("Application Hang", 1002, "agent-bridge-host.exe", "0.1.13795.0", "1f2c", "01db4e0a", "4294967295", @"C:\Users\zelda\h.exe", "id", "", "", "Cross-thread"),
+            RuntimeError(), RuntimeError(type: "Contoso.Payroll.SalaryException"), AppError("notepad.exe", @"C:\Users\zelda\x.dll"), AppError(module: "ContosoPayroll.dll"), "<Event><broken" };
+        var on = Ready(await Gather(new Fake { Events = events }, new FeedbackRequest { IncludeAdditional = true }));
+        using var doc = JsonDocument.Parse(on.Text);
+        Assert.Equal([
+            "2026-12-14T09:30:00Z Application Error 1000 AgentBridge.exe\n  Application Version: 0.1.13795.0\n  Application Timestamp: 6750a1b2\n  Fault Module Name: KERNELBASE.dll\n  Fault Module Version: 10.0.26100.1\n  Fault Module Timestamp: f1e2d3c4\n  Exception Code: 0xc0000005\n  Fault Offset: 0x000000000003a839",
+            "2026-12-14T09:30:00Z Application Hang 1002 agent-bridge-host.exe\n  Application Version: 0.1.13795.0",
+            "2026-12-14T09:30:00Z .NET Runtime 1026 AgentBridge.exe\n  CoreCLR Version: 10.0.125.57005\n  .NET Version: 10.0.1\n  Exception Type: System.InvalidOperationException",
+            "2026-12-14T09:30:00Z .NET Runtime 1026 AgentBridge.exe\n  CoreCLR Version: 10.0.125.57005\n  .NET Version: 10.0.1\n  Exception Type: <value masked>",
+            "2026-12-14T09:30:00Z <event masked>",
+            "2026-12-14T09:30:00Z Application Error 1000 AgentBridge.exe\n  Application Version: 0.1.13795.0\n  Application Timestamp: 6750a1b2\n  Fault Module Name: <value masked>\n  Fault Module Version: 10.0.26100.1\n  Fault Module Timestamp: f1e2d3c4\n  Exception Code: 0xc0000005\n  Fault Offset: 0x000000000003a839",
+            "<entry masked>"], doc.RootElement.GetProperty("eventLog").EnumerateArray().Select(r => r.GetString()!));
+        foreach (var leak in new[] { "zelda", "MapleBoat", "Hidden.Spin", "Contoso", "0x1f2c", "S-1-5", "0f0e0d0c", "Cross-thread" }) { Assert.DoesNotContain(leak, on.Text, StringComparison.OrdinalIgnoreCase); }
+        Assert.Contains("7 recent Windows event-log entries", on.Items.Single(i => i.Id == "eventLog").Summary);
+        Assert.False(JsonDocument.Parse(Ready(await Gather(new Fake { Events = events })).Text).RootElement.TryGetProperty("eventLog", out _));
+        Assert.Equal(FeedbackLimits.MaxEventLogRecords, JsonDocument.Parse(Ready(await Gather(new Fake { Events = [.. Enumerable.Repeat(AppError(), 12)] },
+            new FeedbackRequest { IncludeAdditional = true })).Text).RootElement.GetProperty("eventLog").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task Additional_diagnostic_data_sends_at_most_ten_windows_error_reports()
+    {
+        var on = Ready(await Gather(new Fake { Wer = [.. Enumerable.Repeat(WerText(), 12)] }, new FeedbackRequest { IncludeAdditional = true }));
+        Assert.Equal(FeedbackLimits.MaxWerRecords, JsonDocument.Parse(on.Text).RootElement.GetProperty("werRecords").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task Windows_error_reports_read_only_in_part_say_so_in_the_summary_and_the_bundle()
+    {
+        var partial = Ready(await Gather(new Fake { Wer = [WerText(), FeedbackBundleSource.WerUnreadable] }, new FeedbackRequest { IncludeAdditional = true }));
+        var records = JsonDocument.Parse(partial.Text).RootElement.GetProperty("werRecords").EnumerateArray().Select(r => r.GetString()).ToList();
+        Assert.Equal(2, records.Count);
+        Assert.StartsWith("2025-12-13T17:00:00Z APPCRASH AgentBridge.exe", records[0]);
+        Assert.Equal(FeedbackBundleSource.WerUnreadable, records[1]);
+        Assert.Matches(@"^1 recent .*Partial: some reports could not be read$", partial.Items.Single(i => i.Id == "werRecords").Summary);
+
+        var whole = Ready(await Gather(new Fake { Wer = [WerText()] }, new FeedbackRequest { IncludeAdditional = true }));
+        Assert.DoesNotContain("Partial", whole.Items.Single(i => i.Id == "werRecords").Summary);
+        Assert.DoesNotContain(FeedbackBundleSource.WerUnreadable, whole.Text);
+    }
+
+    [Fact]
+    public async Task Additional_diagnostic_data_that_cannot_be_masked_refuses_the_report()
+    {
+        var calls = 0;
+        var source = new FeedbackBundleSource(new Fake { Journal = ["connected"], WideJournal = ["older", "connected"] }) { Masker = s => ++calls > 1 ? throw new InvalidOperationException("mask broke") : s };
+        var result = await source.GatherAsync(new FeedbackRequest { IncludeAdditional = true }, null, default);
+        Assert.Equal(FeedbackRefusalReason.RedactionFailed, Assert.IsType<FeedbackGatherResult.Refused>(result).Reason);
+    }
+
+    [Fact]
+    public async Task A_credential_entry_and_the_entry_after_it_are_masked_in_place()
+    {
+        var f = new Fake { Journal = ["2026-11-08T09:59:01.0000000+00:00 password=", "  continued", $"2026-11-08T09:59:02.0000000+00:00 {Jwt}", "2026-11-08T09:59:03.0000000+00:00 connected"] };
+        var bundle = Ready(await Gather(f));
+        using var doc = JsonDocument.Parse(bundle.Text);
+        Assert.Equal([FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, "2026-11-08T09:59:03.0000000+00:00 connected"], Journal(doc));
+        Assert.DoesNotContain(Jwt, bundle.Text);
+    }
+
+    [Fact]
+    public async Task A_value_logged_as_its_own_entry_after_its_name_is_not_sent()
+    {
+        var f = new Fake { Journal = ["2026-11-08T09:59:01.0000000+00:00 password:", "2026-11-08T09:59:01.5000000+00:00 tulip-harbor-91", "2026-11-08T09:59:03.0000000+00:00 connected"] };
+        var bundle = Ready(await Gather(f));
+        using var doc = JsonDocument.Parse(bundle.Text);
+        Assert.Equal([FeedbackBundleSource.LineMasked, FeedbackBundleSource.LineMasked, "2026-11-08T09:59:03.0000000+00:00 connected"], Journal(doc));
+        Assert.DoesNotContain("tulip-harbor-91", bundle.Text);
+    }
+
+    [Fact]
+    public async Task Crash_records_send_only_time_types_codes_and_the_apps_own_frames()
+    {
+        var record = "2026-11-08T01:59:00.0000000-08:00 System.InvalidOperationException 0x80131509\n"
+            + "   at AgentBridge.App.Core.Feedback.Probe.Run(String path) in C:\\Users\\alice\\repos\\a.cs:line 4\n"
+            + "   at AgentBridge.App.Core.Feedback.Probe.<RunAsync>b__0_0()\n"
+            + "   at AgentBridge.App.Core.Feedback.Probe.Wait(CancellationToken ct)\n"
+            + "   at AgentBridge.App.Core.Feedback.Probe.ReadToken()\n"
+            + "   at System.Threading.Tasks.Task.Run(Action a)\n"
+            + "Contoso.Private.Failure 0x80004005\n"
+            + "mail bob@example.com secret plans";
+        var bundle = Ready(await Gather(new Fake { Crashes = [record] }));
+        using var doc = JsonDocument.Parse(bundle.Text);
+        Assert.Equal(string.Join('\n',
+            "2026-11-08T09:59:00Z",
+            "System.InvalidOperationException 0x80131509",
+            "  at AgentBridge.App.Core.Feedback.Probe.Run",
+            "  at AgentBridge.App.Core.Feedback.Probe.<RunAsync>b__0_0",
+            "  at AgentBridge.App.Core.Feedback.Probe.Wait",
+            "  at <frame masked>",
+            "<type masked> 0x80004005"), doc.RootElement.GetProperty("crashes")[0].GetString());
+        Assert.DoesNotContain("alice", bundle.Text);
+        Assert.DoesNotContain("Contoso", bundle.Text);
+        Assert.DoesNotContain("bob", bundle.Text);
+        Assert.DoesNotContain("System.Threading", bundle.Text);
+        Assert.False(FeedbackRedactor.BundleHasSecret(bundle.Text));
+    }
+
+    [Fact]
+    public async Task The_log_window_is_anchored_at_the_click_and_its_actual_end_is_recorded()
+    {
+        var clicked = new DateTimeOffset(2026, 11, 8, 9, 59, 55, TimeSpan.Zero);
+        DateTimeOffset? asked = null;
+        var clock = new DateTimeOffset(2026, 11, 8, 10, 0, 0, TimeSpan.Zero);
+        // The read itself takes 3 s, so the recorded end is when the read finished.
+        var f = new WindowFake(at => { asked = at; clock = clock.AddSeconds(3); });
+        var bundle = Ready(await new FeedbackBundleSource(f, () => clock, null).GatherAsync(new FeedbackRequest { ReportedAt = clicked }, null, default));
+        using var doc = JsonDocument.Parse(bundle.Text);
+        Assert.Equal(clicked, asked);
+        Assert.Equal("2026-11-08T09:59:55Z", doc.RootElement.GetProperty("createdAt").GetString());
+        Assert.Equal("2026-11-08T09:58:55Z", doc.RootElement.GetProperty("logWindow").GetProperty("from").GetString());
+        Assert.Equal("2026-11-08T10:00:03Z", doc.RootElement.GetProperty("logWindow").GetProperty("to").GetString());
+    }
+
+    sealed class WindowFake(Action<DateTimeOffset> seen) : IFeedbackSources
+    {
+        public FeedbackEnvironment Environment() => new("0.1.42", "beta", "Windows 11", "x64", 1, ["0.1.42"]);
+        public Task<IReadOnlyList<FeedbackAgent>> DetectAgentsAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<FeedbackAgent>>([]);
+        public Task<IReadOnlyDictionary<string, string>> ConfigAsync(CancellationToken ct) => Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>());
+        public Task<IReadOnlyList<string>> JournalTailAsync(int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>([]);
+        public Task<FeedbackLogWindow?> LogWindowAsync(DateTimeOffset at, bool wide, CancellationToken ct) { seen(at); return Task.FromResult<FeedbackLogWindow?>(new(["connected"], null)); }
+        public Task<IReadOnlyList<string>> CrashRecordsAsync(int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<string>>([]);
+        public Task<IReadOnlyList<FeedbackSessionTurn>?> SessionTurnsAsync(string id, int max, CancellationToken ct) => Task.FromResult<IReadOnlyList<FeedbackSessionTurn>?>(null);
     }
 
     [Fact]

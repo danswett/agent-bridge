@@ -9,10 +9,10 @@ using Microsoft.Win32.SafeHandles;
 
 namespace AgentBridge.Host;
 
-public enum ReplyClaimState { Acquired, Claimed, Delivered, Unconfirmed, Released, Expired, RequestReused, Stale, Full, Unavailable }
+public enum ReplyClaimState { Acquired, Claimed, Delivered, Unconfirmed, Released, Expired, RequestReused, Stale, Full, Unavailable, Missing, Queued }
 public sealed record ReplyClaimResult(ReplyClaimState State, Guid Generation = default);
 
-// Immediate local reply authority only: no payload, queue, injector evidence or network state.
+// Reply identity authority only: no payload, injector evidence or network state.
 public sealed partial class ReplyClaimLedger
 {
     public const string FolderName = "reply-claims", JournalName = "journal.bin",
@@ -23,8 +23,9 @@ public sealed partial class ReplyClaimLedger
     { PropertyNameCaseInsensitive = false, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
         RespectRequiredConstructorParameters = true, MaxDepth = 8 };
     sealed record Control(int V, string Profile, string Phase, long Sequence, string Hash);
+    sealed record QueueBinding(Guid Request, string Peer);
     sealed record Row(int V, long Sequence, string Previous, string Session, string Request, string Text,
-        string Attachments, Guid Generation, DateTimeOffset First, ReplyClaimState State);
+        string Attachments, Guid Generation, DateTimeOffset First, ReplyClaimState State, QueueBinding? Queue = null);
     sealed record Replay(Dictionary<(string, string), Row> Rows, Control Tip, int Frames = 0, long Length = 0, bool HasSnapshot = false);
     readonly object gate = new();
     readonly string profile, folder, path, markerPath, migrationPath, binding;
@@ -33,18 +34,21 @@ public sealed partial class ReplyClaimLedger
     readonly Action<string, byte[]> write;
     readonly Action<string> sync;
     readonly Action<string, string, string> replace;
+    readonly Action<TimeSpan>? wait;
     readonly TimeProvider time;
     readonly int maxClaims, maxBytes;
     readonly long compactBytes;
     byte[]? frameKey;
     bool failed;
+    internal Func<string, Guid, string, DateTimeOffset?>? QueueCompleted { get; set; }
 
     public ReplyClaimLedger(string profileFolder, P256KeyPair key, Action<string> log, TimeProvider? time = null)
         : this(profileFolder, key, log, time, null) { }
     internal ReplyClaimLedger(string profileFolder, P256KeyPair key, Action<string> log, TimeProvider? time,
         Action<string, byte[]>? write, int maxClaims = 4096, Action<string>? sync = null, long compactBytes = MaxBytes / 2,
-        Action<string, string, string>? replace = null, int maxBytes = MaxBytes)
+        Action<string, string, string>? replace = null, int maxBytes = MaxBytes, Action<TimeSpan>? wait = null)
     {
+        this.wait = wait;
         if (maxBytes is < 1 or > MaxBytes) { throw new ArgumentOutOfRangeException(nameof(maxBytes)); }
         this.maxBytes = maxBytes;
         this.compactBytes = compactBytes; this.replace = replace ?? ((source, target, backup) => File.Replace(source, target, backup));
@@ -54,7 +58,8 @@ public sealed partial class ReplyClaimLedger
         migrationPath = Path.Combine(profile, MigrationName);
         binding = Hash(Encoding.UTF8.GetBytes(OperatingSystem.IsWindows() ? profile.ToUpperInvariant() : profile));
         this.key = key; this.log = log; this.time = time ?? TimeProvider.System; this.maxClaims = maxClaims;
-        this.write = write ?? ((file, bytes) => DeviceMacFile.Write(file, bytes, log, writeThrough: true));
+        // The replace is atomic (a fresh temporary, then one rename), so trying it again after a sharing violation repeats nothing.
+        this.write = write ?? ((file, bytes) => Briefly(() => { DeviceMacFile.Write(file, bytes, log, writeThrough: true); return 0; }));
         this.sync = sync ?? SyncDirectory;
     }
 
@@ -94,7 +99,15 @@ public sealed partial class ReplyClaimLedger
         return true;
     }, false);
 
-    public ReplyClaimResult Acquire(string session, string request, string textHash, string attachmentHash)
+    public ReplyClaimResult Acquire(string session, string request, string textHash, string attachmentHash) =>
+        Read(session, request, textHash, attachmentHash, acquire: true);
+
+    public ReplyClaimResult Find(string session, string request, string textHash, string attachmentHash) =>
+        Read(session, request, textHash, attachmentHash, acquire: false);
+
+    internal ReplyClaimResult Queue(string session, string request, string textHash, string attachmentHash, Guid uuid, string peer) =>
+        Read(session, request, textHash, attachmentHash, acquire: true, queued: new(uuid, peer));
+    ReplyClaimResult Read(string session, string request, string textHash, string attachmentHash, bool acquire, QueueBinding? queued = null)
     {
         Validate(session, request);
         if (!Digest(textHash) || !Digest(attachmentHash)) { throw new ArgumentException("reply hashes must be SHA-256 hex"); }
@@ -108,12 +121,13 @@ public sealed partial class ReplyClaimLedger
                 { return new(old.State, old.Generation); }
                 log("reply claim refused (request-reused)"); return new(ReplyClaimState.RequestReused);
             }
+            if (!acquire) { return new(ReplyClaimState.Missing); }
             if (state.Rows.Values.Count(r => r.Session == session && Live(r)) >= maxClaims)
             { log("reply claim refused (capacity)"); return new(ReplyClaimState.Full); }
             if (old is not null && old.State is not (ReplyClaimState.Released or ReplyClaimState.Expired))
             { state = Append(state, old with { State = ReplyClaimState.Expired }); }
             var row = new Row(1, 0, Genesis, session, id, textHash.ToUpperInvariant(), attachmentHash.ToUpperInvariant(),
-                Guid.NewGuid(), time.GetUtcNow(), ReplyClaimState.Claimed);
+                Guid.NewGuid(), time.GetUtcNow(), queued is null ? ReplyClaimState.Claimed : ReplyClaimState.Queued, queued);
             _ = Append(state, row); return new(ReplyClaimState.Acquired, row.Generation);
         });
     }
@@ -131,6 +145,7 @@ public sealed partial class ReplyClaimLedger
             if (!state.Rows.TryGetValue((session, Hash(Encoding.UTF8.GetBytes(request))), out var old)
                 || old.Generation != generation || !Live(old)) { return new(ReplyClaimState.Stale); }
             if (old.State == ReplyClaimState.Delivered || old.State == next
+                || old.State == ReplyClaimState.Queued && next == ReplyClaimState.Unconfirmed
                 || (old.State == ReplyClaimState.Unconfirmed && next == ReplyClaimState.Released)) { return new(old.State, old.Generation); }
             _ = Append(state, old with { State = next }); return new(next, generation);
         }, new(noKeysSent ? ReplyClaimState.Unavailable : ReplyClaimState.Unconfirmed, generation));
@@ -148,17 +163,29 @@ public sealed partial class ReplyClaimLedger
         lock (gate)
         {
             if (failed) { return unavailable; }
-            try { PrivateFolder.Ensure(profile); using var held = AgentAuditLog.Lock(markerPath); return operation(); }
+            var locked = false;
+            try { PrivateFolder.Ensure(profile); using var held = AgentAuditLog.Lock(markerPath); locked = true; return operation(); }
             catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException
                 or JsonException or System.Security.SecurityException)
-            { failed = true; log($"reply claim ledger unavailable ({e.GetType().Name}); delivery must hold"); return unavailable; }
+            {
+                // #7789: with the profile lock not taken, nothing was read or written, so only this call holds and the next
+                // asks again. Latching here let one busy lock file refuse every person reply until the host restarted.
+                if (!locked && e is IOException or UnauthorizedAccessException)
+                { log($"reply claim ledger busy ({e.GetType().Name}); this reply holds"); return unavailable; }
+                failed = true; log($"reply claim ledger unavailable ({e.GetType().Name}); delivery must hold"); return unavailable;
+            }
         }
     }
+
+    // #7789: a scanner, indexer or backup briefly holds a file it has just seen written. An open changes nothing, so it is
+    // tried again for the same bounded wait the answer ledger uses (#1389), rather than failing the transaction and, through
+    // the latch above, every reply after it. A missing file is not transient; a failure that outlasts the wait still holds.
+    T Briefly<T>(Func<T> open) => AgentBridge.Host.Delivery.AttemptLedger.Transient(open, wait);
 
     Replay Load(Control marker, string? file = null)
     {
         file ??= path; CheckPrivate(file); CheckPrivate(folder);
-        using var stream = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Read); // writable, so Flush(true) reaches disk
+        using var stream = Briefly(() => new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Read)); // writable, so Flush(true) reaches disk
         if (stream.Length > maxBytes) { throw new InvalidDataException("journal bound"); }
         var tip = marker with { Sequence = 0, Hash = Genesis };
         var covered = marker.Sequence == 0 && marker.Hash == Genesis;
@@ -191,7 +218,7 @@ public sealed partial class ReplyClaimLedger
                 || string.IsNullOrWhiteSpace(row.Session) || row.Session.Length > 1024 || !Digest(row.Request)
                 || !Digest(row.Text) || !Digest(row.Attachments) || row.Generation == Guid.Empty || row.First.Offset != TimeSpan.Zero
                 || row.State is not (ReplyClaimState.Claimed or ReplyClaimState.Delivered or ReplyClaimState.Unconfirmed
-                    or ReplyClaimState.Released or ReplyClaimState.Expired))
+                    or ReplyClaimState.Released or ReplyClaimState.Expired or ReplyClaimState.Queued))
             { throw new InvalidDataException("invalid row"); }
             rows[(row.Session, row.Request)] = row; owed = Math.Max(0, owed - 1);
             tip = tip with { Sequence = row.Sequence, Hash = Hash(bytes) };
@@ -211,7 +238,7 @@ public sealed partial class ReplyClaimLedger
         row = row with { Sequence = state.Tip.Sequence + 1, Previous = state.Tip.Hash };
         var bytes = JsonSerializer.SerializeToUtf8Bytes(row, Json);
         CheckPrivate(path);
-        using (var stream = new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None))
+        using (var stream = Briefly(() => new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.None)))
         {
             if (stream.Length > maxBytes - bytes.Length - 36) { throw new IOException("journal full; compaction required"); }
             stream.Seek(0, SeekOrigin.End);
@@ -226,7 +253,7 @@ public sealed partial class ReplyClaimLedger
     {
         try { CheckPrivate(file); }
         catch (FileNotFoundException) { return null; }
-        using var stream = File.OpenRead(file);
+        using var stream = Briefly(() => File.OpenRead(file));
         if (stream.Length is < 33 or > 1024) { throw new InvalidDataException("control size"); }
         var bytes = new byte[(int)stream.Length]; stream.ReadExactly(bytes);
         var body = bytes[..^32];
@@ -258,7 +285,11 @@ public sealed partial class ReplyClaimLedger
     [DllImport("libc", EntryPoint = "open", SetLastError = true)] static extern int OpenUnix(string path, int flags);
     [DllImport("libc", EntryPoint = "fsync", SetLastError = true)] static extern int SyncUnix(SafeFileHandle handle);
     bool Live(Row row) => row.State is not (ReplyClaimState.Released or ReplyClaimState.Expired)
-        && time.GetUtcNow() - row.First < TimeSpan.FromHours(24);
+        && (row.State == ReplyClaimState.Queued
+            // Only durable terminal evidence starts retention; missing evidence keeps the reservation indefinitely.
+            ? row.Queue is not { } queued || QueueCompleted?.Invoke(row.Session, queued.Request, queued.Peer) is not { } at ||
+                time.GetUtcNow() - at < TimeSpan.FromHours(24)
+            : time.GetUtcNow() - row.First < TimeSpan.FromHours(24));
     static void CheckPrivate(string file)
     {
         if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0

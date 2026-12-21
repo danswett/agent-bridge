@@ -50,13 +50,34 @@ public enum ScreenCheck
     NotStartingWith,
     // The row contains none of Values, ignoring case.
     WithNoneIgnoreCase,
+    // The console's cursor is on this row of the window, at the column Values names (one value, plain digits). An input box's
+    // caret is the cursor, so its cell says what a row's text cannot: Claude Code's empty box shows a hint, and Copilot's a
+    // placeholder, that read exactly as the same words typed, with the cursor at the box's first cell in one case and past the
+    // words in the other (seen live, Dec 16: Claude Code 2.1.340 column 2 against 27; Copilot CLI 1.0.103 column 2 against 21).
+    // The column is a display cell, never an index into the row's string (ScreenCell). Pair it with Expect on the rows it is
+    // about, so a read taken while the CLI redraws fails on one or the other and types nothing.
+    CursorAt,
 }
+
+// A cell of the console's visible window: the column, and the row counted from the window's top as ScreenRow's is.
+// Column is the console's cursor X, a DISPLAY CELL, not an index into the row's text: after a character two cells wide (CJK,
+// most emoji) the two differ, so the column expected after some words is their width in cells (as Composer.Cells counts it),
+// never their Length (#8003 review, R7).
+public readonly record struct ScreenCell(int Column, int Row);
 
 // What a row of the console's visible window must say. The injector worker makes the same
 // checks (AgentBridge.Injector, Program.Passes); the two must agree.
 public sealed record ScreenRowCheck(int Row, ScreenCheck Kind, IReadOnlyList<string> Values)
 {
-    public bool Passes(IReadOnlyList<string> rows) => Kind == ScreenCheck.BlankFrom
+    public static ScreenRowCheck Cursor(ScreenCell at) => new(at.Row, ScreenCheck.CursorAt, [at.Column.ToString(CultureInfo.InvariantCulture)]);
+
+    // With the cursor as it was read with the rows. A cursor check without one (a read that gave none, a host before it) fails:
+    // it is never taken as passed for want of a cursor.
+    public bool Passes(IReadOnlyList<string> rows, ScreenCell? cursor) => Kind == ScreenCheck.CursorAt
+        ? cursor is { } at && at.Row == Row && Values is [var column] && int.TryParse(column, NumberStyles.None, CultureInfo.InvariantCulture, out var wanted) && at.Column == wanted
+        : Passes(rows);
+
+    public bool Passes(IReadOnlyList<string> rows) => Kind == ScreenCheck.CursorAt ? false : Kind == ScreenCheck.BlankFrom
         ? rows.Skip(Row).All(r => r.Trim(' ').Length == 0)
         : Row < rows.Count && Kind switch
     {
@@ -87,6 +108,10 @@ public sealed record KeyPlan(IReadOnlyList<KeySend> Sends)
     // fence that must still hold when the key lands goes here too (#5993). The worker types only on the host's "go".
     public Func<string?>? Final { get; init; }
 
+    // Hold the recognized composer and its safety checks, not unrelated output or animated footer text.
+    public KeyPlan Pinned(AgentReplies.Composer box) => this with
+        { Sends = [.. Sends.Select(s => s with { Expect = box.Rows, Checks = box.Checks })] };
+
     public const string Up = "\u001b[A";
     public const string Down = "\u001b[B";
     // A lone escape: the key itself, which a CLI tells from an arrow by nothing following it.
@@ -116,11 +141,11 @@ public sealed record KeyPlan(IReadOnlyList<KeySend> Sends)
                     .Append(' ').Append(Convert.ToBase64String(Encoding.UTF8.GetBytes(expect.Text)));
             }
             // A check: "~" (without parts), "+" (with any), "-" (with none), "_" (blank from here
-            // down) or "^" (not starting with), its row,
+            // down), "@" (the cursor at this column) or "^" (not starting with), its row,
             // then its values, one per line.
             foreach (var check in send.Checks ?? [])
             {
-                script.Append(' ').Append(check.Kind switch { ScreenCheck.WithoutParts => '~', ScreenCheck.WithAny => '+', ScreenCheck.WithNone => '-', ScreenCheck.BlankFrom => '_', ScreenCheck.WithNoneIgnoreCase => '!', _ => '^' })
+                script.Append(' ').Append(check.Kind switch { ScreenCheck.WithoutParts => '~', ScreenCheck.WithAny => '+', ScreenCheck.WithNone => '-', ScreenCheck.BlankFrom => '_', ScreenCheck.WithNoneIgnoreCase => '!', ScreenCheck.CursorAt => '@', _ => '^' })
                     .Append(check.Row.ToString(CultureInfo.InvariantCulture))
                     .Append(' ').Append(Convert.ToBase64String(Encoding.UTF8.GetBytes(string.Join('\n', check.Values))));
             }

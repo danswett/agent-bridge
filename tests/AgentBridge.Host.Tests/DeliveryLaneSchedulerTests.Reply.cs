@@ -111,12 +111,14 @@ public sealed partial class DeliveryLaneSchedulerTests
     sealed class BatchConsole(string events, string recordedChange, string beforeEnter) : IConsoleInjector, IAgentHaBridgeProbe, ITargetGuard
     {
         public bool InterruptPaste, InterruptSubmit, SubmitUnknown, FingerprintWrong, SwallowEnter, WordWrap, InterruptClear;
+        public bool Plain;
         public string Text = "";
         public int Width = 100;
         // A window this many rows tall: like Copilot, the box keeps only its last line-cap rows and the rest scrolls out above.
         public int? Height;
         public bool Current = true;
         public int Submits;
+        public SubmitKey LastSubmit;
         public string? Footer, Cleared;
         public Action? AfterPaste;
         public Action? BeforeInject, AfterInject, Attached;
@@ -130,8 +132,9 @@ public sealed partial class DeliveryLaneSchedulerTests
                 .Select(i => part.Substring(i * columns, Math.Min(columns, part.Length - i * columns)))).ToArray();
             if (Height is int tall && Math.Min(Math.Max(3, (tall - 4) / 2), tall - 3) is var cap && lines.Length > cap) { lines = lines[^cap..]; }
             var height = Height ?? 30;
-            string[] rows = [.. Enumerable.Repeat("", beforeEnter == "top" || Height is not null ? 0 : 8), "\u257B" + new string('\u2584', Width - 1),
-                .. lines.Select(s => "\u2503 " + s), "\u2579" + new string('\u2580', Width - 1),
+            string[] rows = [.. Enumerable.Repeat("", beforeEnter == "top" || Height is not null ? 0 : 8), Plain ? new string('\u2500', Width) : "\u257B" + new string('\u2584', Width - 1),
+                .. lines.Select((s, i) => (Plain ? i == 0 ? "\u276F " : "  " : "\u2503 ") + s),
+                Plain ? new string('\u2500', Width) : "\u2579" + new string('\u2580', Width - 1),
                 Footer ?? (working ? " Working \u00B7 esc interrupt" : beforeEnter == "shell" && pasted ? " Shell \u00B7 @ files" : Text.Length == 0
                     ? " Interactive \u00B7 / commands \u00B7 ? help" : " Interactive \u00B7 @ files \u00B7 # issues")];
             return rows.Length <= height ? [.. rows, .. Enumerable.Repeat("", height - rows.Length)] : rows[^height..];
@@ -163,7 +166,7 @@ public sealed partial class DeliveryLaneSchedulerTests
             // While the worker starts and attaches; then its Final, asked before the (one) send of a handoff plan (#5993).
             Attached?.Invoke();
             if (plan.Final?.Invoke() is { } stop) return Task.FromResult(new InjectionResult(InjectionStatus.NothingTyped, $"stopped before typing: {stop}"));
-            foreach (var send in plan.Sends)
+            foreach (var (send, index) in plan.Sends.Select((send, index) => (send, index)))
             {
                 var rows = Rows();
                 if ((send.Expect ?? []).Any(r => r.Row >= rows.Length || rows[r.Row].TrimEnd(' ') != r.Text.TrimEnd(' '))
@@ -194,7 +197,10 @@ public sealed partial class DeliveryLaneSchedulerTests
                     if (InterruptSubmit)
                     {   InterruptSubmit = false; evidence.Read("writing 0 enter"); if (!SubmitUnknown) evidence.Read("fail partial 0");
                         return Task.FromResult(evidence.Apply(new(InjectionStatus.Interrupted, "submit interrupted"))); }
+                    evidence.Read($"writing {index} {send.Submit.ToString().ToLowerInvariant()}");
+                    evidence.Read($"wrote {index}");
                     Submits++;
+                    LastSubmit = send.Submit;
                     // The Enter went but Copilot kept the text and recorded nothing (SRE incident, Dec 6 14:23).
                     if (SwallowEnter) { SwallowEnter = false; continue; }
                     var recorded = recordedChange == "leading" ? " " + Text : recordedChange == "separator"

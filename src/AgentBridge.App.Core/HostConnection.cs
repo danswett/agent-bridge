@@ -499,9 +499,9 @@ public sealed class HostConnection : IAsyncDisposable
 
     // What the host tells hello.changed of: its read-only reason can change on its own (a host
     // read-only by setting that agent-ha-bridge starts beside), and was dropped when only the
-    // capabilities were compared.
+    // capabilities were compared. So can its fleet flags read (#6873), which Settings shows.
     static bool Differs(HelloResult was, HelloResult now) =>
-        was.Machine.ReadOnly != now.Machine.ReadOnly || !was.Capabilities.SequenceEqual(now.Capabilities);
+        was.Machine.ReadOnly != now.Machine.ReadOnly || was.Machine.FleetFlags != now.Machine.FleetFlags || !was.Capabilities.SequenceEqual(now.Capabilities);
 
     // Whether the host sends hello.changed on this connection (it was asked with every hello), so
     // asking every CapabilityRefresh is not needed. Not this machine's own host (host.*): a refresh
@@ -632,6 +632,8 @@ public sealed class HostConnection : IAsyncDisposable
             Sessions.AbandonSnapshot(ch, at);
             Gapped?.Invoke();
         });
+        // B2 (#7697): a launch.options.changed may be among what was dropped.
+        ui.Post(LaunchOptionsCache.Gap);
         gaps.Release();
     }
 
@@ -784,6 +786,12 @@ public sealed class HostConnection : IAsyncDisposable
                     PostSessions(ch, () => Sessions.EndSnapshot(synced.DiscoveryHeld, ch, seq, synced.Revision, synced.Live));
                     break;
                 }
+            case LaunchProtocol.OptionsChanged:
+                {
+                    var changed = Received.Read<LaunchOptionsChanged>(ev.Data);
+                    ui.Post(() => LaunchOptionsCache.Notice(changed.Version));
+                    break;
+                }
             case Events.DiscoveryChanged:
                 {
                     var d = Received.Read<DiscoveryChanged>(ev.Data);
@@ -823,11 +831,14 @@ public sealed class HostConnection : IAsyncDisposable
         }
     }
 
+    // B2 (#7697): this host's launch.options as last read, shared by the Launch page.
+    public LaunchOptionsCache LaunchOptionsCache { get; } = new();
+
     void SetState(LinkState state, string? detail)
     {
         State = state;
         StateDetail = detail;
-        if (state != LinkState.Connected) { Hello = null; }
+        if (state != LinkState.Connected) { Hello = null; LaunchOptionsCache.Lost(); }
         Changed?.Invoke();
     }
 

@@ -76,9 +76,23 @@ public class RevertCulpritTests
         Assert.Throws<InvalidOperationException>(() => Eval(runs: [R(1, 1600), R(100, 1500, "success"), R(101, -5)]));
         var tied = Eval(runs: [R(100, 20, "success"), R(101, 20)]);
         Is(Step.Revert, tied);
-        Is(Step.Done, Eval(new(), [R(101, 20), R(100, 20, "success")]), "main is not red");
+        Is(Step.MainIssues, Eval(new(), [R(101, 20), R(100, 20, "success")]));
         foreach (var conclusion in new[] { "FAILURE", "timed_out", "STARTUP_FAILURE" })
             Is(Step.Revert, Eval(runs: [R(101, 20, conclusion), R(100, 60, "SUCCESS")]));
+    }
+
+    // Main's CI runs overlap and can finish out of order: the newest run by id decides, and an older run's late finish neither clears nor restarts a red spell.
+    [Fact]
+    public void A_late_older_completion_neither_clears_nor_restarts_the_red_spell()
+    {
+        var cleared = Eval(runs: [R(100, 5, "success"), R(101, 20)]);
+        Is(Step.Revert, cleared);
+        Assert.Equal(20, cleared.RedMinutes);
+        var restarted = Eval(Complete with { Comments = [Entry(102)] }, [R(100, 10, "success"), R(101, 40), R(102, 5)]);
+        Is(Step.Revert, restarted);
+        Assert.Equal(101, restarted.FirstRed!.Id);
+        Assert.Equal(40, restarted.RedMinutes);
+        Is(Step.Done, Eval(new(), [R(99, 5), R(100, 30, "success")]), "main is not red");
     }
 
     [Fact]

@@ -18,8 +18,9 @@ public sealed class FeedbackDialogTests
         while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "AgentBridge.slnx"))) { dir = dir.Parent; }
         return dir!.FullName;
     }
-    static object Make(Source? source = null, Sender? sender = null, PreviousRun? recovery = null) => Activator.CreateInstance(Dialog.Value,
-        BindingFlags.Instance | BindingFlags.NonPublic, null, [source, sender, "session-one", "Build fix", (Func<Task<byte[]?>>)(() => Task.FromException<byte[]?>(new InvalidDataException())), recovery], null)!;
+    static object Make(Source? source = null, Sender? sender = null, PreviousRun? recovery = null, FeedbackAvailability availability = FeedbackAvailability.NoRelay,
+        bool autoSend = true, Action<FeedbackBundle>? declined = null) => Activator.CreateInstance(Dialog.Value,
+        BindingFlags.Instance | BindingFlags.NonPublic, null, [source, sender, "session-one", "Build fix", (Func<Task<byte[]?>>)(() => Task.FromException<byte[]?>(new InvalidDataException())), recovery, availability, autoSend, declined], null)!;
     static object? Read(object view, string name) => Dialog.Value.GetProperty(name)!.GetValue(view);
     static void Act(object view, string name) => Dialog.Value.GetMethod(name)!.Invoke(view, null);
 
@@ -53,48 +54,81 @@ public sealed class FeedbackDialogTests
         Assert.Empty(source.Requests);
     }
 
-    [Fact]
-    public void Recovery_dialog_previews_only_the_previous_run_and_requires_an_explicit_send()
+    [Theory]
+    [InlineData("sent", "Thanks. Sent at", "is being sent automatically")]
+    [InlineData("failed", FeedbackSendViewModel.FailedText, "The report was not sent; the reason is shown below.")]
+    public void Recovery_dialog_sends_only_the_previous_run_with_no_click_and_shows_the_outcome(string outcome, string result, string notice)
     {
         var source = new Source();
-        var sender = new Sender("sent");
+        var sender = new Sender(outcome);
         var previous = new PreviousRun(true, "1.2.3");
         var view = Make(source, sender, previous);
+        Assert.Contains("is being sent automatically", (string)Read(view, "RecoveryText")!);
         Act(view, "Open");
         Assert.Same(previous, Assert.IsType<FeedbackRecovery>(Assert.Single(source.Requests).Recovery).Run);
         Assert.False((bool)Read(view, "OptionalVisible")!);
         Assert.False((bool)Read(view, "Editable")!);
+        Assert.False((bool)Read(view, "SendVisible")!);
         Assert.True((bool)Read(view, "RecoveryExpanded")!);
         Assert.Equal(source.Bundle.Text, Read(view, "PreviewText"));
-        Assert.Empty(sender.Bundles);
-        Act(view, "SendReport");
-        Act(view, "SendReport");
-        Assert.Single(sender.Bundles);
+        Assert.Same(source.Bundle, Assert.Single(sender.Bundles));
+        Assert.StartsWith(result, (string)Read(view, "ResultText")!);
+        Assert.Contains(notice, (string)Read(view, "RecoveryText")!);
+        Assert.Equal("", Read(view, "Availability"));
     }
 
     [Fact]
-    public void Recovery_without_a_sender_reports_unavailability_and_closing_never_sends()
+    public void With_automatic_crash_reports_off_the_recovery_dialog_offers_send_and_closing_declines()
     {
         var source = new Source();
-        var view = Make(source, recovery: new PreviousRun(true));
+        var sender = new Sender("sent");
+        var declined = new List<FeedbackBundle>();
+        var view = Make(source, sender, new PreviousRun(true, "1.2.3"), autoSend: false, declined: declined.Add);
         Act(view, "Open");
-        Assert.Contains("No report was collected or sent.", (string)Read(view, "RecoveryText")!);
-        Assert.Equal(FeedbackSenderFactory.UnavailableText, Read(view, "Availability"));
+        Assert.Contains("ready to send if you choose Send", (string)Read(view, "RecoveryText")!);
+        Assert.Empty(sender.Bundles);
+        Assert.True((bool)Read(view, "SendVisible")!);
+        Assert.False((bool)Read(view, "OptionalVisible")!);
+        Act(view, "CloseReport");
+        Assert.Same(source.Bundle, Assert.Single(declined));
+        Assert.Empty(sender.Bundles);
+
+        var pressed = Make(new Source(), sender, new PreviousRun(true, "1.2.3"), autoSend: false, declined: declined.Add);
+        Act(pressed, "Open");
+        Act(pressed, "SendReport");
+        Assert.Single(sender.Bundles);
+        Assert.Contains("You chose to send a short report", (string)Read(pressed, "RecoveryText")!);
+        Assert.False((bool)Read(pressed, "SendVisible")!);
+        Act(pressed, "CloseReport");
+        Assert.Single(declined);
+    }
+
+    [Theory]
+    [InlineData(FeedbackAvailability.NoRecipientKey, "can't send crash reports yet")]
+    [InlineData(FeedbackAvailability.UploadOff, "feedback upload is turned off in Settings")]
+    [InlineData(FeedbackAvailability.NoRelay, "can't be reached right now")]
+    [InlineData(FeedbackAvailability.RelayNotAccepting, "can't be reached right now")]
+    public void Recovery_without_a_sender_says_why_the_report_was_not_sent_and_closing_never_sends(FeedbackAvailability availability, string reason)
+    {
+        var source = new Source();
+        var view = Make(source, recovery: new PreviousRun(true), availability: availability);
+        Act(view, "Open");
+        var text = (string)Read(view, "RecoveryText")!;
+        Assert.StartsWith("The app did not close cleanly. The report was not sent", text);
+        Assert.Contains(reason, text);
+        Assert.DoesNotContain("No report was collected", text);
+        Assert.Equal("", Read(view, "Availability"));
         Assert.False((bool)Read(view, "SendVisible")!);
         Act(view, "CloseReport");
         Assert.Empty(source.Requests);
     }
 
-    [Theory]
-    [InlineData(true, "Nothing is sent automatically.")]
-    [InlineData(false, "No report was collected or sent.")]
-    public void Recovery_notice_exposes_the_full_consent_or_unavailability_text_to_screen_readers(bool available, string explanation)
+    [Fact]
+    public void Recovery_notice_exposes_its_full_text_to_screen_readers()
     {
         var xml = XDocument.Load(Path.Combine(Root, "src", "AgentBridge.App", "FeedbackDialog.xaml"));
         var notice = xml.Descendants().Single(e => (string?)e.Attribute("AutomationProperties.AutomationId") == "RecoveryNotice");
         Assert.Null(notice.Attribute("AutomationProperties.Name"));
-        var view = Make(new Source(), available ? new Sender("sent") : null, new PreviousRun(true));
-        Assert.Contains(explanation, (string)Read(view, "RecoveryText")!);
     }
 
     [Fact]
@@ -110,11 +144,13 @@ public sealed class FeedbackDialogTests
                 bool feedbackDialogOpen, feedbackWhenLoaded;
                 readonly RootView Root = new();
                 Func<FeedbackDialog>? CreateFeedbackDialog;
+                readonly NoNotice architectureNotices = new();
                 public bool Deferred => feedbackWhenLoaded;
                 public Task<bool> Show(bool recovery) => ShowFeedbackAsync(recovery ? () => new FeedbackDialog() : null);
             """ + method + """
             }
             class RootView { public object? XamlRoot { get; set; } }
+            class NoNotice { public bool Defer(Action later) => false; }
             class FeedbackDialog {
                 public object? XamlRoot { get; set; }
                 public event Action<object, object>? Opened;
@@ -180,7 +216,7 @@ public sealed class FeedbackDialogTests
         Assert.All(controls, e => { Assert.NotNull(e.Attribute("AutomationProperties.AutomationId")); Assert.NotNull(e.Attribute("AutomationProperties.Name")); });
         Assert.Equal("True", xml.Descendants().Single(e => (string?)e.Attribute("AutomationProperties.AutomationId") == "FeedbackPreview").Attribute("IsReadOnly")?.Value);
         Assert.Contains("RowsExpanded", xml.Descendants().Single(e => e.Name.LocalName == "Expander").Attribute("IsExpanded")?.Value);
-        Assert.Equal("False", xml.Descendants().Single(e => e.Name.LocalName == "CheckBox").Attribute("IsChecked")?.Value);
+        Assert.All(xml.Descendants().Where(e => e.Name.LocalName == "CheckBox"), e => Assert.Equal("False", e.Attribute("IsChecked")?.Value));
     }
 
     sealed class Source : IFeedbackBundleSource
@@ -229,6 +265,7 @@ public sealed class FeedbackDialogTests
             public class RoutedEventArgs : EventArgs { }
             public class DispatcherTimer { public TimeSpan Interval { get; set; } public event Action<object, object>? Tick; public void Start() { _ = Tick; } public void Stop() { } }
         }
+        namespace AgentBridge.App { static class UiCallbacks { public static Action<object, object> TimerTicks(Action<object, object> tick) => tick; } }
         namespace Microsoft.UI.Xaml.Controls {
             public class Control { public Microsoft.UI.Xaml.Visibility Visibility { get; set; } public bool IsEnabled { get; set; } public object? Content { get; set; } public object? DataContext { get; set; } public bool Focus(Microsoft.UI.Xaml.FocusState state) => true; }
             public class ContentDialog : Control { public object? Title { get; set; } public object DispatcherQueue => this; public event Action<object, object>? Opened, Closed; protected object GetTemplateChild(string name) => new Button(); public void Open() => Opened?.Invoke(this, this); public void Hide() => Closed?.Invoke(this, this); }
@@ -243,10 +280,10 @@ public sealed class FeedbackDialogTests
             class QueueDispatcher(object queue) : AgentBridge.App.Core.IUiDispatcher { public void Post(Action action) => action(); }
             static class Ui { public static Microsoft.UI.Xaml.Visibility Show(bool value) => value ? Microsoft.UI.Xaml.Visibility.Visible : Microsoft.UI.Xaml.Visibility.Collapsed; }
             public sealed partial class FeedbackDialog {
-                readonly Microsoft.UI.Xaml.Controls.TextBlock Unavailable = new(), Result = new(), RetryHint = new(), ScreenshotProblem = new(), RecoveryNotice = new();
+                readonly Microsoft.UI.Xaml.Controls.TextBlock Unavailable = new(), Result = new(), RetryHint = new(), ScreenshotProblem = new(), RecoveryNotice = new(), AdditionalHelp = new();
                 readonly Microsoft.UI.Xaml.Controls.TextBox Note = new(), Preview = new();
                 readonly Microsoft.UI.Xaml.Controls.Button ReviewControls = new(), Send = new(), Retry = new(), Screenshot = new(), RemoveScreenshot = new();
-                readonly Microsoft.UI.Xaml.Controls.ItemsControl Rows = new(); readonly Microsoft.UI.Xaml.Controls.CheckBox Turns = new();
+                readonly Microsoft.UI.Xaml.Controls.ItemsControl Rows = new(); readonly Microsoft.UI.Xaml.Controls.CheckBox Turns = new(), Additional = new();
                 void InitializeComponent() { }
                 public string Availability => Unavailable.Text; public string PreviewText => Preview.Text; public object? TurnsLabel => Turns.Content; public string ResultText => Result.Text; public string ScreenshotError => ScreenshotProblem.Text;
                 public bool SendVisible => Send.Visibility == Microsoft.UI.Xaml.Visibility.Visible; public bool SendEnabled => Send.IsEnabled; public bool RetryEnabled => Retry.IsEnabled;

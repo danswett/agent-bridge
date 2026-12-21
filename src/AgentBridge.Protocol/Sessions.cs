@@ -113,6 +113,10 @@ public static class Limits
     // activity.background.shells (v1-sessions.md "Background"): a shell whose latest start or "still running"
     // mark is older than this stops counting, so a finished session whose shell never reported back reads idle (#1108).
     public static readonly TimeSpan BackgroundShellStale = TimeSpan.FromHours(4);
+    // A background agent whose run ended still counts this long while its starter has not taken the notice of that end: an idle
+    // starter is woken by it within seconds, so the session is not idle in that gap (owner P0, Dec 12: end-when-idle ended a reader
+    // between its sub-agent finishing and the reader taking the result). A notice that never comes stops counting after it.
+    public static readonly TimeSpan BackgroundNoticeOwed = TimeSpan.FromMinutes(2);
     // Free text in an answer (session.answer's text, or a field's other) is as long as a reply (#2752): a person can paste diagnostics. The request
     // is that text plus an envelope for what is around it (the ids, the request UUID, the flags), so a maximum answer fits whole.
     public const int AnswerText = ReplyText;
@@ -334,7 +338,7 @@ public enum FieldType { Choice, Multi, Boolean, Text, Number }
 // An outcome a client does not know reads as Unconfirmed: never as Delivered, and never as
 // a reason to answer again.
 [UnknownAs(Unconfirmed)]
-public enum AnswerOutcome { Delivered, Unconfirmed, Stale, Busy, Refused }
+public enum AnswerOutcome { Delivered, Unconfirmed, Stale, Busy, Refused, Queued }
 
 // session.attention.kind (#800). A kind a client does not know is shown as an error: something
 // is wrong, and the agent's own message says what.
@@ -378,8 +382,9 @@ public enum NotificationClass { NeedsYou, Done, Fyi }
 // after it started; absent when nothing did, or from a host that does not say.
 // DiagnosticsReason: why this channel is not offered diagnostics (#1921); absent when offered
 // or from a host without a diagnostics service. Never an authorization grant.
+// FleetFlags: the host's own fleet flags read (FleetFlagsRead); absent from a host before #6873 slice 2.
 public sealed record MachineInfo([property: Strict(Strictness.Identity)] string Id, string Name, string Os, string HostVersion, bool? Dev = null, int? Sessions = null, string? ReadOnly = null, string? Instance = null,
-    RestoreNotice? Restore = null, string? DiagnosticsReason = null, string? Role = null);
+    RestoreNotice? Restore = null, string? DiagnosticsReason = null, string? Role = null, FleetFlagsRead? FleetFlags = null);
 
 public sealed record HelloResult([property: Strict(Strictness.Identity)] int Protocol, MachineInfo Machine, IReadOnlyList<string> Capabilities);
 
@@ -416,6 +421,17 @@ public sealed record Session
     // what an AGENT's End asks (StopService) stays the unaged count, so a silent command that still runs is never read as idle (#1396).
     [JsonIgnore]
     public Background? BackgroundUnaged { get; init; }
+    // Host-only, never sent: when the model was last seen answering (the #800 rule), the durable-error recovery observation (#6398).
+    [JsonIgnore]
+    public DateTimeOffset? AnsweredAt { get; init; }
+    // Host-only, never sent here: when activity.turn's record was written, the fleet roster's turn.startedAt (#5728). Null with no turn id.
+    [JsonIgnore]
+    public DateTimeOffset? TurnStartedAt { get; init; }
+    // Host-only, never sent here: the title a person gave the session (Copilot's workspace.yaml name with user_named: true,
+    // Claude's custom title), never one made from the conversation. The fleet roster publishes it as the session's name when
+    // no fleet name is set (owner P0, Dec 13 19:05).
+    [JsonIgnore]
+    public string? NamedTitle { get; init; }
     [Strict(Strictness.Identity)]
     public required string Id { get; init; }
     [Strict(Strictness.Identity)]
@@ -499,6 +515,7 @@ public sealed record QueueDeferral(string Reason, DateTimeOffset Since, DateTime
     long OldestAgeSeconds, bool DraftBlocked)
 {
     public string? LaneError { get; init; }
+    public string? Blocker { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int PendingCount { get; init; }
 }
@@ -918,12 +935,21 @@ public sealed record ReplyRequest
     // Host-only, with claudeBusyQueue (#3828, slice C): Claude's box must be positively empty or show exactly the known queued hint; never from a protocol caller.
     [JsonIgnore]
     public bool RequireEmptyBox { get; init; }
+    // Host-only (#6176 review): a Copilot handoff drawn on several rows is submitted only as the renderer's own soft wrap.
+    [JsonIgnore]
+    public bool RequireSoftWrap { get; init; }
     // Clear and send (#804): the command a person's device signed to clear the box it was shown (ReplyClear). Only a host's relay channel acts on one;
     // anything else ignores it and the reply is refused as before.
     public SignedCommand? Clear { get; init; }
     // Host-only final-effect fence; never supplied by a protocol caller.
     [JsonIgnore]
     public Func<bool>? StillCurrent { get; init; }
+    // Host-only: renews the evidence StillCurrent reads, awaited once the typing turn has come and before StillCurrent is asked.
+    [JsonIgnore]
+    public Func<Task>? RefreshStillCurrent { get; init; }
+    // Host-only: a current owner message may reclaim a proven-unsent bridge paste, never a person's draft.
+    [JsonIgnore]
+    public Func<bool>? OwnerWaiting { get; init; }
     // Host-only: called once, with the typing slot held and every fence passed, just before the keys go.
     [JsonIgnore]
     public Action? KeysGoing { get; init; }
@@ -999,8 +1025,21 @@ public sealed record ReplyResult(AnswerOutcome Outcome, string? Reason = null)
     // are delivered), ResumeWatching when it may unpark but the agent may yet record them (#6110), or the reason the lane stays parked.
     [JsonIgnore]
     public Func<Task<string?>>? ResumeHandoff { get; init; }
+    // #6858: an unconfirmed lane handoff whose keys went but that has no resume of its own (the session was busy, say) still says,
+    // read-only, whether the agent has since recorded its words: true, never (false), or not yet (null). A busy agent's own later
+    // submit then delivers the parked sends, as a recorded recovery Enter does.
+    [JsonIgnore]
+    public Func<bool?>? Recorded { get; init; }
     public const string ResumeDelivered = "delivered";
     public const string ResumeWatching = "watching";
+    // Owner (A), Dec 12: the host took its own never-submitted text back out of the box and nothing was recorded since, so the
+    // parked sends may be offered again under fresh request ids; the originals stay unconfirmed.
+    public const string ResumeCleared = "cleared";
+    // #7261: a whole paste's withheld Enter waits for the same box on a second look a settle window later; the lane stays parked (its wire
+    // error unchanged) and a laneless caller looks once more after the window.
+    public const string ResumeSettling = "composer-settling";
+    // The reason prefix of a queued reply appended to an inbox-owned (headless) session's inbox: never typed, read on its next turn.
+    public const string InboxQueued = "inbox:";
     // The mode actually used; absent from an older host means Steer.
     public ReplyMode? Mode { get; init; }
     public ReplyStage? Stage { get; init; }

@@ -11,12 +11,19 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
 
     // Called when a stop holds the delivery fence, or a restart commits (S6): the lane pump stops draining then, never before.
     public Action? StopHeld { get; set; }
+    public Action? StopAborted { get; set; }
 
     // A hook that fails never refuses or delays the stop; the pump is also disposed when the host exits.
     void BeginPumpStop()
     {
         try { StopHeld?.Invoke(); }
         catch (Exception ex) { log($"the lane pump did not begin to stop: {ex.GetType().Name}"); }
+    }
+
+    void AbortPumpStop()
+    {
+        try { StopAborted?.Invoke(); }
+        catch (Exception ex) { log($"the lane pump did not abort its stop: {ex.GetType().Name}"); }
     }
 
     public CancellationToken RestartToken()
@@ -30,27 +37,39 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         {
             if (stopping || interrupted.IsCancellationRequested) { return false; }
             BeginPumpStop();
-            handover();
+            try { handover(); }
+            catch
+            {
+                AbortPumpStop();
+                throw;
+            }
             return true;
         }
     }
 
-    public async Task<IDisposable?> PrepareStopAsync()
+    public Task<IDisposable?> PrepareStopAsync(TimeSpan? wait = null, CancellationToken cancellation = default) =>
+        Reserve() is { } interrupt ? FenceAsync(interrupt, wait, cancellation) : Task.FromResult<IDisposable?>(null);
+
+    // The stop's ownership, taken before anything else: another stop, or a restart's commit, is refused until Release.
+    CancellationTokenSource? Reserve()
     {
-        CancellationTokenSource interrupt;
         lock (state)
         {
             if (stopping) { return null; }
             stopping = true;
-            interrupt = restart;
+            return restart;
         }
+    }
+
+    async Task<IDisposable?> FenceAsync(CancellationTokenSource interrupt, TimeSpan? wait, CancellationToken cancellation)
+    {
         try
         {
             // The restart is interrupted only once this stop holds the fence: a stop that is then
             // refused (a delivery outlasting the timeout) must leave a waiting restart to go on.
             // Meanwhile `stopping` keeps the restart from committing its handover, and a restart
             // already holding the fence gives it up when that commit is refused.
-            var lease = await gate.PrepareStopAsync(timeout);
+            var lease = await gate.PrepareStopAsync(wait ?? timeout, cancellation);
             if (lease is not null)
             {
                 interrupt.Cancel();
@@ -68,13 +87,35 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         }
     }
 
-    void Release()
+    // An update's stop (#8864): a person's press first holds the headless sessions as their turns end (holdTurns, throwing past its bound),
+    // before the fence, so a turn still running can be delivered to and commit; then the fence, then the keepers are suspended. Null if busy.
+    public async Task<IDisposable?> PrepareUpdateStopAsync(Func<CancellationToken, Task<IDisposable>>? holdTurns,
+        Func<IDisposable?, CancellationToken, Task<IDisposable?>>? suspend, CancellationToken cancellation = default)
+    {
+        // The stop is owned before the holds are taken (#8945 b), so no other stop or restart races them; the fence is taken after.
+        if (Reserve() is not { } interrupt) { return null; }
+        IDisposable? taken;
+        try { taken = holdTurns is null ? null : await holdTurns(cancellation); }
+        catch { Release(); throw; }
+        // Disposed on every path: a no-op once the suspension has taken the holds (TurnHold.Take), otherwise they are given back.
+        using var held = taken;
+        var fence = await FenceAsync(interrupt, Local.HostStopRequest.ReplacementFence, cancellation);
+        if (fence is null || suspend is null) { return fence; }
+        IDisposable? suspended;
+        try { suspended = await suspend(held, cancellation); }
+        catch { fence.Dispose(); throw; }
+        if (suspended is null) { fence.Dispose(); return null; }
+        return new Released(() => { suspended.Dispose(); fence.Dispose(); });
+    }
+
+    void Release(bool abortPump = false)
     {
         lock (state)
         {
             // A refused stop never cancelled the token a waiting restart holds, so it stays.
             if (restart.IsCancellationRequested) { restart = new CancellationTokenSource(); }
-            stopping = false;
+            try { if (abortPump) { AbortPumpStop(); } }
+            finally { stopping = false; }
         }
     }
 
@@ -85,7 +126,7 @@ sealed class PlannedStops(DeliveryGate gate, TimeSpan timeout, Action<string> lo
         {
             if (Interlocked.Exchange(ref disposed, 1) != 0) { return; }
             lease.Dispose();
-            owner.Release();
+            owner.Release(abortPump: true);
         }
     }
 }

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "packageId": "Tomlyn",
+  "packageVersion": "2.11.1",
+  "licenseExpression": "BSD-2-Clause",
+  "packageSha512": "4844360a8766e52d43c13372c229e20600e25a148938d7227790e5d2f99f53bfaf418ad74e6fbf2db32c96cb435af7ee40bc5a0b7d26c3c69f1e3425117a743d",
+  "repositoryUrl": "https://github.com/xoofx/Tomlyn",
+  "repositoryCommit": "aad5eb369cf6790d7dbf493aa7dd191b4dbd876b",
+  "noticeFile": "license.txt",
+  "noticeSourceUrl": "https://github.com/xoofx/Tomlyn/blob/aad5eb369cf6790d7dbf493aa7dd191b4dbd876b/license.txt",
+  "noticeSha256": "48466291c29a20294cbc70944ded1c6c623640bef82c563026e6e86f620ddddb"
+}

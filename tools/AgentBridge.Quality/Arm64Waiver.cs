@@ -6,7 +6,7 @@ namespace AgentBridge.Quality;
 static class Arm64Waiver
 {
     const string Usage = "  arm64-waiver --needs FILE --jobs FILE --out FILE [--summary FILE] [--setting VALUE] [--now ISO-8601]";
-    static readonly string[] Waivable = ["app (win-arm64)", "app-installer (win-arm64)", "product (windows-11-arm)"];
+    internal static readonly string[] Waivable = ["app (win-arm64)", "app-installer (win-arm64)", "product (windows-11-arm)"];
     static JsonElement Property(JsonElement item, string name) => item.ValueKind == JsonValueKind.Object
         ? item.EnumerateObject().FirstOrDefault(p => p.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).Value : default;
     static bool Null(JsonElement item) => item.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined;

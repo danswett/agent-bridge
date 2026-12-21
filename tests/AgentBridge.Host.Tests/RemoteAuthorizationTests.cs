@@ -111,12 +111,43 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
         }
     }
 
-    RemoteAuthorization Renaming(bool enabled)
+    // #9067 (owner u74 C1): the remote-title person pin is Phase 2. With agents.restrictions off another machine of the account
+    // (its host, and the fleet tools on it) may set a title too: listed by the relay as a host with pins off, holding a current host
+    // pin with pins on. The read-only service role and a test device are still refused, and with restrictions on (or unwired)
+    // nothing changes, in the same words.
+    [Theory]
+    [InlineData(false, "host", null, "off", true)]
+    [InlineData(false, "host", null, "on", false)]
+    [InlineData(false, "host", null, "unwired", false)]
+    [InlineData(false, "test", null, "off", false)]
+    [InlineData(false, "phone", null, "off", true)]
+    [InlineData(true, "host", TrustedPeerStore.Host, "off", true)]
+    [InlineData(true, "host", TrustedPeerStore.Host, "on", false)]
+    [InlineData(true, "host", TrustedPeerStore.Service, "off", false)]
+    [InlineData(true, "phone", TrustedPeerStore.Person, "off", true)]
+    public async Task With_restrictions_off_another_machine_of_the_account_may_set_a_title(bool pins, string kind, string? role, string restrictions, bool allowed)
+    {
+        using var policy = Renaming(enabled: pins, restrictions == "unwired" ? null : () => restrictions == "off");
+        var peer = await PeerAsync(kind);
+        if (role is not null) { Pin(peer, role); }
+        var response = await RenameAsync(peer, "Fleet title");
+        Assert.Equal(allowed, response.GetProperty("ok").GetBoolean());
+        Assert.Equal(allowed ? "Fleet title" : null, source.Get(SessionId)!.DisplayTitle);
+        if (!allowed)
+        {
+            Assert.Equal(pins
+                ? "This machine takes renames only from a device pinned to it as yours, and this one isn't (or its pin has expired). Rename the session in Slipgates on that machine instead."
+                : "Only your Slipgates app on a phone, browser or computer can rename a session. Rename it there instead.",
+                response.GetProperty("error").GetString());
+        }
+    }
+
+    RemoteAuthorization Renaming(bool enabled, Func<bool>? restrictionsOff = null)
     {
         var titles = new AgentBridge.Host.Fleet.SessionTitles(fixture.Root);
         source.DisplayTitle = titles.Get;
         var sessions = new SessionService(source, new MachineInfo(host.Id, "Fixture", "windows", "0.1.0")) { SessionTitles = titles };
-        var policy = new RemoteAuthorization(enabled, store, time);
+        var policy = new RemoteAuthorization(enabled, store, time, restrictionsOff);
         policy.Attach(host.Hub);
         host.Hub.Handler = policy.Handler(sessions);
         return policy;
@@ -435,7 +466,7 @@ public sealed class RemoteAuthorizationTests : IAsyncLifetime
             LaunchProtocol.Options, LaunchProtocol.Launch, TransferProtocol.Op, TrustProtocol.Answer,
             UsageProtocol.Get, UpdateProtocol.Install, "host.peers.reset", "future.operation",
             // The HA connector's reads are the latest exchange; a session's history is a person's (#292).
-            HistoryProtocol.Op,
+            HistoryProtocol.Op, ThumbnailProtocol.Op,
         })
         {
             await DeniedAsync(channel, op);

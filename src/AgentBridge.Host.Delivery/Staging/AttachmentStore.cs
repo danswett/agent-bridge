@@ -80,9 +80,10 @@ internal sealed class Held(string peer, AttachmentStart start, byte[] sha256)
 
     public static bool OnDisk(AttachmentStart start) => start.Blob is not null || start.Size > AttachmentLimits.Bytes;
 
+    // A blob is only where the bytes come from, and they are checked against the sha256 either way: one started again with
+    // another blob (a sender's retry seals its files afresh) is the same attachment, fetched once, from the blob it first named.
     public static bool Same(AttachmentStart a, AttachmentStart b) =>
-        a.Size == b.Size && a.Name == b.Name && string.Equals(a.Sha256, b.Sha256, StringComparison.Ordinal)
-        && string.Equals(a.Blob?.Id, b.Blob?.Id, StringComparison.Ordinal) && string.Equals(a.Blob?.Key, b.Blob?.Key, StringComparison.Ordinal);
+        a.Size == b.Size && a.Name == b.Name && string.Equals(a.Sha256, b.Sha256, StringComparison.Ordinal) && (a.Blob is null) == (b.Blob is null);
 }
 
 // Attachments reserved for one reply, until it is typed or not.
@@ -663,6 +664,14 @@ public static partial class AttachmentFiles
 
     // Whether a file name is one Stage gives: 32 hex digits, a dash, then the safe name.
     public static bool IsStaged(string fileName) => StagedName().IsMatch(fileName);
+
+    // A staged file's media type, by the extension Name gave it (the file's own bytes for a known format).
+    public static string MimeType(string fileName) => Path.GetExtension(fileName).ToLowerInvariant() switch
+    {
+        ".png" => "image/png", ".jpg" or ".jpeg" => "image/jpeg", ".gif" => "image/gif", ".webp" => "image/webp",
+        ".heic" => "image/heic", ".heif" => "image/heif", ".pdf" => "application/pdf", ".txt" or ".md" or ".log" => "text/plain",
+        ".json" => "application/json", ".csv" => "text/csv", _ => "application/octet-stream",
+    };
 
     [GeneratedRegex(@"^[0-9a-f]{32}-[0-9A-Za-z._-]+$")]
     private static partial Regex StagedName();

@@ -99,15 +99,42 @@ sealed class FakeHost : IAsyncDisposable
 
     // The same, for a test that also notes what the host had seen when it was asked (the probe holds so far, say): `asked` runs as the
     // request arrives, before the answer is built, and the stop still waits for the answer to have gone.
+    // It stops the run that was asked, never a replacement started since; and a replacement started before that run's pipe has gone
+    // (its disposal waits for the pool) finishes it first. Otherwise, on a starved runner, a failed update's restart found the old
+    // pipe still listening (EndpointInUseException), and recovery's retry then waited on a fake clock nothing advanced, or the old
+    // run's late stop took the replacement down with it.
     public void StopsWhenAsked(Action<JsonElement> asked, Action? stopped = null) => On(HostOps.Stop, data =>
     {
+        var run = Volatile.Read(ref server);
         asked(data);
         return new ChannelReply(new { stopping = true }, ch =>
         {
-            _ = Task.Run(async () => { await StopAsync(); stopped?.Invoke(); });
+            var gone = Task.CompletedTask;
+            if (run is not null)
+            {
+                lock (handoff)
+                {
+                    if (server == run) { server = null; }
+                    // On the pool, never on the caller's context: Start may block on it from the test's UI thread.
+                    var until = HoldStop?.Task ?? Task.CompletedTask;
+                    gone = Task.Run(async () => { await until; await run.DisposeAsync(); });
+                    leaving = leaving is { IsCompleted: false } earlier ? Task.WhenAll(earlier, gone) : gone;
+                }
+            }
+            _ = Task.Run(async () => { await gone; stopped?.Invoke(); });
             return Task.CompletedTask;
         }, RunsIfUnsent: true);
     });
+
+    // Runs asked to stop, until their pipes have gone; under handoff, with server.
+    readonly object handoff = new();
+    Task? leaving;
+
+    // While set, a run asked to stop still answers until it completes, as a host slow to go on a starved runner.
+    public TaskCompletionSource? HoldStop { get; set; }
+
+    // Once every run asked to stop has gone.
+    public Task GoneAsync() { lock (handoff) { return leaving ?? Task.CompletedTask; } }
 
     // A request the host takes its time over, held by awaiting. Held by blocking (.Wait, .Result,
     // SpinWait) each one kept a pool thread for up to Patience, and the tests side by side then
@@ -124,15 +151,27 @@ sealed class FakeHost : IAsyncDisposable
 
     public FakeHost Start()
     {
-        server = LocalServer.Start(Endpoint, HandleAsync);
+        Task? gone;
+        lock (handoff) { (gone, leaving) = (leaving, null); }
+        gone?.GetAwaiter().GetResult();
+        var started = LocalServer.Start(Endpoint, HandleAsync);
+        lock (handoff) { server = started; }
         return this;
     }
+
+    // Started and not yet asked to stop: its endpoint is there to be connected to.
+    public bool Listening => Volatile.Read(ref server) is not null;
 
     public async Task StopAsync()
     {
         // Taken before stopping it: a host started while this one stops (a failed update's
         // restart) must not be forgotten when this one has gone, and left running.
-        if (Interlocked.Exchange(ref server, null) is { } s) { await s.DisposeAsync(); }
+        // And any run asked to stop whose pipe has not gone yet.
+        LocalServer? s;
+        Task? gone;
+        lock (handoff) { (s, server, gone, leaving) = (server, null, leaving, null); }
+        if (s is not null) { await s.DisposeAsync(); }
+        if (gone is not null) { await gone; }
     }
 
     Task<object?> HandleAsync(IProtocolChannel ch, string op, JsonElement data)
@@ -295,12 +334,19 @@ sealed class FakeTasks : ILogonTasks
     // Instances ended by Stop (IRegisteredTask.Stop), after which that task reads not Running until run again.
     public List<string> Ended { get; } = [];
     readonly HashSet<string> ended = [];
+    // What ending the instance ends with it (the launcher, and the host in its job), as a test says.
+    public Action? OnStop;
     public void Stop(string name)
     {
         Ended.Add(name);
         ended.Add(name);
+        OnStop?.Invoke();
     }
     public bool Exists(string name) => Registered.ContainsKey(name);
+    public string? Xml(string name) => Registered.GetValueOrDefault(name);
+    // Tasks a person disabled in Task Scheduler.
+    public HashSet<string> Disabled { get; } = [];
+    public bool IsEnabled(string name) => Exists(name) && !Disabled.Contains(name);
     // Task Scheduler that cannot be reached: asking whether a task runs fails.
     public bool Unavailable;
     public void Register(string name, string xml) => Registered[name] = xml;

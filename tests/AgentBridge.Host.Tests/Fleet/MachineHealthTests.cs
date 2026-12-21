@@ -31,6 +31,90 @@ public sealed class MachineHealthTests
         Assert.Null(health.Fresh(Start.AddSeconds(-61)));
     }
 
+    // Owner, Dec 15: the host's channel and architecture ride the roster's health beside its version, in fixed words only.
+    [Theory]
+    [InlineData("hostChannel", "release", true)]
+    [InlineData("hostChannel", "dev", true)]
+    [InlineData("hostChannel", "beta", false)]
+    [InlineData("hostArch", "x64", true)]
+    [InlineData("hostArch", "arm64", true)]
+    [InlineData("hostArch", "x86", true)]
+    [InlineData("hostArch", "ppc64", false)]
+    public void Host_channel_and_architecture_ride_health_in_fixed_words(string member, string value, bool accepted)
+    {
+        using var doc = JsonDocument.Parse($$$"""{"{{{member}}}":{"value":"{{{value}}}","observedAt":"2026-12-01T12:00:00Z"}}""");
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.Equal(value, (member == "hostChannel" ? health!.HostChannel : health!.HostArch)!.Value);
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+    }
+
+    // The Fleet page (owner, Dec 15): view only as a fixed code, and a discovery hold as "held" with since, never its reasons.
+    [Theory]
+    [InlineData("""{"viewOnly":{"value":"config","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"viewOnly":{"value":"agent-ha-bridge","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"viewOnly":{"value":"launch-off","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"discoveryHeld":{"value":"held","since":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"discoveryHeld":{"value":"an unrecognised copilot process (pid 4)","since":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"discoveryHeld":{"value":"held","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    public void View_only_and_a_discovery_hold_ride_health_in_fixed_words(string json, bool accepted)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.True(health!.ViewOnly is not null || health.DiscoveryHeld is { Value: "held" });
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+    }
+
+    // The roster's own performance rides health as a band word only (owner, Dec 15): never a count, percentile or cause.
+    [Theory]
+    [InlineData("""{"value":"ok","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"degraded","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"poor","observedAt":"2026-12-01T12:00:00Z"}""", true)]
+    [InlineData("""{"value":"good","observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"value":3,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"value":"ok","reads":120,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    [InlineData("""{"reads":120,"readMiss":3,"refused":1,"observedAt":"2026-12-01T12:00:00Z"}""", false)]
+    public void Roster_stats_ride_health_as_a_band_word_only(string stats, bool accepted)
+    {
+        using var doc = JsonDocument.Parse($$"""{"rosterStats":{{stats}}}""");
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.NotNull(health!.RosterStats);
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+        var again = MachineHealth.Read(JsonSerializer.SerializeToElement(health, ProtocolJson.Options));
+        Assert.Equal(health.RosterStats, again!.RosterStats);
+    }
+
+    // The health band (ui.md §6.6.1): a fixed word and the measurement state with its time, never a figure; stale or unavailable is
+    // always not-measured, and only an unavailable reading has no measuredAt.
+    [Theory]
+    [InlineData("""{"load":{"value":"tight","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"not-measured","state":"stale","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"not-measured","state":"unavailable","observedAt":"2026-12-01T12:00:00Z"}}""", true)]
+    [InlineData("""{"load":{"value":"full","state":"stale","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"healthy","state":"fresh","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"not-measured","state":"unavailable","measuredAt":"2026-12-01T11:50:00Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"busy","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z"}}""", false)]
+    [InlineData("""{"load":{"value":"full","state":"fresh","measuredAt":"2026-12-01T11:59:58Z","observedAt":"2026-12-01T12:00:00Z","cpu":97}}""", false)]
+    public void The_health_band_rides_health_as_a_word_and_a_state_never_a_figure(string json, bool accepted)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var health = MachineHealth.Read(doc.RootElement);
+        Assert.Equal(accepted, health is not null);
+        if (!accepted) { return; }
+        Assert.Equal(health!.Load!.State == "unavailable", health.Load.MeasuredAt is null);
+        Assert.Equal(health, MachineHealth.Read(JsonSerializer.SerializeToElement(health, ProtocolJson.Options)));
+        Assert.NotNull(health.Fresh(Start));
+        Assert.Null(health.Fresh(Start.AddSeconds(61)));
+    }
+
     public MachineHealthTests()
     {
         world.Genesis("P");
@@ -202,6 +286,11 @@ public sealed class MachineHealthTests
         oldRecord["at"] = Start.ToString("O");
         var oldSigned = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(oldRecord), World.Keys("H").Sign.Sign);
         Assert.Null(Listed(new(() => roster, time), Frame(oldSigned)));
+        // #6394: a `head` cannot lend another order's signed health to a newer unsigned record.
+        var forged = JsonNode.Parse(sent.GetRawText())!.AsObject();
+        forged["seq"] = forged["seq"]!.GetValue<long>() + 1;
+        forged["head"] = JsonNode.Parse(oldSigned.GetRawText());
+        Assert.Null(Listed(new(() => roster, time), Frame(JsonSerializer.SerializeToElement(forged))));
         var stale = JsonNode.Parse(sent.GetRawText())!.AsObject();
         stale["health"]!["hostVersion"]!["observedAt"] = Start.ToString("O");
         var signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(stale), World.Keys("H").Sign.Sign);
@@ -222,6 +311,32 @@ public sealed class MachineHealthTests
         world.Remove("-H", "P", "H", "H");
         Assert.All(world.Feed(roster, "-H"), r => Assert.Equal(Verdict.Accepted, r.Verdict));
         Assert.Null(Assert.Single(RelayFleetRoster.Parse([Frame()], healthRoster: roster)).Health);
+    }
+
+    // Roster cut 6 (#6121): a shard revision the live publication already read loses its rows once its host is revoked,
+    // even though its bytes are unchanged; the reducer never reuses a shard parse.
+    [Fact]
+    public async Task A_published_shard_revision_loses_its_rows_once_its_host_is_revoked()
+    {
+        var page = RosterShardAssemblyTests.Pages(RosterShardAssemblyTests.Roster(2), pages: 1, machine: world.Id("H"))[0];
+        page.Remove("sig");
+        page["at"] = time.GetUtcNow().UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", System.Globalization.CultureInfo.InvariantCulture);
+        var signed = FleetRecordSigning.Sign(JsonSerializer.SerializeToElement(page), World.Keys("H").Sign.Sign);
+        var connection = new LocalFleetRegistryTests.Connection
+        {
+            RegistrySnapshot = new("0123456789abcdef", 1, [Frame(signed)]), RegistryStreamError = null,
+            Snapshot = new([new(world.Id("H"), "H", "host", time.GetUtcNow())], []),
+        };
+        // The own-account (lite) reader: signed health and shards verify against the roster, but membership is not filtered.
+        var reader = new RelayFleetRoster(time: time, verifiedHealth: () => roster);
+        reader.AttachRegistry(connection);
+        Assert.Equal(2, Assert.Single(await reader.ReadAsync(default)).Sessions.Count);
+        world.Remove("-H", "P", "H", "H");
+        Assert.All(world.Feed(roster, "-H"), r => Assert.Equal(Verdict.Accepted, r.Verdict));
+        reader.Refresh();
+        var revoked = Assert.Single(await reader.ReadAsync(default));
+        Assert.Empty(revoked.Sessions);
+        Assert.True(revoked.Truncated);
     }
 
     // Audit item 5: a stopped lane rides the signed health to fleet list as a host attention item, only to relays that accept it, and clears.

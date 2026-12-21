@@ -22,7 +22,8 @@ $commit = '0123456789abcdef0123456789abcdef01234567'
 # unless a test puts it elsewhere.
 $ancestor = 'fedcba9876543210fedcba9876543210fedcba98'
 $descendant = '89abcdef0123456789abcdef0123456789abcdef'
-$global:PpDotnet = (Get-Command dotnet -CommandType Application).Source
+# The dotnet a bare `dotnet` runs: the first on PATH. A runner with two (its tool cache and Program Files) must not get both.
+$global:PpDotnet = (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source
 $env:GH_TOKEN = 'stand-in-token'
 Remove-Item Env:GITHUB_STEP_SUMMARY, Env:GITHUB_RUN_ID, Env:GITHUB_ACTIONS, Env:GITHUB_OUTPUT -ErrorAction SilentlyContinue
 
@@ -200,6 +201,9 @@ function global:gh {
         $base, $head = $a[1].Substring("repos/$repo/compare/".Length) -split '\.\.\.'
         $from = [array]::IndexOf($global:PpMain, $base); $to = [array]::IndexOf($global:PpMain, $head)
         if ($from -lt 0 -or $to -lt 0) { 'diverged' } elseif ($to -gt $from) { 'ahead' } elseif ($to -eq $from) { 'identical' } else { 'behind' }
+    } elseif ($a[0] -eq 'api' -and $a[1] -like "repos/$repo/compare/*" -and $a -contains '.ahead_by') {
+        $base, $head = $a[1].Substring("repos/$repo/compare/".Length) -split '\.\.\.'
+        [Math]::Max(0, [array]::IndexOf($global:PpMain, $head) - [array]::IndexOf($global:PpMain, $base))
     } else { throw "stand-in gh: unexpected $($a -join ' ')" }
 }
 
@@ -310,7 +314,7 @@ function global:dotnet {
     $machine = if ($global:PpBuildsFor) { $global:PpBuildsFor } else { @{ 'win-x64' = 'x64'; 'win-arm64' = 'arm64' }[$rid] }
     # And the bundled monospace and its licence, as the app's project copies them (Design/DesignKeys.cs).
     $fonts = [regex]::Matches((Get-Content (Join-Path $PSScriptRoot '..' 'src' 'AgentBridge.App' 'Design' 'DesignKeys.cs') -Raw), '"(Assets/Fonts/[^"]+)"') | ForEach-Object { $_.Groups[1].Value -replace '/', '\' }
-    foreach ($f in @('AgentBridge.exe', 'AgentBridge.pri', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'Assets\AgentBridge.ico', 'Assets\AgentBridge.png') + $fonts) {
+    foreach ($f in @('AgentBridge.exe', 'AgentBridge.pri', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'agent-bridge-mcp.exe', 'Assets\AgentBridge.ico', 'Assets\AgentBridge.png') + $fonts) {
         $path = Join-Path $out $f
         New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
         if ($f -like '*.exe') { New-PpExe $path $machine } else { Set-Content $path 'stand-in' }
@@ -352,7 +356,7 @@ function New-Package([string]$path, [string]$kind, [string]$machine) {
     $app = Join-Path $stage 'lib' 'app'
     New-Item -ItemType Directory -Force $app | Out-Null
     Copy-Item $global:PpHost[$kind] (Join-Path $app 'agent-bridge-host.dll')
-    foreach ($exe in 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'Squirrel.exe', 'Slipgates_ExecutionStub.exe', 'Microsoft.Runtime.dll') {
+    foreach ($exe in 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'agent-bridge-mcp.exe', 'Squirrel.exe', 'Slipgates_ExecutionStub.exe', 'Microsoft.Runtime.dll') {
         New-PpExe (Join-Path $app $exe) $machine
     }
     [IO.Compression.ZipFile]::CreateFromDirectory($stage, $path)
@@ -365,7 +369,7 @@ function New-PpPortable([string]$path, [string]$machine) {
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
     New-Item -ItemType Directory -Force (Join-Path $stage 'current') | Out-Null
     foreach ($exe in 'Update.exe', 'Slipgates.exe') { New-PpExe (Join-Path $stage $exe) $machine }
-    foreach ($exe in 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe') {
+    foreach ($exe in 'AgentBridge.exe', 'agent-bridge-host.exe', 'agent-bridge-hostw.exe', 'agent-bridge-injector.exe', 'agent-bridge-host-hook.exe', 'agent-bridge-mcp.exe') {
         New-PpExe (Join-Path $stage 'current' $exe) $machine
     }
     [IO.Compression.ZipFile]::CreateFromDirectory($stage, $path)
@@ -616,6 +620,8 @@ Check "A commit publishes even after main's later commits changed the app, and t
     Assert (-not ($global:PpCalls | Where-Object { $_ -like 'selector*' })) "the selector was read: $($global:PpCalls -join '; ')"
     Assert (@(Uploads).Count -eq 2 -and -not (Uploads | Where-Object { $_ -notlike "*--tag v0.1.600 --targetCommitish $commit *" })) "uploads: $(Uploads)"
     Assert ($plan -notlike '*main has moved on*') "plan: $plan"
+    # The train may release a commit behind main's head (Fable plan 6.1): the notes say how far.
+    Assert ($global:PpPublishedBody -like "*built from main at $commit, 1 commits behind main's head $descendant*") "notes: $global:PpPublishedBody"
     # Then B's run, 40 minutes on (past the release spacing), publishes its higher version over A's
     # release: B follows A's commit.
     $global:PpTagSha['v0.1.600'] = $commit
@@ -1544,7 +1550,8 @@ Check 'The Windows SDK package pin has matching reviewed notice material' {
 
 Check 'Offline upstream notices preserve exact bytes and refuse unpinned packages, metadata or notice material' {
     foreach ($case in 'valid', 'archive', 'metadata', 'notice', 'version', 'unreviewed',
-        'url-valid', 'url-metadata', 'url-source', 'url-copyright', 'url-expression') {
+        'url-valid', 'url-metadata', 'url-source', 'url-copyright', 'url-expression',
+        'nocommit-valid', 'nocommit-source', 'extra-changed', 'extra-null') {
         Reset
         . (Join-Path $PSScriptRoot 'app-notices.ps1')
         $publish = Join-Path $scratch 'publish'
@@ -1561,13 +1568,17 @@ Check 'Offline upstream notices preserve exact bytes and refuse unpinned package
         $nuspec = Join-Path $folder 'notice.curated.nuspec'
         $archive = Join-Path $folder 'notice.curated.1.0.0.nupkg'
         $urlOnly = $case.StartsWith('url-')
+        # No commit in the package's repository declaration: the reviewed commit is pinned with evidence, and an Apache-style
+        # NOTICE rides along as a further pinned notice.
+        $noCommit = $case.StartsWith('nocommit-') -or $case.StartsWith('extra-')
+        $commitAttribute = if ($noCommit) { '' } else { " commit=`"$commit`"" }
         $noticeName = if ($urlOnly) { 'license.rtf' } else { 'license.txt' }
         $notice = Join-Path $upstream $noticeName
         $provenancePath = Join-Path $upstream 'provenance.json'
         $declaration = if ($urlOnly) {
             '<licenseUrl>https://example.test/SDK-LICENSE.rtf</licenseUrl><copyright>Copyright fixture</copyright>'
         } else {
-            "<license type=`"expression`">BSD-2-Clause</license><repository type=`"git`" url=`"https://github.com/example/notice`" commit=`"$commit`" />"
+            "<license type=`"expression`">BSD-2-Clause</license><repository type=`"git`" url=`"https://github.com/example/notice`"$commitAttribute />"
         }
         $metadata = "<package><metadata><id>Notice.Curated</id><version>1.0.0</version>$declaration</metadata></package>"
         Set-Content -LiteralPath $nuspec $metadata
@@ -1590,6 +1601,13 @@ Check 'Offline upstream notices preserve exact bytes and refuse unpinned package
             $provenance.repositoryCommit = $commit
             $provenance.noticeSourceUrl = "https://github.com/example/notice/blob/$commit/license.txt"
         }
+        if ($noCommit) {
+            $extraNotice = Join-Path $upstream 'NOTICE.TXT'
+            [IO.File]::WriteAllBytes($extraNotice, [Text.Encoding]::UTF8.GetBytes("Notice fixture for bundled third-party code.`n"))
+            $provenance.repositoryCommitEvidence = "https://github.com/example/notice/commit/$commit"
+            $provenance.additionalNotices = @(@{ file = 'NOTICE.TXT'; sourceUrl = "https://github.com/example/notice/blob/$commit/NOTICE.TXT"
+                    sha256 = (Get-FileHash $extraNotice -Algorithm SHA256).Hash.ToLowerInvariant() })
+        }
         $expectedNotice = [Convert]::ToBase64String([IO.File]::ReadAllBytes($notice))
         switch ($case) {
             'archive' { Add-Content -LiteralPath $archive 'changed' }
@@ -1600,19 +1618,22 @@ Check 'Offline upstream notices preserve exact bytes and refuse unpinned package
             'url-source' { $provenance.noticeSourceUrl = 'https://example.test/OTHER-LICENSE.rtf' }
             'url-copyright' { $provenance.copyright = 'Different copyright' }
             'url-expression' { Set-Content -LiteralPath $nuspec ($metadata.Replace('<licenseUrl>', '<license type="expression">MIT</license><licenseUrl>')) }
+            'nocommit-source' { $provenance.noticeSourceUrl = 'https://github.com/example/notice/blob/main/license.txt' }
+            'extra-changed' { Add-Content -LiteralPath $extraNotice 'changed' }
+            'extra-null' { $provenance.additionalNotices = @($null) }
         }
         $provenance | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $provenancePath
         if ($case -eq 'unreviewed') { Remove-Item -LiteralPath $provenancePath }
         $failure = $null
         try { New-AppNotices $repositoryRoot $publish '0.1.600' 'win-x64' $commit $packageRoot }
         catch { $failure = $_.Exception.Message }
-        if ($case -in 'valid', 'url-valid') {
+        if ($case -in 'valid', 'url-valid', 'nocommit-valid') {
             Assert ($null -eq $failure) "reviewed upstream notice refused: $failure"
             $manifest = Get-AppNotices $publish '0.1.600' 'win-x64'
             $bundled = Join-Path $publish 'ThirdPartyNotices' 'packages' 'Notice.Curated' '1.0.0'
             Assert ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path $bundled $noticeName))) -ceq $expectedNotice) 'upstream notice bytes changed'
             Assert ((Get-FileHash (Join-Path $bundled 'provenance.json')).Hash -ceq (Get-FileHash $provenancePath).Hash) 'upstream provenance bytes changed'
-            Assert ($manifest.packages[0].files.Count -eq 2) 'upstream notice or provenance omitted from the hashed inventory'
+            Assert ($manifest.packages[0].files.Count -eq $(if ($noCommit) { 3 } else { 2 })) 'upstream notice, further notice or provenance omitted from the hashed inventory'
             if ($urlOnly) {
                 Assert ($manifest.packages[0].licenseUrl -ceq $provenance.licenseUrl) 'package-declared licence URL lost'
                 Assert (-not $manifest.packages[0].licenseType -and -not $manifest.packages[0].licenseValue) 'URL-only terms were relabelled as a declared expression or file'
@@ -1624,7 +1645,8 @@ Check 'Offline upstream notices preserve exact bytes and refuse unpinned package
                 'notice' { '*upstream notice hash mismatch*' }
                 'version' { '*upstream notice provenance does not identify*' }
                 'unreviewed' { '*has no restored notice files*' }
-                { $_ -in 'url-metadata', 'url-source', 'url-copyright', 'url-expression' } { '*upstream notice provenance does not identify*' }
+                { $_ -in 'url-metadata', 'url-source', 'url-copyright', 'url-expression', 'nocommit-source', 'extra-null' } { '*upstream notice provenance does not identify*' }
+                'extra-changed' { '*upstream notice hash mismatch*' }
             }
             Assert ($failure -like $expected) "wrong or missing upstream refusal for $case`: $failure"
         }

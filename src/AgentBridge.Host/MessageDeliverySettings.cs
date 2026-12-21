@@ -9,8 +9,8 @@ namespace AgentBridge.Host;
 //            "off" mailboxes none, "fleet" only fleet-launched sessions, "all" (the default, #6344, so a release
 //            update alone turns the doorbell on) every Copilot CLI session. Only `config set messageDelivery.mailbox`
 //            at the machine sets it (refused inside an agent session).
-//   ttlMinutes  how long an unread agent or system message (urgent included) waits in a mailbox before it expires:
-//            a whole number of minutes from 1 to 10080 (7 days), default 60. Owner words never expire. Set the same way.
+//   ttlMinutes  the most an unread agent fyi notice (30 minutes by MessageRetention) waits in a mailbox before it expires:
+//            a whole number of minutes from 1 to 10080 (7 days), default 60. Reliable words never expire (#6415). Set the same way.
 //
 // A value this build does not have, a section that is not an object or a key it does not know is read as off
 // (and the TTL as 60), and said so: a section the host cannot read may have said off, so it never falls back to all.

@@ -31,26 +31,32 @@ public static class McpInbox
         if (!reply.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String
             || !reply.TryGetProperty("page", out var page) || page.ValueKind != JsonValueKind.String)
         { throw new McpToolException("The host's inbox reply was not understood."); }
-        var structured = new JsonObject { ["page"] = page.GetString() };
+        // The text goes in structuredContent too: a client that shows only structuredContent must never see a cursor without messages.
+        var structured = new JsonObject { ["text"] = text.GetString(), ["page"] = page.GetString() };
         if (reply.TryGetProperty("through", out var through)) { structured["through"] = JsonNode.Parse(through.GetRawText()); }
         if (reply.TryGetProperty("more", out var more)) { structured["more"] = JsonNode.Parse(more.GetRawText()); }
         var result = new JsonObject { ["content"] = new JsonArray(new JsonObject { ["type"] = "text", ["text"] = text.GetString() }), ["structuredContent"] = structured };
         return (result, data.ContainsKey("page") ? null : page.GetString());
     }
 
-    // After the result is out. A commit that fails or is refused leaves the page unread, so it is shown again; nothing to report.
-    public static async Task CommitAsync(IMcpCalls host, string session, string page, CancellationToken ct = default)
+    // After the result is out. A commit that fails or is refused leaves the page unread, so it is shown again; true only when confirmed.
+    public static async Task<bool> CommitAsync(IMcpCalls host, string session, string page, CancellationToken ct = default)
     {
-        try { await host.CallAsync("inbox.commit", new JsonObject { ["session"] = session, ["page"] = page }, ct: ct); }
-        catch (Exception e) when (e is not OperationCanceledException) { }
+        try { return (await host.CallAsync("inbox.commit", new JsonObject { ["session"] = session, ["page"] = page }, ct: ct)) is { ValueKind: JsonValueKind.Object } r && r.TryGetProperty("page", out var p) && p.ValueKind == JsonValueKind.String && p.GetString() == page; }
+        catch (Exception e) when (e is not OperationCanceledException) { return false; }
     }
 
     // Design section 5 (#6156): this server serves read_inbox, so it proves its session's reader to the host, which holds
     // the proof until this connection closes. A refusal or an older host only leaves the session on the typed route.
-    public static async Task RegisterAsync(IMcpCalls host, string session, CancellationToken ct = default)
+    public static async Task<bool> RegisterAsync(IMcpCalls host, string session, CancellationToken ct = default)
     {
-        try { await host.CallAsync(InboxReadOps.Register, new JsonObject { ["session"] = session, ["reader"] = ProvenReaderGate.Capability, ["verbs"] = new JsonArray("read") }, ct: ct); }
-        catch (McpToolException) { }
+        try
+        {
+            var reply = await host.CallAsync(InboxReadOps.Register, new JsonObject { ["session"] = session, ["reader"] = ProvenReaderGate.Capability, ["verbs"] = new JsonArray("read") }, ct: ct);
+            return reply.ValueKind == JsonValueKind.Object && !reply.TryGetProperty("refused", out _)
+                && reply.TryGetProperty("registered", out var registered) && registered.ValueKind == JsonValueKind.True;
+        }
+        catch (McpToolException) { return false; }
     }
 
     static McpToolException Refused(string? reason) =>

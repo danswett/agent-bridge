@@ -51,8 +51,15 @@ static partial class SelfTest
             var requiredRows = 0;
             var growthFloor = 0.0;
             var extentFloor = 0.0;
+            // Sticky, and why. #4301: a surface whose shape held (viewport, extent floors, offset, rows) with nothing in view is
+            // measured, not latched, while the burst and its tail scroll it; it latches once a blank run passes BlankRun.Bound, all
+            // of them together pass TotalBound, or one comes in the quiet after, where nothing moves and a blank view is a flash.
+            // Any other invalid sample latches at once. On every architecture, x64 included.
             var invalidSurface = false;
-            (bool Valid, int DrawnHistory, int VisibleHistory, int VisibleResponse) Surface()
+            var invalidWhy = "none";
+            var scrolling = true;
+            var blankRun = new NativeInputSetup.BlankRun();
+            (bool Valid, int DrawnHistory, int VisibleHistory, int VisibleResponse, bool Shape) Surface()
             {
                 bool Drawn(FrameworkElement row) => row.IsLoaded && row.Opacity > 0 && Shown(row, view);
                 bool InView(FrameworkElement row)
@@ -87,13 +94,13 @@ static partial class SelfTest
                         && Equals(renderer.Block, block.Block) && Content(renderer, true)) { visibleResponse++; }
                 }
                 var height = scroll.ScrollableHeight;
-                var valid = double.IsFinite(scroll.ViewportHeight) && scroll.ViewportHeight > 0
+                var shape = double.IsFinite(scroll.ViewportHeight) && scroll.ViewportHeight > 0
                     && double.IsFinite(scroll.ViewportWidth) && scroll.ViewportWidth > 0
                     && double.IsFinite(height) && height > 2 * scroll.ViewportHeight && height >= extentFloor && height > growthFloor
                     && double.IsFinite(scroll.VerticalOffset) && scroll.VerticalOffset >= 0 && Gap() >= -1.5
-                    && requiredRows > 0 && stored.Turns.Count == requiredRows && source?.Count == requiredRows
-                    && drawnHistory > 0 && visibleHistory + visibleResponse > 0;
-                return (valid, drawnHistory, visibleHistory, visibleResponse);
+                    && requiredRows > 0 && stored.Turns.Count == requiredRows && source?.Count == requiredRows;
+                var drawnInView = drawnHistory > 0 && visibleHistory + visibleResponse > 0;
+                return (shape && drawnInView, drawnHistory, visibleHistory, visibleResponse, shape);
             }
             void Changed(object? sender, ScrollViewerViewChangedEventArgs e)
             {
@@ -106,7 +113,10 @@ static partial class SelfTest
                 var surface = Surface();
                 if (monitorArrival)
                 {
-                    invalidSurface |= !surface.Valid;
+                    var why = blankRun.Observe(surface.Shape, surface.DrawnHistory > 0, surface.VisibleHistory + surface.VisibleResponse > 0,
+                        scrolling, kind == "render", clock.ElapsedMilliseconds);
+                    if (why is not null && !invalidSurface) { invalidSurface = true; invalidWhy = $"{why} at {clock.ElapsedMilliseconds} ms"; }
+                    // Arrival and reversal are the scroller's (offset and gap), so a blank sample within the bound still counts.
                     if (!invalidSurface && !arrived && Gap() <= 1.5) { arrived = true; peakOffset = offset; }
                     if (!invalidSurface && arrived)
                     {
@@ -123,7 +133,8 @@ static partial class SelfTest
                     firstBlock = (list.ItemsPanelRoot as ItemsStackPanel)?.FirstVisibleIndex,
                     moving, requestIndex = wheelSteps, arrived, worstRetreat, arrivalGap,
                     rows = rows.ItemsSourceView?.Count, storedRows = stored.Turns.Count, requiredRows, extentFloor, growthFloor,
-                    surfaceValid = surface.Valid, invalidSurface,
+                    surfaceValid = surface.Valid, invalidSurface, invalidWhy, surfaceShape = surface.Shape,
+                    blankFrames = blankRun.WorstFrames, blankMs = blankRun.WorstMs, blankTotalMs = blankRun.TotalMs, blankSamples = blankRun.Samples,
                     drawnHistory = surface.DrawnHistory, visibleHistory = surface.VisibleHistory, visibleResponse = surface.VisibleResponse,
                 });
             }
@@ -213,8 +224,9 @@ static partial class SelfTest
                 phase = "control-wheel:input-free-tail";
                 for (var n = 0; n < 120; n++) { await Frame(); }
                 check(endRequests > 1, $"bottom bounce request-budget coverage: continues endpoint requests ({endRequests}), not proof of accepted movement");
-                check(!invalidSurface && arrived && !moving && Gap() <= 1.5, $"bottom bounce control reach: reaches bottom within the fixed input-and-tail budget ({scroll.VerticalOffset:0.##}/{scroll.ScrollableHeight:0.##}, arrived {arrived}, invalid surface {invalidSurface})");
+                check(!invalidSurface && arrived && !moving && Gap() <= 1.5, $"bottom bounce control reach: reaches bottom within the fixed input-and-tail budget ({scroll.VerticalOffset:0.##}/{scroll.ScrollableHeight:0.##}, arrived {arrived}, invalid surface {invalidSurface}: {invalidWhy}; {blankRun})");
                 phase = "control-wheel:quiet";
+                scrolling = false;
                 var worst = 0.0;
                 var minOffset = scroll.VerticalOffset;
                 var maxOffset = minOffset;
@@ -229,11 +241,13 @@ static partial class SelfTest
                     minExtent = Math.Min(minExtent, scroll.ScrollableHeight);
                     maxExtent = Math.Max(maxExtent, scroll.ScrollableHeight);
                 }
-                check(!invalidSurface, "bottom bounce driver-surface coverage: retains a positive viewport, long extent, drawn history and in-view content throughout burst, tail and quiet");
-                check(!invalidSurface && worst <= 1.5 && maxOffset - minOffset <= 1.5 && maxExtent - minExtent <= 1.5,
-                    $"bottom bounce control: stays settled without extent feedback (gap {worst:0.##}, travel {maxOffset - minOffset:0.##}, extent change {maxExtent - minExtent:0.##} DIP)");
+                AppLog.Write($"self-test: measured: bottom bounce {blankRun} (invalid surface: {invalidWhy})");
+                check(!invalidSurface, $"bottom bounce driver-surface coverage: retains a positive viewport, long extent and drawn history throughout burst, tail and quiet, with content in view but for blank runs within both bounds while scrolling ({blankRun}; invalid: {invalidWhy})");
+                var settled = worst <= 1.5 && maxOffset - minOffset <= 1.5 && maxExtent - minExtent <= 1.5;
+                check(!invalidSurface && settled,
+                    $"bottom bounce control: stays settled without extent feedback (gap {worst:0.##}, travel {maxOffset - minOffset:0.##}, extent change {maxExtent - minExtent:0.##} DIP; invalid surface: {invalidWhy})");
                 check(!invalidSurface && arrived && worstRetreat <= 1.5 && arrivalGap <= 1.5, invalidSurface
-                    ? "bottom bounce invalid driver surface: post-arrival bounce remains unproven"
+                    ? $"bottom bounce invalid driver surface ({invalidWhy}): post-arrival bounce remains unproven"
                     : arrived
                     ? $"bottom bounce post-arrival: no reversal through remaining input, tail or quiet (retreat {worstRetreat:0.##}, gap {arrivalGap:0.##} DIP)"
                     : "bottom bounce post-arrival coverage: no actual arrival observed; reversal remains unproven");

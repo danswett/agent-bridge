@@ -207,7 +207,7 @@ jobs:
         if: always()
         id: installed-selftest-text
         shell: pwsh
-        run: ./quality/stage-ci-diagnostics.ps1 -Kind selftest -Results "$env:RUNNER_TEMP/selftest/installed" -Out "$env:RUNNER_TEMP/public-installed-selftest"
+        run: dotnet tools/AgentBridge.Quality/bin/Release/net10.0/agent-bridge-quality.dll stage-ci-diagnostics --kind selftest --results "$env:RUNNER_TEMP/selftest/installed" --out "$env:RUNNER_TEMP/public-installed-selftest"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && runner.environment == 'github-hosted' && steps.installed-selftest-text.outcome == 'success'
         with:

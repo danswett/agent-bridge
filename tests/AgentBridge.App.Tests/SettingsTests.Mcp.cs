@@ -5,9 +5,10 @@ using Xunit;
 
 public sealed partial class SettingsTests
 {
-    async Task OfferMcpAsync()
+    async Task OfferMcpAsync(bool multiAgent = false)
     {
         host.Capabilities.Add(HostOps.AgentMcpSetupCapability);
+        if (multiAgent) { host.Capabilities.Add(HostOps.AgentMcpMultiAgentSetupCapability); }
         await host.SendAsync(Events.HelloChanged, new { });
         await Wait.UntilAsync(() => connection.Can(HostOps.AgentMcpSetupCapability), "the MCP setup capability");
     }

@@ -15,7 +15,7 @@ public sealed class ProductTestShardsTests : IDisposable
     string Summary => Path.Combine(root, "summary.md");
     public void Dispose() => Fixture.Delete(root);
 
-    int Run(bool windows = false, int shard = 1, string scenario = "", string filter = "Category!=Process", bool windowsArm64 = false)
+    int Run(bool windows = false, int shard = 1, string scenario = "", string filter = "Category!=Process", bool windowsArm64 = false, string? knownFlakes = null)
     {
         var names = new[] { "Example.Tests", "Whole.Tests", "Empty.Tests", "New.Tests" };
         foreach (var name in names.Append("Unselected.Tests"))
@@ -29,7 +29,7 @@ public sealed class ProductTestShardsTests : IDisposable
         if (scenario == "stale") Directory.CreateDirectory(Results);
         string? Env(string name) => name == "GITHUB_STEP_SUMMARY" ? (scenario == "summary" ? root : Summary) :
             name == "RUNNER_ENVIRONMENT" && scenario == "cap" ? "self-hosted" :
-            name == "AB_TEST_THREADS" && scenario == "cap" ? "1" : null;
+            name == "AB_TEST_THREADS" && scenario == "cap" ? "1" : name == KnownFlakes.Variable ? knownFlakes : null;
         return ProductTestShards.Run(["--target", scenario == "solution" ? solution : target, "--plan", plan, "--shard", shard.ToString(),
             "--of", scenario == "count" ? "3" : "4", "--filter", filter, "--results", Results], output, Env, start =>
         {
@@ -38,10 +38,13 @@ public sealed class ProductTestShardsTests : IDisposable
             Assert.DoesNotContain(start.ArgumentList, a => a.Contains(".ps1", StringComparison.Ordinal));
             if (start.ArgumentList[0] == "test")
             {
-                Assert.True(windows);
+                Assert.True(windows || knownFlakes is not null);
                 var retryArgs = start.ArgumentList.ToList();
-                Assert.Equal("FullyQualifiedName=Example.Cases.Works", retryArgs[retryArgs.IndexOf("--filter") + 1]);
-                Trx(retryArgs[retryArgs.IndexOf("--results-directory") + 1], "Example.Tests", "");
+                if (scenario != "retry-six") Assert.Equal("FullyQualifiedName=Example.Cases.Works", retryArgs[retryArgs.IndexOf("--filter") + 1]);
+                Assert.Contains("--blame-hang", retryArgs);
+                Assert.Equal("none", retryArgs[retryArgs.IndexOf("--blame-hang-dump-type") + 1]);
+                Trx(retryArgs[retryArgs.IndexOf("--results-directory") + 1], Path.GetFileNameWithoutExtension(retryArgs[1]),
+                    scenario == "retry-six" ? scenario : "", retried: true);
                 return (0, "");
             }
             if (start.ArgumentList.Contains("merge"))
@@ -57,6 +60,8 @@ public sealed class ProductTestShardsTests : IDisposable
             var command = Regex.Matches(args[^1], "\"([^\"]*)\"").Select(m => m.Groups[1].Value).ToArray();
             Assert.Contains("Release", command);
             Assert.Contains(windows && windowsArm64 ? "12m" : "5m", command);
+            Assert.Contains("--blame-hang", command);
+            Assert.Equal("none", command[Array.IndexOf(command, "--blame-hang-dump-type") + 1]);
             var directory = command[Array.IndexOf(command, "--results-directory") + 1];
             var selection = JsonDocument.Parse(File.ReadAllText(command[1]));
             using (selection)
@@ -75,27 +80,29 @@ public sealed class ProductTestShardsTests : IDisposable
                 if (scenario != "coverage") File.WriteAllText(Path.Combine(directory, "coverage.cobertura.xml"), "<coverage />");
                 if (scenario != "trx") Trx(directory, scenario == "foreign" ? "Foreign.Tests" : assembly, scenario);
                 if (windows) File.WriteAllText(start.Environment["GITHUB_STEP_SUMMARY"]!, assembly + "\n");
-                if (scenario == "retry" && assembly == "Example.Tests") return (1, "");
+                if (scenario == "retry" && assembly == "Example.Tests" || scenario == "retry-six" && assembly is "Example.Tests" or "Whole.Tests") return (1, "");
             }
             if (scenario == "start") throw new System.ComponentModel.Win32Exception("fake start refusal");
             return (scenario == "exit" ? 2 : 0, "");
         }, windows, () => 32, () => windowsArm64);
     }
 
-    static void Trx(string directory, string assembly, string scenario)
+    static void Trx(string directory, string assembly, string scenario, bool retried = false)
     {
         Directory.CreateDirectory(directory);
         var empty = scenario == "empty";
-        var failed = scenario == "retry" && assembly == "Example.Tests";
+        var six = scenario == "retry-six" && assembly is "Example.Tests" or "Whole.Tests";
+        var failed = !retried && (six || scenario == "retry" && assembly == "Example.Tests");
+        string[] methods = empty ? [] : six ? ["Works0", "Works1", "Works2"] : ["Works"];
         new XElement("TestRun",
-            new XElement("Results", empty ? null : new XElement("UnitTestResult", new XAttribute("testId", "one"),
-                new XAttribute("testName", "Example.Cases.Works"), new XAttribute("outcome", failed ? "Failed" : "Passed"))),
-            new XElement("TestDefinitions", empty ? null : new XElement("UnitTest", new XAttribute("id", "one"),
+            new XElement("Results", methods.Select((m, i) => new XElement("UnitTestResult", new XAttribute("testId", i),
+                new XAttribute("testName", "Example.Cases." + m), new XAttribute("outcome", failed ? "Failed" : "Passed")))),
+            new XElement("TestDefinitions", methods.Select((m, i) => new XElement("UnitTest", new XAttribute("id", i),
                 new XAttribute("storage", assembly.ToLowerInvariant() + ".dll"),
-                new XElement("TestMethod", new XAttribute("className", "Example.Cases"), new XAttribute("name", "Works")))),
+                new XElement("TestMethod", new XAttribute("className", "Example.Cases"), new XAttribute("name", m))))),
             new XElement("ResultSummary", new XAttribute("outcome", "Completed"), new XElement("Counters",
-                new XAttribute("total", empty ? 0 : 1), new XAttribute("executed", empty ? 0 : 1),
-                new XAttribute("passed", empty || failed ? 0 : 1), new XAttribute("failed", failed ? 1 : 0), new XAttribute("error", 0),
+                new XAttribute("total", methods.Length), new XAttribute("executed", methods.Length),
+                new XAttribute("passed", failed ? 0 : methods.Length), new XAttribute("failed", failed ? methods.Length : 0), new XAttribute("error", 0),
                 new XAttribute("aborted", 0), new XAttribute("timeout", scenario == "malformed" ? 1 : 0))))
             .Save(Path.Combine(directory, "tests.trx"));
     }
@@ -170,6 +177,7 @@ public sealed class ProductTestShardsTests : IDisposable
     [InlineData(true, 1, 1)]
     [InlineData(true, 2, 2)]
     [InlineData(false, 2, 2)]
+    [InlineData(false, -1, 1)]
     public async Task Workers_obey_the_bound_and_dispatch_waiting_projects_when_any_worker_finishes(bool windows, int cap, int expected)
     {
         var names = Enumerable.Range(0, 24).Select(i => $"Project{i:00}.Tests").ToArray();
@@ -184,7 +192,7 @@ public sealed class ProductTestShardsTests : IDisposable
         var executing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var active = 0;
         var peak = 0;
-        string? Env(string name) => name == "GITHUB_STEP_SUMMARY" ? Summary : name == "RUNNER_ENVIRONMENT" && cap > 0 ? "self-hosted" :
+        string? Env(string name) => name == "GITHUB_STEP_SUMMARY" ? Summary : name == "RUNNER_ENVIRONMENT" && cap != 0 ? "self-hosted" :
             name == "AB_TEST_THREADS" && cap > 0 ? cap.ToString() : null;
         var run = Task.Factory.StartNew(() => ProductTestShards.Run(
             ["--target", solution, "--plan", plan, "--shard", "1", "--of", "4", "--results", Results],
@@ -197,6 +205,8 @@ public sealed class ProductTestShardsTests : IDisposable
                     return (0, "");
                 }
                 var command = Regex.Matches(start.ArgumentList[^1], "\"([^\"]*)\"").Select(m => m.Groups[1].Value).ToArray();
+                // A Linux runner without AB_TEST_THREADS: 8 CPUs over 2 runners gives each test host 4.
+                if (cap < 0) Assert.Equal("4", start.Environment["DOTNET_PROCESSOR_COUNT"]);
                 var assembly = names[int.Parse(Path.GetFileNameWithoutExtension(command[1]), System.Globalization.CultureInfo.InvariantCulture)];
                 lock (gates) { active++; peak = Math.Max(peak, active); }
                 started.Add(assembly);
@@ -207,7 +217,7 @@ public sealed class ProductTestShardsTests : IDisposable
                 File.WriteAllText(Path.Combine(directory, "coverage.cobertura.xml"), "<coverage />");
                 File.WriteAllText(start.Environment["GITHUB_STEP_SUMMARY"]!, assembly + "\n");
                 return (0, "");
-            }, windows, () => 32), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }, windows, () => 32, linuxShare: () => (8, 2)), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         string Next()
         {
             Assert.True(started.TryTake(out var name, TimeSpan.FromSeconds(5)), "A free worker did not start a waiting project.");
@@ -253,5 +263,26 @@ public sealed class ProductTestShardsTests : IDisposable
         Assert.Equal(exit, Run(windows, scenario: "retry"));
         Assert.Equal(attempts, calls.Count);
         if (windows) Assert.Contains("original failed TRX retained", File.ReadAllText(Summary));
+    }
+
+    [Theory]
+    [InlineData("Example.Cases.Works", 0, 4)]
+    [InlineData("Example.Cases.Other", 1, 3)]
+    public void Linux_retries_failed_cases_only_when_main_hands_it_their_open_flaky_issues(string issue, int exit, int attempts)
+    {
+        var listed = KnownFlakes.Encode([new OpenIssue(7422, "Flaky: " + issue, "", [], "danswett")]);
+        Assert.Equal(exit, Run(windows: false, scenario: "retry", knownFlakes: listed));
+        Assert.Equal(attempts, calls.Count);
+        Assert.Equal(exit == 0, output.ToString().Contains("passed on retry: Example.Cases.Works (issue #7422)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void A_Linux_shard_retries_no_more_than_five_known_flakes_across_its_projects()
+    {
+        var listed = KnownFlakes.Encode([new OpenIssue(7422, "Flaky: Example.Cases.Works0 Example.Cases.Works1 Example.Cases.Works2", "", [], "danswett")]);
+        Assert.Equal(1, Run(windows: false, scenario: "retry-six", knownFlakes: listed));
+        Assert.Single(calls, call => call.ArgumentList[0] == "test");
+        Assert.Contains("More than 5 known flaky tests failed in this shard; not retried.", output.ToString());
+        Assert.Contains("3 known flaky test(s) passed on retry", output.ToString());
     }
 }

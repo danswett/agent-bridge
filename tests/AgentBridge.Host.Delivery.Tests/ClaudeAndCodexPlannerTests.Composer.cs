@@ -1,4 +1,6 @@
+using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.AgentReplies;
+using AgentBridge.Protocol;
 using Xunit;
 
 // Claude's input box under a top rule that carries a label (#4791). The shape is read from a
@@ -29,6 +31,62 @@ public partial class ClaudeAndCodexPlannerTests
     {
         var box = ClaudeComposer.Find(Box(Labeled("fix the login bug"), "> half a thought"));
         Assert.Equal((false, "half a thought", true), (box!.Empty, box.Content, box.Labeled));
+    }
+
+    // #8003 cursor (Fable's measurements, Claude Code 2.1.340): on the box's first cell the box is empty whatever it shows;
+    // anywhere else in it something is typed, even a lone space; outside the box, or in a box of two rows, it decides nothing.
+    [Theory]
+    [InlineData("> Try \"fix lint errors\"", 2, 3, true, "")]
+    [InlineData("> Try \"fix lint errors\"", 27, 3, false, "Try \"fix lint errors\"")]
+    [InlineData(">  ", 3, 3, false, "")]
+    [InlineData(">  ", 2, 3, true, "")]
+    [InlineData("> words", 2, 0, false, "words")]
+    [InlineData(">", 5, 5, true, "")]
+    // #8328 review (P1): at Home, only Claude's own hint reads empty; a person's draft with the caret moved Home stays theirs.
+    [InlineData("> private draft", 2, 3, false, "private draft")]
+    [InlineData("> Try \"fix\" later", 2, 3, false, "Try \"fix\" later")]
+    [InlineData("> Press up to edit queued messages", 2, 3, true, "")]
+    public void The_cursor_tells_Claudes_suggestion_from_typed_words(string input, int column, int row, bool empty, string content)
+    {
+        var box = ClaudeComposer.Find(Box(Plain, input), cursor: new ScreenCell(column, row))!;
+        Assert.Equal((empty, content), (box.Empty, box.Content));
+        var checks = box.ForHandoff(AgentKind.Claude, Box(Plain, input), requireIdle: true).Checks!;
+        Assert.Equal(empty && input.Length > 1, checks.Any(c => c.Kind == ScreenCheck.CursorAt));
+    }
+
+    [Fact]
+    public void A_cursor_home_in_a_box_of_two_rows_is_not_read_as_empty()
+    {
+        string[] rows = ["● Done.", "", Plain, "> first line", "  second line", Plain, Status];
+        Assert.False(ClaudeComposer.Find(rows, cursor: new ScreenCell(2, 3))!.Empty);
+    }
+
+    [Theory]
+    [InlineData("file_name", "file_ name", false)]
+    [InlineData("a b", "a\nb", false)]
+    [InlineData("abcdefghij", "abcdefg\n\nhij", false)]
+    [InlineData("abcdefghij", "abcdefg\n hij", false)]
+    [InlineData("abcdefg", "abcdefg\n", false)]
+    [InlineData("abc", "abc\t", false)]
+    [InlineData("abc", "abc\u00A0", false)]
+    [InlineData("abc\tdefghi", "abc\ndefghi", false)]
+    [InlineData("a\u0301bcdefghi", "a\u0301bcdef\nghi", false)]
+    [InlineData("a\u00E9bcdefghi", "a\u00E9bcdef\nghi", true)]
+    [InlineData("abc defghi", "abc\ndefghi", true)]
+    [InlineData("abcdefghij", "abcdefg\nhij", true)]
+    [InlineData("abc", "abc", true)]
+    [InlineData("a\u00E9", "a\u00E9", true)]
+    [InlineData("\u754C\u754C\u754C\u754C", "\u754C\u754C\u754C\n\u754C", true)]
+    [InlineData("abcde\U0001F680x", "abcde\U0001F680\nx", true)]
+    [InlineData("\u754C\u754C \u754C", "\u754C\u754C\n\u754C", false)]
+    [InlineData("aaaa\u3248bx", "aaaa\u3248b\nx", false)][InlineData("aaaaa\U0001F44D\U0001F3FDx", "aaaaa\U0001F44D\n\U0001F3FDx", false)]
+    [InlineData("abc", "abc", false, ">\t")]
+    public void Handoff_readback_preserves_whitespace_and_accepts_only_geometry_proven_wraps(string words, string input, bool exact, string prompt = ">\u00A0")
+    {
+        var lines = input.Split('\n');
+        var rule = new string('\u2500', 11);
+        var box = ClaudeComposer.Find([rule, prompt + lines[0] + "   ", .. lines.Skip(1).Select(line => "  " + line), rule])!;
+        Assert.Equal(exact, box.HoldsExactly(AgentKind.Claude, words));
     }
 
     [Theory]

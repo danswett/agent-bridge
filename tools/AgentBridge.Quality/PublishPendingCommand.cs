@@ -7,25 +7,63 @@ namespace AgentBridge.Quality;
 
 static class PublishPendingCommand
 {
-    const string Usage = "  publish-pending --repository OWNER/REPO [--workflow ci.yml] [--version-prefix 0.1.]\n";
+    const string Usage = "  publish-pending --repository OWNER/REPO [--workflow ci.yml] [--version-prefix 0.1.] [--wait-minutes 0] [--release-train true|false]\n";
+    // The longest a run woken by CI may stay to see the 15-minute window open (the spacing itself, plus a minute).
+    const int MaxWaitMinutes = 16;
+    // The release train's cadence (validation-rings design §3.10): the release dispatch of main's newest green commit once the newest release is this old.
+    internal static readonly TimeSpan TrainInterval = TimeSpan.FromHours(4);
+    // How far behind main's head the train may reach for a green commit (Eng R3, Dec 17).
+    static readonly TimeSpan MaxBehind = TimeSpan.FromHours(8);
     [QualityCommand("publish-pending", Usage)]
-    static int Dispatch(IReadOnlyList<string> args, TextWriter output) => Run(args, output, Execute, DateTimeOffset.Now);
+    static int Dispatch(IReadOnlyList<string> args, TextWriter output) =>
+        Run(args, output, Execute, () => DateTimeOffset.Now, Thread.Sleep);
 
     internal static int Run(IReadOnlyList<string> args, TextWriter output,
-        Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now)
+        Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now) =>
+        Run(args, output, execute, () => now, _ => { });
+
+    // With --wait-minutes N, a deferred publish whose window opens within N minutes of the start is waited for and checked once
+    // more, so a run woken by main's CI publishes as soon as the spacing allows rather than at the next scheduled check, which
+    // GitHub may delay by hours.
+    internal static int Run(IReadOnlyList<string> args, TextWriter output,
+        Func<IReadOnlyList<string>, (int Exit, string Output)> execute, Func<DateTimeOffset> clock, Action<TimeSpan> sleep)
     {
         if (args.Count == 1 && args[0] is "--help" or "-h") { output.WriteLine(Usage); return 0; }
         try
         {
             var options = new Dictionary<string, string>(StringComparer.Ordinal);
             for (var i = 0; i < args.Count; i++)
-                if (args[i] is not ("--repository" or "--workflow" or "--version-prefix") ||
+                if (args[i] is not ("--repository" or "--workflow" or "--version-prefix" or "--wait-minutes" or "--release-train") ||
                     i + 1 == args.Count || !options.TryAdd(args[i], args[++i]))
                     throw new ArgumentException(Usage.Trim());
             if (!options.TryGetValue("--repository", out var repository) || string.IsNullOrWhiteSpace(repository))
                 throw new ArgumentException(Usage.Trim());
-            output.WriteLine(Pending(repository, options.GetValueOrDefault("--workflow", "ci.yml"),
-                options.GetValueOrDefault("--version-prefix", "0.1."), execute, now));
+            var budget = TimeSpan.Zero;
+            if (options.TryGetValue("--wait-minutes", out var minutes))
+            {
+                if (!int.TryParse(minutes, NumberStyles.None, CultureInfo.InvariantCulture, out var count) || count > MaxWaitMinutes)
+                    throw new ArgumentException($"--wait-minutes takes 0 to {MaxWaitMinutes}");
+                budget = TimeSpan.FromMinutes(count);
+            }
+            var workflow = options.GetValueOrDefault("--workflow", "ci.yml");
+            var prefix = options.GetValueOrDefault("--version-prefix", "0.1.");
+            var train = options.GetValueOrDefault("--release-train", "");
+            if (train is not ("" or "true" or "false")) throw new ArgumentException("--release-train takes true or false");
+            if (train == "true")
+            {
+                // On the train a push publishes nothing, so there is no deferred publish to re-run: only the train to dispatch.
+                output.WriteLine(Train(repository, workflow, execute, clock()));
+                return 0;
+            }
+            var start = clock();
+            var message = Pending(repository, workflow, prefix, execute, start, out var opens);
+            while (opens is { } wait && clock() - start + wait <= budget)
+            {
+                output.WriteLine(message);
+                sleep(wait);
+                message = Pending(repository, workflow, prefix, execute, clock(), out opens);
+            }
+            output.WriteLine(message);
         }
         catch (Exception e) when (e is ArgumentException or FormatException or InvalidOperationException
             or JsonException or OverflowException or KeyNotFoundException or IOException or System.ComponentModel.Win32Exception)
@@ -36,8 +74,9 @@ static class PublishPendingCommand
     }
 
     static string Pending(string repository, string workflow, string prefix,
-        Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now)
+        Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now, out TimeSpan? opens)
     {
+        opens = null;
         string Call(string[] args, string? failure = null)
         {
             var result = execute(args);
@@ -105,10 +144,128 @@ static class PublishPendingCommand
             if (newest is null || at > newest.Value.At) newest = (tag, at);
         }
         if (newest is { } latest && now - latest.At < TimeSpan.FromMinutes(15))
+        {
+            // A few seconds past the window, so the next check is never still inside it.
+            opens = TimeSpan.FromMinutes(15) - (now - latest.At) + TimeSpan.FromSeconds(5);
             return $"v{version} waits: {latest.Tag} was published {(now - latest.At).TotalMinutes:N1} minutes ago";
+        }
         Call(["api", "-X", "POST", $"{root}/actions/jobs/{Number(publish, "id")}/rerun"], $"re-running run {number}'s publish job failed");
         return $"re-ran run {number}'s publish job for v{version}";
     }
+
+    // With AB_CI_RELEASE_TRAIN on, the release dispatch (release=train, use_ab_ci: on the release pool) of the newest commit on main's
+    // first-parent line whose R0 (the workflow's push run) and R1 (Full <sha>) passed, once the newest release is TrainInterval old
+    // (validation-rings design §3.10, Fable plan 6.1; Eng R3's Dec 17 conditions). Main's head itself was green 12% of the time, so a
+    // head-only train rarely left. The walk goes back from the head and stops at the latest release (nothing newer is green), past a
+    // revert (a commit older than a revert may carry what it reverted), or 8 hours behind the head. It also needs the latest finished
+    // daily ring not red, the commit to follow the latest release, and no release run going. The plan job's guard checks the commit's
+    // rings, its place on main and the release again, and publish checks it is still on main's first-parent line with no revert after
+    // it, so this only spares a refused run. One train per commit: one whose plan passed the guard and then failed waits for a newer
+    // green commit, or Quality; one the guard refused may go again, at most once an hour.
+    static string Train(string repository, string workflow, Func<IReadOnlyList<string>, (int Exit, string Output)> execute, DateTimeOffset now)
+    {
+        string Call(string[] args, string failure)
+        {
+            var result = execute(args);
+            if (result.Exit != 0) throw new InvalidOperationException(failure);
+            return result.Output;
+        }
+        JsonElement[] Read(string path, string query, string what, bool paginate = false) =>
+            Call(paginate ? ["api", path, "--paginate", "--jq", query] : ["api", path, "--jq", query], $"couldn't read {what}")
+                .Split('\n', StringSplitOptions.RemoveEmptyEntries).Where(line => !string.IsNullOrWhiteSpace(line))
+                .Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
+        var root = $"repos/{repository}";
+        var releases = Read($"{root}/releases?per_page=100", ".[] | {tag_name, draft, published_at}", "the releases", true)
+            .Where(r => !r.GetProperty("draft").GetBoolean()).ToArray();
+        (string Tag, DateTimeOffset At)? newest = null;
+        foreach (var release in releases)
+        {
+            var tag = Text(release, "tag_name");
+            var timestamp = Text(release, "published_at");
+            if (!DateTimeOffset.TryParse(timestamp, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at))
+                throw new InvalidOperationException($"couldn't read {tag}'s publication time ('{timestamp}')");
+            if (at > now) throw new InvalidOperationException($"{tag}'s publication time {at:o} is in the future");
+            if (newest is null || at > newest.Value.At) newest = (tag, at);
+        }
+        if (newest is { } last && now - last.At < TrainInterval)
+            return $"the train waits: {last.Tag} was published {(now - last.At).TotalHours:N1} hours ago; the next may leave from {(last.At + TrainInterval).ToUniversalTime():yyyy-MM-dd HH:mm}Z";
+        var since = (now - TimeSpan.FromHours(24)).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+        var dispatched = Read($"{root}/actions/workflows/{workflow}/runs?branch=main&event=workflow_dispatch&created=%3E%3D{since}&per_page=100",
+            ".workflow_runs[] | {id, display_title, status, conclusion, created_at}", "the release runs", true);
+        foreach (var run in dispatched)
+            if (Text(run, "display_title").StartsWith("Release ", StringComparison.Ordinal) && !Equal(Text(run, "status"), "completed"))
+                return $"release run {Number(run, "id")} ({Text(run, "display_title")}) is still going";
+        var head = Call(["api", $"{root}/commits/main", "--jq", ".sha"], "couldn't read main's head").Trim();
+        if (!Regex.IsMatch(head, @"\A[0-9a-f]{40}\z")) throw new InvalidOperationException($"main's head is '{head}', not a commit");
+        var latest = releases.Select(r => Text(r, "tag_name")).Where(tag => Regex.IsMatch(tag, @"\Av\d+\.\d+\.\d+\z"))
+            .OrderByDescending(tag => Version.Parse(tag[1..])).FirstOrDefault();
+        var released = latest is null ? null : Call(["api", $"{root}/commits/{latest}", "--jq", ".sha"], $"couldn't read {latest}'s commit").Trim();
+        if (released == head) return $"{head} is released already as {latest}";
+        // One page each: 100 commits and 100 push runs cover 8 hours of main many times over.
+        var commits = Read($"{root}/commits?sha={head}&per_page=100",
+            ".[] | {sha, parents: [.parents[].sha], date: .commit.committer.date, subject: (.commit.message | split(\"\\n\")[0])}", "main's commits")
+            .ToDictionary(c => Text(c, "sha"), StringComparer.Ordinal);
+        var r0 = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var run in Read($"{root}/actions/workflows/{workflow}/runs?branch=main&event=push&per_page=100",
+            ".workflow_runs[] | {head_sha, status, conclusion}", "main's R0 runs"))
+            r0.TryAdd(Text(run, "head_sha"), State(run));
+        var r1 = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var run in Read($"{root}/actions/workflows/full.yml/runs?branch=main&per_page=100", ".workflow_runs[] | {display_title, status, conclusion}", "the Full runs"))
+            if (Text(run, "display_title") is var title && title.StartsWith("Full ", StringComparison.Ordinal) &&
+                !Equal(Text(run, "conclusion"), "skipped") && !Equal(Text(run, "conclusion"), "cancelled"))
+                r1.TryAdd(title[5..], State(run));
+        string? candidate = null;
+        var behind = 0;
+        var stop = "past the 100 commits read";
+        DateTimeOffset? headAt = null;
+        for (var sha = head; ; behind++)
+        {
+            if (!commits.TryGetValue(sha, out var commit)) break;
+            var at = DateTimeOffset.Parse(Text(commit, "date"), CultureInfo.InvariantCulture);
+            headAt ??= at;
+            if (sha == released) { stop = $"back to {latest}"; break; }
+            if (headAt.Value - at > MaxBehind) { stop = $"back {MaxBehind.TotalHours:N0} hours"; break; }
+            if (Equal(r0.GetValueOrDefault(sha, "none"), "success") && Equal(r1.GetValueOrDefault(sha, "none"), "success")) { candidate = sha; break; }
+            if (Text(commit, "subject").StartsWith("Revert ", StringComparison.Ordinal)) { stop = $"back to the revert {sha}"; break; }
+            if (commit.GetProperty("parents").EnumerateArray().FirstOrDefault() is not { ValueKind: JsonValueKind.String } parent) break;
+            sha = parent.GetString()!;
+        }
+        if (candidate is null)
+            return $"no commit on main's line from its head {head} (R0 {r0.GetValueOrDefault(head, "none")}, R1 {r1.GetValueOrDefault(head, "none")}) {stop} ({behind} commits) has R0 and R1 green; the train waits";
+        foreach (var run in dispatched.Where(r => Text(r, "display_title") == $"Release train {candidate}"))
+        {
+            var id = Number(run, "id");
+            if (now - DateTimeOffset.Parse(Text(run, "created_at"), CultureInfo.InvariantCulture) < TimeSpan.FromHours(1))
+                return $"the train ran for {candidate} less than an hour ago (run {id}, {Text(run, "conclusion")})";
+            var plan = Read($"{root}/actions/runs/{id}/jobs?filter=latest&per_page=100", ".jobs[] | {name, conclusion}", $"run {id}'s jobs")
+                .FirstOrDefault(j => Text(j, "name") == "plan");
+            if (plan.ValueKind != JsonValueKind.Undefined && Equal(Text(plan, "conclusion"), "success"))
+                return $"the train ran for {candidate} already (run {id}, {Text(run, "conclusion")}); it waits for a newer green commit";
+        }
+        var daily = Read($"{root}/actions/workflows/{workflow}/runs?branch=main&event=schedule&status=completed&per_page=1",
+            ".workflow_runs[] | {id, conclusion}", "the daily ring");
+        if (daily.Length > 0 && Text(daily[0], "conclusion") is var ring && (Equal(ring, "failure") || Equal(ring, "timed_out")))
+        {
+            // The permanent win-arm64 waiver (#2454): a daily ring red only on those legs isn't red (Dec 15: one
+            // app-installer (win-arm64) failure held the train 20 hours). The plan guard reads it the same way.
+            var failed = Equal(ring, "failure")
+                ? Read($"{root}/actions/runs/{Number(daily[0], "id")}/jobs?filter=latest&per_page=100", ".jobs[] | {name, conclusion}", "the daily ring's jobs", true)
+                    .Where(j => Equal(Text(j, "conclusion"), "failure") || Equal(Text(j, "conclusion"), "timed_out")).Select(j => Text(j, "name")).ToList()
+                : [];
+            if (failed.Count == 0 || failed.Any(name => !Arm64Waiver.Waivable.Contains(name, StringComparer.Ordinal)))
+                return $"the latest daily whole ring is {ring}; the train waits for it to pass";
+        }
+        if (released is not null)
+        {
+            var ancestry = Call(["api", $"{root}/compare/{released}...{candidate}", "--jq", ".status"], $"couldn't compare {candidate} with {latest}'s commit").Trim();
+            if (ancestry != "ahead") return $"{candidate} doesn't follow {latest}'s commit ({ancestry})";
+        }
+        Call(["api", "-X", "POST", $"{root}/actions/workflows/{workflow}/dispatches", "-f", "ref=main", "-f", "inputs[release]=train", "-f", "inputs[use_ab_ci]=true",
+            "-f", $"inputs[commit]={candidate}"], "dispatching the release train failed");
+        return $"dispatched the release train for {candidate}, {behind} commits behind main's head {head} (R0 and R1 green; newest release {newest?.Tag ?? "none"})";
+    }
+
+    static string State(JsonElement run) => Equal(Text(run, "status"), "completed") ? Text(run, "conclusion") : Text(run, "status");
 
     static bool Equal(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
     static string Text(JsonElement item, string name) => item.GetProperty(name).GetString() ?? "";

@@ -9,7 +9,8 @@ public static partial class FleetListCommands
 {
     sealed record Options(string? DisplayRole, string? State, bool Json);
     sealed record DiscoveryCandidate(string Node, string State, string DisplayRole,
-        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Name);
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Name,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JsonElement? Wait = null);
 
     static Options? Parse(IReadOnlyList<string> args)
     {
@@ -38,11 +39,15 @@ public static partial class FleetListCommands
             var node = SessionsFindCommands.Text(row, "node");
             var state = SessionsFindCommands.Text(row, "state");
             var role = SessionsFindCommands.Text(row, "displayRole");
+            // The awaitingAnswer filter is an alias for a form wait (Decision 4); a wait must be the closed shape.
+            var wait = RosterWait.Read(row);
             if (node.Length != 29 || !FleetSessionMatch.IsId(node) || !FleetDiscoveryIndex.IsState(state)
+                || row.TryGetProperty(RosterWait.Member, out _) && wait is null
                 || role != options.DisplayRole || options.State is not null && state != options.State
+                    && !(options.State == RegistrySessionStates.AwaitingAnswer && wait?.Kind == RosterWait.Form)
                 || row.TryGetProperty("name", out var name) && name.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
             { throw new InvalidDataException("invalid display-role discovery candidate"); }
-            candidates.Add(new(node, state, role, Name(row)));
+            candidates.Add(new(node, state, role, Name(row), wait is null ? null : row.GetProperty(RosterWait.Member).Clone()));
         }
         var machines = new List<JsonElement>();
         foreach (var machine in reply.GetProperty("machines").EnumerateArray())
@@ -63,7 +68,11 @@ public static partial class FleetListCommands
             output.WriteLine("candidates");
             foreach (var machine in machines)
             { output.WriteLine($"{SessionsFindCommands.Text(machine, "machine")}\t{Label(machine)}\t{SessionsFindCommands.Text(machine, "state")}\tcomplete={machine.GetProperty("complete").GetBoolean().ToString().ToLowerInvariant()}"); }
-            foreach (var row in candidates) { output.WriteLine($"{row.Node}\t{row.State}\t{row.DisplayRole}\t{row.Name}"); }
+            foreach (var row in candidates)
+            {
+                var state = row.Wait is { } wait ? $"{row.State}({wait.GetProperty("kind").GetString()})" : row.State;
+                output.WriteLine($"{row.Node}\t{state}\t{row.DisplayRole}\t{row.Name}");
+            }
         }
     }
 }

@@ -22,12 +22,11 @@ namespace AgentBridge.Host;
 //   * a restart leaves only through #805's quiet lease (LifecycleCoordinator): it is refused at once
 //     when the lease cannot be had, never forced; a restart is never carried out later (owner, Q-O7);
 //     an update a person asks for now (#1159, owner 2026-11-07) waits for its download, up to 11
-//     minutes for a Codex usage check and up to a minute for the lease, lives at most 15 minutes from
-//     its signature, and goes over no busy session its confirmation didn't cover: if the machine
-//     became busier meanwhile it keeps the download and installs at the next quiet moment within
-//     that life (Product and the security review, #1161);
-//   * at most 2 committed restarts per machine every 6 hours until the signed roster (#55), counted
-//     together with Update now's, which has an allowance of its own (1 in 6 hours) it spends first;
+//     minutes for a Codex usage check and up to a minute for the lease, and goes over no busy
+//     session past 15 minutes from its signature (#6507); before then, later activity does not
+//     defer durable acceptance (#6513). After that it keeps the download for the next quiet moment;
+//   * at most 2 committed restarts per machine every 6 hours until the signed roster (#55); an Update now spends none
+//     (owner, Dec 14 15:09: updates are taken as often as they are offered);
 //   * a repair only for an agent this installation set up (its ownership record names this
 //     profile), and only ever the Settings repair, never a removal.
 // Stop, config and the Home Assistant token are refused here until #55, before their data is read.
@@ -164,6 +163,7 @@ public sealed class ManageService
         if (Who(secure.PeerId) is not { } who || !SignedPress.IsPerson(who.Kind) || IsLocalApp(secure.PeerId)) { yield break; }
         yield return ManageProtocol.Capability;
         if (Hooks?.Available == true) { yield return ManageProtocol.HooksCapability; }
+        if (HostSettings.CurrentAgents(folder) is { Problem: null, Policy.Restrictions: false }) { yield return ManageProtocol.AgentsCapability; }
     }
 
     public async Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data)
@@ -188,6 +188,8 @@ public sealed class ManageService
                 return await RestartAsync(secure, data);
             case ManageProtocol.HooksRepair:
                 return await RepairAsync(secure, data);
+            case ManageProtocol.AgentsSet:
+                return AgentsSet(secure, data);
             default:
                 return null;
         }
@@ -364,6 +366,38 @@ public sealed class ManageService
 
     internal sealed record Checked(SignedPress? Verified, ManageResult? Refusal);
 
+    // manage.agents.set (Phase 1, #6382): the person's agent switches written into this host's config.json (ManageAgents), only
+    // while agents.restrictions is off. The switch and read-only are looked at again just before the write, as a repair does.
+    object AgentsSet(SecureChannel channel, JsonElement data)
+    {
+        var check = Check(channel, data, ManageProtocol.AgentsSet, "agents");
+        if (check.Verified is not { } v) { return check.Refusal!; }
+        try
+        {
+            var (change, code, words) = v.Body.ContentSha256 is null ? ManageAgents.Parse(v.Body.Args) : (null, ManageReason.BadArgs, ManageAgents.Usage);
+            if (change is { } parsed) { (change, code, words) = ManageAgents.Bind(parsed, data); }
+            if (change is null) { return Refused(v, "agents", code!, words!); }
+            if (!Enabled()) { return Refused(v, "agents", ManageReason.Disabled, "managing this machine from other devices was turned off here (permissions.remoteManage); nothing was changed"); }
+            if (ReadOnly() is { } nowReadOnly) { return Refused(v, "agents", ManageReason.ReadOnly, $"this machine became read-only for other devices: {nowReadOnly}; nothing was changed"); }
+            var (outcome, reason, detail) = ManageAgents.Apply(folder, change);
+            Entry entry;
+            lock (gate)
+            {
+                entry = Remember(new Entry(v.Request, "agents", outcome, reason, Limits.KeepStart(detail, ManageProtocol.Detail), v.By, time.GetUtcNow(), null, null));
+                Save();
+            }
+            Audit("agents", v.By, v.Name, v.Request, outcome, reason, detail);
+            if (outcome == ManageOutcome.Done) { _ = Notify(v, $"had its agent settings changed ({detail})"); }
+            return Result(entry);
+        }
+        finally
+        {
+            lock (gate) { inFlight.Remove(v.Request); }
+            // Every verified outcome, a refusal included, is the new Last for manage.subscribe.
+            PushState();
+        }
+    }
+
     static readonly SignedPress.Words ManageWords = new("manage a machine", "a management command");
 
     // Every rule a press must pass, in the order docs/protocol/v1-sessions.md ("Managing a machine") gives. A request
@@ -427,64 +461,13 @@ public sealed class ManageService
         return (left, left == 0 ? saved.Restarts.Min() + window : null);
     }
 
-    // Update now's own allowance (owner, settled Q7 on #1161): one committed restart per machine in
-    // six hours on top of the shared cap, which manage.restart never spends. Under the gate.
-    public const int UpdateNowOwn = 1;
-    public static readonly TimeSpan UpdateNowWindow = TimeSpan.FromHours(6);
-
-    (int Left, DateTimeOffset? NextAt) UpdateNowLeft(DateTimeOffset now)
+    // An Update now's commit under the same lock as the shared restart cap, spending no slot of it: updates are taken as
+    // often as they are offered (owner, Dec 14 15:09), so neither Update now's own allowance (1 in 6 hours, settled Q7 on
+    // #1161) nor the remote-restart cap limits them any more; manage.restart keeps its cap. commit returns null when the
+    // caller's own last checks, made under this lock, refuse it.
+    internal DepartureResult? CommitUpdateNow(Func<DepartureResult?> commit)
     {
-        saved.UpdateNow.RemoveAll(t => now - t >= UpdateNowWindow);
-        var left = Math.Max(0, UpdateNowOwn - saved.UpdateNow.Count);
-        return (left, left == 0 ? saved.UpdateNow.Min() + UpdateNowWindow : null);
-    }
-
-    // Whether an Update now has a restart slot now, its own or the shared cap's, and when the first
-    // frees if not (UpdateState.UpdateNowAt).
-    internal (bool Free, DateTimeOffset? NextAt) UpdateNowSlot()
-    {
-        lock (gate)
-        {
-            var now = time.GetUtcNow();
-            var own = UpdateNowLeft(now);
-            var shared = RestartsLeft(now);
-            if (own.Left > 0 || shared.Left > 0) { return (true, null); }
-            return (false, own.NextAt < shared.NextAt ? own.NextAt : shared.NextAt);
-        }
-    }
-
-    // An Update now's commit, with its slot checked and spent under the same lock as the shared cap
-    // (docs/protocol/v1-update.md, Going, step 3): its own allowance if a slot is free, else one of
-    // the shared cap, else refused restart-cap without committing. So a manage.restart committed
-    // while the update downloaded can't push the shared cap past what it allows. The slot is
-    // written through, flushed, before commit runs: a host that restarts after the departure
-    // (or crashes before it) never finds the slot unspent, and one that can't record it departs
-    // with nothing (Recorded false). commit returns null when the caller's own last checks, made
-    // under this lock, refuse it; then, as for a commit refused, the slot is given back. Should
-    // that write fail, the slot stays spent until its window passes: an unused slot charged is the
-    // safe side of the cap.
-    internal (DepartureResult? Departure, bool Own, bool Recorded) CommitUpdateNow(Func<DepartureResult?> commit)
-    {
-        lock (gate)
-        {
-            var now = time.GetUtcNow();
-            var own = UpdateNowLeft(now).Left > 0;
-            if (!own && RestartsLeft(now).Left == 0) { return (null, false, true); }
-            var slots = own ? saved.UpdateNow : saved.Restarts;
-            slots.Add(now);
-            if (!TrySave())
-            {
-                slots.Remove(now);
-                return (null, own, false);
-            }
-            var departure = commit();
-            if (departure is not { Committed: true })
-            {
-                slots.Remove(now);
-                TrySave();
-            }
-            return (departure, own, true);
-        }
+        lock (gate) { return commit(); }
     }
 
     // permissions.remoteManage, and #800's sign-in, as Update now reads them for canUpdateNow.
@@ -696,7 +679,8 @@ public sealed class ManageService
     {
         public int V { get; set; } = 1;
         public List<DateTimeOffset> Restarts { get; set; } = [];
-        // Update now's own allowance, spent (UpdateNowOwn in UpdateNowWindow).
+        // Update now's own allowance as older hosts spent it: no longer read or written (updates are not capped), kept so a
+        // saved file still loads.
         public List<DateTimeOffset> UpdateNow { get; set; } = [];
         public List<Entry> Requests { get; set; } = [];
         public List<string> AppDevices { get; set; } = [];

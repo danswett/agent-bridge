@@ -45,7 +45,7 @@ public sealed partial class GroupHeaderView : UserControl
     void TakeFocus()
     {
         if (!IsLoaded || Header is not { Focus: not null, Actions: { } actions } h) { return; }
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueueGuarded(() =>
         {
             if (!IsLoaded || !ReferenceEquals(Header, h) || !actions.FocusRequested || !Disclosure.Focus(FocusState.Keyboard)) { return; }
             var say = actions.TookFocus();
@@ -58,7 +58,7 @@ public sealed partial class GroupHeaderView : UserControl
     void Left()
     {
         if (Header is not { Actions: { } actions } h) { return; }
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueueGuarded(() =>
         {
             if (IsLoaded && ReferenceEquals(Header, h) && Disclosure.FocusState == FocusState.Unfocused) { actions.LostFocus(); }
         });
@@ -94,11 +94,22 @@ public sealed partial class GroupHeaderView : UserControl
         actions.Rename(box.Text);
     }
 
-    // Deletes at once, as the PWA does: no session ends, and its rows return to Sessions. Said from the window, as the header goes.
-    void OnDelete(object sender, RoutedEventArgs e)
+    // No session ends, and its rows return to Sessions. A group with rows to move asks first (#6852); an empty one goes at once.
+    // Said from the window, as the header goes.
+    async void OnDelete(object sender, RoutedEventArgs e)
     {
         if (Header is not { Actions: { } actions } || XamlRoot?.Content is not FrameworkElement root) { return; }
+        if (actions.DeleteQuestion() is { } question)
+        {
+            var dialog = new ContentDialog
+            {
+                XamlRoot = XamlRoot, Title = "Delete group", Content = question, PrimaryButtonText = "Delete", CloseButtonText = "Cancel",
+                DefaultButton = ContentDialogButton.Close,
+            };
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) { return; }
+        }
         var said = actions.Delete();
+        if (said.Length == 0) { return; }
         FrameworkElementAutomationPeer.CreatePeerForElement(root)?.RaiseNotificationEvent(
             AutomationNotificationKind.ActionCompleted, AutomationNotificationProcessing.MostRecent, said, "AgentBridgeGroupHeader");
     }

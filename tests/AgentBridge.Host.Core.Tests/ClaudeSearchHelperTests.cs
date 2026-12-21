@@ -124,9 +124,14 @@ public class ClaudeSearchHelperTests
         await source.RefreshAsync();
         Assert.Equal(Unrecognised(901), source.Held?.Reason);
 
+        // One hold whose reasons change keeps the time it began (the roster's discoveryHeld since).
+        var since = source.HeldSince;
+        Assert.NotNull(since);
+        f.Time.Advance(TimeSpan.FromMinutes(1));
         processes.Run(Search, Rg, SearchStart, 4444); // orphaned
         await source.RefreshAsync();
         Assert.Equal(Unrecognised(Search, 901), source.Held?.Reason);
+        Assert.Equal(since, source.HeldSince);
     }
 
     [Fact]

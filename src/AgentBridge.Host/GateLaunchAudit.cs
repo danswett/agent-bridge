@@ -13,28 +13,41 @@ internal static class GateLaunchAudit
     internal static readonly string Ungranted = Guid.Empty.ToString("D");
     internal static async Task<LaunchResult> LaunchAsync(ISessionLauncher launcher, LaunchRequest request, string peer,
         AgentAuditLog audit, GateLaunchIngress ingress, CancellationToken ct = default, bool fleet = false, Func<string?>? refusal = null,
-        Action<string>? confirmed = null, Func<string, StopTarget?>? registeredTarget = null, Func<string?>? dispatch = null)
+        Action<string>? confirmed = null, Func<string, StopTarget?>? registeredTarget = null, Func<string?>? dispatch = null,
+        string[]? chain = null)
     {
         if (!Guid.TryParseExact(request.Request, "D", out var id)) { return Refused("request must be a UUID"); }
         Task<LaunchResult> Unaudited() => dispatch is null ? launcher.LaunchAsync(request, peer, ct) : launcher.LaunchAsync(request, peer, dispatch, ct);
+        // Owner (Dec 14): an ungranted (Phase 1) agent launch is never refused for the host's own bookkeeping. Its own launch request record
+        // already fences a repeat of the id, so an audit that cannot be read or written is logged and the launch goes ahead through the same
+        // audited launcher call (start-turn recheck and worker record kept). A grant's launch still needs its evidence.
+        var phase1 = ingress.Grant == Ungranted && !fleet;
+        void Unrecorded(string stage) => audit.Say($"agent launch unaudited: stage={stage} request={id:D}; launched without its audit row");
+        AuditCommands.Row[] matching = [];
+        AuditCommands.Row? first = null;
         // Owner decision (b): an HA launch is still started when its audit cannot be written or read; the failure is recorded and counted.
         if (!audit.Bootstrap())
         {
-            if (ingress.Path != "legacy-ha") { return Refused("the launch audit could not establish its existing evidence"); }
-            audit.RecordUnauditedHa("launch", id.ToString());
-            return await Unaudited();
+            if (phase1) { Unrecorded("bootstrap"); }
+            else if (ingress.Path != "legacy-ha") { return Refused("the launch audit could not establish its existing evidence"); }
+            else { audit.RecordUnauditedHa("launch", id.ToString()); return await Unaudited(); }
         }
-        long retained = 0;
-        var (rows, complete) = GateAuditProjection.Load(audit.Profile, boundary: (floor, _) => retained = floor);
-        var matching = rows.Where(r => r.Action == "session.launch" && r.Request == id.ToString()).ToArray();
-        var first = matching.FirstOrDefault();
-        var report = GateAuditProjection.Project(rows, complete, first?.Gate?.Run ?? ingress.Run?.Run ?? Guid.Empty, first?.Gate?.Operation,
-            retainedThrough: retained);
-        if (!complete || (first is not null && report.Invalidated) || report.IncompleteReasons.Contains("sequence-break")
-            || !audit.Verify().Intact || !audit.Verify(launch: true).Intact)
+        else
         {
-            if (ingress.Path == "legacy-ha" && first is null) { audit.RecordUnauditedHa("launch", id.ToString()); return await Unaudited(); }
-            return Refused("the launch audit is incomplete; check for an existing launch at the machine");
+            long retained = 0;
+            var (rows, complete) = GateAuditProjection.Load(audit.Profile, boundary: (floor, _) => retained = floor);
+            matching = rows.Where(r => r.Action == "session.launch" && r.Request == id.ToString()).ToArray();
+            first = matching.FirstOrDefault();
+            var report = GateAuditProjection.Project(rows, complete, first?.Gate?.Run ?? ingress.Run?.Run ?? Guid.Empty, first?.Gate?.Operation,
+                retainedThrough: retained);
+            if (!complete || (first is not null && report.Invalidated) || report.IncompleteReasons.Contains("sequence-break")
+                || !audit.Verify().Intact || !audit.Verify(launch: true).Intact)
+            {
+                if (ingress.Path == "legacy-ha" && first is null) { audit.RecordUnauditedHa("launch", id.ToString()); return await Unaudited(); }
+                // A row already naming this id can't be told from a launch that started, so that one still refuses.
+                if (!phase1 || first is not null) { return Refused("the launch audit is incomplete; check for an existing launch at the machine"); }
+                Unrecorded("incomplete");
+            }
         }
         var binding = LaunchService.RequestBinding(request);
         if (first is not null)
@@ -50,7 +63,8 @@ internal static class GateLaunchAudit
             if (launcher.ReplayAuditedAsync(request, peer) is { } remembered)
             {
                 var result = await remembered;
-                if (ingress.Grant is not null && terminal is null && result.Outcome == LaunchOutcome.Started)
+                // #7524: an ungranted (Phase 1) launch that started says started; only a grant needs the terminal row to report it.
+                if (ingress.Grant is not null && ingress.Grant != Ungranted && terminal is null && result.Outcome == LaunchOutcome.Started)
                 { return new(LaunchOutcome.Unconfirmed, "audit-unavailable"); }
                 if (terminal is null || result.Outcome == LaunchOutcome.Started && result.Session == terminal.Target) { return result; }
             }
@@ -67,9 +81,10 @@ internal static class GateLaunchAudit
             var gate = new GateAuditMetadata(1, operation, ingress.Run?.Run ?? Guid.Empty, 0, "intent",
                 ingress.Path, ingress.ActorKind, operation, "none", LaunchBinding: binding, CoordinatorRole: request.CoordinatorRole, AgentScope: request.AgentScope);
             var intent = new AgentAuditEntry(ingress.Path == "relay" ? "in" : "local", id.ToString(),
-                ingress.Principal, [], "session.launch", id.ToString(), "reserved", Gate: gate) { Grant = ingress.Grant ?? (fleet ? "fleet" : null) };
+                ingress.Principal, chain ?? [], "session.launch", id.ToString(), "reserved", Gate: gate) { Grant = ingress.Grant ?? (fleet ? "fleet" : null) };
             if (!audit.Append(intent))
             {
+                if (phase1) { Unrecorded("intent"); return _ => { }; }
                 if (ingress.Path != "legacy-ha") { return null; }
                 audit.RecordUnauditedHa("launch", id.ToString());
                 return _ => { };
@@ -88,25 +103,32 @@ internal static class GateLaunchAudit
             : ingress.Grant is not null ? await launcher.LaunchAuditedAsync(request, peer, Prepare, () => refusal?.Invoke(), ct)
             : dispatch is not null ? await launcher.LaunchAuditedAsync(request, peer, Prepare, dispatch, ct)
             : await launcher.LaunchAuditedAsync(request, peer, Prepare, ct);
-        if (ingress.Grant is not null && outcome.Outcome == LaunchOutcome.Started && terminalWritten != true)
+        if (ingress.Grant is not null && ingress.Grant != Ungranted && outcome.Outcome == LaunchOutcome.Started && terminalWritten != true)
         { return new(LaunchOutcome.Unconfirmed, "audit-unavailable"); }
         return denied is null ? outcome : Refused(denied);
     }
 
-    internal static StopTarget? Started(string folder, string request, string principal, string grant, string session)
+    internal static StopTarget? Started(string folder, string request, string principal, string grant, string? session) =>
+        Started(folder, request, principal, grant, session, out _);
+
+    // `failed` names the check that failed (a fixed word, for the host log) when no proof is returned.
+    internal static StopTarget? Started(string folder, string request, string principal, string grant, string? session, out string? failed)
     {
         long retained = 0;
         var adopted = false;
         var (rows, complete) = GateAuditProjection.Load(folder, boundary: (floor, unproven) => { retained = floor; adopted = unproven; });
         var matching = rows.Where(r => r.Action == "session.launch" && r.Request == request).ToArray();
-        if (!complete || adopted || matching.FirstOrDefault() is not { Gate: { Phase: "intent", Path: "local", ActorKind: "agent" } gate } first
-            || first.Target != request || gate.Incarnation != gate.Operation || gate.LaunchBinding is null) { return null; }
+        failed = !complete ? "incomplete" : adopted ? "adopted" : null;
+        if (failed is not null) { return null; }
+        if (matching.FirstOrDefault() is not { Gate: { Phase: "intent", Path: "local", ActorKind: "agent" } gate } first
+            || first.Target != request || gate.Incarnation != gate.Operation || gate.LaunchBinding is null) { failed = "intent"; return null; }
         var report = GateAuditProjection.Project(rows, complete, gate.Run, gate.Operation, retainedThrough: retained);
-        var terminal = matching.FirstOrDefault(r => r.Gate?.Phase == "terminal" && r.Outcome == "started" && r.Target == session);
-        return !report.Invalidated && !report.IncompleteReasons.Contains("sequence-break")
-            && matching.All(r => r.Principal == principal && r.Grant == grant && r.Gate?.Operation == gate.Operation
-                && r.Gate.LaunchBinding == gate.LaunchBinding)
-            && terminal?.Gate?.LaunchProcess is { } process ? new(session, process) : null;
+        var terminal = matching.FirstOrDefault(r => r.Gate?.Phase == "terminal" && r.Outcome == "started" && (session is null || r.Target == session));
+        failed = report.Invalidated || report.IncompleteReasons.Contains("sequence-break") ? "invalidated"
+            : !matching.All(r => r.Principal == principal && r.Grant == grant && r.Gate?.Operation == gate.Operation
+                && r.Gate.LaunchBinding == gate.LaunchBinding) ? "binding"
+            : terminal is not { Target: not null } ? "terminal" : terminal.Gate?.LaunchProcess is null ? "process" : null;
+        return failed is null ? new(terminal!.Target!, terminal.Gate!.LaunchProcess!) : null;
     }
 
     static LaunchResult Refused(string reason) => new(LaunchOutcome.Refused, reason);

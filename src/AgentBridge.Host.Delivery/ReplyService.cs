@@ -28,6 +28,14 @@ public sealed class ReplyOptions
 {
     public required string CopilotHome { get; init; }
 
+    // r-0 (docs/protocol/console-input-retirement.md): the shared sessions.inputOwner gate. Null (production today) or a session it
+    // does not name is legacy and unchanged; an inbox-owned session is refused before any console work.
+    public IInputOwnership? InputOwnership { get; init; }
+
+    // r-c staging: where an inbox-owned session's replies go instead (the host binds HostInboxDelivery.ReplyAsync, over InboxReplies). Null keeps the r-0
+    // console-retired refusal; either way nothing is read or typed for such a session.
+    public Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>>? InboxReply { get; init; }
+
     public bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
 
     // How long the transcript is watched for the reply once its keys have gone. Generous,
@@ -36,6 +44,8 @@ public sealed class ReplyOptions
     // while it is idle is recorded at once, so this is only ever waited out in full when
     // the reply did not land.
     public TimeSpan ConfirmTimeout { get; init; } = TimeSpan.FromSeconds(60);
+    // P0 (Dec 13): a lane recovery Enter after a whole paste whose read-back timed out needs the same whole box on two looks this far apart.
+    public TimeSpan RecoverySettle { get; init; } = ReplyService.SettleTime;
 
     public TimeSpan PollInterval { get; init; } = TimeSpan.FromMilliseconds(250);
 
@@ -67,6 +77,8 @@ public sealed class ReplyOptions
     public TimeSpan ImageWait { get; init; } = TimeSpan.FromSeconds(10);
 
     public TimeSpan RememberFor { get; init; } = TimeSpan.FromMinutes(15);
+
+    public IReplyHistory? History { get; init; }
 
     public TimeProvider Time { get; init; } = TimeProvider.System;
 
@@ -156,6 +168,9 @@ public sealed partial class ReplyService : ISessionReplier
     // that Enter would answer. The resume's transcript already exists, so the no-transcript-yet
     // check below never catches it. Set once the launcher exists (LaunchService.HeldForReply).
     public Func<string, string?>? LaunchHeld { get; set; }
+
+    public IReplyHistory? History => options.History;
+
     // Urgent steers per session (#6154); the doorbell composer shares it through QueueSubmitPolicy.Choose.
     internal SteerBudget Steers { get; }
 
@@ -237,27 +252,84 @@ public sealed partial class ReplyService : ISessionReplier
             return Refused("request must be a UUID");
         }
         if (request.ClaimGeneration == Guid.Empty) { return Refused("claim generation must be a nonempty UUID"); }
+        if (string.IsNullOrWhiteSpace(request.Id) || request.Id.Length > 1024) { return Refused("a canonical session id is required"); }
+        // r-0: a session whose input the inbox owns never takes console input (§6 exclusive inputOwner); nothing is read or typed.
+        if (options.InputOwnership?.InboxOwns(request.Id) == true)
+        { return options.InboxReply is { } inbox ? await inbox(request, peer, cancellationToken) : Refused(IInputOwnership.ConsoleRetired); }
         const string Revoked = "the clear authorization changed; no remembered outcome can be disclosed";
         var authority = request.ClearAuthorization;
         if (authority is not null && !authority.Current()) return Refused(Revoked);
         // Signed relay redispatches use stable authority, while host-only callers retain
         // callback ownership. Neither path shares escrow with another authorization.
+        var person = request.Intent == ReplyIntent.Steer;
         var owner = (peer ?? "", request.Id, authority?.Owner ?? (object?)request.ClearConfirmation, request.ClearDraftSource, request.ClearDraftFromScreen,
             request.ClearConfirmation is null || authority is not null ? null : request.IntentSource,
             request.ClearConfirmation is null ? ReplyIntent.Unknown : request.Intent, request.HandoffText,
             // The caller class: a refusal that shows a person the box is never replayed from the cache to anyone else (#804).
-            request.Intent == ReplyIntent.Steer);
-        var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => new DeliveryTimeline(options.Time, "reply", key, log), t => DeliverAsync(request, key, peer ?? "", t), settled =>
-            log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {settled.Outcome.ToString().ToLowerInvariant()}{(settled.Reason is null ? "" : $" ({ReplyReasons.Shared(settled.Reason)})")}"),
+            person, person && !ReplyMailboxRouter.Internal(request) ? options.History?.Binding(request, peer ?? "") : null,
+            Mailbox is not null && person && !ReplyMailboxRouter.Internal(request) ? ((string?, bool, bool)?)(request.Text, request.Attachments is { Count: > 0 }, request.Clear is not null) : null);
+        var scope = request.ClaimGeneration is null ? null : source.Get(request.Id)?.Id ?? request.Id;
+        (ReplyResult Value, bool Cache)? Historical()
+        {
+            var store = "mailbox";
+            try
+            {
+                if (Mailbox?.Find(request, person, peer ?? "") is { } mailboxReceipt)
+                { return (mailboxReceipt, mailboxReceipt.Outcome != AnswerOutcome.Refused); }
+                store = "durable reply";
+                var receipt = ReplyMailboxRouter.Internal(request) ? null : options.History?.Find(request, peer ?? "", person);
+                return receipt is null ? null : (receipt, receipt.Outcome == AnswerOutcome.Delivered);
+            }
+            catch (Exception e)
+            {
+                return (new(AnswerOutcome.Unconfirmed, $"{store} history could not be checked ({e.GetType().Name}); retry the same UUID to recheck history, not a new reply") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }, false);
+            }
+        }
+        DeliveryTimeline? timeline = null;
+        var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => timeline = new DeliveryTimeline(options.Time, "reply", key, log),
+            t => options.History is { } history && person && !ReplyMailboxRouter.Internal(request)
+                ? history.DeliverAsync(request, peer ?? "", () => DeliverAsync(request, key, peer ?? "", t, person))
+                : DeliverAsync(request, key, peer ?? "", t, person), settled =>
+            {
+                var streak = StaleStreak(request.Id, key, settled.Outcome == AnswerOutcome.Stale);
+                if (streak.Quiet) { if (timeline is not null) { timeline.Quiet = true; } return; }
+                log($"reply {key.ToString()[..8]} to {Short(request.Id)}: {settled.Outcome.ToString().ToLowerInvariant()}{(settled.Reason is null ? "" : $" ({ReplyReasons.Shared(settled.Reason)})")}{streak.Note}");
+            },
+            recheck: prior => Task.FromResult(prior is { Outcome: AnswerOutcome.Unconfirmed, KeyDisposition: ReplyKeyDisposition.NoKeysSent } &&
+                Mailbox?.Find(request, person, peer ?? "") is { Outcome: AnswerOutcome.Delivered } delivered ? delivered : null),
             owner: (key, owner), foreign: () => Task.FromResult(
                 Refused("the request belongs to another sender, target or authorization; no remembered outcome can be disclosed; check the original reply before sending again")),
-            scope: request.ClaimGeneration is null ? null : source.Get(request.Id)?.Id ?? request.Id);
+            scope: scope, historical: Historical);
         // Callback identity alone does not prove that its confirmation still permits disclosing escrow.
         var revoked = authority is not null ? !authority.Current()
             : result.Cleared is { } cleared && request.ClearConfirmation is { } confirmation
                 && (request.Intent != ReplyIntent.Steer || confirmation(EscapedApproval.Shown(cleared.Text)) is not null);
         return revoked
             ? Refused(Revoked) with { KeyDisposition = result.KeyDisposition } : result;
+    }
+
+    // A lane retries a stale handoff about every 2 s with a new attempt UUID. Per target: the first StaleLogged in a row
+    // are logged, the last of them naming the quiet; then one line per StaleEvery, each naming the first and latest attempt;
+    // the run's end says how long it was. A stale run is a symptom to see once, not a log flood (tester log 2026-12-14).
+    internal const int StaleLogged = 3, StaleEvery = 30;
+    // How long a person's reply waits for an agent's delivery to finish typing into the same session before it is busy.
+    internal static readonly TimeSpan PersonClaimPatience = TimeSpan.FromSeconds(30);
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, (int Count, Guid First)> staleRuns = new(StringComparer.Ordinal);
+
+    (bool Quiet, string Note) StaleStreak(string target, Guid attempt, bool stale)
+    {
+        if (!stale)
+        {
+            return staleRuns.TryRemove(target, out var ended) && ended.Count > StaleLogged
+                ? (false, FormattableString.Invariant($"; after {ended.Count} stale attempts in a row from {ended.First.ToString()[..8]}")) : (false, "");
+        }
+        // Ended sessions never end their run here; a bounded map loses only some log marks.
+        if (staleRuns.Count >= 256 && !staleRuns.ContainsKey(target)) { staleRuns.Clear(); }
+        var run = staleRuns.AddOrUpdate(target, _ => (1, attempt), (_, r) => (r.Count + 1, r.First));
+        return run.Count < StaleLogged ? (false, "")
+            : run.Count == StaleLogged ? (false, FormattableString.Invariant($"; {StaleLogged} in a row, later ones logged every {StaleEvery}th until one is not stale"))
+            : run.Count % StaleEvery == 0 ? (false, FormattableString.Invariant($"; {run.Count} stale attempts in a row from {run.First.ToString()[..8]}"))
+            : (true, "");
     }
 
     // Whether any key could have reached the session while a reply is delivered (docs/design/reply-deduplication.md "Preserve delivery outcomes").
@@ -269,16 +341,16 @@ public sealed partial class ReplyService : ISessionReplier
         public Action Watch(Action? keysGoing) => () => { MayHaveBeenSent = ReplyMayHaveBeenSent = true; keysGoing?.Invoke(); };
     }
 
-    async Task<ReplyResult> DeliverAsync(ReplyRequest request, Guid key, string peer, DeliveryTimeline timeline)
+    async Task<ReplyResult> DeliverAsync(ReplyRequest request, Guid key, string peer, DeliveryTimeline timeline, bool person)
     {
         var track = new KeyTrack();
-        var result = await DeliverCoreAsync(request, key, peer, timeline, track);
+        var result = await DeliverCoreAsync(request, key, peer, timeline, track, person);
         // NoKeysSent only where the code proves no key went: every return before a typing attempt, and an attempt that reports KeysWent false. An
         // exception inside an attempt leaves it MayHaveBeenSent. Never inferred from the refusal or its reason.
         return result with { KeyDisposition = track.MayHaveBeenSent ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent };
     }
 
-    async Task<ReplyResult> DeliverCoreAsync(ReplyRequest request, Guid key, string peer, DeliveryTimeline timeline, KeyTrack track)
+    async Task<ReplyResult> DeliverCoreAsync(ReplyRequest request, Guid key, string peer, DeliveryTimeline timeline, KeyTrack track, bool person)
     {
         Typed typed;
         IReadOnlyList<ReplyAttachmentBinding>? bindings = null;
@@ -288,13 +360,15 @@ public sealed partial class ReplyService : ISessionReplier
             if (!options.PlatformSupported) { return Refused("replying is not supported on this platform yet; reply at the machine"); }
             if (probe.Active() is { } active) { return Refused(active); }
             if (Replies.Check(request) is { } invalid) { return Refused(invalid); }
-            if (request.HandoffText is not null && (request.StillCurrent is null || request.ClearConfirmation is not null ||
-                request.Attachments is { Count: > 0 }))
+            if (request.HandoffText is not null && (request.StillCurrent is null || request.ClearConfirmation is not null))
             { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             var refs = request.Attachments ?? [];
             if (refs.Count > 0 && attachments is null) { return Refused("this host does not take attachments; send the text alone, or attach at the machine"); }
             var session = source.GetForDelivery(request.Id);
             if (session is null) { return Stale("the session has ended"); }
+            // Only Claude's handoff types attachments: their @path mentions are part of the fenced text (#7670 review).
+            if (request.HandoffText is not null && refs.Count > 0 && session.Agent != AgentKind.Claude)
+            { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             if (request.QueueSubmit && !QueueSubmitPolicy.CanEnqueue(session.Agent, DeliveryTerminalKind.Unknown))
             { return Refused("native queue submission is unverified for this adapter and terminal"); }
             if (request.ClearConfirmation is not null && (request.Intent != ReplyIntent.Steer || session.Agent != AgentKind.Copilot))
@@ -303,12 +377,23 @@ public sealed partial class ReplyService : ISessionReplier
             {
                 return Refused($"replying is not supported for {session.Agent.ToString().ToLowerInvariant()} yet; reply at the machine");
             }
-            if (!gate.TryClaim(session.Id, key)) { return Busy(); }
+            // Owner priority (m125): a person's direct reply waits out an agent's delivery that is typing; agent text yields to it.
+            var waits = person && request.HandoffText is null;
+            if (!(waits ? await gate.ClaimForPersonAsync(session.Id, key, PersonClaimPatience)
+                : !person && request.Sender is not { Owner: true } ? gate.TryClaimYielding(session.Id, key) : gate.TryClaim(session.Id, key)))
+            { return Busy(); }
             Claim? claim = null;
             try
             {
+                if (waits)
+                {
+                    // The wait may have outlived the session or its process: deliver to the session as it is now.
+                    if (source.GetForDelivery(request.Id) is not { } now || now.Id != session.Id || now.Agent != session.Agent) { return Stale("the session has ended"); }
+                    session = now;
+                }
                 if (session.Question is { } asking) { return Asking(asking); }
                 if (LaunchHeld?.Invoke(session.Id) is { } held) { return Refused(held); }
+                if (Mailbox?.Route(request, person, session, peer, source, guard) is { } mailed) { return mailed; }
                 if (refs.Count > 0)
                 {
                     (claim, var problem) = attachments!.Claim(peer, refs);
@@ -323,7 +408,7 @@ public sealed partial class ReplyService : ISessionReplier
                 var outcome = session.Agent == AgentKind.Copilot
                     ? await CopilotAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent,
                         request with { KeysGoing = track.Watch(request.KeysGoing) }, value => { cleared = value; track.MayHaveBeenSent = true; }, NothingTyped)
-                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped, request.LimitHandoff);
+                    : await AgentAsync(session, request.Text ?? "", claim, timeline, request.RequireIdle, request.StillCurrent, track.Watch(request.KeysGoing), request.RequireEmptyBox, request.HandoffText, request.QueueSubmit, request.Request, NothingTyped, request.LimitHandoff, request.RefreshStillCurrent);
                 track.ReplyMayHaveBeenSent = outcome.KeysWent;
                 track.MayHaveBeenSent = outcome.KeysWent || cleared is not null;
                 if (outcome.Result is { } result) { return result with { Cleared = cleared }; }
@@ -446,6 +531,16 @@ public sealed partial class ReplyService : ISessionReplier
     // KeysWent: some or all of the reply may have reached the session, whatever the result.
     sealed record Attempt(ReplyResult? Result, Typed? Typed, bool KeysWent = false);
 
+    // The lane's fence reads a screen snapshot only a few seconds old, and the checks before the typing turn can outlast it
+    // (live, Dec 15: 4-6 s), which read every retry of an owner's reply as stale until someone typed in the window.
+    // A refresh that fails leaves the snapshot to age out, so the fence fails closed as before.
+    async Task RefreshFenceAsync(Func<Task>? refresh)
+    {
+        if (refresh is null) { return; }
+        try { await refresh(); }
+        catch (Exception e) when (e is not OutOfMemoryException) { log($"lane fence refresh failed ({e.GetType().Name})"); }
+    }
+
     async Task<Attempt> CopilotAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle, Func<bool>? stillCurrent,
         ReplyRequest request, Action<ClearedComposer> rememberClear, Action? nothingTyped = null)
     {
@@ -525,6 +620,7 @@ public sealed partial class ReplyService : ISessionReplier
         JsonlMark? boundary = null;
         try
         {
+            await RefreshFenceAsync(request.RefreshStillCurrent);
             if (Freshness() is { } stale) { return Done(Stale(stale)); }
             if (probe.Active() is { } active) { return Done(Refused(active)); }
             var now = source.GetForDelivery(session.Id);
@@ -629,7 +725,9 @@ public sealed partial class ReplyService : ISessionReplier
                         || !processes.GetAgentProcesses(AgentKind.Copilot).Any(p => p.Id == pid && p.StartedAt == process.StartedAt))
                         return Changed();
                     var latest = input.Read();
-                    if (!latest.Readable || latest.Asking || latest.Resumed) return Changed();
+                    // A session launched with no prompt has no transcript until its first one: the same not-yet-written proof the
+                    // first-reply hold above accepted, not a changed target (a lane retry to it was stale until a person typed there).
+                    if (latest.Readable ? latest.Asking || latest.Resumed : !(noTranscriptYet && from == 0 && NotYetWritten(transcript, live))) return Changed();
                     return Freshness();
                     string Changed() { retryChanged = true; return retryChangedReason; }
                 }
@@ -663,13 +761,14 @@ public sealed partial class ReplyService : ISessionReplier
                         if (source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle or SessionStatus.Working } fresh)
                         { sent = provisional; return null; }
                         var ready = SubmitGuard.Ready(fresh, box, allowWorkingWait: false);
-                        var key = QueueSubmitPolicy.Choose(Steers, session.Id, AgentKind.Copilot, DeliveryTerminalKind.Unknown,
+                        var ownerSteer = request is { Urgent: true, Sender.Owner: true };
+                        var key = ownerSteer ? SubmitKey.Enter : QueueSubmitPolicy.Choose(Steers, session.Id, AgentKind.Copilot, DeliveryTerminalKind.Unknown,
                             ready, true, urgent: request.Urgent) ?? provisional;
                         var queued = QueueSubmitPolicy.CanEnqueue(AgentKind.Copilot, DeliveryTerminalKind.Unknown);
-                        steered = request.Urgent && !ready && key == SubmitKey.Enter && queued;
+                        steered = !ownerSteer && request.Urgent && !ready && key == SubmitKey.Enter && queued;
                         sent = key;
-                        // With the busy queue on, any ready Enter keeps the idle checks, so a turn starting now never takes an unbudgeted steer.
-                        return (key, ready && key == SubmitKey.Enter && (queued || !request.Urgent));
+                        // Owner urgent means Enter now; other sends retain their idle checks and steer budget.
+                        return (key, !ownerSteer && ready && key == SubmitKey.Enter && (queued || !request.Urgent));
                     };
                 }
                 sent = provisional;
@@ -679,8 +778,9 @@ public sealed partial class ReplyService : ISessionReplier
             try
             {
                 request.KeysGoing?.Invoke();
-                result = request.HandoffText is null ? await injector.InjectAsync(pid, keys) :
-                    await InjectHandoffAsync(session.Id, pid, keys, words, requireIdle, request.AllowBackgroundWait, choose);
+                // A box read empty under its hint may be a torn redraw holding a draft: its Enter waits for the box to read back exactly the words.
+                result = request.HandoffText is null && box.Hint.Length == 0 ? await injector.InjectAsync(pid, keys) :
+                    await InjectHandoffAsync(session.Id, pid, keys, request.HandoffText is null ? line.Text : words, requireIdle, request.AllowBackgroundWait, choose, box.Hint);
                 if (result.Status == InjectionStatus.NothingTyped) { nothingTyped?.Invoke(); }
                 // A steer that sent no Enter (refused before, interrupted after the paste, or stopped at the final fence) is refunded.
                 if (steered && (result.Status == InjectionStatus.NothingTyped || result.SubmitWritten == false)) { Steers.Refund(session.Id); }
@@ -738,10 +838,13 @@ public sealed partial class ReplyService : ISessionReplier
         };
 
         // Enter went but the transcript never advanced: the lane may press one more fenced Enter on its own whole text (owner Q2, Dec 6).
-        ReplyResult Resumable(ReplyResult confirmed, Seen seen) => request.HandoffText is null || finalEffect is null || sent == SubmitKey.Queue
-            || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended || seen.Advanced
+        ReplyResult Resumable(ReplyResult confirmed, Seen seen) => request.HandoffText is null || confirmed.Outcome != AnswerOutcome.Unconfirmed || seen.Ended
+            ? confirmed
+            : finalEffect is null || sent == SubmitKey.Queue || seen.Advanced
             // A busy session queues what it is sent and clears the box: only an idle session can have kept the text.
-            || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unrecorded() ? confirmed
+            || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unrecorded()
+            // #6858: no recovery Enter here, but the agent may yet submit what it queued: the lane reads the transcript, keyless.
+            ? confirmed with { Recorded = Keyless() }
             : confirmed with { ResumeHandoff = ResumeHandoff(session, request, words, result, finalEffect, () => Recorded(seen), () => Unrecorded() && !seen.Advanced) };
         // #6110: the lane's own words recorded since `from`, whichever Enter sent them: a parked send the agent took is delivered.
         // Prompts are recorded in order, so another prompt first, the session's end or an unreadable transcript means never.
@@ -751,8 +854,29 @@ public sealed partial class ReplyService : ISessionReplier
             // MSGREL-4A: whatever this scan saw past `from` gives up the whole handoff's Enter before Unrecorded() measures,
             // so a file put back between the two still relinquishes (r4831281962); ScannedTo stops before an unfinished line.
             if (!since.Readable || since.ScannedTo > from || since.Prompts.Count > 0 || (latch is not null && Jsonl.Length(transcript) != from)) { latch?.Advance(); }
-            return FirstOf(since.Prompts, Took, p => p.At).Found
-                ? true : since.Prompts.Count > 0 || since.SessionEnded || !since.Readable ? false : null;
+            return Verdict(since);
+        }
+        // Only the first prompt past `from` can be ours: a later identical one (a person's copy) never delivers it.
+        bool? Verdict(CopilotPromptsSince since) =>
+            since.Prompts.Count > 0 ? Took(since.Prompts[0]) : since.SessionEnded || !since.Readable ? false : null;
+        // #6858: the lane's keyless probe resumes each read where the last found no prompt, so a day's watch rereads no tail;
+        // its first answer is final, so a later read never turns a "never" into delivered.
+        Func<bool?> Keyless()
+        {
+            var start = from;
+            bool? final = null;
+            var gate = new object();
+            return () =>
+            {
+                lock (gate)
+                {
+                    if (final is not null) { return final; }
+                    var since = CopilotPrompts.Since(transcript, start);
+                    final = Verdict(since);
+                    if (final is null) { start = since.ScannedTo; }
+                    return final;
+                }
+            };
         }
         // Any advance or replacement since `from` relinquishes that Enter, as for a failed reply's cleanup (#3153).
         // Measured on the stream it validated, so an append between the two cannot pass; any read error fails closed.
@@ -871,7 +995,7 @@ public sealed partial class ReplyService : ISessionReplier
     // (Composer). Then, as Confirm-DaemonClaudeSubmit did, an Enter the agent took as part of a
     // paste (Claude absorbs it; Codex makes it a new line, seen live) is pressed again, at most
     // twice, and only while the box on screen still holds exactly this reply.
-    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null, Func<Func<string, bool>?, bool>? limitHandoff = null)
+    async Task<Attempt> AgentAsync(Session session, string text, Claim? claim, DeliveryTimeline timeline, bool requireIdle = false, Func<bool>? stillCurrent = null, Action? keysGoing = null, bool requireEmptyBox = false, Func<string>? handoff = null, bool queueSubmit = false, string? requestId = null, Action? nothingTyped = null, Func<Func<string, bool>?, bool>? limitHandoff = null, Func<Task>? refreshCurrent = null)
     {
         var agent = session.Agent;
         var submit = queueSubmit ? QueueSubmitPolicy.Inputs[agent].Enqueue ?? throw new InvalidOperationException("No native enqueue mapping.") : SubmitKey.Enter;
@@ -889,6 +1013,33 @@ public sealed partial class ReplyService : ISessionReplier
             || live.ProcessId != pid || process is not { StartedAt: not null } || source.ProcessOf(session.Id) != process
             || !processes.GetAgentProcesses(agent).Any(p => p.Id == pid && p.StartedAt == process.StartedAt) || stillCurrent!() == false
             ? changedReason : null;
+        // #8504: a handoff stopped part way: says which check failed, takes the typed words back out under the fence and
+        // screen checks they were typed under, and when it did, hands the lane a resume that offers the send again
+        // (bounded per session); words it could not take out are marked.
+        async Task<Attempt> StoppedAsync(string words, string check, int? typed, int bound, IReadOnlyList<ScreenRow> was)
+        {
+            var taking = new Taking(agent, pid, words, bound, Fence, () => Unchanged(hook: false), requireIdle, was);
+            var left = await WithdrawAsync(taking);
+            log($"stopped typing a lane handoff into {name} {Short(session.Id)}: check={check}; {(typed is { } count ? $"{count} characters typed" : "typed part way")}; withdraw {left ?? "cleared"}");
+            // P1: the box emptied without a press from the host, so its words may have been sent: never offered again.
+            if (left == EmptiedUnpressed)
+            {
+                fragments.TryRemove(session.Id, out _);
+                return new Attempt(Unconfirmed("the input box no longer proves the reserved text, and it emptied without the host taking anything out, so what was typed may have been sent; it is not offered again"), null, KeysWent: true);
+            }
+            if (left is null) { fragments.TryRemove(session.Id, out _); } else { fragments[session.Id] = (pid, words); }
+            // #8527: the transcript moved past the handoff's boundary, so what was typed may have been sent: never offered again.
+            if (left == TranscriptAdvanced)
+            {
+                return new Attempt(Unconfirmed("the input box no longer proves the reserved text, and the session recorded something meanwhile, so what was typed may have been sent; it is not offered again"), null, KeysWent: true);
+            }
+            var stopped = Unconfirmed(left is null
+                ? "the input box no longer proves the reserved text; what was typed was taken back out"
+                : "the input box no longer proves the reserved text; no further keys will be sent, and what was typed may still be in the box");
+            var again = withdrawals.AddOrUpdate(session.Id, 1, (_, c) => c + 1) <= MaxWithdrawals;
+            if (requestId is not null && again) { stopped = stopped with { ResumeHandoff = AgentWithdraw(session, requestId, taking, left is null) }; }
+            return new Attempt(stopped, null, KeysWent: true);
+        }
 
         IReadOnlyList<string> staged = [];
         if (claim is not null)
@@ -913,8 +1064,10 @@ public sealed partial class ReplyService : ISessionReplier
         // Whether a send before this one went: a refusal then is no longer "nothing typed".
         var sent = false;
         bool working;
+        string? before = null;
         try
         {
+            await RefreshFenceAsync(refreshCurrent);
             if (probe.Active() is { } active) { return Done(Refused(active)); }
             // #5301 review: a lane-parked overlay shows Errored in Get; the lane's own send reads the session as delivery sees it.
             var now = source.GetForDelivery(session.Id);
@@ -932,17 +1085,23 @@ public sealed partial class ReplyService : ISessionReplier
             try { screen = await injector.ReadScreenAsync(pid); }
             catch (Exception e) { return Done(Failed(AnswerOutcome.Refused, $"could not read the screen of {name} {Short(session.Id)} for a reply", e)); }
             if (screen.Rows is not { } rows) { return Done(Refused(DeliveryReasons.Of(screen.Problem ?? "the host could not read the session's screen; reply at the machine"))); }
-            var box = Find(agent, rows);
+            var box = Find(agent, rows, cursor: screen.Cursor);
             if (box is null)
             {
                 return Done(Refused($"{name}'s input box is not on its screen, so it may be asking something at the machine; answer it there, or reply at the machine") with { Refusal = ReplyRefusal.Asking });
             }
             // Codex shows whether its box is empty in its footer. Claude shows a suggested next
             // prompt in an empty box, which a screen read cannot tell from typed words, so its
-            // box is typed into whatever it shows: words someone left there would go with the
-            // reply, and Claude's record of them would leave the reply unconfirmed.
+            // box is typed into whatever it shows: words someone left there go with the reply as
+            // one prompt, which confirms the reply only when it is exactly those words then the reply's (m125).
             // claudeBusyQueue (#3828, slice C): Claude's suggestion cannot be told from typed words, so the box must be positively empty or show exactly the known hint.
             // #4791: a box under a labeled rule was refused outright before, so words in one are never typed after.
+            // #8504: words a stopped handoff could not take back out are never sent on with the next text, whoever's it is.
+            if (fragments.TryGetValue(session.Id, out var fragment))
+            {
+                if (fragment.Pid != pid || box.Empty) { fragments.TryRemove(session.Id, out _); }
+                else { return Done(Refused($"{name}'s input box still holds part of an agent message the host could not take back out; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
+            }
             if (agent == AgentKind.Claude && SubmitGuard.ComposerRefusal(agent, box, requireEmptyBox) == ReplyRefusal.Occupied)
             { return Done(Refused($"something is already typed in {name}'s input box at the machine, or it shows words that cannot be told from a draft; send or clear it there first") with { Refusal = ReplyRefusal.Occupied }); }
             if (agent == AgentKind.Codex && SubmitGuard.ComposerRefusal(agent, box) == ReplyRefusal.Occupied) { return Done(Refused($"something is already typed in {name}'s input box at the machine; send or clear it there first")); }
@@ -956,6 +1115,12 @@ public sealed partial class ReplyService : ISessionReplier
             {
                 return Done(Refused($"{name}'s input box at the machine holds a command that a reply would run; send or clear it there first"));
             }
+            // A person's idle-only send with files types no fenced handoff, so the handoff's screen check is made here: a stale Idle while the
+            // screen still shows a turn or a dialog never takes them (#7670 review; an agent's files to Claude take the handoff itself).
+            if (handoff is null && requireIdle && claim is not null && box.ForHandoff(agent, rows, requireIdle).Checks!.Any(c => !c.Passes(rows, screen.Cursor)))
+            { return Done(Refused($"{name}'s screen still shows a turn or a dialog, so nothing was typed") with { Refusal = ReplyRefusal.Busy }); }
+            // m125: words already in Claude's unlabeled box (a draft, or a delivery's leftover) go with the reply as one prompt.
+            before = agent == AgentKind.Claude && handoff is null && !box.Empty && box.Content.Length > 0 ? box.Content : null;
             // The agent only appends, and a line still being written at this point is not a
             // prompt typed now: reading from here, it does not parse.
             from = Jsonl.Length(transcript);
@@ -966,7 +1131,7 @@ public sealed partial class ReplyService : ISessionReplier
                 if (Fence() is { } changed) { return Done(Stale(changed)); }
                 // #5301 review: the screen is held to the handoff's checks before anything is reserved, so a turn or dialog still drawn leaves the items queued.
                 var pinned = box.ForHandoff(agent, rows, requireIdle);
-                if (pinned.Checks!.Any(c => !c.Passes(rows)))
+                if (pinned.Checks!.Any(c => !c.Passes(rows, screen.Cursor)))
                 { return Done(Refused($"{name}'s screen still shows a turn or a dialog, so nothing was reserved or typed") with { Refusal = ReplyRefusal.Busy }); }
                 // #6158: read geometry trims the batch and gates the summary; unlike Copilot's, a false never refuses the head.
                 limitHandoff?.Invoke(box.Fit(agent, rows));
@@ -989,18 +1154,22 @@ public sealed partial class ReplyService : ISessionReplier
                 var send = sends[next];
                 if (send.After is { } after)
                 {
-                    try { box = await AwaitBoxAsync(agent, pid, after, handoff is not null, requireIdle, box.Rows[0].Row); }
+                    Composer? shown;
+                    string check;
+                    try { (shown, check) = await AwaitBoxAsync(agent, pid, after, handoff is not null, requireIdle, box.Rows); }
                     catch (Exception e)
                     {
-                        // Keys have gone: the staged files must stay for the agent.
+                        // Keys have gone: the staged files must stay for the agent; a handoff's words may be in the box, so nothing joins them.
+                        if (handoff is not null) { fragments[session.Id] = (pid, plan.Composed); }
                         return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"could not read the screen of {name} {Short(session.Id)} part way through a reply", e), null, KeysWent: true);
                     }
-                    if (box is null)
+                    if (shown is null)
                     {
-                        if (handoff is not null) { return new Attempt(Unconfirmed("the input box no longer proves the reserved text; no further keys will be sent"), null, KeysWent: true); }
+                        if (handoff is not null) { return await StoppedAsync(plan.Composed, check, after.Length, after.Length, box.Rows); }
                         log($"stopped typing a reply into {name} {Short(session.Id)}: its input box did not take an image path as an image");
                         return new Attempt(Unconfirmed($"{name} did not take an attachment as an image, so its path may be left as words in its input box"), null, KeysWent: true);
                     }
+                    box = shown;
                 }
                 var key = AgentReply.Key(send, box.Rows, submit);
                 if (handoff is not null) { key = key with { EnterDelayMs = 0, Checks = box.Checks }; }
@@ -1014,12 +1183,31 @@ public sealed partial class ReplyService : ISessionReplier
                 try { result = await injector.InjectAsync(pid, keys); if (!sent && result.Status == InjectionStatus.NothingTyped) { nothingTyped?.Invoke(); } }
                 catch (Exception e)
                 {
+                    // #8527 P2: the injector may have typed part of this send before it threw, so a handoff's words may be in the box.
+                    if (handoff is not null) { fragments[session.Id] = (pid, plan.Composed); }
                     return new Attempt(Failed(AnswerOutcome.Unconfirmed, $"the injector failed while typing a reply into {name} {Short(session.Id)}", e), null, KeysWent: true);
                 }
                 finally { timeline.InjectEnd(); }
-                if (result.Status != InjectionStatus.Typed) { break; }
+                if (result.Status != InjectionStatus.Typed)
+                {
+                    // #8504: a handoff stopped part way takes its own words back out while the typing slot is still held.
+                    // P1: once its Enter may have been written, an empty box means the agent took the prompt, so nothing is taken out or offered again.
+                    // #8527: a send that typed nothing wrote no Enter either, whatever its submit fields leave unset.
+                    var entered = send.Enter && result.Status != InjectionStatus.NothingTyped && (result.SubmitWritten ?? result.EnterWritten) != false;
+                    if (handoff is not null && !entered && (sent || result.Status == InjectionStatus.Interrupted))
+                    {
+                        // #8527 review: the box is read back only against what was provably written: none of a send that typed
+                        // nothing, an interrupted send's written count, and none when that count is unknown (left marked).
+                        var wrote = result.Status == InjectionStatus.Interrupted && result.TextWritten is int w && w >= 0 && w <= send.Text.Length ? w : 0;
+                        var bound = (send.After?.Length ?? 0) + wrote;
+                        return await StoppedAsync(plan.Composed, $"injector {result.Status}: {result.Detail}", result.Status == InjectionStatus.NothingTyped || result.TextWritten is not null ? bound : null, bound, box.Rows);
+                    }
+                    if (handoff is not null && entered) { fragments[session.Id] = (pid, plan.Composed); }
+                    break;
+                }
                 sent = true;
             }
+            if (handoff is not null && result.Status == InjectionStatus.Typed) { withdrawals.TryRemove(session.Id, out _); }
         }
         finally { gate.DoneTyping(); }
 
@@ -1038,27 +1226,29 @@ public sealed partial class ReplyService : ISessionReplier
                 return new Attempt(Unconfirmed($"{DeliveryReasons.Of(result.Detail)}; part of the reply may have reached the session"), null, KeysWent: true);
         }
 
-        if (handoff is null && !queueSubmit) { await SubmitAsync(session.Id, agent, pid, transcript, from, plan, timeline, stillCurrent is null ? null : Fence); }
+        if (handoff is null && !queueSubmit) { await SubmitAsync(session.Id, agent, pid, transcript, from, plan, timeline, stillCurrent is null ? null : Fence, before); }
         Seen? watched = null;
+        // A lane send (its words carry the lane's unique header) is also taken when Claude recorded it ahead of words typed after it.
+        var ahead = handoff is not null && agent == AgentKind.Claude;
         return Typing(agent, () =>
             {
                 var since = Prompts(agent, transcript, from);
                 // As for Copilot: anything the late watch sees past `from`, or cannot read, relinquishes the recovery Enter.
                 if (!since.Readable || since.ScannedTo > from || since.Prompts.Count > 0) { watched?.Advance(); }
                 watched?.Observe();
-                return FirstOf(since.Prompts, plan.Says, p => p.At);
+                return FirstOf(since.Prompts, p => plan.Says(p) || before is not null && plan.SaysAfter(p, before) || ahead && plan.SaysBefore(p), p => p.At);
             },
             async seen =>
             {
                 if (handoff is not null) { (watched, seen.Unchanged) = (seen, () => Unchanged(hook: false)); }
-                var confirmed = await ConfirmAgentAsync(agent, transcript, from, plan, timeline, seen);
+                var confirmed = await ConfirmAgentAsync(agent, transcript, from, plan, timeline, seen, before, ahead);
                 // MSGREL-4B: the whole handoff was typed and Enter went, but nothing was recorded since `from` (#5977 for Claude and Codex).
                 return handoff is null || stillCurrent is null || requestId is null || result.Status != InjectionStatus.Typed
                     || (result.SubmitWritten ?? result.EnterWritten) == false || confirmed.Outcome != AnswerOutcome.Unconfirmed
                     || seen.Ended || seen.Advanced
                     || source.GetForDelivery(session.Id) is not { Status: SessionStatus.Idle, Question: null } || !Unchanged(hook: true) ? confirmed
                     : confirmed with { ResumeHandoff = AgentResumeHandoff(session, requestId, plan.Composed, Fence, () => Unchanged(hook: true) && !seen.Advanced,
-                        () => ConfirmAgentAsync(agent, transcript, from, plan, timeline, new Seen(agent, () => default))) };
+                        () => ConfirmAgentAsync(agent, transcript, from, plan, timeline, new Seen(agent, () => default), ahead: ahead)) };
             });
 
         // Measured on the stream it validated, so an append between the two cannot pass; any read error fails closed.
@@ -1079,29 +1269,42 @@ public sealed partial class ReplyService : ISessionReplier
     }
 
     // The input box once it shows exactly what the sends so far put in it, or null if it does
-    // not within ImageWait.
-    async Task<Composer?> AwaitBoxAsync(AgentKind agent, int pid, string shows, bool handoff = false, bool requireIdle = false, int? firstRow = null)
+    // not within ImageWait. A handoff's box stays where the last one was: Codex's on its first
+    // row; Claude's, rule to rule, may only grow over the rows it held. On a full screen Claude
+    // grows its box upward as the words wrap (the bottom rule stays, seen live with 2.1.334), so
+    // a top rule pinned to its row stopped every wrapped send part way, leaving its start typed.
+    // #8504: Check names the last look's first failing test (unreadable, find, holds, stays or exact), so a stopped handoff says why.
+    async Task<(Composer? Box, string Check)> AwaitBoxAsync(AgentKind agent, int pid, string shows, bool handoff = false, bool requireIdle = false, IReadOnlyList<ScreenRow>? was = null)
     {
         var started = options.Time.GetTimestamp();
+        bool Stays(Composer box) => was is { Count: > 0 } && (agent == AgentKind.Claude
+            ? box.Rows[0].Row <= was[0].Row && box.Rows[^1].Row >= was[^1].Row
+            : box.Rows[0].Row == was[0].Row);
         while (true)
         {
             var screen = await injector.ReadScreenAsync(pid);
-            if (screen.Rows is { } rows && Find(agent, rows, handoff ? rows.Count : null, handoff ? shows : null) is { } box && box.Holds(shows)
-                && (!handoff || box.Rows[0].Row == firstRow))
-            { return handoff ? box.ForHandoff(agent, rows, requireIdle) : box; }
-            if (options.Time.GetElapsedTime(started) >= options.ImageWait) { return null; }
+            var rows = screen.Rows;
+            var box = rows is null ? null : Find(agent, rows, handoff ? rows.Count : null, handoff ? shows : null);
+            var check = rows is null ? "unreadable" : box is null ? "find" : !box.Holds(shows) ? "holds"
+                : handoff && !Stays(box) ? "stays" : handoff && !box.HoldsExactly(agent, shows) ? "exact" : null;
+            if (check is null) { return (handoff ? box!.ForHandoff(agent, rows!, requireIdle) : box, ""); }
+            if (options.Time.GetElapsedTime(started) >= options.ImageWait) { return (null, check); }
             await Task.Delay(options.PollInterval, options.Time);
         }
     }
 
-    static Composer? Find(AgentKind agent, IReadOnlyList<string> rows, int? maxRows = null, string? reserved = null) => agent == AgentKind.Claude ? ClaudeComposer.Find(rows, maxRows, reserved) : CodexComposer.Find(rows, maxRows, reserved);
+    static Composer? Find(AgentKind agent, IReadOnlyList<string> rows, int? maxRows = null, string? reserved = null, ScreenCell? cursor = null) => agent == AgentKind.Claude ? ClaudeComposer.Find(rows, maxRows, reserved, cursor) : CodexComposer.Find(rows, maxRows, reserved);
 
     // Presses Enter again while the reply is still sitting in the input box unrecorded. A box
     // still empty, or showing only the start of the reply, may not have taken all of it in yet
     // (Codex takes keys in slowly while it streams, seen live), so it is looked at again rather
     // than given up on.
-    async Task SubmitAsync(string sessionId, AgentKind agent, int pid, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Func<string?>? fence = null)
+    async Task SubmitAsync(string sessionId, AgentKind agent, int pid, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Func<string?>? fence = null, string? before = null)
     {
+        // A box that already held words shows them and the reply together, and Claude records both as one prompt; a
+        // suggestion in that box is replaced by the reply instead, so the box may hold the reply alone.
+        var shows = before is null ? plan.Composed : before + plan.Composed;
+        bool Says(AgentPrompt p) => plan.Says(p) || before is not null && plan.SaysAfter(p, before);
         var pressed = 0;
         var began = options.Time.GetTimestamp();
         while (true)
@@ -1110,7 +1313,7 @@ public sealed partial class ReplyService : ISessionReplier
             while (options.Time.GetElapsedTime(started) < options.SubmitAfter)
             {
                 using var written = options.Writes?.Next(transcript);
-                if (Prompts(agent, transcript, from).Prompts.Any(plan.Says)) { return; }
+                if (Prompts(agent, transcript, from).Prompts.Any(Says)) { return; }
                 await TranscriptWrites.WaitAsync(written, options.PollInterval, options.Time);
             }
             if (pressed >= options.ExtraEnters) { return; }
@@ -1128,14 +1331,14 @@ public sealed partial class ReplyService : ISessionReplier
                 if (probe.Active() is not null) { return; }
                 // A fenced send (Lite) whose authority is gone presses nothing more: killed, revoked or another account.
                 if (fence?.Invoke() is { } lost) { log($"not pressing Enter again in {Short(sessionId)}: {lost}"); return; }
-                if (Prompts(agent, transcript, from).Prompts.Any(plan.Says)) { return; }
+                if (Prompts(agent, transcript, from).Prompts.Any(Says)) { return; }
                 if (!processes.GetAgentProcesses(agent).Any(p => p.Id == pid) || guard.Refuse(pid) is not null) { return; }
                 var screen = await injector.ReadScreenAsync(pid);
                 // Why not, for the log; never the words on screen.
                 var why = screen.Rows is not { } rows ? "its screen could not be read"
                     : Find(agent, rows) is not { } found ? "its input box is not on screen"
-                    : found.Empty || found.Begins(plan.Composed) ? null
-                    : !found.Holds(plan.Composed) ? $"its input box holds other words ({found.Content.Length} characters, not {plan.Composed.Length})"
+                    : found.Empty || found.Begins(shows) || found.Begins(plan.Composed) ? null
+                    : !found.Holds(shows) && !found.Holds(plan.Composed) ? $"its input box holds other words ({found.Content.Length} characters, not {shows.Length})"
                     : "";
                 if (why is null) { continue; }
                 if (why.Length > 0)
@@ -1165,7 +1368,7 @@ public sealed partial class ReplyService : ISessionReplier
 
     // Watches the agent's record for the prompt that is this reply, and the files it took in.
     // Claude records a reply it queues at once, but reads its files only when it takes it.
-    async Task<ReplyResult> ConfirmAgentAsync(AgentKind agent, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Seen seen)
+    async Task<ReplyResult> ConfirmAgentAsync(AgentKind agent, string transcript, long from, AgentReply plan, DeliveryTimeline timeline, Seen seen, string? before = null, bool ahead = false)
     {
         var name = agent == AgentKind.Claude ? "Claude" : "Codex";
         var started = options.Time.GetTimestamp();
@@ -1183,9 +1386,14 @@ public sealed partial class ReplyService : ISessionReplier
             {
                 if (mine is null)
                 {
-                    if (!plan.Says(prompt)) { other = true; continue; }
-                    if (!TakePrompt(transcript, prompt.Offset)) { continue; }
+                    var merged = !plan.Says(prompt);
+                    // Ahead of words typed after it: the prompt is the later reply's to claim (m125), so this send does not take it.
+                    var first = merged && ahead && plan.SaysBefore(prompt) && (before is null || !plan.SaysAfter(prompt, before));
+                    if (merged && !first && (before is null || !plan.SaysAfter(prompt, before))) { other = true; continue; }
+                    if (!first && !TakePrompt(transcript, prompt.Offset)) { continue; }
                     mine = prompt.Offset;
+                    if (first) { log($"{name} recorded a reply as the start of one prompt with words typed after it"); }
+                    else if (merged) { log($"{name} recorded a reply as one prompt with the words its input box already held before it"); }
                     seen.At ??= timeline.Elapsed();
                     timeline.Recorded(prompt.At);
                 }

@@ -6,6 +6,7 @@ namespace AgentBridge.Protocol;
 public static class LaunchClaims
 {
     public const string RelayCapability = "rosterClaimV1";
+    public const string ReservationCapability = "launchClaimReservationsV1";
     public const int MaxLength = 200;
 
     // Printable ASCII with no space, like the fleet grammar's keys: the row is relay-visible text from an

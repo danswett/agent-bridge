@@ -57,8 +57,16 @@ public sealed partial class SessionRow : UserControl
     public static FontWeight Weight(bool unread) => unread ? FontWeights.SemiBold : FontWeights.Normal;
     public static string Separator(string? place) => string.IsNullOrEmpty(place) ? "" : " · ";
     // This face's tabular figures widen hyphens too; only runs with counts need them (#903).
-    public static FontNumeralAlignment StatusFigures(string? status) => status?.Any(char.IsDigit) == true
+    public static FontNumeralAlignment StatusFigures(string? status) => HasDigit(status)
         ? FontNumeralAlignment.Tabular : FontNumeralAlignment.Proportional;
+
+    // A loop, not Any: this runs for every row on each upsert, on the UI thread (#6831).
+    static bool HasDigit(string? status)
+    {
+        foreach (var c in status ?? "") { if (char.IsDigit(c)) { return true; } }
+        return false;
+    }
+
     public static string WordsState(StatusTone tone) => $"Words{tone}";
 
     void OnCard(SessionCardViewModel? old, SessionCardViewModel? card)
@@ -195,7 +203,7 @@ public sealed partial class SessionRow : UserControl
     void TakeFocus()
     {
         if (parked || !attached || Card is not { WantsRowFocus: true } c) { return; }
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueue(UiCallbacks.Guarded(() =>
         {
             if (parked || !attached || !c.WantsRowFocus || Card != c || !IsLoaded || ListOf(this) is not { } list) { return; }
             list.UpdateLayout();
@@ -204,7 +212,7 @@ public sealed partial class SessionRow : UserControl
             if (!ReferenceEquals(item.Content, c) || !item.Focus(FocusState.Keyboard)) { return; }
             c.WantsRowFocus = false;
             item.StartBringIntoView();
-        });
+        }));
     }
 
     static ListViewBase? ListOf(DependencyObject node)

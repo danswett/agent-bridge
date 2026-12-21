@@ -3,7 +3,7 @@
 import { h } from './dom.js';
 import { designIcon, drivenBadge, glyph } from './glyph.js';
 import { setFacts } from './meta.js';
-import { disclosureName, historyPromptOrigin } from '../prompt-origin.js';
+import { disclosureName, envelopeMachineName, historyPromptOrigin } from '../prompt-origin.js';
 import { renderMarkdown } from '../markdown.js';
 import { timeButton, timeRow, timeTicker } from './message-time-view.js';
 import { sentMessage } from './sent-message.js';
@@ -11,6 +11,7 @@ import { renderResolved } from './question-view.js';
 import { closedQuestionIds } from '../history.js';
 import { liveVoice } from '../attribution.js';
 import { messageInstant } from './message-time.js';
+import { Coalesced } from './draw-pace.js';
 
 export const WORDS = {
   loading: 'Loading conversation\u2026',
@@ -28,6 +29,10 @@ export const WORDS = {
 
 let promptIds = 0;
 
+// The origin a drawn prompt reads as: a reused prompt takes a new one when its sender's machine
+// name becomes known (or changes), keeping its disclosure open or shut.
+const shownOrigins = new WeakMap();
+
 // A prompt the person didn't type, collapsed as the live card draws it (#1611): its title in agent
 // colour, who sent it, one line of it, and Show prompt for the rest. Open or shut is kept by the
 // node, which a render reuses while the turn is the same.
@@ -41,12 +46,13 @@ function originView(origin, at = null) {
   const root = h('div', { class: 'prompt-origin', dataset: { from: origin.from } },
     h('p', { class: 'prompt-label' }, origin.icon ? h('span', { class: 'prompt-icon' }, origin.icon === 'clock' ? designIcon('clock', { size: 16 }) : drivenBadge()) : null, facts, origin.by ? h('span', { class: 'prompt-by' }, origin.by) : null, timeButton(at)),
     h('p', { class: 'prompt-preview' }, origin.preview), toggle, full);
+  shownOrigins.set(root, origin);
   toggle.addEventListener('click', () => {
     const open = toggle.getAttribute('aria-expanded') !== 'true';
     full.hidden = !open;
     root.toggleAttribute('data-open', open);
     toggle.setAttribute('aria-expanded', String(open));
-    toggle.setAttribute('aria-label', disclosureName(origin, open));
+    toggle.setAttribute('aria-label', disclosureName(shownOrigins.get(root), open));
     words.textContent = open ? 'Hide prompt' : 'Show prompt';
   });
   return root;
@@ -105,12 +111,13 @@ function resolvedView(question) {
   return record;
 }
 
-function part(p, inline = null) {
+// reply(text): the element a paced reply is drawn in (PacedReplies), or null to draw it here.
+function part(p, inline = null, reply = null) {
   if (p.kind === 'question' && inline?.kept && p.question?.id !== inline.activeId && !inline.kept.has(p.question?.id)) { return null; }
   if (p.kind === 'question' && inline?.records?.has(p.question?.id)) { return inline.records.get(p.question.id); }
   if (inline && p.kind === 'question' && p.question?.id === inline.questionId) { return inline.slot; }
   if (p.kind === 'response' && p.text) {
-    return h('div', { class: 'history-block' }, h('div', { class: 'md history-reply' }, renderMarkdown(p.text)), when(p.at), p.truncated ? h('p', { class: 'history-meta history-cut' }, WORDS.cut) : null);
+    return h('div', { class: 'history-block' }, reply?.(p.text) ?? h('div', { class: 'md history-reply' }, renderMarkdown(p.text)), when(p.at), p.truncated ? h('p', { class: 'history-meta history-cut' }, WORDS.cut) : null);
   }
   if (p.kind === 'reasoning' && p.text) {
     return h('div', null, h('details', { class: 'history-reasoning' }, h('summary', null, 'Show reasoning'), h('p', { class: 'plain' }, p.text)), when(p.at));
@@ -151,17 +158,75 @@ export function currentReply(snapshot, session) {
   return live < 0 ? voice.response : turn.parts.slice(0, live + 1).filter((p) => p.kind === 'response' && p.text).map((p) => p.text).join('\n\n');
 }
 
-export function turnView(t, inline = null) {
+// The key PacedReplies holds a reply under: its turn and its part's id, or its place when it has none. Encoded
+// whole, so an id holding ':' or a string id '0' never meets another pair's key (#8901 review).
+export function replyKey(turnId, partId, index) {
+  return JSON.stringify([turnId, partId ?? index]);
+}
+
+// machineName(id) -> a known machine's name, or null: an agent's prompt names the machine it came from.
+// reply(key, text): see part(); key names the reply within the turn.
+export function turnView(t, inline = null, machineName = null, reply = null) {
   if (t.unreadable) { return h('section', { class: 'history-turn', dataset: { turn: t.id } }, h('p', { class: 'history-meta' }, WORDS.unreadable)); }
   const from = t.kind === 'notification' ? 'notification' : t.kind === 'scheduled' ? 'schedule' : t.prompt?.from ?? 'person';
   // A relay message is stored as the person's, so the origin is read before the layout is chosen.
-  const origin = t.prompt ? historyPromptOrigin(t.prompt, t.kind) : null;
+  const origin = t.prompt ? historyPromptOrigin(t.prompt, t.kind, machineName) : null;
   const prompt = !t.prompt ? null
     : origin ? originView(origin, t.at)
       : from === 'person'
         ? h('div', { class: 'history-prompt' }, sentMessage(t.prompt.text ?? '', 'history-bubble'), timeRow(t.at, 'msg-time-owner'))
         : null;
-  return h('section', { class: 'history-turn', dataset: { turn: t.id } }, prompt, shownParts(t).map((p) => part(p, inline)), t.truncated ? h('p', { class: 'history-meta history-cut' }, WORDS.cut) : null);
+  return h('section', { class: 'history-turn', dataset: { turn: t.id } }, prompt, shownParts(t).map((p, i) => part(p, inline, reply && ((text) => reply(replyKey(t.id, p.id, i), text)))), t.truncated ? h('p', { class: 'history-meta history-cut' }, WORDS.cut) : null);
+}
+
+// The replies of the latest turn, which the history draws when it holds a question (#8869). That
+// turn is rebuilt on every streaming update; each reply keeps its element, and its markdown is
+// parsed and drawn through the card's pacing (#2736) rather than on every update.
+// make() -> an empty element; fill(element, text) draws text in it; pace: Coalesced's clock options.
+export class PacedReplies {
+  #held = new Map();
+  #make; #fill; #pace;
+  #cancelled = false;
+
+  constructor({ make, fill, pace = {} }) {
+    this.#make = make;
+    this.#fill = fill;
+    this.#pace = pace;
+  }
+
+  // The element for reply `key`, its words drawn at once if it is new and paced after that; null
+  // once cancelled.
+  reply(key, text) {
+    if (this.#cancelled) { return null; }
+    let held = this.#held.get(key);
+    if (!held) {
+      const element = this.#make();
+      held = { element, text, drawn: undefined };
+      held.pace = new Coalesced((words) => { held.drawn = words; this.#fill(element, words); }, this.#pace);
+      this.#held.set(key, held);
+    }
+    held.text = text;
+    held.pace.set(text);
+    return held.element;
+  }
+
+  // Replies not in `keys` are no longer paced. One may stay drawn, as a turn that is no longer the
+  // latest, so a draw still waiting is made now.
+  keep(keys) {
+    for (const [key, held] of this.#held) {
+      if (keys.has(key)) { continue; }
+      if (held.text !== held.drawn) { held.pace.flush(held.text); }
+      held.pace.cancel();
+      this.#held.delete(key);
+    }
+  }
+
+  // The view is gone: draws still waiting are dropped, and nothing is drawn again.
+  cancel() {
+    this.#cancelled = true;
+    for (const held of this.#held.values()) { held.pace.cancel(); }
+    this.#held.clear();
+  }
 }
 
 // Turns drawn in one go when nothing is drawn yet (the newest, so the pane scrolls at once), and
@@ -174,6 +239,10 @@ export const SLICE = 2;
 const SLICE_MS = 6;
 
 const nextFrame = (fn) => (globalThis.requestAnimationFrame ? globalThis.requestAnimationFrame(fn) : setTimeout(fn, 16));
+
+// The name drawn for a turn's sender machine: a drawn turn is redrawn when this changes, as when
+// that name becomes known after it was drawn. Only the prompt's header is read, every render.
+const senderOf = (t, machineName) => (t.prompt && !t.unreadable ? envelopeMachineName(t.prompt.text, machineName) : '');
 
 function syncChildren(parent, nodes) {
   const wanted = new Set(nodes);
@@ -207,8 +276,12 @@ export class HistoryView {
   #topKind = null;
   #topText = null;
   #ticker;
+  #replies;
   #inline = null;
   #records = new Map();
+
+  // machineName(id) -> a known machine's name, or null (turnView).
+  machineName = null;
 
   // onLoadEarlier(): the person asked for the page before the oldest turn (the button, or Try again).
   onLoadEarlier = null;
@@ -234,10 +307,21 @@ export class HistoryView {
       if (hadFocus && this.#button.hidden) { this.#label.focus(); }    });
   }
 
-  // opts: now, setTimer, clearTimer, doc (message-time-view's timeTicker), for a test's clock.
-  constructor(opts = {}) { this.#ticker = timeTicker(this.element, opts); }
+  // opts: now, setTimer, clearTimer, doc (message-time-view's timeTicker), and pace (Coalesced's
+  // clock options, for the latest turn's replies), for a test's clock.
+  constructor(opts = {}) {
+    this.#ticker = timeTicker(this.element, opts);
+    this.#replies = new PacedReplies({
+      make: () => h('div', { class: 'md history-reply' }),
+      fill: (element, text) => element.replaceChildren(renderMarkdown(text)),
+      pace: opts.pace,
+    });
+  }
 
-  dispose() { this.#ticker.stop(); }
+  dispose() {
+    this.#ticker.stop();
+    this.#replies.cancel();
+  }
 
   // anchor(change): runs change() so that what the person is looking at stays where it is while
   // turns are put in above it. onSettled(): the older turns held are all drawn.
@@ -295,6 +379,9 @@ export class HistoryView {
     const keep = new Map();
     const nodes = [this.#top];
     this.hosted = false;
+    const replies = new Set();
+    const reply = (key, text) => { replies.add(key); return this.#replies.reply(key, text); };
+    let rebuiltLatest = false;
     if (note) {
       if (this.#noteNode?.textContent !== note) { this.#noteNode = h('p', { class: 'history-meta history-state' }, note); }
       nodes.push(this.#noteNode);
@@ -304,28 +391,38 @@ export class HistoryView {
       const { placements, keptQuestions } = questionPlaces(t, inline);
       this.hosted ||= placements.includes(inline.slot);
       const old = this.#drawn.get(t.id);
+      const sender = senderOf(t, this.machineName);
       let node = old?.node;
-      if (old?.turn !== t || old.keptQuestions !== keptQuestions || old.placements?.length !== placements.length || placements.some((p, i) => old.placements[i] !== p || !old.node.contains(p))) {
+      if (old?.turn !== t || old.sender !== sender || old.keptQuestions !== keptQuestions || old.placements?.length !== placements.length || placements.some((p, i) => old.placements[i] !== p || !old.node.contains(p))) {
         // Build around placeholders so a live question is never detached while its turn updates.
+        rebuiltLatest ||= t === this.latest;
         const holders = new Map(placements.map((p) => [p, h('span')]));
-        const fresh = turnView(t, { ...inline, slot: holders.get(inline.slot) ?? inline.slot, records: new Map([...inline.records ?? []].map(([id, p]) => [id, holders.get(p) ?? p])) });
+        const fresh = turnView(t, { ...inline, slot: holders.get(inline.slot) ?? inline.slot, records: new Map([...inline.records ?? []].map(([id, p]) => [id, holders.get(p) ?? p])) }, this.machineName, t === this.latest ? reply : null);
         const originals = new Map([...holders].map(([p, placeholder]) => [placeholder, p]));
         const previousPrompt = node?.querySelector(':scope > .prompt-origin');
         const nextPrompt = fresh.querySelector(':scope > .prompt-origin');
         if (previousPrompt && nextPrompt && old.turn.kind === t.kind && JSON.stringify(old.turn.prompt) === JSON.stringify(t.prompt)) {
           // Reply updates keep the person's disclosure choice and focused toggle; a new date still draws.
-          if (old.turn.at !== t.at) {
+          if (old.turn.at !== t.at || old.sender !== sender) {
             previousPrompt.querySelector('.prompt-label').replaceWith(nextPrompt.querySelector('.prompt-label'));
+          }
+          if (old.sender !== sender) {
+            const origin = shownOrigins.get(nextPrompt);
+            shownOrigins.set(previousPrompt, origin);
+            const toggle = previousPrompt.querySelector('.prompt-toggle');
+            toggle.setAttribute('aria-label', disclosureName(origin, toggle.getAttribute('aria-expanded') === 'true'));
           }
           originals.set(nextPrompt, previousPrompt);
         }
         node ??= fresh;
         syncChildren(node, [...fresh.children].map((p) => originals.get(p) ?? p));
       }
-      keep.set(t.id, { turn: t, node, placements, keptQuestions });
+      keep.set(t.id, { turn: t, sender, node, placements, keptQuestions });
       nodes.push(node);
     }
     this.#drawn = keep;
+    // A latest turn not rebuilt keeps the replies it has.
+    if (rebuiltLatest || !this.latest) { this.#replies.keep(replies); }
     // A live exchange re-renders this on every update with the same drawn turns, and a new message
     // adds one at the end. Re-inserting them all dirtied the layout of every turn, so the next scroll
     // read (scrollTop) cost ~100 ms on 100 turns, per update: the stalls in #1684. Turns already
@@ -359,7 +456,7 @@ export class HistoryView {
       batch.unshift(t);
       const places = questionPlaces(t, this.#inline);
       this.hosted ||= places.placements.includes(this.#inline.slot);
-      this.#drawn.set(t.id, { turn: t, node: turnView(t, this.#inline), ...places });
+      this.#drawn.set(t.id, { turn: t, sender: senderOf(t, this.machineName), node: turnView(t, this.#inline, this.machineName), ...places });
     }
     if (batch.length) {
       const nodes = batch.map((t) => this.#drawn.get(t.id).node);

@@ -64,6 +64,22 @@ public sealed class LaunchTests : IAsyncLifetime
     static Choice Pick(IReadOnlyList<Choice> list, string value) => list.Single(c => c.Value == value);
 
     [Fact]
+    public void A_launch_being_written_keeps_an_update_from_quitting_the_app()
+    {
+        Assert.False(launch.HasDraft);
+        launch.Prompt = "Fix the flaky test";
+        Assert.True(launch.HasDraft);
+        launch.Prompt = "";
+        launch.CoordinatorRole = "Quality";
+        Assert.True(launch.HasDraft);
+        launch.CoordinatorRole = "";
+        Assert.False(launch.HasDraft);
+        launch.FleetName = "SG Headless";
+        Assert.True(launch.HasDraft);
+        launch.FleetName = "";
+        Assert.False(launch.HasDraft);
+    }
+    [Fact]
     public async Task A_launch_sends_every_setting_and_the_whole_prompt_then_opens_the_new_sessions_card()
     {
         var opened = new List<string>();
@@ -98,10 +114,102 @@ public sealed class LaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => opened.Contains("new-1"), "the new session's card to open");
     }
 
-    // #2777: the "May start agents" tick: shown only when the host says its agent launch switch is on, sends the scope only when ticked on a new
-    // session, and is off again after a launch.
+    // The Headless tick shows only while the host offers it, for a new Copilot session in a plain workspace: a new worktree hides it and is
+    // launched as a console session. Owner decision (Dec 15): ticked by default, and ticked again after a launch starts.
     [Fact]
-    public async Task The_may_start_agents_tick_follows_the_machine_switch_and_sends_the_scope_only_when_ticked_and_resets()
+    public async Task The_headless_tick_is_ticked_by_default_follows_the_host_and_hides_for_a_new_worktree()
+    {
+        Assert.False(launch.ShowHeadless);
+        Assert.True(launch.Headless);
+        options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        // Allow all first, so Codex and the new worktree below hide the tick on their own, not for Ask (#8558).
+        ui.Post(() => { launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Agent = Pick(launch.Agents, "codex"); });
+        Assert.False(launch.ShowHeadless);
+        Assert.False(launch.ShowHeadlessNeedsAllowAll);
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "bridge"); });
+        Assert.False(launch.ShowHeadless); // the first workspace is a new worktree
+        Assert.False(launch.ShowHeadlessNeedsAllowAll);
+        Assert.Null(launch.Settings().Headless);
+
+        Assert.True(launch.ShowEffort); // a console launch into the new worktree keeps its effort
+
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        ui.Post(() => { launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Effort = Pick(launch.Efforts, "high"); });
+        Assert.Contains(nameof(launch.ShowHeadless), changed);
+        // Ticked, the effort is hidden and not sent (the headless runtime applies only the model); unticked, it is back as picked.
+        Assert.False(launch.ShowEffort);
+        Assert.Null(launch.Settings().Effort);
+        ui.Post(() => launch.Headless = false);
+        Assert.True(launch.ShowEffort);
+        Assert.Equal("high", launch.Settings().Effort);
+        Assert.Contains(nameof(launch.ShowEffort), changed);
+        ui.Post(() => { launch.Headless = true; launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        var sent = Assert.Single(Sent());
+        Assert.True(sent.GetProperty("headless").GetBoolean());
+        Assert.Equal("plain", sent.GetProperty("workspace").GetString());
+        Assert.True(launch.Headless);
+        ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
+        Assert.False(launch.ShowHeadless);
+        Assert.Null(launch.Settings().Headless);
+    }
+
+    // #8558: a headless session cannot answer permission prompts yet, so the host refuses a headless Ask launch (#8539). With Ask picked the
+    // tick hides, says it needs Allow all, and nothing headless is sent; Allow all shows it again, ticked.
+    [Fact]
+    public async Task With_ask_picked_the_headless_tick_hides_and_says_it_needs_allow_all()
+    {
+        options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); });
+        Assert.Equal(LaunchProtocol.Ask, launch.Permissions!.Value);
+        Assert.False(launch.ShowHeadless);
+        Assert.True(launch.ShowHeadlessNeedsAllowAll);
+        Assert.Null(launch.Settings().Headless);
+        Assert.True(launch.ShowEffort);
+
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        ui.Post(() => launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll));
+        Assert.Contains(nameof(launch.ShowHeadless), changed);
+        Assert.Contains(nameof(launch.ShowHeadlessNeedsAllowAll), changed);
+        Assert.True(launch.ShowHeadless);
+        Assert.False(launch.ShowHeadlessNeedsAllowAll);
+        Assert.True(launch.Settings().Headless);
+    }
+
+    // #7218 gpt F2: a headless session takes no agent launch scope (the host refuses one). With both host switches on, Headless (ticked by
+    // default, Dec 15) hides the default-ticked May start agents and sends no agentScope; unticking Headless shows it again, still ticked.
+    [Fact]
+    public async Task Headless_hides_may_start_agents_and_sends_no_agent_scope_when_both_switches_are_on()
+    {
+        options = options with { Headless = true, AgentLaunch = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); });
+        Assert.True(launch.Headless);
+        Assert.False(launch.ShowMayStartAgents);
+        Assert.True(launch.MayStartAgents);
+
+        ui.Post(() => launch.Headless = false);
+        Assert.Contains(nameof(launch.ShowMayStartAgents), changed);
+        Assert.True(launch.ShowMayStartAgents);
+        Assert.True(launch.MayStartAgents);
+
+        ui.Post(() => { launch.Headless = true; launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        var sent = Assert.Single(Sent());
+        Assert.True(sent.GetProperty("headless").GetBoolean());
+        Assert.False(sent.TryGetProperty("agentScope", out var scope) && scope.ValueKind != System.Text.Json.JsonValueKind.Null);
+    }
+
+    // #2777: the "May start agents" tick: shown only when the host says its agent launch switch is on, sends the scope only when ticked on a new
+    // session. Owner ruling (Dec 14): ticked by default, and ticked again after each launch; the person may untick it for one launch.
+    [Fact]
+    public async Task The_may_start_agents_tick_follows_the_machine_switch_is_ticked_by_default_and_sends_the_scope_only_when_ticked()
     {
         async Task LaunchAndRefreshAsync(string prompt)
         {
@@ -125,14 +233,15 @@ public sealed class LaunchTests : IAsyncLifetime
         options = options with { AgentLaunch = true };
         await launch.RefreshAsync();
         Assert.True(launch.ShowMayStartAgents);
-        ui.Post(() => launch.MayStartAgents = true);
+        Assert.True(launch.MayStartAgents);
         await LaunchAndRefreshAsync("go");
         Assert.Equal("read+reply+launch", Assert.Single(Sent()).GetProperty("agentScope").GetString());
-        Assert.False(launch.MayStartAgents);
+        Assert.True(launch.MayStartAgents);
+        ui.Post(() => launch.MayStartAgents = false);
         await LaunchAndRefreshAsync("again");
         Assert.False(Sent().Last().TryGetProperty("agentScope", out _));
+        Assert.True(launch.MayStartAgents);   // ticked again for the next new launch
         options = options with { AgentLaunch = null };
-        ui.Post(() => launch.MayStartAgents = true);
         await launch.RefreshAsync();
         Assert.False(launch.ShowMayStartAgents);
         await LaunchAndRefreshAsync("third");
@@ -142,7 +251,7 @@ public sealed class LaunchTests : IAsyncLifetime
     [Theory]
     [InlineData(LaunchOutcome.Started)]
     [InlineData(LaunchOutcome.Unconfirmed)]
-    public async Task A_Codex_launch_clears_the_previous_Copilot_tick_without_sending_scope(LaunchOutcome result)
+    public async Task A_Codex_launch_sends_no_scope_and_the_next_Copilot_launch_is_ticked_by_default(LaunchOutcome result)
     {
         options = options with { AgentLaunch = true };
         ui.Post(launch.Opened);
@@ -156,29 +265,29 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.False(Assert.Single(Sent()).TryGetProperty("agentScope", out _));
         ui.Post(() => launch.Agent = Pick(launch.Agents, "copilot"));
         Assert.True(launch.ShowMayStartAgents);
-        Assert.False(launch.MayStartAgents);
-        Assert.Null(launch.Settings().AgentScope);
+        Assert.True(launch.MayStartAgents);
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, launch.Settings().AgentScope);
         ui.Post(() => { launch.Prompt = "again"; launch.Launch(); });
         await Wait.UntilAsync(() => Sent().Length == 2, "next Copilot launch");
-        Assert.False(Sent()[1].TryGetProperty("agentScope", out _));
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, Sent()[1].GetProperty("agentScope").GetString());
     }
 
     [Fact]
-    public async Task An_unconfirmed_scoped_launch_clears_the_tick_without_changing_its_saved_payload_or_next_prompt()
+    public async Task An_unconfirmed_unticked_launch_ticks_again_without_changing_its_saved_payload_or_next_prompt()
     {
         options = options with { AgentLaunch = true };
         ui.Post(launch.Opened);
         await Wait.UntilAsync(() => launch.ShowMayStartAgents, "the tick");
         outcome = _ => new LaunchResult(LaunchOutcome.Unconfirmed) { Session = "new-1" };
-        ui.Post(() => { launch.MayStartAgents = true; launch.Prompt = "first"; launch.Launch(); launch.Prompt = "next"; });
+        ui.Post(() => { launch.MayStartAgents = false; launch.Prompt = "first"; launch.Launch(); launch.Prompt = "next"; });
         await Wait.UntilAsync(() => launch.State == "unconfirmed", "unconfirmed");
-        Assert.False(launch.MayStartAgents);
+        Assert.True(launch.MayStartAgents);
         Assert.Equal("next", launch.Prompt);
         var saved = Assert.IsType<LaunchRequest>(main.AllMachines.Single().Deliveries.Get("launch")!.Payload);
-        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, saved.AgentScope);
+        Assert.Null(saved.AgentScope);
         ui.Post(launch.Launch);
         await Wait.UntilAsync(() => Sent().Length == 2, "next launch");
-        Assert.False(Sent()[1].TryGetProperty("agentScope", out _));
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, Sent()[1].GetProperty("agentScope").GetString());
     }
 
     // #4318: the Role box. A coordinator role a person types goes with a NEW session only; blank is not sent.
@@ -192,6 +301,74 @@ public sealed class LaunchTests : IAsyncLifetime
         ui.Post(() => { launch.CoordinatorRole = "  "; launch.Prompt = "again"; launch.Launch(); });
         await Wait.UntilAsync(() => Sent().Count() == 2, "second launch");
         Assert.False(Sent().Last().TryGetProperty("coordinatorRole", out _));
+    }
+
+    // The Fleet name box: a typed name goes with a new session, trimmed, and clears once it started; blank sends nothing; one the host
+    // would refuse is not sent.
+    [Fact]
+    public async Task A_typed_fleet_name_is_sent_with_a_new_session_and_blank_or_invalid_is_not()
+    {
+        ui.Post(() => { launch.FleetName = "SG (bad) name!"; launch.Prompt = "go"; launch.Launch(); });
+        Assert.Contains("fleet name", TestUi.Read(() => launch.Problem));
+        Assert.Empty(Sent());
+        ui.Post(() => { launch.FleetName = " SG Headless 1 "; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.Equal("SG Headless 1", Assert.Single(Sent()).GetProperty("fleetName").GetString());
+        await Wait.UntilAsync(() => launch.FleetName == "", "the name cleared, so a second launch is not refused as a duplicate");
+        ui.Post(() => { launch.Prompt = "again"; launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Count() == 2, "second launch");
+        Assert.False(Sent().Last().TryGetProperty("fleetName", out _));
+        ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
+        Assert.False(TestUi.Read(() => launch.ShowFleetName));
+    }
+
+    // ui.md 6.15 rule 1 (#7719): More options is closed the first time; while closed, what in it differs from the machine's defaults
+    // for the agent is named beside it, and the defaults themselves are not.
+    [Fact]
+    public void More_options_names_what_differs_from_the_defaults_beside_it_while_closed()
+    {
+        Assert.True(launch.ShowMachines); // named with one machine
+        Assert.False(launch.MoreOpen);
+        Assert.Equal("", launch.MoreSummary);
+        var changed = new List<string?>();
+        launch.PropertyChanged += (_, e) => changed.Add(e.PropertyName);
+
+        ui.Post(() =>
+        {
+            launch.Model = Pick(launch.Models, "claude-opus-5.5");
+            launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll);
+            launch.CoordinatorRole = "Quality";
+        });
+        Assert.Contains(nameof(LaunchViewModel.MoreSummary), changed);
+        Assert.Equal("Model claude-opus-5.5 · Allow all · Role Quality", launch.MoreSummary);
+        Assert.True(launch.ShowMoreSummary);
+
+        ui.Post(() => launch.Resume = Pick(launch.Resumes, "old-1"));
+        Assert.Equal("Resume: Fix the flaky test · Model claude-opus-5.5 · Allow all", launch.MoreSummary);
+        ui.Post(() => launch.Model = Pick(launch.Models, "gpt-6.1-sol"));
+        Assert.Equal("Resume: Fix the flaky test · Allow all", launch.MoreSummary);
+
+        ui.Post(launch.ResumeASession);
+        Assert.True(launch.MoreOpen);
+        Assert.False(launch.ShowMoreSummary);
+        Assert.Equal("Resume: Fix the flaky test · Allow all", launch.MoreDescription);
+
+        Assert.Equal("Model A · and 2 more", LaunchViewModel.Shorten(["Model A", "Effort high", "Context long"], 22));
+        Assert.Equal("3 choices differ from the defaults", LaunchViewModel.Shorten(["Resume: a very long title", "Effort high", "Context long"], 10));
+    }
+
+    // Open or closed is the app's, for every machine, kept in its settings.
+    [Fact]
+    public void More_options_open_or_closed_is_remembered_in_the_apps_settings()
+    {
+        var prefs = new AppPreferences();
+        var first = new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p };
+        Assert.False(first.MoreOpen);
+        first.MoreOpen = true;
+        Assert.True(prefs.LaunchMoreOpen);
+        Assert.True(new LaunchViewModel(main, ui) { Prefs = () => prefs, SavePrefs = p => prefs = p }.MoreOpen);
+        first.MoreOpen = false;
+        Assert.False(prefs.LaunchMoreOpen);
     }
 
     [Fact]
@@ -361,9 +538,10 @@ public sealed class LaunchTests : IAsyncLifetime
         await connection.CallAsync(FakeHost.Barrier);
         Assert.Equal(asked, optionsAsked);
 
+        // B2 (#7697): drawn at once from what the machine answered last, then asked once, as this host announces no changes.
         unseen.Opened();
-        await Wait.UntilAsync(() => unseen.ShowForm, "the machine's choices");
-        Assert.Equal(asked + 1, optionsAsked);
+        Assert.True(unseen.ShowForm);
+        await Wait.UntilAsync(() => optionsAsked == asked + 1, "asked once the page opened");
     }
 
     [Fact]
@@ -438,7 +616,7 @@ public sealed class LaunchTests : IAsyncLifetime
         outcome = _ => fail ? throw new InvalidOperationException("the launcher could not be found") : new LaunchResult(LaunchOutcome.Started) { Session = "new-1" };
         ui.Post(launch.Launch);
         await Wait.UntilAsync(() => launch.ShowResend, "the failure");
-        Assert.False(launch.MayStartAgents);
+        Assert.True(launch.MayStartAgents);
         var original = Assert.Single(Sent());
         Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, original.GetProperty("agentScope").GetString());
         ui.Post(() => { launch.Agent = Pick(launch.Agents, "codex"); launch.Prompt = ""; launch.Launch(); });
@@ -454,7 +632,61 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal(original.GetRawText(), Sent()[1].GetRawText());
         ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Prompt = "next"; launch.Launch(); });
         await Wait.UntilAsync(() => Sent().Length == 3, "next launch");
-        Assert.False(Sent()[2].TryGetProperty("agentScope", out _));
+        Assert.Equal(AgentProtocol.ScopeReadReplyLaunch, Sent()[2].GetProperty("agentScope").GetString());
+    }
+
+    // gpt-6.1-sol review: an earlier launch's late outcome does not tick again a box the person unticked for the next launch.
+    [Fact]
+    public async Task A_late_outcome_keeps_an_untick_made_after_its_launch_went()
+    {
+        options = options with { AgentLaunch = true };
+        ui.Post(launch.Opened);
+        await Wait.UntilAsync(() => launch.ShowMayStartAgents, "the tick");
+        ui.Hold();
+        launch.Prompt = "first";
+        launch.Launch();
+        await Wait.UntilAsync(() => Sent().Length == 1, "the first launch");
+        launch.MayStartAgents = false;
+        ui.Release();
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.False(launch.MayStartAgents);
+        ui.Post(() => { launch.Prompt = "next"; launch.Launch(); });
+        await Wait.UntilAsync(() => Sent().Length == 2, "the next launch");
+        Assert.False(Sent()[1].TryGetProperty("agentScope", out _));
+    }
+
+    [Fact]
+    public async Task A_failed_send_keeps_the_persons_untick()
+    {
+        options = options with { AgentLaunch = true };
+        ui.Post(launch.Opened);
+        await Wait.UntilAsync(() => launch.ShowMayStartAgents, "the tick");
+        outcome = _ => throw new InvalidOperationException("the launcher could not be found");
+        ui.Post(() => { launch.MayStartAgents = false; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.ShowResend, "the failure");
+        Assert.False(launch.MayStartAgents);
+        Assert.False(Assert.Single(Sent()).TryGetProperty("agentScope", out _));
+    }
+
+    // #7636 follow-up: a refused ticked launch (a full headless store, before the host's options catch up) leaves Headless unticked, so the
+    // next press is typed; a start ticks it again.
+    [Fact]
+    public async Task A_refused_headless_launch_unticks_headless_so_the_next_press_is_typed()
+    {
+        options = options with { Headless = true, Workspaces = [.. options.Workspaces, new LaunchWorkspace { Label = "plain", Path = @"C:\src\plain" }] };
+        await launch.RefreshAsync();
+        ui.Post(() => { launch.Agent = Pick(launch.Agents, "copilot"); launch.Workspace = Pick(launch.Workspaces, "plain"); launch.Permissions = Pick(launch.PermissionChoices, LaunchProtocol.AllowAll); });
+        Assert.True(launch.ShowHeadless);
+        outcome = _ => new LaunchResult(LaunchOutcome.Refused, "the headless launch store has no room");
+        ui.Post(() => { launch.Prompt = "go"; launch.Launch(); });
+        await Wait.UntilAsync(() => launch.State == "refused", "refused");
+        Assert.False(launch.Headless);
+
+        outcome = _ => new LaunchResult(LaunchOutcome.Started) { Session = "new-1" };
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+        Assert.False(Sent()[^1].TryGetProperty("headless", out _));
+        Assert.True(launch.Headless);
     }
 
     [Fact]
@@ -678,7 +910,7 @@ public sealed class LaunchTests : IAsyncLifetime
         var question = Asking(clock.GetUtcNow());
         outcome = _ => AskingResult(question);
         options = options with { Busy = Waiting, Trust = [question] };
-        ui.Post(() => { launch.Prompt = Long; launch.Launch(); });
+        ui.Post(() => { launch.Prompt = Long; launch.FleetName = "SG Late"; launch.Launch(); });
         await Wait.UntilAsync(() => launch.State == "unconfirmed", "not confirmed");
         ui.Post(launch.Closed);
 
@@ -686,6 +918,7 @@ public sealed class LaunchTests : IAsyncLifetime
 
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("", launch.Prompt);
+        Assert.Equal("", launch.FleetName);
         // A card asked to open before it arrived opens as it arrives: once it is here, it would have.
         await Wait.UntilAsync(() => main.AllCards.Any(c => c.Id == "new-1"), "its card");
         Assert.Empty(opened);
@@ -808,15 +1041,18 @@ public sealed class LaunchTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task A_machine_that_cannot_launch_is_not_offered()
+    public async Task A_machine_that_cannot_launch_stays_named_and_says_why()
     {
         Assert.True(launch.Available);
         host.Capabilities.Remove(LaunchProtocol.Capability);
         await host.StopAsync();
         host.Start();
 
-        await Wait.UntilAsync(() => !launch.Available, "Launch to go");
-        Assert.Empty(launch.Machines);
+        await Wait.UntilAsync(() => launch.Machines is [{ Why: "Can't take launches" }], "the reason");
+        // Launch stays reachable to say why (#7942).
+        Assert.True(launch.Available);
+        Assert.True(launch.ShowMachines);
+        Assert.False(launch.CanLaunch);
     }
 }
 
@@ -876,7 +1112,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     public async Task Another_machine_offers_its_own_choices_and_a_launch_there_goes_to_its_host_only()
     {
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         Assert.Equal(["Test PC (this machine)", "Build server"], launch.Machines.Select(m => m.Label));
         Assert.Equal("here", launch.Workspace!.Value);
 
@@ -888,6 +1124,27 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.State == "started", "started");
         Assert.Equal("there", Assert.Single(remoteHost.Sent(LaunchProtocol.Launch)).GetProperty("workspace").GetString());
         Assert.Empty(localHost.Sent(LaunchProtocol.Launch));
+    }
+
+    [Fact]
+    public async Task The_machines_are_this_one_first_then_those_that_can_launch_then_the_rest_by_name_each_saying_why()
+    {
+        var launch = LaunchPage.Open(main, ui);
+        link.Set(FleetState.Connected, ("remote-id", "Build server"), ("able-id", "able"));
+        ui.Post(() => main.SetOffline([new("zeta-id", "Zeta", "host", Make.T0.AddHours(-3)), new("alpha-id", "alpha box", "host", Make.T0.AddMinutes(-5))],
+            (_, _) => Task.FromResult<string?>(null), clock));
+
+        await Wait.UntilAsync(() => launch.Machines.Count == 5 && launch.Machines.Count(m => m.Why is null) == 2, "every machine");
+        Assert.Equal(["Test PC (this machine)", "Build server", "able", "alpha box", "Zeta"], launch.Machines.Select(m => m.Label));
+        Assert.Equal([null, null, "Connecting", $"Offline · last seen {Words.Ago(Make.T0.AddMinutes(-5), Make.T0)}", $"Offline · last seen {Words.Ago(Make.T0.AddHours(-3), Make.T0)}"],
+            launch.Machines.Select(m => m.Why));
+
+        // Listed is not choosable: picking one that cannot launch changes nothing.
+        var picked = new TaskCompletionSource();
+        ui.Post(() => { launch.SelectedMachine = launch.Machines[2]; launch.SelectedMachine = launch.Machines[4]; picked.SetResult(); });
+        await picked.Task.WaitAsync(FakeHost.Patience);
+        Assert.Equal(Machine.LocalKey, launch.SelectedMachine?.Value);
+        Assert.True(launch.ShowForm);
     }
 
     [Fact]
@@ -903,7 +1160,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
             return new LaunchOptions { Defaults = new() { Permissions = LaunchProtocol.Ask } };
         });
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         Assert.True(launch.ShowResumeIncomplete);
 
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
@@ -924,7 +1181,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         var opened = new List<string>();
         main.OpenRequested += c => opened.Add(c.Id);
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         ui.Post(() => { launch.Prompt = "Go."; launch.Launch(); });
@@ -946,7 +1203,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     {
         remoteHost.On(LaunchProtocol.Launch, _ => throw new InvalidOperationException("the launcher could not be found"));
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         // Its notices wait in the queue: the failure is in before the page hears of it.
@@ -969,13 +1226,15 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     public async Task A_machine_that_drops_out_for_a_moment_comes_back_with_what_was_picked_on_it()
     {
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         ui.Post(() => { launch.Workspace = launch.Workspaces.Single(w => w.Value == "there-2"); launch.Permissions = launch.PermissionChoices.Single(c => c.Value == LaunchProtocol.AllowAll); });
 
         link.Set(FleetState.Connected);
-        await Wait.UntilAsync(() => launch.Machines.Count == 1, "the machine to leave");
+        await Wait.UntilAsync(() => launch.Machines[1].Why?.StartsWith("Offline · last seen") == true, "the machine to leave");
+        // Still listed and still picked, with its reason: nothing can be sent to it (ui.md 6.15 rule 2).
+        Assert.Equal(("remote-id", false), (launch.SelectedMachine!.Value, launch.CanLaunch));
         link.Set(FleetState.Connected, ("remote-id", "Build server"));
 
         await Wait.UntilAsync(() => launch.SelectedMachine?.Value == "remote-id" && launch.ShowForm, "the machine to come back");
@@ -993,7 +1252,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
             Defaults = new LaunchDefaults { Agent = "claude", Workspace = "there", Permissions = LaunchProtocol.Ask },
         });
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         ui.Post(() => launch.Workspace = launch.Workspaces.Single(w => w.Value == "there-2"));
@@ -1003,7 +1262,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         fail = false;
 
         link.Set(FleetState.Connected);
-        await Wait.UntilAsync(() => launch.Machines.Count == 1, "the machine to leave");
+        await Wait.UntilAsync(() => launch.Machines[1].Why?.StartsWith("Offline · last seen") == true, "the machine to leave");
         link.Set(FleetState.Connected, ("remote-id", "Build server"));
 
         await Wait.UntilAsync(() => launch.SelectedMachine?.Value == "remote-id" && launch.ShowForm, "the machine to come back");
@@ -1026,7 +1285,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
             Launched = new LaunchedWith { Agent = "claude", Permissions = LaunchProtocol.Ask, Workspace = "there-2", Transfer = new LaunchedTransfer { From = LaptopId, Session = Brought, Bytes = 4096 } },
         });
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the other machine's session offered");
 
@@ -1096,7 +1355,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     {
         link.Sources.Add(Laptop());
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
         ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')));
@@ -1125,7 +1384,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         link.Sources.Add(Laptop());
         remoteHost.On(LaunchProtocol.Launch, _ => new LaunchResult(LaunchOutcome.Failed) { Reason = "the agent did not start" });
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
         ui.Post(() => { launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')); launch.Launch(); });
@@ -1164,7 +1423,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     {
         link.Sources.Add(Laptop());
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
         // Quotes count twice once sent: within the prompt limit, 100 bytes short of the request's
@@ -1222,7 +1481,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     {
         link.Sources.Add(Laptop());
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
         ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')));
@@ -1243,7 +1502,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     {
         link.Sources.Add(Laptop());
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value.StartsWith('@')), "the other machine's session offered");
         ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value.StartsWith('@')));
@@ -1269,7 +1528,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
     public async Task Discovery_asks_again_when_this_machines_host_comes_online_as_a_source_for_another()
     {
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         await Task.Delay(300);
@@ -1307,12 +1566,39 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.DoesNotContain(launch.Resumes, r => r.Value.StartsWith('@'));
     }
     [Fact]
+    public async Task A_picked_machine_still_on_the_offline_roster_stays_picked_after_its_connection_is_let_go()
+    {
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => { launch.SelectedMachine = launch.Machines[1]; launch.Prompt = "for the build server"; });
+        await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
+
+        link.Known = [new AgentBridge.Transport.KnownMachine("remote-id", "Build server", "host", Make.T0)];
+        link.Set(FleetState.Connected);
+        clock.Advance(Fleet.OfflineKeep);
+        await Wait.UntilAsync(() => main.MachineOf("remote-id") is null, "its connection let go");
+
+        Assert.Equal(("remote-id", true, false), TestUi.Read(() => (launch.SelectedMachine?.Value, launch.SelectedMachine?.Disabled, launch.CanLaunch)));
+        Assert.Equal("for the build server", launch.Prompt);
+        ui.Post(launch.Launch);
+        await Task.Delay(200);
+        Assert.Empty(localHost.Sent(LaunchProtocol.Launch));
+
+        link.Known = [];
+        link.Set(FleetState.Connected, ("remote-id", "Build server"));
+        await Wait.UntilAsync(() => launch.SelectedMachine?.Value == "remote-id" && launch.CanLaunch && launch.Workspace?.Value == "there", "the same machine back");
+        ui.Post(launch.Launch);
+        await Wait.UntilAsync(() => remoteHost.Sent(LaunchProtocol.Launch).Count == 1, "the launch to go to it");
+        Assert.Empty(localHost.Sent(LaunchProtocol.Launch));
+    }
+
+    [Fact]
     public async Task A_machine_that_leaves_with_a_launch_on_its_way_says_the_launch_is_not_confirmed()
     {
         var gate = new TaskCompletionSource();
         remoteHost.OnAsync(LaunchProtocol.Launch, async _ => { await FakeHost.Until(gate.Task); return new LaunchResult(LaunchOutcome.Started) { Session = "there-new" }; });
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Workspace?.Value == "there", "the other machine's choices");
         ui.Post(launch.Launch);

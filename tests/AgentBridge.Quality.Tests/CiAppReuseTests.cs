@@ -15,7 +15,7 @@ public sealed class CiAppReuseTests
         var stream = new YamlStream();
         stream.Load(new StringReader(Ci));
         var jobs = (YamlMappingNode)((YamlMappingNode)stream.Documents[0].RootNode)["jobs"];
-        return ((YamlSequenceNode)((YamlMappingNode)jobs["app"])["steps"]).Children.Cast<YamlMappingNode>().ToList();
+        return ((YamlSequenceNode)((YamlMappingNode)jobs["app-pack"])["steps"]).Children.Cast<YamlMappingNode>().ToList();
     }
 
     static string? Field(YamlMappingNode step, string key) => step.Children.TryGetValue(new YamlScalarNode(key), out var value) ? value.ToString() : null;
@@ -30,13 +30,15 @@ public sealed class CiAppReuseTests
         Assert.Contains("$tools | Add-Content $env:GITHUB_PATH", run, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void The_app_job_would_meet_the_reused_machine_rules_and_the_routing_guard_if_its_runner_took_the_pool()
+    [Theory]
+    [InlineData("app")]
+    [InlineData("app-pack")]
+    public void The_app_job_would_meet_the_reused_machine_rules_and_the_routing_guard_if_its_runner_took_the_pool(string job)
     {
         // The change that is still to come, made on a copy: app's runs-on takes the pool behind the guard, for the x64 leg only.
         var ci = Ci;
         const string Hosted = "    runs-on: ${{ matrix.runner }}\n";
-        var at = ci.IndexOf(Hosted, ci.IndexOf("\n  app:\n", StringComparison.Ordinal), StringComparison.Ordinal);
+        var at = ci.IndexOf(Hosted, ci.IndexOf($"\n  {job}:\n", StringComparison.Ordinal), StringComparison.Ordinal);
         var routed = ci[..at]
             + $"    runs-on: ${{{{ (matrix.runner == 'windows-latest' && {RunnerRouting.Guard}) && fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]') || matrix.runner }}}}\n"
             + ci[(at + Hosted.Length)..];

@@ -38,10 +38,15 @@ public sealed class HostSupervisor
     // Before each start of the host, ahead of the look for a stop: the launcher makes itself
     // findable by the app (its record, #420).
     public Action BeforeStart { get; init; } = () => { };
+    // Started by the stable root launcher (HostLauncherContract.StableEntryVariable): host.restart
+    // is passed up as HostLauncherContract.Switch rather than started again from this folder; and,
+    // for the launcher started after a switch, a stop marker is left standing.
+    public bool PassesUpRestart { get; init; }
+    public bool ResumesSwitch { get; init; }
 
     public async Task<int> RunAsync(CancellationToken ct = default)
     {
-        ClearStopped();
+        if (!ResumesSwitch) { ClearStopped(); }
         var crashes = 0;
         while (true)
         {
@@ -60,6 +65,11 @@ public sealed class HostSupervisor
             // host.restart, the host fully stopped: its replacement, at once and still watched.
             if (code == AgentBridge.Local.HostLauncherContract.Restart)
             {
+                if (PassesUpRestart)
+                {
+                    Log("the host restarted; handing its replacement to the stable launcher, which starts the active slot's");
+                    return AgentBridge.Local.HostLauncherContract.Switch;
+                }
                 crashes = 0;
                 continue;
             }

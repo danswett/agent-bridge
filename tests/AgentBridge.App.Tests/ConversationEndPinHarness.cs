@@ -49,8 +49,17 @@ namespace Microsoft.UI.Xaml
         public string Text { get; set; } = "";
         public object? Content { get; set; }
         public Visibility Visibility { get; set; }
-        public Action? Layout { get; init; }
+        public Action? Layout { get; set; }
         public void UpdateLayout() => Layout?.Invoke();
+    }
+}
+
+namespace AgentBridge.App
+{
+    // The app's guard for timer ticks (UiCallbacks.Ticks): in the harness, the tick itself.
+    static class UiCallbacks
+    {
+        public static EventHandler<object> Ticks(EventHandler<object> tick) => tick;
     }
 }
 
@@ -63,6 +72,9 @@ namespace Microsoft.UI.Dispatching
         readonly Queue<Action> pending = [];
         public bool TryEnqueue(Action action) { pending.Enqueue(action); return true; }
         public bool TryEnqueue(DispatcherQueuePriority priority, Action action) => TryEnqueue(action);
+        // The app's guarded posts (UiCallbacks): the harness runs them as posted.
+        public bool TryEnqueueGuarded(Action action) => TryEnqueue(action);
+        public bool TryEnqueueGuarded(DispatcherQueuePriority priority, Action action) => TryEnqueue(action);
         public List<DispatcherQueueTimer> Timers { get; } = [];
         public DispatcherQueueTimer CreateTimer() { var timer = new DispatcherQueueTimer(); Timers.Add(timer); return timer; }
         public void Drain() { while (pending.TryDequeue(out var action)) { action(); } }
@@ -109,6 +121,7 @@ namespace Microsoft.UI.Xaml.Input
 namespace Microsoft.UI.Xaml.Controls
 {
     public enum ItemsUpdatingScrollMode { KeepItemsInView, KeepLastItemInView }
+    public enum ScrollIntoViewAlignment { Default, Leading }
     public sealed class ItemsStackPanel
     {
         public ItemsUpdatingScrollMode ItemsUpdatingScrollMode { get; set; }
@@ -197,6 +210,7 @@ namespace AgentBridge.App
         public SessionView()
         {
             pinEnd = true;
+            pinLog = PinLines.Add;
             HistoryColumn = new() { Layout = () =>
             {
                 Scroller.ScrollableHeight = MeasuredExtent ?? 100 + historyShown.Count * 100;
@@ -205,6 +219,7 @@ namespace AgentBridge.App
             HookConversationInput(Scroller);
         }
         public Microsoft.UI.Xaml.Controls.ScrollViewer Scroller => ConversationScroll!;
+        public List<string> PinLines { get; } = [];
         public double? MeasuredExtent { get; set; }
         public Action? LayoutDuringMeasure { get; set; }
         public bool Pinned => pinEnd;
@@ -233,12 +248,23 @@ namespace AgentBridge.App
         public void TakeAnchorForProbe(double top) { anchor = new(0, top); anchorAt = Scroller.VerticalOffset; anchorHeld = false; }
         public void LaidOutForProbe(bool widthChanged = false) => KeepAnchoredBlock(widthChanged);
         public bool TryWidthAnchorForProbe() => KeepAnchoredBlock(widthChanged: true);
+        // What the app runs a turn after every layout: the end if it is followed, else the block at the top edge.
+        public void AfterLayoutForProbe() => CorrectAfterLayout();
         public double BlockTopForProbe { set => ConversationList.BlockTop = value; }
         public void DrainForProbe() => DispatcherQueue.Drain();
         public Microsoft.UI.Dispatching.DispatcherQueueTimer DispatcherTimersForProbe => DispatcherQueue.Timers[^1];
         public void LapseWheelForProbe() { foreach (var timer in DispatcherQueue.Timers.Where(t => t.Interval == WheelStart).ToList()) { timer.Elapse(); } }
         public void KeepPlaceForProbe() => KeepPlace(false, Scroller.VerticalOffset);
         public void ReplyForProbe() => KeepPlace(HistoryAtEnd(), Scroller.VerticalOffset);
+        // A new reply arrived whole: its first block drawn at `top` in the viewport, or not laid out at all (null).
+        public void ArrivalForProbe(double? top)
+        {
+            if (blocks.Count == 0) { blocks.Add(new object()); }
+            (ConversationList.Available, ConversationList.BlockTop) = (top is not null, top ?? 0);
+            KeepPlace(HistoryAtEnd(), Scroller.VerticalOffset, arrived: true);
+            DrainForProbe();
+        }
+        public int LedToStartForProbe => ConversationList.Led.Count;
         public void GestureForProbe(string gesture)
         {
             panning = gesture == "pan";
@@ -277,6 +303,8 @@ namespace AgentBridge.App
             public Protocol.Session Session { get; set; } = Make.Session(Id);
             public string? LiveTurn => Session.Activity.Turn;
             public bool ResponseTruncated => Session.Activity.ResponseTruncated == true;
+            public string? MachineNameOf(string id) => null;
+            public int MachineNames => 0;
         }
         sealed record ProbeRow(string Key);
         sealed class ProbeList : Microsoft.UI.Xaml.FrameworkElement
@@ -286,6 +314,8 @@ namespace AgentBridge.App
             public double BlockTop { get; set; } = 40;
             public object? ContainerFromIndex(int index) => Available ? new Microsoft.UI.Xaml.FrameworkElement { Top = BlockTop } : null;
             public void ScrollIntoView(object item) => Scrolled?.Invoke();
+            public List<object> Led { get; } = [];
+            public void ScrollIntoView(object item, Microsoft.UI.Xaml.Controls.ScrollIntoViewAlignment alignment) { Led.Add(item); Scrolled?.Invoke(); }
             public Action? Scrolled { get; set; }
         }
         sealed class ProbeRows

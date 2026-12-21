@@ -185,6 +185,7 @@ public static class ProtocolVectors
             .Valid("partial", session with { State = SessionLoadState.Partial, CpuPercent = null })
             .Valid("no-figure", new SessionLoad { Session = SessionId })
             .Valid("descriptors", session with { Agent = LoadAgentKind.Direct, HandleKind = LoadHandleKind.Fds })
+            .Valid("pausable", session with { Pausable = true })
             .Reads("unknown-enums", """{"session":"s-1","agent":"future","state":"future","handleKind":"future"}""");
         // The local pipe's reply (#2982): only the four figures launch admission reads, never a session list or machine totals.
         f.Record<MachineLoadFigures>(Host)
@@ -355,6 +356,11 @@ public static class ProtocolVectors
             .Valid("idle-ready", new(true, true, T0))
             .Valid("busy-unknown-composer", new(false, null, T0))
             .Valid("unknown-idle-draft", new(null, false, T0));
+        f.Record<RosterSessionHealth>(HostToHost)
+            .Valid("unknown", new(null, null, null, null, null))
+            .Valid("zero", new(0, 0, null, "medium", "long"))
+            .Valid("maximum-counters", new(int.MaxValue, long.MaxValue, null, null, null))
+            .Valid("unavailable", new(1, null, "not-found", null, null));
         f.Record<PendingMessage>(Host)
             .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
         f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);
@@ -366,14 +372,24 @@ public static class ProtocolVectors
         f.Record<MachineInfo>(Host)
             .Valid("full", Machine)
             .Valid("role", Machine with { Role = "builder" })
-            .Valid("minimal", new MachineInfo(MachineId, "DEV-MAC", "macos", "0.1.200"));
+            .Valid("minimal", new MachineInfo(MachineId, "DEV-MAC", "macos", "0.1.200"))
+            .Valid("fleet-flags", Machine with { FleetFlags = new("set", 3, "off", "on", MachineId) });
+        f.Record<FleetFlagsRead>(Host)
+            .Valid("set", new("set", 3, "off", "on", MachineId))
+            .Valid("unreadable", new("unreadable", 0, "off", "off"));
         f.Record<HealthObservation>(HostToHost)
             .Valid("host-version", new("0.1.200", T0));
         f.Record<LaneDeliveryStop>(HostToHost)
             .Valid("journal", new("journal", T0.AddMinutes(-5), T0));
+        f.Record<HeldSince>(HostToHost)
+            .Valid("held", new("held", T0.AddMinutes(-5), T0));
+        f.Record<HealthBand>(HostToHost)
+            .Valid("tight", new(HealthBand.Tight, "fresh", T0.AddSeconds(-2), T0))
+            .Valid("unavailable", new(HealthBand.NotMeasured, "unavailable", null, T0));
         f.Record<MachineHealth>(HostToHost)
             .Valid("full", new(new("0.1.200", T0), new("pending", T0)))
-            .Valid("lane-delivery-stopped", new(new("0.1.200", T0), null, new("pump-exception", T0.AddMinutes(-5), T0)));
+            .Valid("lane-delivery-stopped", new(new("0.1.200", T0), null, new("pump-exception", T0.AddMinutes(-5), T0)))
+            .Valid("roster-stats", new(new("0.1.200", T0), null, RosterStats: new("degraded", T0)));
         f.Record<HelloResult>(Host)
             .Valid("full", new HelloResult(1, Machine, [Capabilities.SessionsRead, Capabilities.SessionsAnswer, Capabilities.SessionsReply, Capabilities.SessionsStop, Capabilities.Push, Capabilities.SessionsAttach, Capabilities.SessionsAttachBlob, Capabilities.SessionsApprove, LaunchProtocol.Capability, UsageProtocol.Capability, UpdateProtocol.Capability]))
             .Valid("read-only", new HelloResult(1, new MachineInfo(MachineId, "DEV-LINUX", "linux", "0.1.200"), [Capabilities.SessionsRead]))
@@ -656,7 +672,7 @@ public static class ProtocolVectors
             .Valid("stale-after-the-host-reset-a-part-answered-form", new AnswerResult(AnswerOutcome.Stale, "this question is out of date: the answer was left part answered at the machine, so the host cancelled the form there, and the session did not ask it again") { Code = AnswerReasons.FormReset })
             .Valid("typed-but-not-recorded", new AnswerResult(AnswerOutcome.Unconfirmed, "the answer was typed into the prompt, but the session did not record an answer within 15 seconds, so it may not have been submitted; check at the machine", AnswerStage.Typed))
             .Valid("recorded-differently", new AnswerResult(AnswerOutcome.Unconfirmed, "the session recorded a different answer for \"spike\"; check at the machine", AnswerStage.Recorded))
-            .Reads("an-unknown-outcome-reads-as-unconfirmed", """{"outcome":"queued","reason":"later"}""")
+            .Reads("an-unknown-outcome-reads-as-unconfirmed", """{"outcome":"future","reason":"later"}""")
             .Reads("an-unknown-stage-reads-as-typed", """{"outcome":"unconfirmed","reason":"later","stage":"acknowledged"}""");
 
         ReplyRequest Reply(string? text, params string[] attachments) => new()
@@ -711,6 +727,7 @@ public static class ProtocolVectors
             .Valid("an-escaped-box", shownBox);
         f.Record<ReplyResult>(Host)
             .Valid("delivered", new ReplyResult(AnswerOutcome.Delivered))
+            .Valid("queued-without-claiming-delivery", new ReplyResult(AnswerOutcome.Queued))
             .Valid("delivered-with-bindings", new ReplyResult(AnswerOutcome.Delivered) { Attachments = [binding] })
             .Valid("refused-without-bindings", new ReplyResult(AnswerOutcome.Refused, "the session is asking a question"))
             .Valid("refused-with-the-box", new ReplyResult(AnswerOutcome.Refused, "something is already typed") { Input = shownBox })
@@ -741,6 +758,11 @@ public static class ProtocolVectors
             .Valid("confirm", new StopResult(StopOutcome.Confirm, "this session is still working; the confirmation lapses in 10 s") { Confirm = "q2vU3dJ7n0x-AbC_9zYw1A", ConfirmSeconds = 10 })
             .Valid("refused", new StopResult(StopOutcome.Refused, "the session is elevated"))
             .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"paused","reason":"later"}""");
+        f.Record<PausedList>(Host)
+            .Valid("one", new PausedList([new PausedSession { Id = SessionId, Agent = AgentKind.Copilot, Title = "Fix the build", Cwd = "C:\\src\\app", PausedAt = T0 }]))
+            .Valid("none", new PausedList([]));
+        f.Record<PausedSession>(Host)
+            .Valid("minimal", new PausedSession { Id = SessionId, Agent = AgentKind.Claude, PausedAt = T0 });
         f.Record<ShowWindowRequest>(Client)
             .Valid("a-session", new ShowWindowRequest(SessionId))
             .Refused("not-an-object", "[]");
@@ -749,6 +771,26 @@ public static class ProtocolVectors
             .Valid("refused", new ShowWindowResult(ShowWindowOutcome.Refused, "the session has no current console process"))
             .Valid("failed", new ShowWindowResult(ShowWindowOutcome.Failed, "the console window helper failed or stopped responding"))
             .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"future","reason":"later"}""")
+            .Refused("not-an-object", "[]");
+        f.Record<ClearInputRequest>(Client)
+            .Valid("a-session", new ClearInputRequest(SessionId))
+            .Valid("confirmed", new ClearInputRequest(SessionId, "3f2a9c41d07b5e18"))
+            .Refused("not-an-object", "[]");
+        f.Record<ClearInputResult>(Host)
+            .Valid("cleared", new ClearInputResult(ClearInputOutcome.Cleared, Chars: 94))
+            .Valid("empty", new ClearInputResult(ClearInputOutcome.Empty))
+            .Valid("confirm", new ClearInputResult(ClearInputOutcome.Confirm, Confirm: "3f2a9c41d07b5e18", Chars: 27))
+            .Valid("refused", new ClearInputResult(ClearInputOutcome.Refused, "the session is busy or asking; nothing was typed"))
+            .Valid("failed", new ClearInputResult(ClearInputOutcome.Failed, "the input box did not read empty afterward"))
+            .Reads("an-unknown-outcome-reads-as-failed", """{"outcome":"future","reason":"later"}""")
+            .Refused("not-an-object", "[]");
+        f.Record<ToHeadlessRequest>(Client)
+            .Valid("a-session", new ToHeadlessRequest(SessionId))
+            .Refused("not-an-object", "[]");
+        f.Record<ToHeadlessResult>(Host)
+            .Valid("converted", new ToHeadlessResult(ToHeadlessOutcome.Converted))
+            .Valid("refused", new ToHeadlessResult(ToHeadlessOutcome.Refused, "in-turn"))
+            .Reads("an-unknown-outcome-reads-as-refused", """{"outcome":"future","reason":"later"}""")
             .Refused("not-an-object", "[]");
     }
 
@@ -972,7 +1014,10 @@ public static class ProtocolVectors
             .Valid("full", new LaunchOptions { Agents = [copilot, codex], Workspaces = [workspace], Resumable = [resumable], Defaults = defaults, Busy = "a launch is starting", Trust = [Trust] })
             .Valid("nothing-offered", new LaunchOptions { Defaults = new LaunchDefaults { Permissions = LaunchProtocol.Ask } })
             .Valid("some-resumable-sessions-left-out", new LaunchOptions { Agents = [copilot], Workspaces = [workspace], Resumable = [resumable], Defaults = defaults, ResumableIncomplete = new ResumableIncomplete(2, "deadline") })
+            .Valid("versioned", new LaunchOptions { Agents = [copilot], Workspaces = [workspace], Defaults = defaults, Version = 7 })
             .Reads("a-count-left-out-of-zero-reads-as-absent", """{"defaults":{"permissions":"ask"},"resumableIncomplete":{"omitted":0,"reason":"deadline"}}""");
+        // B2/B3 (#7697, #7698): what launch.options answers changed, with its version now.
+        f.Record<LaunchOptionsChanged>(Host).Valid("changed", new LaunchOptionsChanged { Version = 7 });
         f.Record<ResumableIncomplete>(Host)
             .Valid("deadline", new ResumableIncomplete(2, "deadline"))
             .Refused("none-left-out", """{"omitted":0,"reason":"deadline"}""")
@@ -1245,6 +1290,14 @@ public static class ProtocolVectors
             // Read as absent, a page with more before it would read as the start of history.
             .Refused("a-cursor-that-is-not-text", Broken(new HistoryResult { Turns = [Whole], Before = Cursor }, j => j["before"] = 7))
             .Refused("a-start-that-is-not-a-record", Broken(new HistoryResult { Turns = [Whole], Start = new HistoryStart { At = T0 } }, j => j["start"] = "session"));
+        const string Staged = "@C:\\Users\\a\\AppData\\Local\\AgentBridge\\attachments\\0123456789abcdef0123456789abcdef-shot.png";
+        f.Record<ThumbnailRequest>(Client, VectorChecks.Thumbnail)
+            .Valid("a-sent-image", new ThumbnailRequest { Session = SessionId, Ref = Staged })
+            .Refused("a-ref-without-at", new ThumbnailRequest { Session = SessionId, Ref = Staged[1..] })
+            .Refused("a-ref-over-1024-bytes", new ThumbnailRequest { Session = SessionId, Ref = "@" + Repeat('a', ThumbnailProtocol.MaxRefBytes) });
+        f.Record<ThumbnailResult>(Host)
+            .Valid("a-picture", new ThumbnailResult { Width = 1920, Height = 1080, Type = "image/png", Data = "iVBORw0KGgo=" })
+            .Valid("an-outcome", new ThumbnailResult { Outcome = ThumbnailProtocol.NotFound });
     }
 
     // ---- usage ----
@@ -1274,7 +1327,10 @@ public static class ProtocolVectors
     static void AgentPrincipals(VectorFileBuilder f)
     {
         f.Record<AgentHelloRequest>(Client)
-            .Valid("a-token", new AgentHelloRequest { Token = AgentProtocol.TokenPrefix + Repeat('A', 43) });
+            .Valid("a-token", new AgentHelloRequest { Token = AgentProtocol.TokenPrefix + Repeat('A', 43) })
+            .Valid("by-ancestry", new AgentHelloRequest());
+        f.Record<AgentHelloPending>(Host)
+            .Valid("not-discovered-yet", new AgentHelloPending(500));
         f.Record<AgentHelloResult>(Host)
             .Valid("a-reader", new AgentHelloResult("agent:machine1/session-1", AgentProtocol.ScopeRead))
             .Valid("with-expiry", new AgentHelloResult("agent:machine1/session-1", AgentProtocol.ScopeRead, T0));
@@ -1369,6 +1425,12 @@ public static class ProtocolVectors
             .Valid("two-entries", journal)
             .Valid("not-configured", new DiagnosticsJournalPart([], 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, DiagnosticsMissing.NotConfigured))
             .Valid("its-file-unreadable-at-start", new DiagnosticsJournalPart([], 0, 0, 0, 0, 0, 0, 0, 0, 2, true, 0));
+        var roster = new DiagnosticsRoster(T0.AddHours(-2), Reads: 240, ReadMisses: 3, ReadP95Ms: 180, ListCalls: 41, ListFailed: 1, ListSlow: 2, ListP95Ms: 950,
+            FindCalls: 6, FindP95Ms: 410, Refused: 1, Published: 12, PublishP95Ms: 2600, Machines: 4, Online: 3, StaleMaxS: 75);
+        f.Record<DiagnosticsRoster>(Host)
+            .Valid("figures", roster)
+            .Valid("nothing-measured-or-published", new DiagnosticsRoster(T0, 0, 0, null, 0, 0, 0, null, 0, null, 0, 0, null, null, null, null))
+            .Refused("a-figure-left-out", j => j.Remove("readP95Ms"));
         var snapshot = new DiagnosticsSnapshot(DiagnosticsProtocol.Schema, T0, host, restart, relay, holds, readiness, journal);
         f.Record<DiagnosticsSnapshot>(Host)
             .Valid("a-machine", snapshot)
@@ -1380,6 +1442,7 @@ public static class ProtocolVectors
                 Readiness = new DiagnosticsReadiness(null, [], 0, DiagnosticsMissing.NotStarted),
                 Journal = new DiagnosticsJournalPart([], 0, 0, 0, 0, 0, 0, 0, 0, 0, false, 0, DiagnosticsMissing.NotConfigured),
             })
+            .Valid("with-roster-figures", snapshot with { Roster = roster })
             .Refused("a-section-left-out", j => j.Remove("holds"));
     }
 }

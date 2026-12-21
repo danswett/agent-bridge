@@ -37,7 +37,10 @@ internal sealed class FleetSessionIndex
     public static FleetSessionIndex? Prepared(ImmutableList<FleetSession> sessions) =>
         cache.TryGetValue(sessions, out var index) ? index : null;
 
-    public IEnumerable<string> LiveIds => rows.Keys.Where(id => Find(id).Any());
+    string[]? live;
+
+    // Rows are immutable once indexed, so live ids are computed once per index.
+    public IReadOnlyList<string> LiveIds => live ??= rows.Keys.Where(id => Find(id).Any()).ToArray();
 
     public IEnumerable<FleetSession> Find(string id)
     {

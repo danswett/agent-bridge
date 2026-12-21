@@ -47,7 +47,7 @@ public sealed partial class LaunchView : UserControl
     void OnCardChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
         if (e.PropertyName != nameof(TrustCard.StatusText) || sender is not TrustCard { ShowStatus: true } card) { return; }
-        DispatcherQueue.TryEnqueue(() =>
+        DispatcherQueue.TryEnqueueGuarded(() =>
         {
             if (TrustList.ContainerFromItem(card) is DependencyObject container && Find(container, "TrustStatus") is { } line) { Announce(line); }
         });
@@ -65,7 +65,7 @@ public sealed partial class LaunchView : UserControl
     }
 
     void Announce(FrameworkElement line) =>
-        DispatcherQueue.TryEnqueue(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(line)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
+        DispatcherQueue.TryEnqueueGuarded(() => Microsoft.UI.Xaml.Automation.Peers.FrameworkElementAutomationPeer.CreatePeerForElement(line)?.RaiseAutomationEvent(Microsoft.UI.Xaml.Automation.Peers.AutomationEvents.LiveRegionChanged));
 
     public static Brush ProblemBrush() => Ui.ToneBrush(Tone.Bad);
     public static Brush NoteBrush(bool warns) => warns ? Ui.Brush("AbNeedsText") : Ui.Brush("AbText2");
@@ -102,6 +102,16 @@ public sealed partial class LaunchView : UserControl
     void OnResend(object sender, RoutedEventArgs e) => viewModel?.Resend();
     void OnOpen(object sender, RoutedEventArgs e) => viewModel?.OpenSession();
     void OnReload(object sender, RoutedEventArgs e) => _ = viewModel?.RefreshAsync();
+    // After the disclosure has opened and drawn its controls: Resume can take focus only once it is shown.
+    void OnResumeLink(object sender, RoutedEventArgs e)
+    {
+        viewModel?.ResumeASession();
+        DispatcherQueue.TryEnqueueGuarded(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            ResumeBox.Focus(FocusState.Keyboard);
+            ResumeBox.StartBringIntoView();
+        });
+    }
 
     static TrustCard? CardOf(object sender) => (sender as FrameworkElement)?.DataContext as TrustCard;
     void OnTrust(object sender, RoutedEventArgs e) => CardOf(sender)?.Trust();

@@ -94,6 +94,14 @@ public sealed class MachineDiagnosisTests : IAsyncLifetime
             """.Trim());
     }
     [Fact]
+    public void A_PATH_health_code_is_named_in_the_diagnosis_without_accepting_free_text()
+    {
+        var snapshot = MachineDiagnosisViewModel.Read(JsonDocument.Parse(Served()).RootElement)!;
+        var withPath = snapshot with { Host = snapshot.Host with { PathState = DiagnosticsPathState.Overflow } };
+        Assert.Contains("PATH overflow", MachineDiagnosisViewModel.Format(withPath, "Test"));
+    }
+
+    [Fact]
     public async Task A_host_that_does_not_offer_diagnostics_is_never_asked_and_says_so()
     {
         var diagnosis = await ConnectedAsync(offers: false);
@@ -272,6 +280,20 @@ public sealed class MachineDiagnosisTests : IAsyncLifetime
 
         Assert.Contains(", cause device\n", MachineDiagnosisViewModel.Format(snapshot with { LastRestart = new DiagnosticsRestart(at, null, DiagnosticsRestartCause.Device) }, "Laptop"));
         Assert.Contains(", cause unavailable (notRecorded)\n", MachineDiagnosisViewModel.Format(snapshot, "Laptop"));
+    }
+
+    // The same line as the PWA's (diagnostics.test.mjs), read strictly from the wire, and none from an older host.
+    [Fact]
+    public void Roster_figures_are_one_line_of_counts_as_the_PWA_shows_them_and_absent_from_an_older_host()
+    {
+        var at = new DateTimeOffset(2026, 11, 3, 10, 30, 0, TimeSpan.Zero);
+        var snapshot = Snapshot(at, new DiagnosticsReadiness(null, [], 0, DiagnosticsMissing.NotStarted));
+        Assert.DoesNotContain("roster:", MachineDiagnosisViewModel.Format(snapshot, "Laptop"));
+        var roster = new DiagnosticsRoster(at, 240, 3, 180, 41, 1, 2, null, 6, 410, 1, 12, 2600, null, null, null);
+        var wire = JsonSerializer.SerializeToElement(snapshot with { Roster = roster }, ProtocolJson.Options);
+        var text = MachineDiagnosisViewModel.Format(Assert.IsType<DiagnosticsSnapshot>(MachineDiagnosisViewModel.Read(wire)), "Laptop");
+        Assert.Contains("\nroster: since 2026-11-03 02:30:00 PST; reads 240 (3 missed, p95 180ms); fleet.list 41 (1 failed, 2 slow, p95 -); fleet.find 6 (p95 410ms); "
+            + "refused 1; published 12 (p95 2600ms); machines - (- online); stale max -\n", text);
     }
 
     static DiagnosticsSnapshot Snapshot(DateTimeOffset started, DiagnosticsReadiness readiness) => new(DiagnosticsProtocol.Schema, started.AddSeconds(5),

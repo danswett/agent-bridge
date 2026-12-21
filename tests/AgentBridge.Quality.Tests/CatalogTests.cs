@@ -64,7 +64,7 @@ public class CatalogTests
     [InlineData("docs/protocol/examples/sessions-list.json", "app-package")]
     // The native rollback fence belongs to quality-tool; the shared Pages script tests select it through quality/**'s global trigger.
     [InlineData("tools/AgentBridge.Quality/PagesRollbackCommand.cs", "quality-tool")]
-    [InlineData("quality/test-pages-gate.ps1", "quality-tool")]
+    [InlineData("quality/test-pages-workflow.ps1", "quality-tool")]
     [InlineData("tools/AgentBridge.Quality/LabNightlyGateCommand.cs", "lab-nightly")]
     [InlineData("tools/AgentBridge.Quality/LabNightlyVerdict.cs", "lab-nightly")]
     public void A_file_a_job_checks_from_outside_its_folders_selects_that_suite_in_the_repository_catalog(string file, string suite)
@@ -125,14 +125,43 @@ public class CatalogTests
             line => line.TrimStart().StartsWith("$roots = '", StringComparison.Ordinal)).Split('\'')[1];
         var catalog = Catalog.Load(Path.Combine(root, "quality", "catalog.yml"));
         var owners = File.ReadAllLines(Path.Combine(root, ".github", "CODEOWNERS"));
+        var sensitive = MergeRuleConfig.Load(Path.Combine(root, "quality", "merge-rule.yml")).SensitivePaths.Select(path => new Glob(path, ignoreCase: true)).ToArray();
+        // One key, whichever job reads it: evaluate, and the merge job, which restores the same entry.
+        var evaluatorKey = Assert.Single(File.ReadLines(Path.Combine(root, ".github", "workflows", "merge-rule.yml")).Select(line => line.Trim())
+            .Where(line => line.StartsWith("key: merge-rule-evaluator-", StringComparison.Ordinal)).Distinct());
         foreach (var include in XDocument.Load(Path.Combine(project, "AgentBridge.Quality.csproj")).Descendants("Compile").Attributes("Include"))
         {
             var file = Path.GetRelativePath(root, Path.GetFullPath(include.Value.Replace('\\', '/'), project)).Replace('\\', '/');
+            Assert.Contains(sensitive, glob => glob.IsMatch(file));
             if (file.StartsWith("tools/AgentBridge.Quality/", StringComparison.Ordinal)) continue;
             Assert.Matches(new Regex(roots, RegexOptions.IgnoreCase), file);
             Assert.Contains(file, catalog.GlobalTriggers);
             Assert.Contains(owners, line => Regex.IsMatch(line, $"^/{Regex.Escape(file)}\\s+@danswett\\s*$"));
+            // The evaluator is cached per main's exact commit, which pins every source it links (#7462).
+            Assert.Contains("${{ steps.main.outputs.sha }}", evaluatorKey, StringComparison.Ordinal);
         }
+    }
+
+    // The folder's tests are mostly partials of classes named for other things, so "TypedDelivery" alone
+    // matched 20 of its 125 and the suite its triggers select skipped the rest.
+    [Fact]
+    public void The_typed_delivery_suite_filter_names_every_test_class_in_its_folder()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var suite = Assert.Single(Catalog.Load(Path.Combine(root, "quality", "catalog.yml")).Suites, s => s.Id == "typed-delivery-contract");
+        var terms = Regex.Matches(suite.Command ?? "", @"FullyQualifiedName~([^|""]+)").Select(m => m.Groups[1].Value).ToList();
+        Assert.NotEmpty(terms);
+        var classes = Directory.EnumerateFiles(Path.Combine(root, "tests", "AgentBridge.Host.Tests", "TypedDelivery"), "*.cs")
+            .SelectMany(file =>
+            {
+                var text = File.ReadAllText(file);
+                var ns = Regex.Match(text, @"(?m)^namespace\s+([\w.]+)\s*;");
+                return Regex.Matches(text, @"\bclass\s+(\w+Tests)\b").Select(m => (ns.Success ? ns.Groups[1].Value + "." : "") + m.Groups[1].Value + ".");
+            })
+            .Distinct().ToList();
+        Assert.NotEmpty(classes);
+        var unmatched = classes.Where(c => !terms.Any(t => c.Contains(t, StringComparison.Ordinal))).ToList();
+        Assert.Empty(unmatched);
     }
 
     [Fact]
@@ -173,6 +202,19 @@ public class CatalogTests
             "tier: suite typo names tier_jobs but isn't tier post-merge",
             "tier: suite bare is tier post-merge but names no tier_jobs",
         ], catalog.Validate(_ => 1).Select(p => $"{p.Kind}: {p.Message}"));
+    }
+
+    [Theory]
+    [InlineData("unrelated")]
+    [InlineData("null")]
+    [InlineData("''")]
+    public void Scheduling_only_names_must_belong_to_the_suites_ci_jobs_and_never_grant_exemptions(string invalid)
+    {
+        var catalog = Catalog.Parse(Fixture.CatalogYaml.Replace("where: ci.yml ha-integration",
+            $"where: ci.yml ha-integration\n    schedule_after_merge: [ha-integration, {invalid}]", StringComparison.Ordinal));
+        Assert.Empty(catalog.PostMergeJobs());
+        Assert.Contains(catalog.Validate(_ => 1), p => p.Kind == "schema"
+            && p.Message.Contains("schedule_after_merge job '", StringComparison.Ordinal));
     }
 
     [Fact]

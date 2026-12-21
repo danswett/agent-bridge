@@ -9,7 +9,6 @@ namespace AgentBridge.Host;
 internal sealed partial class DeliveryLaneScheduler
 {
     internal const int MaxSummary = 96;
-    static readonly TimeSpan FyiTtl = TimeSpan.FromMinutes(30);
     // Per target and sender (full header From, never the label two senders may share): drops since its last summary.
     readonly Dictionary<(string Session, string From), (int Ttl, int Replaced)> drops = [];
 
@@ -18,7 +17,7 @@ internal sealed partial class DeliveryLaneScheduler
     {
         if (dispatching.Contains(session) || !sessions.TryGetValue(session, out var lanes)) { return; }
         var now = time.GetUtcNow();
-        foreach (var item in lanes.Queueable.Where(i => i.Header.Priority == "fyi" && now - i.Header.At >= FyiTtl).ToArray())
+        foreach (var item in lanes.Queueable.Where(i => MessageRetention.Ttl(i.Sender, i.Header.Priority) is { } ttl && now - i.Header.At >= ttl).ToArray())
         { Drop(session, item, "ttl", DeliveryNoticeCause.Expired, notices); }
     }
 

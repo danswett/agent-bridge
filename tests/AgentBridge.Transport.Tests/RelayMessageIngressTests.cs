@@ -30,13 +30,16 @@ public class RelayMessageIngressTests
         return P256KeyPair.FromParameters([.. new byte[32 - d.Length], .. d], k.Public[1..33], k.Public[33..65]);
     }
 
-    static async Task<WebApplication> App(Store store, bool? enabled = true, bool enforce = true)
+    static async Task<WebApplication> App(Store store, bool? enabled = true, bool enforce = true, Store? devices = null, bool seats = false)
     {
         var app = RelayApp.Build([], o =>
         {
             o.TokenKey = Convert.ToBase64String(new byte[32]);
             if (enabled is { } on) { o.Messages.Enabled = on; }
             o.Messages.Store = store;
+            MessagePolicy.Set(o.Messages);
+            if (devices is not null) { o.Roster.DevicesStore = devices; }
+            if (seats) { o.RoleSeats.Enabled = true; o.RoleSeats.Table = new RoleSeatTestTable(); }
         }, b => b.Logging.ClearProviders());
         var roster = app.Services.GetRequiredService<DeviceRoster>();
         await roster.AppendAsync("7", new[] { "G", "H", "T" }.Select(l => World.Entry(l).Canonical()).ToArray());
@@ -150,7 +153,16 @@ public class RelayMessageIngressTests
     [Fact]
     public void Enabled_ingress_without_durable_backend_fails_startup_instead_of_using_roster_memory()
     {
-        Assert.Throws<InvalidOperationException>(() => RelayApp.Build([], o => o.Messages.Enabled = true));
+        Assert.Throws<InvalidOperationException>(() => RelayApp.Build([], o => { o.Messages.Enabled = true; MessagePolicy.Set(o.Messages); }));
+    }
+
+    // #7847: messages on with no store-and-forward policy would fill every mailbox for good, so the relay refuses to start.
+    [Fact]
+    public void Enabled_ingress_without_a_store_and_forward_policy_fails_startup()
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => RelayApp.Build([], o =>
+        { o.TokenKey = Convert.ToBase64String(new byte[32]); o.Messages.Enabled = true; o.Messages.Store = new MemoryRosterStore(); }));
+        Assert.Contains("MessageTtl, ReceiptRetention and RequestBindingLifetime", error.Message);
     }
 
     [Theory]
@@ -196,7 +208,7 @@ public class RelayMessageIngressTests
     [Theory]
     [InlineData("H")]
     [InlineData("T")]
-    public async Task Failed_storage_invalid_capsules_and_unsupported_delivery_controls_never_accept(string revoked)
+    public async Task Failed_storage_invalid_capsules_and_misdirected_acks_never_accept(string revoked)
     {
         var store = new Store { Fail = true }; await using var app = await App(store);
         await using var socket = await Socket.Open(app);
@@ -205,13 +217,84 @@ public class RelayMessageIngressTests
         Assert.Empty(store.Inner.Names);
         store.Fail = false;
         Refused(await socket.Ask(Put(request, capsule: "AQID")), "bad-request");
-        foreach (var t in new[] { "message-subscribe", "message-ack" })
-        { Refused(await socket.Ask(JsonSerializer.SerializeToElement(new { t, request, host = World.Id("T"), session = "a" })), "unsupported"); }
+        Assert.Null((await socket.Ask(JsonSerializer.SerializeToElement(new { t = "message-subscribe" }))).GetProperty("error").GetString());
+        Refused(await socket.Ask(JsonSerializer.SerializeToElement(new { t = "message-ack", request, host = World.Id("T"), session = "a" })), "not-target");
         Assert.Empty(store.Inner.Names);
         Assert.Equal("queued", (await socket.Ask(put)).GetProperty("state").GetString());
         World.Remove("remove" + revoked, "G", revoked, "T");
         await app.Services.GetRequiredService<DeviceRoster>().AppendAsync("7", [World.Entry("remove" + revoked).Canonical()]);
         Refused(await socket.Ask(Put(Guid.NewGuid())), "not-approved");
+    }
+
+    // X1 (#5660): the hub attaches each connection to message custody, so an admitted put reaches only
+    // its target's own connection, and a target that is not connected leaves it queued, not refused.
+    [Fact]
+    public async Task Hub_routes_an_admitted_message_only_to_its_target_connection_and_holds_it_while_the_target_is_away()
+    {
+        var store = new Store(); await using var app = await App(store);
+        await using var sender = await Socket.Open(app);
+        await using var other = await Socket.Open(app, "G");
+        var request = Guid.NewGuid();
+        var queued = await sender.Ask(Put(request));
+        Assert.Equal("queued", queued.GetProperty("state").GetString());
+        Assert.Null(queued.GetProperty("error").GetString());
+        Assert.Null((await sender.Ask(Subscribe)).GetProperty("error").GetString());
+        // G connects as a host but the roster holds it as a person device: it is not a message host.
+        Refused(await other.Ask(Subscribe), "not-approved");
+        Assert.Equal(request, Assert.Single(await Queue(store).PendingAsync("7", World.Id("T"))).Message.Request);
+        await using var target = await Socket.Open(app, "T");
+        Assert.Null((await target.Ask(JsonSerializer.SerializeToElement(new { t = "message-subscribe" }))).GetProperty("error").GetString());
+        var deliver = await target.Delivered();
+        Assert.Equal(request, deliver.GetProperty("request").GetGuid());
+        Assert.Equal(World.Id("T"), deliver.GetProperty("host").GetString());
+        Assert.True(sender.NothingDelivered && other.NothingDelivered);
+        var ack = await target.Ask(JsonSerializer.SerializeToElement(new { t = "message-ack", request, host = World.Id("T"), session = "a" }));
+        Assert.Equal(RelayMessageQueue.DeliveredToHost, ack.GetProperty("state").GetString());
+        Assert.Empty(await Queue(store).PendingAsync("7", World.Id("T")));
+    }
+
+    static JsonElement Subscribe => JsonSerializer.SerializeToElement(new { t = "message-subscribe" });
+    static JsonElement Ack(Guid request) =>
+        JsonSerializer.SerializeToElement(new { t = "message-ack", request, host = World.Id("T"), session = "a" });
+
+    // The hub's own pending tag is not refreshed by a roster append another replica commits, so approval
+    // must come from the shared roster on every subscribe, offer and ACK.
+    [Fact]
+    public async Task A_host_removed_through_another_replica_stops_subscribing_receiving_and_acking_and_custody_is_kept()
+    {
+        var store = new Store(); var devices = new Store();
+        await using var app = await App(store, devices: devices);
+        await using var replica = await App(store, devices: devices);
+        await using var target = await Socket.Open(app, "T");
+        Assert.Null((await target.Ask(Subscribe)).GetProperty("error").GetString());
+        World.Remove("elsewhereT", "G", "T", "T");
+        await replica.Services.GetRequiredService<DeviceRoster>().AppendAsync("7", [World.Entry("elsewhereT").Canonical()]);
+        var request = Guid.NewGuid();
+        await Queue(store).AcceptAsync("7", World.Id("T"),
+            new(request, World.Id("H"), "agent:sender", "a", Convert.FromBase64String(Capsule(request, "a"))));
+        Refused(await target.Ask(Subscribe), "not-approved");
+        Refused(await target.Ask(Ack(request)), "not-approved");
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        Assert.True(target.NothingDelivered);
+        Assert.Equal(request, Assert.Single(await Queue(store).PendingAsync("7", World.Id("T"))).Message.Request);
+    }
+
+    [Fact]
+    public async Task An_unreadable_roster_refuses_subscribe_offers_and_ack_and_keeps_custody()
+    {
+        var store = new Store(); var devices = new Store();
+        await using var app = await App(store, devices: devices);
+        await using var target = await Socket.Open(app, "T");
+        Assert.Null((await target.Ask(Subscribe)).GetProperty("error").GetString());
+        devices.FailReads = true;
+        var request = Guid.NewGuid();
+        await Queue(store).AcceptAsync("7", World.Id("T"),
+            new(request, World.Id("H"), "agent:sender", "a", Convert.FromBase64String(Capsule(request, "a"))));
+        Refused(await target.Ask(Subscribe), "unavailable");
+        Refused(await target.Ask(Ack(request)), "unavailable");
+        await Task.Delay(TimeSpan.FromSeconds(3));
+        Assert.True(target.NothingDelivered);
+        Assert.Equal(request, Assert.Single(await Queue(store).PendingAsync("7", World.Id("T"))).Message.Request);
     }
 
     [Theory]
@@ -407,6 +490,101 @@ public class RelayMessageIngressTests
         Assert.Empty(store.Inner.Names);
     }
 
+    static string NodeOf(string holder) => "agent_bridge_" + holder.Replace("-", "")[..16];
+
+    // #6866 role send: a put naming roleId and epoch is queued only through the seat store's S1 admission of that exact
+    // binding (epoch, holder session, host); anything else is refused and nothing is queued, never sent unadmitted.
+    [Fact]
+    public async Task A_role_addressed_put_is_queued_only_for_the_exact_admitted_binding()
+    {
+        const string Seat = "11111111-1111-4111-8111-111111111111", Holder = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        var store = new Store(); var evidence = new Evidence();
+        await using var app = await App(store);
+        var seats = new RoleSeatBackend(new RelayOptions { TokenKey = Convert.ToBase64String(new byte[32]), RoleSeats = { Enabled = true, Table = new RoleSeatTestTable() } });
+        Assert.Null((await seats.Store!.OpenAsync("7", Seat, "builder")).Error);
+        Assert.Null((await seats.Store.ClaimAsync("7", Seat, 0, Holder, "cccccccc-cccc-4ccc-8ccc-cccccccccccc", World.Id("T").ToLowerInvariant())).Error);
+        var ingress = new RelayMessageIngress(store, app.Services.GetRequiredService<DeviceRoster>(), NullLogger<RelayMessageIngress>.Instance,
+            NullLogger<RelayMessageQueue>.Instance, evidence, seats);
+        // R2b: a role put routes to the holder's node (session) and names the holder's full session id (holder), which admission checks.
+        JsonElement RolePut(string holder, int? epoch = 1, string? host = null, string? node = null)
+        {
+            var put = JsonNode.Parse(Put(Guid.NewGuid(), node ?? NodeOf(holder)).GetRawText())!.AsObject();
+            put["roleId"] = Seat;
+            put["holder"] = holder;
+            if (epoch is { } e) { put["epoch"] = e; }
+            if (host is not null) { put["host"] = host; }
+            return JsonSerializer.SerializeToElement(put);
+        }
+
+        // A holder with no roleId or epoch is a half role put: refused, never queued as an ordinary one.
+        JsonElement HolderOnly()
+        {
+            var put = JsonNode.Parse(Put(Guid.NewGuid(), NodeOf(Holder)).GetRawText())!.AsObject();
+            put["holder"] = Holder;
+            return JsonSerializer.SerializeToElement(put);
+        }
+
+        // The holder's session at the right epoch, but on another approved host than the binding's: never admitted.
+        foreach (var (put, code) in new[] { (RolePut(Holder, 2), "stale"), (RolePut("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"), "stale"),
+            (RolePut(Holder, host: World.Id("H")), "stale"), (RolePut(Holder, null), "bad-request"),
+            (RolePut(Holder, node: NodeOf("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")), "bad-request"), (HolderOnly(), "bad-request") })
+        {
+            var (refused, record) = await Admit(ingress, evidence, put);
+            Refused(refused, code);
+            Assert.False(record.Admitted);
+        }
+        Assert.Empty(store.Inner.Names);
+        var sent = RolePut(Holder);
+        var (queued, admitted) = await Admit(ingress, evidence, sent);
+        Assert.Equal("queued", queued.GetProperty("state").GetString());
+        Assert.True(admitted.Admitted);
+
+        Assert.Null((await seats.Store.ReleaseAsync("7", Seat, 1, Holder, "cccccccc-cccc-4ccc-8ccc-cccccccccccc")).Error);
+        var (vacant, record2) = await Admit(ingress, evidence, RolePut(Holder, 2));
+        Refused(vacant, "no-holder");
+        Reason(record2, RelayMessageAdmissionReason.RoleRefused, "role-refused", admitted: false);
+        // A retry of the committed put (its reply lost) gets its receipt, not the vacated seat's refusal.
+        Assert.Equal("queued", (await Admit(ingress, evidence, sent)).Reply.GetProperty("state").GetString());
+        Refused((await Admit(Ingress(app, store, evidence), evidence, RolePut(Holder))).Reply, "unsupported");
+    }
+
+    // The relay's own ingress (RelayApp wiring) admits role puts through its seat backend. A sender approved at the pre-check
+    // but not when the fenced attempt asks is refused not-approved, as by the pre-check, never a retryable unavailable.
+    [Fact]
+    public async Task The_relays_wired_ingress_admits_role_puts_and_refuses_a_sender_unapproved_at_the_fence()
+    {
+        const string Seat = "22222222-2222-4222-8222-222222222222", Holder = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        var store = new Store(); var devices = new Store();
+        await using var app = await App(store, devices: devices, seats: true);
+        var seats = app.Services.GetRequiredService<RoleSeatBackend>().Store!;
+        Assert.Null((await seats.OpenAsync("7", Seat, "builder")).Error);
+        Assert.Null((await seats.ClaimAsync("7", Seat, 0, Holder, "cccccccc-cccc-4ccc-8ccc-cccccccccccc", World.Id("T").ToLowerInvariant())).Error);
+        var ingress = app.Services.GetRequiredService<RelayMessageIngress>();
+        async Task<JsonElement> Send()
+        {
+            var put = JsonNode.Parse(Put(Guid.NewGuid(), NodeOf(Holder)).GetRawText())!.AsObject();
+            put["roleId"] = Seat; put["epoch"] = 1; put["holder"] = Holder;
+            return JsonSerializer.SerializeToElement(
+                await ingress.HandleAsync("7", World.Id("H"), true, JsonSerializer.SerializeToElement(put), CancellationToken.None));
+        }
+
+        Assert.Equal("queued", (await Send()).GetProperty("state").GetString());
+        devices.ReadsLeft = 1;
+        Refused(await Send(), "not-approved");
+        Assert.Single(await Queue(store).PendingAsync("7", World.Id("T")));
+    }
+
+    [Theory]
+    [InlineData("stale", RelayMessageAdmissionReason.RoleRefused)]
+    [InlineData("no-holder", RelayMessageAdmissionReason.RoleRefused)]
+    [InlineData("closed", RelayMessageAdmissionReason.RoleRefused)]
+    [InlineData("killed", RelayMessageAdmissionReason.RoleRefused)]
+    [InlineData("busy", RelayMessageAdmissionReason.RoleRefused)]
+    [InlineData("unknown", RelayMessageAdmissionReason.RoleRefused)]
+    [InlineData("unavailable", RelayMessageAdmissionReason.Unavailable)]
+    public void Each_seat_refusal_records_as_role_refused_and_an_unavailable_store_as_unavailable(string code, RelayMessageAdmissionReason reason) =>
+        Assert.Equal(reason, RelayMessageAdmission.Classify(null, code));
+
     static RelayMessageIngress Ingress(WebApplication app, Store? store, Evidence evidence) =>
         new(store, app.Services.GetRequiredService<DeviceRoster>(), NullLogger<RelayMessageIngress>.Instance,
             NullLogger<RelayMessageQueue>.Instance, evidence);
@@ -504,10 +682,17 @@ public class RelayMessageIngressTests
     sealed class Store : IRosterStore
     {
         public readonly MemoryRosterStore Inner = new();
-        public bool Fail, Block;
+        public bool Fail, Block, FailReads;
+        // When set, that many more reads see the store; later reads find nothing, as if the roster were gone.
+        public int? ReadsLeft;
         public readonly TaskCompletionSource Writing = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public readonly TaskCompletionSource Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct) => Inner.ReadAsync(name, ct);
+        public Task<StoredRoster?> ReadAsync(string name, CancellationToken ct)
+        {
+            if (FailReads) { return Task.FromException<StoredRoster?>(new IOException()); }
+            if (ReadsLeft is { } left && (ReadsLeft = left - 1) < 0) { return Task.FromResult<StoredRoster?>(null); }
+            return Inner.ReadAsync(name, ct);
+        }
         public async Task<string?> WriteAsync(string name, byte[] body, string? etag, CancellationToken ct)
         {
             if (Fail) { throw new IOException(); }
@@ -522,6 +707,9 @@ public class RelayMessageIngressTests
         P256KeyPair KeyPair => key;
         readonly Channel<byte[]> incoming = Channel.CreateUnbounded<byte[]>();
         readonly Channel<JsonElement> replies = Channel.CreateUnbounded<JsonElement>();
+        readonly Channel<JsonElement> deliveries = Channel.CreateUnbounded<JsonElement>();
+        public Task<JsonElement> Delivered() => deliveries.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        public bool NothingDelivered => !deliveries.Reader.TryPeek(out _);
         readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly CancellationTokenSource lifetime = new();
         Task run = Task.CompletedTask;
@@ -560,6 +748,7 @@ public class RelayMessageIngressTests
                     Abort(); Lost.TrySetResult(m);
                     throw new WebSocketException(WebSocketError.ConnectionClosedPrematurely);
                 case "message-result": replies.Writer.TryWrite(m); break;
+                case "message-deliver": deliveries.Writer.TryWrite(m); break;
             }
             return Task.CompletedTask;
         }

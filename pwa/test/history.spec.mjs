@@ -207,3 +207,85 @@ test('verified history uses the host sender, legacy is explicitly unverified, an
   expect(drawn.own.bubble).toBe(true);
   expect(drawn.own.facts).toBeNull();
 });
+
+test('a drawn history prompt names its sender machine once that name is known, keeping its disclosure open', async ({ page }) => {
+  await page.goto('/?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const id = 'ab'.repeat(16);
+  const text = `[Slipgates \u00b7 from an agent on ${id} \u00b7 session s-9 \u00b7 request r-1 \u00b7 not typed by your user] Report.`;
+  const drawn = await page.evaluate(async ({ id, text }) => {
+    const { HistoryView } = await import('/js/ui/history-view.js');
+    const v = new HistoryView();
+    document.body.append(v.element);
+    const names = new Map();
+    v.machineName = (m) => names.get(m) ?? null;
+    const turn = { id: 't1', at: null, prompt: { text, from: 'agent', label: `s-9 on ${id}`.slice(0, 64) }, parts: [] };
+    const snapshot = (t) => ({ phase: 'ready', turns: [t], complete: true });
+    v.render(snapshot(turn));
+    const before = v.element.querySelector('.prompt-facts').textContent;
+    const toggle = v.element.querySelector('.prompt-toggle');
+    toggle.click();
+    names.set(id, 'BUILD-HOST-B');
+    v.render(snapshot({ ...turn }));
+    const after = v.element.querySelector('.prompt-toggle');
+    return { before, facts: v.element.querySelector('.prompt-facts').textContent, same: after === toggle, expanded: after.getAttribute('aria-expanded'), name: after.getAttribute('aria-label') };
+  }, { id, text });
+  expect(drawn.before).toContain(`s-9 on ${id.slice(0, 8)}`);
+  expect(drawn.facts).toBe('From: s-9 on BUILD-HOST-B');
+  expect(drawn.same).toBe(true);
+  expect(drawn.expanded).toBe('true');
+  expect(drawn.name).toBe('From: s-9 on BUILD-HOST-B, Hide prompt');
+});
+
+// #8869: the latest turn holds a question, so the history draws its streaming reply. Each update
+// is drawn through the card's pacing (#2736), and a draw still waiting is dropped with the view.
+test('the latest question turn\'s streaming reply is paced, and dropped with the view', async ({ page }) => {
+  await page.goto('/?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const drawn = await page.evaluate(async () => {
+    const { HistoryView } = await import('/js/ui/history-view.js');
+    const c = { now: 0, timers: [], frames: [], ids: 0 };
+    const pace = {
+      now: () => c.now,
+      later: (fn, ms) => { const id = ++c.ids; c.timers.push({ fn, at: c.now + ms, id }); return id; },
+      clearLater: (id) => { c.timers = c.timers.filter((t) => t.id !== id); },
+      frame: (fn) => { const id = ++c.ids; c.frames.push({ fn, id }); return id; },
+      clearFrame: (id) => { c.frames = c.frames.filter((f) => f.id !== id); },
+    };
+    const advance = (ms) => {
+      c.now += ms;
+      for (const t of c.timers.filter((x) => x.at <= c.now)) { c.timers.splice(c.timers.indexOf(t), 1); t.fn(); }
+      for (const f of c.frames.splice(0)) { f.fn(); }
+    };
+    const v = new HistoryView({ pace });
+    document.body.append(v.element);
+    const question = { id: 'q1', kind: 'form', askedAt: '2026-12-05T20:00:00Z', message: 'Which one?', fields: [] };
+    const snapshot = (text) => ({ phase: 'ready', complete: true, turns: [{ id: 't1', at: null, prompt: { text: 'go', from: 'person' },
+      parts: [{ kind: 'question', question, at: null }, { id: 'r1', kind: 'response', text, at: null }] }] });
+    const reply = () => v.element.querySelector('.history-reply')?.textContent ?? null;
+    const seen = [];
+    v.render(snapshot('one'), 't1');
+    seen.push(reply());
+    advance(200);
+    const host = v.element.querySelector('.history-reply');
+    v.render(snapshot('one two'), 't1');
+    seen.push(reply());
+    advance(30);
+    v.render(snapshot('one two three'), 't1');
+    seen.push(reply());
+    advance(150);
+    seen.push(reply());
+    const kept = v.element.querySelector('.history-reply') === host;
+    advance(200);
+    v.render(snapshot('one two three four'), 't1');
+    advance(30);
+    v.render(snapshot('one two three four five'), 't1');
+    v.dispose();
+    advance(500);
+    seen.push(reply());
+    return { seen, kept, waiting: c.timers.length + c.frames.length };
+  });
+  expect(drawn.seen).toEqual(['one', 'one two', 'one two', 'one two three', 'one two three four']);
+  expect(drawn.kept).toBe(true);
+  expect(drawn.waiting).toBe(0);
+});

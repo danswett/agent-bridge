@@ -183,13 +183,13 @@ public sealed class StopFlowTests : IAsyncLifetime
     static StopResult CliResult(string output) =>
         System.Text.Json.JsonSerializer.Deserialize<StopResult>(output, ProtocolJson.Options)!;
 
-    LocalServer AuditedStops(string profile)
+    LocalServer AuditedStops(string profile, PausedSessions? paused = null, CallerKind caller = CallerKind.App)
     {
         var audit = new AgentAuditLog(profile, clock, logged.Enqueue);
-        var service = new SessionService(source, new MachineInfo("fixture", "Fixture", "windows", "0.1.0"), stops: Stopper());
+        var service = new SessionService(source, new MachineInfo("fixture", "Fixture", "windows", "0.1.0"), stops: Stopper()) { Paused = paused };
         host.Hub.Handler = (channel, op, data) => service.HandleAsync(channel, op, data, null, audit);
         return LocalServer.Start(LocalEndpoint.For(f.Root), LocalApi.Handler(service, null!,
-            new FixedCallerGuard(new Caller(CallerKind.App, "fixture")), audit: audit));
+            new FixedCallerGuard(new Caller(caller, "fixture")), audit: audit));
     }
 
     [Theory]
@@ -337,8 +337,9 @@ public sealed class StopFlowTests : IAsyncLifetime
         Assert.Equal(GateVerdictKind.Fail, GateVerdict.Evaluate(report, new GateMessageEvidence(500, 0)).Kind);
     }
 
+    // Owner decision (A), Dec 12: a person's End proceeds when the stop audit cannot be read, recorded as unaudited (as HA's is).
     [Fact]
-    public async Task An_unwritable_stop_intent_refuses_before_any_fake_process_effect()
+    public async Task An_unreadable_stop_audit_still_ends_a_persons_stop_and_records_it_unaudited()
     {
         var profile = Path.Combine(f.Root, "gate");
         Directory.CreateDirectory(profile);
@@ -346,10 +347,55 @@ public sealed class StopFlowTests : IAsyncLifetime
         await using var local = AuditedStops(profile);
         await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(f.Root));
         var response = await channel.RequestAsync(Ops.SessionStop, new { id = Id, request = Guid.NewGuid().ToString() });
-        Assert.Equal("refused", response.GetProperty("result").GetProperty("outcome").GetString());
+        Assert.Equal("ended", response.GetProperty("result").GetProperty("outcome").GetString());
+        Assert.Contains(logged, l => l.StartsWith("audit_write_failed kind=stop ", StringComparison.Ordinal));
+    }
+
+    // session.pause (Relieve): the stop path, audited as a stop, then listed as paused until the session is live again.
+    [Fact]
+    public async Task A_pause_ends_through_the_stop_path_and_lists_the_session_until_it_is_live_again()
+    {
+        var profile = Path.Combine(f.Root, "gate");
+        var paused = new PausedSessions(f.Root, source);
+        await using var local = AuditedStops(profile, paused);
+        await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(f.Root));
+        var response = await channel.RequestAsync(Pauses.Op, new { id = Id, request = Guid.NewGuid().ToString() });
+        Assert.Equal("ended", response.GetProperty("result").GetProperty("outcome").GetString());
+        Assert.Equal(Ops.SessionStop, Assert.Single(GateAuditProjection.Load(profile).Rows, r => r.Outcome == "ended").Action);
+        var listed = (await channel.RequestAsync(Pauses.ListOp, new { })).GetProperty("result").Deserialize<PausedList>(ProtocolJson.Options)!;
+        var mark = Assert.Single(listed.Sessions);
+        Assert.Equal((Id, AgentKind.Copilot), (mark.Id, mark.Agent));
+        Assert.Single(new PausedSessions(f.Root, source).List().Sessions);
+
+        control.Run(AgentKind.Copilot, Pid, Started);
+        await source.RefreshAsync();
+        Assert.NotNull(source.Get(Id));
+        Assert.Empty(paused.List().Sessions);
+        Assert.Empty(new PausedSessions(f.Root, source).List().Sessions);
+    }
+
+    [Fact]
+    public async Task A_pause_from_inside_an_agent_session_is_refused_and_ends_nothing()
+    {
+        await using var local = AuditedStops(Path.Combine(f.Root, "gate"), new PausedSessions(f.Root, source), CallerKind.Agent);
+        await using var channel = await LocalClient.ConnectAsync(LocalEndpoint.For(f.Root));
+        var response = await channel.RequestAsync(Pauses.Op, new { id = Id, request = Guid.NewGuid().ToString() });
+        Assert.False(response.GetProperty("ok").GetBoolean());
         Assert.Empty(injector.Plans);
-        Assert.Empty(control.Terminated);
-        Assert.Equal(SessionStatus.Idle, source.Get(Id)!.Status);
+        Assert.NotNull(source.Get(Id));
+    }
+
+    // The fallback still binds the request to its caller in memory: another person cannot join or read it.
+    [Fact]
+    public async Task An_unaudited_persons_stop_keeps_its_request_bound_to_its_caller()
+    {
+        Directory.CreateDirectory(StopAuditProfile);
+        File.WriteAllText(Path.Combine(StopAuditProfile, AgentAuditLog.FolderName), "blocked");
+        var stopper = Stopper();
+        var request = Guid.NewGuid().ToString();
+        Assert.Equal(StopOutcome.Ended, (await AuditStopAsync(stopper, request: request, principal: "person:a")).Outcome);
+        var other = await AuditStopAsync(stopper, request: request, principal: "person:b");
+        Assert.Equal((StopOutcome.Refused, "the stop request belongs to another operation"), (other.Outcome, other.Reason));
     }
 
     string StopAuditProfile => Path.Combine(f.Root, "gate");
@@ -927,7 +973,7 @@ public sealed class StopFlowTests : IAsyncLifetime
         Assert.Equal(("confirm", "this session is still working; the confirmation lapses in 10 s", 10), (first.Outcome_, first.Reason, first.Seconds));
         Assert.Matches("^[A-Za-z0-9_-]{22}$", first.Confirm);
         Assert.Empty(injector.Plans);
-        Assert.Equal((SessionStatus.Errored, SessionStatus.Working), (source.Get(Id)!.Status, source.GetForDelivery(Id)!.Status));
+        Assert.Equal((SessionStatus.Working, SessionStatus.Working), (source.Get(Id)!.Status, source.GetForDelivery(Id)!.Status));
 
         // A second press without the token is another first press.
         Assert.Equal("confirm", (await StopAsync(ch)).Outcome_);
@@ -1014,7 +1060,7 @@ public sealed class StopFlowTests : IAsyncLifetime
         Assert.Equal(("confirm", "the session is no longer idle; this session is still working; the confirmation lapses in 10 s"), Pair(result));
         Assert.DoesNotContain(injector.Plans, p => p.Pid == Pid);
         Assert.Empty(control.Terminated);
-        Assert.Equal((SessionStatus.Errored, SessionStatus.Working), (source.Get(Id)!.Status, source.GetForDelivery(Id)!.Status));
+        Assert.Equal((SessionStatus.Working, SessionStatus.Working), (source.Get(Id)!.Status, source.GetForDelivery(Id)!.Status));
         // And its token is good for the second press.
         Assert.Equal("ended", (await StopAsync(ch, result.Confirm)).Outcome_);
     }
@@ -1313,7 +1359,7 @@ public sealed class StopFlowTests : IAsyncLifetime
         // Copilot CLI 1.0.105 ready for a prompt, as captured live: a reply to Copilot is typed
         // only into its empty input box, read from the screen (#825).
         public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) =>
-            Task.FromResult(new ConsoleScreen(["\u25CF Done.", "", "\u257B\u2584\u2584\u2584\u2584\u2584\u2584\u2584\u2584", "\u2503", "\u2579\u2580\u2580\u2580\u2580\u2580\u2580\u2580\u2580", " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 / commands \u00B7 ? help \u00B7 tab next tab"], null));
+            Task.FromResult(new ConsoleScreen(processId == 300 ? ["────────────", "> ", "────────────", "  ⏵⏵ auto mode on"] : ["\u25CF Done.", "", "\u257B\u2584\u2584\u2584\u2584\u2584\u2584\u2584\u2584", "\u2503", "\u2579\u2580\u2580\u2580\u2580\u2580\u2580\u2580\u2580", " \u2190 open sidebar \u00B7 Interactive \u00B7 Allow All \u00B7 / commands \u00B7 ? help \u00B7 tab next tab"], null));
     }
 
     // The agent processes the tests pretend run, and nothing else: Open finds only these.

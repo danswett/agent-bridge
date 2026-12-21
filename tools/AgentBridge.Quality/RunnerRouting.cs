@@ -8,38 +8,78 @@ namespace AgentBridge.Quality;
 /// The routing guard for the self-hosted <c>ab-ci</c> runners (quality/README.md, "CI: speed, runners and what gates
 /// main"). agent-bridge is a public repository and those runners persist between jobs, so a job may take one only
 /// for a push or a pull request whose head is this repository: never a fork, and never in a workflow that
-/// <c>pull_request_target</c> or <c>workflow_run</c> can run. Each <c>runs-on</c> is read as a GitHub expression: every
+/// <c>pull_request_target</c> or <c>workflow_run</c> can run, except the pinned main-only merge-rule backstop.
+/// Each <c>runs-on</c> is read as a GitHub expression: every
 /// value it can resolve to that may name a self-hosted runner must be reached only through both whole conjuncts of
 /// <see cref="Guard"/>, compared after normalizing spacing and parentheses. A runner group, a bare self-hosted label,
 /// or a runner named by something the workflow doesn't hold (a variable, an input, the event) is a violation. It fails
 /// closed (R8b, Quality B221/B222 on #3831): a value is hosted only when it resolves to a known hosted label, a matrix
 /// only when every value (include: too) does, or it is the one named key, ci.yml product's product-os, whose values
-/// CiRunnerResolutionTests pins to <see cref="ProductRunners"/>. The self-hosted value is literal, or the pinned
-/// choice among the literal <see cref="ProductPools"/>.
+/// CiRunnerResolutionTests pins to <see cref="ProductRunners"/>. The self-hosted value is literal, or a pinned
+/// choice among literals: <see cref="ProductPools"/>, <see cref="ControlPools"/>, <see cref="CompletePools"/>, <see cref="LinuxPools"/>,
+/// <see cref="PrLightControlPools"/>, <see cref="PrLightCompletePools"/> or <see cref="PrLightGatePools"/>.
 /// </summary>
 static partial class RunnerRouting
 {
     // The whole guard, as quality/README.md gives it. The repository variable lets one setting flip the pool off.
     internal const string Guard = "vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)";
-    // Main has ab-ci to itself; same-repo PR shards 3-4 join it only while AB_CI_PR_SHARDS is 'true' (owner's switch back).
-    // With AB_CI_RUNNER_POOLS 'true' (#5034), each takes its disjoint pool only for a shard runner-pool saw idle.
-    internal const string ProductPools = "vars.AB_CI_RUNNER_POOLS != 'true' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\"]'"
-        + " || github.event_name == 'push' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'";
-    internal const string ProductCapacity = "(vars.AB_CI_RUNNER_POOLS != 'true' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard))";
-    internal const string ProductHybrid = "${{ (matrix.os == 'windows-latest' && (github.event_name == 'push' || (vars.AB_CI_PR_SHARDS == 'true' && (matrix.shard == '3' || matrix.shard == '4'))) && "
-        + Guard + " && " + ProductCapacity + ") && fromJSON(" + ProductPools + ") || matrix.os }}";
+    // Disjoint Windows labels apply without inventory admission; Linux always needs its own idle snapshot. A release dispatch
+    // (Dispatch) takes the release pool, ab-ci-release, which has no ab-ci label (ab-ci-smoke.yml runs on bare ab-ci), for
+    // Linux as for Windows (LinuxPools). With AB_CI_MAIN_SHARD_LABEL and the static main-push list, a main push's Windows shards
+    // also need ab-ci-main-shard, which SRE leaves off at least one ab-ci-main runner, so plan never waits behind shards.
+    internal const string ProductPools = "matrix.os == 'ubuntu-latest' && (" + LinuxPools + ") || github.event_name == 'push' && (needs.runner-pool.result == 'success' && contains(fromJSON(needs.runner-pool.outputs.borrow || '[]'), matrix.shard) && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]' || vars.AB_CI_MAIN_SHARD_LABEL == 'true' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\",\"ab-ci-main-shard\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]') || github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-pr\"]'";
+    // ci.yml plan (Windows) and the light jobs (Linux): main's pool on a push, the release pool on a release dispatch.
+    internal const string ControlPools = "github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'";
+    // ci.yml product-complete: as ControlPools, and the release pool on a main push while plan read no release of main in flight.
+    internal const string CompletePools = "(github.event_name == 'workflow_dispatch' || needs.plan.outputs.release == 'false') && '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'";
+    // ci.yml plan, product-complete and quality-gate for a same-repo pull request with AB_CI_PR_LIGHT (Dec 17: their hosted pickups
+    // starved every run behind a full hosted queue): the reserved light lane, ab-ci-pr-light, on the pull-request machines. It has
+    // no ab-ci label, so no shard, smoke or inventory admission takes it, and no main, release or Linux pool is reachable from a
+    // pull request: the pull_request arm comes first and is always truthy. Otherwise ControlPools / CompletePools, unchanged.
+    internal const string PrLightPool = "'[\"self-hosted\",\"windows\",\"x64\",\"ab-ci-pr-light\"]'";
+    internal const string PrLightControlPools = "github.event_name == 'pull_request' && " + PrLightPool + " || " + ControlPools;
+    internal const string PrLightCompletePools = "github.event_name == 'pull_request' && " + PrLightPool + " || " + CompletePools;
+    internal const string PrLightOn = "github.event_name == 'pull_request' && vars.AB_CI_PR_LIGHT == 'true'";
+    internal const string LinuxPools = "github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-linux\"]'";
+    // ci.yml quality-gate: main's pool on a push, the release pool's Linux runners on a release dispatch (AB_CI_RELEASE_RUNNER),
+    // and the light pool for a pull request (AB_CI_PR_LIGHT), as PrLightControlPools.
+    internal const string GatePools = "github.event_name == 'workflow_dispatch' && '[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-release\"]' || '[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]'";
+    internal const string PrLightGatePools = "github.event_name == 'pull_request' && " + PrLightPool + " || " + GatePools;
+    internal const string TrustedMainControl = "${{ vars.AB_CI_SELF_HOSTED == 'true' && github.ref == 'refs/heads/main' && fromJSON('[\"self-hosted\",\"windows\",\"x64\",\"ab-ci\",\"ab-ci-main\"]') || 'ubuntu-latest' }}";
+    // A main push also takes the static lists in AB_CI_MAIN_PUSH_SHARDS and AB_CI_MAIN_PUSH_LINUX_SHARDS ("7,5,6"); unset admits none.
+    // The Linux list needs AB_CI_LINUX_PRODUCT or AB_CI_MAIN_LINUX (a main push's own switch: #7594 turned the first off for pull
+    // requests, and main's Ubuntu shards went back to the hosted queue with them); runner-pool's admission needs the first alone.
+    // A main push that plan spilled (main-spill: ab-ci-main backed up) takes no self-hosted Windows slot: not the static list,
+    // not runner-pool's admission and, without AB_CI_RUNNER_POOLS, not every shard; its Windows shards run hosted.
+    // A release dispatch (use_ab_ci) needs no admission: every Windows shard queues for ab-ci-release (runner-pool skips it), while
+    // ProductHybrid's Windows arm still requires AB_CI_SELF_HOSTED for it, so the master switch sends it hosted. Its Ubuntu
+    // shards stay hosted unless AB_CI_RELEASE_LINUX_SHARDS ("2,3,4") lists them (shard 1, the relay container, never).
+    // A same-repo pull request with AB_CI_PR_STATIC_SHARDS set ("5,6,7,8,9") sends exactly the listed Windows shards to ab-ci-pr,
+    // unadmitted, and the rest hosted; runner-pool is skipped for every pull request then, so no pull-request run needs the
+    // automation App's key or a hosted pickup to read the inventory. A fixes-main pull request ignores the list (all hosted).
+    // With AB_CI_MAIN_BORROW_PR a main push's shards in runner-pool's borrow list (no ab-ci-main runner idle; never shard 7, the
+    // NuGet cache writer) queue for ab-ci-pr instead, main-spill or not: an idle PR runner beats the hosted queue (SRE's C1-C4).
+    internal const string PrStaticOn = "github.event_name == 'pull_request' && vars.AB_CI_PR_STATIC_SHARDS != '' && !contains(github.event.pull_request.labels.*.name, 'fixes-main')";
+    internal const string PrStaticShards = "contains(format(',{0},', " + PrStaticOn + " && vars.AB_CI_PR_STATIC_SHARDS || ''), format(',{0},', matrix.shard))";
+    internal const string ProductCapacity = "(needs.runner-pool.result == 'success' && contains(fromJSON(needs.runner-pool.outputs.borrow || '[]'), matrix.shard) || needs.plan.outputs.main-spill != 'true' && (" + PrStaticShards + " || !(" + PrStaticOn + ") && (vars.AB_CI_RUNNER_POOLS != 'true' || github.event_name == 'workflow_dispatch' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || " + MainPushShards + ")))";
+    internal const string MainPushShards = "contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard))";
+    internal const string MainPushLinuxShards = "contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard))";
+    internal const string ReleaseLinuxShards = "contains(format(',{0},', github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' && vars.AB_CI_RELEASE_LINUX_SHARDS || ''), format(',{0},', matrix.shard))";
+    internal const string ProductHybrid = "${{ ((matrix.os == 'ubuntu-latest' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (vars.AB_CI_LINUX_PRODUCT == 'true' && contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') && " + MainPushLinuxShards + ")) || (matrix.os == 'ubuntu-latest' && matrix.shard != '1' && " + ReleaseLinuxShards + ") || (matrix.os == 'windows-latest' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' || github.event_name != 'workflow_dispatch' && (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || vars.AB_CI_PR_STATIC_SHARDS != '' || matrix.shard == '8' || matrix.shard == '9'))) && "
+        + ProductCapacity + ")) && ((" + Guard + ") || " + Dispatch + ") && fromJSON(" + ProductPools + ") || matrix.os }}";
     static readonly string[] Privileged = ["pull_request_target", "workflow_run"];
     // What the native plan producer may put in ci.yml product's matrix; the source pin holds the ordered map.
     internal static readonly string[] ProductRunners = ["ubuntu-latest", "windows-latest", "windows-11-arm"];
     const string ProductMatrix = "${{ fromJSON(needs.plan.outputs.product-os) }}";
     static readonly HashSet<string> Needed = [.. Conjuncts(Expr.Parse(Guard)).Select(c => c.ToString())];
-    // The one alternative (R8b): a run by hand on main with use_ab_ci, to try the pool before the variable flips. Only
+    // The one alternative (R8b): a run by hand on main with use_ab_ci, to try the pool before the variable flips, or (ci.yml
+    // plan, product's Windows shards, product-complete and the light jobs) to run a release dispatch on the release pool, ab-ci-release. Only
     // people with write access can dispatch, and only main's workflow runs. Exactly "(guard) || <this>", as one conjunct.
     internal const string Dispatch = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci";
     static readonly string GuardOrDispatch = Expr.Parse($"({Guard}) || {Dispatch}").ToString();
 
     // The labels only: not "--deny-self-hosted-runners", which names an option, not a runner.
-    [GeneratedRegex(@"(?<![\w-])(ab-ci(?:-main|-pr)?|self-hosted)(?![\w-])", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?<![\w-])(ab-ci(?:-main-shard|-main|-pr-light|-pr|-linux|-release|-control)?|self-hosted)(?![\w-])", RegexOptions.IgnoreCase)]
     private static partial Regex Label();
     [GeneratedRegex(@"^\s*\$\{\{(.*)\}\}\s*$", RegexOptions.Singleline)]
     private static partial Regex WholeExpression();
@@ -47,9 +87,6 @@ static partial class RunnerRouting
     // Anything else, "windows-x64" included, may be a self-hosted pool's label.
     [GeneratedRegex(@"^(ubuntu-[a-z0-9.-]+|windows-(latest|20\d\d|11-arm)|macos-[a-z0-9.-]+)$")]
     private static partial Regex Hosted();
-    // What a matrix built by an expression may read and still count as literals: github.event_name, nothing else.
-    [GeneratedRegex(@"\b(needs|vars|inputs|steps|env|secrets|matrix|jobs|strategy|runner)\.|github\.(?!event_name\b)")]
-    private static partial Regex ContextRead();
 
     public static IReadOnlyList<string> Violations(string yaml, string file)
     {
@@ -81,11 +118,14 @@ static partial class RunnerRouting
             {
                 routes.AddRange(inputs.Children.Values.Where(v => Label().IsMatch(Text(v))));
             }
+            if (routes.Count == 1 && (TrustedMainJob(file, name, job, routes[0]) || TrustedControlJob(file, name, job, routes[0]))) { continue; }
+            // The control runner carries the merge-rule App's key: no other job may name it, guarded or not.
+            if (routes.Any(r => Text(r).Contains("ab-ci-control", StringComparison.OrdinalIgnoreCase))) { problems.Add($"{file} job {name} names ab-ci-control, which only merge-rule.yml's evaluate job may, as {TrustedControl}"); }
             var whys = routes.Select(r => Unguarded(r, value => MaySelfHost(value, job, name, file))).OfType<string>().ToList();
             if (file == "ci.yml" && name == "product" && jobs.ContainsKey("product-complete")
                 && (runsOn is not YamlScalarNode { Value: { } route }
                     || Regex.Replace(route, @"\s+", " ").Trim() != ProductHybrid))
-                problems.Add("ci.yml product must preserve hybrid routing: main on ab-ci, PR shards 1-2 hosted and 3-4 on guarded ab-ci only with AB_CI_PR_SHARDS, forks and master-off hosted; with AB_CI_RUNNER_POOLS, disjoint pools, idle shards only, the rest hosted");
+                problems.Add("ci.yml product must preserve hybrid routing: main on ab-ci, PR Windows shards on guarded ab-ci only with AB_CI_PR_SHARDS (8-9 without AB_CI_RUNNER_POOLS), forks and master-off hosted; with AB_CI_RUNNER_POOLS, disjoint pools, idle shards only, the rest hosted; a release dispatch's Windows shards on ab-ci-release");
             // A merge key (<<) can bring in runs-on, a matrix or a row this check never sees: fail closed (R8b P2).
             if (HasMergeKey(job)) { whys.Add("it uses a YAML merge key (<<), which this check doesn't follow"); }
             if (!booleanDispatch && routes.Any(r => Text(r).Contains("inputs.use_ab_ci", StringComparison.Ordinal)))
@@ -98,6 +138,50 @@ static partial class RunnerRouting
         }
         return problems;
     }
+
+    static bool TrustedMainJob(string file, string name, YamlMappingNode job, YamlNode route)
+    {
+        if (file != "merge-rule.yml" || name != "backstop" || HasMergeKey(job)
+            || !job.Children.TryGetValue("if", out var condition) || Text(condition) != "github.event_name == 'schedule'"
+            || Regex.Replace(Text(route), @"\s+", " ").Trim() != TrustedMainControl
+            || !job.Children.TryGetValue("steps", out var node) || node is not YamlSequenceNode steps) return false;
+        var commands = steps.Children.OfType<YamlMappingNode>().ToList();
+        var checkouts = commands.Where(s => s.Children.TryGetValue("uses", out var uses)
+            && Text(uses).StartsWith("actions/checkout@", StringComparison.OrdinalIgnoreCase)).ToList();
+        return checkouts.Count == 1 && !checkouts[0].Children.ContainsKey("if")
+            && !checkouts[0].Children.ContainsKey("continue-on-error")
+            && checkouts[0].Children.TryGetValue("with", out var options) && options is YamlMappingNode with
+            && with.Children.Count == 2 && with.Children.TryGetValue("ref", out var source) && Text(source) == "main"
+            && with.Children.TryGetValue("persist-credentials", out var persist) && Text(persist) == "false"
+            && commands.All(s => !s.Children.TryGetValue("run", out var run) || !Text(run).Contains("${{", StringComparison.Ordinal));
+    }
+
+    // The merge rule's judge on its control runner (Engineering, Dec 17 2026; quality/README.md, "The merge rule's control
+    // runner"). That runner's own start hook refuses every job but main's copy of merge-rule.yml, so this one job may take
+    // it although pull_request_target and workflow_run start the workflow. Pinned whole: the route, the environment that
+    // holds the key, one checkout of main with no credentials kept, and no expression written into a script. Review, Dec 18:
+    // also no container or service (they would start beside the steps), only the actions the job has today, and no script that
+    // fetches a pull request.
+    internal const string TrustedControl = "${{ vars.AB_CI_CONTROL_RUNNER == 'true' && fromJSON('[\"self-hosted\",\"linux\",\"x64\",\"ab-ci-control\"]') || 'ubuntu-latest' }}";
+
+    static bool TrustedControlJob(string file, string name, YamlMappingNode job, YamlNode route)
+    {
+        if (file != "merge-rule.yml" || name != "evaluate" || HasMergeKey(job)
+            || Regex.Replace(Text(route), @"\s+", " ").Trim() != TrustedControl
+            || !job.Children.TryGetValue("environment", out var environment) || Text(environment) != "merge-rule"
+            || job.Children.ContainsKey("container") || job.Children.ContainsKey("services") || job.Children.ContainsKey("uses")
+            || !job.Children.TryGetValue("steps", out var node) || node is not YamlSequenceNode steps) return false;
+        var commands = steps.Children.OfType<YamlMappingNode>().ToList();
+        var checkouts = commands.Where(s => s.Children.TryGetValue("uses", out var uses)
+            && Text(uses).StartsWith("actions/checkout@", StringComparison.OrdinalIgnoreCase)).ToList();
+        return checkouts.Count == 1 && checkouts[0].Children.TryGetValue("with", out var options) && options is YamlMappingNode with
+            && with.Children.TryGetValue("ref", out var source) && Text(source) == "main" && !with.Children.ContainsKey("repository")
+            && with.Children.TryGetValue("persist-credentials", out var persist) && Text(persist) == "false"
+            && commands.All(s => !s.Children.TryGetValue("uses", out var uses) || ControlActions.Contains(Text(uses).Split('@')[0], StringComparer.OrdinalIgnoreCase))
+            && commands.All(s => !s.Children.TryGetValue("run", out var run) || !Text(run).Contains("${{", StringComparison.Ordinal)
+                && !Text(run).Contains("gh pr checkout", StringComparison.OrdinalIgnoreCase) && !Text(run).Contains("refs/pull/", StringComparison.OrdinalIgnoreCase));
+    }
+    static readonly string[] ControlActions = ["actions/checkout", "actions/cache", "actions/setup-dotnet", "actions/create-github-app-token"];
 
     // Whether a job's runner may be anything but known hosted labels, guarded or not: CachePolicy's ab-ci test (B221 P1-2).
     internal static bool MayRunSelfHosted(YamlMappingNode job, string name, string file)
@@ -151,10 +235,11 @@ static partial class RunnerRouting
 
     static IEnumerable<Expr> Conjuncts(Expr expr) => expr is Expr.And and ? and.Arms.SelectMany(Conjuncts) : [expr];
 
-    // The self-hosted value: a literal label, fromJSON of a literal list naming one, or the pinned choice among ProductPools' literals.
+    // The self-hosted value: a literal label, fromJSON of a literal list naming one, or a pinned choice among literals.
+    static readonly HashSet<string> Choices = [.. new[] { ProductPools, ControlPools, CompletePools, LinuxPools, PrLightControlPools, PrLightCompletePools, PrLightGatePools }.Select(c => Expr.Parse(c).ToString())];
     static bool PoolLiteral(Expr value) => value is Expr.Literal { Value: string s } && Label().IsMatch(s)
         || value is Expr.Call { Name: var n, Args: [var arg] } && n.Equals("fromJSON", StringComparison.OrdinalIgnoreCase)
-            && (arg is Expr.Literal { Value: string json } && Label().IsMatch(json) || arg.ToString() == Expr.Parse(ProductPools).ToString());
+            && (arg is Expr.Literal { Value: string json } && Label().IsMatch(json) || Choices.Contains(arg.ToString()));
 
     // Whether a value may be anything but a known hosted label. Unknown, unresolved or computed: yes (fail closed).
     static bool MaySelfHost(Expr value, YamlMappingNode job, string name, string file) => value switch
@@ -216,8 +301,11 @@ static partial class RunnerRouting
                 }
                 break;
             // Rows an expression builds from literals: every string it can yield is parsed as JSON, never scraped (B421 P2-1).
+            // B226 holds there: Strings refuses any read in a value position, so nothing the workflow doesn't hold reaches a row.
+            // A condition (an && arm before the last) only chooses among the literal rows, so it may read vars or needs
+            // (the release train's Arm64 app leg, docs/design/validation-rings-and-release-train.md §3.10).
             case YamlScalarNode { Value: { } built }:
-                if (ContextRead().IsMatch(built) || BuiltRows(built, key) is not { } rowValues) { return false; }
+                if (BuiltRows(built, key) is not { } rowValues) { return false; }
                 values.AddRange(rowValues);
                 break;
             case null: break;
@@ -256,31 +344,35 @@ static partial class RunnerRouting
     }
 
     // Every string a literal-only expression can yield (a literal, format of literals, or the arms of && and ||), or null
-    // if any arm is something else.
-    static List<string>? Strings(Expr expr)
+    // if any arm is something else. A && returns its first falsy operand, so where that operand would be the value (the
+    // last || arm, or no || at all) a condition could reach a row: fail closed. Before another || arm it only falls through.
+    static List<string>? Strings(Expr expr, bool escapes = true)
     {
-        var all = new List<string>();
-        foreach (var (value, _) in Values(expr, []))
+        switch (expr)
         {
-            switch (value)
-            {
-                case Expr.Literal { Value: string s }: all.Add(s); break;
-                // format of literal-only arguments (ci.yml's app include): every combination of the strings each can yield.
-                case Expr.Call { Name: var n, Args: [Expr.Literal { Value: string f }, .. var rest] } when n.Equals("format", StringComparison.OrdinalIgnoreCase):
-                    var combos = new List<object[]> { Array.Empty<object>() };
-                    foreach (var a in rest)
-                    {
-                        if (Strings(a) is not { } options) { return null; }
-                        combos = [.. combos.SelectMany(c => options.Select(o => (object[])[.. c, o]))];
-                        if (combos.Count > 64) { return null; }
-                    }
-                    try { all.AddRange(combos.Select(c => string.Format(System.Globalization.CultureInfo.InvariantCulture, f, c))); }
-                    catch (FormatException) { return null; }
-                    break;
-                default: return null;
-            }
+            case Expr.Or or:
+                var arms = new List<string>();
+                for (var i = 0; i < or.Arms.Length; i++)
+                {
+                    if (Strings(or.Arms[i], escapes && i == or.Arms.Length - 1) is not { } armStrings) { return null; }
+                    arms.AddRange(armStrings);
+                }
+                return arms;
+            case Expr.And and: return escapes ? null : Strings(and.Arms[^1], escapes: false);
+            case Expr.Literal { Value: string s }: return [s];
+            // format of literal-only arguments (ci.yml's app include): every combination of the strings each can yield.
+            case Expr.Call { Name: var n, Args: [Expr.Literal { Value: string f }, .. var rest] } when n.Equals("format", StringComparison.OrdinalIgnoreCase):
+                var combos = new List<object[]> { Array.Empty<object>() };
+                foreach (var a in rest)
+                {
+                    if (Strings(a) is not { } options) { return null; }
+                    combos = [.. combos.SelectMany(c => options.Select(o => (object[])[.. c, o]))];
+                    if (combos.Count > 64) { return null; }
+                }
+                try { return [.. combos.Select(c => string.Format(System.Globalization.CultureInfo.InvariantCulture, f, c))]; }
+                catch (FormatException) { return null; }
+            default: return null;
         }
-        return all;
     }
 
     // The source pin parses the native producer without executing it.

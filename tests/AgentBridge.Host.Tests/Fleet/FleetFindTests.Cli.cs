@@ -18,12 +18,13 @@ public sealed partial class FleetFindTests
     [InlineData("builder", "idle", 1)]
     [InlineData("reviewer", "awaitingAnswer", 1)]
     [InlineData("lead", "ending", 1)]
-    [InlineData("helper", "waiting", 0)]
+    [InlineData("helper", "waiting", 1)]
     public async Task Cli_role_and_state_filters_reach_the_host_and_keep_empty_discovery_distinct(
         string role, string? state, int expected)
     {
         var idle = new FleetSession(Node, CliName, "idle", Started, DisplayRole: role);
-        var question = idle with { Node = "agent_bridge_2234567890abcdef", State = "awaitingAnswer" };
+        // A reader normalizes a legacy awaitingAnswer row to waiting with a form wait (Decision 4); the filter is its alias.
+        var question = idle with { Node = "agent_bridge_2234567890abcdef", State = "waiting", Wait = new(RosterWait.Form, Started) };
         var ending = idle with { Node = "agent_bridge_3234567890abcdef", State = "ending" };
         var stale = idle with
         {
@@ -69,7 +70,7 @@ public sealed partial class FleetFindTests
         Assert.Equal("candidates", reply.GetProperty("result").GetString());
         var candidates = reply.GetProperty("candidates").EnumerateArray().ToArray();
         Assert.Equal(expected, candidates.Length);
-        var wanted = new[] { idle, question, ending }.Where(row => state is null || row.State == state);
+        var wanted = new[] { idle, question, ending }.Where(row => state is null || row.State == state || state == "awaitingAnswer" && row.Wait is not null);
         Assert.Equal(wanted.Select(row => row.Node), candidates.Select(row => row.GetProperty("node").GetString()));
         Assert.All(candidates, row =>
         {
@@ -77,6 +78,7 @@ public sealed partial class FleetFindTests
             Assert.Equal(CliName, row.GetProperty("name").GetString());
             Assert.False(row.TryGetProperty("machine", out _));
             Assert.False(row.TryGetProperty("trust", out _));
+            Assert.Equal(row.GetProperty("node").GetString() == question.Node, row.TryGetProperty("wait", out var wait) && wait.GetProperty("kind").GetString() == "form");
         });
         Assert.False(reply.TryGetProperty("session", out _));
         Assert.Equal(new[] { "online", "offline" },

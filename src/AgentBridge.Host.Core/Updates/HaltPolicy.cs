@@ -23,6 +23,9 @@ public sealed partial class ReleaseDiscovery
     const int PolicyLargest = 4 * 1024 * 1024;
     internal sealed record HaltPolicyCache(VerifiedHaltPolicy? Policy, DateTimeOffset? At, DateTimeOffset NotBefore, string? ETag,
         DateTimeOffset? AttemptedAt = null, long Attempt = 0, long Verified = 0, HaltPolicyPhase Phase = HaltPolicyPhase.Unknown);
+    // A renewal holds the shared lock for its whole request (GitHub's 30 s, the relay's 10 s, verification), so one still
+    // Renewing this long after its attempt began ended with its process.
+    static readonly TimeSpan RenewalBound = TimeSpan.FromMinutes(5);
 
     public HaltPolicySnapshot HaltPolicy => PolicyView(memory);
     HaltPolicySnapshot PolicyView(State state)
@@ -52,9 +55,29 @@ public sealed partial class ReleaseDiscovery
         {
             using var held = await LockAsync(cancellationToken);
             var now = time.GetUtcNow();
-            var state = Sane(Read(), now);
+            var state = Sane(Read(out var unreadable), now);
             var policy = state.HaltPolicy ?? new(null, null, DateTimeOffset.MinValue, null);
             if (held is null) { log?.Invoke("update policy: shared lock unavailable; no policy request made"); return PolicyView(state); }
+            // Under the lock no renewal runs: one still Renewing past any live renewal's bound ended (its process killed
+            // mid-request, or a live writer that could not save). Its hourly reservation becomes a bounded retry, so the
+            // policy is renewed within minutes, not the hour. Its freshness stays revoked: that writer may have verified
+            // newer halts it could not save, so an older policy is never made fresh again from here.
+            if (!unreadable && policy.Phase == HaltPolicyPhase.Renewing && policy.AttemptedAt is { } began && now - began > RenewalBound)
+            {
+                policy = PolicyRetry(state, policy);
+                state = state with { HaltPolicy = policy };
+                Write(state);
+                log?.Invoke("update policy: a renewal that never finished was abandoned; renewing again after a backoff, not the hour");
+            }
+            if (unreadable)
+            {
+                if (now < policy.NotBefore || state.NotBefore is { } wait && now < wait)
+                {
+                    log?.Invoke("update policy: shared state could not be read; existing policy and request budget retained");
+                    return PolicyView(state);
+                }
+                return PolicyIoFailure(state, policy, "shared state could not be read");
+            }
             if (policy.AttemptedAt > now || policy.NotBefore > now + PolicyInterval + BackoffJitter)
             {
                 policy = policy with { At = null, NotBefore = now + PolicyInterval, AttemptedAt = now, Attempt = NextAttempt(policy), Phase = HaltPolicyPhase.RetryPending };
@@ -68,10 +91,14 @@ public sealed partial class ReleaseDiscovery
             Write(state);
             if (unsaved)
             {
-                log?.Invoke("update policy: request budget could not be saved; no policy request made");
-                return PolicyView(state with { HaltPolicy = policy });
+                return PolicyIoFailure(state, policy, "request budget could not be saved; no policy request made");
             }
-            var answer = await AskAsync(HaltPolicyList, policy.ETag, cancellationToken);
+            // A caller that stops waiting (#6516) never leaves the reservation's revoked freshness for
+            // the hour: the attempt ends failed, its last good policy kept and a bounded retry set.
+            void Abandoned() => Write(state with { HaltPolicy = PolicyRetry(state, policy) });
+            Answer answer;
+            try { answer = await AskAsync(HaltPolicyList, policy.ETag, cancellationToken); }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { Abandoned(); throw; }
             state = ObservedQuota(state, answer);
             now = time.GetUtcNow();
             try
@@ -128,6 +155,7 @@ public sealed partial class ReleaseDiscovery
                     else { log?.Invoke($"update policy: GitHub policy unavailable ({GitHubSaid(answer)}); stored policy was not renewed"); }
                 }
             }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { Abandoned(); throw; }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or HttpRequestException or JsonException
                 or InvalidOperationException or KeyNotFoundException or FormatException or CryptographicException
                 || e is OperationCanceledException && !cancellationToken.IsCancellationRequested)
@@ -135,18 +163,31 @@ public sealed partial class ReleaseDiscovery
                 log?.Invoke($"update policy: verification failed ({e.GetType().Name}); stored policy was not renewed");
             }
             if (policy.Verified == policy.Attempt) { policy = policy with { Phase = HaltPolicyPhase.Verified }; }
-            else
-            {
-                var failures = (int)Math.Clamp(policy.Attempt - policy.Verified - 1, 0, 6);
-                var delay = TimeSpan.FromTicks(Math.Min(FirstBackoff.Ticks * (1L << failures), LongestBackoff.Ticks));
-                var retry = time.GetUtcNow() + delay + BackoffJitter * random();
-                if (state.NotBefore is { } backoff && backoff > retry) { retry = backoff; }
-                policy = policy with { Phase = HaltPolicyPhase.RetryPending, NotBefore = retry };
-            }
+            else { policy = PolicyRetry(state, policy); }
             Write(state with { HaltPolicy = policy });
+            if (unsaved) { return PolicyIoFailure(state, policy, "renewal state could not be saved"); }
             return HaltPolicy;
         }
         finally { turn.Release(); }
+    }
+
+    HaltPolicyCache PolicyRetry(State state, HaltPolicyCache policy)
+    {
+        var failures = (int)Math.Clamp(policy.Attempt - policy.Verified - 1, 0, 6);
+        var delay = TimeSpan.FromTicks(Math.Min(FirstBackoff.Ticks * (1L << failures), LongestBackoff.Ticks));
+        var retry = time.GetUtcNow() + delay + BackoffJitter * random();
+        if (state.NotBefore is { } backoff && backoff > retry) { retry = backoff; }
+        return policy with { Phase = HaltPolicyPhase.RetryPending, NotBefore = retry };
+    }
+
+    HaltPolicySnapshot PolicyIoFailure(State state, HaltPolicyCache policy, string reason)
+    {
+        // Never overwrite unreadable state or turn a failed save into a completed hourly renewal.
+        memory = state with { HaltPolicy = policy.Phase == HaltPolicyPhase.RetryPending && policy.NotBefore > time.GetUtcNow()
+            ? policy : PolicyRetry(state, policy) };
+        unsaved = true;
+        log?.Invoke($"update policy: {reason}; renewal retry pending");
+        return HaltPolicy;
     }
 
     // The relay's list for the policy carrier: its own 200 for exactly this page, within the wait,

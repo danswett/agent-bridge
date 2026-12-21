@@ -21,13 +21,21 @@ Source baseline: [main e7015c60][baseline]. Existing foundations:
 | [FleetLaunchCommands][launch-cli] | Single launch; add a batch adapter, not another launcher. |
 | [LaunchService][launcher] | A host-wide start-turn semaphore; it releases before registration follow. Narrow actual conflicts, not the registration wait. |
 | [LaunchRequestStore][requests] | Durable request binding, change notification, 24-hour results and 30-day used-ID retention; interrupted `Launching` becomes `Failed/restarted`, not proof of no effect. |
-| [FleetEndBatch][end-batch] | Explicit IDs, durable binding and child IDs, but serial execution and an audit-file lock spanning stops. Preserve replay evidence while removing long-held locks. |
+| [FleetEndBatch][end-batch] | [v1 foundation][implementation]: explicit IDs, durable binding and child IDs; eight per-profile slots, with binding/result locks outside stop waits. |
 | [Roster consumer boundary][boundary], [request index][q-index] | One fact surface; sessionless Q operations, exact activation and coverage. These are contracts, not proof every producer/consumer is wired. |
 
 This note supersedes the earlier draft's per-machine status polling/probes,
 app exception of N single calls, new PowerShell adapters, policy-audit gate,
 fleet-worker-only end scope, 50/32-item policy ceilings and restart warm-up refusal.
 Those are not Phase 1 requirements. Existing live guards are not disabled by a doc.
+
+The v1 foundation preserves replay identities and safety: request/session exclusion keeps conflict waiters outside dispatch slots; synchronous preparation uses the bounded executor.
+Exclusive `/exit` typing has a grace-sized queue bound: timeout refuses before dispatch without stop intents, recovery holds or termination.
+After acquisition, injection/exit get fresh grace; the CLI's 45-second receipt wait covers queue, grace and termination.
+Failed result writes cancel pending dispatch before logging; already-dispatched stops settle.
+Replays return committed rows and `unproved` for missing results without waiting or redispatching.
+This is not v2 admission, account-scoped Q/watch, parallel launch, filter end, technical-store migration or
+Phase 1 gate removal; those remain the shared-service work below.
 
 The [owner's phase update][phase] controls: own signed-in account and the existing
 owner kill switch are the only authorization gates. Grants, pins, role restrictions,
@@ -388,6 +396,7 @@ This docs slice adds no executable behavior and claims none of these tests ran.
    Unsupported options/old peers fail explicitly before claiming batch parity.
 
 [s1]: https://github.com/danswett/agent-bridge/issues/6376
+[implementation]: https://github.com/danswett/agent-bridge/issues/6408
 [epic]: https://github.com/danswett/agent-bridge/issues/6374
 [s0]: https://github.com/danswett/agent-bridge/issues/6375
 [s2]: https://github.com/danswett/agent-bridge/issues/6377

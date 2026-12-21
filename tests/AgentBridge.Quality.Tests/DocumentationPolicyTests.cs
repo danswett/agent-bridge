@@ -10,9 +10,13 @@ public class DocumentationPolicyTests
 
         Assert.Contains("`send_to_agent_session`", guide, StringComparison.Ordinal);
         Assert.Contains("Turning messaging on also asks for registration consent", guide, StringComparison.Ordinal);
-        Assert.Contains("not shipped here", guide, StringComparison.Ordinal);
+        Assert.Contains("**Claude Code / Codex:** confirm **Set up / Repair**", guide, StringComparison.Ordinal);
         Assert.Contains("no queue-clear control yet", guide, StringComparison.Ordinal);
         Assert.Contains("MCP `read_inbox` is not exposed yet", guide, StringComparison.Ordinal);
+        Assert.Contains("`agentMessaging.laneDelivery` defaults to `true`", guide, StringComparison.Ordinal);
+        Assert.Contains("Existing off/kill choices are preserved", guide, StringComparison.Ordinal);
+        Assert.Contains("only the installed product", guide, StringComparison.Ordinal);
+        Assert.DoesNotContain("risks, automatic MCP registration", guide, StringComparison.Ordinal);
         Assert.DoesNotContain("it currently refuses `unavailable`", guide, StringComparison.Ordinal);
         Assert.DoesNotContain("copilot mcp add", guide, StringComparison.Ordinal);
         Assert.DoesNotContain("claude mcp add", guide, StringComparison.Ordinal);

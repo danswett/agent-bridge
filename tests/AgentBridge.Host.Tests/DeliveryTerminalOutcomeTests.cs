@@ -31,6 +31,7 @@ public sealed class DeliveryTerminalOutcomeTests
                 Dispatch = (request, _) =>
                 {
                     request.HandoffText!();
+                    request.KeysGoing?.Invoke();
                     Submissions++;
                     FailWrite |= FailAfterSubmit;
                     return Task.FromResult(new ReplyResult(AnswerOutcome.Delivered));

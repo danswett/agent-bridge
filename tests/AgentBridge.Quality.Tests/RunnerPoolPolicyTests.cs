@@ -62,11 +62,13 @@ public sealed class RunnerPoolPolicyTests
         Assert.NotEmpty(RunnerPoolPolicy.Violations(yaml));
     }
 
-    [Fact]
-    public void A_failed_inventory_step_cannot_export_self_hosted_shards()
+    [Theory]
+    [InlineData("shards")]
+    [InlineData("ubuntu-product")]
+    public void A_failed_inventory_step_cannot_export_self_hosted_shards(string output)
     {
-        var yaml = Rewrite(s => Set((YamlMappingNode)Pool(s)["outputs"], "shards",
-            new YamlScalarNode("${{ steps.runner-pool.outputs.shards }}")));
+        var yaml = Rewrite(s => Set((YamlMappingNode)Pool(s)["outputs"], output,
+            new YamlScalarNode("${{ steps.runner-pool.outputs." + output + " }}")));
         Assert.NotEmpty(RunnerPoolPolicy.Violations(yaml));
     }
 

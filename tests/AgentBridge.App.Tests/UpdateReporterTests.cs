@@ -132,13 +132,90 @@ public sealed class UpdateReporterTests
         await checking;
     }
 
+    [Theory]
+    [InlineData(UpdatePhase.Checking, "closed")]
+    [InlineData(UpdatePhase.Checking, "send")]
+    [InlineData(UpdatePhase.Downloading, "timeout")]
+    [InlineData(UpdatePhase.Downloading, "cancelled")]
+    [InlineData(UpdatePhase.Downloading, "disconnected")]
+    public async Task Process_loss_recovers_the_durable_phase_as_failure_and_replays_it_after_transport_recovery(UpdatePhase phase, string fault)
+    {
+        var folder = Directory.CreateTempSubdirectory("update-journal-").FullName;
+        try
+        {
+            var file = Path.Combine(folder, "settings.json");
+            var prefs = new AppPreferences();
+            prefs.Save(file);
+            var saves = 0;
+            void Save(AppPreferences next) { next.Save(file); prefs = next; saves++; }
+            var time = new FakeTimeProvider(Make.T0);
+            await using var channel = new ReportChannel { Failure = fault };
+            await using var host = await Connect(channel, time);
+            var source = new PendingCheck();
+            source.Answer.SetResult("0.2.0");
+            var observed = new ObservedUpdater(source, time);
+            var manager = new HostManager(new InstallLayout("unused", "unused", "test"), new FakeTasks(), new FakeProcesses(),
+                _ => throw new InvalidOperationException("no host management"), userId: "test", userSid: "test");
+            var logs = new List<string>();
+            var auto = new AutoUpdater(observed, host, manager, () => prefs, Save, logs.Add, _ => null, time);
+            string? interrupted = null;
+            auto.StateChanged += () =>
+            {
+                if (auto.State.Phase == phase) { interrupted ??= File.ReadAllText(file); }
+            };
+            await observed.CheckAsync();
+            if (phase == UpdatePhase.Downloading)
+            {
+                source.Download = progress =>
+                {
+                    var before = saves;
+                    for (var i = 1; i <= 100; i++) { progress(i); }
+                    Assert.Equal(before, saves);
+                };
+                await observed.DownloadAsync(_ => { });
+            }
+            Assert.NotNull(interrupted);
+            File.WriteAllText(file, interrupted);
+            prefs = AppPreferences.Load(file);
+            var restarted = new AutoUpdater(new PendingCheck(), host, manager, () => prefs, Save, logs.Add, _ => null, time);
+            var last = restarted.State.Last;
+            Assert.NotNull(last);
+            Assert.Equal((UpdateOutcome.Failed, "0.1.0", phase.ToString().ToLowerInvariant()), (last.Outcome, last.From, last.Step));
+            Assert.Equal(phase == UpdatePhase.Downloading ? "0.2.0" : null, last.To);
+            Assert.Contains("restarted", last.Reason, StringComparison.Ordinal);
+            Assert.Null(last.Request);
+            Assert.Equal(UpdatePhase.Idle, restarted.State.Phase);
+            Assert.Null(restarted.State.Progress);
+            Assert.Contains(logs, line => line.Contains("interrupted", StringComparison.Ordinal));
+            using var reporter = new UpdateReporter(host, restarted, logs.Add);
+            await reporter.ReportAsync();
+            Assert.Empty(channel.Accepted);
+
+            channel.Failure = null;
+            time.Advance(TimeSpan.FromSeconds(5));
+            await Wait.UntilAsync(() => !channel.Accepted.IsEmpty, "the recovered outcome replayed");
+
+            Assert.Equal(last, Assert.Single(channel.Accepted).State.Last);
+            prefs = AppPreferences.Load(file);
+            var again = new AutoUpdater(new PendingCheck(), host, manager, () => prefs, Save, logs.Add, _ => null, time);
+            Assert.Equal(last, again.State.Last);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     sealed class PendingCheck : IUpdater
     {
         public readonly TaskCompletionSource<string?> Answer = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public string? InstalledVersion => "0.1.0";
         public string? Ready => null;
         public Task<string?> CheckAsync() => Answer.Task;
-        public Task DownloadAsync(Action<int> progress) => throw new InvalidOperationException("no download");
+        public Action<Action<int>>? Download;
+        public Task DownloadAsync(Action<int> progress)
+        {
+            if (Download is not { } download) { throw new InvalidOperationException("no download"); }
+            download(progress);
+            return Task.CompletedTask;
+        }
         public void ApplyAndRestart(string version, Action? handedOver = null) => throw new InvalidOperationException("no install");
     }
 

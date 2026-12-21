@@ -91,6 +91,71 @@ public sealed class NativeInputSetupTests
         Assert.Equal(inconclusive, NativeInputSetup.CanQuarantineHistoryForeground(
             hostedArm64, foregroundMatches, DateTimeOffset.Parse(now, System.Globalization.CultureInfo.InvariantCulture)));
 
+    // Each sample is "<ms>:<shape S><history drawn D><content in view V><r rendered frame, e scroll event><q in the quiet>".
+    static (NativeInputSetup.BlankRun Run, string? Why) Burst(string samples)
+    {
+        var run = new NativeInputSetup.BlankRun();
+        string? why = null;
+        foreach (var sample in samples.Split(','))
+        {
+            var (ms, s) = (long.Parse(sample.Split(':')[0], System.Globalization.CultureInfo.InvariantCulture), sample.Split(':')[1]);
+            why ??= run.Observe(shape: s[0] == 'S', drawnHistory: s[1] == 'D', inView: s[2] == 'V', scrolling: !s.EndsWith('q'), rendered: s[3] == 'r', ms);
+        }
+        return (run, why);
+    }
+
+    // #4301: the Dec 18 release train's Arm64 trace had one rendered frame with rows realised and none in view; it failed four checks.
+    [Theory]
+    [InlineData("0:SDVr,16:SD-r,33:SDVr", 1, 0, 0, 1, 1)]                    // that frame: measured, 0 ms known blank
+    [InlineData("0:SDVr,16:SD-r,400:SDVr", 1, 0, 0, 1, 1)]                   // and a hitch before the next frame is not the view's
+    [InlineData("0:S--r,8:S--e,16:S--r,33:S--r,100:S--r,116:SDVr", 4, 100, 100, 5, 1)] // exactly the bound: within it
+    [InlineData("0:S--r,50:SDVr,60:S--r,70:S--e,90:S--r,95:SDVe,99:S--r", 2, 30, 30, 5, 3)] // a drawn sample ends a run; the worst is kept
+    [InlineData("0:S--r,90:S--r,95:SDVr,100:S--r,180:S--r,185:SDVr,190:S--r,270:S--r", 2, 90, 250, 6, 3)] // exactly the total bound: within it
+    [InlineData("0:SDVr,16:SDVr", 0, 0, 0, 0, 0)]
+    public void A_blank_view_while_scrolling_is_measured_and_within_both_bounds_fails_nothing(string samples, int frames, long ms, long total, int blank, int runs)
+    {
+        var (run, why) = Burst(samples);
+
+        Assert.Null(why);
+        Assert.False(run.Exceeded || run.TotalExceeded);
+        Assert.Equal((frames, ms, total, blank, runs), (run.WorstFrames, run.WorstMs, run.TotalMs, run.Samples, run.Runs));
+        Assert.Equal($"worst blank run {frames} rendered frames over {ms} ms, bound 100 ms; {total} ms blank in {runs} runs, bound 250 ms; {blank} blank samples", run.ToString());
+    }
+
+    // #8382's review: every run under the single-run bound, and the view flickering blank all the same.
+    [Theory]
+    [InlineData("0:S--r,90:S--r,95:SDVr,100:S--r,180:S--r,185:SDVr,190:S--r,270:S--r,275:SDVr,280:S--r,281:S--r")] // 90+80+80+1 ms
+    [InlineData("0:S--r,90:S--e,95:SDVe,100:S--r,190:S--e,195:SDVe,200:S--r,290:S--e")]                             // three runs of 90 ms
+    public void Many_short_blank_runs_that_add_up_past_the_total_bound_fail_though_none_is_over_its_own(string samples)
+    {
+        var (run, why) = Burst(samples);
+
+        Assert.Equal("blank runs over the total bound", why);
+        Assert.False(run.Exceeded);
+        Assert.Equal(TimeSpan.FromMilliseconds(250), NativeInputSetup.BlankRun.TotalBound);
+    }
+
+    [Theory]
+    [InlineData("0:S--r,16:S--r,101:S--r,116:SDVr", "a blank run over the bound")]  // 101 ms known blank
+    [InlineData("0:S--r,50:S--r,101:SDVr,200:S--r,301:S--e", "a blank run over the bound")] // a later run, ended by a scroll event's sample
+    [InlineData("0:SDVr,16:SD-rq", "blank in the quiet")]                             // nothing is moving: one blank frame is a flash
+    [InlineData("0:S--r,16:S--rq", "blank in the quiet")]                             // a run carried into the quiet
+    [InlineData("0:SDVr,16:-DVr", "broken shape")]                                    // the extent shrank or rows went missing
+    [InlineData("0:---r", "broken shape")]
+    [InlineData("0:S-Vr", "no drawn history")]                                        // something in view but no history: not blank
+    public void A_blank_run_over_the_bound_or_any_other_invalid_sample_fails_and_says_why(string samples, string why) =>
+        Assert.Equal(why, Burst(samples).Why);
+
+    [Fact]
+    public void The_bound_is_a_tenth_of_a_second_and_a_run_once_over_it_stays_failed()
+    {
+        Assert.Equal(TimeSpan.FromMilliseconds(100), NativeInputSetup.BlankRun.Bound);
+        var run = new NativeInputSetup.BlankRun();
+        run.Observe(true, true, false, true, true, 0);
+        Assert.Equal("a blank run over the bound", run.Observe(true, true, false, true, true, 150));
+        Assert.Equal("a blank run over the bound", run.Observe(true, true, true, true, true, 166));
+    }
+
     [Fact]
     public void A_background_window_fails_before_any_later_input()
     {
