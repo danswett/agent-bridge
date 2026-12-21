@@ -1317,7 +1317,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await LaptopOnlineAsync();
         var opened = link.OpenedTo(LaptopId);
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
 
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
 
@@ -1334,7 +1334,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         laptopHost.On(LaunchProtocol.Options, _ => fail ? throw new InvalidOperationException("the catalog could not be read") : LaptopOptions());
         await LaptopOnlineAsync();
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
         ui.Post(() => launch.Resume = launch.Resumes.Single(r => r.Value == $"@{LaptopId}/{Brought}"));
@@ -1355,7 +1355,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await LaptopOnlineAsync();
         localHost.Capabilities.Add(TransferProtocol.ServeCapability);
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
         await Wait.UntilAsync(() => laptopHost.Sent(LaunchProtocol.Options).Count > 0 && fleet.Loopback()!.Host.LaunchOptionsCache.Options is not null, "the laptop asked, this machine answered");
         Assert.False(launch.ShowSourcesIncomplete);
@@ -1376,7 +1376,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         link.Keyless.Add(LaptopId);
         var opened = link.OpenedTo(LaptopId);
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
 
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
 
@@ -1395,7 +1395,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await LaptopOnlineAsync();
         serves = true;
         var launch = LaunchPage.Open(main, ui);
-        await Wait.UntilAsync(() => launch.Machines.Count == 2 && launch.ShowForm, "both machines");
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
 
         ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
 
