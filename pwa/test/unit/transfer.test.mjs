@@ -4,8 +4,9 @@ import { P256KeyPair } from '../../js/noise-p256.js';
 import { deviceIdOf } from '../../js/identity.js';
 import { fromBase64url, toBase64url } from '../../js/blobs.js';
 import { fromUtf8, utf8 } from '../../js/bytes.js';
-import { TRANSFER, collectRemote, collectingRemote, commandKey, macOf, signTransfer, signTrust } from '../../js/transfer.js';
-import { checkLaunch, readLaunchResult } from '../../js/launch.js';
+import { TRANSFER, collectRemote, collectingRemote, commandKey, macOf, signBypass, signTransfer, signTrust } from '../../js/transfer.js';
+import { BYPASS, checkLaunch, readLaunchOptions, readLaunchResult } from '../../js/launch.js';
+import { shownDigest } from '../../js/escaped.js';
 import { HostClient } from '../../js/host-client.js';
 import { LaunchService } from '../../js/launch-service.js';
 
@@ -59,6 +60,23 @@ test('a folder-trust answer is signed for one choice on one question, for the ma
   // verifies this very command).
   assert.equal(signed.mac, toBase64url(await macOf(await commandKey(machine, me.public, deviceId, machineId), bytes)));
   assert.equal(signed.mac, 'OO_ZAWL1C15dpDTn1IcnT-RZXcsEtdN-9poKPLlx5bA');
+});
+
+// #1008: the yes is for one launch, as its request and target.session, and for Claude's own words, as the host's TrustProtocol.BypassShown.
+test("a Bypass Permissions yes is signed for one launch and for the warning's own words", async () => {
+  const [me, machine] = await Promise.all([phone(), source()]);
+  const [deviceId, machineId] = await Promise.all([deviceIdOf(me.public), deviceIdOf(machine.public)]);
+  assert.equal(await shownDigest(BYPASS.warning), BYPASS.shown);
+  const request = '7d0f3a2e-1c4b-4d5e-8f60-112233445566';
+  const signed = await signBypass({ key: me, deviceId, machinePublic: machine.public, request, now: 1793300000 * 1000 });
+  assert.deepEqual(JSON.parse(fromUtf8.decode(fromBase64url(signed.body))), {
+    v: 1, action: 'launch.bypass:accept', request,
+    principal: { kind: 'user', device: deviceId },
+    target: { machine: machineId, session: request, shown: BYPASS.shown },
+    to: machineId, issuedAt: 1793300000, expiresAt: 1793300300,
+  });
+  assert.equal(readLaunchOptions({ bypass: true }).bypass, true);
+  assert.equal(readLaunchOptions({ bypass: 'yes' }).bypass, false);
 });
 
 test('only the machine a command is for can make its key, from its side of the exchange', async () => {

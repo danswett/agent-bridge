@@ -64,8 +64,9 @@ export class LaunchService extends AnswerService {
   watch(hostId, fn) { return super.watch(hostId, LAUNCH, '', fn); }
 
   // Presses Launch with session.launch's settings (everything but request). While one is on
-  // its way it is returned as is, and nothing more is sent.
-  submit({ hostId, launch }) { return super.submit({ hostId, sessionId: LAUNCH, questionId: '', answer: launch }); }
+  // its way it is returned as is, and nothing more is sent. request: the press's own, when
+  // something signed for it goes with the launch (a Bypass Permissions yes, #1008); else a new one.
+  submit({ hostId, launch, request = null }) { return super.submit({ hostId, sessionId: LAUNCH, questionId: '', answer: launch, request }); }
 
   resend(hostId) { return super.resend(hostId, LAUNCH, ''); }
 }

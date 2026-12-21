@@ -566,6 +566,33 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         Assert.DoesNotContain("--settings", args);
     }
 
+    // #1008: launch.options says bypass only to a caller whose yes would be taken, so no device offers a warning whose yes refuses the launch.
+    [Fact]
+    public async Task Launch_options_offer_the_Bypass_Permissions_warning_only_to_a_persons_approved_device_while_the_setting_is_on()
+    {
+        var answers = ServeTrust(Trusting());
+        await using var other = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "Other host", "host");
+        var ch = await OpenAsync();
+        async Task<bool> Offered(SecureChannel c) => (await RequestAsync(c, LaunchProtocol.Options, new { })).TryGetProperty("bypass", out var b) && b.GetBoolean();
+
+        Assert.True(await Offered(ch));
+        trustLauncher.RemoteFolderTrust = false;
+        Assert.False(await Offered(ch));
+        trustLauncher.RemoteFolderTrust = true;
+        trustLauncher.TrustDevices = [];
+        Assert.False(await Offered(ch));
+        // Even approved, a machine of the account is not a person's device.
+        await other.Relay.WaitForPeerAsync(p => p.Id == host.Id, Patience);
+        trustLauncher.TrustDevices = [Wire.DeviceId(client.Key.Public), Wire.DeviceId(other.Key.Public)];
+        Assert.False(await Offered(await other.Hub.OpenAsync(host.Id)));
+        Assert.True(await Offered(ch));
+        var piped = await new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers }
+            .HandleAsync(new PipeChannel(), LaunchProtocol.Options, JsonSerializer.SerializeToElement(new { }));
+        Assert.Null(Assert.IsType<LaunchOptions>(piped).Bypass);
+        // The same digest the PWA's BYPASS.shown pins (pwa/test/unit/transfer.test.mjs), so a device never signs other words.
+        Assert.Equal("f393d5816894840d6761ac363bc00517e4167be73f44358bbda66b5053082f11", TrustProtocol.BypassShown);
+    }
+
     // #995, Creative 6680283740: a worker that did not start is not a window that changed. The
     // refusal says so in fixed words, never the exception's, and the question stays answerable.
     [Fact]

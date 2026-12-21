@@ -43,8 +43,8 @@ import { USAGE } from './usage.js';
 import { UPDATE } from './update.js';
 import { SIGN_IN_DEVICES } from './signin-devices.js';
 import { DIAGNOSTICS } from './diagnostics.js';
-import { LAUNCH, TRUST, checkLaunch, flattenPrompt, trustAction } from './launch.js';
-import { TRANSFER, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
+import { BYPASS, LAUNCH, TRUST, checkLaunch, flattenPrompt, trustAction } from './launch.js';
+import { TRANSFER, signBypass, signEscapedApproval, signTransfer, signTrust, signUpdateNow } from './transfer.js';
 import { ESCAPED_CAPABILITY } from './escaped.js';
 import { P256KeyPair } from './noise-p256.js';
 import { deviceIdOf } from './identity.js';
@@ -600,6 +600,18 @@ export class DemoHost {
     result.then((r) => { if (!scripted?.drop) { reply(r); } });
   }
 
+  // #1008: as a host checks a Bypass Permissions yes: taken only where launch.options offers it, signed for this launch and these words.
+  #bypassRefusal(data) {
+    if (!data.bypass) { return null; }
+    if (!this.launchOptions.bypass) { return 'Bypass Permissions is confirmed from a device only while launch.remoteFolderTrust is on; answer at the machine'; }
+    let body = null;
+    try { body = JSON.parse(fromUtf8.decode(fromBase64url(data.bypass.body ?? ''))); } catch { body = null; }
+    if (body?.action !== BYPASS.action) { return `the command is for ${body?.action ?? 'nothing'}, not ${BYPASS.action}`; }
+    if (body.request !== data.request || body.target?.session !== data.request) { return 'the command is for another launch'; }
+    if (body.target?.shown !== BYPASS.shown) { return 'the command is not for the Bypass Permissions warning this machine shows'; }
+    return body.to === this.machine.id ? null : 'the command is for another machine to act on';
+  }
+
   // As a host decides: what it does not offer is refused, in its words; otherwise the session
   // starts in the workspace (or the resumed session's folder) and is upserted.
   #decideLaunch(data, scripted) {
@@ -613,7 +625,7 @@ export class DemoHost {
       };
       return { outcome: scripted.outcome, reason: scripted.reason ?? reasons[scripted.outcome] ?? 'from a newer host', ...(scripted.session ? { session: scripted.session } : {}), ...(scripted.trust ? { trust: this.askTrust(scripted.trust) } : {}), ...(scripted.outcome === 'unconfirmed' ? this.#launchedFor(data) : {}) };
     }
-    const problem = checkLaunch(data);
+    const problem = checkLaunch(data) ?? this.#bypassRefusal(data);
     if (problem) { return { outcome: 'refused', reason: problem }; }
     if (data.transfer) { return this.#decideTransfer(data); }
     const resume = data.resume ? o.resumable.find((r) => r.id === data.resume) : null;
@@ -1301,13 +1313,14 @@ export async function demoTrust(host, client) {
   host.key ??= await P256KeyPair.generate();
   const deviceId = await deviceIdOf(me.public);
   const machinePublic = host.key.public;
+  // The demo machine's id is not its key's: the body names it as the host would read it.
+  const named = (command) => {
+    const body = JSON.parse(fromUtf8.decode(fromBase64url(command.body)));
+    return { ...command, body: toBase64url(new TextEncoder().encode(JSON.stringify({ ...body, target: { ...body.target, machine: host.machine.id }, to: host.machine.id }))) };
+  };
   return {
-    sign: async (question, choice) => {
-      const command = await signTrust({ key: me, deviceId, machinePublic, question, choice });
-      // The demo machine's id is not its key's: the body names it as the host would read it.
-      const body = JSON.parse(fromUtf8.decode(fromBase64url(command.body)));
-      return { ...command, body: toBase64url(new TextEncoder().encode(JSON.stringify({ ...body, target: { ...body.target, machine: host.machine.id }, to: host.machine.id }))) };
-    },
+    sign: async (question, choice) => named(await signTrust({ key: me, deviceId, machinePublic, question, choice })),
+    signBypass: async (request) => named(await signBypass({ key: me, deviceId, machinePublic, request })),
     answer: (data) => { const c = client(); return c ? c.answerTrust(data) : Promise.reject(new Error('not connected')); },
   };
 }

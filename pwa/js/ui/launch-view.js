@@ -22,7 +22,8 @@
 // choice (../transfer.js); otherwise it says to answer at the machine, and how to allow it.
 import { h } from './dom.js';
 import { ago } from './time.js';
-import { ASK, ALLOW_ALL, FLEET_NAME, MAX_PROMPT, TRUST, checkLaunch } from '../launch.js';
+import { ASK, ALLOW_ALL, BYPASS, FLEET_NAME, MAX_PROMPT, TRUST, asksBypass, checkLaunch } from '../launch.js';
+import { openSheet } from './sheet.js';
 import { LaunchFollow, sameQuestion, samePrompt } from '../launch-follow.js';
 import { choiceLabel } from '../launch-machines.js';
 import { LINGER_READ_MS } from './receipt.js';
@@ -840,6 +841,28 @@ export class LaunchPanel {
       this.#local({ text: `Not launched: ${sentence(problem)}`, tone: 'bad' });
       return;
     }
+    // #1008: Claude's own warning, shown whole before the launch where the machine takes this device's yes; signed for this press's request.
+    let request = null;
+    if (asksBypass(this.#options, launch) && target.trust?.signBypass) {
+      const selection = this.#selection;
+      this.#signing = true;
+      this.#lock();
+      try {
+        if (!await confirmBypass(target.machineName)) {
+          this.#local({ text: "Not launched: Claude's Bypass Permissions warning was not accepted.", tone: 'bad' });
+          return;
+        }
+        request = globalThis.crypto.randomUUID();
+        launch.bypass = await target.trust.signBypass(request);
+      } catch (e) {
+        this.#local({ text: `Not launched: couldn't sign the yes for ${target.machineName}: ${sentence(e?.message ?? String(e))}`, tone: 'bad' });
+        return;
+      } finally {
+        this.#signing = false;
+        this.#lock();
+      }
+      if (this.#selection !== selection || this.#target !== target) { return; }
+    }
     if (launch.transfer) {
       // Signed once, for this press: a resend carries the same command, which the machine the
       // session is on acts on once.
@@ -865,7 +888,7 @@ export class LaunchPanel {
     this.#jumped = null;
     this.#localLine = null;
     this.launched(target.hostId);
-    this.service.submit({ hostId: target.hostId, launch });
+    this.service.submit({ hostId: target.hostId, launch, request });
   }
 
 
@@ -1244,4 +1267,18 @@ export class LaunchPanel {
     const off = this.#pending(entry) || this.#signing || !!this.#target?.held;
     if (off) { this.els.launch.setAttribute('aria-disabled', 'true'); } else { this.els.launch.removeAttribute('aria-disabled'); }
   }
+}
+// #1008: Claude's Bypass Permissions warning, word for word, with its own two answers. Resolves true only on Yes, I accept.
+function confirmBypass(machineName) {
+  return new Promise((resolve) => {
+    let yes = false;
+    const no = h('button', { type: 'button', class: 'button secondary', onclick: () => sheet.close() }, 'No, exit');
+    const accept = h('button', { type: 'button', class: 'button primary', onclick: () => { yes = true; sheet.close(); } }, 'Yes, I accept');
+    const content = [
+      h('p', null, `Claude on ${machineName ?? 'the machine'} starts with Allow all, and shows this warning first. Your answer here is its answer there:`),
+      h('p', { class: 'trust-warning bypass-warning' }, BYPASS.warning),
+    ];
+    const sheet = openSheet({ title: "Claude's Bypass Permissions warning", kind: 'alert', cancelLabel: null, content, footer: [no, accept], initialFocus: no,
+      onClose: () => resolve(yes) });
+  });
 }
