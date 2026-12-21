@@ -12,6 +12,8 @@ public sealed class RoleSeatBackend
     internal TableRoleSeatStore? Store { get; }
     // Review records (review-records.md), their own table and fence; null unless Relay:ReviewRecords:Enabled.
     internal TableReviewRecordStore? Reviews { get; }
+    // The launch index's scope key (launchIndexV1), derived from TokenKey like the partitions; null leaves the index off.
+    internal byte[]? LaunchScopeKey { get; }
 
     public RoleSeatBackend(RelayOptions options)
     {
@@ -19,6 +21,8 @@ public sealed class RoleSeatBackend
         Reviews = CreateReviews(options);
         // The account kill is the seat fence's; it is mirrored onto the review fence before a kill or unkill completes.
         if (Store is { } seats && Reviews is { } reviews) { seats.AuthorityChanged = (account, ct) => MirrorAsync(seats, reviews, account, ct); }
+        LaunchScopeKey = Store is not null && options.RoleSeats.LaunchIndex
+            ? HMACSHA256.HashData(Convert.FromBase64String(options.TokenKey!), "agent-bridge launch index scope v1"u8) : null;
     }
 
     internal static async Task<bool> MirrorAsync(TableRoleSeatStore seats, TableReviewRecordStore reviews, string account, CancellationToken ct) =>
