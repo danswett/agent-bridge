@@ -219,7 +219,7 @@ static partial class SelfTest
                 check(view.PinReleases == releases && view.FollowsConversationEnd,
                     $"streaming reply at the end, pointer over, {(wheel ? "wheel down at the end" : "no wheel")}: the end stays followed (the app heard {view.WheelsHeard - wheelsBefore} notches; pin releases {view.PinReleases - releases}; pin {view.PinState()})");
                 check(true, $"streaming reply at the end, pointer over, {(wheel ? "wheel down at the end" : "no wheel")} (report-only; {landed} of 12 lines landed, start pin {startPin}): rests {scroll.ScrollableHeight - scroll.VerticalOffset:0.#} from the end; "
-                    + $"short of the end on {measure.ShortFrames} of {measure.Frames} frames, by up to {measure.WorstGap:0.#}; moved back up by up to {measure.WorstBack:0.#}; pin releases {view.PinReleases - releases}; pin {view.PinState()}");
+                    + $"short of the end on {measure.ShortFrames} of {measure.Frames} frames, by up to {measure.WorstGap:0.#}; moved back up by up to {measure.WorstBack:0.#}, of which {measure.WorstRetreat:0.#} was the view leaving the end and not the extent falling with it; pin releases {view.PinReleases - releases}; pin {view.PinState()}");
             }
             await StreamAtEnd(wheel: false);
         }
