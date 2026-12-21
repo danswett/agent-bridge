@@ -31,6 +31,8 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
     AgentLiteSender? sender;
     TimeProvider? clock;
     TimeSpan ackTimeout = TimeSpan.FromSeconds(30);
+    Action? onSign;
+    Func<CancellationToken, Task<LiteAck>>? probeReply;
     bool probesLost;
 
     public UnconfirmedSendBoundaryTests()
@@ -174,6 +176,56 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
         Assert.Equal(sent, link.Sends);
     }
 
+    // Making the key can wait on its file lock: messaging switched off or a credential revoked meanwhile sends no probe.
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_lookup_whose_key_outlasts_the_mode_or_the_credential_sends_no_probe(bool modeOff)
+    {
+        ReceiveThen("channel-loss", probesLost: true);
+        var result = await RunAsync();
+        var sent = link.Sends;
+        onSign = () => { if (modeOff) { mode.On = false; } else { credentials.Revoke("sender-session", "test"); } };
+
+        var reply = await sender!.ReceiptAsync(credentials.Check(token, ancestry).Accepted!, result.Reply.Request, default);
+
+        Assert.Equal(modeOff ? "lookup:off" : "lookup:" + AgentLiteSender.NoCredential, reply!.Code);
+        Assert.Equal(sent, link.Sends);
+    }
+
+    // Messaging switched off cancels the probe; switched on again before the probe unwinds, it is still off, never a timeout.
+    [Fact]
+    public async Task A_lookup_cancelled_by_messaging_off_stays_off_when_messaging_comes_back()
+    {
+        ReceiveThen("channel-loss", probesLost: true);
+        var result = await RunAsync();
+        probesLost = false;
+        probeReply = async ct =>
+        {
+            mode.On = false;
+            try { await Task.Delay(Timeout.Infinite, ct); }
+            finally { mode.On = true; }
+            throw new InvalidOperationException();
+        };
+
+        Assert.Equal(new LiteReceiptReply("unknown", "lookup:off", result.Reply.Request), await ReceiptAsync(result.Reply.Request));
+    }
+
+    // The record lives 120 s from the send: at exactly 120 s it is gone.
+    [Fact]
+    public async Task A_lookup_at_exactly_the_send_s_120_seconds_is_refused_as_unknown()
+    {
+        var fake = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        clock = fake;
+        var start = fake.GetUtcNow();
+        ReceiveThen("lost-before", probesLost: true);
+        var result = await RunTickingAsync(fake);
+        var sent = link.Sends;
+
+        fake.Advance(start + TimeSpan.FromSeconds(120) - fake.GetUtcNow());
+
+        var refused = await Assert.ThrowsAsync<ArgumentException>(() => ReceiptAsync(result.Reply.Request));
+        Assert.StartsWith("refused: unknownRequest", refused.Message);
+        Assert.Equal(sent, link.Sends);
+    }
     // The send's own lookups wait LookupGap on the fake clock between probes: tick it until the send returns.
     async Task<(int Exit, LiteSendReply Reply, string Error)> RunTickingAsync(FakeTimeProvider fake)
     {
@@ -199,6 +251,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
             {
                 link.Probes++;
                 if (this.probesLost) { throw new IOException("probe lost"); }
+                if (probeReply is { } replace) { return await replace(ct); }
                 return await (restartAfter ? new LiteReceiver(new Mode(), delivery) : receiver).ReceiveAsync(channel, JsonSerializer.SerializeToElement(request), ct);
             }
             if (failure == "lost-before") { throw new IOException("private transport detail"); }
@@ -219,7 +272,7 @@ public sealed class UnconfirmedSendBoundaryTests : IDisposable
     {
         var point = key.ExportParameters(false).Q;
         sender = new AgentLiteSender(mode, link, credentials.IsLive,
-            () => (new EcdsaEnvelopeSigner(key), [0x04, .. point.X!, .. point.Y!]), StaticKey,
+            () => { onSign?.Invoke(); return (new EcdsaEnvelopeSigner(key), [0x04, .. point.X!, .. point.Y!]); }, StaticKey,
             time: clock, ackTimeout: ackTimeout, watchEvery: TimeSpan.FromMilliseconds(1)) { LookupGap = TimeSpan.FromMilliseconds(10) };
         using var output = new StringWriter();
         using var error = new StringWriter();

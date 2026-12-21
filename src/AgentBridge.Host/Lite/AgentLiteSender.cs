@@ -326,7 +326,7 @@ public sealed class AgentLiteSender(
         return sent;
     }
 
-    void Prune() { var now = time.GetUtcNow(); unsure.RemoveAll(u => u.Until < now); }
+    void Prune() { var now = time.GetUtcNow(); unsure.RemoveAll(u => u.Until <= now); }
 
     // What the first attempt of this credential's own unconfirmed send became on the target: one signed probe (empty data, the receipt
     // action) on the same link, which the receiver answers from its replay memory and never delivers. Null for an id this credential has no
@@ -340,7 +340,11 @@ public sealed class AgentLiteSender(
         bool Open() => record.Peer != link.Self && mode is FleetMode fleet ? fleet.RelayOn : mode.On;
         if (!mode.On || !Open()) { return Unknown("off"); }
         if (!credentialLive(caller)) { return Unknown(NoCredential); }
-        if (signer() is not { } key) { return Unknown(NoSigner); }
+        var signed = signer();
+        // Making the key can wait on its file lock: messaging turned off or a credential revoked meanwhile probes nothing.
+        if (!mode.On || !Open()) { return Unknown("off"); }
+        if (!credentialLive(caller)) { return Unknown(NoCredential); }
+        if (signed is not { } key) { return Unknown(NoSigner); }
         byte[] probe;
         try { probe = LiteProfile.SealReceipt(record.From, new LiteTarget(record.Peer, record.Session, Zero12), request, time.GetUtcNow().ToUnixTimeSeconds(), key.Sign); }
         catch (EnvelopeException) { return Unknown(Malformed); }
@@ -351,13 +355,14 @@ public sealed class AgentLiteSender(
         using var timeout = new CancellationTokenSource(ackTimeout, time);
         using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
         using var watching = new CancellationTokenSource();
-        // Messaging switched off while the probe waits cancels it, like a send.
+        var switchedOff = false;
+        // Messaging switched off while the probe waits cancels it, like a send, and stays off even if it comes back before the probe unwinds.
         async Task WatchAsync()
         {
             try
             {
                 using var tick = new PeriodicTimer(watchEvery, time);
-                while (await tick.WaitForNextTickAsync(watching.Token).ConfigureAwait(false)) { if (!Open()) { flight.Cancel(); return; } }
+                while (await tick.WaitForNextTickAsync(watching.Token).ConfigureAwait(false)) { if (!Open()) { switchedOff = true; flight.Cancel(); return; } }
             }
             catch (OperationCanceledException) { }
         }
@@ -380,8 +385,8 @@ public sealed class AgentLiteSender(
                 _ => Unknown("unreadable"),
             };
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Unknown(Open() ? "timeout" : "off"); }
-        catch (Exception e) when (e is not OperationCanceledException) { return Unknown(!Open() ? "off" : e is LitePeerOfflineException ? "offline" : e is TimeoutException ? "timeout" : "channel-lost"); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return Unknown(switchedOff || !Open() ? "off" : "timeout"); }
+        catch (Exception e) when (e is not OperationCanceledException) { return Unknown(switchedOff || !Open() ? "off" : e is LitePeerOfflineException ? "offline" : e is TimeoutException ? "timeout" : "channel-lost"); }
         finally { watching.Cancel(); await watcher.ConfigureAwait(false); }
     }
 
