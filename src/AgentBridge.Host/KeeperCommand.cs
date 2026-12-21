@@ -23,6 +23,8 @@ public static class KeeperCommand
     // F25 #7807: a `copilot --acp` that never answers initialize or session/new ends this keeper (and its runtime) rather than living forever
     // unnamed. Under the host's own give-up (HeadlessLauncher CommitWait + KeeperGiveUp), so the keeper's own exit is normally what the host sees.
     internal static readonly TimeSpan NegotiateWithin = TimeSpan.FromMinutes(3);
+    // #9043: inside the host's ResumeWait (2 min), so a refused claim is the keeper's answer, not the host's timeout.
+    internal static readonly TimeSpan ResumeClaimWithin = TimeSpan.FromSeconds(60), ResumeClaimPoll = TimeSpan.FromMilliseconds(500);
     static KeeperRuntimeJob? Job;
 
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter error)
@@ -65,6 +67,7 @@ public static class KeeperCommand
         KeeperHostDetails? host = null;
         AcpRuntime? runtime = null;
         Task? linking = null;
+        FileStream? claimed = null;
         try
         {
             return await KeeperMain.RunAsync(launch, Environment.ProcessId.ToString(CultureInfo.InvariantCulture), Job.EnterSelf,
@@ -76,6 +79,13 @@ public static class KeeperCommand
                 },
                 async (info, ct) =>
                 {
+                    // #9043: a resume claims its session's drain lock before it loads the session, so it never loads alongside a keeper an
+                    // update left alive (that one holds the lock until it exits). Still held past the bound, the resume fails closed.
+                    if (launch.Resume is { } resuming)
+                    {
+                        claimed = await KeeperDrain.ClaimAsync(Path.Combine(host!.Store, "drain-locks"), host.Account, resuming, ResumeClaimWithin, ResumeClaimPoll, ct);
+                        if (claimed is null) { return NotLoaded("drain-lock-held: another keeper still holds this session"); }
+                    }
                     runtime = AcpRuntime.Start(info);
                     // The adapter starts the one reader (NegotiateAsync); a second would race it on the runtime's output.
                     var acp = new AcpClient(runtime);
@@ -110,7 +120,7 @@ public static class KeeperCommand
                             await forms.ReportAllAsync(over, c2, KeeperQuestionReports.TakesContent(ack));
                             return null;
                         }, c),
-                        session => Drain(host!, session, adapter, error, d => Volatile.Write(ref opened, d)), link.Events, async () => await runtime.DisposeAsync(), ct,
+                        session => Drain(host!, session, adapter, error, d => Volatile.Write(ref opened, d), Take(ref claimed, session == launch.Resume)), link.Events, async () => await runtime.DisposeAsync(), ct,
                         e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"),
                         // The runtime exiting before the session to resume was loaded is a failed resume too (§7.6: exit 9 and its line).
                         exit => launch.Resume is null || adapter.SessionId is not null ? exit : NotLoaded($"acp:runtime-exited ({exit})"));
@@ -131,6 +141,7 @@ public static class KeeperCommand
         }
         finally
         {
+            claimed?.Dispose();
             // Cleanup never masks the keeper's exit code: a failure here is logged, and the code (or the exception) above stands.
             try { if (runtime is not null) { await runtime.DisposeAsync(); } }
             catch (Exception e) { error.WriteLine($"keeper: closing the runtime failed: {e.GetType().Name}"); }
@@ -185,10 +196,20 @@ public static class KeeperCommand
     internal static (string Turn, DateTimeOffset Since, int Held)? Behind((string Turn, DateTimeOffset Since, int Held)? running, Func<Backlog?> backlog) =>
         running is { Held: > 0 } r && backlog() is { } b ? r with { Held = Math.Max(r.Held, b.Count) } : running;
 
-    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error, Action<KeeperDrain> opened)
+    // The resume's claim passes to the drain for the session it was taken for; for any other session it is let go.
+    static FileStream? Take(ref FileStream? claimed, bool same)
+    {
+        var taken = claimed;
+        claimed = null;
+        if (same) { return taken; }
+        taken?.Dispose();
+        return null;
+    }
+
+    static KeeperDrainHandle? Drain(KeeperHostDetails host, string session, CopilotAcpAdapter adapter, TextWriter error, Action<KeeperDrain> opened, FileStream? claimed)
     {
         var store = InboxStore.Open(host.Store, host.Account, () => DateTimeOffset.UtcNow);
-        var drain = KeeperDrain.TryOpen(Path.Combine(host.Store, "drain-locks"), store, host.Account, session, adapter, () => DateTimeOffset.UtcNow);
+        var drain = KeeperDrain.TryOpen(Path.Combine(host.Store, "drain-locks"), store, host.Account, session, adapter, () => DateTimeOffset.UtcNow, claimed);
         if (drain is null) { store.Dispose(); return null; }
         opened(drain);
         return KeeperDrainHandle.Of(drain, DrainEvery, e => error.WriteLine($"keeper: drain pass failed: {e.GetType().Name}"));
