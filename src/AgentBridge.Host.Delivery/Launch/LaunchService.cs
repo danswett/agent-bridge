@@ -1764,6 +1764,19 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         if (login) { environment["GH_TOKEN"] = null; environment["GITHUB_TOKEN"] = null; }
     }
 
+    // An explicit `login` source on Claude or Codex: clear, in the child only, what each reads ahead of its stored login, so an
+    // inherited API key or provider switch never bills instead (docs/design/agent-accounts.md). Absent, nothing is cleared.
+    static void ClearLoginOverrides(IDictionary<string, string?> environment, AgentKind kind)
+    {
+        string[] names = kind switch
+        {
+            AgentKind.Claude => ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"],
+            AgentKind.Codex => ["OPENAI_API_KEY", "CODEX_API_KEY"],
+            _ => [],
+        };
+        foreach (var name in names) { environment[name] = null; }
+    }
+
     // launch.agents.<agent>.account names a token (docs/design/agent-accounts.md): it must be listed in launch.tokens for copilot
     // or agency (both run the Copilot CLI), saved in this user's credential store, and pass the identity check against its
     // expectedLogin, else fallbackLogin (launch.copilotAccount, for copilot and Agency alike: a profile is not an account). The
@@ -2120,6 +2133,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // GH_TOKEN and GITHUB_TOKEN are left alone unless the source is `login`: the CLI prefers COPILOT_GITHUB_TOKEN, and the
             // session's own gh work needs them.
             if (copilotAccount is not null) { ApplyAccount(environment, copilotAccount, copilotLogin); }
+            else if (accountSource is { Login: true }) { ClearLoginOverrides(environment, plan.Launcher.Kind); }
             var spec = new StartSpec(plan.Executable, args, directory, environment);
             if (starter.CommandLine(spec, out var tooLong) is null)
             {

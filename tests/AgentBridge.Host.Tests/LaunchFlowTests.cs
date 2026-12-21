@@ -481,6 +481,31 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         }
     }
 
+    // An explicit login on Claude or Codex clears the variables each reads ahead of its stored login, so an inherited API key
+    // never bills instead; with no account set, nothing changes.
+    [Theory]
+    [InlineData("claude", true)]
+    [InlineData("claude", false)]
+    [InlineData("codex", true)]
+    [InlineData("codex", false)]
+    public async Task A_Claude_or_Codex_login_source_clears_its_api_key_overrides_in_the_child(string agent, bool explicitLogin)
+    {
+        locator.Installed[agent] = agent == "codex" ? @"C:\fake\codex.cmd" : @"C:\fake\claude.exe";
+        var config = explicitLogin ? WithAccount(agent, AgentAccount.StoredLogin) : Config();
+
+        await Launcher(config, account: new FakeAccount(LaunchAccount.Refuse("never"))).LaunchAsync(LaunchOf(agent) with { Prompt = "go" }, "phone");
+
+        var environment = Assert.Single(starter.Specs).Environment!;
+        var names = agent == "claude"
+            ? new[] { "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY" }
+            : new[] { "OPENAI_API_KEY", "CODEX_API_KEY" };
+        foreach (var name in names)
+        {
+            Assert.Equal(explicitLogin, environment.ContainsKey(name));
+            if (explicitLogin) { Assert.Null(environment[name]); }
+        }
+    }
+
     [Fact]
     public async Task A_Copilot_launch_hands_the_child_the_checked_token_and_leaves_GH_TOKEN_and_GITHUB_TOKEN_alone()
     {
