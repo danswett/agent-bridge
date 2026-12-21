@@ -322,6 +322,16 @@ export class SessionOrder {
         if (!live.has(s.order[i]) && !s.order[i].startsWith(`${ROLE_HOST}\n`)) { delete s.seenTurns[s.order[i]]; s.order.splice(i, 1); }
       }
     }
+    // The oldest backups go past the cap, never one of a session shown: its row may yet be its own.
+    const backups = Object.keys(s.adopted);
+    if (backups.length > MAX_KEYS) {
+      const live = new Set(all.map(keyOf));
+      let over = backups.length - MAX_KEYS;
+      for (const k of backups) {
+        if (over <= 0) { break; }
+        if (!live.has(k)) { delete s.adopted[k]; over--; changed = true; }
+      }
+    }
     if (changed) { this.#save(); }
   }
 
@@ -336,8 +346,6 @@ export class SessionOrder {
     const group = groupOf(s.groupRecords, own);
     if ((i >= 0 || j >= 0 || group !== null) && !s.adopted[own]) {
       s.adopted[own] = { role, pinned: i >= 0, listed: i >= 0 || j >= 0, group };
-      const keys = Object.keys(s.adopted);
-      for (const k of keys.slice(0, Math.max(0, keys.length - MAX_KEYS))) { delete s.adopted[k]; }
     }
     if (i >= 0 || j >= 0) {
       if (had) { this.#drop(own); } else if (i >= 0) { s.pinned[i] = role; } else { s.order[j] = role; }
@@ -529,6 +537,8 @@ export class SessionOrder {
     s.pinned = s.pinned.filter((k) => !gone(k));
     let changed = s.order.length + s.pinned.length !== before;
     for (const k of Object.keys(s.seenTurns)) { if (gone(k)) { delete s.seenTurns[k]; changed = true; } }
+    // An ended session's row is never its own again: what adoption took from it goes too.
+    for (const k of Object.keys(s.adopted)) { if (gone(k)) { delete s.adopted[k]; changed = true; } }
     if (changed) { this.#save(); }
   }
 
@@ -536,6 +546,7 @@ export class SessionOrder {
     const key = orderKey(hostId, session.id);
     this.#drop(key);
     delete this.#state.seenTurns[key];
+    delete this.#state.adopted[key];
     this.#save();
     this.#ended = [{ hostId, session, endedAt: new Date(this.now()).toISOString() }, ...this.#ended.filter((e) => keyOf(e) !== key)].slice(0, MAX_ENDED);
   }
