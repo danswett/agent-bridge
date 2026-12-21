@@ -128,6 +128,7 @@ static partial class SelfTest
                 // When updates install (#8409), drawn with the row: At once unless this machine was set to a Daily window.
                 var mode = row is null ? null : ById<RadioButtons>(row, "InstallWhen");
                 check(mode is { SelectedIndex: var at } && AutomationProperties.GetName(mode) == "When updates install" && at == page.InstallWhenIndex && mode.Items.Count == 2, $"draws When updates install with this machine's choice in Settings' update row{where} ({mode?.SelectedIndex})");
+                check(mode is not null && AutomationProperties.GetHelpText(mode) == page.InstallWhenNote, $"gives When updates install its note as screen-reader help{where}");
                 if (ready)
                 {
                     row!.StartBringIntoView();

@@ -878,10 +878,16 @@ controls consume that same contract; this extraction does not disable or remove 
   window; `installWindowStart` and `installWindowEnd` unset). Settings' **When updates install**, per machine and
   profile, chooses **At once** (the default) or **Daily window** (offered as 02:00-05:00 Pacific Time, with its start
   and end kept in `installWindowStart` and `installWindowEnd`; `InstallWindow`, read at the instant from the updater's
-  clock, so daylight saving moves it). At once with hours set keeps them (`installWindowOff`) for Daily window.
+  clock, so daylight saving moves it). At once leaves `installWindowStart` and `installWindowEnd` unset, so an older
+  app slot the launcher falls back to reads it as any hour too, and keeps set hours in `installWindowKeptStart` and
+  `installWindowKeptEnd` for Daily window.
   Hold and Restart to update are no longer offered: a saved one becomes At once, once (`UpdateWhenMigration`,
-  `updateWhenMigrated`), keeping set hours; a window set without either stays Daily window. A hold set by other means
-  (`installHold`, the supervisor) still holds everything unasked and is said.
+  `updateWhenMigrated`), keeping set hours; a window set without either stays Daily window. Only a saved
+  `restartToUpdate` migrates: a `whenUpdateReady` this version does not know still reads as Restart to update and
+  waits for a press. A migration that cannot be saved is not applied, so the file's settings stay in effect and the
+  next start tries again. A hold set by other means (`installHold`, the supervisor) still holds everything unasked,
+  is kept when the schedule changes, and is said; so is a Restart to update set by other means, which overrides the
+  schedule (the note under the picker and its screen-reader help say so).
   A person's own press (Restart to update, a device's Install) is never limited by any of them. A
   release ready and kept waiting says so in Settings, and when it installs.
   The hour pickers are hidden and disabled for At once. Loading or refreshing their hours is not an edit:

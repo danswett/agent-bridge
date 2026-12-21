@@ -13,24 +13,31 @@ public sealed partial class SettingsViewModel
     public const string InstallAnyTimeNote = "Installs by itself at any hour. Restart to update is never limited.";
     public const string InstallHeldNote = "Nothing installs by itself. Restart to update still works.";
     public const string InstallHeldWaiting = "An update is ready; it is held until you turn the hold off or choose Restart to update.";
+    // Restart to update set by other means after the migration (#8782 review): it overrides either schedule, which is kept.
+    public const string InstallManualNote = "Restart to update is set for this machine: nothing installs by itself until you choose it. The schedule above is kept for when that is lifted.";
 
-    // 0 At once, 1 Daily window: the order Settings lists them in. A hold set by other means shows as At once, with its note.
+    // 0 At once, 1 Daily window: the order Settings lists them in, picked by the schedule alone. A hold set by other means
+    // (the supervisor) is kept through a change of schedule and said in the note.
     public int InstallWhenIndex
     {
-        get => InstallWindow.Of(prefs()) is { Held: false, AllDay: false } ? 1 : 0;
+        get => Schedule(prefs()).AllDay ? 0 : 1;
         set
         {
             if (value is < 0 or > 1 || value == InstallWhenIndex) { return; }
-            var p = prefs() with { InstallHold = false };
+            var p = prefs();
+            var kept = p with { InstallWindowStart = p.InstallWindowKeptStart, InstallWindowEnd = p.InstallWindowKeptEnd, InstallWindowKeptStart = null, InstallWindowKeptEnd = null };
             Save(value == 0
-                // At once: hours a person set are kept for Daily window; none set stays unset, so a later default reaches it.
-                ? p with { InstallWindowOff = p.InstallWindowStart is not null || p.InstallWindowEnd is not null }
+                // At once: the hours are unset, so every app version reads it as any hour; they are kept for Daily window.
+                ? p with { InstallWindowStart = null, InstallWindowEnd = null, InstallWindowKeptStart = p.InstallWindowStart, InstallWindowKeptEnd = p.InstallWindowEnd }
                 // Daily window: the hours a person set and kept through At once; from none, the offered default hours.
-                : InstallWindow.Of(p with { InstallWindowOff = false }).AllDay
-                    ? p with { InstallWindowOff = false, InstallWindowStart = InstallWindow.DefaultStart.ToString("HH:mm"), InstallWindowEnd = InstallWindow.DefaultEnd.ToString("HH:mm") }
-                    : p with { InstallWindowOff = false });
+                : Schedule(kept).AllDay
+                    ? kept with { InstallWindowStart = InstallWindow.DefaultStart.ToString("HH:mm"), InstallWindowEnd = InstallWindow.DefaultEnd.ToString("HH:mm") }
+                    : kept);
         }
     }
+
+    // The hours as chosen, whatever a hold says of them.
+    static InstallWindow Schedule(AppPreferences p) => InstallWindow.Of(p with { InstallHold = false });
 
     public bool InstallWindowEditable => InstallWhenIndex == 1;
 
@@ -41,9 +48,9 @@ public sealed partial class SettingsViewModel
     // what is kept. So is anything that is not a time of day.
     void SetInstallTime(TimeSpan value, bool start)
     {
-        var window = InstallWindow.Of(prefs());
+        var window = Schedule(prefs());
         // Loading or refreshing a picker is not an edit, including saved equal endpoints (#4867).
-        if (value == (start ? window.Start : window.End).ToTimeSpan() || window.Held || window.AllDay) { return; }
+        if (value == (start ? window.Start : window.End).ToTimeSpan() || window.AllDay) { return; }
         var other = start ? window.End : window.Start;
         if (value >= TimeSpan.Zero && value < TimeSpan.FromDays(1) && new TimeOnly(value.Hours, value.Minutes) is var chosen && chosen != other)
         {
@@ -64,6 +71,7 @@ public sealed partial class SettingsViewModel
         get
         {
             var w = InstallWindow.Of(prefs());
+            if (prefs().WhenReady == UpdateWhenReady.RestartToUpdate) { return InstallManualNote; }
             if (w.Held) { return InstallHeldNote; }
             return w.AllDay ? InstallAnyTimeNote : $"Installs by itself only from {w.Start:HH\\:mm} to {w.End:HH\\:mm} {w.ZoneLabel}. Restart to update is never limited.";
         }

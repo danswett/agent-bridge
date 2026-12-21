@@ -3512,7 +3512,7 @@ public sealed partial class SettingsTests : IAsyncLifetime
         Assert.Equal(0, settings.InstallWhenIndex);
         Assert.False(settings.InstallWindowEditable);
         Assert.Equal("Installs by itself at any hour. Restart to update is never limited.", settings.InstallWhenNote);
-        Assert.Equal(((string?)null, (string?)null, false, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold, prefs.InstallWindowOff));
+        Assert.Equal(((string?)null, (string?)null, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
 
         settings.InstallWhenIndex = 1;
 
@@ -3532,7 +3532,8 @@ public sealed partial class SettingsTests : IAsyncLifetime
         settings.InstallWindowEndTime = new TimeSpan(4, 0, 0);
 
         settings.InstallWhenIndex = 0;
-        Assert.Equal(("01:30", "04:00", true, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallWindowOff, prefs.InstallHold));
+        // At once leaves the hours unset, so an older app slot reading the same preferences installs at any hour too.
+        Assert.Equal(((string?)null, (string?)null, false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallHold));
         Assert.True(InstallWindow.Of(prefs).IsOpen(Make.T0));
         Assert.False(settings.InstallWindowEditable);
         Assert.Equal("Installs by itself at any hour. Restart to update is never limited.", settings.InstallWhenNote);
@@ -3541,9 +3542,44 @@ public sealed partial class SettingsTests : IAsyncLifetime
 
         // Back to Daily window: the hours the person set, not the offered ones.
         settings.InstallWhenIndex = 1;
-        Assert.Equal(("01:30", "04:00", false), (prefs.InstallWindowStart, prefs.InstallWindowEnd, prefs.InstallWindowOff));
+        Assert.Equal(("01:30", "04:00"), (prefs.InstallWindowStart, prefs.InstallWindowEnd));
         Assert.Equal(1, settings.InstallWhenIndex);
         Assert.Equal("Installs by itself only from 01:30 to 04:00 Pacific Time. Restart to update is never limited.", settings.InstallWhenNote);
+    }
+
+    // #8782 review: a hold set by other means (the supervisor) is not lifted by changing the schedule; the schedule alone
+    // picks the option, and its hours stay editable under the hold.
+    [Fact]
+    public async Task Changing_the_schedule_keeps_a_hold_set_by_other_means()
+    {
+        await Connected();
+        prefs = prefs with { InstallHold = true, UpdateWhenMigrated = true };
+
+        settings.InstallWhenIndex = 1;
+        Assert.Equal((true, "02:00", "05:00"), (prefs.InstallHold, prefs.InstallWindowStart, prefs.InstallWindowEnd));
+        Assert.Equal(1, settings.InstallWhenIndex);
+        Assert.True(settings.InstallWindowEditable);
+        settings.InstallWindowStartTime = new TimeSpan(1, 0, 0);
+        Assert.Equal(("01:00", true), (prefs.InstallWindowStart, prefs.InstallHold));
+        Assert.Equal(SettingsViewModel.InstallHeldNote, settings.InstallWhenNote);
+
+        settings.InstallWhenIndex = 0;
+        Assert.Equal((0, true), (settings.InstallWhenIndex, prefs.InstallHold));
+    }
+
+    // #8782 review: Restart to update set by other means after the migration means nothing installs by itself; the note
+    // (shown, and the picker's screen-reader help) says so rather than promising either schedule.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task Restart_to_update_set_by_other_means_is_said_over_the_schedule(int index)
+    {
+        await Connected();
+        settings.InstallWhenIndex = index;
+        prefs = prefs with { WhenUpdateReady = UpdateWhenReady.RestartToUpdate, UpdateWhenMigrated = true };
+
+        Assert.Equal(index, settings.InstallWhenIndex);
+        Assert.Equal("Restart to update is set for this machine: nothing installs by itself until you choose it. The schedule above is kept for when that is lifted.", settings.InstallWhenNote);
     }
     [Theory]
     [InlineData("00:00", false)]

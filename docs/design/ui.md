@@ -2310,7 +2310,10 @@ machine, online ones first, then the account's offline machines (#213):
     sets are kept when they choose At once, for when they choose the window again.
   - Restart to update and Hold are no longer offered. A saved Restart to update or hold becomes At once, once
     (`UpdateWhenMigration`, kept reusable for the supervisor's settings, #8401); hours already set are kept for
-    Daily window. A window set without either stays Daily window.
+    Daily window. A window set without either stays Daily window. A `whenUpdateReady` this version does not know is
+    not migrated: it still waits for a press.
+  - A hold or Restart to update set by other means is kept when the schedule changes. The note under the picker, also
+    its screen-reader help, says the hold, or that Restart to update overrides the schedule, rather than promising it.
   - What installs by itself: running turns and pending questions never hold automatic
     installation (#6500, #6530); with a complete readable snapshot, it installs promptly, not at a
     six-hour backstop. Idle snapshots still settle for five seconds, with no two-minute wait.

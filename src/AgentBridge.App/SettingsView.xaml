@@ -469,6 +469,7 @@
                         Margin="0,12,0,0"
                         AutomationProperties.AutomationId="InstallWhen"
                         AutomationProperties.Name="When updates install"
+                        AutomationProperties.HelpText="{x:Bind ViewModel.InstallWhenNote, Mode=OneWay}"
                         SelectedIndex="{x:Bind ViewModel.InstallWhenIndex, Mode=TwoWay}">
                         <RadioButtons.Header>
                             <TextBlock Text="When updates install" FontFamily="{StaticResource ContentControlThemeFontFamily}" FontSize="{ThemeResource ControlContentThemeFontSize}" Foreground="{ThemeResource ToggleSwitchHeaderForeground}" />

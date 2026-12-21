@@ -178,8 +178,10 @@ public sealed record AppPreferences
     // The hours above are kept meanwhile, for when it is off. Since #8409 Settings no longer offers it; one already saved
     // reads as At once (UpdateWhenMigration), and the supervisor may still set one.
     public bool InstallHold { get; init; }
-    // At once chosen while hours are set (#8409): installs at any hour, and the hours stay for Daily window.
-    public bool InstallWindowOff { get; init; }
+    // The hours a person set, kept while At once is chosen (#8409) for when they choose Daily window again. The hours above
+    // are unset meanwhile, so an older app slot reading these preferences installs at any hour too (#8782 review).
+    public string? InstallWindowKeptStart { get; init; }
+    public string? InstallWindowKeptEnd { get; init; }
     // UpdateWhenMigration has run on these preferences, so it never runs again.
     public bool UpdateWhenMigrated { get; init; }
     // Set just before an update is applied, and cleared by the new version's first start, which
@@ -256,16 +258,39 @@ public sealed record AppPreferences
     public static AppPreferences Load(string path)
     {
         AppPreferences read;
-        try { read = File.Exists(path) ? JsonSerializer.Deserialize<AppPreferences>(File.ReadAllText(path), Json) ?? new() : new(); }
-        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return UpdateWhenMigration.Apply(new()); }
-        var migrated = UpdateWhenMigration.Apply(read);
+        var explicitRestart = false;
+        try
+        {
+            var text = File.Exists(path) ? File.ReadAllText(path) : null;
+            read = text is null ? new() : JsonSerializer.Deserialize<AppPreferences>(text, Json) ?? new();
+            explicitRestart = text is not null && read.WhenUpdateReady == UpdateWhenReady.RestartToUpdate && SavesRestartToUpdate(text);
+        }
+        catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException) { return UpdateWhenMigration.Apply(new(), savedRestartToUpdate: false); }
+        var migrated = UpdateWhenMigration.Apply(read, explicitRestart);
         // The marker is saved the moment the migration is decided, even when nothing else changed: a hold set in the file
         // after this start (the supervisor's, #8401) is then never migrated away by a later one (#8782 Q2).
         if (!read.UpdateWhenMigrated && File.Exists(path))
         {
-            try { migrated.Save(path); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            // Not saved, not in effect: what the file holds still applies, and the next load tries again (#8782 review).
+            try { migrated.Save(path); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return read; }
         }
         return migrated;
+    }
+
+    // Whether whenUpdateReady is the legacy restartToUpdate itself, not a value this version does not know, which also
+    // reads as RestartToUpdate ([UnknownAs]) and must keep waiting for a press (#8782 review). The last one wins, as it
+    // does for the reader.
+    static bool SavesRestartToUpdate(string text)
+    {
+        using var doc = JsonDocument.Parse(text);
+        if (doc.RootElement.ValueKind != JsonValueKind.Object) { return false; }
+        string? saved = null;
+        foreach (var property in doc.RootElement.EnumerateObject())
+        {
+            if (string.Equals(property.Name, "whenUpdateReady", StringComparison.OrdinalIgnoreCase))
+            { saved = property.Value.ValueKind == JsonValueKind.String ? property.Value.GetString() : null; }
+        }
+        return saved == JsonNamingPolicy.CamelCase.ConvertName(nameof(UpdateWhenReady.RestartToUpdate));
     }
 
     public void Save(string path)
