@@ -56,7 +56,10 @@ public static class KeeperCommand
                 try { await connected.HelloAsync(c); return connected; }
                 catch { await connected.DisposeAsync(); throw; }
             },
-            async (again, c) => ReadAck(await again.CallAsync(KeeperRegisterOp.Op, Registration(), ct: c)).Refused, error.WriteLine);
+            async (again, c) => ReadAck(await again.CallAsync(KeeperRegisterOp.Op, Registration(), ct: c)).Refused, error.WriteLine)
+        {
+            Raise = async (over, code, c) => Refusal(await over.CallAsync(KeeperAttentionOp.Op, new { request = launch.RequestId.ToString("D"), code }, ct: c), "recorded"),
+        };
         using var linked = new CancellationTokenSource();
         await link.ConnectAsync(default);
         KeeperHostDetails? host = null;
@@ -78,12 +81,13 @@ public static class KeeperCommand
                     var acp = new AcpClient(runtime) { Trace = runtime.Trace }; // one trace: frames and stderr in the order they came
                     // Headless ask_user Q3: forms are offered, and each one opened is reported to the host (keeper.question) to be answered through the inbox.
                     var adapter = new CopilotAcpAdapter(acp, launch.WorkingDirectory, resume: launch.Resume, forms: true) { NegotiateWithin = NegotiateWithin };
-                    var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine);
+                    var forms = new KeeperQuestionReports(launch.RequestId, () => adapter.SessionId, adapter.RuntimeEpoch, () => link.Current, error.WriteLine, adapter: adapter);
                     linking = link.RunAsync(linked.Token);
                     // #7218 F1: the runtime's progress for an operation wakes the drain, which persists it into the durable receipt. The link's
                     // events outlive any one host connection, so these wakes do too.
                     _ = KeeperServe.WakeOnProgressAsync(adapter.SubscribeAsync(0, linked.Token), link.Wakes, linked.Token);
                     _ = KeeperServe.LogFaultsAsync(adapter.SubscribeAsync(0, linked.Token), error.WriteLine, linked.Token, runtime.Trace.Since);
+                    _ = KeeperServe.RaiseFaultsAsync(adapter.SubscribeAsync(0, linked.Token), link.RaiseAsync, linked.Token);
                     _ = forms.RunAsync(adapter.SubscribeAsync(0, linked.Token), linked.Token);
                     // A turn that never ends holds every later prompt while all still looks alive: said in the host's log, never silent. #8600:
                     // the count is the session's whole backlog, not only the one prompt ACP holds while the drain's pass waits on it.
@@ -100,8 +104,10 @@ public static class KeeperCommand
                         // Each connection the session is named on (reconnects too) is told the forms still open.
                         (session, c) => link.NameAsync(async (over, c2) =>
                         {
-                            if (Refusal(await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2), "committed") is { } refused) { return refused; }
-                            await forms.ReportAllAsync(over, c2);
+                            var ack = await over.CallAsync(KeeperSessionOp.Op, Naming(session), ct: c2);
+                            if (Refusal(ack, "committed") is { } refused) { return refused; }
+                            // This connection's host says in its ack whether it takes what a form asks, and closes (KeeperQuestionReports).
+                            await forms.ReportAllAsync(over, c2, KeeperQuestionReports.TakesContent(ack));
                             return null;
                         }, c),
                         session => Drain(host!, session, adapter, error, d => Volatile.Write(ref opened, d)), link.Events, async () => await runtime.DisposeAsync(), ct,
