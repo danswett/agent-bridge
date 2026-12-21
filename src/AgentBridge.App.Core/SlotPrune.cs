@@ -73,6 +73,51 @@ public static class SlotPrune
                 { log($"slot prune: {name} left at {Path.GetFileName(aside)} ({back.Message})"); }
             }
         }
+        Reclaim(root, slots, log);
+    }
+
+    // #8570: a cached slot package (SlotMigration.Kept, which Velopack's sweep leaves alone) goes once no slot needs it.
+    // Its name carries its SHA-256, as a slot's folder does, so one is kept while any slot folder (a pinned or running
+    // one too), the pointer or the ledger names it. Only SlotMigration.Prepare writes one, under the locks held here.
+    static readonly Regex CachedPackage = new(@"\Aslot-SHA256-([0-9a-f]{64})\.slotpkg\z",
+        RegexOptions.NonBacktracking | RegexOptions.CultureInvariant | RegexOptions.IgnoreCase);
+    static void Reclaim(string root, string slots, Action<string> log)
+    {
+        var packages = Path.Combine(root, "packages");
+        if (!Directory.Exists(packages)) { return; }
+        var ledger = Path.Combine(root, "stable-entry.json");
+        var targets = new SlotPointer(root).Targets().Concat(File.Exists(ledger) ? [SlotMigration.Ledger(ledger)] : []).ToArray();
+        var named = targets.Select(target => Path.GetFileName(target.Package)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        // #8768: a move stopped after its copy leaves them naming *.nupkg; the copy is what the next move names. #8858:
+        // such a copy is named only by derivation, so it is kept only while its bytes are that slot's.
+        var derived = targets.Where(target => target.Package.EndsWith(".nupkg", StringComparison.OrdinalIgnoreCase))
+            .ToLookup(target => Path.ChangeExtension(Path.GetFileName(target.Package), SlotMigration.Kept), target => target.Slot.Digest, StringComparer.OrdinalIgnoreCase);
+        var used = Directory.EnumerateDirectories(slots).Select(Path.GetFileName)
+            .Where(name => SlotName.IsMatch(name!)).Select(name => name![^64..]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var deleted = 0;
+        foreach (var package in Directory.EnumerateFiles(packages, "*" + SlotMigration.Kept).ToArray())
+        {
+            var name = Path.GetFileName(package);
+            if (CachedPackage.Match(name) is not { Success: true } match || named.Contains(name) || used.Contains(match.Groups[1].Value)) { continue; }
+            try
+            {
+                SlotPreparation.NoLinks(package);
+                var digests = derived[name].ToArray();
+                var foreign = digests.Length > 0;
+                if (foreign)
+                {
+                    using var bytes = new FileStream(package, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    if (digests.Any(digest => digest.Matches(bytes))) { continue; }
+                }
+                File.Delete(package);
+                deleted++;
+                // Said only once it is gone: a reader sharing read access passes the check but blocks the delete.
+                if (foreign) { log($"slot prune: {name} is not its slot's bytes, so it was deleted"); }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidDataException)
+            { log($"slot prune: {name} is left for the next start ({e.Message})"); }
+        }
+        if (deleted > 0) { log($"slot prune: deleted {deleted} cached package(s) no slot needs"); }
     }
 
     static FileStream? Hold(string gate)
