@@ -306,7 +306,9 @@ public sealed record SettingsRequest(bool? RemoteApproval = null, string? Name =
     IReadOnlyList<string>? RemoteFolderTrustDevicesWas = null, bool? DevBoxKeepAwake = null, bool? PhoneSignIn = null, string? FleetLaunchRule = null,
     string? AgentMessagingScope = null, bool RegisterMcp = false);
 
-public sealed record SettingsResult(HostSettingsView Settings, bool RestartRequired, bool Conflict = false, AgentMcpRegistrationNotice? McpRegistration = null);
+public sealed record SettingsResult(HostSettingsView Settings, bool RestartRequired, bool Conflict = false, AgentMcpRegistrationNotice? McpRegistration = null,
+    // Everything asked for was saved, but the MCP entry could not be brought up to date: what was found, for the person to read.
+    string? McpProblem = null);
 
 public sealed record AgentSetupRequest(string Agent, string Action, bool RegisterMcp = false);
 

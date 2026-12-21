@@ -32,6 +32,8 @@ size_cap:
     - { pr: 7587, head: 6f364d22d64c57d70b0e9640b6337c136704801c, reason: "Chief S54 06:38 PT Dec 15 size grant (re-pointed from 476 WHOLE at 4f7435d3; valid only with both families clean) for the CI fix-round head (machine names out, protocol vectors regenerated; sensitive; #7427 part 1: attribute unlaunched Copilot sessions by process ancestry): 515 WHOLE, exact head only, void on growth" }
     - { pr: 7527, head: 0bc7b73aedc8e52dfba0c8938ac2e183cddb081a, reason: "Chief S54 01:38 PT Dec 15 size grant: the overage is deleting the retired merge-rule-sweep.ps1 and its test (719 of 1021 WHOLE); 1021 WHOLE, exact head only, void on growth" }
     - { pr: 7218, head: 801b145e30e55cdd9877c7373fd4dcdc7a206021, reason: "Owner 16:12 PT Dec 14 ruling (card): ACP pilot lands as one combined PR of ten reviewed heads plus main, Chief size grant; re-pointed after the Eng m141 F1/F2 fix round (429 lines, cap 600); 3707 WHOLE, exact head only, void on growth" }
+    - { pr: 8529, head: 62cd6df16bd4b369095fe3e800f0cf9812d8af30, reason: "Owner 08:30 PT Dec 19 size grant (Chief S55 m705; sensitive; ci: main-lane-yield frees a main lane held by a hosted-stuck run, P1): 534 WHOLE, lands with both families CLEAN, exact head only, void on growth" }
+    - { pr: 8527, head: b2cfbad5b230c84b7319fd9aec6ca61bc6056d3b, reason: "Owner 08:30 PT Dec 19 size grant (Chief S55 m705; sensitive; withdraw a part-typed reply fragment on a stopped handoff, #8504 part 1): 543 WHOLE, lands with both families CLEAN, exact head only, void on growth" }
     - { pr: 7154, head: 929d61bac8ebe2e36c75613a178c3dd0abfb406e, reason: "Owner 09:14 PT Dec 13 size ceiling <=657 WHOLE (ruling A: R1 full.yml runs beside R0 on every main push; retires the workflow_run trigger), 657 WHOLE, exact head only, void on growth" }
     - { pr: 7074, head: 31300b804cd8cd69ae4442228c7950edcc0573e7, reason: "Owner 13:06 PT Dec 12 size ceiling <=468 WHOLE (U2 coordinator adapter for the launcher image, not wired; C1), 468 WHOLE, exact head only, void on growth" }
     - { pr: 7029, head: ac6defa1039f0347a1e8ca5478ec6bb85cf5aea2, reason: "Owner 14:56 PT Dec 12 size ceiling <=658 WHOLE (#7004 slice 2 fix round: per-ask answer slots, recovery custody), 658 WHOLE, exact head only, void on growth" }
@@ -62,7 +64,7 @@ size_cap:
     - { pr: 5309, head: a1a6d621e34795b40bc3c0c3e1479961a496face, reason: 'Chief S34 01:40 PT Dec 5 head-specific size exception, up to 713 WHOLE, exact head only, void on growth' }
     - { pr: 6612, head: 70270426727748e32a5cd2c40971879c958ac159, reason: 'Owner exact-head size exception 964 WHOLE (owner-queue-20261204.txt, Dec 9 14:0x PT; ENG398 Dispatch.cs consolidation replacing 6599, 6446, 6350), exact head only, void on growth' }
     - { pr: 8570, head: 36a44fa167cd758e86bffa018e23a63a379e85fc, reason: "Owner one-time size grant (card, 23:01 PT Dec 18, relayed by Chief S55): owner P0 slot package survives Velopack update (Fable fix for machines stuck below 15813); sensitive, both families FULL: 533 WHOLE, exact head only, void on growth" }
-    - { pr: 7737, head: d66bf1dbd3592cd59e3150b9fc349c08152fdfe4, reason: "Owner one-time size exception (OWNER YES 14:49 PT Dec 19, carried to the 1-line compile-fix head under OWNER YES 15:43, confirmed by Chief S55 16:23; carried again to the main-merge + 1-line XAML fix head under the same 15:43 YES, Chief S55 19:30): 775 WHOLE sensitive, needs both-family CLEAN, exact head only, any new commit voids it" }
+    - { pr: 7737, head: 339a2a17c628ca00b06572a5ec90dda7518ef63c, reason: "Owner one-time size exception (OWNER YES 14:49 PT Dec 19, carried to the 1-line compile-fix head under OWNER YES 15:43, confirmed by Chief S55 16:23; carried to the main-merge + 1-line XAML fix head under the same 15:43 YES, Chief S55 19:30; carried to the 2-line self-test fix head under the same 15:43 YES, Chief S55 22:03): 778 WHOLE sensitive (cap 778), needs both-family CLEAN, exact head only, any new commit voids it" }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and
@@ -289,6 +291,11 @@ sensitive_paths:
   - src/AgentBridge.Host/HostControl.cs # applies folder trust, approved devices, remote approval
   - src/AgentBridge.Host/HostConfigFile.cs # persists them
   - src/AgentBridge.App.Core/Transfers.cs # signs commands
+  # The launch surface: the MCP shim and its registration decide what each agent session
+  # starts with.
+  - src/AgentBridge.Host/McpShimStage.cs
+  - src/AgentBridge.Host/CopilotMcpRegistration.cs
+  - src/AgentBridge.McpShim/**
   # The Windows app's remote actions: connections, signed transfers and trust, launch
   # permissions, delivery, answers, replies and ending a session.
   - src/AgentBridge.App.Core/Machines.cs
