@@ -2694,6 +2694,44 @@ public sealed class CardTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task A_cut_question_is_asked_whole_again_on_each_new_connection()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        var asked = 0;
+        var answer = new QuestionResult { Outcome = QuestionProtocol.TooLarge, Bytes = 3 * 1024 * 1024, MaxBytes = 1024 * 1024 };
+        host.On(QuestionProtocol.Op, _ => { Interlocked.Increment(ref asked); return Volatile.Read(ref answer); });
+        var session = Make.Session(question: Make.Choice() with { Truncated = true });
+        var card = new SessionCardViewModel(session, Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question?.ReadOnlyNote.Contains("3,072 KB") == true, "the size");
+
+            // A host updated or restarted may now give it whole: what the last one said is asked again.
+            Volatile.Write(ref answer, new QuestionResult { Question = Make.Choice() with { Message = "Which database? All of it." }, Digest = "abc" });
+            await Reconnect(c, 2);
+            card.Update(session);
+            await Wait.UntilAsync(() => card.Question?.Answerable == true, "the whole question after reconnecting");
+
+            // And a whole once had is not kept past a host that no longer gives it.
+            Volatile.Write(ref answer, new QuestionResult { Outcome = QuestionProtocol.Cut });
+            await Reconnect(c, 3);
+            card.Update(session);
+            await Wait.UntilAsync(() => card.Question?.Answerable == false && card.Question.ReadOnlyNote.Contains("only part"), "cut after reconnecting");
+            Assert.Equal(3, Volatile.Read(ref asked));
+        }
+        finally { card.Detach(); }
+    }
+
+    async Task Reconnect(HostConnection c, long number)
+    {
+        await host.StopAsync();
+        host.Start();
+        await Wait.UntilAsync(() => c.ConnectionNumber == number && c.State == LinkState.Connected, "reconnected");
+    }
+
+    [Fact]
     public async Task A_whole_question_too_long_to_draw_or_still_cut_stays_unanswerable()
     {
         host.Capabilities.Add(QuestionProtocol.Capability);

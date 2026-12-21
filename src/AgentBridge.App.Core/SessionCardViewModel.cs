@@ -573,14 +573,16 @@ public sealed partial class SessionCardViewModel : Observable
             wholeDigest = wholeWhy = null;
             wholeAskedOn = -1;
         }
-        if (wholeQuestion is not null)
-        {
-            return (wholeQuestion with { Waiting = listed.Waiting, AnswerAtMachine = listed.AnswerAtMachine, AnswerAtMachineReason = listed.AnswerAtMachineReason }, wholeDigest, null);
-        }
-        if (wholeWhy is null && ctx.Host is { State: LinkState.Connected } host && host.Can(QuestionProtocol.Capability) && wholeAskedOn != host.ConnectionNumber)
+        // Asked again on each new connection: a host updated or restarted may answer otherwise. What
+        // the last one said shows until then; an answer it names is checked by the host regardless.
+        if (ctx.Host is { State: LinkState.Connected } host && host.Can(QuestionProtocol.Capability) && wholeAskedOn != host.ConnectionNumber)
         {
             wholeAskedOn = host.ConnectionNumber;
             _ = FetchWholeAsync(host, wholeListed);
+        }
+        if (wholeQuestion is not null)
+        {
+            return (wholeQuestion with { Waiting = listed.Waiting, AnswerAtMachine = listed.AnswerAtMachine, AnswerAtMachineReason = listed.AnswerAtMachineReason }, wholeDigest, null);
         }
         return (listed, null, wholeWhy);
     }
@@ -596,11 +598,11 @@ public sealed partial class SessionCardViewModel : Observable
             // Only the same question, whole, and no more than the app draws (ReceivedLimits, #493).
             if (result.Question is { } whole && result.Digest is { Length: > 0 } digest && whole.Id == listed.Id && whole.Truncated != true
                 && ReferenceEquals(ReceivedLimits.Fit(session with { Question = whole }).Question, whole))
-            { wholeQuestion = whole; wholeDigest = digest; }
+            { wholeQuestion = whole; wholeDigest = digest; wholeWhy = null; }
             else if (result.Outcome == QuestionProtocol.TooLarge && result.Bytes is { } bytes && result.MaxBytes is { } max)
-            { wholeWhy = $"Whole, this question is {Kb(bytes)}, more than the {Kb(max)} one message from the machine can carry, so it can't be answered from here."; }
+            { wholeQuestion = null; wholeDigest = null; wholeWhy = $"Whole, this question is {Kb(bytes)}, more than the {Kb(max)} one message from the machine can carry, so it can't be answered from here."; }
             else if (result.Outcome == QuestionProtocol.Cut)
-            { wholeWhy = "The machine itself gave only part of this question, so it can't be answered from here."; }
+            { wholeQuestion = null; wholeDigest = null; wholeWhy = "The machine itself gave only part of this question, so it can't be answered from here."; }
             else { return; }
             Sync();
             RaiseAll();
