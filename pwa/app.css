@@ -1511,6 +1511,8 @@ svg.ab-icon-24:not([width]) { width: 24px; height: 24px; }
 @media (max-width: 759px) { .jump-latest, .question-waiting { bottom: calc(var(--jump-covered, 0px) + var(--ab-space-2)); } }
 /* Both over the reply area: the unread button stands above the bar (#9101 review). */
 @media (max-width: 759px) { .conversation:has(> .jump-row > .question-waiting:not([hidden])) .conversation-unread { bottom: calc(var(--foot-h, 0px) + var(--ab-space-2) + 36px + var(--ab-space-2)); } }
+/* Jump to latest shown too: the unread button stands above it, at every width. */
+.conversation:has(> .jump-row > .jump-latest:not([hidden])) .conversation-unread { bottom: calc(var(--foot-h, 0px) + var(--ab-space-2) + var(--tap) + var(--ab-space-2)); }
 @media (max-width: 759px) and (prefers-reduced-motion: no-preference) { .fanimating :is(.jump-latest, .question-waiting) { transition: bottom var(--ab-motion-collapse-duration) var(--ab-motion-collapse-ease); } }
 :root[data-platform="ios"][data-standalone="true"] :is(.jump-latest, .question-waiting) { bottom: calc(var(--jump-covered, 0px) + var(--ab-space-2)); }
 /* What the main agent is doing now: the tool's glyph, its name and arguments, in mono. */
