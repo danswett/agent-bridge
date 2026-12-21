@@ -175,10 +175,40 @@ public sealed class KeeperJournalTests : IDisposable
         }
         Sql("DROP TABLE keeper_submissions; DROP TABLE launches; UPDATE operations SET meta_bytes = 1; PRAGMA user_version=1;");
         using var host = Start().Host;
-        Assert.Equal(((KeeperSubmission?)null, (object)7L, 3 * InboxStore.MetaPerOp), (host.Store.Submission(b.Fields.OperationId), host.Store.Pragma("user_version"), host.Store.Usage().Metadata));
+        Assert.Equal(((KeeperSubmission?)null, (object)6L, 3 * InboxStore.MetaPerOp), (host.Store.Submission(b.Fields.OperationId), host.Store.Pragma("user_version"), host.Store.Usage().Metadata));
         await host.StartAsync();
         Assert.Equal((KeeperState.Submitting, true, 0, 1, KeeperState.Admitted), (host.Store.Submission(a.Fields.OperationId)!.State, host.Query(a.Fields.OperationId).Receipt!.Reconciling,
             runtime.Sends(a.Fields.OperationId), runtime.Sends(b.Fields.OperationId), host.Store.Submission(d.Fields.OperationId)!.State));
+    }
+
+    // #8397, both ways across releases. A store an older keeper last opened has no `hold` column: it gains it at version 6 (older keepers
+    // refuse any other), and the submitting row that keeper left is unknown, never taken for unsent. An older keeper's retry of a row leaves
+    // an earlier attempt's mark behind: it names that attempt, so it says nothing of the new one, which may have been written.
+    [Fact]
+    public async Task A_submitting_row_from_an_older_keeper_is_never_taken_for_unsent_and_the_store_stays_version_6()
+    {
+        var (h, _) = Start();
+        var a = E(1);
+        var id = a.Fields.OperationId;
+        using (h)
+        {
+            await h.StartAsync();
+            h.Admit(a);
+            runtime.Next = () => throw new TimeoutException(); // the older keeper's call: begun, its outcome never recorded
+            Assert.True((await h.DispatchAsync(id)).Receipt!.Reconciling);
+        }
+        Sql("ALTER TABLE keeper_submissions DROP COLUMN hold"); // the store as that keeper's release left it
+        var (host, keeper) = Start();
+        using var __ = host;
+        Assert.Equal(((object)6L, (object)1L), (host.Store.Pragma("user_version"), Sql("SELECT count(*) FROM pragma_table_info('keeper_submissions') WHERE name = 'hold'")));
+        await host.StartAsync();
+        Assert.Equal((new KeeperSubmission(1, KeeperState.Submitting, null), new AdapterResult(Outcome.Unknown, Reason: KeeperJournal.Submitting), 1),
+            (host.Store.Submission(id), await keeper.QueryOutcomeAsync(id, default), runtime.Sends(id)));
+
+        Sql("UPDATE keeper_submissions SET hold = 1, state = 2"); // this release held attempt 1 and withdrew it; then the older keeper's own retry of the row:
+        Sql("UPDATE keeper_submissions SET attempt = 2, state = 0, outcome = NULL, native = NULL, reason = NULL WHERE attempt = 2 - 1 AND state = 2");
+        Assert.Equal((new KeeperSubmission(2, KeeperState.Submitting, null), Outcome.Unknown, 1),
+            (host.Store.Submission(id), (await keeper.QueryOutcomeAsync(id, default)).Outcome, runtime.Sends(id)));
     }
 
     // F2: a v1 store that fits its caps but would not once repriced stays version 1, unopened, and nothing in it is discarded.
@@ -193,7 +223,7 @@ public sealed class KeeperJournalTests : IDisposable
             ? InboxStore.Open(root, "acct", () => now, tight) : InboxStore.Open(root, "acct", () => now, (key, _) => key, tight)).Message);
         Assert.Equal(1L, Sql("PRAGMA user_version"));
         using var host = Start().Host; // with room, the same store migrates
-        Assert.Equal((object)7L, host.Store.Pragma("user_version"));
+        Assert.Equal((object)6L, host.Store.Pragma("user_version"));
     }
 
     // F1: a send whose admission waits in the runtime (ACP holds a prompt during a turn) never blocks a control of another operation.
@@ -241,7 +271,7 @@ public sealed class KeeperJournalTests : IDisposable
                 (long)Sql("SELECT max(meta_bytes) FROM operations")!));
         }
         using var store = Open();
-        Assert.Equal(((object)7L, InboxStore.MetaPerOp), (store.Pragma("user_version"), store.Usage().Metadata));
+        Assert.Equal(((object)6L, InboxStore.MetaPerOp), (store.Pragma("user_version"), store.Usage().Metadata));
     }
 
     // A crash between batches leaves some rows repriced and the journal table present at version 1: the next open finishes the rest.
@@ -252,7 +282,7 @@ public sealed class KeeperJournalTests : IDisposable
         using (h) { await h.StartAsync(); h.Admit(E(1)); h.Admit(E(2)); h.Admit(E(3)); }
         Sql("UPDATE operations SET meta_bytes = 1 WHERE rowid IN (SELECT rowid FROM operations LIMIT 2); PRAGMA user_version=1;");
         using var host = Start().Host;
-        Assert.Equal(((object)7L, 3 * InboxStore.MetaPerOp), (host.Store.Pragma("user_version"), host.Store.Usage().Metadata));
+        Assert.Equal(((object)6L, 3 * InboxStore.MetaPerOp), (host.Store.Pragma("user_version"), host.Store.Usage().Metadata));
     }
 
     // #8101 P2: a restart between a cancel's claim and its journal row clears the claim on proof of no call, so the cancel is not stranded.

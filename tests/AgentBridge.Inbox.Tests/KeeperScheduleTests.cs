@@ -76,9 +76,19 @@ public sealed class KeeperScheduleTests : IDisposable
         using (Open()) { }
         Sql("DROP TABLE keeper_schedules; PRAGMA user_version=6;");
         using var migrated = Open();
-        Assert.Equal((object)7L, migrated.Pragma("user_version"));
+        Assert.Equal((object)6L, migrated.Pragma("user_version"));
         Assert.Null(migrated.RecordSchedule("sess", epoch, 1, "p", 60_000, true, now));
         Assert.Single(migrated.Schedules("sess"));
+    }
+
+    [Fact]
+    public void A_store_with_the_ledger_stays_at_version_6_so_a_version_6_only_keeper_opens_it()
+    {
+        using (var s = Open()) { Assert.Null(s.RecordSchedule("sess", epoch, 1, "p", 60_000, true, now)); }
+        // Older keepers accept exactly version 6 and never name keeper_schedules, so the ledger must not bump the version.
+        Assert.Equal((6L, 1L), ((long)Sql("PRAGMA user_version")!, (long)Sql("SELECT count(*) FROM sqlite_schema WHERE name = 'keeper_schedules'")!));
+        using var reopened = Open();
+        Assert.Single(reopened.Schedules("sess"));
     }
 
     [Fact]
