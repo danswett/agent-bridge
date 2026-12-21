@@ -9,6 +9,10 @@ public sealed partial class UpdateHoldsListTests
 {
     const string List = "docs/design/update-holds.md";
 
+    // The highest H number ever allocated. Raise it in the same change that adds a row: the list is checked through it,
+    // so deleting the newest row is reported too, not only a gap below the last row left (#8720's review).
+    const int Allocated = 83;
+
     static string Root
     {
         get
@@ -47,7 +51,7 @@ public sealed partial class UpdateHoldsListTests
             return new Row(int.Parse(cells[0][1..]), [.. CodePattern().Matches(cell(1)).Select(c => c.Groups[1].Value)], cell(6), cell(7));
         })];
 
-    static List<string> Problems(string doc, Func<string, bool> exists, IEnumerable<(string File, string Text)> sources)
+    static List<string> Problems(string doc, Func<string, bool> exists, IEnumerable<(string File, string Text)> sources, int allocated)
     {
         var problems = new List<string>();
         var rows = Rows(doc);
@@ -62,7 +66,9 @@ public sealed partial class UpdateHoldsListTests
             problems.AddRange(row.Sites.Where(site => !exists(site)).Select(site => $"H{row.Number} names {site}, which does not exist"));
         }
         // Numbers are never reused or dropped: a removed hold keeps its row with target "removed".
-        problems.AddRange(Enumerable.Range(1, byNumber.Keys.Max()).Where(n => !byNumber.ContainsKey(n)).Select(n => $"H{n} is missing"));
+        var highest = byNumber.Keys.Max();
+        if (highest > allocated) { problems.Add($"H{highest} is above the allocated H{allocated}: raise Allocated with the new row"); }
+        problems.AddRange(Enumerable.Range(1, Math.Max(highest, allocated)).Where(n => !byNumber.ContainsKey(n)).Select(n => $"H{n} is missing"));
         foreach (var (file, text) in sources)
         {
             foreach (Match tag in TagPattern().Matches(text))
@@ -88,7 +94,7 @@ public sealed partial class UpdateHoldsListTests
         var root = Root;
         var doc = File.ReadAllText(Path.Combine(root, List));
 
-        Assert.Empty(Problems(doc, site => File.Exists(Path.Combine(root, site)), Sources(root)));
+        Assert.Empty(Problems(doc, site => File.Exists(Path.Combine(root, site)), Sources(root), Allocated));
         Assert.True(Rows(doc).Count >= 83, "the Dec 18 audit's 83 rows are the starting list");
     }
 
@@ -101,13 +107,32 @@ public sealed partial class UpdateHoldsListTests
         const string ok = "| H1 | `src/A.cs` | t | told | No / no / x | UA | #8403 | | |";
         const string two = "| H2 | `src/A.cs` | t | told | No / no / x | UA | #8406, #8412 | | |";
 
-        Assert.Empty(Problems(Doc(ok, two), exists, [("src/A.cs", "// update-hold: H1\n// update-hold: H2")]));
-        Assert.Equal(["H2 has no owning issue ('')"], Problems(Doc(ok, "| H2 | `src/A.cs` | t | told | x | UA |  | | |"), exists, []));
-        Assert.Equal(["H2 has no owning issue ('owner: pending')"], Problems(Doc(ok, "| H2 | `src/A.cs` | t | told | x | UA | owner: pending | | |"), exists, []));
-        Assert.Equal(["H2 names src/Gone.cs, which does not exist"], Problems(Doc(ok, "| H2 | `src/Gone.cs` | t | told | x | UA | #1 | | |"), exists, []));
-        Assert.Empty(Problems(Doc(ok, "| H2 | `src/Gone.cs` | t | told | x | UA | #1 | removed by #1 | |"), exists, []));
-        Assert.Equal(["H2 is missing"], Problems(Doc(ok, "| H3 | `src/A.cs` | t | told | x | UA | #1 | | |"), exists, []));
+        Assert.Empty(Problems(Doc(ok, two), exists, [("src/A.cs", "// update-hold: H1\n// update-hold: H2")], 2));
+        Assert.Equal(["H2 has no owning issue ('')"], Problems(Doc(ok, "| H2 | `src/A.cs` | t | told | x | UA |  | | |"), exists, [], 2));
+        Assert.Equal(["H2 has no owning issue ('owner: pending')"], Problems(Doc(ok, "| H2 | `src/A.cs` | t | told | x | UA | owner: pending | | |"), exists, [], 2));
+        Assert.Equal(["H2 names src/Gone.cs, which does not exist"], Problems(Doc(ok, "| H2 | `src/Gone.cs` | t | told | x | UA | #1 | | |"), exists, [], 2));
+        Assert.Empty(Problems(Doc(ok, "| H2 | `src/Gone.cs` | t | told | x | UA | #1 | removed by #1 | |"), exists, [], 2));
+        Assert.Equal(["H2 is missing"], Problems(Doc(ok, "| H3 | `src/A.cs` | t | told | x | UA | #1 | | |"), exists, [], 3));
         Assert.Equal(["src/B.cs is tagged H1, whose row does not name it", "src/A.cs is tagged H9, which is not on the list"],
-            Problems(Doc(ok), exists, [("src/B.cs", "// update-hold: H1"), ("src/A.cs", "# update-hold: H9")]));
+            Problems(Doc(ok, two), exists, [("src/B.cs", "// update-hold: H1"), ("src/A.cs", "# update-hold: H9")], 2));
+        // The newest row deleted leaves no gap below the rows left: the ratchet still reports it.
+        Assert.Equal(["H2 is missing"], Problems(Doc(ok), exists, [], 2));
+        Assert.Equal(["H3 is above the allocated H2: raise Allocated with the new row"],
+            Problems(Doc(ok, two, "| H3 | `src/A.cs` | t | told | x | UA | #1 | | |"), exists, [], 2));
+    }
+
+    // The list sits under no_test_paths and the tags in any scanned file: each change must still run this check.
+    [Theory]
+    [InlineData("docs/design/update-holds.md")]
+    [InlineData("src/AgentBridge.App.Core/AutoUpdater.cs")]
+    [InlineData("src/AgentBridge.App/MainWindow.xaml")]
+    [InlineData("build/pack-app.ps1")]
+    [InlineData("tools/AgentBridge.Quality/CiPlan.cs")]
+    public void A_change_to_the_list_or_a_scanned_file_selects_the_update_holds_check(string file)
+    {
+        var selector = new AgentBridge.Quality.Selector(AgentBridge.Quality.Catalog.Load(Path.Combine(Root, "quality", "catalog.yml")), AgentBridge.Quality.ProjectGraph.Load(Root));
+
+        var suite = Assert.Single(selector.Select([file], ring: 1).Suites, s => s.Suite.Id == "update-holds").Suite;
+        Assert.Contains("FullyQualifiedName~UpdateHoldsListTests", suite.Command);
     }
 }
