@@ -41,6 +41,8 @@ public static partial class PackageProcesses
                 && !stable.Contains(Path.GetFullPath(p.Image), StringComparer.OrdinalIgnoreCase)) { continue; }
             // A CLI run (send, inbox, fleet, status, mcp, ...) is a client of a host, not a profile's serving host.
             if (kind == "host" && NativeHostProcesses.IsClient(p.Image, p.StartedAt, p.CommandLine)) { continue; }
+            // A keeper goes with its host: the host's update stop ends it, and the install waits for it (HostManager.KeepersEndedAsync).
+            if (kind == "host" && NativeHostProcesses.IsKeeper(p.Image, p.StartedAt, p.CommandLine)) { continue; }
             // Its pipe, not whether this process may look at it, says whose host it is: the update
             // holds and then restores it as one of the installation's transaction.
             if (kind == "host" && p.StartedAt is { } at && proven.TryGetValue(p.Pid, out var by) && by.Started == at) { continue; }
