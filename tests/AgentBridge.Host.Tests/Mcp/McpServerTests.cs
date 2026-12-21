@@ -633,7 +633,17 @@ public sealed class McpServerTests
         Assert.All(replies.Concat(absent), r => Assert.True((bool?)r["result"]!["isError"]));
         Assert.Equal<int?>([1, 1], replies.Concat(absent).Select(Code));
     }
+
+    // #8966 S2: fleet roles exits 2 for usage and 1 for a catalog it cannot read; MCP's other failures take 1 too.
     [Fact]
+    public async Task A_failed_role_catalog_read_carries_the_fleet_roles_exit_codes()
+    {
+        static int? Code(JsonNode reply) => (int?)reply["result"]!["structuredContent"]?["exit_code"];
+        var replies = await RunAsync(With(new Conn("agent:m/s")), Call(1, "list_fleet_roles", "{\"x\":1}"));
+        var absent = await RunAsync(With(null), Call(1, "list_fleet_roles"));
+        Assert.All(replies.Concat(absent), r => Assert.True((bool?)r["result"]!["isError"]));
+        Assert.Equal<int?>([2, 1], replies.Concat(absent).Select(Code));
+    }    [Fact]
     public async Task A_host_that_fails_a_call_gives_an_error_result_with_its_words_and_the_server_goes_on()
     {
         var conn = new Conn("agent:m/s", "sessions.read") { Answer = op => throw new McpToolException("the host said no", McpFailure.Refused) };
