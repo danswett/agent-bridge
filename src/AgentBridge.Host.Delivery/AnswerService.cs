@@ -121,6 +121,14 @@ public sealed class AnswerOptions
 
     // As ReplyOptions.Writes: confirmation looks again as soon as the transcript is written to.
     public TranscriptWrites? Writes { get; init; }
+
+    // As ReplyOptions.InputOwnership and InboxReply (headless ask_user Q3): an inbox-owned session's form is answered as an inbox Answer to
+    // its keeper (InboxAnswer, given the request and its sender), never typed; without InboxAnswer it is refused.
+    public IInputOwnership? InputOwnership { get; init; }
+    public Func<AnswerRequest, string?, CancellationToken, Task<AnswerResult>>? InboxAnswer { get; init; }
+    // An answer the inbox already admitted under that request, read before the form's checks: its retained outcome, so a retry after its form
+    // closed is told what happened rather than stale; null for one not admitted.
+    public Func<AnswerRequest, string?, AnswerResult?>? InboxAnswered { get; init; }
 }
 
 // Answers a pending question by typing into the session's own prompt, once, and says what
@@ -224,6 +232,12 @@ public sealed class AnswerService : ISessionAnswerer
         {
             return Task.FromResult(Refused("request must be a UUID"));
         }
+        // Headless ask_user Q3: an inbox-owned session's form is answered through its keeper's inbox, never typed (as ReplyService's replies).
+        // Nothing here types or claims a typing slot, so the ledger and first-answer memory are not used: the store keys it by its request.
+        if (options.InputOwnership?.InboxOwns(request.Id) == true)
+        {
+            return options.InboxAnswer is { } inbox ? InboxAsync(request, key, sender, prepare, inbox, cancellationToken) : Task.FromResult(Refused(IInputOwnership.ConsoleRetired));
+        }
         // The same answer to the same prompt under another request UUID (the phone reloaded, the
         // first one's record gone), from the same sender, is that first request sent again: it is
         // given the first outcome and nothing is typed (#1093). Its own UUID stays unknown. From
@@ -261,6 +275,33 @@ public sealed class AnswerService : ISessionAnswerer
             // Refused to start (the host is departing): nothing ran, so nothing is the first.
             if (first is null && !requests.Knows(key) && firstAnswers.TryGetValue(prompt, out var mine) && mine.Request == key && !mine.Restored) { firstAnswers.Remove(prompt); }
             return outcome;
+        }
+    }
+
+    // The question it answers is checked as a typed answer's is (the session's own, the fields its form has); a Copilot form only, since a
+    // headless session's permission requests are not routed. Queued and unconfirmed leave an audit prepared for them open, as typing does.
+    async Task<AnswerResult> InboxAsync(AnswerRequest request, Guid key, string? sender, Func<Guid, Session, Question, Action<AnswerOutcome>?>? prepare,
+        Func<AnswerRequest, string?, CancellationToken, Task<AnswerResult>> inbox, CancellationToken cancellationToken)
+    {
+        var result = await InboxCoreAsync();
+        log($"answer {key.ToString()[..8]} to {Short(request.Id)} through its inbox: {result.Outcome.ToString().ToLowerInvariant()}{(result.Reason is null ? "" : $" ({result.Reason})")}");
+        return result;
+
+        async Task<AnswerResult> InboxCoreAsync()
+        {
+            if (options.InboxAnswered?.Invoke(request, sender) is { } known) { return known; }
+            if (source.GetForDelivery(request.Id) is not { } session) { return Stale("the session has ended"); }
+            if (session.Question is not { } question || question.Id != request.Question) { return Stale("the session is no longer asking that question"); }
+            if (session.Agent != AgentKind.Copilot || question.Kind != QuestionKind.Form) { return Refused("inbox:answer-unsupported: only a form is answered for a headless session"); }
+            if (Answers.Check(question, request) is { } invalid) { return Refused(invalid); }
+            Action<AnswerOutcome>? terminal = null;
+            if (prepare is not null && (terminal = prepare(key, session, question)) is null) { return Refused("auditUnwritable: the approval audit could not be written; nothing was sent"); }
+            AnswerResult result;
+            try { result = await inbox(request, sender, cancellationToken); }
+            catch (Exception) when (terminal is not null) { terminal(AnswerOutcome.Refused); throw; }
+            if (result.Outcome == AnswerOutcome.Delivered) { terminal?.Invoke(AnswerOutcome.Delivered); }
+            else if (result.Outcome is AnswerOutcome.Refused or AnswerOutcome.Stale or AnswerOutcome.Busy) { terminal?.Invoke(AnswerOutcome.Refused); }
+            return result;
         }
     }
 
@@ -389,9 +430,11 @@ public sealed class AnswerService : ISessionAnswerer
             case "claude":
                 return () =>
                 {
+                    // Words of the person's own (#7947) were planned from the screen; read again later, only what Claude should
+                    // have recorded for them matters.
                     if (ClaudeTranscript.Find(at.Transcript, at.Call).Input is not { } input
                         || ClaudeForm.Read(input).Form is not { } form
-                        || ClaudePlanner.Plan(form, asked).Plan is not { } plan) { return Task.FromResult<AnswerResult?>(null); }
+                        || (ClaudeOther.Asked(form, asked) ? ClaudeOther.Expected(form, asked) : ClaudePlanner.Plan(form, asked).Plan) is not { } plan) { return Task.FromResult<AnswerResult?>(null); }
                     return Task.FromResult(LateClaude(at.Transcript, at.Call, at.Offset, plan, timeline));
                 };
             case "codex":
@@ -829,7 +872,7 @@ public sealed class AnswerService : ISessionAnswerer
             }
             (plan, from) = (planned, call.ScannedTo);
 
-            if (Claim(attempt, request, by, new("copilot", transcript, question.Id, from), timeline) is { } claimed) { return Refused(claimed); }
+            if (Claim(attempt, request, by, new("copilot", transcript, question.Id, from), question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
             (typed, held, partial) = await TypeWordsApartAsync(session.Id, pid, form, plan.Keys, StillAsked, timeline, progress);
             trace.Stage("typed");
         }
@@ -1750,7 +1793,7 @@ public sealed class AnswerService : ISessionAnswerer
             keys = new KeyPlan([new KeySend(choice.Key, false, 0, 0, choice.Hold)]);
             from = after.ScannedTo;
 
-            if (Claim(attempt, request, by, null, timeline) is { } claimed) { return Refused(claimed); }
+            if (Claim(attempt, request, by, null, question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
             typed = await TypeAsync(pid, keys, timeline);
         }
         finally { gate.DoneTyping(); }
@@ -1843,11 +1886,22 @@ public sealed class AnswerService : ISessionAnswerer
             var (form, unreadable) = ClaudeForm.Read(input);
             if (form is null) { return Refused(unreadable!); }
             if (!form.Matches(question)) { return Refused("the question's form reads differently here than the client was shown; answer at the machine"); }
-            var (planned, problem) = ClaudePlanner.Plan(form, request);
+            ClaudePlan? planned;
+            string? problem;
+            if (ClaudeOther.Asked(form, request))
+            {
+                // Words of the person's own (#7947) go only into the prompt as it is read on screen now, in this typing turn:
+                // each of their sends is held to those rows, so nothing is typed into a prompt that cannot be recognised.
+                if (await ReadRowsAsync(pid) is not { } rows) { return Refused("the session's screen could not be read, so an answer of your own cannot be typed; answer at the machine"); }
+                var (screen, unseen) = ClaudeOther.Read(rows, form.Fields[0]);
+                if (screen is null) { return Refused(unseen!); }
+                (planned, problem) = ClaudeOther.Plan(form, request, screen);
+            }
+            else { (planned, problem) = ClaudePlanner.Plan(form, request); }
             if (planned is null) { return Refused(problem!); }
             (plan, from) = (planned, call.ScannedTo);
 
-            if (Claim(attempt, request, by, new("claude", transcript, question.Id, from), timeline) is { } claimed) { return Refused(claimed); }
+            if (Claim(attempt, request, by, new("claude", transcript, question.Id, from), question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
             typed = await TypeAsync(pid, plan.Keys, timeline);
         }
         finally { gate.DoneTyping(); }
@@ -1898,7 +1952,8 @@ public sealed class AnswerService : ISessionAnswerer
             {
                 return Unconfirmed(NotRecorded);
             }
-            if (!reviewed && elapsed >= options.ClaudeReviewAfter)
+            // Never for a plan that submits directly (words of your own, #7947): this Enter is bound to no screen (#7986 review, P1).
+            if (!reviewed && !plan.SubmitsDirectly && elapsed >= options.ClaudeReviewAfter)
             {
                 reviewed = true;
                 await SubmitReviewAsync(sessionId, pid, transcript, toolUseId, from, timeline);
@@ -1973,7 +2028,7 @@ public sealed class AnswerService : ISessionAnswerer
             if (planned is null) { return Refused(problem!); }
             (plan, from) = (planned, call.ScannedTo);
 
-            if (Claim(attempt, request, by, new("codex", rollout, question.Id, from), timeline) is { } claimed) { return Refused(claimed); }
+            if (Claim(attempt, request, by, new("codex", rollout, question.Id, from), question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
             typed = await TypeAsync(pid, plan.Keys, timeline);
         }
         finally { gate.DoneTyping(); }
@@ -2053,7 +2108,7 @@ public sealed class AnswerService : ISessionAnswerer
             if (EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return Refused(unconfirmed); }
             if (marker.Attempted) { return Refused("agent-ha-bridge has already typed an answer into this approval, and it is never typed again"); }
 
-            if (Claim(attempt, request, by, null, timeline) is { } claimed) { return Refused(claimed); }
+            if (Claim(attempt, request, by, null, question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
             typed = await TypeAsync(pid, keys, timeline);
         }
         finally { gate.DoneTyping(); }
@@ -2096,10 +2151,10 @@ public sealed class AnswerService : ISessionAnswerer
     // The prompt claimed before the first key, for the sender, session and question the request
     // was admitted for, with a hash of the answer; and, where its record can be read again
     // (reread), the answer's words, kept apart (AnswerWords), or it is refused before any key.
-    string? Claim(string attempt, AnswerRequest request, AttemptLedger.Owner by, AttemptLedger.Reread? reread, DeliveryTimeline timeline)
+    string? Claim(string attempt, AnswerRequest request, AttemptLedger.Owner by, AttemptLedger.Reread? reread, DateTimeOffset asked, DeliveryTimeline timeline)
     {
         var problem = ledger.Claim(attempt, Guid.Parse(request.Request), new AttemptLedger.Admission(by, AnswerDigest.Of(request), reread,
-            reread is null ? null : new AnswerWords.Words(request.Text, request.Fields)));
+            reread is null ? null : new AnswerWords.Words(request.Text, request.Fields), asked));
         if (problem is not null) { return problem; }
         var prepared = false;
         try

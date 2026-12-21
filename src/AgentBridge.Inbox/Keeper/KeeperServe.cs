@@ -27,7 +27,7 @@ public static class KeeperServe
     // failed: a drain pass that threw (a wake's, the timer's or the start's, the start's being fatal); the keeper keeps serving otherwise.
     public static async Task<int> RunAsync(Func<CancellationToken, Task> negotiate, Func<string?> sessionId, Task<int> exited,
         Func<string, CancellationToken, Task<string?>> nameSession, Func<string, KeeperDrainHandle?> openDrain, ChannelReader<string> hostEvents,
-        Func<Task> endRuntime, CancellationToken ct = default, Action<Exception>? failed = null)
+        Func<Task> endRuntime, CancellationToken ct = default, Action<Exception>? failed = null, Func<int, int>? runtimeExited = null)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // The host's end is heard from the first moment, including while negotiation or a pass waits on the runtime. Wakes before the drain
@@ -44,7 +44,8 @@ public static class KeeperServe
         // The runtime's exit code; the host's end ends the runtime first, and cancellation throws (the catch ends the runtime).
         async Task<int> Halt()
         {
-            if (exited.IsCompleted) { return await exited; }
+            // The runtime ended by itself (not by the host's end): the caller may tell what that exit means (a resume that never loaded).
+            if (exited.IsCompleted) { var code = await exited; return runtimeExited?.Invoke(code) ?? code; }
             if (ended.IsCompletedSuccessfully && ended.Result) { await EndRuntime(); return await exited.WaitAsync(stop.Token); }
             throw new OperationCanceledException(stop.Token);
         }
@@ -123,6 +124,30 @@ public static class KeeperServe
     public static async Task WakeOnProgressAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, ChannelWriter<string> wakes, CancellationToken ct)
     {
         try { await foreach (var e in events.WithCancellation(ct)) { if (e is { OperationId: not null, State: not null }) { wakes.TryWrite(Wake); } } }
+        catch (Exception) when (!ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) { }
+    }
+
+    // A headless session's prompt failures in the keeper's log under fixed codes (CopilotAcpAdapter): each error answer, the fault the keeper
+    // raises, and its recovery. The words are ours; the agent's error text is never logged.
+    public static async Task LogFaultsAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, Action<string> log, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var e in events.WithCancellation(ct))
+            {
+                var code = e.Kind switch
+                {
+                    "prompt-error" => "acp-prompt-error: the prompt goes again after a backoff",
+                    "turn-end:error" => "acp-prompt-error: the turn ended on an error",
+                    "fault:prompt-failed" => "acp-prompt-failed: prompts keep failing",
+                    "fault:prompt-stalled" => "acp-prompt-stalled: a prompt has shown no progress",
+                    "recovered" => "acp-recovered",
+                    _ => null,
+                };
+                if (code is not null) { log($"keeper: {code} ({e.TurnId ?? "-"})"); }
+            }
+        }
         catch (Exception) when (!ct.IsCancellationRequested) { }
         catch (OperationCanceledException) { }
     }
