@@ -350,6 +350,29 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         finally { _historyReads.Release(); }
     }
 
+    public bool ServesReplies => _assistantJournal is not null;
+
+    // A page that should hold the newest reply with words and does not is a reply the reader would
+    // miss: logged by count and hash prefix only. A cut, unreadable or rewritten page may hide it.
+    public HistoryResult WithReplies(string id, HistoryResult page)
+    {
+        if (_assistantJournal is null || page.Turns is not { } turns) { return page; }
+        var mark = _assistantJournal.Latest(id) ?? new ReplyMark(0, null, null);
+        string? found = null;
+        for (var i = turns.Count - 1; i >= 0 && found is null && mark.TextHash is { } hash; i--)
+        {
+            if (turns[i].Parts.Any(p => p.Kind == HistoryPartKind.Response && p.Truncated != true && p.Text is { } t
+                && Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(t))) == hash)) { found = turns[i].Id; }
+        }
+        var hidden = page.Partial == true || turns.Any(t => t.Truncated == true || t.Unreadable == true || t.PartsMore > 0
+            || t.Parts.Any(p => p.Truncated == true || p.Text?.StartsWith(Parsing.CopilotParser.TurnErrorNoticeText, StringComparison.Ordinal) == true));
+        if (found is null && !hidden && mark is { TextHash: { } missed, At: { } at } && (turns.Count == 0 || at >= turns[0].At))
+        {
+            Log($"history: reply-gap count={mark.Count} hash={missed[..12]}");
+        }
+        return page with { ReplyCount = mark.Count, LastReplyTurn = found };
+    }
+
     public SessionSubscription Subscribe() => Subscribe(null);
 
     // A run's revisions only go up and every live session is in memory, so resuming needs no

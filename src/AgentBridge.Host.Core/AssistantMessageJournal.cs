@@ -11,6 +11,10 @@ internal sealed record AssistantMessageReceipt(string Session, long Sequence, in
 // offset and time, and in TextHash a hash chain over all of them, so a full replay still proves the folded
 // prefix. It is stored as that session's receipt 1 and later ones renumber from 2, so a build without
 // checkpoints still loads the journal (and logs the folded prefix as inconsistent) rather than refusing it.
+// What a history reader is told of a session's replies (#9100): how many are durable, and the hash and time of
+// the newest with words, as a history page shows it (trimmed). Never the text.
+internal sealed record ReplyMark(long Count, string? TextHash, DateTimeOffset? At);
+
 internal sealed record AssistantReceiptCheckpoint(string Session, long Sequence, int TurnIndex, long Offset, string TextHash, DateTimeOffset At, long Covered);
 
 internal sealed class AssistantMessageJournal : IDisposable
@@ -27,11 +31,14 @@ internal sealed class AssistantMessageJournal : IDisposable
         public long Replayed;
         public string? ReplayChain;
         public bool ReplayProved;
+        public (string Hash, DateTimeOffset At)? Worded;
         public long Count => (Checkpoint?.Covered ?? 0) + Receipts.Count;
         public long Shift => Checkpoint is { } c ? c.Covered - 1 : 0;
     }
 
     readonly Dictionary<string, Ledger> _sessions = new(StringComparer.Ordinal);
+    // Read by history off the pass; written only as receipts become durable or are re-proved.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, ReplyMark> _marks = new(StringComparer.Ordinal);
     readonly HashSet<string> _replaying = new(StringComparer.Ordinal), _deferred = new(StringComparer.Ordinal);
     readonly Action<string> _log;
     readonly Action<byte[]> _append;
@@ -77,6 +84,7 @@ internal sealed class AssistantMessageJournal : IDisposable
             foreach (var ledger in _sessions.Values) { ledger.Touched = _time.GetUtcNow(); }
             _file.Position = _file.Length;
             _append = bytes => _file!.Write(bytes);
+            Publish();
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidDataException or DecoderFallbackException)
         {
@@ -90,6 +98,7 @@ internal sealed class AssistantMessageJournal : IDisposable
     {
         (_append, _log, _time) = (append, log, TimeProvider.System);
         foreach (var receipt in receipts) { Add(receipt); }
+        Publish();
     }
 
     void Load(string line)
@@ -108,6 +117,20 @@ internal sealed class AssistantMessageJournal : IDisposable
         _sessions.Add(c.Session, new() { Checkpoint = c });
     }
 
+    public ReplyMark? Latest(string session) => _marks.TryGetValue(session, out var mark) ? mark : null;
+
+    void Publish()
+    {
+        foreach (var (session, ledger) in _sessions) { Publish(session, ledger); }
+    }
+
+    void Publish(string session, Ledger ledger) =>
+        _marks[session] = new((ledger.Checkpoint?.Covered ?? 0) + ledger.Durable, ledger.Worded?.Hash, ledger.Worded?.At);
+
+    // History shows a reply trimmed, and none for one with no words.
+    static (string, DateTimeOffset)? Words(string text, DateTimeOffset at) =>
+        string.IsNullOrWhiteSpace(text) ? null : (Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text.Trim()))), at);
+
     public IReadOnlyList<AssistantMessageReceipt> Read(string session) =>
         _sessions.TryGetValue(session, out var ledger) ? [.. ledger.Receipts.Take(ledger.Durable)] : [];
 
@@ -116,19 +139,24 @@ internal sealed class AssistantMessageJournal : IDisposable
         if (_failed) { throw Failure("write-failed"); }
         var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
         var now = _time.GetUtcNow();
+        var words = Words(text, at);
         if (_sessions.TryGetValue(session, out var ledger)) { ledger.Touched = now; }
         if (ledger?.Checkpoint is { } checkpoint && offset <= checkpoint.Offset)
         {
             ledger.ReplayChain = Chain(ledger.ReplayChain, new(session, ++ledger.Replayed, turnIndex, offset, hash, at));
+            ledger.Worded = words ?? ledger.Worded;
             if (offset < checkpoint.Offset) { return; }
             if (ledger.Replayed != checkpoint.Covered || ledger.ReplayChain != checkpoint.TextHash) { throw Failure(ledger.Replayed == checkpoint.Covered ? "hash-mismatch" : "missing-message"); }
             ledger.ReplayProved = true;
+            Publish(session, ledger);
             return;
         }
         if (ledger is not null && ledger.Offsets.TryGetValue(offset, out var existing))
         {
             if (existing.TextHash != hash) { throw Failure("hash-mismatch"); }
             if (existing.TurnIndex != turnIndex || existing.At != at) { throw Failure("order-mismatch"); }
+            ledger.Worded = words ?? ledger.Worded;
+            Publish(session, ledger);
             return;
         }
         var receipt = new AssistantMessageReceipt(session, (ledger?.Count ?? 0) + 1L, turnIndex, offset, hash, at);
@@ -137,6 +165,7 @@ internal sealed class AssistantMessageJournal : IDisposable
         _lines++;
         Add(receipt, durable: false);
         _sessions[session].Touched = now;
+        _sessions[session].Worded = words ?? _sessions[session].Worded;
         if (!deferFlush) { Flush(); }
     }
 
@@ -159,6 +188,7 @@ internal sealed class AssistantMessageJournal : IDisposable
             Write(() => _file?.Flush(flushToDisk: true));
             foreach (var ledger in _sessions.Values) { ledger.Durable = ledger.Receipts.Count; }
         }
+        Publish();
         if (_file is not null && _lines >= _compactAt) { Compact(); }
     }
 
