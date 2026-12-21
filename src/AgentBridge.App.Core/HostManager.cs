@@ -1272,7 +1272,7 @@ public sealed partial class HostManager
             MarkStopped();
         }
         var waitingSince = Time.GetUtcNow();
-        // A host that accepted an update's stop may still be finishing its startup (VM5, 0.1.15813: it exited 71 s later), and
+        // A host that accepted an update's stop may still be finishing its startup (one VM, 0.1.15813: it exited 71 s later), and
         // exits within the replacement fence it was told; any other stop keeps StopTimeout.
         var fenced = reached && replacement;
         var exitWait = fenced ? ReplacementExitWait : StopTimeout;

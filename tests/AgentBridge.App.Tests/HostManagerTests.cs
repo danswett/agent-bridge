@@ -782,7 +782,7 @@ public sealed partial class HostManagerTests : IAsyncLifetime
         Assert.True(planned);
     }
 
-    // VM5, 0.1.15455 -> 0.1.15813: a host still starting accepted the update's stop, answered on its pipe while it finished starting,
+    // One VM, 0.1.15455 -> 0.1.15813: a host still starting accepted the update's stop, answered on its pipe while it finished starting,
     // then exited 71 s later. The app waited its 10 s StopTimeout and failed the install. An accepted update stop is waited for up to
     // the replacement fence; past it, the stop fails as before, and nothing is forcibly ended.
     [Theory]
