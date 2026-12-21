@@ -172,6 +172,8 @@ public sealed record HostSettings(bool RemoteApproval)
     public bool RestoreOnStart { get; init; } = true;
     // permissions.phoneSignIn: off unless set true.
     public bool PhoneSignIn { get; init; }
+    // permissions.claudeApproval (#1003 C1): a person's device answers a Claude permission prompt the host holds itself. Off unless set true.
+    public bool ClaudeApproval { get; init; }
     // replies.clearAndSend (#804): ReplyClear.Confirm or .Off. Off unless it is exactly confirm.
     public string ClearAndSend { get; init; } = AgentBridge.Protocol.ReplyClear.Off;
     // permissions.escapedApproval: EscapedApproval.Confirm or .Machine.
@@ -420,6 +422,18 @@ public sealed record HostSettings(bool RemoteApproval)
                         JsonValueKind.True => true,
                         JsonValueKind.False => false,
                         _ => throw new JsonException("permissions.phoneSignIn is not true or false"),
+                    },
+                };
+            }
+            if (permissions.TryGetProperty("claudeApproval", out var claude) && claude.ValueKind != JsonValueKind.Null)
+            {
+                settings = settings with
+                {
+                    ClaudeApproval = claude.ValueKind switch
+                    {
+                        JsonValueKind.True => true,
+                        JsonValueKind.False => false,
+                        _ => throw new JsonException("permissions.claudeApproval is not true or false"),
                     },
                 };
             }

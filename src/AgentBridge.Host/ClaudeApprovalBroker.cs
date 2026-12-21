@@ -11,7 +11,8 @@ namespace AgentBridge.Host;
 // prompt is never replaced by a second registration; there is no verdict after the deadline (checked here, not left to the timer); and a command that
 // would be shown cut (over PreviewMax) is never answerable. The text passed in is the exact text SHOWN, after any escaping: the broker does no escaping.
 // Resolve trusts its CALLER for the principal (the sessions.answer path must pass only the authenticated one) and uses the wall clock (TimeProvider) for the deadline.
-// Nothing constructs this yet: no pipe op, no hook, no registration, and the setting stays off.
+// Constructed only when permissions.claudeApproval is on (#1003 C1): each prompt it holds is listed (Held) under an id new for that registration, and a
+// person's answer to that id resolves it (Listed, then Resolve with the id), so an answer to a prompt since replaced, even by the same text, is Unknown.
 internal sealed partial class ClaudeApprovalBroker
 {
     public const int PreviewMax = 300;
@@ -26,6 +27,7 @@ internal sealed partial class ClaudeApprovalBroker
         public required bool Answerable { get; init; }
         public required string Shown { get; init; }
         public required DateTimeOffset Deadline { get; init; }
+        public required Core.HeldApproval Listing { get; init; }
         public ITimer? Timer { get; set; }
     }
 
@@ -46,6 +48,9 @@ internal sealed partial class ClaudeApprovalBroker
     readonly object gate = new();
     readonly Dictionary<(string Session, string Request), Pending> pending = [];
 
+    // Called, outside the lock, whenever what is held changes, so the session is listed again.
+    public Action<string>? Changed { get; set; }
+
     public ClaudeApprovalBroker(TimeProvider? time = null, TimeSpan? wait = null)
     {
         this.time = time ?? TimeProvider.System;
@@ -56,42 +61,82 @@ internal sealed partial class ClaudeApprovalBroker
     // The verdict ("allow" or "deny"), or null with no answer by the deadline or when the prompt was withdrawn. Null itself (not a task) when a prompt for
     // this session and request is already waiting (never replaced, so the command the person is looking at cannot be swapped under them) or too many are held.
     // A command over PreviewMax is never hashed (it can never be answered). Throws ArgumentException for text that is not well-formed.
-    public Task<string?>? Register(string session, string request, string command)
+    // marks: where the escapes in command are (ShownText.RevealMarked), listed with it so Approve of an escaped one needs the signed confirmation (#803).
+    public Task<string?>? Register(string session, string request, string command, IReadOnlyList<(int Start, int Length)>? marks = null)
     {
         ArgumentNullException.ThrowIfNull(command);
         var key = (session, request);
+        var now = time.GetUtcNow();
         var entry = new Pending
         {
             Verdict = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously),
-            Answerable = command.Length <= PreviewMax, Shown = command.Length <= PreviewMax ? Digest(command) : "", Deadline = time.GetUtcNow() + wait,
+            Answerable = command.Length <= PreviewMax, Shown = command.Length <= PreviewMax ? Digest(command) : "", Deadline = now + wait,
+            Listing = new(Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant(), command, marks ?? [], now),
         };
         lock (gate)
         {
             if (pending.TryGetValue(key, out var live) && time.GetUtcNow() < live.Deadline) { return null; }
             if (pending.Remove(key, out var expired)) { End(expired, null); }
             if (pending.Count >= MaxTotal || pending.Keys.Count(k => k.Session == session) >= MaxPerSession) { return null; }
-            entry.Timer = time.CreateTimer(_ => { lock (gate) { if (pending.TryGetValue(key, out var held) && held == entry) { pending.Remove(key); } } End(entry, null); },
+            entry.Timer = time.CreateTimer(_ =>
+                {
+                    lock (gate) { if (pending.TryGetValue(key, out var held) && held == entry) { pending.Remove(key); } }
+                    End(entry, null);
+                    Changed?.Invoke(session);
+                },
                 null, wait, Timeout.InfiniteTimeSpan);
             pending[key] = entry;
         }
+        Changed?.Invoke(session);
         return entry.Verdict.Task;
     }
 
-    // `shown` is the digest of the command the person was shown; an answer for any other is refused and does not settle the prompt.
-    public Result Resolve(string principal, string session, string request, string shown, string verdict)
+    // The earliest answerable prompt held for the session, as listed; null when none.
+    public Core.HeldApproval? Held(string session)
     {
-        if (!RelayPerson().IsMatch(principal)) { return Result.Principal; }
+        var now = time.GetUtcNow();
         lock (gate)
         {
-            if (!pending.TryGetValue((session, request), out var entry)) { return Result.Unknown; }
-            if (time.GetUtcNow() >= entry.Deadline) { pending.Remove((session, request)); End(entry, null); return Result.Unknown; }
-            if (!entry.Answerable) { return Result.Truncated; }
-            if (!string.Equals(shown, entry.Shown, StringComparison.Ordinal)) { return Result.Shown; }
-            if (verdict is not ("allow" or "deny")) { return Result.Verdict; }
-            pending.Remove((session, request));
-            End(entry, verdict);
-            return Result.Accepted;
+            return pending.Where(p => string.Equals(p.Key.Session, session, StringComparison.OrdinalIgnoreCase) && p.Value.Answerable && now < p.Value.Deadline)
+                .Select(p => p.Value.Listing).OrderBy(l => l.At).FirstOrDefault();
         }
+    }
+
+    // The prompt listed under id: its session, request and the digest of what was shown; null when none is held under it.
+    public (string Session, string Request, string Digest, Core.HeldApproval Listing)? Listed(string id)
+    {
+        lock (gate)
+        {
+            foreach (var (key, entry) in pending)
+            {
+                if (entry.Answerable && string.Equals(entry.Listing.Id, id, StringComparison.Ordinal)) { return (key.Session, key.Request, entry.Shown, entry.Listing); }
+            }
+            return null;
+        }
+    }
+
+    // `shown` is the digest of the command the person was shown; an answer for any other is refused and does not settle the prompt.
+    // id, when given, is the listing the person answered: an answer to any other registration of the same request is Unknown.
+    public Result Resolve(string principal, string session, string request, string shown, string verdict, string? id = null)
+    {
+        if (!RelayPerson().IsMatch(principal)) { return Result.Principal; }
+        Result result;
+        lock (gate)
+        {
+            if (!pending.TryGetValue((session, request), out var entry) || (id is not null && !string.Equals(id, entry.Listing.Id, StringComparison.Ordinal))) { return Result.Unknown; }
+            if (time.GetUtcNow() >= entry.Deadline) { pending.Remove((session, request)); End(entry, null); result = Result.Unknown; }
+            else if (!entry.Answerable) { return Result.Truncated; }
+            else if (!string.Equals(shown, entry.Shown, StringComparison.Ordinal)) { return Result.Shown; }
+            else if (verdict is not ("allow" or "deny")) { return Result.Verdict; }
+            else
+            {
+                pending.Remove((session, request));
+                End(entry, verdict);
+                result = Result.Accepted;
+            }
+        }
+        Changed?.Invoke(session);
+        return result;
     }
 
     public void Withdraw(string session)
@@ -104,6 +149,7 @@ internal sealed partial class ClaudeApprovalBroker
                 End(entry!, null);
             }
         }
+        Changed?.Invoke(session);
     }
 
     static void End(Pending entry, string? verdict)

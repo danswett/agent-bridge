@@ -44,6 +44,8 @@ internal sealed class SessionTracker
     // time it found, if any.
     DateTimeOffset? _hookFrom;
     (DateTimeOffset At, string? Tool)? _staleHook;
+    // The id of the prompt the host held (#1003 C1) when last looked at.
+    string? _heldId;
     // The restore boundary the session last built set the interrupted run's questions aside by.
     public DateTimeOffset? BuiltFrom => _builtFrom;
     IReadOnlyList<ClaudeSubagents.Record> _nested = [];
@@ -258,6 +260,13 @@ internal sealed class SessionTracker
             }
             changed = true;
         }
+        // A prompt the host holds (#1003 C1) is listed, settled or let go with nothing written to the transcript.
+        var held = discovered.Agent == AgentKind.Claude ? _options.ClaudeApprovals?.Invoke(discovered.Id)?.Id : null;
+        if (held != _heldId)
+        {
+            _heldId = held;
+            changed = true;
+        }
         changed |= _builtFrom != _state.AskedFrom;
         _state.EndBacklog();
         if (!changed) { return _built!; }
@@ -394,6 +403,14 @@ internal sealed class SessionTracker
         {
             question = hookQuestion;
             hintAt = question.AskedAt;
+        }
+
+        // A Claude permission prompt the host holds itself (#1003 C1): its own hook is waiting on the host for the answer, so it
+        // is the prompt on screen, answerable under the id made for it; the Notification hook's mirror below then lists nothing.
+        if (d.Agent == AgentKind.Claude && question is null && _options.ClaudeApprovals?.Invoke(d.Id) is { } held)
+        {
+            question = QuestionMapper.Approval(held.Id, held.Shown, held.At, approve: _options.EscapedApproval, marks: held.Marks);
+            hintAt = held.At;
         }
 
         if (d.Agent == AgentKind.Claude && reg?.HookStatusAt is { } hookAt && (_state.LastActivityAt is not { } last || hookAt > last))

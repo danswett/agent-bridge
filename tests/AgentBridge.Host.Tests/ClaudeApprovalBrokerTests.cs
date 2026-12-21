@@ -1,11 +1,14 @@
+using System.Text.Json;
 using AgentBridge.Host;
+using AgentBridge.Host.Core.Parsing;
+using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // #1003, the authenticated channel's host side (docs/design/claude-approval-channel.md): a Claude permission prompt is held IN MEMORY by the host, and
 // only a person's answer that arrived by the relay-authenticated sessions.answer path can resolve it; once, never from an agent, never after the wait,
-// never when the command would be shown cut, and ONLY for the command that was shown (the answer carries its digest, #958). Fake clock. Nothing
-// wires it: no pipe op, no hook, no registration, the setting stays off.
+// never when the command would be shown cut, and ONLY for the command that was shown (the answer carries its digest, #958). Fake clock. The host
+// constructs it only when permissions.claudeApproval is on (C1), and lists each prompt it holds under an id new for that registration.
 public sealed class ClaudeApprovalBrokerTests
 {
     const string Person = "person:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -176,17 +179,102 @@ public sealed class ClaudeApprovalBrokerTests
     }
 
     [Fact]
-    public void Nothing_outside_the_broker_and_its_tests_refers_to_it_so_the_feature_is_off()
+    public void Only_the_host_constructs_it_and_only_when_permissions_claudeApproval_is_on()
     {
         var dir = AppContext.BaseDirectory;
         while (dir is not null && !Directory.Exists(Path.Combine(dir, "src", "AgentBridge.Host"))) { dir = Path.GetDirectoryName(dir); }
         Assert.NotNull(dir);
-        var users = Directory.EnumerateFiles(Path.Combine(dir!, "src"), "*.cs", SearchOption.AllDirectories)
+        var sources = Directory.EnumerateFiles(Path.Combine(dir!, "src"), "*.cs", SearchOption.AllDirectories)
             .Where(f => !f.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}") && !f.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}"))
-            .Where(f => File.ReadAllText(f).Contains("ClaudeApprovalBroker", StringComparison.Ordinal))
-            .Select(Path.GetFileName).ToList();
-        // The op that waits on it (ClaudeApprovalWait, #1003 PR B) is the one more place, and nothing constructs either: the feature stays off.
-        Assert.Equal(["ClaudeApprovalBroker.cs", "ClaudeApprovalWait.cs"], users.Order(StringComparer.Ordinal).ToList());
+            .SelectMany(f => File.ReadAllLines(f).Select(line => (File: Path.GetFileName(f), Line: line))).ToList();
+        var made = sources.Where(l => l.Line.Contains("new ClaudeApprovalBroker(", StringComparison.Ordinal) || l.Line.Contains("new ClaudeApprovalWait(", StringComparison.Ordinal)).ToList();
+        Assert.Equal(["Program.cs", "Program.cs"], made.Select(l => l.File).ToList());
+        Assert.Contains("settings.ClaudeApproval && !settings.ReadOnly && OperatingSystem.IsWindows() ? new ClaudeApprovalBroker() : null", made[0].Line, StringComparison.Ordinal);
+        Assert.Contains("claudeApprovals is null ? null : new ClaudeApprovalWait(claudeApprovals)", made[1].Line, StringComparison.Ordinal);
+    }
+
+    // C1: each registration is listed under an id of its own, the exact text shown and its escapes; the id maps back to the prompt, and an answer
+    // to an earlier registration's id is Unknown even when the same text is asked again. A change in what is held is said, so it is listed at once.
+    [Fact]
+    public async Task Each_registration_is_listed_under_a_new_id_and_an_answer_to_an_old_one_is_unknown()
+    {
+        var changed = new List<string>();
+        broker.Changed = changed.Add;
+        Assert.Null(broker.Held("s-1"));
+        var first = broker.Register("s-1", "r-1", Hello, [(0, 4)])!;
+        var listed = broker.Held("S-1")!;
+        Assert.Matches("^[0-9a-f]{32}$", listed.Id);
+        Assert.Equal((Hello, time.GetUtcNow()), (listed.Shown, listed.At));
+        Assert.Equal([(0, 4)], listed.Marks);
+        Assert.Equal(("s-1", "r-1", ClaudeApprovalBroker.Digest(Hello)), broker.Listed(listed.Id) is { } l ? (l.Session, l.Request, l.Digest) : default);
+        Assert.Null(broker.Listed("0123456789abcdef0123456789abcdef"));
+        Assert.Equal(ClaudeApprovalBroker.Result.Accepted, broker.Resolve(Person, "s-1", "r-1", ClaudeApprovalBroker.Digest(Hello), "deny", listed.Id));
+        Assert.Equal("deny", await first);
+        Assert.Null(broker.Held("s-1"));
+
+        var second = broker.Register("s-1", "r-1", Hello)!;
+        var again = broker.Held("s-1")!;
+        Assert.NotEqual(listed.Id, again.Id);
+        Assert.Null(broker.Listed(listed.Id));
+        Assert.Equal(ClaudeApprovalBroker.Result.Unknown, broker.Resolve(Person, "s-1", "r-1", ClaudeApprovalBroker.Digest(Hello), "allow", listed.Id));
+        Assert.False(second.IsCompleted);
+        broker.Withdraw("s-1");
+        Assert.Equal(["s-1", "s-1", "s-1", "s-1"], changed);
+    }
+
+    static AnswerRequest Decide(string session, string question, string decision) => new()
+    {
+        Id = session, Question = question, Request = Guid.NewGuid().ToString(),
+        Fields = new Dictionary<string, JsonElement> { ["decision"] = JsonSerializer.SerializeToElement(decision) },
+    };
+
+    (string, string, string, AgentBridge.Host.Core.HeldApproval) Hold(string shown, IReadOnlyList<(int, int)>? marks = null, string request = "r-1")
+    {
+        _ = broker.Register("s-1", request, shown, marks);
+        var id = broker.Held("s-1")!.Id;
+        return broker.Listed(id)!.Value;
+    }
+
+    static Question Listing(AgentBridge.Host.Core.HeldApproval held) => QuestionMapper.Approval(held.Id, held.Shown, held.At, marks: held.Marks);
+
+    // sessions.answer for a prompt the host holds: a person's Approve or Deny through the relay settles it, and nothing is typed.
+    [Theory]
+    [InlineData("approve", "allow")]
+    [InlineData("deny", "deny")]
+    public async Task A_persons_answer_through_the_relay_to_the_listed_prompt_settles_it(string decision, string verdict)
+    {
+        var wait = broker.Register("s-1", "r-1", "Bash: echo hi")!;
+        var listed = broker.Listed(broker.Held("s-1")!.Id)!.Value;
+        var result = SessionService.HeldAnswer(broker, listed, Listing(listed.Listing), Decide("s-1", listed.Listing.Id, decision), Person, null);
+        Assert.Equal(AnswerOutcome.Delivered, result.Outcome);
+        Assert.Equal(verdict, await wait);
+    }
+
+    [Fact]
+    public void The_local_pipe_another_session_or_a_listing_since_changed_never_settles_it()
+    {
+        var listed = Hold("Bash: echo hi");
+        var question = Listing(listed.Item4);
+        Assert.Equal(AnswerOutcome.Refused, SessionService.HeldAnswer(broker, listed, question, Decide("s-1", listed.Item4.Id, "approve"), "person:local", null).Outcome);
+        Assert.Equal(AnswerOutcome.Stale, SessionService.HeldAnswer(broker, listed, question, Decide("s-2", listed.Item4.Id, "approve"), Person, null).Outcome);
+        Assert.Equal(AnswerOutcome.Stale, SessionService.HeldAnswer(broker, listed, question with { Id = "other" }, Decide("s-1", listed.Item4.Id, "approve"), Person, null).Outcome);
+        Assert.Equal(AnswerOutcome.Stale, SessionService.HeldAnswer(broker, listed, null, Decide("s-1", listed.Item4.Id, "approve"), Person, null).Outcome);
+        Assert.Equal(AnswerOutcome.Refused, SessionService.HeldAnswer(broker, listed, question, Decide("s-1", listed.Item4.Id, "always"), Person, null).Outcome);
+        Assert.NotNull(broker.Held("s-1"));
+    }
+
+    // #803: Approve of a prompt the host escaped anything in needs the signed confirmation; Deny never does.
+    [Fact]
+    public void Approve_of_an_escaped_prompt_needs_the_confirmation_and_deny_does_not()
+    {
+        var (shown, marks) = ShownText.RevealMarked("Bash: echo ‮ safe", rightToLeft: true);
+        var listed = Hold(shown, marks);
+        var question = Listing(listed.Item4);
+        Assert.NotNull(question.Escaped);
+        var approve = SessionService.HeldAnswer(broker, listed, question, Decide("s-1", listed.Item4.Id, "approve"), Person, null);
+        Assert.Equal(AnswerOutcome.Refused, approve.Outcome);
+        Assert.NotNull(broker.Held("s-1"));
+        Assert.Equal(AnswerOutcome.Delivered, SessionService.HeldAnswer(broker, listed, question, Decide("s-1", listed.Item4.Id, "deny"), Person, null).Outcome);
     }
 
     // A clock whose timers never fire by themselves: the deadline then rests on what Resolve itself checks.

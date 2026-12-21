@@ -253,6 +253,8 @@ var signInCopilot = settings.PhoneSignIn && OperatingSystem.IsWindows() && Launc
 // account serve signs in with. None until Trust's roster lands, so nobody is pinned.
 IPersonDeviceRoster personRoster = new NoPersonRoster();
 Func<string?> rosterAccount = () => null;
+// permissions.claudeApproval (#1003 C1, docs/design/claude-approval-channel.md): only a serving Windows host that takes answers holds Claude's prompts.
+var claudeApprovals = command == "serve" && settings.ClaudeApproval && !settings.ReadOnly && OperatingSystem.IsWindows() ? new ClaudeApprovalBroker() : null;
 var options = new SessionSourceOptions
 {
     // A migrated installation's agent homes, where its hooks were re-pointed, unless told otherwise.
@@ -267,6 +269,7 @@ var options = new SessionSourceOptions
         .OfType<string>().Distinct(StringComparer.OrdinalIgnoreCase)],
     CopilotRemoteApproval = settings.RemoteApproval,
     EscapedApproval = settings.EscapedApproval,
+    ClaudeApprovals = claudeApprovals is null ? null : claudeApprovals.Held,
     PhoneSignIn = PhoneSignInSetup.Agents(settings, signInCopilot is not null),
     PhoneSignInPinned = () => PersonDevices.Any(personRoster, rosterAccount()),
     Log = command == "serve" ? Log : null,
@@ -604,6 +607,8 @@ async Task<int> ServeAsync(HostHandover handover)
     source.DisplayTitle = sessionTitles.Get;
     var fleetNames = new AgentBridge.Host.Fleet.FleetNames(identity.Folder);
     attempts.Changed += source.AnswerAttemptsChanged;
+    // A prompt held or let go is listed again at once, as an answer attempt is.
+    if (claudeApprovals is not null) { claudeApprovals.Changed = _ => source.AnswerAttemptsChanged(); }
     // L5 activation (session-adoption.md §4 and §9): each session's input owner is read from the account's inbox store, and every console
     // typist goes through one fence, so nothing typed or read acts on an inbox-owned session. A session is inbox-owned only once keeper.session
     // persists it (agents.headless.copilot on); until then no store exists and nothing changes.
@@ -1052,6 +1057,7 @@ async Task<int> ServeAsync(HostHandover handover)
         G5 = g5,
         TrustAnswers = trustAnswers,
         EscapedApprovals = escapedApprovals,
+        ClaudeApprovals = claudeApprovals,
         ReplyClear = replyClear,
         Updates = updates,
         Restore = () => restore.Notice,
@@ -1423,6 +1429,7 @@ async Task<int> ServeAsync(HostHandover handover)
     try { local = LocalServer.Start(LocalEndpoint.For(identity.Folder), hostMeter.Counted(LocalApi.Handler(service, control, callers, Log, trustedPeers, agentCredentials, liteSender, new AgentBridge.Host.Fleet.FleetList(agentCredentials, fleetRoster, messagingRoster: liteFleetRoster) { Stats = rosterStats, LaunchReadReady = target => target != machine.Id || launcher.RegistryLaunchReady, LookupChanged = () => liteRegistry.Changed, Seats = roleSeats,
         SeatClaim = new AgentBridge.Host.Fleet.RoleSeatSelfClaim(agentCredentials, roleSeats, () => FleetRoleCatalog.Current(identity.Folder).Roles, agentAudit) }, audit: agentAudit, samePcPin: samePcPin, grantLaunch: grantPipe, fleetStop: fleetStop, fleetResume: fleetResume, remoteLaunch: remoteLaunch,
         scriptAdmission: agentCredentials is null ? null : new ScriptAdmission(agentCredentials, agentAudit),
+        approvalWait: claudeApprovals is null ? null : new ClaudeApprovalWait(claudeApprovals),
         priority: (op, data, current) => (laneComposition ?? throw new InvalidOperationException("refused: lane unavailable"))
             .ChangePriority(op, data, () => identity.Account?.AccountId, new(Wire.DeviceId(identity.Key.Public), profile), current), mailbox: liteDeliver.Inbox, replyMarkers: replyMarkers,
             // Headless launch (L1a-2b): admitted while agents.headless.copilot is on; the registration is composed with the launch path (L3).

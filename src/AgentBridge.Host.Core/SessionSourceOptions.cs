@@ -1,5 +1,9 @@
 namespace AgentBridge.Host.Core;
 
+// A permission prompt the host holds (ClaudeApprovalBroker): the id it is listed under, new for each registration, the exact text
+// shown, already escaped, with where its escapes are, and when it was asked.
+public sealed record HeldApproval(string Id, string Shown, IReadOnlyList<(int Start, int Length)> Marks, DateTimeOffset At);
+
 // Where the agents keep their state, and how hard the host looks at it. Every root is
 // explicit so tests (and a host serving another user's profile) never touch the real
 // ~/.copilot, ~/.claude or ~/.codex by accident.
@@ -70,6 +74,10 @@ public sealed class SessionSourceOptions
     // The host's permissions.escapedApproval (#803): how Approve is given for an approval the host
     // escaped anything in, EscapedApproval.Confirm or .Machine, said on each as EscapedText.Approve.
     public string EscapedApproval { get; init; } = AgentBridge.Protocol.EscapedApproval.Confirm;
+
+    // permissions.claudeApproval (#1003 C1): the Claude permission prompt the host itself holds for a session, if any. It is listed
+    // answerable under its own id, ahead of the hook's mirror, and answered through the host's broker, never typed. Null: off.
+    public Func<string, HeldApproval?>? ClaudeApprovals { get; init; }
 
     // The agents a person's device may sign in again on this machine (#972): the host's
     // permissions.phoneSignIn, for the agents it has a sign-in adapter for. Their signInNeeded

@@ -257,6 +257,9 @@ public sealed class SessionService
     // Approve on an approval the host escaped anything in, confirmed from a person's device through
     // the relay only (EscapedApprovals, #803).
     public EscapedApprovals? EscapedApprovals { get; init; }
+
+    // permissions.claudeApproval (#1003 C1): the Claude permission prompts the host holds, answered here and never typed. Null: off.
+    internal ClaudeApprovalBroker? ClaudeApprovals { get; init; }
     // Clear and send (#804): offered in hello to a person's approved device while replies.clearAndSend is confirm. Nothing acts on a clear yet (3b).
     public ReplyClearConfirmations? ReplyClear { get; init; }
 
@@ -696,6 +699,13 @@ public sealed class SessionService
         // A confirmation is checked as coming from the device on the other end of a channel through
         // the relay, and from nowhere else: on this machine's pipe it is none, and refused as such.
         var confirmed = channel is SecureChannel secure && EscapedApprovals is { } escaped ? escaped.For(secure.PeerId, request) : null;
+        if (ClaudeApprovals is { } broker && broker.Listed(request.Question) is { } listed)
+        {
+            var principal = channel is SecureChannel person ? $"person:{person.PeerId}" : "person:local";
+            var held = HeldAnswer(broker, listed, source.Get(request.Id)?.Question, request, principal, confirmed);
+            if (held.Outcome == AnswerOutcome.Delivered) { TakeBack(takeBack, answer: true); }
+            return held;
+        }
         var result = audit is null ? await answers.AnswerAsync(request, watch: watch, confirmed: confirmed, sender: channel.PeerId)
             : await answers.AnswerAuditedAsync(request, Prepare, watch: watch, confirmed: confirmed, sender: channel.PeerId);
         // Typed from this device: it needs no notification that the question was answered.
@@ -705,6 +715,29 @@ public sealed class SessionService
             TakeBack(takeBack, answer: true);
         }
         return progress ? result with { Timings = watch.Timings } : result;
+    }
+
+    // An answer to a Claude permission prompt the host holds (#1003 C1): only to the one listed for that session now, checked as any
+    // approval is (Answers.Check, and #803's confirmation for Approve of an escaped one), then given to the broker, which takes it only
+    // from a person through the relay, for the text that person was shown, once. Nothing is typed.
+    internal static AnswerResult HeldAnswer(ClaudeApprovalBroker broker, (string Session, string Request, string Digest, HeldApproval Listing) listed,
+        Question? asked, AnswerRequest request, string principal, IEscapedConfirmation? confirmed)
+    {
+        if (!string.Equals(listed.Session, request.Id, StringComparison.OrdinalIgnoreCase) || asked is not { Kind: QuestionKind.Approval } question || question.Id != listed.Listing.Id)
+        {
+            return new(AnswerOutcome.Stale, "the session is no longer asking that question");
+        }
+        if (Answers.Check(question, request) is { } invalid) { return new(AnswerOutcome.Refused, invalid); }
+        if (AnswerService.EscapedRefusal(question, request, confirmed) is { } unconfirmed) { return new(AnswerOutcome.Refused, unconfirmed); }
+        var verdict = request.Fields is { } fields && fields.TryGetValue("decision", out var d) && d.ValueKind == JsonValueKind.String && d.GetString() == "approve" ? "allow" : "deny";
+        return broker.Resolve(principal, listed.Session, listed.Request, listed.Digest, verdict, listed.Listing.Id) switch
+        {
+            ClaudeApprovalBroker.Result.Accepted => new(AnswerOutcome.Delivered),
+            ClaudeApprovalBroker.Result.Principal => new(AnswerOutcome.Refused, "a Claude permission prompt is answered only from a person's phone, browser or Windows app through the relay, or at the machine"),
+            ClaudeApprovalBroker.Result.Shown => new(AnswerOutcome.Stale, AnswerService.Changed),
+            ClaudeApprovalBroker.Result.Truncated => new(AnswerOutcome.Refused, "part of this approval didn't fit in the message from the machine, so it can only be approved at the machine"),
+            _ => new(AnswerOutcome.Stale, "the session is no longer asking that question"),
+        };
     }
 
     internal static GateAuditMetadata? AnswerGate(Session session, Question question, Guid operation, string actor)
