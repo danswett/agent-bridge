@@ -264,7 +264,9 @@ Order records use section 3's record key with kind `order`, id `p1`, sealed per
 order-records.md §2; the writer is the device id, and counters persist with the key.
 A counter is spent before its object is sealed, and is never below the device's last seen
 own counter or the current time in milliseconds, so a device whose storage was cleared still
-counts up past its earlier objects. Reference: `pwa/js/order-roam.js`.
+counts up past its earlier objects. Per-writer floors rise only from opened objects, and
+every floor update runs under one Web Lock per account; without Web Locks it is refused.
+Reference: `pwa/js/order-roam.js`.
 
 **Flow.** A device turns sync on from its own Settings toggle; it is off by default.
 1. Read the manifest. If it is absent, draw `K_epoch` and `epoch`, then create it with CAS

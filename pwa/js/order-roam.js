@@ -32,11 +32,14 @@ export function orderTransport(records) {
   });
 }
 
-// Each floor read-modify-write runs alone: across tabs under a Web Lock per account, and
-// within one context in order per floors store.
+// Each floor read-modify-write runs alone under a Web Lock per account, whatever store handle
+// it uses; without Web Locks it fails closed. Within one context it also runs in order per store.
 const chains = new WeakMap();
 function exclusive(floors, account, fn) {
-  const run = () => (globalThis.navigator?.locks ? navigator.locks.request(`order-roam-floors/${account}`, fn) : fn());
+  const run = () => {
+    if (!globalThis.navigator?.locks) { throw Object.assign(new Error('no-lock'), { code: 'no-lock' }); }
+    return navigator.locks.request(`order-roam-floors/${account}`, fn);
+  };
   const done = (chains.get(floors) ?? Promise.resolve()).then(run, run);
   chains.set(floors, done.catch(() => {}));
   return done;
