@@ -49,11 +49,18 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     // null; the same keeper naming the same session again (a retry after a lost ack, or a reattach after a host restart) is acked again.
     public string? CommitSession(Guid requestId, string keeper, string session) => store.NameSession(requestId, keeper, session);
 
+    // Headless ask_user Q3 (keeper.question): whether this keeper is the one registered for the request, with this session named and still
+    // inbox-owned, so only it says what its session asks.
+    public bool Keeps(Guid requestId, string keeper, string session) =>
+        store.Launch(requestId) is { Registered: true } row && row.Keeper == keeper && row.Session == session && store.OwnerOf(session) == InputOwner.Inbox;
+
     public LaunchReply Status(Guid requestId) => store.Launch(requestId) switch
     {
         null => new(LaunchStatus.Refused, "unknown-request"),
         { GivenUp: true } => new(LaunchStatus.Refused, "host-restarted"),
-        { Registered: true } => new(LaunchStatus.Registered),
+        // A suspended launch started and stays its session's (it is resumed); one whose resume failed is not served again.
+        { Registered: true } or { Suspended: true } => new(LaunchStatus.Registered),
+        { ResumeFailed: true } => new(LaunchStatus.Refused, LaunchRow.ResumeFailedCode),
         _ => new(LaunchStatus.Starting),
     };
 
