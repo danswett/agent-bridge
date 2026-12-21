@@ -98,7 +98,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     static bool Allowed(IMcpConnection conn, (string Name, string? Needs, bool Unattributed, string Description, string Schema) tool) =>
         (tool.Needs is null || conn.Has(tool.Needs) || tool.Needs == LaunchProtocol.Launch && conn.Has("sessions.launch"))
         && (conn.Principal is not null || tool.Unattributed)
-        && (tool.Name is not ("read_inbox" or "list_fleet_sessions" or "find_fleet_session" or "resume_agent_session" or "wait_for_launch") || McpInbox.SessionOf(conn.Principal) is not null);
+        && (tool.Name is not ("read_inbox" or "list_fleet_roles" or "list_fleet_sessions" or "find_fleet_session" or "resume_agent_session" or "wait_for_launch") || McpInbox.SessionOf(conn.Principal) is not null);
 
     public async Task RunAsync(Stream input, Stream output, CancellationToken ct = default)
     {

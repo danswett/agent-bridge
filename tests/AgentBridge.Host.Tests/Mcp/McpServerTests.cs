@@ -331,6 +331,10 @@ public sealed class McpServerTests
             // No profile folder (an explicit pipe with an invalid profile): refused as launch role is, never the working folder's config.json.
             var none = await RunInAsync(With(conn), "", Call(4, "list_fleet_roles"));
             Assert.Equal("role catalog unavailable: no host profile folder", (string?)none[0]["result"]!["content"]![0]!["text"]);
+            // fleet roles has no script door: a script principal neither lists nor calls it.
+            var script = await RunInAsync(With(new Conn("script:m/s", "sessions.read")), folder, List, Call(5, "list_fleet_roles"));
+            Assert.DoesNotContain("list_fleet_roles", Names(script[0]));
+            Assert.Contains("not available on this connection", (string?)script[1]["result"]!["content"]![0]!["text"]);
         }
         finally { Directory.Delete(folder, true); }
     }
