@@ -130,7 +130,8 @@ jobs:
           dependency-caching: ${{ contains(matrix.language, 'csharp') && (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'full' || 'restore') || 'none' }}
       # On main and the weekly run, analyze uploads its one language under /language:X. One
       # category covers every language a job analyses, so a pull request's job uploads nothing
-      # here: it writes one SARIF per language (<language>.sarif), and the steps below upload each
+      # here: it writes one SARIF per language, named by CodeQL's
+      # own language name (javascript.sarif for javascript-typescript, an alias), and the steps below upload each
       # under the /language:X main's jobs use (with no category, the SARIF carries no automation
       # id, and upload-sarif sets it from its own category).
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
@@ -146,7 +147,7 @@ jobs:
       - if: github.event_name == 'pull_request' && contains(fromJSON(needs.languages.outputs.languages), 'javascript-typescript')
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
-          sarif_file: ${{ runner.temp }}/codeql-sarif/javascript-typescript.sarif
+          sarif_file: ${{ runner.temp }}/codeql-sarif/javascript.sarif
           category: /language:javascript-typescript
       - if: github.event_name == 'pull_request' && contains(fromJSON(needs.languages.outputs.languages), 'actions')
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
