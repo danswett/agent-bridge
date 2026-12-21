@@ -185,19 +185,20 @@ internal sealed partial class TableRoleSeatStore(RoleSeatFence fence)
         out bool expirySeen)
     {
         expirySeen = false;
+        var unreadable = false;
         var loads = seats.ToDictionary(id => id, int? (_) => 0, StringComparer.Ordinal);
         foreach (var row in custody ?? [])
         {
             SubjectCustodyRegistry.Custody c;
             try { c = ReadCustody(row); }
             catch (Exception e) when (e is RequestFailedException or System.Text.Json.JsonException or InvalidOperationException or FormatException)
-            { return loads.Keys.ToDictionary(id => id, int? (_) => null, StringComparer.Ordinal); }
+            { unreadable = true; continue; } // keep scanning: a later row's expiry is still committed
             if (c.State != SubjectCustodyRegistry.CustodyState.Assigned) { continue; }
             if (c.ExpiresAt <= now && seenAt < c.ExpiresAt) { expirySeen = true; }
             if (!loads.TryGetValue(c.RoleId, out var n) || n is null) { continue; }
             loads[c.RoleId] = now < c.ExpiresAt ? n + 1 : null;
         }
-        return loads;
+        return unreadable ? loads.Keys.ToDictionary(id => id, int? (_) => null, StringComparer.Ordinal) : loads;
     }
 
     // S1 send admission (roster-seats-phase1.md "Sends", Eng ruling S1): a role-addressed send is admitted by a transaction that
