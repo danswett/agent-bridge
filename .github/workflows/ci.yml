@@ -950,9 +950,12 @@ jobs:
       # While a release of main is in flight (plan's release output), AB_CI_PR_RELEASE_MAX_PARALLEL (1-13, unset 3) replaces it.
       # A fixes-main pull request has no cap, like main: a red main blocks every release.
       max-parallel: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'fixes-main') && fromJSON(needs.plan.outputs.release == 'true' && (vars.AB_CI_PR_RELEASE_MAX_PARALLEL || '3') || vars.AB_CI_PR_MAX_PARALLEL || '7') || 13 }}
+      # The first matrix key is the outer loop of the order the capped legs start in, so shard leads and Windows 5-9 (the
+      # self-hosted ones under AB_CI_PR_STATIC_SHARDS and the pool's 8-9) take the cap first. Dec 18: with os outer, a PR's
+      # three slots held hosted Ubuntu 1-3, queued about 2 hours, while 179 self-hosted legs waited on 7 idle ab-ci-pr runners.
       matrix:
+        shard: [5, 6, 7, 8, 9, 1, 2, 3, 4]
         os: ${{ fromJSON(needs.plan.outputs.product-os) }}
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]
         exclude:
           - { os: windows-11-arm, shard: 2 }
           - { os: windows-11-arm, shard: 3 }
@@ -989,6 +992,10 @@ jobs:
     # red and says so (the step before the last). Only this leg and only on a dispatch: the daily ring's leg, every x64 shard
     # and every other job fail their run as before, and a pull request or a main push has no such leg (plan's product-os).
     continue-on-error: ${{ matrix.os == 'windows-11-arm' && github.event_name == 'workflow_dispatch' }}
+    # look-build lists this run's artifacts (AB_CI_BUILD_ONCE), which contents: read alone refuses.
+    permissions:
+      actions: read
+      contents: read
     env:
       SUITES: ${{ needs.plan.outputs.suites }}
       WHOLE_RING: ${{ needs.plan.outputs.whole-ring }}
@@ -1150,6 +1157,11 @@ jobs:
             Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction Ignore
           } catch { "::warning title=product-build::a partly unpacked shared build could not be removed ($("$_" -replace '[\r\n%:]', ' ')); this shard builds over it" }
           exit 0
+      # A taker skipped the build and the restore inside it, and the package cache may have missed: the tests and publishes
+      # below read packages from NuGet's folder, so it restores (a no-op where the cache already holds them). Hosted only, as takers are.
+      - run: dotnet restore AgentBridge.slnx --nologo
+        if: steps.take-build.outputs.taken == 'true'
+        timeout-minutes: 5
       - run: dotnet build AgentBridge.slnx -c Release --nologo
         if: steps.take-build.outputs.taken != 'true'
         timeout-minutes: 10
@@ -2432,6 +2444,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read # the release's assets and this run's SBOM artifacts
+      actions: write # dispatches attest-train.yml for a train behind main's head (#9009)
       # Signs through Sigstore with this run's OIDC identity. No Azure principal trusts this job's
       # subject (each trusts only its relay.yml environment, or the sign job's `signing`
       # environment), so the token signs in nowhere.
@@ -2467,55 +2480,32 @@ jobs:
           path: ${{ runner.temp }}/sbom
           merge-multiple: true
       - name: Attest the packages' build provenance
-        if: ${{ !(inputs.release == 'train' && inputs.commit) }}
+        if: ${{ !(inputs.release == 'train' && inputs.commit && inputs.commit != github.sha) }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/release/*/*
-      # A train's commit may be behind main's head (Fable plan 6.1), but this run's OIDC sha, which the default provenance names
-      # as the source, is the head the workflow ran from. So the same SLSA v1 predicate (actions/toolkit attest provenance.ts),
-      # with the released commit as the source and the workflow's own revision kept beside it.
-      - name: Build provenance naming the train's commit as the source
-        if: inputs.release == 'train' && inputs.commit
+      # A train's commit may be behind main's head (Fable plan 6.1), and the attestation API refuses provenance naming any
+      # commit but this run's OIDC sha (#9009). The release tag is at the train's commit, so attest-train.yml, dispatched on
+      # it, attests with the default provenance, whose source is then that commit. A train older than attest-train.yml has
+      # no such workflow at its tag, so this fails; see #9009 for the backfill.
+      - name: Dispatch the train commit's provenance on its release tag
+        if: ${{ !cancelled() && inputs.release == 'train' && inputs.commit && inputs.commit != github.sha }}
         env:
-          COMMIT: ${{ inputs.commit }}
+          GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          REF: ${{ github.ref }}
-          WORKFLOW_REF: ${{ github.workflow_ref }}
-          WORKFLOW_SHA: ${{ github.workflow_sha }}
-          EVENT: ${{ github.event_name }}
-          REPO_ID: ${{ github.repository_id }}
-          OWNER_ID: ${{ github.repository_owner_id }}
-          RUNNER_ENV: ${{ runner.environment }}
+          COMMIT: ${{ inputs.commit }}
         run: |
-          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit is not a 40-hex sha: $COMMIT"; exit 1; }
-          path="${WORKFLOW_REF#"$REPO/"}"; path="${path%%@*}"
-          jq -n --arg server "$GITHUB_SERVER_URL" --arg repo "$REPO" --arg ref "$REF" --arg path "$path" --arg builder "$WORKFLOW_REF" \
-            --arg event "$EVENT" --arg repo_id "$REPO_ID" --arg owner_id "$OWNER_ID" --arg runner_env "$RUNNER_ENV" \
-            --arg commit "$COMMIT" --arg workflow_sha "$WORKFLOW_SHA" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" '{
-            buildDefinition: {
-              buildType: "https://actions.github.io/buildtypes/workflow/v1",
-              externalParameters: {workflow: {ref: $ref, repository: "\($server)/\($repo)", path: $path}},
-              internalParameters: {github: {event_name: $event, repository_id: $repo_id, repository_owner_id: $owner_id, runner_environment: $runner_env}},
-              resolvedDependencies: [
-                {uri: "git+\($server)/\($repo)@\($ref)", digest: {gitCommit: $commit}},
-                {uri: "git+\($server)/\($repo)@\($ref)", digest: {gitCommit: $workflow_sha}, name: "workflow"}]},
-            runDetails: {builder: {id: "\($server)/\($builder)"},
-              metadata: {invocationId: "\($server)/\($repo)/actions/runs/\($run)/attempts/\($attempt)"}}}' > "$RUNNER_TEMP/provenance.json"
-          cat "$RUNNER_TEMP/provenance.json"
-      - name: Attest the train commit's build provenance
-        if: inputs.release == 'train' && inputs.commit
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: ${{ runner.temp }}/release/*/*
-          predicate-type: https://slsa.dev/provenance/v1
-          predicate-path: ${{ runner.temp }}/provenance.json
+          digests=$(cd "$RUNNER_TEMP/release" && sha256sum -- */*)
+          echo "$digests"
+          gh workflow run attest-train.yml -R "$REPO" --ref "v$APP_VERSION" -f run-id="$GITHUB_RUN_ID" -f commit="$COMMIT" -f digests="$digests"
       - name: Attest the x64 packages' SBOM
+        if: ${{ !cancelled() }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/release/win-x64/*
           sbom-path: ${{ runner.temp }}/sbom/agent-bridge-windows-win-x64-${{ env.APP_VERSION }}.cdx.json
       - name: Attest the Arm64 packages' SBOM
-        if: needs.publish-gate.outputs.arm64 == 'ok'
+        if: ${{ !cancelled() && needs.publish-gate.outputs.arm64 == 'ok' }}
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/release/win-arm64/*
