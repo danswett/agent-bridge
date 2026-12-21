@@ -320,13 +320,56 @@ public sealed class KeeperRegisterOpTests : IDisposable
         if (!OperatingSystem.IsWindows()) { return; }
         var (registration, nonce) = await Spawned();
         var recorded = new List<Guid>();
-        var other = new KeeperRegisterOp(() => true, () => registration, _ => Keeper with { Pid = 4343 }, () => Details, (r, _) => recorded.Add(r));
+        var other = new KeeperRegisterOp(() => true, () => registration, _ => Keeper with { Pid = 4343 }, () => Details, (r, _, _) => recorded.Add(r));
         await other.HandleAsync(new Chan(), Body(request, nonce));
         Assert.Empty(recorded);
 
-        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details, (r, _) => recorded.Add(r));
+        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details, (r, _, _) => recorded.Add(r));
         await op.HandleAsync(new Chan(), Body(request, nonce));
         Assert.Equal([request], recorded);
+    }
+
+    // #8439: the host reads the keeper's release from the keeper's own image, never from what the keeper says, and records it with the
+    // connection; a keeper whose image cannot be read still registers, with no release (counted as unknown, never as current).
+    [Fact]
+    public async Task The_keepers_release_read_from_its_image_is_recorded_with_its_connection()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        var recorded = new List<string?>();
+        var op = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details, (_, _, r) => recorded.Add(r), release: _ => "0.9.4");
+        Assert.Equal("registered", Of(await op.HandleAsync(new Chan(), Body(request, nonce)), "result"));
+        var unread = new KeeperRegisterOp(() => true, () => registration, _ => Keeper, () => Details, (_, _, r) => recorded.Add(r), release: _ => null);
+        Assert.Equal("registered", Of(await unread.HandleAsync(new Chan(), Body(request, nonce)), "result"));
+        Assert.Equal(["0.9.4", null], recorded);
+    }
+
+    [Fact]
+    public void The_release_is_the_product_version_of_the_pipe_clients_own_image()
+    {
+        var started = DateTimeOffset.UtcNow;
+        var image = Environment.ProcessPath!;
+        var expected = System.Diagnostics.FileVersionInfo.GetVersionInfo(image).ProductVersion?.Split('+')[0];
+        PipePeer Peer(PeerProcess[] chain) => new(4242, "me", false, "x.exe") { Ancestry = new(chain, true) };
+
+        Assert.Equal(expected, KeeperRegisterOp.PipeRelease(Peer([new(4242, started, image)])));
+        Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(100, started, image), new(4242, started, image)])));
+        Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".exe"))])));
+        Assert.Null(KeeperRegisterOp.PipeRelease(Peer([new(4242, started, null)])));
+        Assert.Null(KeeperRegisterOp.PipeRelease((PipePeer?)null));
+    }
+
+    // #8439 item 3: registration accepts a range of keeper versions; below the oldest accepted or above this host's is refused as another version.
+    [Fact]
+    public async Task Keeper_versions_from_the_oldest_accepted_to_this_hosts_register_and_others_are_refused()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        Assert.InRange(KeeperRegisterOp.MinAccepted, 1, KeeperRegisterOp.Version);
+        var below = await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce, KeeperRegisterOp.MinAccepted - 1));
+        Assert.Equal(("refused", "version"), (Of(below, "result"), Of(below, "reason")));
+        Assert.Contains($"{KeeperRegisterOp.MinAccepted} to {KeeperRegisterOp.Version}", Of(below, "message"));
+        Assert.Equal("registered", Of(await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce, KeeperRegisterOp.MinAccepted)), "result"));
     }
 
     [Fact]
