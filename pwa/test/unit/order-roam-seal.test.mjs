@@ -71,7 +71,7 @@ test('two devices of one person roam one sealed order record', async () => {
 
   await stopOrderRoam(b);
   assert.equal(await b.kept.get(), null);
-  assert.equal(await b.floors.get(), null);
+  assert.deepEqual(Object.keys(await b.floors.get()), ['next'], 'only the counter reservation stays');
 });
 
 test('the sealer spends a counter per object and refuses an older object from a writer', async () => {
@@ -205,7 +205,7 @@ test('a sealer from before a stop writes no floors after it (#9057)', async () =
   await stopOrderRoam({ kept, floors });
   await assert.rejects(sealer.seal(record()), { code: 'stopped' });
   await assert.rejects(sealer.open(body), { code: 'stopped' });
-  assert.equal(await floors.get(), null);
+  assert.deepEqual(await floors.get(), { next: '6' });
 });
 
 test('a seal after no read names no predecessor, even after an uncommitted seal (#8193 review)', async () => {

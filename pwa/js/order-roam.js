@@ -54,8 +54,9 @@ const refuseStopped = () => { throw Object.assign(new Error('stopped'), { code: 
 const highest = (a, b) => (b !== undefined && BigInt(b) > BigInt(a ?? '0') ? b : a);
 
 // floors: { get(), put(value) } keeping { next, seen } per account and epoch. next is this device's
-// spent counter reservation; seen holds only counters authenticated by open, so an object whose put
-// failed never fences the committed one, and an older object from any writer is refused (order-records.md §2).
+// spent counter reservation, kept across epochs and stops; seen holds only counters authenticated by
+// open, so an object whose put failed never fences the committed one, and an older object from any
+// writer is refused (order-records.md §2).
 export async function orderSealer({ key, account, deviceId, floors, now = Date.now, fence = generation(floors) }) {
   const recordKey = await deriveRecordKey(key.epochKey, { account, generation: P1.generation, epoch: key.epoch, ...RECORD });
   const context = { account, ...RECORD };
@@ -64,7 +65,7 @@ export async function orderSealer({ key, account, deviceId, floors, now = Date.n
   let lastSealed = null;
   const state = async () => {
     const s = await floors.get();
-    return s?.epoch === key.epoch ? { epoch: key.epoch, next: s.next, seen: { ...s.seen } } : { epoch: key.epoch, next: '1', seen: {} };
+    return s?.epoch === key.epoch ? { epoch: key.epoch, next: s.next, seen: { ...s.seen } } : { epoch: key.epoch, next: s?.next ?? '1', seen: {} };
   };
   const counters = (s) => new Map(Object.entries(s.seen).map(([w, c]) => [w, BigInt(c)]));
   // Floors only rise, whatever another writer of the store put in between.
@@ -128,11 +129,15 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
   return { state: 'ready', reason: null, sync: createOrderSync({ transport: orderTransport(records), sealer, order, clock }) };
 }
 
-// Turning roaming off forgets this device's key and floors; the record stays for other devices.
+// Turning roaming off forgets this device's key and floors but its counter reservation, so off and
+// on never reuses a counter; the record stays for other devices.
 // It fences any start or sealer begun before it; floors clear after any floor write in flight.
 export async function stopOrderRoam({ kept, floors }) {
   stops.set(kept, generation(kept) + 1);
   stops.set(floors, generation(floors) + 1);
   await kept.delete();
-  await exclusive(floors, undefined, () => floors.delete());
+  await exclusive(floors, undefined, async () => {
+    const s = await floors.get();
+    await (s?.next ? floors.put({ next: s.next }) : floors.delete());
+  });
 }
