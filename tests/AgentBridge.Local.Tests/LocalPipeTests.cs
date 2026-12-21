@@ -294,12 +294,13 @@ public sealed class LocalPipeTests : IAsyncDisposable
     public async Task A_refused_process_is_told_why_when_it_says_hello()
     {
         var server = Serve(Echo);
-        server.Check = _ => "the host serves only the user it runs as";
+        server.Check = _ => new PeerRefusal(PeerRefusal.ElevationMismatch, "this process runs as administrator and the host does not");
         var ch = await ConnectAsync();
 
         var refused = await Assert.ThrowsAsync<LocalRefusedException>(() => ch.HelloAsync());
 
-        Assert.Equal("the host serves only the user it runs as", refused.Message);
+        Assert.Equal("this process runs as administrator and the host does not", refused.Message);
+        Assert.Equal(PeerRefusal.ElevationMismatch, refused.Code);
         await ch.Closed.WaitAsync(Patience);
     }
 
@@ -309,7 +310,7 @@ public sealed class LocalPipeTests : IAsyncDisposable
     {
         var called = false;
         var server = Serve((_, _, _) => { called = true; return Task.FromResult<object?>(new { runQueueAvg = 0 }); });
-        server.Check = _ => PeerPolicy.Refusal(new PipePeer(0, null, null, null), "fixture-user", false);
+        server.Check = _ => PeerPolicy.Refuse(new PipePeer(0, null, null, null), "fixture-user", false);
         var ch = await ConnectAsync();
         var response = await ch.RequestAsync("load.get", new { });
         Assert.False(response.GetProperty("ok").GetBoolean());
@@ -438,25 +439,46 @@ public sealed class PeerPolicyTests
 
     [Fact]
     public void The_same_user_at_the_same_elevation_is_let_in() =>
-        Assert.Null(PeerPolicy.Refusal(new PipePeer(10, Me, false, "AgentBridge"), Me, selfElevated: false));
+        Assert.Null(PeerPolicy.Refuse(new PipePeer(10, Me, false, "AgentBridge"), Me, selfElevated: false));
 
     [Fact]
     public void Another_user_is_refused() =>
-        Assert.Equal("the host serves only the user it runs as", PeerPolicy.Refusal(new PipePeer(10, "S-1-5-21-1-2-3-1002", false, "x"), Me, false));
+        Assert.Equal(new PeerRefusal(PeerRefusal.OtherUser, "the host serves only the user it runs as"), PeerPolicy.Refuse(new PipePeer(10, "S-1-5-21-1-2-3-1002", false, "x"), Me, false));
+
+    // #9085: an elevated CLI (agent-bridge-host send from an admin shell) is refused too, so the
+    // reason names the process and both ways out, not "the app".
+    [Fact]
+    public void An_elevated_process_is_refused_by_an_unelevated_host_with_a_typed_code()
+    {
+        var refusal = PeerPolicy.Refuse(new PipePeer(10, Me, true, "x"), Me, selfElevated: false)!;
+        Assert.Equal(PeerRefusal.ElevationMismatch, refusal.Code);
+        Assert.Contains("this process runs as administrator and the host does not", refusal.Reason);
+        Assert.DoesNotContain("app", refusal.Reason);
+    }
 
     [Fact]
-    public void An_elevated_app_is_refused_by_an_unelevated_host_and_told_to_run_normally() =>
-        Assert.Contains("app is running as administrator", PeerPolicy.Refusal(new PipePeer(10, Me, true, "x"), Me, selfElevated: false));
-
-    [Fact]
-    public void An_unelevated_app_is_refused_by_an_elevated_host() =>
-        Assert.Contains("host is running as administrator", PeerPolicy.Refusal(new PipePeer(10, Me, false, "x"), Me, selfElevated: true));
+    public void An_unelevated_process_is_refused_by_an_elevated_host_with_a_typed_code()
+    {
+        var refusal = PeerPolicy.Refuse(new PipePeer(10, Me, false, "x"), Me, selfElevated: true)!;
+        Assert.Equal(PeerRefusal.ElevationMismatch, refusal.Code);
+        Assert.Contains("the host runs as administrator and this process does not", refusal.Reason);
+    }
 
     [Fact]
     public void A_process_the_host_cannot_identify_is_refused() =>
-        Assert.Equal("the host could not verify the connecting process", PeerPolicy.Refusal(new PipePeer(10, null, null, null), Me, false));
+        Assert.Equal(new PeerRefusal(PeerRefusal.Unverified, "the host could not verify the connecting process"), PeerPolicy.Refuse(new PipePeer(10, null, null, null), Me, false));
 
-}
+    // The client side of the same mismatch: CurrentUserOnly fails the connect before the host
+    // sees it, because an elevated token's owner is Administrators.
+    [Fact]
+    public void A_pipe_owned_by_another_token_owner_is_a_typed_refusal_naming_elevation()
+    {
+        var refused = LocalClient.PipeOwnerRefusal(new UnauthorizedAccessException("Access to the path is denied."));
+        Assert.Equal(PeerRefusal.PipeOwner, refused.Code);
+        Assert.Contains("administrator", refused.Message);
+        Assert.Contains("another user", refused.Message);
+        Assert.DoesNotContain("app", refused.Message);
+    }}
 
 // Ancestry from a whole-process table, as macOS's ps gives it (and Windows' snapshot feeds the
 // same walk), without depending on what really runs the tests.

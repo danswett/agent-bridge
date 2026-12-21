@@ -42,11 +42,11 @@ internal static class UnixPeer
     {
         if (peerUid is not { } peer)
         {
-            throw new LocalRefusedException($"this platform cannot say which user the host's socket belongs to, so the {Product.HostName} is not trusted on the socket's mode alone");
+            throw new LocalRefusedException($"this platform cannot say which user the host's socket belongs to, so the {Product.HostName} is not trusted on the socket's mode alone", PeerRefusal.Unverified);
         }
         if (peer != ownUid)
         {
-            throw new LocalRefusedException($"the {Product.HostName}'s socket is served by another user (uid {peer}, not this user's {ownUid})");
+            throw new LocalRefusedException($"the {Product.HostName}'s socket is served by another user (uid {peer}, not this user's {ownUid})", PeerRefusal.OtherUser);
         }
     }
 }

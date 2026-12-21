@@ -16,22 +16,34 @@ public sealed record PipePeer(int ProcessId, string? User, bool? Elevated, strin
     public IReadOnlyList<PeerProcess> Chain => Ancestry.Processes;
 }
 
+// Why the host refused a connection. Code is stable for scripts and other agents to branch on;
+// Reason is the sentence a person reads.
+public sealed record PeerRefusal(string Code, string Reason)
+{
+    public const string Unverified = "unverified";
+    public const string OtherUser = "other-user";
+    public const string ElevationMismatch = "elevation-mismatch";
+    // The client could not open the pipe at all: its owner is not this token's owner, which is
+    // another user, or an elevated process (owner Administrators) reaching an unelevated host.
+    public const string PipeOwner = "pipe-owner";
+}
+
 public static class PeerPolicy
 {
     // Whether this process runs elevated (as administrator under UAC). False off Windows.
     public static bool SelfElevated() => OperatingSystem.IsWindows() && WindowsPeers.CurrentElevated();
 
-    // Null when the peer may use the host; otherwise why not, which the client is told.
-    // Not knowing who it is counts as a refusal: the check fails closed.
-    public static string? Refusal(PipePeer peer, string selfUser, bool selfElevated)
+    // Null when the peer may use the host; otherwise a typed refusal (code plus why), which the
+    // client is told. Not knowing who it is counts as a refusal: the check fails closed.
+    public static PeerRefusal? Refuse(PipePeer peer, string selfUser, bool selfElevated)
     {
-        if (peer.User is null || peer.Elevated is null) { return "the host could not verify the connecting process"; }
-        if (!string.Equals(peer.User, selfUser, StringComparison.OrdinalIgnoreCase)) { return "the host serves only the user it runs as"; }
+        if (peer.User is null || peer.Elevated is null) { return new(PeerRefusal.Unverified, "the host could not verify the connecting process"); }
+        if (!string.Equals(peer.User, selfUser, StringComparison.OrdinalIgnoreCase)) { return new(PeerRefusal.OtherUser, "the host serves only the user it runs as"); }
         if (peer.Elevated != selfElevated)
         {
-            return selfElevated
-                ? "the host is running as administrator and the app is not; start the host as the signed-in user"
-                : "the app is running as administrator and the host is not; start the app without administrator rights";
+            return new(PeerRefusal.ElevationMismatch, selfElevated
+                ? "the host runs as administrator and this process does not; start the host as the signed-in user, or run this process as administrator"
+                : "this process runs as administrator and the host does not; run it from a shell that is not elevated");
         }
         return null;
     }

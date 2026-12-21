@@ -8,7 +8,11 @@ using AgentBridge.Transport;
 namespace AgentBridge.Local;
 
 // The host refused this process (another user, or a different elevation), and said why.
-public sealed class LocalRefusedException(string reason) : IOException(reason);
+// Code is PeerRefusal's when the host sent one (null from an older host).
+public sealed class LocalRefusedException(string reason, string? code = null) : IOException(reason)
+{
+    public string? Code { get; } = code;
+}
 
 // No host is listening for this profile: it is not running, or is still starting.
 public sealed class HostNotRunningException(string message, Exception? inner = null) : IOException(message, inner);
@@ -52,7 +56,7 @@ public static class LocalClient
             catch (UnauthorizedAccessException e)
             {
                 await pipe.DisposeAsync();
-                throw new LocalRefusedException($"the host's pipe belongs to another user, or one of the host and this app runs as administrator and the other does not ({e.Message})");
+                throw PipeOwnerRefusal(e);
             }
             stream = pipe;
         }
@@ -141,14 +145,24 @@ public static class LocalClient
         // Read as any host record is (Received): a machine without a readable id or protocol is
         // refused, any other field it cannot read is absent.
         try { return await channel.ReadAsync<HelloResult>(Ops.Hello, changes ? new { changes = true } : null, ct: ct); }
-        catch (Exception e) when (e is IOException or HostErrorException && Refusal(channel) is { } reason) { throw new LocalRefusedException(reason); }
+        catch (Exception e) when (e is IOException or HostErrorException && Refusal(channel) is { } refused) { throw refused; }
     }
 
-    static string? Refusal(IClientChannel channel)
+    // The connect itself failed CurrentUserOnly. Typically an elevated shell (whose token owner
+    // is Administrators) reaching a host that is not elevated, or the reverse (#9085).
+    internal static LocalRefusedException PipeOwnerRefusal(UnauthorizedAccessException e) => new(
+        $"the host's pipe belongs to another user, or one of the host and this process runs as administrator and the other does not; run both at the same elevation ({e.Message})",
+        PeerRefusal.PipeOwner);
+
+    static LocalRefusedException? Refusal(IClientChannel channel)
     {
         while (channel.Events.TryRead(out var e))
         {
-            if (e.Name == LocalServer.RefusedEvent && e.Data.ValueKind == JsonValueKind.Object && e.Data.TryGetProperty("reason", out var r)) { return r.GetString(); }
+            if (e.Name == LocalServer.RefusedEvent && e.Data.ValueKind == JsonValueKind.Object && e.Data.TryGetProperty("reason", out var r) && r.GetString() is { } reason)
+            {
+                var code = e.Data.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
+                return new LocalRefusedException(reason, code);
+            }
         }
         return null;
     }

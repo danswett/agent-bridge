@@ -525,6 +525,17 @@ public sealed class SendCommandsTests
         Assert.Equal("notSent", reply.GetProperty("code").GetString());
     }
 
+    [Fact]
+    public async Task A_typed_pipe_refusal_names_its_code_and_reason()
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(1, await SendCommands.RunAsync(ById, "unused", output, error, "fixture-only",
+            (_, _) => throw new LocalRefusedException("the host runs as administrator", PeerRefusal.ElevationMismatch), new StringReader("hello")));
+        Assert.Contains("send: not sent; refused elevation-mismatch: the host runs as administrator", error.ToString());
+        Assert.Equal("notSent", SingleReply(output).GetProperty("code").GetString());
+    }
+
     [Theory]
     [InlineData("ambiguous")]
     [InlineData("notFound")]

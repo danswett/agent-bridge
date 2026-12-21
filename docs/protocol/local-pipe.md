@@ -54,6 +54,11 @@ The name is not a secret. What keeps others out:
 * For each connection the host reads the client's process (`GetNamedPipeClientProcessId`)
   and refuses it unless the process runs as the same user, at the same elevation as the
   host. A process it cannot identify is refused.
+* Every refusal is typed (#9085): `unverified` (the process could not be identified),
+  `other-user`, `elevation-mismatch` (an elevated command line against a host that is not,
+  or the reverse) and, client-side, `pipe-owner` (the connect itself failed because the pipe's
+  owner differs, as when an elevated command line meets a medium host). `send` prints
+  `send: not sent; refused <code>: <reason>`; nothing left the caller.
 
 One host runs per profile: `serve` holds `<profile>/host.lock`, and a second one exits
 with code 3. On macOS and Linux a stopping host removes its socket file before it stops
@@ -120,7 +125,7 @@ A refused client receives one event, then an error response to its first request
 the connection closes:
 
 ```json
-{ "ev": "local.refused", "seq": 1, "data": { "reason": "the app runs elevated and the host does not" } }
+{ "ev": "local.refused", "seq": 1, "data": { "reason": "the app runs elevated and the host does not", "code": "elevation-mismatch" } }
 ```
 
 ## Who may manage the host
