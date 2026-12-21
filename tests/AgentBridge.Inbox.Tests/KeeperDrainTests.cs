@@ -24,6 +24,27 @@ public sealed class KeeperDrainTests : IDisposable
     KeeperDrain? Drain(InboxStore store, string session = "ls", IInboxAdapter? runtime = null) =>
         KeeperDrain.TryOpen(Path.Combine(root, "locks"), store, "acct", session, runtime ?? this.runtime, () => now);
 
+    // #9043 review: an update can leave a suspended keeper alive (outside the installation, its image unreadable) while the new host resumes
+    // its session. Two loaders, one session: the resume claims the session's drain lock before it loads, so one wins; the other waits its
+    // bound for the first to go, and past it refuses, never loading alongside it.
+    [Fact]
+    public async Task A_resume_claims_its_session_before_loading_and_waits_out_a_keeper_still_holding_it()
+    {
+        var locks = Path.Combine(root, "locks");
+        var old = Drain(Store())!;
+        Assert.Null(await KeeperDrain.ClaimAsync(locks, "acct", "ls", TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(20)));
+        var waiting = KeeperDrain.ClaimAsync(locks, "acct", "ls", TimeSpan.FromSeconds(10), TimeSpan.FromMilliseconds(20));
+        await Task.Delay(100);
+        Assert.False(waiting.IsCompleted);
+        old.Dispose();
+        var claim = await waiting.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.NotNull(claim);
+        using var store = Store();
+        Assert.Null(Drain(store));
+        using var resumed = KeeperDrain.TryOpen(locks, Store(), "acct", "ls", runtime, () => now, claim);
+        Assert.NotNull(resumed);
+        Assert.Null(Drain(store));
+    }
     Envelope E(string session = "ls", Schedule schedule = Schedule.NextEligibleBoundary, MessageClass cls = MessageClass.Normal)
     {
         var bytes = Encoding.UTF8.GetBytes("hi " + ++seq);
