@@ -3,6 +3,34 @@
 Dated product decisions, Pacific time. Standing pipeline rules remain in the
 [Fleet register](https://github.com/danswett/slipgates-fleet/blob/main/docs/pipeline-rules.md).
 
+## Dec 20, 2026
+
+**Relayed by Chief S55 (u74): three more launch checks are Phase 2.** With
+`agents.restrictions` `off`, the host stops requiring an approved `launch.workspaces`
+entry, the machine's `allowAll`/Agency opt-in and a current person pin for remote titles
+([host-config.md](host-config.md) `agents.restrictions`). They return with `on`. The
+own-account boundary and the kill switches still refuse. Not built yet.
+
+**Relayed by Chief S55 (u74): #1003 slice C approved.** The design in
+[#9064](https://github.com/danswett/agent-bridge/pull/9064) is approved; it is built as
+slices C1, C2 and C3, off by default.
+
+**Recorded at Chief S55's request: only the person's app or a lead cancels a turn.**
+`turn.cancel` cancels another session's open turn only for the person's app or a
+person-launched lead session on its own live credential. A session cannot cancel its own
+turn this way, and workers, scripts and the command line are refused. Built in #8108; the
+contract is [inbox-contract.md](protocol/inbox-contract.md) (`turn.cancel`).
+
+## Dec 18, 2026
+
+**D1 on [#8397](https://github.com/danswett/agent-bridge/issues/8397): "Yes, one layout".**
+Every machine has the same update layout (versions side by side, one store, one state
+record, one launcher), and there is no setting that turns it on or off: the slots
+on/off setting is removed. Tracked in [#8400](https://github.com/danswett/agent-bridge/issues/8400),
+not built yet. It supersedes the slot activation in
+[update-coordinator.md](design/update-coordinator.md) and U10 of
+[no-restart-update-architecture.md](design/no-restart-update-architecture.md).
+
 ## Dec 14, 2026
 
 **Relayed by the Chief: a launch is never refused for the host's own bookkeeping.**
@@ -12,6 +40,16 @@ skips a precheck it cannot make, and the launch goes ahead. Authority, trust, th
 switch and the target's own answer still refuse. It supersedes the Nov 20 rule that a
 full launch request store refuses and never evicts. Applied in #7671 (launch request
 store) and the remote launch roster precheck.
+
+## Dec 8, 2026
+
+**21:28 PT: grants, pins, allow-lists and other restrictions are Phase 2.** Phase 1 is
+everything working reliably, with only two hard limits kept: the person's own signed-in
+account (never another person's machines or sessions) and the owner's kill switch. One
+setting, `agents.restrictions`, off by default, turns the Phase 2 checks back on
+([#6381](https://github.com/danswett/agent-bridge/issues/6381),
+[#6382](https://github.com/danswett/agent-bridge/issues/6382); host-config.md
+`agents.restrictions`). Design notes describing those checks as current are Phase 2.
 
 ## Dec 3, 2026
 

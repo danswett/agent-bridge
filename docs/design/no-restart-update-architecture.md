@@ -1,6 +1,10 @@
 # No-restart update architecture (#6371)
 
 Status: design for review (Opus writes; gpt-6-astra reviews before build slices, owner 21:07 PT Dec 8).
+**Superseded in part by [#8397](https://github.com/danswett/agent-bridge/issues/8397):** its decision D1
+(owner, Dec 18, 2026, [#8400](https://github.com/danswett/agent-bridge/issues/8400)) gives every machine one
+layout with no on/off setting, so the slot activation in §7 and U10 ("the owner turns `SlotActivation` on")
+will not happen. The owner's requirements quoted below still stand.
 Epic: [#6362](https://github.com/danswett/agent-bridge/issues/6362). S4 [#6367](https://github.com/danswett/agent-bridge/issues/6367) and
 S5 [#6368](https://github.com/danswett/agent-bridge/issues/6368) stay HELD for approved design/census; S4 also needs timings.
 Doc only: §6 check/pins/test selection and §5a journal/outbox/queue/restart tests need explicit scope
@@ -449,7 +453,7 @@ Pins: Restart now = App/Host/HostLauncher/Injector; Target = Host; S7 also adds 
 ## 7. (e) How S4 and S5 get there: ordered slices
 
 - **Review.** Every slice starts red-first under its size cap; update/install/signing need two families (Quality).
-- **Activation.** `SlotActivation` stays off when absent, owner-only on, until U10.
+- **Activation.** `SlotActivation` stays off when absent, owner-only on, until U10. Superseded: #8400 removes the setting (D1, one layout).
 - **Filing.** Before closing #6371, the lead files/links U2-U11 under #6362 and records S7's explicit U1 scope.
 - **Prerequisites, not U10 paperwork:** S0 census in #6362 before implementation; S4/U4-U6 also need
   S1 timings and owner-approved, gpt-6-astra-reviewed design. S5/U7 needs design/census; design work may continue.

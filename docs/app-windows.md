@@ -914,7 +914,9 @@ controls consume that same contract; this extraction does not disable or remove 
   sessions" (per installation, person-only; `HostManager.ActivateSlotsAsync` and
   `DeactivateSlotsAsync`, docs/design/update-coordinator.md) installs into a new slot so running
   hosts and headless sessions keep running and move at their next start (from a terminal:
-  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`); older slots are deleted at a later start, keeping the active one and the previous one recovery can return to. Then **When an update is ready**, a two-choice
+  `& <install root>\agent-bridge-hostw.exe slots on|off|status | Out-Host`; this switch is being
+  removed: [#8400](https://github.com/danswett/agent-bridge/issues/8400), owner decision D1, gives every machine
+  one layout with no setting, and until it lands the switch works as described here); older slots are deleted at a later start, keeping the active one and the previous one recovery can return to. Then **When an update is ready**, a two-choice
   picker kept per machine and profile (`whenUpdateReady`, unset meaning the default,
   `AppPreferences.DefaultWhenReady`), says what happens:
   * **Restart to update** (*For a machine you use*), the default for a new install and any

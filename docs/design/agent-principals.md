@@ -1,8 +1,10 @@
 # Agent principals: session-to-session messaging, signed by hosts, and cross-account federation (#519)
 
-**Status: design investigation, not built.** No product code is changed by this note. Next
-steps, from #519: an independent security review, then a discussion with the owner. Nothing is
-implemented before the owner approves it. It refines design.md
+**Status: partly built; the owner's answers are recorded under each question in [§12](#12-open-questions-for-the-owner).**
+Own-account `agent.send` and agent launch are live (Phase 1, `agents.restrictions` `off`, the
+[host-config.md](../host-config.md) default). The grants, pins and per-target checks here are Phase 2
+(owner decision, Dec 8, 2026 21:28 PT, [#6382](https://github.com/danswett/agent-bridge/issues/6382)).
+This note was written as a design investigation for #519. It refines design.md
 [§5.5](../design.md#55-command-envelope) and [§5.6](../design.md#56-authorization). Where they
 disagree, this note is the newer reasoning, and design.md will be updated once the decisions are
 made. It builds on the signed device roster proposed for #55 in PR #391,

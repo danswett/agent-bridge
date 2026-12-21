@@ -593,6 +593,11 @@ grant/token sketch here. They are not implementation of service enrollment or
 permission to bypass the roster. Current launch behavior is documented in
 [host-launch.md](host-launch.md); a session marker is not an agent credential.
 
+**The `agent@session` rows are Phase 2** (owner decision, Dec 8, 2026 21:28 PT,
+[#6382](https://github.com/danswett/agent-bridge/issues/6382)): they apply with `agents.restrictions` `on`.
+In Phase 1, the default, an agent launches and sends to any own-account session as the
+[`agents.restrictions` row in host-config.md](host-config.md) says.
+
 | Principal | Grants (default) |
 |---|---|
 | `user@` desktop app or host device | read, reply, answer, launch, stop, update, forget, transfer |

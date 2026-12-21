@@ -1,5 +1,10 @@
 # Answering a Claude Code permission prompt from a device (#1003)
 
+**Superseded for the allow path by [claude-approval-channel.md](claude-approval-channel.md).** A decision file
+never drives an allow; a device's answer travels only over that authenticated channel. The design of slice C,
+the device answer, is [#9064](https://github.com/danswett/agent-bridge/pull/9064), approved by the owner on Dec 20, 2026
+and built as slices C1-C3, off by default.
+
 Status: **design and contract only; sensitive. No code path in this change can produce an allow** (a deny, or no output, only), because the one thing an allow
 needs, an authenticated channel for a device's answer (#3847), does not exist yet. Nothing here is registered or on by default: PR1 adds the hook-side code and
 its tests only. Part of the program C "fleet tools into Slipgates" work; #1003 is the No-RDP gap (a Claude permission prompt sends the person to

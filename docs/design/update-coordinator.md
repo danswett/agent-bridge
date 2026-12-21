@@ -1,5 +1,11 @@
 # Update coordinator feasibility and slot contract
 
+**Superseded by [#8400](https://github.com/danswett/agent-bridge/issues/8400) (owner decision D1 on
+[#8397](https://github.com/danswett/agent-bridge/issues/8397), Dec 18, 2026: "Yes, one layout").** Every
+machine gets one layout and there is no setting that turns it on or off. The `SlotActivation`
+setting, the Settings switch and `hostw slots on|off` described below are removed by #8400, which is
+not built yet; until it lands they ship as described. Nothing below is a plan to turn slots on.
+
 Follow-up: https://github.com/danswett/agent-bridge/issues/2869.
 
 The [product-only two-machine upgrade/recovery matrix](../parity-checklist.md#product-only-two-machine-upgrade-and-recovery-acceptance-planned)
