@@ -213,6 +213,91 @@ public sealed class SessionHistoryRepliesTests
         finally { card.Detach(); }
     }
 
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task The_card_shows_replies_only_up_to_the_current_ref_when_history_stores_a_later_one()
+    {
+        await using var host = Serving(() => 0);
+        host.Start();
+        await using var connection = host.Connect();
+        await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+        var card = Card(connection, SaidRef(null, "First", "r1"));
+        try
+        {
+            _ = card.Stored;
+            card.Update(SaidRef(null, "Second", "r2"));
+            host.On(HistoryProtocol.Op, _ => new HistoryResult { Turns = [new HistoryTurn { Id = "t1", At = T0, Parts = [
+                new HistoryPart { Id = "a", Kind = HistoryPartKind.Response, Text = "First", At = T0 },
+                new HistoryPart { Id = "b", Kind = HistoryPartKind.Response, Text = "Second", At = T0.AddSeconds(1) },
+                new HistoryPart { Id = "c", Kind = HistoryPartKind.Response, Text = "Deferred", At = T0.AddSeconds(2) }] }] });
+            await card.Stored!.LoadNewestAsync();
+            card.Update(SaidRef(null, "Second", "r2"));
+            Assert.Equal("First\n\nSecond", card.Response);
+        }
+        finally { card.Detach(); }
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_identified_reply_keeps_its_ref_so_an_id_less_reply_is_told_apart_or_updates_it()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef("a", "Done.", "r1"));
+        history.Observe(SaidRef(null, "Done.", "r2"));
+        Assert.Equal(["Done.", "Done."], Replies(history));
+
+        await using var other = Serving(() => 0);
+        var same = await OpenAsync(other);
+        same.Observe(SaidRef("a", "Done.", "r1"));
+        same.Observe(SaidRef(null, "Done. More.", "r1"));
+        Assert.Equal(["Done. More."], Replies(same));
+        Assert.Equal(["a"], same.Turns.Single().Parts.Select(p => p.Id));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_ref_only_reply_that_gains_its_id_is_promoted_not_duplicated()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        history.Observe(SaidRef(null, "Done.", "r1"));
+        history.Observe(SaidRef("a", "Done.", "r1"));
+        Assert.Equal(["Done."], Replies(history));
+        Assert.Equal(["a"], history.Turns.Single().Parts.Select(p => p.Id));
+    }
+
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_live_slot_freed_at_the_reply_cap_is_not_reused_while_a_page_request_holds_its_old_meaning()
+    {
+        await using var host = Serving(() => 0);
+        var history = await OpenAsync(host);
+        for (var n = 1; n <= HistoryLimits.TextsPerTurn; n++) { history.Observe(SaidRef(null, $"Reply {n}", $"r{n}")); }
+        var page = new HistoryTurn { Id = "t1", At = T0, Parts = [.. Enumerable.Range(1, HistoryLimits.TextsPerTurn)
+            .Select(n => new HistoryPart { Id = $"s{n}", Kind = HistoryPartKind.Response, Text = $"Reply {n}", At = T0.AddSeconds(n) })] };
+        var captured = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        host.OnAsync(HistoryProtocol.Op, async _ => {
+            captured.SetResult();
+            await release.Task;
+            return new HistoryResult { Turns = [page] };
+        });
+        var loading = history.LoadNewestAsync();
+        try
+        {
+            await captured.Task.WaitAsync(FakeHost.Patience);
+            history.Observe(SaidRef(null, "Reply 51", "r51"));
+            history.Observe(SaidRef(null, "Reply 52", "r52"));
+            release.SetResult();
+            await loading;
+            var parts = history.Turns.Single().Parts.Where(p => p.Kind == HistoryPartKind.Response).ToArray();
+            Assert.DoesNotContain(parts, p => p.Id == "s1" && p.Text == "Reply 52");
+            Assert.Equal(["Reply 51", "Reply 52"], parts.TakeLast(2).Select(p => p.Text));
+        }
+        finally { release.TrySetResult(); }
+    }
+
     [Theory]
     [Trait("Category", "Network")]
     [InlineData(false, false)]
