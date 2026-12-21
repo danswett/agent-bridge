@@ -67,10 +67,11 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
     // #8742 review: Codex's wrap geometry is not proven, and its continuation rows read trimmed take in a person's newline
     // and spaces inside a word, so a take-back claims a Codex box only while its words fill one row.
     internal bool BeginsExactly(AgentKind agent, string words, int typed) => (agent != AgentKind.Codex || Rows.Count == 1)
-        && Consumed(agent, words[..Math.Clamp(typed, 0, words.Length)]) > 0;
+        && Consumed(agent, words[..Math.Clamp(typed, 0, words.Length)], raw: true) > 0;
 
-    // How many characters of `words` the box's rows read back as, from the start; -1 when any row does not.
-    int Consumed(AgentKind agent, string words)
+    // How many characters of `words` the box's rows read back as, from the start; -1 when any row does not. `raw` trims a
+    // Codex row of padding spaces only (#8537 review): a person's trailing non-ASCII space is not the host's.
+    int Consumed(AgentKind agent, string words, bool raw = false)
     {
         var at = 0;
         var previous = "";
@@ -78,7 +79,7 @@ public sealed record Composer(IReadOnlyList<ScreenRow> Rows, string Content, boo
         {
             if (agent == AgentKind.Claude && (row.Length < 2 || (i == 0 ? row[1] is not (' ' or '\u00A0') : !row.StartsWith("  ", StringComparison.Ordinal)))) { return -1; }
             var line = i == 0 || agent == AgentKind.Claude ? row[Math.Min(2, row.Length)..] : row;
-            line = agent == AgentKind.Claude ? line.TrimEnd(' ') : i == 0 ? line.TrimEnd() : line.Trim();
+            line = agent == AgentKind.Claude || raw ? line.TrimEnd(' ') : i == 0 ? line.TrimEnd() : line.Trim();
             if (i > 0 && agent == AgentKind.Claude)
             {
                 // #8504: Code wraps with wrap-ansi's trim:false; spaces fill a row, and only the overflow of a full row opens
