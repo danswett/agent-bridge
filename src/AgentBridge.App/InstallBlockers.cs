@@ -19,16 +19,15 @@ static class InstallBlockers
     const int MoreData = 234;
     const int Batch = 200;
     const int MostNamed = 5;
-    static readonly object scan = new();
+    static readonly SemaphoreSlim scan = new(1, 1);
     internal readonly record struct Holder(int Pid, long Started, string Name, string Service, string? Image);
 
     // The processes outside the installation holding files in it, with their confirmed file, or
     // null only when the completed scan found none; a failed scan is explicitly unknown. Quit and
     // the scan deadline stop it between Restart Manager calls; a call already in flight finishes
-    // on its own thread and keeps the scan lock, so scans never overlap.
-    public static string? Find(CancellationToken cancellation)
+    // on its own thread, but its deadline gives the scan lock back so the next scan can run.
+    public static string? Find(CancellationToken cancellation) => Exclusive(() =>
     {
-        if (!Monitor.TryEnter(scan)) { return InstallationFiles.Unknown; }
         try
         {
             if (!OperatingSystem.IsWindows()) { return null; }
@@ -42,7 +41,25 @@ static class InstallBlockers
             AppLog.Write($"installation file holders could not be checked: {e.Message}");
             return InstallationFiles.Unknown;
         }
-        finally { Monitor.Exit(scan); }
+    }, cancellation);
+
+    internal static string? Exclusive(Func<string?> run, CancellationToken cancellation)
+    {
+        // A scan waits for one in progress until its own deadline, never past it (#2866).
+        if (!scan.Wait(0))
+        {
+            try { scan.Wait(cancellation); }
+            catch (OperationCanceledException)
+            {
+                AppLog.Write("installation file holders could not be checked: an earlier scan was still running at the deadline");
+                return InstallationFiles.Unknown;
+            }
+        }
+        var held = 1;
+        void Release() { if (Interlocked.Exchange(ref held, 0) == 1) { scan.Release(); } }
+        using var stop = cancellation.Register(Release);
+        try { return run(); }
+        finally { Release(); }
     }
 
     internal static string? Find(string root, Func<List<string>> installationFiles, Func<List<string>, List<Holder>> query,

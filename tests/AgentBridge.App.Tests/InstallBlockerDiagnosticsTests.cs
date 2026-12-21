@@ -62,6 +62,46 @@ public sealed class InstallBlockerDiagnosticsTests : IDisposable
         Assert.Throws<UnauthorizedAccessException>(() => InstallBlockers.HeldFiles(root, Query));
     }
 
+    // #2866: on one VM every scan after a timed-out one came back unknown in about a second, as the
+    // abandoned Restart Manager call still held the scan lock.
+    [Fact]
+    public async Task A_scan_stopped_at_its_deadline_lets_the_next_scan_run()
+    {
+        using var stuck = new ManualResetEventSlim();
+        using var entered = new ManualResetEventSlim();
+        using var deadline = new CancellationTokenSource();
+        var first = Task.Run(() => InstallBlockers.Exclusive(() => { entered.Set(); stuck.Wait(); return null; }, deadline.Token));
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+            deadline.Cancel();
+            using var own = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            Assert.Equal("next scan ran", await Task.Run(() => InstallBlockers.Exclusive(() => "next scan ran", own.Token)));
+        }
+        finally { stuck.Set(); await first; }
+    }
+
+    [Fact]
+    public async Task A_scan_waits_for_one_in_progress_until_its_own_deadline()
+    {
+        using var finish = new ManualResetEventSlim();
+        using var entered = new ManualResetEventSlim();
+        var first = Task.Run(() => InstallBlockers.Exclusive(() => { entered.Set(); finish.Wait(); return null; }, default));
+        try
+        {
+            Assert.True(entered.Wait(TimeSpan.FromSeconds(10)));
+            using (var short_ = new CancellationTokenSource(TimeSpan.FromMilliseconds(200)))
+            {
+                Assert.Equal(InstallationFiles.Unknown, await Task.Run(() => InstallBlockers.Exclusive(() => "overlapped", short_.Token)));
+            }
+            using var own = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var next = Task.Run(() => InstallBlockers.Exclusive(() => "waited its turn", own.Token));
+            await Task.Delay(100);
+            finish.Set();
+            Assert.Equal("waited its turn", await next);
+        }
+        finally { finish.Set(); await first; }
+    }
     public void Dispose()
     {
         foreach (var handle in locks) { handle.Dispose(); }
