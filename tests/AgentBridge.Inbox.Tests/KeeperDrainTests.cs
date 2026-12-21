@@ -331,6 +331,33 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.Equal([a, a, b, d], runtime.Order); // held c is skipped, never sent, and d is delivered
     }
 
+    // #8600: a pass waiting on one admission (ACP holds it until the running turn ends) leaves the rest of the session's mail undispatched, so
+    // the runtime's own FIFO holds one prompt while the inbox holds them all. The backlog counts the one in flight and every one behind it;
+    // mail held for good is not behind the turn; urgent mail is counted until it is steered in or sent.
+    [Fact]
+    public async Task The_backlog_counts_all_mail_behind_a_held_admission_not_only_the_runtimes_one()
+    {
+        using var host = Store();
+        using var drain = Drain(Store())!;
+        await drain.StartAsync();
+        var a = Admit(host, E());
+        var held = runtime.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pass = drain.DrainAsync();
+        await runtime.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var (b, c) = (Admit(host, E()), Admit(host, E()));
+        var revision = host.Outcome(c)!.Value.Revision;
+        Assert.Null(host.Transition(c, revision, host.Outcome(c)!.Value.Receipt with { Reason = InboxHost.Held + "no-effect-retries-exhausted: busy" }));
+        Admit(host, E());
+        Admit(host, E(cls: MessageClass.Urgent)); // urgent mail not yet steered in waits too, and is counted as urgent
+        Admit(host, E(session: "other")); // another session's mail is not behind this turn
+        Assert.Equal<(int, int, Guid?)>((4, 1, a), (drain.Backlog.Count, drain.Backlog.Urgent, drain.Backlog.Oldest)); // a, in flight, is the oldest waiting
+        held.SetResult(new(Outcome.Admitted, "native"));
+        await pass.WaitAsync(TimeSpan.FromSeconds(5));
+        await drain.DrainAsync(); // mail admitted mid-pass goes on the next one
+        Assert.Equal<(int, int, Guid?)>((0, 0, null), (drain.Backlog.Count, drain.Backlog.Urgent, drain.Backlog.Oldest));
+        Assert.Equal(S.ProviderAdmitted, host.Outcome(b)!.Value.Receipt.State);
+    }
+
     // Mail queued before the keeper starts gets the same barrier: startup's first dispatch is the keeper's ordered pass.
     [Fact]
     public async Task Mail_queued_before_start_is_not_overtaken_by_a_retry_or_a_failed_negotiation()
@@ -424,6 +451,7 @@ public sealed class KeeperDrainTests : IDisposable
     [Theory]
     [InlineData("held", "b c")]
     [InlineData("marked", "c")]
+    [InlineData("write-failed", "c")]
     [InlineData("written", "c")]
     [InlineData("admitted", "c")]
     public async Task A_killed_keepers_successor_sends_only_the_prompt_it_held_unwritten_once_and_in_order(string died, string expected)
@@ -443,8 +471,10 @@ public sealed class KeeperDrainTests : IDisposable
             agent.Reply(running, """{"stopReason":"end_turn"}""");
             await WaitUntil(() => adapter.Running is null);
             Action<string> crash = point => { if (point == "after-call") { throw new IOException("crash"); } };
-            if (died == "marked") { agent.OnPrompt = () => throw new IOException("the keeper died before the prompt's bytes left"); }
-            if (died != "admitted") { (journal.Fault, keeper.Fault) = (crash, crash); await Assert.ThrowsAsync<IOException>(() => keeper.DispatchAsync(b)); }
+            if (died is "marked" or "write-failed") { agent.OnPrompt = () => throw new IOException("the keeper died before the prompt's bytes left"); }
+            // #8770: the write itself fails and the keeper lives on: the receipt is reconciling for that failure, not for a host restart.
+            if (died == "write-failed") { var w = (await keeper.DispatchAsync(b)).Receipt!; Assert.Equal((S.Queued, true, "outcome-unknown:IOException"), (w.State, w.Reconciling, w.Reason)); }
+            else if (died != "admitted") { (journal.Fault, keeper.Fault) = (crash, crash); await Assert.ThrowsAsync<IOException>(() => keeper.DispatchAsync(b)); }
             else { Assert.Equal(S.ProviderAdmitted, (await keeper.DispatchAsync(b)).Receipt!.State); }
         }
         keeper.Dispose(); // the keeper dies: nothing more of it reaches the store
@@ -466,7 +496,7 @@ public sealed class KeeperDrainTests : IDisposable
         Assert.True(await next.Silent()); // nothing twice, and never the turn the dead keeper was running
         var (was, after) = (host.Outcome(b)!.Value.Receipt, host.Outcome(c)!.Value.Receipt);
         // One that may have been written says so, for good; the others went through (admitted, or processed once the turn's end is persisted).
-        if (died is "marked" or "written") { Assert.Equal(new Receipt(S.Queued, true, "unknown:written-unconfirmed"), was); }
+        if (died is "marked" or "write-failed" or "written") { Assert.Equal(new Receipt(S.Queued, true, "unknown:written-unconfirmed"), was); }
         else { Assert.True(was is { Reconciling: false, State: S.ProviderAdmitted or S.Processed }, $"{was}"); }
         Assert.True(after is { Reconciling: false, State: S.ProviderAdmitted or S.Processed }, $"{after}");
     }

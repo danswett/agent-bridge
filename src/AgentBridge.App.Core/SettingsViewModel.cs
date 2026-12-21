@@ -719,6 +719,9 @@ public sealed partial class SettingsViewModel : Observable
     }
     // Restarts this app from the given legacy app once this one has closed; null when under way, else why not (#8860).
     public Func<string, string?>? MoveApp { get; init; }
+    // What the app moved onto current\ starts with: its profile, and back in the background when it ran there (#8886).
+    public static string[] SlotsOffRestartArguments(string profile, bool background) =>
+        background ? ["--profile", profile, "--background"] : ["--profile", profile];
     // With slots off the hosts run from current\, where an older host admits only current\AgentBridge.exe: an app still
     // in a slot moves onto it, or the person is told how. Not while this profile's own host still runs from its slot
     // (ownStayed, #8945 e): the app stays open, with that host, and says so. Null when nothing is left to say.

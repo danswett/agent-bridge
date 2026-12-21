@@ -1684,6 +1684,8 @@ connector's Install button on a machine the dashboard drives.
   (the workflow run and commit that built it) and its architecture's CycloneDX SBOM (every
   NuGet package and project in the published folder, read from its `.deps.json` files by Trivy
   in the `app-pack` job, which keeps it as the `sbom-<runtime>-<version>` artifact on every build).
+  A train whose commit is behind main's head gets its provenance from `attest-train.yml`, which
+  `attest` dispatches on the release tag, so the source named is the train's commit (#9009).
   To check a download: `gh attestation verify Slipgates-win-Setup.exe -R
   danswett/agent-bridge`, and add `--predicate-type https://cyclonedx.org/bom` for the SBOM.
 
