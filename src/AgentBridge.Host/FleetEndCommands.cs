@@ -41,10 +41,10 @@ public static class FleetEndCommands
     // The cause and the next step for a refusal (#9072), for a person or agent reading the CLI or MCP answer.
     internal static string? Hint(string? reason) => reason switch
     {
-        "scope" => "the target host refused this session as out of reach (its host log names the check); check the session id and machine with fleet find",
-        "target-not-found" => "fleet find has no live session with this id on that machine; check the id, or it has already ended",
+        "scope" => "the target host refused this session as out of reach (its host log names the check); check the session id and machine with sessions find",
+        "target-not-found" => "sessions find has no live session with this id on that machine; check the id, or it has already ended",
         "target-ambiguous" => "the id matches more than one session; pass the full session id",
-        "target-stale" => "the roster row for this session is out of date; retry in a few seconds",
+        "target-stale" => "the roster row for this session is out of date or its machine is unreachable; retry in a few seconds",
         "target-offline" => "the target machine is offline; retry when it is back",
         "roster-incomplete" => "the roster for that machine is incomplete; retry in a few seconds",
         "peer-not-trusted" => "the target machine is not verified for this account; check fleet list",
@@ -106,6 +106,11 @@ public static class FleetEndCommands
         }
         if (exit != 0) { error.WriteLine($"fleet end: stage={stage} reason={view.Reason}"); }
         if (exit != 0 && Hint(view.Reason) is { } hint) { error.WriteLine($"fleet end: {hint}"); }
+        // A completed batch exits 0 whatever its rows say, so each refused row gets its own next step.
+        foreach (var row in view.Results ?? [])
+        {
+            if (row.Outcome == "refused" && Hint(row.Reason) is { } next) { error.WriteLine($"fleet end: {row.Session}: {next}"); }
+        }
         if (json) { output.WriteLine(JsonSerializer.Serialize(view, ProtocolJson.Options)); }
         else if (view.Results is { Count: > 0 } results)
         {
@@ -133,6 +138,9 @@ public static class FleetEndCommands
             return row.TryGetProperty("stale", out var stale) && stale.ValueKind != JsonValueKind.False || full is null
                 ? new(Problem: "target-stale") : new(Session: full);
         }
+        // A row for the id that is stale, not ended or cached from an offline machine, still after fleet.find's retries.
+        catch (Exception e) when (e is InvalidOperationException or HostErrorException && e.Message == "refused: " + FleetLookupOutcome.TargetUnreachable)
+        { return new(Problem: "target-stale"); }
         catch (Exception e) when (SessionsFindCommands.Failure(e) || e is UnauthorizedAccessException)
         { return new(Problem: "unavailable"); }
     }
