@@ -748,6 +748,17 @@ public class DiscoveryHoldTests
         Assert.Equal(embedded, CommandLine.IsEmbedded(commandLine));
     }
 
+    [Theory]
+    [InlineData("copilot --acp --model gpt-5", true)]
+    [InlineData("node C:/npm/node_modules/@github/copilot/index.js --acp", true)]
+    [InlineData("copilot -p \"--acp\"", false)]
+    [InlineData("copilot --prompt=--acp", false)]
+    [InlineData("copilot -- --acp", false)]
+    public void A_keepers_acp_runtime_is_told_by_its_own_acp_argument_not_a_prompts_words(string commandLine, bool acp)
+    {
+        Assert.Equal(acp, CommandLine.IsCopilotAcp(commandLine));
+    }
+
     [Fact]
     public async Task A_hold_on_one_agent_is_said_at_once_even_while_another_agents_clears()
     {

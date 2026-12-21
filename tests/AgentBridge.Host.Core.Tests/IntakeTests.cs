@@ -2104,6 +2104,36 @@ public sealed class IntakeTests : IDisposable
         Assert.Empty(Directory.GetFiles(folder));
     }
 
+    // #7449: a hook killed mid-write leaves a .json.tmp nothing reads; a prune removes it once an hour old, and nothing else.
+    [Fact]
+    public void A_partial_left_by_a_killed_hook_is_removed_once_an_hour_old()
+    {
+        var intake = new HookIntake(new HookIntakeOptions { RuntimeRoot = _f.Runtime, ClaudeHome = _f.ClaudeHome, UseFileSystemWatcher = false, PruneInterval = TimeSpan.Zero }, _f.Processes, _f.Time);
+        _intakes.Add(intake);
+        var spool = SpoolContract.SpoolDirectory(_f.Runtime);
+        var notes = SpoolContract.FailureDirectory(_f.Runtime);
+        Directory.CreateDirectory(spool);
+        Directory.CreateDirectory(notes);
+        string Leave(string folder, string name, TimeSpan age)
+        {
+            var path = Path.Combine(folder, name);
+            File.WriteAllText(path, "{");
+            File.SetLastWriteTimeUtc(path, (_f.Time.GetUtcNow() - age).UtcDateTime);
+            return path;
+        }
+        var oldEvent = Leave(spool, "00000000000000000001-1-aa.json.tmp", TimeSpan.FromHours(2));
+        var oldNote = Leave(notes, "00000000000000000001-2-bb.json.tmp", TimeSpan.FromHours(2));
+        var writing = Leave(spool, "00000000000000000002-3-cc.json.tmp", TimeSpan.FromMinutes(5));
+        var other = Leave(spool, "keep.tmp", TimeSpan.FromHours(2));
+
+        intake.Pass();
+
+        Assert.False(File.Exists(oldEvent));
+        Assert.False(File.Exists(oldNote));
+        Assert.True(File.Exists(writing));
+        Assert.True(File.Exists(other));
+    }
+
     // #7449: a hook failing on every event is journaled once a window, not once a note, and every note is still taken.
     [Fact]
     public void A_repeated_hook_failure_is_journaled_once_a_window()

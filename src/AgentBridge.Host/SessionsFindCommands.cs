@@ -8,7 +8,7 @@ namespace AgentBridge.Host;
 
 public static class SessionsFindCommands
 {
-    public const string Usage = "agent-bridge-host sessions find (--session-id <ID> | --name <exact> | --role <catalog role>) [--machine <device-ID>] [--json] [--profile <name>]";
+    public const string Usage = "agent-bridge-host sessions find (--session-id <ID> | --name <exact> | --role <catalog role> | --role-class <class> --subject <pr|issue:provider:repository:number | lane:namespace:key>) [--machine <device-ID>] [--json] [--profile <name>]";
     internal sealed record Match(string Node, string Machine, string State);
 
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string root, TextWriter output, TextWriter error,
@@ -18,7 +18,7 @@ public static class SessionsFindCommands
         var p = -1;
         for (var i = 0; i < rest.Count; i++)
         {
-            if (rest[i] is "--session-id" or "--name" or "--role" or "--machine") { i++; continue; }
+            if (rest[i] is "--session-id" or "--name" or "--role" or "--role-class" or "--subject" or "--machine") { i++; continue; }
             if (rest[i] != "--profile") { continue; }
             if (p >= 0) { error.WriteLine("usage: " + Usage); return 2; }
             p = i++;
@@ -45,7 +45,7 @@ public static class SessionsFindCommands
     {
         if (Parse(args) is not { } parsed)
         { return InvalidSelector(args, error); }
-        var (sessionId, name, machine, json, role) = parsed;
+        var (sessionId, name, machine, json, role, roleClass, subject) = parsed;
         var stage = "hello";
         try
         {
@@ -75,9 +75,11 @@ public static class SessionsFindCommands
             stage = FleetList.FindOp;
             // By role the host reads the seat holder and finds it as by its ID (#6866, R2); the row's published ID is the one matched.
             // Either way the lookup waits out a relay or host outage of up to 30 s (#6877) rather than failing after the short backoff.
-            var reply = await request(FleetList.FindOp, role is null ? new { sessionId, machine, waitMs = FleetList.ClientFindWaitMs }
-                : new { role, machine, waitMs = FleetList.ClientFindWaitMs });
-            if (role is not null && Text(reply, "result") is "found" or "ambiguous")
+            // By class and subject (#6865), the subject's custody holder, custody first; the host refuses rather than guess.
+            object find = roleClass is not null ? new { roleClass, subject, machine, waitMs = FleetList.ClientFindWaitMs }
+                : role is null ? new { sessionId, machine, waitMs = FleetList.ClientFindWaitMs } : new { role, machine, waitMs = FleetList.ClientFindWaitMs };
+            var reply = await request(FleetList.FindOp, find);
+            if ((role is not null || roleClass is not null) && Text(reply, "result") is "found" or "ambiguous")
             {
                 // One holder: every row (or candidate) found for it names the same published ID, which each is then matched against.
                 var first = Text(reply, "result") == "found" ? reply.GetProperty("session") : reply.GetProperty("candidates").EnumerateArray().FirstOrDefault();
@@ -110,9 +112,9 @@ public static class SessionsFindCommands
         catch (Exception e) when (Failure(e)) { return Report(stage, e, json, output, error); }
     }
 
-    static (string? SessionId, string? Name, string? Machine, bool Json, string? Role)? Parse(IReadOnlyList<string> args)
+    static (string? SessionId, string? Name, string? Machine, bool Json, string? Role, string? RoleClass, object? Subject)? Parse(IReadOnlyList<string> args)
     {
-        string? sessionId = null, name = null, machine = null, role = null;
+        string? sessionId = null, name = null, machine = null, role = null, roleClass = null, subjectSpec = null;
         var json = false;
         if (args.ElementAtOrDefault(0) != "sessions" || args.ElementAtOrDefault(1) != "find") { return null; }
         for (var i = 2; i < args.Count; i++)
@@ -122,11 +124,34 @@ public static class SessionsFindCommands
             else if (args[i] == "--name" && name is null && i + 1 < args.Count) { name = args[++i]; }
             else if (args[i] == "--machine" && machine is null && i + 1 < args.Count) { machine = args[++i]; }
             else if (args[i] == "--role" && role is null && i + 1 < args.Count) { role = args[++i]; }
+            else if (args[i] == "--role-class" && roleClass is null && i + 1 < args.Count) { roleClass = args[++i]; }
+            else if (args[i] == "--subject" && subjectSpec is null && i + 1 < args.Count) { subjectSpec = args[++i]; }
             else { return null; }
+        }
+        var subject = subjectSpec is null ? null : Subject(subjectSpec);
+        if (roleClass is not null || subjectSpec is not null)
+        {
+            return roleClass is null || subject is null || !LaunchProtocol.IsRole(roleClass) || sessionId is not null || name is not null || role is not null
+                || machine is not null && !Wire.IsDeviceId(machine) ? null : (null, null, machine, json, null, roleClass, subject);
         }
         return (role is not null ? sessionId is not null || name is not null || !LaunchProtocol.IsRole(role)
                 : name is null ? !FleetSessionMatch.IsId(sessionId) : sessionId is not null || !FleetNames.IsValidName(name))
-            || machine is not null && !Wire.IsDeviceId(machine) ? null : (sessionId, name, machine, json, role);
+            || machine is not null && !Wire.IsDeviceId(machine) ? null : (sessionId, name, machine, json, role, null, null);
+    }
+
+    // `pr:github:owner/repo:6865`, `issue:ado:org/project:12` or `lane:roster:seats`, as the relay's typed subject object. Only the
+    // shape is checked here; the relay validates each member.
+    internal static object? Subject(string spec)
+    {
+        var parts = spec.Split(':');
+        if (parts.Any(p => p.Length == 0)) { return null; }
+        return parts switch
+        {
+            ["pr" or "issue", var provider, var repository, var n] when int.TryParse(n, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var number) && number > 0
+                => new { kind = parts[0], provider, repository, number },
+            ["lane", var ns, var key] => new Dictionary<string, string> { ["kind"] = "lane", ["namespace"] = ns, ["key"] = key },
+            _ => null,
+        };
     }
 
     // An exact native fleet name, over every page of one fleet.list snapshot: its live, current rows, optionally on one exact device.
@@ -145,9 +170,9 @@ public static class SessionsFindCommands
 
     static int InvalidSelector(IReadOnlyList<string> args, TextWriter error)
     {
-        var selector = args.ToList().FindIndex(x => x is "--session-id" or "--name" or "--role");
+        var selector = args.ToList().FindIndex(x => x is "--session-id" or "--name" or "--role" or "--role-class");
         var id = selector >= 0 ? args.ElementAtOrDefault(selector + 1) : null;
-        error.WriteLine($"refused: sessions find selector {JsonSerializer.Serialize(id ?? "<missing>")} requires one exact session ID, native fleet name or catalog role and an exact device-ID pin");
+        error.WriteLine($"refused: sessions find selector {JsonSerializer.Serialize(id ?? "<missing>")} requires one exact session ID, native fleet name, catalog role, or role class with a subject, and an exact device-ID pin");
         error.WriteLine("usage: " + Usage);
         return 2;
     }

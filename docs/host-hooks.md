@@ -260,6 +260,10 @@ stops reading at 16 MB, even with the pipe still open, and gives such an event t
 The Go hook checks its 16 MB before `json.Marshal` escapes `<`, `>` and `&` as six bytes each, so
 the intake accepts a spool file of up to six times that.
 
+A hook killed between writing a `.json.tmp` and renaming it leaves the partial behind. While the
+host holds the spool, its prune deletes any `*.json.tmp` in either folder once it is an hour old.
+It never follows a link, and it never touches another name (#7449).
+
 ## The hook: `agent-bridge-host-hook`
 
 ```
