@@ -705,9 +705,10 @@ public sealed class SessionService
             var asked = source.Get(request.Id);
             // G5 as every typed answer takes it: the shared read-only reason, then a fresh look, again just before the verdict.
             string? readOnlyNow() => ReadOnly?.Invoke() ?? G5?.Active();
-            var key = Guid.TryParse(request.Request, out var k) ? k : Guid.NewGuid();
-            var held = HeldAnswer(broker, listed, asked?.Question, request, principal, confirmed, readOnlyNow,
-                audit is null || asked is null ? null : question => Prepare(key, asked, question));
+            // Under the answerer's request memory (#9077 review): a resend, listed still or not, or after a restart, is given its request's
+            // outcome, a refusal included; a request that is not a canonical UUID is refused, never given one made up here.
+            var held = await answers.HeldAsync(request, channel.PeerId, key => HeldAnswer(broker, listed, asked?.Question, request, principal, confirmed, readOnlyNow,
+                audit is null || asked is null ? null : question => Prepare(key, asked, question)), watch);
             if (held.Outcome == AnswerOutcome.Delivered) { TakeBack(takeBack, answer: true); }
             return held;
         }

@@ -407,7 +407,9 @@ internal sealed class SessionTracker
 
         // A Claude permission prompt the host holds itself (#1003 C1): its own hook is waiting on the host for the answer, so it
         // is the prompt on screen, answerable under the id made for it; the Notification hook's mirror below then lists nothing.
-        if (d.Agent == AgentKind.Claude && question is null && _options.ClaudeApprovals?.Invoke(d.Id) is { } held)
+        // It is listed ahead of an unanswered AskUserQuestion (parallel tool calls), which its hook would otherwise time out
+        // behind; the form is listed again once it settles (#9077 review).
+        if (d.Agent == AgentKind.Claude && _options.ClaudeApprovals?.Invoke(d.Id) is { } held)
         {
             question = QuestionMapper.Approval(held.Id, held.Shown, held.At, approve: _options.EscapedApproval, marks: held.Marks);
             hintAt = held.At;

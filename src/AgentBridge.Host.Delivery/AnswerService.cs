@@ -33,6 +33,12 @@ public interface ISessionAnswerer
     // Its terminal callback stays with the flow for retries and late confirmation.
     Task<AnswerResult> AnswerAuditedAsync(AnswerRequest request, Func<Guid, Session, Question, Action<AnswerOutcome>?> prepare, CancellationToken cancellationToken = default, DeliveryWatch? watch = null, IEscapedConfirmation? confirmed = null, string? sender = null) =>
         Task.FromResult(new AnswerResult(AnswerOutcome.Refused, "this answerer cannot record a durable audit intent"));
+
+    // A Claude permission prompt the host holds (#1003 C1), settled under this answerer's request memory: settle runs once per
+    // canonical request UUID, and a resend, one after the prompt is no longer listed, or one after a restart is given the outcome
+    // its request had, a refusal included, as any session.answer is. Nothing is typed.
+    Task<AnswerResult> HeldAsync(AnswerRequest request, string? sender, Func<Guid, AnswerResult> settle, DeliveryWatch? watch = null) =>
+        Task.FromResult(new AnswerResult(AnswerOutcome.Refused, "this answerer cannot remember a held answer's outcome"));
 }
 
 // A person's confirmation of an approval the host escaped anything in (#803), as the host that took
@@ -224,6 +230,17 @@ public sealed class AnswerService : ISessionAnswerer
     {
         ArgumentNullException.ThrowIfNull(prepare);
         return AnswerOnceAsync(request, cancellationToken, watch, confirmed, sender, prepare);
+    }
+
+    public Task<AnswerResult> HeldAsync(AnswerRequest request, string? sender, Func<Guid, AnswerResult> settle, DeliveryWatch? watch = null)
+    {
+        ArgumentNullException.ThrowIfNull(settle);
+        if (!Guid.TryParseExact(request.Request, "D", out var key)) { return Task.FromResult(Refused("request must be a UUID")); }
+        // The same memory and owner a typed answer's request has, so one the prompt no longer lists goes to AnswerAsync and is given this outcome.
+        return requests.Once(key, watch, () => new DeliveryTimeline(options.Time, "answer", key, log), _ => Task.FromResult(settle(key)),
+            result => log($"held answer {key.ToString()[..8]} to {Short(request.Id)}: {result.Outcome.ToString().ToLowerInvariant()}{(result.Reason is null ? "" : $" ({result.Reason})")}"),
+            owner: new AttemptLedger.Owner(sender, request.Id, request.Question),
+            foreign: () => HeldAsync(request with { Request = Guid.NewGuid().ToString("D") }, sender, settle, watch));
     }
 
     Task<AnswerResult> AnswerOnceAsync(AnswerRequest request, CancellationToken cancellationToken, DeliveryWatch? watch, IEscapedConfirmation? confirmed, string? sender, Func<Guid, Session, Question, Action<AnswerOutcome>?>? prepare)
