@@ -34,7 +34,7 @@ The signed roster does not gate own-account lite messaging or its local `fleet.f
 ### Product send command
 
 `agent-bridge-host send --machine <device-id> --session <session-node> --text <text>
-[--request-id <id>] [--urgent --reason <text>] [--topic <word>] [--profile <name>]` uses the caller's existing
+[--request-id <id>] [--urgent --reason <text>] [--topic <word>] [--attach <path>]... [--profile <name>]` uses the caller's existing
 `AGENT_BRIDGE_TOKEN` in memory to authenticate to the running host's pipe.
 It never issues credentials, and retries only a `busy` refusal the host vouches typed nothing (below).
 Its JSON uses the [four CLI outcomes](../host-replies.md#native-send-outcomes):
@@ -310,26 +310,50 @@ same authenticated sender to the same session and to print `STALE: sent HH:mm PT
 never for authorization, expiry, dedupe or anything else. It is believed only within two minutes after and a day before the envelope's
 own `issuedAt`; otherwise it is ignored and the header says `send time not given`. Absent, `issuedAt` is used and nothing changes.
 
-### Attachments (additive, slice S1; no version change)
+### Attachments (additive; no version change)
 
-An agent can send files with a message, as the person's own uploads go with a reply: pipe `agent.send` `attachments` (full paths;
-the CLI and MCP surfaces follow). The same limits apply: at most 10 files, each 1 byte to 100 MiB,
+An agent can send files with a message, as the person's own uploads go with a reply: CLI `send --attach <path>` (repeatable),
+MCP `attachments`, pipe `agent.send` `attachments` (full paths). The same limits apply: at most 10 files, each 1 byte to 100 MiB,
 a name of at most 255 UTF-8 bytes with no control characters.
 
-- **Where they go.** For now only to a headless (inbox-owned) session on this same machine. A send with files to another machine, from a
-  script credential, or from a host with no attachment store is refused `unsupported:attachments` before anything is read or sent;
-  a typed (console) session refuses them at the receiver with the same code, before anything is typed. Cross-machine files (relay blobs)
-  and typed sessions are later slices.
-- **How.** The host, running as the same user as the agent, reads each file, hashes it, and puts it in its attachment store in 11 KiB
-  chunks under the sender's principal `agent:<machine>/<session>`, the peer the inbox claims it as. A file that changes while it is read
-  fails the store's sha256 check and is refused. The relay message names each file `{id, name, size, sha256}`.
+- **Where they go.** To a headless (inbox-owned) session on this machine (slice S1) or on another machine of the account that is
+  present now (slice S2). A send with files from a script credential, from a host with no attachment store, or to another machine while
+  this host has no relay blob store is refused `unsupported:attachments` before anything is read or sent. A typed (console) Copilot or
+  Claude session takes them directly (slice S3), as a person's attached reply goes (host-replies.md): idle only, never queued, and never
+  through the delivery lane, which journals text only. The host claims them under the sender's
+  principal, stages them and types each as `@path` ahead of the framed words. Copilot's go with no fenced handoff, so only an allow-all
+  Copilot target takes them; a strict-composer (`ask`) Copilot target, promised the guarded handoff, refuses files `unsupported:attachments`
+  before any key. Claude's go in the fenced handoff, `@path` mentions and all, into a box proven empty: a draft,
+  turn or dialog drawn before any key, between chunks or before Enter stops it, and a Claude screen that still shows a turn or a dialog
+  refuses `busy` even when discovery says idle. A Codex session, and a request the lane already holds or its journal names (even with the lane off), refuse files
+  `unsupported:attachments`, before anything is typed. A file the replier cannot claim or stage is refused `attachmentFailed: <why>`
+  with nothing typed.
+- **How, on this machine.** The host, running as the same user as the agent, reads each file, hashes it, and puts it in its attachment
+  store in 11 KiB chunks under the sender's principal `agent:<machine>/<session>`, the peer the inbox claims it as. A file that changes
+  while it is read fails the store's sha256 check and is refused. The relay message names each file `{id, name, size, sha256}`.
+- **How, to another machine.** The target must be present now: a message with files is never held for a host that is away, nor sent on
+  the relay-message route, and its sender custody is not held for resend (a resend would carry the text alone); an absent target is
+  refused `noSuchMachine`. The sending host hashes each file and seals it into the relay's [blob store](blobs.md) for the target host
+  (each at most the store's limit, 100 MiB). It then asks the target host, on their end-to-end channel, with host operation
+  `agent.lite.attach` `{session, files: [{id, name, size, sha256, blob: {id, key}}]}`. The target takes it only from a host of the same
+  account it trusts as for `agent.lite.send`, and only with its lite mode on and a blob store; it starts fetching each blob into its own
+  attachment store under `agent:<sending device id>/<session>` (the device id from the channel, never the body) and answers
+  `{files: [{id, received, complete} | {id, error}]}` or `{refused: <code>}`. The sender asks again every second until every file is
+  complete, for at most 20 minutes, then signs and sends the message exactly as on this machine. A fetch that fails (the blob is not
+  what was sealed, or the store refused it) is refused `attachmentFailed: <name>: <why>`, and the sender forgets its blobs; a target
+  that does not know the operation (an older host) is refused `unsupported:attachments`. Nothing is signed or sent in either case. The
+  CLI and MCP wait up to 22 minutes for a send with files. Fetched copies nobody claims expire with the target store's hold.
 - **What is signed.** With no files the envelope binds the text's UTF-8 bytes, as before. With files it binds byte `0xFF` (never the
   start of UTF-8 text), then `agent-bridge files v1\n<count>\n`, then per file `<sha256> <size> <name UTF-8 byte length> <name>\n`, then
   the text. Ids are not bound. A changed file list is data the envelope did not sign, and is refused.
 - **Retries.** Each id is derived (HMAC-SHA256 under a key the host process keeps in memory) from the sender, the request, the file's
   position, sha256, size and name, so a retry of the same request puts the same files under the same ids and is the same mail to the
-  inbox, not an identity conflict. The sender's credential is checked again after the files are read; if it was revoked meanwhile
-  nothing is signed and the copies are discarded.
+  inbox, not an identity conflict. To another machine each attempt seals its files afresh; the target matches a file it holds by id,
+  name, size and sha256, never by blob, so a retry finds what it already has (fetching it once, from the blob first named) and the
+  sender deletes each blob once the target reports its file whole. A file the target no longer holds is fetched from the fresh blob.
+  An older target that matches by blob refuses such a retry `attachmentFailed` (started differently) until its hold expires. The sender's
+  credential and the mode are checked again after the files are read and again after another machine has fetched them; if either
+  changed meanwhile nothing is signed and the copies are discarded.
 - **Custody.** The inbox claims, stages and names the files in the mail exactly as it does an owner reply's uploads (the keeper sends
   each as an image or `resource_link`). The sender discards its copies when the outcome is not delivered, queued or unconfirmed;
   unclaimed copies expire with the store's hold (15 minutes).
@@ -421,7 +445,7 @@ answers `refused` with the code, `unknown` answers `unknown` without a code, and
 `unknown` with `lookup:<reason>`.
 
 **Limits that stay.** The replay journal is memory only (a restart forgets it, and the durable record above cannot prove a body without it, so a lookup after one stays `unconfirmed` or is `unknown`); the sender's lookup records are memory only, so after a sender restart `agent.receipt`
-refuses `unknownRequest`; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remainsthe known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed.
+refuses `unknownRequest`; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remains the known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed.
 An in-flight lookup must watch the same mode as a send: switching off cancels it, returning `unknown` with `lookup:off`.
 Caller cancellation must propagate; an ordinary timeout stays `unknown` with `lookup:timeout`.
 A channel that finishes opening after cancellation must close without sending the probe; late faults must be observed.
