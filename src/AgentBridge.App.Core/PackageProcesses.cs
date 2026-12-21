@@ -41,6 +41,8 @@ public static partial class PackageProcesses
                 && !stable.Contains(Path.GetFullPath(p.Image), StringComparer.OrdinalIgnoreCase)) { continue; }
             // A CLI run (send, inbox, fleet, status, mcp, ...) is a client of a host, not a profile's serving host.
             if (kind == "host" && NativeHostProcesses.IsClient(p.Image, p.StartedAt, p.CommandLine)) { continue; }
+            // A keeper goes with its host: the host's update stop ends it, and the install waits for it (HostManager.KeepersEndedAsync).
+            if (kind == "host" && NativeHostProcesses.IsKeeper(p.Image, p.StartedAt, p.CommandLine)) { continue; }
             // Its pipe, not whether this process may look at it, says whose host it is: the update
             // holds and then restores it as one of the installation's transaction.
             if (kind == "host" && p.StartedAt is { } at && proven.TryGetValue(p.Pid, out var by) && by.Started == at) { continue; }
@@ -54,6 +56,24 @@ public static partial class PackageProcesses
             var who = other is null ? "unknown" : $"'{other}'";
             return $"bridge profile {who} {kind} (pid {p.Pid}) "
                 + (p.Image is null || p.StartedAt is null ? "runs and cannot be looked at" : "runs from this installation");
+        }
+        return null;
+    }
+
+    // #7990: what keeps the startup files from being updated, or null: a host of this installation that holds a profile's
+    // state (by its verb, as the updater tells, #7994), or a launcher, which supervises one. One that cannot be looked at
+    // counts (not knowing is not permission); CLI clients and apps do not.
+    public static string? StateHolder(string root) => StateHolder(root, Running());
+
+    internal static string? StateHolder(string root, IEnumerable<Observed> running)
+    {
+        var prefix = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root)) + Path.DirectorySeparatorChar;
+        foreach (var p in running)
+        {
+            var kind = p.Name switch { "agent-bridge-host" => "host", "agent-bridge-hostw" => "launcher", _ => null };
+            if (kind is null || p.Image is not null && !p.Image.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) { continue; }
+            if (kind == "host" && NativeHostProcesses.IsClient(p.Image, p.StartedAt, p.CommandLine)) { continue; }
+            return $"a bridge {kind} (pid {p.Pid}) " + (p.Image is null || p.StartedAt is null ? "runs and cannot be looked at" : "runs from this installation");
         }
         return null;
     }
