@@ -112,6 +112,33 @@ public sealed class AgentDoorbellComposerTests
         Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
     }
 
+    // #8543 review: owned words (their Enter refused) that the person submitted themselves started a turn; the same line back in the box
+    // after it (interrupted and restored, or recalled with Up) is theirs, so recovery presses no Enter on it and releases the ownership.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void Owned_words_back_in_the_box_after_a_new_turn_get_no_recovery_Enter(AgentKind agent)
+    {
+        string? turn = "t1";
+        var (composer, screen, _) = Open(agent, turn: () => turn);
+        Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => false));
+        turn = "t2"; // the person sent the line; the turn ended and the line is back in the box
+        Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
+        turn = "t1"; Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true)); // released, not merely fenced
+        Assert.False(composer.ReenterOwn(S, Ring, () => true));
+        Assert.Empty(screen.Submitted); Assert.Equal(Ring, screen.Input);
+    }
+
+    // #8543 review: the turn changes after the owned recovery's screen read, right before its Enter: the fence holds the paste's turn.
+    [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
+    public void A_turn_begun_during_owned_recovery_gets_no_Enter_and_releases_the_words(AgentKind agent)
+    {
+        string? turn = "t1";
+        var (composer, screen, _) = Open(agent, turn: () => turn);
+        Assert.Equal(DoorbellKeys.Interrupted, composer.Type(S, Ring, () => true, () => false));
+        Assert.NotEqual(true, composer.SubmitOwnPrefix(S, Ring, () => { turn = "t2"; return true; }));
+        turn = "t1"; Assert.False(composer.SubmitOwnPrefix(S, Ring, () => true));
+        Assert.Empty(screen.Submitted); Assert.Equal(Ring, screen.Input);
+    }
+
     // #8543 review: words whose Enter went but which Claude left in its box (absorbed) are entered once more on a fresh exact read, as
     // Copilot's are; Claude has no own-text clear, so without this a probe left there could never be recovered. Nothing else gets a key.
     [Theory, InlineData(AgentKind.Claude), InlineData(AgentKind.Codex)]
