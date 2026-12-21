@@ -18,6 +18,7 @@ public sealed class AccountsCommandsTests : IDisposable
     readonly List<(string Name, string Token, string? Login)> checks = [];
     string? secret = Value;
     string login = "octo-work";
+    string profile = "default";
 
     public void Dispose() => Directory.Delete(folder, true);
 
@@ -38,7 +39,7 @@ public sealed class AccountsCommandsTests : IDisposable
             checks.Add((name, token, expected));
             return Task.FromResult(expected is { } e && !string.Equals(e, login, StringComparison.OrdinalIgnoreCase)
                 ? LaunchAccount.Refuse($"token '{name}' belongs to {login}, not {e}") : LaunchAccount.Allowed(token));
-        }, output, error);
+        }, output, error, profile);
 
     LaunchConfig Launch()
     {
@@ -83,6 +84,7 @@ public sealed class AccountsCommandsTests : IDisposable
         secret = Value;
         Assert.Equal(2, await Run("set", "work", "--agent", "claude"));
         Assert.Equal(2, await Run("set", "../work", "--agent", "copilot"));
+        Assert.Equal(2, await Run("set", "work", "--agent", "copilot", "--expected-login"));
         Assert.Equal(1, await Run((ICredentialVault?)null, "set", "work", "--agent", "copilot"));
         Assert.Contains("Credential Manager", error.ToString());
 
@@ -115,6 +117,7 @@ public sealed class AccountsCommandsTests : IDisposable
     [Theory]
     [InlineData("""{"launch":{"resumeCount":-1}}""")]
     [InlineData("""{"launch":{"tokens":[{"name":42,"agent":"copilot"}]}}""")]
+    [InlineData("""{"launch":{"tokens":{}}}""")]
     public async Task A_config_that_would_be_refused_leaves_a_saved_value_unreplaced_and_does_not_throw(string config)
     {
         vault.Saved["AgentBridge/agent-token/work"] = "fake-older-pat";
@@ -124,6 +127,37 @@ public sealed class AccountsCommandsTests : IDisposable
         Assert.Contains("Not written", error.ToString());
         Assert.Equal("fake-older-pat", vault.Saved["AgentBridge/agent-token/work"]);
         Assert.Equal(config, File.ReadAllText(Path.Combine(folder, HostSettings.FileName)));
+    }
+
+    [Fact]
+    public async Task A_config_json_that_cannot_be_written_puts_the_earlier_value_back_or_removes_a_new_one()
+    {
+        var path = Path.Combine(folder, HostSettings.FileName);
+        vault.Saved["AgentBridge/agent-token/work"] = "fake-older-pat";
+        File.WriteAllText(path, "{}");
+        File.SetAttributes(path, FileAttributes.ReadOnly);
+        try { Assert.Equal(1, await Run("set", "work", "--agent", "copilot")); Assert.Equal(1, await Run("set", "fresh", "--agent", "copilot")); }
+        finally { File.SetAttributes(path, FileAttributes.Normal); }
+
+        Assert.Equal(["AgentBridge/agent-token/work"], vault.Saved.Keys);
+        Assert.Equal("fake-older-pat", vault.Saved["AgentBridge/agent-token/work"]);
+    }
+
+    [Fact]
+    public async Task The_printed_commands_name_the_profile_the_token_was_saved_for()
+    {
+        profile = "other";
+        Assert.Equal(0, await Run("set", "work", "--agent", "copilot"));
+        Assert.Contains("config set --profile other launch.agents.copilot.account", output.ToString());
+        Assert.Contains("serve --profile other", output.ToString());
+    }
+
+    [Fact]
+    public void Credential_Manager_failing_for_a_reason_other_than_none_saved_is_not_taken_as_absent()
+    {
+        Exception? thrown = null;
+        // Read only: an empty target is refused (ERROR_INVALID_PARAMETER) before anything is looked up or written.
+        if (OperatingSystem.IsWindows()) { try { new WindowsCredentialVault().Exists(""); } catch (Exception e) { thrown = e; } Assert.IsType<System.ComponentModel.Win32Exception>(thrown); }
     }
 
     [Fact]

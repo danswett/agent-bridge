@@ -414,7 +414,7 @@ switch (command)
             var accountCheck = new CopilotLaunchAccount(accountsHttp);
             return await AccountsCommands.RunAsync(rest, LoadIdentity().Folder, OperatingSystem.IsWindows() ? new WindowsCredentialVault() : null,
                 () => SecretInput.Read(Console.Error),
-                (name, token, login) => accountCheck.CheckTokenAsync(name, token, login, CancellationToken.None), Console.Out, Console.Error);
+                (name, token, login) => accountCheck.CheckTokenAsync(name, token, login, CancellationToken.None), Console.Out, Console.Error, profileName);
         }
     case "shadow":
         return await AgentBridge.Host.Shadow.ShadowCommand.RunAsync(arguments, options, HostVersion(), IsDevBuild(), Console.Out, Console.Error);

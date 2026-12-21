@@ -23,21 +23,21 @@ public static class AccountsCommands
     // vault: null off Windows. readSecret: the masked prompt or a piped line.
     // check: GitHub's answer for a token (name, value, expectedLogin), the launch's own identity check, before it is saved.
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string folder, ICredentialVault? vault, Func<string?> readSecret,
-        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error)
+        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error, string profile = "default")
     {
         var path = Path.Combine(folder, HostSettings.FileName);
         try
         {
             switch (args.ElementAtOrDefault(1))
             {
-                case "set" when args.Count >= 3:
+                case "set" when args.Count >= 3 && args.Count % 2 == 1:
                     {
                         if (Option(args, "--agent") is not { } agent) { return Usage(error); }
                         if (Ready(args[2], agent, vault, error) is { } refused) { return refused; }
                         error.Write($"Token for '{args[2]}' (masked; or pipe it in): ");
                         var value = readSecret()?.Trim();
                         if (string.IsNullOrEmpty(value)) { error.WriteLine("Nothing was entered; nothing changed."); return 1; }
-                        return await Save(path, vault!, args[2], agent, Option(args, "--expected-login"), Option(args, "--note"), value, check, output, error);
+                        return await Save(path, vault!, args[2], agent, Option(args, "--expected-login"), Option(args, "--note"), value, check, output, error, profile);
                     }
                 default:
                     return Usage(error);
@@ -76,7 +76,7 @@ public static class AccountsCommands
     }
 
     static async Task<int> Save(string path, ICredentialVault vault, string name, string agent, string? expectedLogin, string? note, string value,
-        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error)
+        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error, string profile)
     {
         if (!CopilotCredentials.LooksLikeToken(value)) { error.WriteLine($"That is not a token ({value.Length} characters, or a space or control character in it); nothing changed."); return 1; }
         // The same identity check a launch makes, so a token for the wrong account is never saved.
@@ -87,6 +87,7 @@ public static class AccountsCommands
         {
             var root = ConfigCommands.Read(path);
             var launch = ConfigCommands.Object(root, "launch");
+            if (launch["tokens"] is not (null or JsonArray)) { error.WriteLine($"Not written: launch.tokens in {path} is not a list; nothing changed."); return 1; }
             var tokens = launch["tokens"] as JsonArray ?? new JsonArray();
             launch["tokens"] = tokens;
             for (var i = tokens.Count - 1; i >= 0; i--)
@@ -103,20 +104,22 @@ public static class AccountsCommands
             // The whole new config is checked first, so a change that would be refused never replaces a saved value.
             if (ConfigCommands.Check(path, root, error) is null) { return 1; }
 
-            try { vault.Write(AgentTokenTarget(name), value); }
+            var target = AgentTokenTarget(name);
+            string? previous;
+            try { previous = vault.Read(target); vault.Write(target, value); }
             catch (Exception e) when (e is System.ComponentModel.Win32Exception or ExternalException or ArgumentException)
             {
                 error.WriteLine($"Could not save token '{name}' in Credential Manager ({e.Message}); nothing changed.");
                 return 1;
             }
-            if (!ConfigCommands.Save(path, root, error))
-            {
-                error.WriteLine($"Token '{name}' was saved in Credential Manager but not listed in config.json; run this again once config.json is fixed.");
-                return 1;
-            }
+            var saved = false;
+            try { saved = ConfigCommands.Save(path, root, error); }
+            finally { if (!saved) { if (previous is null) { vault.Delete(target); } else { vault.Write(target, previous); } } }
+            if (!saved) { error.WriteLine($"Token '{name}' was not saved: config.json could not be written; nothing changed."); return 1; }
         }
+        var also = profile == "default" ? "" : $" --profile {profile}";
         output.WriteLine($"Saved token '{name}' for {agent}{(expectedLogin is { Length: > 0 } ? $", as {expectedLogin}" : "")}, in this user's Credential Manager on this machine." +
-            $" To launch {agent} with it: agent-bridge-host config set launch.agents.{agent}.account '{{\"source\":\"token\",\"name\":\"{name}\"}}'. Restart agent-bridge-host serve to apply it.");
+            $" To launch {agent} with it: agent-bridge-host config set{also} launch.agents.{agent}.account '{{\"source\":\"token\",\"name\":\"{name}\"}}'. Restart agent-bridge-host serve{also} to apply it.");
         return 0;
     }
 
