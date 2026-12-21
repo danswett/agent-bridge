@@ -897,7 +897,8 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
      passed (success, skipped or neutral), since `apple.yml`, `codeql.yml`, `relay.yml`,
      `dependencies.yml`, `workflow-lint.yml` and `perf.yml` sit outside `quality-gate`, each
      workflow counting by its latest run on the head (a run that finished cancelled never hides an older run of it that
-     didn't, Dec 15; with every run cancelled, the newest counts); and, when a changed path is in
+     didn't, Dec 15; with every run cancelled, the newest counts; Copilot's own `copilot-pull-request-reviewer` run, a
+     `dynamic` run only GitHub starts, is not a check, owner ruling Dec 18, so its hosted queue never holds a verdict); and, when a changed path is in
      `sensitive_paths` (or is one GitHub couldn't decode, or holds a control character), or the
      title starts with `Security` or the `security` label is on, an `independent-review` status
      on the head whose latest from a listed poster is success. The files are those of the exact
@@ -1676,7 +1677,8 @@ start within about a minute; a queue that grows is the signal to add runners or 
   github.ref == 'refs/heads/main' && inputs.use_ab_ci` may also reach the pool, to try it before `AB_CI_SELF_HOSTED` flips,
   and in `ci.yml`, so a release dispatch of main (`critical-release`, `release=dev|train`) runs its plan, every Windows product
   shard, product-complete and the light jobs on the release pool, `ab-ci-release`, instead of queueing for hosted ones (Dec 15:
-  a critical release's plan and shards waited over 20 minutes for hosted runners); Ubuntu product shards, signing, packing
+  a critical release's plan and shards waited over 20 minutes for hosted runners), and, with `AB_CI_RELEASE_RUNNER` `true`,
+  `quality-gate` and `app-gate` on its Linux runners; Ubuntu product shards, `publish-gate`, signing, packing
   and publishing stay hosted (docs/design/ci-runners.md, "Release pool"). There `use_ab_ci` defaults to `true`, and the 4-hour
   train's dispatch sets it; unticking it runs the release all hosted, and each release arm also checks `AB_CI_SELF_HOSTED`
   directly, so the master switch still holds. Elsewhere it defaults to `false`.
@@ -2624,7 +2626,10 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   that upload is not evidence the tests passed. Publishing still requires the existing gates,
   both architectures' artifacts and the Arm64 SBOM. But one self-test flake (#2026) should not
   hold a release: the smallest safe change, proposed to Quality in the B3b PR, retries only that step,
-  once, on win-arm64, with a warning naming #2026. `publish-gate` is unchanged; two failures still block.
+  once, on win-arm64, with a warning naming #2026. `publish-gate` is unchanged. Two failures do not block: the job
+  (`app (win-arm64)` or `app-installer (win-arm64)`) ends red, the permanent waiver above has `app-gate` count that as
+  success, and the Arm64 package, which `app-pack` uploaded before the self-test ran, is published with its self-test failed
+  twice whenever `publish-gate`'s other requirements hold.
   A crash can leave high contrast on, so the retry would skip the contrast transition: on CI,
   `build/app-self-test.ps1` records the setting before the first attempt, and a later attempt stops
   what is left of the app, puts the setting back and refuses to run if it cannot

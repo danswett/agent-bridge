@@ -82,6 +82,11 @@ public sealed record AskedField(string Name, string? Title, string? Description,
 public sealed record AskedOption(string Value, string? Description = null);
 // An adapter that can say what its open questions ask. Null: not open (closed, answered, or never opened).
 public interface IQuestionSource { AskedQuestion? Asked(Guid questionId); }
+// #8397: an adapter that can hold a prompt before writing it (ACP, behind the open turn). It calls BeforeWrite, when set, immediately
+// before the first byte of an operation's prompt goes to the runtime, under none of its locks, and writes nothing unless the answer is
+// true. The keeper journal commits its written mark there, so a journal row without the mark proves no byte left. BeforeWrite never throws.
+// An adapter without this is treated as before: a submitting row of its may have been written.
+public interface IWriteMarked { Func<Guid, bool>? BeforeWrite { get; set; } }
 public interface IInboxAdapter
 {
     Task<Negotiation> NegotiateAsync(CancellationToken ct);
