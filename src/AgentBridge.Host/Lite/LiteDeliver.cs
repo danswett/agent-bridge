@@ -22,7 +22,7 @@ public sealed class LiteDeliver(
     Action<string> log,
     TimeProvider? clock = null,
     Func<string, Func<bool>>? targetFence = null,
-    Func<string?>? account = null) : ILiteDeliver, ILiteReplayQuery, ILiteAttention
+    Func<string?>? account = null) : ILiteDeliver, ILiteReplayQuery, ILiteAttention, ILiteReceiptRecord
 {
     public const int MaxChars = 4096;
     public const int MaxPerMinute = TargetTypingRate.MaxPerMinute;
@@ -80,6 +80,22 @@ public sealed class LiteDeliver(
         log($"lite deliver: from {sender} to {Clean(target)} request {Clean(body.Request)}: {(outcome.Typed ? "typed" : outcome.Code ?? outcome.Outcome?.ToString().ToLowerInvariant())}");
         return outcome;
     }
+
+    // A receipt probe: the lane's durable history (journal or mailbox row) for this sender's request to this target. Never initializes a
+    // lane, never offers; a request the lane does not hold for this sender is null (unknown), and a refusal or drop is not said here.
+    LiteDelivery? ILiteReceiptRecord.Recorded(VerifiedEnvelope envelope)
+    {
+        var body = envelope.Body;
+        if ((Lane ?? Composition?.Built) is not { } lane || !Guid.TryParseExact(body.Request, "D", out var request)) { return null; }
+        var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId : $"{body.Principal.Machine}/{body.Principal.SenderId}");
+        var target = body.Target.Session ?? "";
+        var bound = lane.BoundTarget(request, sender);
+        var status = lane.Query(request, bound is not null && (bound == target || NamesNode(bound, target)) ? bound : target, sender);
+        return status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped ? null : FromLane(status);
+    }
+
+    // A lane binding is history: it still answers for the node id it was addressed by.
+    static bool NamesNode(string bound, string target) => HaContract.NodeId(bound) == target;
 
     Task<LiteDelivery> ILiteReplayQuery.QueryAsync(VerifiedEnvelope envelope, string text, CancellationToken ct) =>
         DecideAsync(envelope, text, [], envelope.Body.Target.Session ?? "", ct, query: true);
@@ -153,8 +169,10 @@ public sealed class LiteDeliver(
             { LiteRefusals.Log(log, target, body.Request, LiteRefusalCause.Lane); }
             // Audit item 6: a host-wide stop outranks the lane's own reason. Read after Query: its stop lock never nests in the lane's.
             if (status.Overdue && Composition?.DeliveryStopped is { } stop) { status = status with { Deferral = new("lane-stopped", stop.Since) }; }
+            // Told answers only Offer outcomes except a refused query: any state but refused or dropped took this body against the journal.
+            var told = FromLane(status) with { LaneBody = status.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped) };
             return status.State is DeliveryOfferState.Dropped or DeliveryOfferState.Unconfirmed && Notices?.Describe(request) is { } notice
-                ? FromLane(status) with { Code = notice } : FromLane(status);
+                ? told with { Code = notice } : told;
         }
         // Journal NFKC must not restore an escaped attachment token.
         var laneBody = safe.Replace("\uFF20", "(at)", StringComparison.Ordinal);
@@ -169,7 +187,7 @@ public sealed class LiteDeliver(
         if (lane is { } history)
         {
             // A known UUID's authenticated target is history, not renewed node routing.
-            if (history.BoundTarget(request, sender) is { } bound && HaContract.NodeId(bound) == target) { id = bound; }
+            if (history.BoundTarget(request, sender) is { } bound && NamesNode(bound, target)) { id = bound; }
             var prior = history.Query(request, id, sender);
             // A false fence forbids new admission while Offer verifies the existing body's HMAC.
             if (prior.State != DeliveryOfferState.Refused) { return Told(Offer(request, id, sender, laneBody, () => false)); }
@@ -246,9 +264,13 @@ public sealed class LiteDeliver(
         // (never busy, which would allow the one HA fallback and so bypass the cap).
         var store = busyQueue ? BusyStore : null;
         var peer = Principal(body.Principal);
+        // #6061 item 4: a throw after this send claims the slot and before any key goes frees it at once, not after the 150 s record window.
+        // Every other exit has already settled, held or released the record, so only one still in flight with no key is touched.
+        using var unclaim = new Unclaim(store, body.Request, peer);
         if (store is not null)
         {
             var begin = store.TryBegin(body.Request, peer, id);
+            unclaim.Claimed = begin == BusyQueueStore.Begin.Started;
             var process = source.ProcessOf(id)?.StartedAt;
             var transcript = source.Files(id)?.Transcript;
             // A held slot is freed when Claude restarted since (its queue is gone, D2b-2c) or took the prompt after the report (D2b-2b1, #3856).
@@ -258,6 +280,7 @@ public sealed class LiteDeliver(
                 case BusyQueueStore.Begin.Held: return Refused(LiteCodes.QueueHeld);
                 case BusyQueueStore.Begin.Full: return Refused(LiteCodes.StatusFull);
             }
+            unclaim.Claimed = true;
             // The store forgets a host restart; the transcript does not (D2b-2c): a relay prompt enqueued since this Claude process started and not
             // taken still holds the slot. With no known process start, rows count from the last hour.
             if (begin == BusyQueueStore.Begin.Started && transcript is not null && ClaudeQueue.Unconsumed(transcript, process ?? time.GetUtcNow() - TimeSpan.FromHours(1)))
@@ -562,6 +585,15 @@ public sealed class LiteDeliver(
     }
     static bool Ready(Session s, bool busyQueue) => s.Question is null && (s.Status == SessionStatus.Idle ||
         busyQueue && s.Status == SessionStatus.Working || SubmitGuard.BackgroundWaitCandidate(s));
+
+    sealed class Unclaim(BusyQueueStore? store, string request, string principal) : IDisposable
+    {
+        public bool Claimed;
+        public void Dispose()
+        {
+            if (Claimed) { store?.ReleaseIf(request, r => r.State == BusyQueueStore.InFlight && !r.Held, principal); }
+        }
+    }
 
     bool BusyQueueOn()
     {
