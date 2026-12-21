@@ -239,6 +239,21 @@ public sealed class FeedbackInboxProcessorTests
     }
 
     [Fact]
+    public async Task A_report_that_cannot_be_masked_is_kept_and_does_not_block_later_bundles()
+    {
+        var source = new FakeSource(("unmaskable", [1, 2, 3]), ("valid", [4, 5, 6]));
+        var decryptor = new FakeDecryptor(new DecryptedFeedback(Classified, PrivateMarker));
+        var privateStore = new FakePrivateStore { Unmaskable = "unmaskable" };
+        var publicStore = new FakePublicStore();
+
+        await Assert.ThrowsAsync<FeedbackRedactionException>(() => Processor(source, decryptor, privateStore, publicStore).ProcessAsync());
+
+        Assert.Equal("valid", Assert.Single(privateStore.Classified).BundleName);
+        Assert.Single(publicStore.Issues);
+        Assert.Equal("unmaskable", Assert.Single(source.Pending.Keys));
+    }
+
+    [Fact]
     public async Task Transient_storage_failure_is_retried_on_next_poll()
     {
         var source = new FakeSource(("bundle", [1, 2, 3])) { TransientSizeFailures = 1 };
@@ -571,8 +586,11 @@ public sealed class FeedbackInboxProcessorTests
             return Task.FromResult(result);
         }
 
+        public string? Unmaskable { get; init; }
+
         public Task UpsertClassifiedAsync(string fingerprint, FeedbackPrivateRecord record, CancellationToken cancellationToken)
         {
+            if (record.BundleName == Unmaskable) { return Task.FromException(new FeedbackRedactionException("test")); }
             if (seenBundles.Add(record.BundleName)) { Classified.Add(record); }
             return Task.CompletedTask;
         }

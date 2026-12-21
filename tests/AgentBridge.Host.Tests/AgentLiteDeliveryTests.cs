@@ -79,7 +79,8 @@ public sealed partial class AgentLiteDeliveryTests
         public SessionDrivers? Drivers;
         public bool Watch, KeepArm;
         public string? Transcript;
-        public SessionFiles? Files(string id) => Transcript is null ? null : new SessionFiles(Agent, Transcript, null);
+        public Exception? FilesThrows;
+        public SessionFiles? Files(string id) => FilesThrows is { } e ? throw e : Transcript is null ? null : new SessionFiles(Agent, Transcript, null);
         BusyQueueStore? busyStore;
         public BusyQueueStore Store => busyStore ??= new(Clock);
         public Fixture(string? folder = null, AgentBridge.Transport.P256KeyPair? key = null, bool processKnown = true)
@@ -1675,7 +1676,13 @@ public sealed partial class AgentLiteDeliveryTests
         });
         var channel = new LiteChannel(peer, "host", stat, target.Machine, f.Account, true); var receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
         Assert.Equal(refusal == "rate" ? "pending" : refusal == "queueHeld" ? "queued" : "delivered", (await receiver.ReceiveAsync(channel, Request(Req), default)).Status);
-        if (refusal == "rate") { Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target)); }
+        if (refusal == "rate")
+        {
+            Assert.Equal(LaneResult.HandedOff, await r.Lane.DeliverNextAsync(Target));
+            // Before the restart the lane took this body against its record (#7458), so the durable answer lends this text's digest.
+            var taken = await receiver.ReceiveAsync(channel, Request(Req, probe: true), default);
+            Assert.Equal(("receipt", "delivered", EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (taken.Status, taken.Code, taken.DataSha256));
+        }
         else if (refusal == "busy") { f.Status = SessionStatus.Working; }
         receiver = new LiteReceiver(new ReceiptMode(), deliver, f.Clock);
         if (refusal == "rate")
@@ -1683,7 +1690,9 @@ public sealed partial class AgentLiteDeliveryTests
         var refused = await receiver.ReceiveAsync(channel, Request(Req), default);
         Assert.Equal(("refused", refusal), (refused.Status, refused.Code));
         var receipt = await receiver.ReceiveAsync(channel, Request(Req, probe: true), default);
-        Assert.Equal(("receipt", "unconfirmed", EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (receipt.Status, receipt.Code, receipt.DataSha256));
+        // With a lane its durable record answers what the request became (delivered, Eng Dec 14), never refused; without one, the replay memory.
+        // The rate-refused re-offer never reached the lane, so the durable answer lends it no digest (P1, #7458): no sender can take it as proof.
+        Assert.Equal(("receipt", refusal == "rate" ? "delivered" : "unconfirmed", refusal == "rate" ? null : EnvelopeBody.HashOf(Encoding.UTF8.GetBytes("hi"))), (receipt.Status, receipt.Code, receipt.DataSha256));
         Assert.Single(f.Typed);
     }
 
