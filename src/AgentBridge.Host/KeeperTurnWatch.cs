@@ -127,6 +127,8 @@ public sealed class KeeperTurnWatch
     // Eng R5 (18:53): a recovery that could not end its turn (RetryPrefix: nothing was left suspended) is tried again for that same turn after
     // EndBackoff, the last wait repeated, and does not count against the cap; a recovery that ran resets it.
     public IReadOnlyList<TimeSpan> EndBackoff { get; init; } = Backoff;
+    // Why the host serves read-only now (ServeReadOnly), if it does.
+    public Func<string?>? ReadOnly { get; init; }
     readonly Dictionary<string, int> endFailures = new(StringComparer.Ordinal);
 
     async Task RecoverAsync(string session, (string Keeper, string Turn, DateTimeOffset Since) turn, DateTimeOffset at, CancellationToken ct)

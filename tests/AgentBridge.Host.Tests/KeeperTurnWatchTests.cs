@@ -143,6 +143,21 @@ public sealed class KeeperTurnWatchTests
         Assert.Equal([K, "keeper-2"], recovered);
     }
 
+    // #8458's threads: a host serving read-only (its own reason, or G5) recovers nothing; the turn is recovered once it serves again.
+    [Fact]
+    public async Task A_read_only_host_recovers_nothing_until_it_serves_again()
+    {
+        string? readOnly = "read-only";
+        var recovered = 0;
+        var watch = new KeeperTurnWatch(() => [Idle(T0)], (_, _) => (K, "acp-turn-1", B), (_, _, _) => { recovered++; return Task.FromResult<string?>(null); },
+            () => T0 + Ten) { ReadOnly = () => readOnly };
+        await watch.SweepAsync(CancellationToken.None);
+        Assert.Equal(0, recovered);
+        readOnly = null;
+        await watch.SweepAsync(CancellationToken.None);
+        Assert.Equal(1, recovered);
+    }
+
     [Fact]
     public async Task A_recovery_still_waiting_on_its_keeper_does_not_hold_up_another_sessions()
     {

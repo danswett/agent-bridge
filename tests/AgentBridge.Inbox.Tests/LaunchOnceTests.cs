@@ -99,6 +99,23 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.False(store.Resume(request, Guid.NewGuid()));
     }
 
+    // #8458's threads: a stuck turn's suspension is undone only while it is exactly as taken. A resume that took the row meanwhile keeps its
+    // nonce, and the old keeper is not registered again.
+    [Fact]
+    public async Task Undoing_a_suspension_never_takes_back_a_resume_started_meanwhile()
+    {
+        Restart();
+        await host.LaunchAsync(request);
+        var nonce = Assert.Single(spawner.Spawned).Nonce;
+        Assert.Null(await Keeper(nonce).RegisterAsync());
+        Assert.Null(store!.NameSession(request, "keeper-1", Guid.NewGuid().ToString("D")));
+        Assert.True(store.Suspend(request, "keeper-1"));
+        var resumed = Guid.NewGuid();
+        Assert.True(store.Resume(request, resumed));
+        Assert.False(store.Unsuspend(request, "keeper-1", nonce));
+        Assert.Equal((true, resumed), (store.Launch(request)!.Suspended, store.Launch(request)!.Nonce));
+    }
+
     // Quality on #7642: a resume failure is marked only from a nonce a resume gave out, so a launch never suspended keeps its keeper; the
     // keeper a resume registered can be failed from that nonce. A suspended launch answers registered, a failed one resume-failed.
     [Fact]

@@ -915,10 +915,12 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.False(suspending.IsCompleted);
         Assert.Empty(terminated);
         Assert.Equal(["its keeper has not exited after being asked to end it"], notices);
+        Assert.Empty(headless.Suspended()); // #8458's threads: no other resume (after an update, a lost link) loads it beside the live keeper
 
         Volatile.Write(ref running, false);
         Assert.NotNull(await suspending.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Empty(terminated);
+        Assert.Equal(key, Assert.Single(headless.Suspended()).Key);
     }
 
     // Eng R5 and Fable (18:15, 18:29): a stuck turn the host ended marks what its runtime ingested closed by the host (outcome unknown, not
