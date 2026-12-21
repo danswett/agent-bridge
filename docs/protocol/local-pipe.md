@@ -833,6 +833,30 @@ fixed words only: never a body, a sender or host error text. Exit codes:
 | 30 | printed, but not confirmed: the commit was refused or its reply was lost, or the ingest log could not record the print so nothing was committed; a later read serves the page again if it is still unread |
 | 31 | the page could not be printed (including to a pipe whose reader has closed, or to a redirected stdout with no usable handle) and was not committed |
 
+### `inbox.unread` and the `inbox wait` command (#9085)
+
+No doorbell is typed into an elevated session: the host refuses to type into it. Such a session waits on its own mailbox
+instead. `inbox.unread` takes only `session` and binds it to the caller's ancestry as `inbox.read` does:
+
+```json
+{ "id": 7, "op": "inbox.unread", "data": { "session": "<id>" } }
+```
+
+It replies `{ text }`: the exact line a doorbell would type for the session's unread messages, with `r=0` because no ring is
+recorded (`[ab:inbox r=0 n=<n> seq=m<first>-m<last> run: agent-bridge-host inbox read --session-id <short id> --through m<last>]`),
+or `""` when nothing is unread. It counts every unread message, including held ones the next read only tallies. It reads,
+expires, commits and proves nothing, so it is not reader proof. Refusals are those of `inbox.read`; `page` or `through` is
+refused `request`.
+
+`agent-bridge-host inbox wait --session-id <id> [--timeout <seconds>] [--profile <name>]` sends `hello`, then asks
+`inbox.unread` every 2 seconds. Once mail is unread it prints that line to stdout and exits 0; the agent then runs the
+`inbox read` the line names. The timeout defaults to 600 seconds (1 to 86400). Exit codes are those of `inbox read`
+(2 usage, 20–29 refusals, 31 print failed), plus:
+
+| Code | Meaning |
+|---|---|
+| 32 | no unread messages before the timeout; nothing printed |
+
 ### `keeper.register` (headless launch, L1a-2b)
 
 How a headless keeper ([inbox-contract.md](inbox-contract.md) §6 and §7.6, launch once) registers for the launch the host spawned it for:

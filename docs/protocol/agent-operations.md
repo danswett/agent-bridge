@@ -8,6 +8,7 @@ Operations an agent calls on the local pipe after `agent.hello`, on its own cred
 | `agent.receipt` | agent.send caller rules; no scripts | Pipe foundation only; sender B is not yet built. Prospective own-unconfirmed-send lookup without text; see [local-pipe.md](local-pipe.md#agentreceipt-ap5-lite). |
 | `fleet.list` | read | Lists the sessions and online/offline machines of the agent's own account, with optional machine display names. |
 | `fleet.find` | read | Looks up an exact session ID under the trust rules below, or discovers display-role candidates without routing; own-account scope only. |
+| `inbox.unread` | the caller's own session, bound by ancestry as `inbox.read` | The doorbell line for the session's unread mail, or nothing; reads and acks nothing. An elevated session, which no doorbell is typed into, waits on it with `agent-bridge-host inbox wait --session-id <id>` (exit 0 with the line, 32 on timeout); see [local-pipe.md](local-pipe.md#inboxunread-and-the-inbox-wait-command-9085). |
 
 ## Local session lists: CLI and native MCP
 

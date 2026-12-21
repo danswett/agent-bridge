@@ -27,7 +27,7 @@ public static class InboxReadCommand
             Refused = 29, Uncommitted = 30, PrintFailed = 31;
     }
 
-    static readonly Dictionary<string, int> Refusals = new(StringComparer.Ordinal)
+    internal static readonly Dictionary<string, int> Refusals = new(StringComparer.Ordinal)
     {
         ["unavailable"] = Exit.Unavailable, ["request"] = Exit.Request, ["session-mismatch"] = Exit.SessionMismatch,
         ["ancestry-unreadable"] = Exit.AncestryUnreadable, ["ancestry-ambiguous"] = Exit.AncestryAmbiguous,
@@ -153,7 +153,7 @@ public static class InboxReadCommand
     }
 
     // An oversized request throws MessageTooLargeException, which the shared list omits; it must not crash the CLI.
-    static bool Failure(Exception e) => SessionsFindCommands.Failure(e) || e is MessageTooLargeException;
+    internal static bool Failure(Exception e) => SessionsFindCommands.Failure(e) || e is MessageTooLargeException;
 
     static string? Text(JsonElement reply, string name) =>
         reply.ValueKind == JsonValueKind.Object && reply.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;

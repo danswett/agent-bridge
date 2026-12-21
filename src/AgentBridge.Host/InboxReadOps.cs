@@ -10,7 +10,7 @@ namespace AgentBridge.Host;
 // MailboxReader is the only read path and binds the named session to the caller's ancestry; only inbox.commit acks.
 public sealed class InboxReadOps
 {
-    public const string Read = "inbox.read", Commit = "inbox.commit", Register = "inbox.register";
+    public const string Read = "inbox.read", Commit = "inbox.commit", Register = "inbox.register", Unread = "inbox.unread";
     readonly Func<MailboxReader?> reader;
 
     internal InboxReadOps(MailboxReader reader) : this(() => reader) { }
@@ -77,6 +77,7 @@ public sealed class InboxReadOps
         catch (InvalidOperationException) { return Refuse("request", op, log); }
         var caller = local.Peer?.Ancestry ?? ProcessAncestry.Unknown;
         if (op == Commit) { return through is null && page is not null ? reader.Commit(session, caller, page) : Refuse("request", op, log); }
+        if (op == Unread) { return through is null && page is null ? reader.Unread(session, caller) : Refuse("request", op, log); }
         if (page is not null) { return through is null ? reader.Replay(session, caller, page) : Refuse("request", op, log); }
         // Capture provenance before serving: the registered pipe may close and lose its entry during the read.
         var cliRead = !ops.Readers.IsMcp(local) && local.IsOpen;

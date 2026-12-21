@@ -70,6 +70,17 @@ internal sealed class MailboxReader
         var reply = Serve(bound, limit); if (reply.Refused is null) { served?.Invoke(bound); } return reply; // #6191: under the read's locks
     });
 
+    // #9085 S3: the line a doorbell would type for this binding's unread mail (r=0: no ring is recorded), or "" when there is none.
+    // Nothing is read, expired, acked or proven, so an elevated session can wait on its mailbox with no key typed into it.
+    internal InboxReply Unread(string? session, ProcessAncestry caller) => Locked(session, caller, (bound, _) =>
+    {
+        if (journal.Uncertain) { return Refuse("uncertain", $"session={bound.Id}"); }
+        var unread = journal.Mailbox(bound.Id).Where(e => e.State == "mailboxed").ToArray();
+        if (unread.Length == 0) { return new(Text: ""); }
+        var line = Doorbell.Format(new(0, Math.Min(unread.Length, 999), unread.Min(e => e.M), unread.Max(e => e.M), bound.Id));
+        return line is null ? Refuse("request", $"session={bound.Id}") : new(Text: line);
+    });
+
     // Lock order: the store's session lock, then this gate. Under both the caller binds again on a fresh roster, so a
     // session that ended or changed account or incarnation while this waited is never served nor acknowledged.
     // A refused bind still ages the grace (gate only, as InFlight takes it), so an omitted session's own calls prune its pages.
