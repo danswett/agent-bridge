@@ -376,6 +376,18 @@ public sealed class AgentLaunchGateTests : IDisposable
         Assert.False(HostSettings.LaunchRestrictionsOff(folder));
     }
 
+    // #9075 review: a workspace entry left out of launch.workspaces could not be matched to an exclusion, so while one is set it blocks.
+    [Theory]
+    [InlineData("""["Secret"]""", true)]
+    [InlineData("[]", false)]
+    public void A_left_out_workspace_entry_blocks_launch_while_an_exclusion_is_set(string excluded, bool blocks)
+    {
+        Write("""{"launch":{"workspaces":[{"path":"C:\\secret","label":"Secret","isolate":"true"}]},"agents":{"restrictions":"off","enabled":true,"launch":{"enabled":true},"inbound":{"exclude":{"workspaces":""" + excluded + "}}}}");
+        var (settings, problem) = HostSettings.Load(folder);
+        Assert.Null(problem);
+        Assert.Equal(blocks, settings.LaunchProblemsBlocking.Any(p => p.StartsWith("launch.workspaces[0]", StringComparison.Ordinal)));
+    }
+
     // #9075 P2c: a malformed agents switch is a settings problem that refuses launch, not a silent kill switch; explicit false stays one.
     [Theory]
     [InlineData("\"yes\"", "true", "agents.enabled", true)]

@@ -160,9 +160,11 @@ public sealed record HostSettings(bool RemoteApproval)
         Load(folder) is var (s, problem) && problem is null && !s.Agents.Restrictions && Blocking(s).Count == 0;
 
     // The problems that refuse an agent launch (#9067, owner u74): with restrictions on, every section's; with them off, only one that turns
-    // agents, agent launch or the launch section off. The refusal's code is "settings", never "policy".
+    // agents, agent launch or the launch section off, or (#9075 review) drops a workspace entry while an exclusion is set, since a path left
+    // out of launch.workspaces can't be matched to the excluded label. The refusal's code is "settings", never "policy".
     public IEnumerable<string> LaunchProblemsBlocking => Agents.Restrictions ? SectionProblems
-        : Blocking(this).Concat(LaunchProblems.Where(p => p.EndsWith(LaunchConfig.SectionOff, StringComparison.Ordinal)));
+        : Blocking(this).Concat(LaunchProblems.Where(p => p.EndsWith(LaunchConfig.SectionOff, StringComparison.Ordinal)
+            || Agents.ExcludedWorkspaces.Count > 0 && p.StartsWith("launch.workspaces", StringComparison.Ordinal)));
 
     // A fatal problem carries every other agents problem with it, so the refusal still names the key that turned the policy off.
     static IReadOnlyList<string> Blocking(HostSettings s) =>
