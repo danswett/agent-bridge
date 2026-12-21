@@ -22,7 +22,7 @@ public sealed class InboxReadOpsTests : IDisposable
         started = time.GetUtcNow().AddHours(-1);
         journal = new(new byte[32], lines.Add, _ => { }, null, time: time);
         store = new(folder, journal, i => blobs.TryAdd(i.Request, i), blobs.ContainsKey, id => blobs.Remove(id), () => 2L << 30, _ => { }, time);
-        InboxSession[] live = [new("s1", new(42, started), "account"), new("s2", new(43, started), "account")];
+        InboxSession[] live = [new("s1", new(42, started), "account"), new("s2", new(43, started), "account"), new(Canon, new(44, started), "account")];
         reader = new(store, journal, id => blobs.GetValueOrDefault(id), _ => true, () => live, logs.Add);
         handler = LocalApi.Handler(null!, null!, null!, logs.Add, mailbox: new InboxReadOps(reader));
     }
@@ -39,9 +39,11 @@ public sealed class InboxReadOpsTests : IDisposable
         return local;
     }
 
-    void Offer(string cls, string body, string sender = "peer sender")
+    const string Canon = "0f8e2c1a-3b4d-4e5f-8a9b-1c2d3e4f5a6b";
+
+    void Offer(string cls, string body, string sender = "peer sender", string session = "s1", int pid = 42)
     {
-        var item = new DeliveryQueueItem(Guid.NewGuid(), "s1", "s1", new(sender, Owner: cls == "owner"), body, "account", new(42, started), time.GetUtcNow());
+        var item = new DeliveryQueueItem(Guid.NewGuid(), session, session, new(sender, Owner: cls == "owner"), body, "account", new(pid, started), time.GetUtcNow());
         Assert.Equal(MailboxAdmission.Queued, store.Accept(item, cls, "normal"));
     }
 
@@ -140,6 +142,25 @@ public sealed class InboxReadOpsTests : IDisposable
         var moving = new MailboxReader(store, journal, id => blobs.GetValueOrDefault(id), _ => (now = first with { Process = new(42, started.AddMilliseconds(500)) }) is not null, () => [now], logs.Add);
         Assert.Null((await Call("inbox.read", new { session = "s1" }, with: LocalApi.Handler(null!, null!, null!, logs.Add, mailbox: new InboxReadOps(moving) { ReadBy = by.Add }))).Refused);
         Assert.Equal([new DoorbellTarget("s1", 42, started.UtcTicks)], by);
+    }
+
+    // #9085 S3: no doorbell is typed into an elevated session, so it asks for its unread range itself; asking reads, acks and proves nothing.
+    [Fact]
+    public async Task Unread_names_the_unread_range_as_the_doorbell_line_and_reads_acks_or_proves_nothing()
+    {
+        List<string> by = [];
+        var ops = LocalApi.Handler(null!, null!, null!, logs.Add, mailbox: new InboxReadOps(reader) { ReadBy = t => by.Add(t.Session) });
+        var inCanon = new ProcessAncestry([new(900, started, "pwsh.exe"), new PeerProcess(44, started, "node.exe")], true);
+        Assert.Equal(new InboxReply(Text: ""), await Call("inbox.unread", new { session = Canon }, inCanon, ops));
+        Offer("agent", "one", session: Canon, pid: 44); Offer("owner", "two", session: Canon, pid: 44);
+        var count = lines.Count;
+        Assert.Equal(new InboxReply(Text: "[ab:inbox r=0 n=2 seq=m1-m2 run: agent-bridge-host inbox read --session-id 0f8e2c1a3b4d4e5f --through m2]"),
+            await Call("inbox.unread", new { session = Canon }, inCanon, ops));
+        Assert.Equal(count, lines.Count);
+        Assert.Equal(["mailboxed", "mailboxed"], journal.Mailbox(Canon).Select(e => e.State));
+        Assert.Empty(by);
+        Assert.Equal(new InboxReply(Refused: "session-mismatch"), await Call("inbox.unread", new { session = Canon }, with: ops));
+        Assert.Equal(new InboxReply(Refused: "request"), await Call("inbox.unread", new { session = Canon, page = "last" }, inCanon, ops));
     }
 
     [Fact]
