@@ -373,7 +373,9 @@ Two doors, one host operation:
 - MCP: tool `read_inbox` `{ "through": "m122", "page": "<token>", "session": "<id>" }`, listed
   only for an attributed agent principal with the host capability `inbox.read` (same rule as
   `reply_to_agent_session`). The server's attributed session is the named id; `session` is
-  optional and, if given, must equal it.
+  optional and, if given, must equal it. The result carries the page text in both `content` and
+  `structuredContent` (with `page`, `through`, `more`), so a client that shows only one of them
+  never sees a cursor without the messages it is about to commit.
 
 **Who may read (Q2).** Two independent bindings must agree. The named session id (from the
 doorbell or the MCP attribution) says which mailbox. The host then classifies the caller by

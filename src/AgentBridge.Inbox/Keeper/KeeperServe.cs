@@ -27,7 +27,7 @@ public static class KeeperServe
     // failed: a drain pass that threw (a wake's, the timer's or the start's, the start's being fatal); the keeper keeps serving otherwise.
     public static async Task<int> RunAsync(Func<CancellationToken, Task> negotiate, Func<string?> sessionId, Task<int> exited,
         Func<string, CancellationToken, Task<string?>> nameSession, Func<string, KeeperDrainHandle?> openDrain, ChannelReader<string> hostEvents,
-        Func<Task> endRuntime, CancellationToken ct = default, Action<Exception>? failed = null)
+        Func<Task> endRuntime, CancellationToken ct = default, Action<Exception>? failed = null, Func<int, int>? runtimeExited = null)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         // The host's end is heard from the first moment, including while negotiation or a pass waits on the runtime. Wakes before the drain
@@ -44,7 +44,8 @@ public static class KeeperServe
         // The runtime's exit code; the host's end ends the runtime first, and cancellation throws (the catch ends the runtime).
         async Task<int> Halt()
         {
-            if (exited.IsCompleted) { return await exited; }
+            // The runtime ended by itself (not by the host's end): the caller may tell what that exit means (a resume that never loaded).
+            if (exited.IsCompleted) { var code = await exited; return runtimeExited?.Invoke(code) ?? code; }
             if (ended.IsCompletedSuccessfully && ended.Result) { await EndRuntime(); return await exited.WaitAsync(stop.Token); }
             throw new OperationCanceledException(stop.Token);
         }
@@ -145,6 +146,22 @@ public static class KeeperServe
                     _ => null,
                 };
                 if (code is not null) { log($"keeper: {code} ({e.TurnId ?? "-"})"); }
+            }
+        }
+        catch (Exception) when (!ct.IsCancellationRequested) { }
+        catch (OperationCanceledException) { }
+    }
+
+    // keeper.attention (#7646 PR 2): the adapter's fault raised to the host as the session's Error attention (acp-prompt-failed or
+    // acp-prompt-stalled), and cleared (null) once it recovers.
+    public static async Task RaiseFaultsAsync(IAsyncEnumerable<AgentBridge.Inbox.Contract.RuntimeEvent> events, Func<string?, CancellationToken, Task> raise, CancellationToken ct)
+    {
+        try
+        {
+            await foreach (var e in events.WithCancellation(ct))
+            {
+                if (e.Kind is "fault:prompt-failed" or "fault:prompt-stalled") { await raise("acp-" + e.Kind["fault:".Length..], ct); }
+                else if (e.Kind == "recovered") { await raise(null, ct); }
             }
         }
         catch (Exception) when (!ct.IsCancellationRequested) { }
