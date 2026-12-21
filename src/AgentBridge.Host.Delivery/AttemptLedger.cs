@@ -330,7 +330,8 @@ public sealed class AttemptLedger
             _ => null,
         };
         if (agent is null) { return false; }
-        var id = session.Agent == AgentKind.Codex ? CodexApprovalId.Parse(question.Id)?.DecisionId : question.Id;
+        // A Codex question is claimed by its call id; only an approval's id carries a generation (CodexAsync).
+        var id = session.Agent == AgentKind.Codex && question.Kind != QuestionKind.Form ? CodexApprovalId.Parse(question.Id)?.DecisionId : question.Id;
         if (id is null) { return false; }
         lock (gate) { return Load() is not null || Floored(question.AskedAt) || attempts!.ContainsKey(Key(agent, session.Id, id)); }
     }

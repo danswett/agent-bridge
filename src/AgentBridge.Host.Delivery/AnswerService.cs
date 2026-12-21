@@ -493,7 +493,7 @@ public sealed class AnswerService : ISessionAnswerer
     {
         if (source.GetForDelivery(by.Session) is not { } session) { return removed.ContainsKey(by.Session); }
         if (session.Question?.Id is { } asked && (asked == at.Call || asked == by.Question)) { return false; }
-        AgentKind? agent = at.Agent switch { "copilot" => AgentKind.Copilot, "claude" => AgentKind.Claude, _ => null };
+        AgentKind? agent = at.Agent switch { "copilot" => AgentKind.Copilot, "claude" => AgentKind.Claude, "codex" => AgentKind.Codex, _ => null };
         return agent is { } kind && source.Held?.Agents.Contains(kind) != true;
     }
 
@@ -2015,6 +2015,17 @@ public sealed class AnswerService : ISessionAnswerer
             if (!call.Readable) { return Refused("the session's transcript could not be read, so nothing is typed; answer at the machine"); }
             if (call.Arguments is not { } arguments) { return Stale("the session's transcript no longer shows that question"); }
             if (call.Answers is not null || call.Ended) { return Stale("the question has already been answered"); }
+            from = call.ScannedTo;
+            // The call still open, read again from the rollout after the screen and as each key goes: a call answered at the
+            // machine and asked again under another id draws the same screen, which cannot tell them apart.
+            string? StillAsked()
+            {
+                if (probe.Active() is { } busy) { return busy; }
+                if (source.Get(session.Id)?.Question?.Id != question.Id) { return "the session is no longer asking that question"; }
+                var now = CodexQuestionRollout.Since(rollout, question.Id, from);
+                if (!now.Readable) { return "the session's transcript could not be read"; }
+                return now.Answers is not null || now.Ended ? "the question has already been answered" : null;
+            }
             var (ask, unreadable) = CodexQuestionForm.Read(arguments);
             if (ask is null) { return Refused(unreadable!); }
             if (question.Fields is not [{ Type: FieldType.Choice, Options: { } listed } field] || field.Name != ask.Id || !listed.Select(o => o.Value).SequenceEqual(ask.Options, StringComparer.Ordinal))
@@ -2026,7 +2037,8 @@ public sealed class AnswerService : ISessionAnswerer
             if (screen is null) { return Refused(unseen!); }
             var (planned, problem) = CodexQuestionPlanner.Option(ask, screen, chosen.GetString()!);
             if (planned is null) { return Refused(problem!); }
-            (plan, from) = (planned, call.ScannedTo);
+            if (StillAsked() is { } gone) { return Stale(gone); }
+            plan = planned with { Keys = planned.Keys with { Proceed = StillAsked, Final = StillAsked } };
 
             if (Claim(attempt, request, by, new("codex", rollout, question.Id, from), question.AskedAt, timeline) is { } claimed) { return Refused(claimed); }
             typed = await TypeAsync(pid, plan.Keys, timeline);
