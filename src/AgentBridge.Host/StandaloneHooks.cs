@@ -511,6 +511,16 @@ public sealed partial class StandaloneHooks(
         {
             var config = agent == "copilot" ? Path.Combine(homes.Copilot, "mcp-config.json") : UsageOptions.ClaudeAccountFor(homes.Claude, homes.ClaudeConfigDirExplicit);
             string? line = null;
+            // A Claude config with no entry at all is said, never filled in (#8542): an owned entry that is gone may have
+            // been taken out by hand (CopilotMcpRegistration.OwnedEntryRemoved), and registering is setup's, with consent.
+            // Only while messaging is on: off, no agent has a mailbox to miss.
+            if (agent == "claude" && AgentBridge.Host.Lite.LiteKill.IsOn(profile) && CopilotMcpRegistration.LacksEntry(config))
+            {
+                line = $"[{ReconcileMcpCode}] claude: {config} has no slipgates entry, so Claude sessions have no {Product.Name}"
+                    + " mailbox until setup registers it";
+                if (mcpSaid.Add(line)) { lines.Add(line); }
+                continue;
+            }
             for (var attempt = 1; ; attempt++)
             {
                 try
