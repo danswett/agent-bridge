@@ -57,13 +57,17 @@ public sealed class HostLauncherProcessTests : IDisposable
             using var host = job.Start(System32(@"WindowsPowerShell\v1.0\powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command",
                 $"Set-Content -Path \"{told}\" -Value $env:{HostLauncherContract.Variable}; " +
                 $"$a = Start-Process -FilePath '{System32("PING.EXE")}' -ArgumentList '-n','300','127.0.0.1' -WindowStyle Hidden -PassThru; " +
-                $"Set-Content -Path '{agentPid}.part' -Value $a.Id; Move-Item -LiteralPath '{agentPid}.part' -Destination '{agentPid}'; Start-Sleep -Seconds 300"],
+                $"Set-Content -Path '{agentPid}.part' -Value $a.Id; " +
+                // Until it lands: a scanner holding the .part file once failed the move, and the host then slept with no pid written (#8026,
+                // https://github.com/danswett/agent-bridge/issues/8026).
+                $"while (-not (Test-Path -LiteralPath '{agentPid}')) {{ try {{ Move-Item -LiteralPath '{agentPid}.part' -Destination '{agentPid}' -ErrorAction Stop }} catch {{ Start-Sleep -Milliseconds 100 }} }}; Start-Sleep -Seconds 300"],
                 new Dictionary<string, string> { [HostLauncherContract.Variable] = "1" }, folder);
             // Written aside and moved into place, so it is never read half written; and read again
             // until it can be, as something else (a scanner) may still have it open just after the
             // move: once, in a run with the whole class, the first read failed.
             var agentId = 0;
-            await Wait.UntilAsync(() => TryReadPid(agentPid, out agentId), "the host to start its agent", TimeSpan.FromSeconds(60));
+            await Wait.UntilAsync(() => TryReadPid(agentPid, out agentId), "the host to start its agent", TimeSpan.FromSeconds(60),
+                () => $"files {string.Join(", ", Directory.GetFiles(folder).Select(Path.GetFileName))}");
             // Held by its handle from now, before the job is closed: if the agent ends with the
             // host (what this catches), its pid can be given to another process, which a look-up
             // by pid would then judge alive, or kill (#478 review, Copilot 4486726235).

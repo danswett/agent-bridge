@@ -17,6 +17,10 @@ public interface IHeadlessLauncher
     // proves it, as for a console launch). False when it cannot be told.
     bool Owns(Guid key, SessionProcess process) => false;
 
+    // Why a new headless launch could not begin now (the switch, the account, the inbox side, the launch store's room), read without starting
+    // or persisting anything; null when it could. A defaulted launch goes typed instead (#7634).
+    string? Admits() => null;
+
     // Whether the keeper this launch's row registered still runs (after a host restart, one not yet named may still name its session).
     bool KeeperAlive(Guid key) => false;
 
@@ -35,8 +39,9 @@ public interface IHeadlessLauncher
     string? Adopt(HeadlessSuspended s) => "unsupported";
 }
 
-// A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session.
-public sealed record HeadlessSuspended(Guid Key, string Session, string Directory, string? Model, bool AllowAll, int Depth);
+// A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session. Account: the
+// launch's own account choice (`login` or a token's name, never a value), so a resume runs as the launch did; null, copilot's configured source.
+public sealed record HeadlessSuspended(Guid Key, string Session, string Directory, string? Model, bool AllowAll, int Depth, string? Account = null);
 
 // What a keeper is started with: the settled launch. Environment is the session's (the account's token included, never logged); Copilot is
 // the CLI the keeper runs over ACP.

@@ -136,7 +136,7 @@ public sealed class SlotPointer(string root)
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
         }
-        if (SlotPreparation.Prepare(root, slot.Version, package, slot.Digest, UpdateVersions.Identity) != slot)
+        if (SlotPreparation.Prepare(root, slot.Version, package, slot.Digest, UpdateVersions.Identity, reserve: false) != slot)
         { throw new InvalidDataException("Slot receipt differs from the verified package."); }
     }
 
@@ -167,6 +167,16 @@ public sealed class SlotPointer(string root)
         using var held = LoadState();
         return held?.State.Generation;
     }
+
+    // The slot folders the pointer names (current and previous), from its strict metadata only; null without a pointer.
+    internal HashSet<string>? Kept()
+    {
+        using var held = LoadState();
+        return held is null ? null
+            : new(new[] { held.State.Current, held.State.Previous }.OfType<Target>().Select(Folder), StringComparer.OrdinalIgnoreCase);
+    }
+
+    internal static string Folder(Target target) => target.Slot.RelativePath.Replace('\\', '/').Split('/')[1];
 
     // The generation high-water mark a legacy restoration left; null when none. Damaged is refused, never read as none.
     public long? HighWater()
@@ -295,6 +305,11 @@ public sealed class SlotPointer(string root)
             var held = DownloadMark.Hold(package, slot.Digest)
                 ?? throw new PackageMismatchException("Slot package no longer matches its release digest.");
             snapshot.Held.Add(held);
+            // Preparation would create a missing canonical slot, so any other receipt is refused first: pinning only reads.
+            var sha256 = slot.Digest.Algorithm == PackageDigest.Sha256 ? slot.Digest.Hex : Convert.ToHexString(SHA256.HashData(held));
+            held.Position = 0;
+            if (slot.RelativePath != Path.Combine("slots", $"{slot.Version.ToLowerInvariant()}-{sha256.ToLowerInvariant()}"))
+            { throw new InvalidDataException("Slot receipt differs from the verified package."); }
             SlotPreparation.BoundArchive(held);
             using var zip = new ZipArchive(held, ZipArchiveMode.Read, leaveOpen: true);
             var (files, identity, _, _, required) = SlotPreparation.Payload(zip, slot.Version, UpdateVersions.Identity);
