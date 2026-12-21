@@ -4266,7 +4266,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             : Task.FromResult<IClientChannel>(channel = new() { Finishing = boundary < 2 })), InlineDispatcher.Instance)
         { Subscribes = false, RetryDelay = TimeSpan.FromMilliseconds(100) };
         connection.Start();
-        await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+        await Reached(connection.WhenConnectedAsync(), "the fake trusted link connected");
         connection.Sessions.BeginSnapshot();
         connection.Sessions.Upsert(Make.Session("s1", SessionStatus.Working));
         connection.Sessions.EndSnapshot();
@@ -4275,8 +4275,15 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var status = new TaskCompletionSource<object>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
+        // Event-driven: held until the finally releases it. Its deadlock guard is Wait's own watchdog (6 x Patience, 60 s of wall
+        // time), so a stall that the test's pause-counted waits ride out does not trip it, and a real hang fails clearly.
         auto = new AutoUpdater(updater, connection, manager, () => prefs, p => prefs = p, log.Add, _ => null, time,
-            preflight: _ => { entered.TrySetResult(); Assert.True(release.Wait(FakeHost.Patience)); return null; });
+            preflight: _ =>
+            {
+                entered.TrySetResult();
+                Assert.True(release.Wait(FakeHost.Patience * Wait.Watchdog), $"the preflight hold was never released: {string.Join(" | ", log)}");
+                return null;
+            });
         if (boundary == 1) { channel.ReadStatus = () => { entered.TrySetResult(); return status.Task; }; }
         var press = boundary >= 2 ? NowAsync(life: TimeSpan.FromMinutes(1)) : PressAsync();
         try
@@ -4303,7 +4310,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
             await Wait.UntilAsync(() => connection.StateDetail == refusal, "permanent denial before another tick");
             blocked = ct => { entered.TrySetResult(); return new TaskCompletionSource<IClientChannel>().Task.WaitAsync(ct); };
             connection.Reconnect();
-            await entered.Task.WaitAsync(FakeHost.Patience);
+            await Reached(entered.Task, "the blocked reconnect began");
             connection.Reconnect();
             await Wait.UntilAsync(() => connection.State == LinkState.Connecting, "the denial is masked by reconnect");
             await auto.TickAsync();
@@ -4315,7 +4322,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         {
             refusal = null;
             connection.Reconnect();
-            await connection.WhenConnectedAsync().WaitAsync(FakeHost.Patience);
+            await Reached(connection.WhenConnectedAsync(), "the fake trusted link connected");
             if (boundary < 2) { await auto.TickAsync(); }
             refusal = "the host refused this account";
             connection.Reconnect();
@@ -4324,6 +4331,14 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         }
         Assert.Null(prefs.UpdateInstallAsked);
         Assert.Equal((UpdateOutcome.Refused, Press), (auto.State.Last!.Outcome, auto.State.Last.Request));
+
+        // Awaits the handoff itself (contributor-workflow.md, Test waits); its deadlock guard is Wait's 60 s watchdog, which
+        // rides out a stalled runner (#8317 saw 11 s) where the old 10 s Patience did not.
+        static async Task Reached(Task task, string what)
+        {
+            try { await task.WaitAsync(FakeHost.Patience * Wait.Watchdog); }
+            catch (TimeoutException) { Assert.Fail($"{what}: not reached within the {(FakeHost.Patience * Wait.Watchdog).TotalSeconds:F0} s watchdog"); }
+        }
     }
 
     Func<string?, Task> RefusableLink()
