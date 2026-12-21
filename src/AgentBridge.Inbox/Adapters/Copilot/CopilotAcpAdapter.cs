@@ -795,7 +795,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 if (runtime != r) { responding.Release(); return; }
                 if (r.Cancelled || !Stuck(r)) { responding.Release(); continue; }
                 // holdPrompts keeps any next prompt back until the cancel is written, even if the turn's own idle ends it first.
-                (r.Cancelled, r.Seen, session, holdPrompts) = (true, Clock(), sessionId!, holdPrompts + 1);
+                // cancelling too, so urgent mail is not steered into the turn being aborted (#8353 HIAhr).
+                (r.Cancelled, r.Seen, session, holdPrompts, cancelling) = (true, Clock(), sessionId!, holdPrompts + 1, r.Id);
             }
             _ = CancelRuntimeAsync(session); // not awaited: a stalled write must not hold off the second bound
         }

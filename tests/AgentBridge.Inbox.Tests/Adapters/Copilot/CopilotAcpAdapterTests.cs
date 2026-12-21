@@ -1454,10 +1454,10 @@ public sealed class CopilotAcpAdapterTests
     readonly DateTimeOffset start = DateTimeOffset.UtcNow;
     long minutes; // read from the adapter's threads, so whole-word
     void Advance(long by) => Interlocked.Add(ref minutes, by);
-    async Task<Task<AdapterResult>> StuckRuntimeTurn()
+    async Task<Task<AdapterResult>> StuckRuntimeTurn(string meta = "{}")
     {
         adapter = new(new AcpClient(agent), @"C:\work") { Clock = () => start.AddMinutes(Interlocked.Read(ref minutes)), StuckRuntimeTurn = TimeSpan.FromMinutes(30), StuckCheckEvery = TimeSpan.FromMilliseconds(5) };
-        await Ready();
+        await Ready(meta: meta);
         Runtime("assistant.turn_start", """{"turnId":"0"}""");
         await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start").AsTask().WaitAsync(HangGuard);
         var held = adapter.SendAsync(Env("after"), default);
@@ -1482,6 +1482,23 @@ public sealed class CopilotAcpAdapterTests
         await Prompted("after");
         Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
         Assert.Equal<string>(["negotiated", "turn-start", "turn-end:aborted", "turn-start"], await Events(4));
+    }
+
+    // P1 on #8353 (HIAhr): urgent mail arriving after the stuck cancel is never steered into the turn being aborted, where its idle would
+    // settle it unseen: it is held for the next prompt.
+    [Fact]
+    public async Task Urgent_mail_after_a_stuck_runtime_turn_is_cancelled_waits_for_the_next_prompt()
+    {
+        var held = await StuckRuntimeTurn(Steering);
+        Advance(31);
+        await Cancelled();
+        var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
+        Assert.True(await agent.Silent() && !urgent.IsCompleted);
+        Runtime("assistant.idle");
+        agent.Reply(await Prompted("now"), """{"stopReason":"end_turn"}""");
+        await Prompted("after");
+        Assert.Equal(Outcome.Admitted, (await urgent.WaitAsync(HangGuard)).Outcome);
+        Assert.Equal(Outcome.Admitted, (await held.WaitAsync(HangGuard)).Outcome);
     }
 
     [Fact]
