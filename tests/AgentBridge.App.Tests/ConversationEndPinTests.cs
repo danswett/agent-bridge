@@ -1444,11 +1444,14 @@ public sealed class ConversationEndPinTests
     // and it stayed there. The list remeasures the grown reply and its own anchoring lands the view short of the new end
     // before our correction runs; that move came with no input, and as it wasn't a whole viewport short it was taken for a
     // screen reader's and let go of the end, so the correction then queued was dropped.
+    // A landing split over view changes (review on #8511: 47950 then 47930) is the same landing, bounded by the remeasure.
     [Theory]
-    [InlineData(48300.0, 47950.0)]
-    [InlineData(48400.0, 47700.0)]
-    [InlineData(49500.0, 47900.0)]
-    public void A_pinned_reader_is_kept_at_the_end_when_the_list_lands_a_growing_reply_short_of_it(double extent, double landed)
+    [InlineData(48300.0, 47950.0, 47950.0)]
+    [InlineData(48400.0, 47700.0, 47700.0)]
+    [InlineData(49500.0, 47900.0, 47900.0)]
+    [InlineData(48300.0, 47950.0, 47930.0)]
+    [InlineData(48400.0, 47900.0, 47700.0)]
+    public void A_pinned_reader_is_kept_at_the_end_when_the_list_lands_a_growing_reply_short_of_it(double extent, double first, double landed)
     {
         var view = new SessionView { MeasuredExtent = 48000 };
         (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
@@ -1456,7 +1459,7 @@ public sealed class ConversationEndPinTests
 
         view.MeasuredExtent = view.Scroller.ScrollableHeight = extent;
         view.ReplyForProbe();
-        view.Moved(landed, final: false); view.Moved(landed);
+        view.Moved(first, final: false); view.Moved(landed);
         view.DrainForProbe();
 
         Assert.True(view.Pinned, view.PinState());
@@ -1483,7 +1486,117 @@ public sealed class ConversationEndPinTests
         Assert.False(view.Pinned, view.PinState());
         Assert.Empty(view.Scroller.Targets);
     }
+    // A correction that ran without moving the view (review on #8511: ChangeView rejected) closes its window: the next
+    // reply's correction does not inherit its landing allowance, so an unremeasured move back is the reader's.
+    [Fact]
+    public void A_split_landing_allowance_ends_with_its_correction_even_when_the_view_did_not_move()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
 
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300;
+        view.ReplyForProbe();
+        view.Moved(47950, final: false);
+        view.DrainForProbe();
+
+        view.ReplyForProbe();
+        view.Moved(47700);
+        view.DrainForProbe();
+
+        Assert.False(view.Pinned, view.PinState());
+    }
+    // The same for a remeasure seen with the view still (review on #8511: extent-only 48000 to 48300): it allowed the
+    // closed window's landing, not the next one's, so an unremeasured retreat under a new correction is the reader's.
+    [Fact]
+    public void A_still_remeasure_allowance_ends_with_its_correction_even_when_the_view_did_not_move()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300;
+        view.Moved(48000, final: false);
+        view.ReplyForProbe();
+        view.DrainForProbe();
+
+        view.ReplyForProbe();
+        view.Moved(47900);
+        view.DrainForProbe();
+
+        Assert.False(view.Pinned, view.PinState());
+    }
+    // A landing ends with its final view change (review on #8511): a separate final move back before the correction
+    // runs is a screen reader's, not more of the landing, and lets go of the end.
+    [Fact]
+    public void A_separate_final_move_after_a_landing_still_lets_go_of_the_end()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300;
+        view.ReplyForProbe();
+        view.Moved(47950);
+        view.Moved(47800);
+        view.DrainForProbe();
+
+        Assert.False(view.Pinned, view.PinState());
+        Assert.Empty(view.Scroller.Targets);
+    }
+    // Split over view changes, the landing is still bounded by the remeasure: a move past it is the reader's.
+    [Fact]
+    public void A_screen_readers_move_back_after_a_split_landing_still_lets_go_of_the_end()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300;
+        view.ReplyForProbe();
+        view.Moved(47950, final: false); view.Moved(47000);
+        view.DrainForProbe();
+
+        Assert.False(view.Pinned, view.PinState());
+        Assert.Empty(view.Scroller.Targets);
+    }
+
+    // The queued-correction window end to end (review on #8511, GueOJ): the window opens with the first queued
+    // correction and closes when the last one has run; a landing already under way when it closes is still the list's
+    // until its final view change, but a closed window's allowance never carries into the next one's.
+    // Steps: E = extent-only remeasure to 48300 with the view still, X = extent 48300, R = reply (queues a correction),
+    // D = drain the queue, m/f = an intermediate/final view change to that offset.
+    [Theory]
+    [InlineData("X R m47950 D f47930", true)]
+    [InlineData("X R m47950 f47930 D", true)]
+    [InlineData("E R f47900 D", true)]
+    [InlineData("X R m47950 D f47930 f47800", false)]
+    [InlineData("X R m47950 D f47000", false)]
+    [InlineData("X R m47950 D R f47700 D", false)]
+    [InlineData("E R D R f47900 D", false)]
+    [InlineData("X R f47950 f47800 D", false)]
+    [InlineData("X R m47950 f47000 D", false)]
+    public void A_queued_corrections_landing_allowance_lives_exactly_as_long_as_its_window(string steps, bool pinned)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        foreach (var step in steps.Split(' '))
+        {
+            switch (step[0])
+            {
+                case 'X': view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300; break;
+                case 'E': view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300; view.Moved(view.Scroller.VerticalOffset, final: false); break;
+                case 'R': view.ReplyForProbe(); break;
+                case 'D': view.DrainForProbe(); break;
+                case 'm': view.Moved(double.Parse(step[1..], System.Globalization.CultureInfo.InvariantCulture), final: false); break;
+                case 'f': view.Moved(double.Parse(step[1..], System.Globalization.CultureInfo.InvariantCulture)); break;
+            }
+        }
+
+        Assert.True(pinned == view.Pinned, $"{steps}: {view.PinState()}");
+    }
     // The same remeasure under a reader far back from the end, mid-notch down, is still #7943's shrink under them:
     // the end came to the view, the reader did not go to it, and they are not followed.
     [Fact]
