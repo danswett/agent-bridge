@@ -238,7 +238,10 @@ test('a row adopted before another machine lists the same session id gets its ow
       assert.deepEqual(r.pinned.map(row), [`h1:${PRED}`]);
       assert.deepEqual(o.pinnedKeys, [orderKey('h1', PRED)]);
     } else {
-      assert.deepEqual(r.sessions.map(row), [`h2:${PRED}`, 'h1:a', `h1:${PRED}`, 'h1:b']);
+      // Joining the group moved it to the top: that is the place it had, and gets back.
+      assert.deepEqual(r.sessions.map(row), [`h2:${PRED}`, `h1:${PRED}`, 'h1:a', 'h1:b']);
+      const kept = JSON.parse(storage.getItem('agent-bridge.app.order')).order;
+      assert.equal(kept.indexOf(orderKey('h1', PRED)) + 1, kept.indexOf(roleKey(`${ACCT}/${ROLE}`)));
     }
   }
 });

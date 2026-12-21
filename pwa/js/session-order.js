@@ -64,7 +64,20 @@ function read(raw) {
     groupListed: Object.assign(Object.create(null), v?.groupListed),
     groupDeviceTag: typeof v?.groupDeviceTag === 'string' && /^[0-9a-f]{32}$/.test(v.groupDeviceTag) ? v.groupDeviceTag : null,
     collapsedGroups: strings(v?.collapsedGroups).filter((id) => groupRecords.groups[id] && !groupRecords.groups[id].tombstone),
+    adopted: adoptedFrom(v?.adopted),
   };
+}
+
+// What adoption took from a session's own row: given back if the row is its own again (#8188).
+function adoptedFrom(v) {
+  const out = Object.create(null);
+  if (!v || typeof v !== 'object') { return out; }
+  for (const [k, r] of Object.entries(v).slice(-MAX_KEYS)) {
+    if (r && typeof r.role === 'string') {
+      out[k] = { role: r.role, pinned: r.pinned === true, listed: r.listed === true, group: typeof r.group === 'string' ? r.group : null };
+    }
+  }
+  return out;
 }
 
 export class SessionOrder {
@@ -290,7 +303,10 @@ export class SessionOrder {
   #place(entries, all) {
     const s = this.#state;
     let changed = false;
-    for (const e of entries) { if (this.#keyOf(e) !== keyOf(e)) { changed = this.#adopt(keyOf(e), this.#keyOf(e)) || changed; } }
+    for (const e of entries) {
+      const own = keyOf(e);
+      if (this.#keyOf(e) !== own) { changed = this.#adopt(own, this.#keyOf(e)) || changed; } else if (s.adopted[own]) { this.#unadopt(own); changed = true; }
+    }
     const placed = new Set([...s.pinned, ...s.order]);
     const fresh = [...new Set(entries.filter((e) => !placed.has(this.#keyOf(e))).sort(newer).map((e) => this.#keyOf(e)))];
     changed = this.#rememberGroups(all) || fresh.length > 0 || changed;
@@ -317,11 +333,16 @@ export class SessionOrder {
     let changed = false;
     const i = s.pinned.indexOf(own);
     const j = s.order.indexOf(own);
+    const group = groupOf(s.groupRecords, own);
+    if ((i >= 0 || j >= 0 || group !== null) && !s.adopted[own]) {
+      s.adopted[own] = { role, pinned: i >= 0, listed: i >= 0 || j >= 0, group };
+      const keys = Object.keys(s.adopted);
+      for (const k of keys.slice(0, Math.max(0, keys.length - MAX_KEYS))) { delete s.adopted[k]; }
+    }
     if (i >= 0 || j >= 0) {
       if (had) { this.#drop(own); } else if (i >= 0) { s.pinned[i] = role; } else { s.order[j] = role; }
       changed = true;
     }
-    const group = groupOf(s.groupRecords, own);
     if (group !== null) {
       if (!had && groupOf(s.groupRecords, role) === null) {
         this.#writeGroup('membership', role, group);
@@ -332,6 +353,24 @@ export class SessionOrder {
       changed = true;
     }
     return changed;
+  }
+
+  // A row adopted that is its own again (its session id now on two machines, or holding no role):
+  // its pin, place beside the role's row, and group come back. The role's row keeps its own.
+  #unadopt(own) {
+    const s = this.#state;
+    const r = s.adopted[own];
+    delete s.adopted[own];
+    if (r.listed && !s.pinned.includes(own) && !s.order.includes(own)) {
+      const list = r.pinned ? s.pinned : s.order;
+      const at = list.indexOf(r.role);
+      if (at >= 0) { list.splice(at, 0, own); } else { list.unshift(own); }
+    }
+    const g = r.group !== null ? s.groupRecords.groups[r.group] : null;
+    if (g && !g.tombstone && groupOf(s.groupRecords, own) === null) {
+      this.#writeGroup('membership', own, r.group);
+      s.groupListed[own] = this.now();
+    }
   }
 
   #group(key) {
