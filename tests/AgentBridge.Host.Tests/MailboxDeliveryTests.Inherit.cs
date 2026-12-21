@@ -22,7 +22,7 @@ public sealed partial class MailboxDeliveryTests
         var settings = new AgentMessagingSettings { Remote = AgentMessagingSettings.OwnAccount, RemoteSet = true, LaneDelivery = true, AllowAllLaunchedTargets = true };
         var fence = LiteComposition.TargetFence(launches, () => settings, () => true);
         Rig rig = null!;
-        inherit = e => rig.Blobs.GetValueOrDefault(e.Id) is { } item && sessions.Process is { } live && live != item.Process
+        inherit = (e, _) => rig.Blobs.GetValueOrDefault(e.Id) is { } item && sessions.Process is { } live && live != item.Process
             ? LiteComposition.RecoveryFence(sessions, fence, () => "acct")(item with { Process = live }) : null;
         rig = Open();
         var deliver = new LiteDeliver([new AllowlistedAllTargetsGate(launches, () => settings)], sessions, new NoReplies(), new NoReplies(),
@@ -50,7 +50,7 @@ public sealed partial class MailboxDeliveryTests
     {
         var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1);
         var signedIn = "account";
-        inherit = _ => (() => signedIn == "account", () => signedIn != "account");
+        inherit = (_, _) => (() => signedIn == "account", () => signedIn != "account");
         var rig = Open();
         var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account",
             new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
@@ -60,6 +60,26 @@ public sealed partial class MailboxDeliveryTests
         signedIn = "other";
         Assert.False(rig.Mail.Readable(item, () => false));
         signedIn = "account";
+        Assert.False(rig.Mail.Readable(item, () => false));
+    }
+
+    // #8824: a read whose probe sampled no revocation still sees one another read latched meanwhile (RevocationLatch.Probe's rule).
+    [Fact]
+    public void An_inherited_read_that_sampled_no_revocation_honours_one_a_racing_read_latched()
+    {
+        Rig rig = null!; DeliveryQueueItem item = null!; var (race, revoked) = (false, false);
+        inherit = (_, _) => (() => true, () =>
+        {
+            if (!race) { return revoked; }
+            (race, revoked) = (false, true); Assert.False(rig.Mail!.Readable(item, () => false)); revoked = false; // the racing read latches
+            return false;
+        });
+        rig = Open();
+        item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        current = false; doors.Close(target); doors.Advertise(new DoorbellTarget(S, 43, target.StartedAt + 1));
+        Assert.True(rig.Mail!.Readable(item, () => false));
+        race = true;
         Assert.False(rig.Mail.Readable(item, () => false));
     }
 }

@@ -34,14 +34,15 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         Inherited(e) is { } a ? !a.Revoked() && a.Current() : Readable(item.Request, unknown);
     // #6760 (QL R11b): every offer's and restart's fence pins the incarnation that filed the message, so a resume revoked its unread
     // reliable mail. Inherit is its authority rebuilt on the session's live, newer incarnation (null when there is none); mail with a TTL keeps its own.
-    internal Func<MailboxEntry, (Func<bool> Current, Func<bool> Revoked)?>? Inherit { get; init; }
+    // Its flag: the offer left an incarnation-free trust this run (Remember's sender).
+    internal Func<MailboxEntry, bool, (Func<bool> Current, Func<bool> Revoked)?>? Inherit { get; init; }
     // #8824 Q17: recovery pins only the sender's host, so mail filed this run is inherited only while its offer's own sender trust holds too.
-    (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e) => MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null && Inherit?.Invoke(e) is { } r
-        ? (trust.TryGetValue(e.Id, out var held) ? () => held() && r.Current() : r.Current, () => Latched(e.Id, r.Revoked)) : null;
+    (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e) => MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null && Inherit?.Invoke(e, trust.TryGetValue(e.Id, out var held)) is { } r
+        ? (held is not null ? () => held() && r.Current() : r.Current, () => Latched(e.Id, r.Revoked)) : null;
     bool Latched(Guid id, Func<bool> revoked)
     {
         if (inheritedRevoked.ContainsKey(id)) { return true; }
-        if (!revoked()) { return false; }
+        if (!revoked()) { return inheritedRevoked.ContainsKey(id); } // another read may have latched it since (RevocationLatch.Probe)
         inheritedRevoked[id] = 0;
         return true;
     }

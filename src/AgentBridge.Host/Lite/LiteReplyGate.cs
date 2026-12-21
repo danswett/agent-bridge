@@ -161,10 +161,12 @@ public static class LiteComposition
                 Seen = t => source.CaptureStopSafety()?.Sessions.FirstOrDefault(e => e.Session.Id == t.Session) is { TranscriptRead: true, Process: { StartedAt: { } at } p, Session: { Activity: { } a } s }
                     && p.Id == t.Pid && at.UtcTicks == t.StartedAt ? (a.UserMessage, Consumed(s, a.Turn is { } turn && turns.TryGetValue(t.Session, out var before) && turn != before)) : null,
                 Time = time, Current = adverts.Incarnation, Log = log,
-                Inherit = e => queue.TryLoad(e.Id) is { } item && item.Process.StartedAt is { } was && source.ProcessOf(item.Target) is { Id: > 0, StartedAt: { } at } live &&
-                    live != item.Process && was <= at && recovery(item with { Process = live }) is var r
-                    // #8824 Q17: only an account change revokes inherited mail (latched); a later relaunch is judged anew by Current.
-                    ? (r.Current, () => account() is { Length: > 0 } signedIn && signedIn != item.Account) : null,
+                Inherit = (e, retained) => queue.TryLoad(e.Id) is { } item && item.Process.StartedAt is { } was && source.ProcessOf(item.Target) is { Id: > 0, StartedAt: { } at } live &&
+                    live != item.Process && was <= at
+                    // #8824: a person reply filed this run keeps its session authority (PersonReplyMailbox), never a Lite grant.
+                    && (retained && item.Sender.Owner && item.Owner is null && item.Relay != true ? RecoveryFence(source, _ => () => true, account) : recovery)(item with { Process = live }) is var r
+                    // #8824: the rebuilt fence's revocations latch, except a later relaunch, which Current judges anew.
+                    ? (r.Current, () => r.Revoked() && (source.ProcessOf(item.Target) is not { Id: > 0, StartedAt: not null } now || now == live)) : null,
             };
             opened(new MailboxReader(store, journal, queue, item => Writable() && delivery.Readable(item, () => recovery(item).Current()), () => source.Snapshot()
                 .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log));

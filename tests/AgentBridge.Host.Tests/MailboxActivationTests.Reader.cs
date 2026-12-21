@@ -223,6 +223,30 @@ public sealed partial class MailboxActivationTests
         if (priority != "fyi") { Assert.True(lite.Inbox!.Reader!.Authorized(filed)); } // the reader's fence reads it too (#8824 Q17)
     }
 
+    // #8824: a resume judges inherited mail on the production Mailbox wiring: a live person reply keeps its session authority (no Lite
+    // grant, here refused), and a sender revocation the rebuilt fence reports latches though its cause clears.
+    [Fact]
+    public async Task Inherited_mail_keeps_a_person_reply_s_own_authority_and_latches_its_fence_s_revocation()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var authorized = false;
+        recovery = _ => (() => authorized, () => !authorized);
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        var person = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("person", Owner: true), "person words", "account", source.Process!, time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(person.Request, S, person.Sender, person.Body, () => true, durable: person, trust: () => true).State);
+        authorized = true;
+        var agent = await Send(lane, pump, "agent words");
+        var filed = journal!.Mailbox(S).Single(e => e.Id == agent);
+        Assert.Equal(["mailboxed", "mailboxed"], journal.Mailbox(S).Select(e => e.State));
+        source.Process = new(43, Started.AddSeconds(1)); source.Change();
+        authorized = false;
+        Assert.True(opened!.Authorized(person));
+        var item = person with { Request = agent, Sender = new("peer"), Body = "agent words" };
+        Assert.False(opened.Authorized(item));
+        authorized = true;
+        Assert.False(opened.Authorized(item));
+    }
+
     sealed class WindowsTheoryAttribute : TheoryAttribute
     {
         public WindowsTheoryAttribute(string why)

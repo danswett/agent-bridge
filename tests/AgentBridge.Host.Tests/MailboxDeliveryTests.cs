@@ -32,7 +32,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     readonly HashSet<Guid> stale = []; // recovered mail whose own authority is not current (its sender's address or account)
     Func<string, DoorbellTarget?>? bound; // the session's live incarnation; unset, no probe runs (mailbox-default PR2)
     Func<string, bool>? fit; // the visible composer's fit for a typed handoff; unset, everything fits
-    Func<MailboxEntry, (Func<bool> Current, Func<bool> Revoked)?>? inherit; // a newer incarnation's rebuilt authority (#6760)
+    Func<MailboxEntry, bool, (Func<bool> Current, Func<bool> Revoked)?>? inherit; // a newer incarnation's rebuilt authority (#6760)
 
     public MailboxDeliveryTests() { readers = new(doors); target = new(S, 42, time.GetUtcNow().AddHours(-1).UtcTicks); doors.Advertise(target); }
 
@@ -152,7 +152,7 @@ public sealed partial class MailboxDeliveryTests : IDisposable
     {
         var resumed = new DoorbellTarget(S, 43, target.StartedAt + 1);
         var now = target;
-        inherit = _ => (() => true, () => false); bound = _ => now;
+        inherit = (_, _) => (() => true, () => false); bound = _ => now;
         var rig = Open();
         var pinned = true;
         var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account",
