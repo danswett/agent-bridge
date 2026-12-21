@@ -1227,11 +1227,14 @@ that cannot be looked at, or whose verb is missing or not plain lowercase (for e
 The stable MCP shim (#7455, `src/AgentBridge.McpShim`, `agent-bridge-mcp --pointer <file> --install <folder>`)
 is what Copilot, Claude and Codex run, from a copy outside the installation, since Update.exe ends every
 process inside it: `<profile>\runtime\mcp`, private to the user (a protected DACL granting only them), holds
-`<sha256>\agent-bridge-mcp.exe`, replaced only when it no longer matches its name or is not private to the user
-(a copy that cannot be replaced is never registered; the host then registers itself), and `host.json`, the pointer: the serving host's path and
+`current\agent-bridge-mcp.exe`, the one path every registration names (#8935), so no update can leave a registration
+naming a copy that is gone. A host start whose shim differs puts its copy there with one rename; while a CLI runs the
+copy the rename fails and the older shim, which still starts the host its pointer names, stays until a later start.
+A copy that is a link or that someone else may write is replaced, and one that cannot be is never registered (the host
+then registers itself). The folder also holds `host.json`, the pointer: the serving host's path and
 the SHA-256 of `agent-bridge-host.exe` and `agent-bridge-host.dll`. Each host start rewrites the pointer when the
-folder exists, and deletes older copies no ownership record names and no CLI still runs; it deletes none when a
-record cannot be read. The startup refresh
+folder exists, and deletes the `<sha256>` folders hosts before #8935 registered once no registration names them and no
+CLI still runs them; it deletes none when a record or config cannot be read. The startup refresh
 moves an owned Copilot entry to the shim; Claude and Codex entries move at their next setup, which also adopts an
 unowned entry that runs the host directly, as before. The shim relays
 stdio to `agent-bridge-host mcp`, started only from the host its pointer names inside `--install`, with every

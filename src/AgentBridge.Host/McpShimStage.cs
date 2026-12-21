@@ -14,13 +14,16 @@ internal sealed record McpCommand(string Command, string[] Args)
 
 // #7455: Update.exe ends every process under the installation, the MCP servers agents' CLIs started included. So an installed
 // host registers the MCP shim (src/AgentBridge.McpShim) instead, from a copy outside the installation: <profile>\runtime\mcp,
-// a folder only this user can open, holds one folder per shim by its SHA-256, never overwritten, and host.json, the pointer
-// to the host now serving and the hashes of its executable and assembly. The shim starts only that host, from inside the
+// a folder only this user can open, holds current\agent-bridge-mcp.exe, the one path every registration names, and host.json,
+// the pointer to the host now serving and the hashes of its executable and assembly. #8935: the path never changes with the
+// shim, so no update or sweep can leave a registration naming a copy that is gone; the hash-named folders older hosts
+// registered stay while anything names them. The shim starts only that host, from inside the
 // installation, and starts it again after an update ends it. A host not running from an installation (a build, a test)
 // registers itself, as before.
 internal static class McpShimStage
 {
     public const string PointerFile = "host.json";
+    public const string CurrentFolder = "current";
     // The fixed code every log line that registers the host itself in the shim's place starts with, a fallback or mcp.shim false.
     public const string DirectCode = "mcp-shim-direct";
     const string HostExe = "agent-bridge-host.exe";
@@ -56,23 +59,25 @@ internal static class McpShimStage
         if (!File.Exists(source)) { throw new IOException("the installation has no MCP shim"); }
         var folder = PrivateFolder.Ensure(Path.Combine(profile, "runtime", "mcp"), "the MCP shim folder", "the shim is not staged");
         var hash = Hash(source);
-        var copyFolder = PrivateFolder.Ensure(Path.Combine(folder, hash), "the MCP shim copy's folder", "the shim is not staged");
+        var copyFolder = PrivateFolder.Ensure(Path.Combine(folder, CurrentFolder), "the MCP shim copy's folder", "the shim is not staged");
         var copy = Path.Combine(copyFolder, CallerGuard.McpShimExecutable);
-        // A copy that is a link, holds anything else, or that someone else may write, is replaced; one that cannot be (a CLI runs it) is never used.
-        if (File.Exists(copy) && (new FileInfo(copy).LinkTarget is not null || !OnlyMine(copy) || Hash(copy) != hash))
+        var exists = File.Exists(copy);
+        var trusted = exists && new FileInfo(copy).LinkTarget is null && OnlyMine(copy);
+        if (!trusted || Hash(copy) != hash)
         {
-            try { File.Delete(copy); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            { throw new InvalidDataException("the staged MCP shim does not match its name or is not private, and cannot be replaced"); }
-        }
-        if (!File.Exists(copy))
-        {
+            // One rename puts the new shim in place, so the path names a shim at every moment. While a CLI runs the copy the
+            // rename fails and the older shim stays: it still starts the host the pointer names, and the next start retries.
+            // A copy that is a link or that someone else may write is never used: if it cannot be replaced, the host registers itself.
             var temp = Path.Combine(copyFolder, $".{Guid.NewGuid():N}.tmp");
             try
             {
                 PrivateFolder.CopyNew(source, temp);
                 if (Hash(temp) != hash) { throw new InvalidDataException("the MCP shim changed while it was copied"); }
-                File.Move(temp, copy, overwrite: false);
+                File.Move(temp, copy, overwrite: true);
+            }
+            catch (Exception e) when (exists && e is IOException or UnauthorizedAccessException)
+            {
+                if (!trusted) { throw new InvalidDataException("the staged MCP shim is not private, and cannot be replaced"); }
             }
             finally { File.Delete(temp); }
         }
@@ -82,7 +87,7 @@ internal static class McpShimStage
             [HostExe] = Hash(Path.Combine(hostFolder, HostExe)),
             [HostDll] = Hash(Path.Combine(hostFolder, HostDll)),
         });
-        Sweep(folder, hash, keep);
+        Sweep(folder, keep);
         return new(copy, ["--pointer", pointer, "--install", install]);
     }
 
@@ -104,8 +109,8 @@ internal static class McpShimStage
         finally { File.Delete(temp); }
     }
 
-    // Older copies go once nothing names them; one a CLI still runs cannot be deleted, and stays until a later start.
-    static void Sweep(string folder, string current, IEnumerable<string?> keep)
+    // The hash-named copies older hosts registered go once nothing names them; one a CLI still runs stays until a later start.
+    static void Sweep(string folder, IEnumerable<string?> keep)
     {
         var records = keep.ToArray();
         // An ownership record that could not be read may name any copy.
@@ -114,7 +119,7 @@ internal static class McpShimStage
         foreach (var old in Directory.EnumerateDirectories(folder))
         {
             var name = Path.GetFileName(old);
-            if (name == current || name.Length != 64 || !name.All(char.IsAsciiHexDigitLower) || named.Contains(name, StringComparison.OrdinalIgnoreCase)) { continue; }
+            if (name.Length != 64 || !name.All(char.IsAsciiHexDigitLower) || named.Contains(name, StringComparison.OrdinalIgnoreCase)) { continue; }
             if (new DirectoryInfo(old).Attributes.HasFlag(FileAttributes.ReparsePoint)) { continue; }
             try { Directory.Delete(old, recursive: true); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
