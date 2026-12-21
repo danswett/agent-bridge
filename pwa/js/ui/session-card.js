@@ -753,26 +753,6 @@ export class SessionCard {
     e.jump = h('button', { type: 'button', class: 'jump-latest', hidden: true, onclick: () => this.#jump() }, jumpText({}));
     e.jumpRow = h('div', { class: 'jump-row' }, e.waiting, e.jump);
     e.scroll.addEventListener('scroll', () => this.#placeJump(), { passive: true });
-    e.jumpRow.addEventListener('wheel', (ev) => {
-      if (ev.ctrlKey || Math.abs(ev.deltaY) < Math.abs(ev.deltaX)) { return; }
-      ev.preventDefault();
-      const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? e.scroll.clientHeight : 1;
-      e.scroll.scrollBy({ top: ev.deltaY * unit });
-    }, { passive: false });
-    let pan = null;
-    e.jumpRow.addEventListener('touchstart', (ev) => { pan = ev.touches.length === 1 ? { x: ev.touches[0].clientX, y: ev.touches[0].clientY, axis: null } : null; }, { passive: true });
-    e.jumpRow.addEventListener('touchmove', (ev) => {
-      if (ev.touches.length !== 1) { pan = null; }
-      if (!pan) { return; }
-      const { clientX: x, clientY: y } = ev.touches[0];
-      const dx = Math.abs(x - pan.x), dy = Math.abs(y - pan.y);
-      if (!pan.axis && Math.max(dx, dy) >= 6) { pan.axis = dy >= dx ? 'y' : 'x'; }
-      if (pan.axis !== 'y') { return; }
-      ev.preventDefault();
-      e.scroll.scrollBy({ top: pan.y - y });
-      pan.y = y;
-    }, { passive: false });
-    for (const type of ['touchend', 'touchcancel']) { e.jumpRow.addEventListener(type, () => { pan = null; }, { passive: true }); }
     e.conversation = h('div', { class: 'conversation', id: this.ids.conversation, role: 'tabpanel', 'aria-labelledby': this.ids.tabC },
       e.scroll, e.jumpRow, e.reply, e.replyBar);
 
@@ -1649,8 +1629,6 @@ export class SessionCard {
     const sc = this.els.scroll;
     sc.addEventListener('wheel', gesture, { passive: true });
     sc.addEventListener('touchmove', gesture, { passive: true });
-    this.els.jumpRow.addEventListener('wheel', gesture, { passive: true });
-    this.els.jumpRow.addEventListener('touchmove', gesture, { passive: true });
     sc.addEventListener('pointerdown', gesture, { passive: true });
     sc.addEventListener('keydown', (ev) => { if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' '].includes(ev.key)) { gesture(); } });
     this.els.scroll.addEventListener('scroll', () => {
