@@ -246,6 +246,25 @@ test('the unread button stacks above Question waiting on a phone', async ({ page
   expect(overlaps(await jump.boundingBox(), waiting)).toBe(false);
 });
 
+// Scrolled more than a screen up with an unread reply, both pills show; neither may cover the other.
+async function bothJumps(page) {
+  const pane = await start(page);
+  await wheel(page, pane, -1200);
+  await expect.poll(() => gap(pane)).toBeGreaterThan(1000);
+  await motionsDone(page);
+  await say(page, 13, 30);
+  const v = page.locator(`.session-view[data-id="${ID}"]`);
+  const unread = v.getByRole('button', { name: '1 new · Jump to first unread' });
+  const latest = v.locator('.jump-latest');
+  await expect(unread).toBeVisible();
+  await expect(latest).toBeVisible();
+  await motionsDone(page);
+  const boxes = { unread: await unread.boundingBox(), latest: await latest.boundingBox() };
+  expect(overlaps(boxes.unread, boxes.latest)).toBe(false);
+}
+
+test('the unread button and Jump to latest do not cover each other on a phone', async ({ page }) => { await bothJumps(page); });
+
 // #9101 review (r4998171365): a carried notice must not freeze the owner's turn while that turn is still live.
 test('the held owner turn keeps updating while it is still the live turn after a carried notice', async ({ page }) => {
   await page.goto('?demo=1&static=1');
@@ -296,4 +315,6 @@ test.describe('on a desktop', () => {
     const reply = await v.locator('.reply-slot').boundingBox();
     if (reply) { expect(overlaps(box, reply)).toBe(false); }
   });
+
+  test('the unread button and Jump to latest do not cover each other', async ({ page }) => { await bothJumps(page); });
 });
