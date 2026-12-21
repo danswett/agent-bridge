@@ -202,7 +202,7 @@ test('a sealer from before a stop writes no floors after it (#9057)', async () =
   const kept = memory(), floors = memory();
   const sealer = await orderSealer({ key, account: ACCOUNT, deviceId: 'cd'.repeat(16), floors, now: () => 5 });
   const body = await sealer.seal(record());
-  await stopOrderRoam({ kept, floors });
+  await stopOrderRoam({ account: ACCOUNT, kept, floors });
   await assert.rejects(sealer.seal(record()), { code: 'stopped' });
   await assert.rejects(sealer.open(body), { code: 'stopped' });
   assert.deepEqual(await floors.get(), { next: '6' });

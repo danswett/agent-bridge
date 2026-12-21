@@ -268,7 +268,8 @@ reservation, so off and on never reuses a counter. If storage itself is lost, on
 and a read of its own latest object recover it: a clock set back below an earlier counter can
 leave peers refusing that device's objects until the clock passes it. Per-writer floors rise
 only from opened objects, and every floor update runs under one Web Lock per account; without
-Web Locks it is refused.
+Web Locks it is refused. Turning sync off fences every start, engine and sealer of the account,
+waits for kept-key writes already begun, and clears floors under that same lock.
 Reference: `pwa/js/order-roam.js`.
 
 **Flow.** A device turns sync on from its own Settings toggle; it is off by default.
