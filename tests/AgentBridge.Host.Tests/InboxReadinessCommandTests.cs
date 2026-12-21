@@ -59,6 +59,19 @@ public sealed class InboxReadinessCommandTests
         Assert.Contains("readiness: ready", output);
     }
 
+    // The host runs the mailbox only for the default profile; a named profile's reader answers but its messages stay typed.
+    [Theory, InlineData("fleet"), InlineData("all")]
+    public async Task A_named_profile_with_the_mailbox_on_and_a_route_wired_is_inert(string mailbox)
+    {
+        var (code, output, _) = await Run(Refusing("request"), mailbox, "--profile", "named");
+        Assert.Equal(InboxReadinessCommand.Exit.Inert, code);
+        Assert.Contains("mailbox route: wired", output);
+        Assert.Contains("profile routing: named profile, never mailboxed", output);
+        Assert.Contains("readiness: inert", output);
+        Assert.Contains("profile routing: default profile", (await Run(Refusing("request"), mailbox)).Output);
+        Assert.Equal(InboxReadinessCommand.Exit.Off, (await Run(Refusing("request"), "off", "--profile", "named")).Code);
+    }
+
     [Fact]
     public async Task A_mailbox_setting_off_is_off_whatever_the_route()
     {
