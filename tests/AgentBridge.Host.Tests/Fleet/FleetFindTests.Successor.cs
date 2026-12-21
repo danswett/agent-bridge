@@ -61,6 +61,20 @@ public sealed partial class FleetFindTests
         Assert.Equal("notFound", Text(await Follow(Op(On(Row(X, "ended")), untrusted), X), "result"));
     }
 
+    // #8610 review: two lineages that name each other are a cycle, refused, never pruned away so a third row answers alone;
+    // and a compressed chain is charged its full distance against the eight-hop cap.
+    [Fact]
+    public async Task Follow_successor_refuses_a_cycle_across_lineages_and_counts_compressed_hops()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.Equal("notFound", Text(await Follow(Op(On(Row(Y, "idle", Z, Z, X), Row(Z, "idle", Y, Y, X), Row(W, "idle", X))), X), "result"));
+        static string S(int n) => $"{n:x8}-0000-4000-8000-000000000000";
+        FleetSession Last(int hops) => Row(S(hops), "idle", S(hops - 1), [.. Enumerable.Range(1, hops - 1).Reverse().Select(S)]);
+        Assert.Equal("notFound", Text(await Follow(Op(On(Row(S(1), "ended", X), Last(9))), X), "result"));
+        var eight = await Follow(Op(On(Row(S(1), "ended", X), Last(8))), X);
+        Assert.Equal(("found", S(8)), (Text(eight, "result"), Text(eight.GetProperty("session"), "sessionId")));
+    }
+
     // #8610 review: a published chain that fails validation must not leave its replaces standing as a one-hop lineage.
     [Fact]
     public void A_row_whose_chain_is_invalid_succeeds_nothing()

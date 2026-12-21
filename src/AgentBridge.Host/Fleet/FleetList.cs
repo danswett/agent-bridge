@@ -772,11 +772,13 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         var covering = snapshot.Machines.Where(x => (machine is null || x.Id == machine) && FleetLookupOutcome.Covers(x)).ToList();
         var visited = new HashSet<string>(StringComparer.Ordinal) { sessionId };
         var from = sessionId;
-        for (var hop = 0; hop < MaxSuccessorHops; hop++)
+        // A compressed chain is charged the distance it represents, so the cap counts replacements, not lookups.
+        for (var hops = 0; hops < MaxSuccessorHops;)
         {
             var all = covering.SelectMany(x => x.Sessions.Where(s => s.Lineage.Contains(from) && !FleetSessionMatch.IsStale(s))
                 .Select(s => (Machine: x, Session: s, Id: FleetSessionId.ForNode(s.SessionId, s.Node)))).Where(r => r.Id is not null).ToList();
             var ids = all.Select(r => r.Id!).ToHashSet(StringComparer.Ordinal);
+            if (LineagesCycle(all.Select(r => (r.Id!, r.Session.Lineage)), ids)) { return answer; }
             var next = all.Where(r => !r.Session.Lineage.Any(o => o != r.Id && ids.Contains(o))).ToList();
             if (next.Count == 0) { return answer; }
             if (next.Select(r => r.Id).Distinct(StringComparer.Ordinal).Count() >= 2)
@@ -785,7 +787,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 return new { result = "ambiguous", fleetScope = snapshot.FleetScope, candidates = next.Select(r => Candidate(r.Machine, r.Session)).ToList() };
             }
             var id = next[0].Id!;
-            if (!visited.Add(id)) { return answer; }
+            hops += next[0].Session.Lineage.ToList().IndexOf(from) + 1;
+            if (hops > MaxSuccessorHops || !visited.Add(id)) { return answer; }
             var hit = FindExact(snapshot, id, machine, now, out var reached);
             if (reached == "notFound") { from = id; continue; }
             outcome = reached;
@@ -795,6 +798,24 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         }
         outcome = "notFound";
         return answer;
+    }
+
+    // True when the candidates' lineages, restricted to the candidates themselves, contain a cycle (including a row naming itself).
+    static bool LineagesCycle(IEnumerable<(string Id, IReadOnlyList<string> Lineage)> rows, HashSet<string> ids)
+    {
+        var edges = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        foreach (var (id, lineage) in rows)
+        {
+            if (!edges.TryGetValue(id, out var set)) { edges[id] = set = new(StringComparer.Ordinal); }
+            set.UnionWith(lineage.Where(ids.Contains));
+        }
+        while (edges.Count > 0)
+        {
+            var leaves = edges.Where(e => !e.Value.Any(edges.ContainsKey)).Select(e => e.Key).ToList();
+            if (leaves.Count == 0) { return true; }
+            foreach (var leaf in leaves) { edges.Remove(leaf); }
+        }
+        return false;
     }
 
     // Slice D: the lineage one trusted live row shows for this exact id, which a launch replacing it records after it; empty when unsure.
