@@ -17,6 +17,7 @@ size_cap:
   non_sensitive: { soft: 800, hard: 920 }
   # Written Chief exceptions: { pr: 123, head: <40-hex>, reason: <ruling> }; that head only.
   exceptions:
+    - { pr: 8495, head: 2c1d0bcfb4d52c35c24ac215077130f8b303b61f, reason: "Chief S55 Dec 21 size grant for the exact head (HA update path removal 1/7): 786 WHOLE, exact head only, void on growth" }
     - { pr: 8458, head: 0ffc9e87adad55ca3afbd9e84c0d8d74d0349d16, reason: "Owner one-time size grant Dec 18 (Chief S55 re-point m3925 Dec 21, replaces the 59822aab/1241 row; sensitive; keeper-turn-never-ends host side, no split): 1335 WHOLE, exact head only, void on growth" }
     - { pr: 8316, head: e830907774d931cfffe2d9df2162454a52c4215c, reason: "Chief S55 Dec 21 size grant (m3925) for the exact head (native N16a: headless keeper transcript served via session.history): 599 WHOLE, exact head only, void on growth" }
     - { pr: 7566, head: 074ae9f4ddc9bb97ead75f8f5bcd46482611bc17, reason: "Owner Dec 15 (Chief S54 m166) sensitive cap 600 -> 520: open PR grandfathered at its current head, 563 WHOLE, exact head only, void on growth" }
