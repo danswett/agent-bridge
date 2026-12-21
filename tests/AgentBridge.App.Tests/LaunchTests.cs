@@ -1248,6 +1248,28 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.Equal($"bypass:{request}", sent.GetProperty("bypass").GetProperty("body").GetString());
     }
 
+    // #9099: Try again sends the same request, and with it the yes first signed for it, not a second one.
+    [Fact]
+    public async Task Trying_a_launch_again_sends_the_yes_signed_for_its_request_once()
+    {
+        var calls = 0;
+        remoteHost.On(LaunchProtocol.Launch, _ => Interlocked.Increment(ref calls) == 1
+            ? throw new InvalidOperationException("the launcher could not be found")
+            : new LaunchResult(LaunchOutcome.Started) { Session = "there-new" });
+        var launch = await BypassForm();
+        ui.Post(() => _ = launch.LaunchAsync(_ => Task.FromResult(true)));
+        await Wait.UntilAsync(() => launch.ShowResend, "the failure");
+        ui.Post(launch.Resend);
+        await Wait.UntilAsync(() => launch.State == "started", "started");
+
+        var sent = remoteHost.Sent(LaunchProtocol.Launch);
+        Assert.Equal(2, sent.Count);
+        var request = sent[0].GetProperty("request").GetString()!;
+        Assert.Equal(request, sent[1].GetProperty("request").GetString());
+        Assert.Equal(sent[0].GetProperty("bypass").GetRawText(), sent[1].GetProperty("bypass").GetRawText());
+        Assert.Single(link.Bypassed, b => b.Request == request);
+    }
+
     [Fact]
     public async Task A_yes_that_cannot_be_signed_launches_nothing()
     {
