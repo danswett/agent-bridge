@@ -1785,8 +1785,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         try { return await launchAccount.CheckTokenAsync(name, value, listed.ExpectedLogin ?? fallbackLogin, ct); }
         catch (Exception e) when (e is not OperationCanceledException)
         {
-            log($"launch {Short(key)}: the account check failed: {e.GetType().Name}");
-            return LaunchAccount.Refuse("could not check the account; no Copilot session was started");
+            log($"launch {Short(key)}: the account check for token '{name}' failed: {e.GetType().Name}");
+            return LaunchAccount.Refuse($"could not check the account for token '{name}'; no Copilot session was started");
         }
     }
 

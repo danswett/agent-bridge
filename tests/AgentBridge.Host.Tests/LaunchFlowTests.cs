@@ -348,6 +348,25 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
+    sealed class ThrowingAccount : ILaunchAccount
+    {
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken) => throw new InvalidOperationException();
+        public Task<LaunchAccount> CheckTokenAsync(string name, string token, string? expectedLogin, CancellationToken cancellationToken) => throw new InvalidOperationException();
+    }
+
+    [Fact]
+    public async Task A_named_token_check_that_throws_names_the_token_and_starts_nothing()
+    {
+        var store = new FakeTokenStore(new() { ["AgentBridge/agent-token/work"] = "fake-work-pat" });
+
+        var result = await Launcher(WithAccount("copilot", new(false, "work"), new AgentToken("work", "copilot", null)), account: new ThrowingAccount(), tokenStore: store).LaunchAsync(LaunchOf(), "phone");
+
+        Assert.Equal(LaunchOutcome.Refused, result.Outcome);
+        Assert.StartsWith("could not check the account for token 'work'", result.Reason);
+        Assert.DoesNotContain("fake-work-pat", result.Reason);
+        Assert.Empty(starter.Specs);
+    }
+
     [Theory]
     [InlineData("nope")]
     [InlineData("claude-key")]
