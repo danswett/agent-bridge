@@ -51,8 +51,8 @@ public sealed class AcpClient(IAcpLines lines)
                 else if (hasId && id.ValueKind == JsonValueKind.Number && pending.TryRemove(id.GetInt64(), out var call))
                 {
                     // Removed from pending, so any decoding failure must fault the call rather than strand it.
-                    try { _ = m.TryGetProperty("error", out var e) ? call.TrySetException(new AcpException(e.GetProperty("code").GetInt32(), e.GetProperty("message").GetString() ?? ""))
-                        : call.TrySetResult(m.GetProperty("result").Clone()); }
+                    try { _ = m.TryGetProperty("error", out var e) == m.TryGetProperty("result", out var r) ? throw new FormatException() : e.ValueKind != JsonValueKind.Undefined ? call.TrySetException(new AcpException(e.GetProperty("code").GetInt32(), e.GetProperty("message").GetString() ?? ""))
+                        : call.TrySetResult(r.Clone()); }
                     catch (Exception ex) when (ex is KeyNotFoundException or InvalidOperationException or FormatException) { call.TrySetException(new AcpException(-32603, MalformedResponse)); }
                 }
             }
@@ -120,12 +120,16 @@ public sealed record AcpContent(string Type,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] long? Size = null);
 public sealed record AcpPrompt(string SessionId, IReadOnlyList<AcpContent> Prompt);
 public sealed record AcpCancel(string SessionId);
+// _session/steering (Copilot CLI 1.0.128, pre-standard): text into the running turn. promptRequired: an idle session answers so and starts no turn.
+public sealed record AcpSteering(string SessionId, IReadOnlyList<AcpContent> Prompt, [property: JsonPropertyName("_meta")] AcpSteeringMeta Meta);
+public sealed record AcpSteeringMeta(AcpSteeringIdle Steering);
+public sealed record AcpSteeringIdle(string IdleBehavior);
 // https://agentclientprotocol.com/protocol/v1/tool-calls#requesting-permission: the client's answer to session/request_permission.
 public sealed record AcpPermissionOutcome(string Outcome, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? OptionId);
 public sealed record AcpPermissionResult(AcpPermissionOutcome Outcome);
 // The client's answer to elicitation/create: "accept" with the form's content (field name to value), or "decline" or "cancel" without it.
 public sealed record AcpElicitationResult(string Action, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] JsonElement? Content = null);
-[JsonSerializable(typeof(AcpInitialize)), JsonSerializable(typeof(AcpNewSession)), JsonSerializable(typeof(AcpLoadSession)), JsonSerializable(typeof(AcpPrompt)), JsonSerializable(typeof(AcpCancel)),
+[JsonSerializable(typeof(AcpInitialize)), JsonSerializable(typeof(AcpNewSession)), JsonSerializable(typeof(AcpLoadSession)), JsonSerializable(typeof(AcpPrompt)), JsonSerializable(typeof(AcpCancel)), JsonSerializable(typeof(AcpSteering)),
  JsonSerializable(typeof(AcpPermissionResult)), JsonSerializable(typeof(AcpElicitationResult))]
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
 public sealed partial class AcpJson : JsonSerializerContext;
