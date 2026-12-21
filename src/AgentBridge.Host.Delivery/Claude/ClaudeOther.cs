@@ -154,7 +154,8 @@ public static partial class ClaudeOther
     //      unticked; then Down, only while its row is the selected one and ticked or not as the answer has it (the first
     //      send is held instead to the prompt exactly as it was read);
     //   2. the words, only once the free-text row is the selected one, unticked, and the footer offers "enter to confirm";
-    //   3. Enter, only once that row reads as ticked and as the words typed, which moves the selection to Submit;
+    //   3. Enter, only once that row reads as ticked and as the words typed, which moves the selection to Submit (2 and 3
+    //      are each held to the question's own row too, #9124 review);
     //   4. Enter, only once the commit row (Submit, or Next in a form) is the selected row under it and every option and
     //      the free-text row read ticked or not as the answer has them, the free-text row as the words or unticked (walk C,
     //      C4; walk B): Enter sends whatever is ticked then, so a tick changed at the machine in the gap is never sent (#9102
@@ -184,8 +185,8 @@ public static partial class ClaudeOther
         if (words is null) { sends.Add(new(KeyPlan.Down, false, 0, MoveMs, [new(screen.OtherRow, Row(other, true, false, Label))], confirms)); }
         else
         {
-            sends.Add(new(words, false, 0, WordsMs, [new(screen.OtherRow, Row(other, true, false, Label))], confirms));
-            sends.Add(new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, [new(screen.OtherRow, Row(other, true, true, words))], confirms));
+            sends.Add(new(words, false, 0, WordsMs, [screen.Rows[0], new(screen.OtherRow, Row(other, true, false, Label))], confirms));
+            sends.Add(new("", true, ClaudePlanner.FieldEnterDelayMs, ClaudePlanner.AfterFieldMs, [screen.Rows[0], new(screen.OtherRow, Row(other, true, true, words))], confirms));
         }
         List<ScreenRow> sending = [screen.Rows[0], .. field.Options.Select((label, i) => new ScreenRow(screen.OptionRows[i], Row(i, false, ticked.Contains(i), label)))];
         sending.Add(new(screen.OtherRow, words is null ? Row(other, false, false, Label) : Row(other, false, true, words)));
