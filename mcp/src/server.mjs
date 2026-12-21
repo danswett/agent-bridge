@@ -183,11 +183,12 @@ export function createServer(connection) {
     let stage = 'checking';
     try {
       if (!Object.hasOwn(SCHEMAS, name)) throw new PipeError(`Unknown tool ${name}.`);
+      stage = 'validating';
+      validate(name, args); // before the host, as the native server: bad arguments are exit 2 with or without one
+      stage = 'checking';
       const conn = await connection.ensure();
       if (!conn) throw new PipeError('Slipgates is not running on this machine.', 'unavailable');
       if (!allowed(conn, name)) throw new PipeError(`${name} is not available on this connection.`, 'refused');
-      stage = 'validating';
-      validate(name, args);
       stage = 'sent';
       const host = conn.client;
       switch (name) {
