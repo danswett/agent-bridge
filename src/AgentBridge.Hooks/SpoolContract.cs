@@ -301,8 +301,13 @@ public static class SpoolContract
     public static bool FailureExpired(DateTime writtenUtc, DateTimeOffset now) => now.UtcDateTime - writtenUtc > MaxFailureAge;
 
     // Best effort and never throws: a hook never fails the agent for want of a note. False when no note was left.
-    public static bool RecordFailure(string runtimeRoot, string? version, string? exceptionType, DateTimeOffset now, int pid)
+    public static bool RecordFailure(string runtimeRoot, string? version, string? exceptionType, DateTimeOffset now, int pid) =>
+        RecordFailure(runtimeRoot, version, exceptionType, now, pid, out _);
+
+    // expired: how many notes past their age this call removed, for the hook to log (the host never sees them).
+    public static bool RecordFailure(string runtimeRoot, string? version, string? exceptionType, DateTimeOffset now, int pid, out int expired)
     {
+        expired = 0;
         try
         {
             var directory = FailureDirectory(runtimeRoot);
@@ -311,7 +316,7 @@ public static class SpoolContract
             for (var slot = 0; slot < MaxFailures; slot++)
             {
                 // Per slot: one expired note held open or locked must not stop a free slot taking this failure.
-                try { if (new FileInfo(FailureSlot(directory, slot)) is { Exists: true } old && FailureExpired(old.LastWriteTimeUtc, now)) { old.Delete(); } }
+                try { if (new FileInfo(FailureSlot(directory, slot)) is { Exists: true } old && FailureExpired(old.LastWriteTimeUtc, now)) { old.Delete(); expired++; } }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
             if (Enumerable.Range(0, MaxFailures).All(slot => File.Exists(FailureSlot(directory, slot)))) { return false; }

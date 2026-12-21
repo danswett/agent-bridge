@@ -461,6 +461,27 @@ public sealed class HookRunnerTests : IDisposable
         Assert.False(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 8));
     }
 
+    // An expired note a failing run removes never reaches the host, so that run logs its drop.
+    [Fact]
+    public void An_expired_note_a_failing_run_removes_is_logged_by_that_run()
+    {
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        for (var i = 0; i < SpoolContract.MaxFailures; i++) { Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, i)); }
+        File.SetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 1), (_now - SpoolContract.MaxFailureAge - TimeSpan.FromMinutes(1)).UtcDateTime);
+        var env = new HookEnvironment
+        {
+            ExecutableDirectory = Bin,
+            Now = () => _now,
+            Version = "9.9.9",
+            Ancestors = () => throw new InvalidOperationException("boom"),
+        };
+        Heartbeat(TimeSpan.Zero);
+        Invoke("{}", env, "claude", "stop");
+        Assert.Equal(["failed|expired failure note dropped"],
+            Log().Where(l => l.GetProperty("path").GetString() == "failed").Select(l => $"{l.GetProperty("path").GetString()}|{(l.TryGetProperty("reason", out var r) ? r.GetString() : "")}"));
+        Assert.Equal(_now.UtcDateTime, File.GetLastWriteTimeUtc(SpoolContract.FailureSlot(folder, 1)));
+    }
+
     [Fact]
     public void An_expired_note_that_cannot_be_deleted_does_not_stop_a_free_slot()
     {
