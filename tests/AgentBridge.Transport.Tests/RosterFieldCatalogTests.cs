@@ -76,7 +76,7 @@ public sealed class RosterFieldCatalogTests
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"error\":{\"kind\":\"other\"}", "bad-record")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"openAsks\":-1", "bad-record")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"screenIdle\":true", "bad-record")]
-    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"doorbell\":\"doorbellOff:neverReadInbox\"", "ok")]
+    [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"doorbell\":\"doorbellOff:readerUnproven\"", "ok")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"doorbell\":\"off\"", "bad-record")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"screenIdle\":true,\"mainInputReady\":false,\"screenObservedAt\":\"2026-12-11T00:00:00.000Z\"", "ok")]
     [InlineData("\"aaaaaaaaaaaaaaaa\"", "\"working\"", ",\"fieldObservedAt\":{\"state\":\"2026-12-11T00:00:00.000Z\"}", "ok")]

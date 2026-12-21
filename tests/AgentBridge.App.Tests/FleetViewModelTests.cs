@@ -137,15 +137,15 @@ public sealed class FleetViewModelTests
         using var doc = JsonDocument.Parse($$"""
         { "machines": [ { "machine": "{{A}}", "state": "online", "complete": true } ],
           "sessions": [
-            { "machine": "{{A}}", "node": "n1", "state": "idle", "name": "a", "model": "m", "agentKind": "copilot", "doorbell": "doorbellOff:neverReadInbox" },
+            { "machine": "{{A}}", "node": "n1", "state": "idle", "name": "a", "model": "m", "agentKind": "copilot", "doorbell": "doorbellOff:readerUnproven" },
             { "machine": "{{A}}", "node": "n2", "state": "idle", "name": "b", "agentKind": "codex" },
             { "machine": "{{A}}", "node": "n3", "state": "idle", "name": "c", "agentKind": "claude", "doorbell": "doorbellOff:other" },
             { "machine": "{{A}}", "node": "n4", "state": "idle", "name": "d" } ] }
         """);
         var roster = FleetRoster.Read(doc.RootElement)!;
-        Assert.Equal(["doorbellOff:neverReadInbox", null, null, null], roster.Sessions.Select(s => s.Doorbell));
+        Assert.Equal(["doorbellOff:readerUnproven", null, null, null], roster.Sessions.Select(s => s.Doorbell));
         Assert.Equal(["copilot", "codex", "claude", null], roster.Sessions.Select(s => s.AgentKind));
         var rows = FleetViewModel.Build(roster, Now).Cards[0].Running!.Rows;
-        Assert.Equal(["m · doorbell off: never read inbox", "doorbell: none (Codex)", null, null], rows.Select(r => r.Line2));
+        Assert.Equal(["m · doorbell off: reader unproven", "doorbell: none (Codex)", null, null], rows.Select(r => r.Line2));
     }
 }

@@ -78,7 +78,7 @@ public sealed partial class FleetListTests
             launchOffers: () => offer, displayRole: (_, _) => "builder", health: at => new MachineHealth(new("1.2.3", at), new("current", at)),
             screen: (_, _) => new RosterScreenProof(true, true, Started), turnHold: _ => (Started, 2, 1),
             replaces: (_, _) => "0b1c2d3e-4f50-6172-8394-a5b6c7d8e9f0",
-            doorbell: (_, _) => RosterDoorbell.NeverReadInbox);
+            doorbell: (_, _) => RosterDoorbell.ReaderUnproven);
         var sent = new List<JsonElement>();
         Assert.True(await publisher.PublishAsync((r, _) => { sent.Add(r); return Task.CompletedTask; }, relaySupportsSessionId: true, relaySupportsEvidence: true,
             relaySupportsSessionRole: true, relaySupportsLaunchOffers: true, relaySupportsDisplayRole: true, relaySupportsHealth: true, relaySupportsLaneErrors: true,

@@ -101,7 +101,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                     var proof = proofs[s.Id];
                     var counters = relaySupportsSessionHealth ? sessionHealth[s.Id].Known() : null;
                     (string Activation, string Support, object? Error)? durableRow = durable is not null && durable.TryGetValue(s.Id, out var found) ? found : null;
-                    var bell = relaySupportsDoorbell && RosterDoorbell.IsCode(doorbell?.Invoke(s.Id, fields.Process)) ? RosterDoorbell.NeverReadInbox : null;
+                    var bell = relaySupportsDoorbell && RosterDoorbell.IsCode(doorbell?.Invoke(s.Id, fields.Process)) ? RosterDoorbell.ReaderUnproven : null;
                     var row = Admissible(JsonSerializer.SerializeToElement(new
                     {
                         id, node, name = fields.Name,

@@ -8,10 +8,11 @@ public static class RosterDoorbell
 {
     public const string RelayCapability = "rosterDoorbellV1";
     public const string Member = "doorbell";
-    // Its live incarnation never proved a reader (no MCP registration and no CLI inbox read), so its mail goes typed or is held for a probe.
-    public const string NeverReadInbox = "doorbellOff:neverReadInbox";
+    // Its live incarnation has no proven reader (it never read its inbox, or its reader disconnected), so its mail goes typed or is
+    // held for a probe. The receipt's own code (#8562 review: readerUnproven, not never-read).
+    public const string ReaderUnproven = "doorbellOff:readerUnproven";
 
-    public static bool IsCode(string? code) => code == NeverReadInbox;
+    public static bool IsCode(string? code) => code == ReaderUnproven;
 
     // Absent, or a known code.
     public static bool ValidRow(JsonElement row) => !row.TryGetProperty(Member, out var code)

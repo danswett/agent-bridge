@@ -34,7 +34,7 @@ public sealed class FleetDoorbellTests
         var (codex, proven, junk) = (source.Sessions[1].Id, source.Sessions[2].Id, source.Sessions[3].Id);
         // As in production, the mailbox never covers a Codex session, so it never yields a code for one.
         var publisher = new FleetPublisher(source, "machine", time: time,
-            doorbell: (id, _) => id == codex || id == proven ? null : id == junk ? "doorbellOff:other" : RosterDoorbell.NeverReadInbox);
+            doorbell: (id, _) => id == codex || id == proven ? null : id == junk ? "doorbellOff:other" : RosterDoorbell.ReaderUnproven);
         Assert.True(await publisher.PublishAsync(Put, force: true));
         Assert.All(sent[^1].GetProperty("sessions").EnumerateArray(), r =>
         {
@@ -45,7 +45,7 @@ public sealed class FleetDoorbellTests
         Assert.True(await publisher.PublishAsync(Put, force: true, relaySupportsDoorbell: true,
             relaySupportsFieldObservedAt: true, relaySupportsFieldObservedAtV2: true));
         var rows = Rows();
-        Assert.Equal(RosterDoorbell.NeverReadInbox, RosterDoorbell.Read(rows[0]));
+        Assert.Equal(RosterDoorbell.ReaderUnproven, RosterDoorbell.Read(rows[0]));
         Assert.False(rows[0].GetProperty("fieldObservedAt").TryGetProperty("doorbell", out _));
         Assert.All(rows, r => Assert.False(r.TryGetProperty("agentKind", out _)));
         foreach (var i in new[] { 1, 2, 3 }) { Assert.False(rows[i].TryGetProperty("doorbell", out _)); }
@@ -62,7 +62,7 @@ public sealed class FleetDoorbellTests
     {
         var since = time.GetUtcNow();
         FleetSession Row(string node, string? evidence) => new(node, node, "idle", since)
-        { Doorbell = RosterDoorbell.NeverReadInbox, Evidence = evidence is null ? null : SessionEvidence.Read(JsonDocument.Parse(evidence).RootElement) };
+        { Doorbell = RosterDoorbell.ReaderUnproven, Evidence = evidence is null ? null : SessionEvidence.Read(JsonDocument.Parse(evidence).RootElement) };
         var machine = new FleetMachine("machine", true, [Row("agent_bridge_live", null), Row("agent_bridge_stale", """{"stale":true}""")]);
         var list = JsonSerializer.SerializeToElement(Assert.Single(FleetList.Pack("doorbell", [machine], true, since)), ProtocolJson.Options);
         var bells = list.GetProperty("sessions").EnumerateArray().ToDictionary(r => r.GetProperty("node").GetString()!, r => r.TryGetProperty("doorbell", out _));
