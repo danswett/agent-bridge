@@ -29,7 +29,7 @@ static partial class CiPlan
     const string BuildOnceRestore = "dotnet restore AgentBridge.slnx --nologo";
     const string BuildOnceShares = BuildOnceHosted + " && steps.take-build.outputs.taken != 'true' && (matrix.os == 'windows-latest' && matrix.shard == '2' || matrix.os == 'ubuntu-latest' && matrix.shard == '1')";
     // The look, unpack and stage scripts, whole: the manifest check (commit, system, SHA-256) before the unpack is in them.
-    const string BuildOnceScripts = "B39F3D965942056FF9322277903FB51D9889530F833E8FB8AE94E86879DDE74F";
+    const string BuildOnceScripts = "0EF9ACF2819A50E1A88FDDC5C9D7547F05F09DB53955EC259D380A434E920B96";
     const string PublishGate = "publish-gate";
     // The output the plan job sets, outside the selector, when the whole ring must run: it gates
     // nothing by its own name.

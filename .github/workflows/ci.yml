@@ -1130,7 +1130,9 @@ jobs:
             # From here the tree may hold part of a build. The marker outlives this step if it is killed (its timeout, a
             # cancel) or tar fails, and the next step then removes what the tar holds before anything builds on it.
             $null = New-Item -ItemType File (Join-Path $dir 'unpacking')
-            & ($IsWindows ? "$env:SystemRoot\System32\tar.exe" : 'tar') -xf $tar
+            # -m: the files take the time of the unpack, not of the build, or this checkout's newer sources make them stale and a
+            # later dotnet run or build rebuilds over assemblies a test host holds open.
+            & ($IsWindows ? "$env:SystemRoot\System32\tar.exe" : 'tar') -xmf $tar
             if ($LASTEXITCODE) { throw "tar could not unpack it ($LASTEXITCODE)" }
             "taken=true" >> $env:GITHUB_OUTPUT
             Remove-Item -Recurse -Force -LiteralPath $dir

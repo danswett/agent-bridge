@@ -123,6 +123,8 @@ public sealed class CiBuildOnceTests
             var built = Path.Combine(work, "src", "A", "bin", "Release", "net10.0", "a.dll");
             Directory.CreateDirectory(Path.GetDirectoryName(built)!);
             File.WriteAllBytes(built, [1, 2, 3]);
+            // Built before the taker's checkout, as every shared build is.
+            File.SetLastWriteTimeUtc(built, new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc));
 
             Assert.Equal(0, Script("stage-build", work, temp, output, "windows-latest").Exit);
             var (tar, manifest) = (Path.Combine(temp, "product-build", "build.tar"), Path.Combine(temp, "product-build", "manifest.json"));
@@ -154,6 +156,9 @@ public sealed class CiBuildOnceTests
             Assert.Equal(taken, File.Exists(output) && File.ReadAllText(output).Contains("taken=true", StringComparison.Ordinal));
             Assert.Equal(taken, File.Exists(built));
             Assert.True(!taken || File.ReadAllBytes(built).SequenceEqual(new byte[] { 1, 2, 3 }));
+            // Older than the checkout's sources, a taken build is stale to MSBuild: a later dotnet run or build in the shard
+            // rebuilds it over the assemblies its test host holds open (MSB3026).
+            Assert.True(!taken || File.GetLastWriteTimeUtc(built) >= File.GetLastWriteTimeUtc(Path.Combine(work, "tracked.cs")), $"{File.GetLastWriteTimeUtc(built):O}");
             Assert.Equal(!taken, take.Output.Contains("::warning title=product-build::the shared build was not taken", StringComparison.Ordinal));
             Assert.False(Directory.Exists(Path.Combine(temp, "product-build")));
         }
