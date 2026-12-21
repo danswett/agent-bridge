@@ -11,6 +11,11 @@ public enum McpFailure { Unavailable, Refused, Error }
 public sealed class McpToolException(string message, McpFailure kind = McpFailure.Error) : Exception(message)
 {
     public McpFailure Kind { get; } = kind;
+
+    // #8966: a host error without the `refused:` prefix is operational, not a refusal; the CLI's fleet verbs exit 6 for it, not 5.
+    public bool Operational { get; init; }
+
+    public static McpToolException FromHost(string message) => new(message, McpFailure.Refused) { Operational = !message.StartsWith("refused:", StringComparison.Ordinal) };
 }
 
 // The MCP server's one connection to the host's local pipe, with the authority of the agent session that started it and nothing more:
@@ -220,7 +225,7 @@ public sealed class McpHost : IMcpConnection, IAsyncDisposable
     static async Task<JsonElement> Guard(string op, TimeSpan wait, Func<Task<JsonElement>> call, string? token = null)
     {
         try { return await call(); }
-        catch (HostErrorException e) { throw new McpToolException(Scrub(e.Message, token), McpFailure.Refused); }
+        catch (HostErrorException e) { throw McpToolException.FromHost(Scrub(e.Message, token)); }
         catch (TimeoutException) { throw new McpToolException($"The {Product.HostName} did not answer {op} in time.", McpFailure.Unavailable); }
         catch (IOException) { throw new McpToolException($"The connection to the {Product.HostName} closed.", McpFailure.Unavailable); }
         catch (MessageTooLargeException) { throw new McpToolException("The message is too large for the host pipe."); }

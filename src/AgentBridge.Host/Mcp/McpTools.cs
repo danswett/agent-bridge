@@ -303,7 +303,7 @@ public static class McpTools
         List<JsonElement> found;
         try { found = await SessionsFindCommands.FindNameAsync((op, data) => host.CallAsync(op, data, ct: ct), name, machine); }
         catch (Exception e) when (e is AgentBridge.Local.HostErrorException or InvalidDataException or KeyNotFoundException or InvalidOperationException or FormatException)
-        { throw new McpToolException(e.Message, McpFailure.Refused); }
+        { throw McpToolException.FromHost(e.Message); }
         return found.Count switch
         {
             0 => new JsonObject { ["result"] = "notFound" },

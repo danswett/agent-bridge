@@ -89,7 +89,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             if (current is { IsOpen: true }) { return current; }
             current = null;
             if (McpEndpoint.Resolve(env) is not { } where) { return null; }
-            try { current = await McpHost.OpenAsync(where, McpHost.TokenFrom(env), ct: ct); } catch (McpToolException) { current = null; }
+            // A refused hello (a rejected token) stays a refusal for a tool call, as the CLI's; tools/list still shows none.
+            try { current = await McpHost.OpenAsync(where, McpHost.TokenFrom(env), ct: ct); } catch (McpToolException e) when (e.Kind != McpFailure.Refused) { current = null; }
             return current;
         }
         await new McpServer(Ensure, McpEndpoint.ProfileFolder(env) ?? "").RunAsync(input, output, ct);
@@ -198,8 +199,10 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
     async Task<JsonObject> ListAsync()
     {
         var tools = new JsonArray();
-        // No host: stay quiet so the agent falls back.
-        if (await Connect() is { } conn)
+        // No host, or one that refused this process: stay quiet so the agent falls back.
+        IMcpConnection? conn;
+        try { conn = await Connect(); } catch (McpToolException e) when (e.Kind == McpFailure.Refused) { conn = null; }
+        if (conn is not null)
         {
             foreach (var tool in Tools.Where(t => Allowed(conn, t)))
             {
@@ -390,6 +393,12 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 { throw new McpToolException($"Native launch does not support argument {unsupported}."); }
                 break;
             case "read_launch_result": RequestKey(); Machine(); break;
+            case "find_fleet_session" when a.ContainsKey("sessionId") && !a.ContainsKey("name"):
+                // As sessions find --session-id: an exact session id and device pin, or exit 2 before the host.
+                if (a["sessionId"] is not JsonValue sid || !sid.TryGetValue<string>(out var id) || !Fleet.FleetSessionMatch.IsId(id))
+                { throw new McpToolException("sessionId must be an exact session id."); }
+                Machine();
+                break;
             case "find_fleet_session" when a.ContainsKey("name"):
                 if (a.Select(p => p.Key).FirstOrDefault(k => k is not ("name" or "machine")) is { } mixed)
                 { throw new McpToolException($"A name lookup takes only name and machine, not {mixed}."); }

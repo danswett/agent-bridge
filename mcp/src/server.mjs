@@ -89,11 +89,11 @@ const UNATTRIBUTED_OK = new Set(['list_agent_sessions', 'read_agent_session']);
 
 // #8966: the exit code each tool's CLI verb gives for the same failure, as the native server's DoorOutcomes. Additive: a failure of a
 // tool with a row carries structuredContent.exit_code; reply and the launch tools have no row yet.
-const SESSION_CODES = { arguments: 2, refusedBeforeSend: 1, refused: 1, unavailable: 1, failed: 1 };
-const FLEET_CODES = { arguments: 2, refusedBeforeSend: 5, refused: 5, unavailable: 6, failed: 6 };
+const SESSION_CODES = { arguments: 2, refusedBeforeSend: 1, refused: 1, hostError: 1, unavailable: 1, failed: 1 };
+const FLEET_CODES = { arguments: 2, refusedBeforeSend: 5, refused: 5, hostError: 6, unavailable: 6, failed: 6 };
 const EXIT_CODES = { list_agent_sessions: SESSION_CODES, read_agent_session: SESSION_CODES, read_agent_usage: SESSION_CODES, get_launch_options: FLEET_CODES };
 const outcome = (error, stage) => stage === 'validating' ? 'arguments'
-  : error?.kind === 'refused' ? (stage === 'sent' ? 'refused' : 'refusedBeforeSend')
+  : error?.kind === 'refused' ? (stage !== 'sent' ? 'refusedBeforeSend' : error.operational ? 'hostError' : 'refused')
   : error?.kind === 'unavailable' ? 'unavailable' : 'failed';
 
 const allowed = (conn, name) => new Set(conn.hello?.capabilities ?? []).has(NEEDS[name]) && (Boolean(conn.principal) || UNATTRIBUTED_OK.has(name));
@@ -146,7 +146,7 @@ function validate(name, args) {
   }
 }
 
-/** A lazily (re)connected host. Returns null from `ensure` when there is none. */
+/** A lazily (re)connected host. Returns null from `ensure` when there is none; throws a host's refusal (a rejected token). */
 export function createConnection({ env = process.env, open = openHost, endpoint = () => resolveEndpoint(env) } = {}) {
   let current = null;
   const ensure = async () => {
@@ -155,8 +155,9 @@ export function createConnection({ env = process.env, open = openHost, endpoint 
     if (!where) return (current = null);
     try {
       current = await open({ endpoint: where, token: env.AGENT_BRIDGE_TOKEN?.trim() || undefined });
-    } catch {
+    } catch (error) {
       current = null;
+      if (error?.kind === 'refused') throw error; // as the CLI: a rejected token is a refusal, not an absent host
     }
     return current;
   };
@@ -168,8 +169,8 @@ export function createServer(connection) {
   const server = new Server({ name: 'slipgates', version: '0.1.0' }, { capabilities: { tools: {} }, instructions: INSTRUCTIONS });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
-    const conn = await connection.ensure();
-    if (!conn) return { tools: [] }; // no host: stay quiet so the agent falls back
+    const conn = await connection.ensure().catch((error) => { if (error?.kind === 'refused') return null; throw error; });
+    if (!conn) return { tools: [] }; // no host, or one that refused this process: stay quiet so the agent falls back
     const tools = Object.keys(SCHEMAS)
       .filter((name) => allowed(conn, name))
       .map((name) => ({ name, description: DESCRIPTIONS[name], inputSchema: SCHEMAS[name],

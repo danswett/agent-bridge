@@ -643,7 +643,52 @@ public sealed class McpServerTests
         var absent = await RunAsync(With(null), Call(1, "list_fleet_roles"));
         Assert.All(replies.Concat(absent), r => Assert.True((bool?)r["result"]!["isError"]));
         Assert.Equal<int?>([2, 1], replies.Concat(absent).Select(Code));
-    }    [Fact]
+    }
+
+    // #8966 S2, on the production connection: a rejected token stays a refusal (5, not "not running" 6), a host error without the
+    // refused: prefix is operational (6), and a find by session id checks the id and device pin before the host (2), as the CLI.
+    [Theory]
+    [InlineData("bad", "get_launch_options", "{}", 5)]
+    [InlineData("bad", "list_agent_sessions", "{}", 1)]
+    [InlineData("tok", "get_launch_options", "{}", 6)]
+    [InlineData("tok", "list_fleet_sessions", "{}", 5)]
+    [InlineData("tok", "find_fleet_session", "{\"sessionId\":\"Old name\"}", 2)]
+    [InlineData("tok", "find_fleet_session", "{\"sessionId\":\"0123456789abcdef\",\"machine\":\"m\"}", 2)]
+    public async Task On_the_stdio_connection_a_failure_keeps_the_kind_its_CLI_verb_reports(string token, string tool, string args, int exit)
+    {
+        var root = Directory.CreateTempSubdirectory("mcp-kind-").FullName;
+        var endpoint = LocalEndpoint.For(Directory.CreateDirectory(Path.Combine(root, "default")).FullName);
+        var ops = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        await using var host = LocalServer.Start(endpoint, (_, op, data) =>
+        {
+            ops.Enqueue(op);
+            return op switch
+            {
+                "agent.hello" when data.GetProperty("token").GetString() == "bad" => throw new InvalidOperationException("refused: invalidToken"),
+                "agent.hello" => Task.FromResult<object?>(new { principal = "agent:m/s" }),
+                "launch.options" => throw new InvalidOperationException("registry-get: disk"),
+                "fleet.list" => throw new InvalidOperationException("refused: no"),
+                _ => Task.FromResult<object?>(new { protocol = 1, machine = new { id = "00000000000000000000000000000001", name = "test", os = "windows", hostVersion = "0" }, capabilities = new[] { "sessions.read", "launch.options", "fleet.list" } }),
+            };
+        });
+        var (input, output) = (new Pipe(), new Pipe());
+        var running = McpServer.RunStdioAsync(k => k == "AGENT_BRIDGE_ROOT" ? root : k == "AGENT_BRIDGE_TOKEN" ? token : null, input.Reader.AsStream(), output.Writer.AsStream());
+        var send = new StreamWriter(input.Writer.AsStream()) { AutoFlush = true };
+        var receive = new StreamReader(output.Reader.AsStream());
+        await send.WriteLineAsync(List);
+        var listed = Names(JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!);
+        await send.WriteLineAsync(Call(2, tool, args));
+        var reply = JsonNode.Parse((await receive.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)!;
+        send.Close();
+        Assert.Equal(0, await running.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(token == "bad", listed.Length == 0);
+        Assert.True((bool?)reply["result"]!["isError"]);
+        Assert.Equal(exit, (int?)reply["result"]!["structuredContent"]?["exit_code"]);
+        if (exit == 2) { Assert.DoesNotContain("fleet.find", ops); }
+        Directory.Delete(root, true);
+    }
+
+    [Fact]
     public async Task A_host_that_fails_a_call_gives_an_error_result_with_its_words_and_the_server_goes_on()
     {
         var conn = new Conn("agent:m/s", "sessions.read") { Answer = op => throw new McpToolException("the host said no", McpFailure.Refused) };

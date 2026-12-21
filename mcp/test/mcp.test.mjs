@@ -490,3 +490,31 @@ test('a failure carries the exit code its CLI verb gives the same outcome', asyn
   assert.deepEqual([await code(absent, 'list_agent_sessions', {}), await code(absent, 'get_launch_options', {}),
     await code(absent, 'read_agent_session', {})], [1, 6, 2]); // arguments are checked before the host, as native
 });
+
+// #8966: as the CLI, a host error without the refused: prefix is operational (6, not 5), and a rejected token is a refusal (5, not
+// the absent host's 6) while tools/list still shows none.
+test('a failure keeps the kind the CLI reports: operational host error and rejected token', async (t) => {
+  let options = 'registry-get: disk';
+  const host = await fakeHost({ hello: () => ({ capabilities: ['sessions.read', 'sessions.launch'] }), 'agent.hello': () => ({ principal: 'p' }),
+    'launch.options': () => { throw new Error(options); } });
+  t.after(() => host.close());
+  const { client, connection } = await clientFor(host);
+  t.after(() => connection.close());
+  const operational = await client.callTool({ name: 'get_launch_options', arguments: {} });
+  options = 'refused: no';
+  const refused = await client.callTool({ name: 'get_launch_options', arguments: {} });
+  assert.deepEqual([operational.structuredContent?.exit_code, refused.structuredContent?.exit_code], [6, 5]);
+  const rejecting = await fakeHost({ hello: () => ({ capabilities: ['sessions.read', 'sessions.launch'] }),
+    'agent.hello': () => { throw new Error('refused: invalidToken'); } });
+  t.after(() => rejecting.close());
+  const bad = await clientFor(rejecting);
+  t.after(() => bad.connection.close());
+  assert.deepEqual((await bad.client.listTools()).tools, []);
+  const codes = [];
+  for (const name of ['get_launch_options', 'list_agent_sessions']) {
+    const r = await bad.client.callTool({ name, arguments: {} });
+    assert.equal(r.isError, true);
+    codes.push(r.structuredContent?.exit_code);
+  }
+  assert.deepEqual(codes, [5, 1]);
+});
