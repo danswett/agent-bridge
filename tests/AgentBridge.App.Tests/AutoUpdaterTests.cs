@@ -5846,7 +5846,7 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(("0.1.0", betweenTurns ? null : Press), (prefs.UpdatedFrom, prefs.UpdateRequest));
     }
 
-    // #9035 (VM6, 16325 to 16349): the host refused every stop for a delivery, so every try ended silently after the
+    // #9035 (vm0X, 16325 to 16349): the host refused every stop for a delivery, so every try ended silently after the
     // first hold, and nothing said so. Each hold is logged, and holds refusing every try past their bound are "Needs you".
     [Fact]
     [Trait("Category", "Network")]
