@@ -193,8 +193,8 @@ export class ScrollFollow {
     const fresh = this.#unreadTurns.filter((t) => !this.#announcedTurns.has(t.id));
     if (fresh.length) {
       for (const t of fresh) { this.#announcedTurns.add(t.id); }
-      const turn = fresh.at(-1);
-      const automatic = ['scheduled', 'notification'].includes(turn.kind) || ['schedule', 'notification'].includes(turn.prompt?.from);
+      // Any owner reply in the batch is the one worth naming.
+      const automatic = fresh.every((t) => ['scheduled', 'notification'].includes(t.kind) || ['schedule', 'notification'].includes(t.prompt?.from));
       const count = this.#unreadTurns.length;
       this.#unreadAnnounce.textContent = `${automatic ? 'Scheduled run replied' : 'New reply'}. ${count} new ${count === 1 ? 'reply' : 'replies'}.`;
     }
