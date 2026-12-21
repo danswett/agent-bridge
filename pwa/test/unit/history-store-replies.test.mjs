@@ -364,3 +364,23 @@ test('late text of turn A stays under A, in order, while B and C arrive; B and C
   assert.equal(held[1].live.response ?? null, null);
   assert.equal(held[2].live.response ?? null, null);
 });
+
+// #9100: how many replies the host recorded, asked for with the newest page only, of a host that offers it.
+for (const offered of [true, false]) {
+  test(`the newest page ${offered ? 'asks for' : 'does not ask for'} the host's reply count, and an earlier page never does`, async () => {
+    const asked = [];
+    const at = new Date().toISOString();
+    const page = (n, before) => ({ turns: [{ id: turn(n), at, prompt: { text: `p${n}` }, parts: [], partsMore: 0, truncated: false, unreadable: false }], before, start: before ? null : { at, limited: false }, partial: false, replyCount: offered ? 4 : null, lastReplyTurn: offered ? turn(n) : null });
+    const client = {
+      closed: false,
+      capabilities: [HISTORY.capability, ...(offered ? [HISTORY.repliesCapability] : [])],
+      history: async (id, options) => { asked.push(options); return options.before ? page(1, null) : page(2, 'c1'); },
+    };
+    const store = new HistoryStore({ current: () => ({ client }) });
+    const opened = await store.open('h', ID);
+    assert.deepEqual(opened.replies, offered ? { count: 4, lastTurn: turn(2) } : null);
+    await store.loadEarlier('h', ID);
+    assert.deepEqual(asked.map((o) => o.replies), [offered ? true : undefined, undefined]);
+    assert.deepEqual(store.get('h', ID).replies, offered ? { count: 4, lastTurn: turn(2) } : null, 'an earlier page keeps the newest page\'s count');
+  });
+}

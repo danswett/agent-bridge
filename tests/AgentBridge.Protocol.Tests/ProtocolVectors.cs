@@ -1224,6 +1224,8 @@ public static class ProtocolVectors
             .Valid("the-newest-page", new HistoryRequest { Id = SessionId })
             .Valid("an-earlier-page", new HistoryRequest { Id = SessionId, Before = Cursor, Limit = 20 })
             .Valid("the-most-a-page-holds", new HistoryRequest { Id = SessionId, Limit = HistoryLimits.MaxTurns })
+            // Only the newest page answers it, and only from a host that offers sessions.history.replies (#9100).
+            .Valid("the-newest-page-with-its-replies", new HistoryRequest { Id = SessionId, Replies = true })
             .Refused("no-turns", new HistoryRequest { Id = SessionId, Limit = 0 })
             .Refused("more-than-a-page-holds", new HistoryRequest { Id = SessionId, Limit = HistoryLimits.MaxTurns + 1 })
             .Refused("a-blank-session", new HistoryRequest { Id = " " })
@@ -1280,6 +1282,11 @@ public static class ProtocolVectors
             .Valid("the-start-of-the-session", new HistoryResult { Turns = [Whole], Start = new HistoryStart { At = T0 } })
             .Valid("the-most-a-host-serves", new HistoryResult { Turns = [Whole], Start = new HistoryStart { Limited = true } })
             .Valid("no-messages-yet", new HistoryResult { Turns = [], Start = new HistoryStart { At = T0 } })
+            .Valid("the-newest-page-with-its-replies", new HistoryResult { Turns = [Scheduled], Start = new HistoryStart { At = T0 }, ReplyCount = 1, LastReplyTurn = TurnB })
+            // The host recorded replies, but the newest is on no turn it served (#9100).
+            .Valid("a-recorded-reply-the-page-does-not-show", new HistoryResult { Turns = [Scheduled], Before = Cursor, ReplyCount = 7 })
+            .Reads("a-reply-count-that-is-not-a-number", Broken(new HistoryResult { Turns = [], Before = Cursor, ReplyCount = 3 }, j => j["replyCount"] = "3"))
+            .Reads("a-last-reply-turn-that-is-not-text", Broken(new HistoryResult { Turns = [], Before = Cursor, ReplyCount = 3, LastReplyTurn = TurnB }, j => j["lastReplyTurn"] = 4))
             .Valid("partial", new HistoryResult { Turns = [new HistoryTurn { Id = TurnA, At = T0, Unreadable = true }, Scheduled], Before = Cursor, Partial = true })
             .Valid("missing", HistoryResult.Gone)
             .Valid("stale", HistoryResult.StaleCursor)

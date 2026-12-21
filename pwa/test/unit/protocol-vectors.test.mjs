@@ -401,7 +401,7 @@ const BUILDS = {
   HistoryRequest: {
     build: async (j) => {
       const t = fakeTransport();
-      const p = new HostClient(t, { timeoutMs: 1000 }).history(j.id, { before: j.before, limit: j.limit });
+      const p = new HostClient(t, { timeoutMs: 1000 }).history(j.id, { before: j.before, limit: j.limit, replies: j.replies });
       await respond(t, 'session.history', { missing: true });
       await p;
       return t.lastRequest('session.history').data;
