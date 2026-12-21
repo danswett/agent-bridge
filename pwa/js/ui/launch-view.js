@@ -819,7 +819,7 @@ export class LaunchPanel {
   #pending(entry) { return launchPending(entry); }
 
   async #press() {
-    const target = this.#target;
+    let target = this.#target;
     if (!target || !this.#options || target.held) { return; }
     if (this.#pending(this.service.get(target.hostId)) || this.#signing) { return; }
     const launch = this.settings();
@@ -861,7 +861,13 @@ export class LaunchPanel {
         this.#signing = false;
         this.#lock();
       }
-      if (this.#selection !== selection || this.#target !== target) { return; }
+      // The same machine still picked: a presence update meanwhile replaces its target object, not the choice (#9086).
+      if (this.#selection !== selection) { return; }
+      if (!this.#target || this.#target.held || this.#target.inspectOnly) {
+        this.#local({ text: `Not launched: ${target.machineName} can't take a launch now.`, tone: 'bad' });
+        return;
+      }
+      target = this.#target;
     }
     if (launch.transfer) {
       // Signed once, for this press: a resend carries the same command, which the machine the
