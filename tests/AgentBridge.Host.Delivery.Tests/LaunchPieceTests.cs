@@ -74,6 +74,10 @@ public sealed class LaunchPieceTests : IDisposable
         Assert.Equal(["--session-id", "S", "--model", "opus", "--effort", "max", "--autocompact", "1m", "--dangerously-skip-permissions", "--", "--not-a-flag"],
             Launchers.Arguments(L("claude"), "S", false, "opus", "max", "1m", true, [], "", "--not-a-flag"));
         Assert.Equal(["--resume", "S"], Launchers.Arguments(L("claude"), "S", true, "", "", "", false, [], "", ""));
+        // #1008: a person's yes to Claude's Bypass Permissions warning, and only with Allow all.
+        Assert.Equal(["--session-id", "S", "--dangerously-skip-permissions", "--settings", Launchers.SkipBypassWarning, "--", "go"],
+            Launchers.Arguments(L("claude"), "S", false, "", "", "", true, [], "", "go", bypassAccepted: true));
+        Assert.Equal(["--session-id", "S", "--", "go"], Launchers.Arguments(L("claude"), "S", false, "", "", "", false, [], "", "go", bypassAccepted: true));
     }
 
     [Fact]

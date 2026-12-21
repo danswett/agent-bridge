@@ -114,6 +114,9 @@ public static class Launchers
         _ => new([], [], []),
     };
 
+    // Claude's own setting for its Bypass Permissions warning, which it reads from --settings and user settings but not a project's.
+    public const string SkipBypassWarning = """{"skipDangerousModePermissionPrompt":true}""";
+
     // The command line for a session, kept apart from starting it so it can be asserted on
     // without starting anything: agent-ha-bridge's Get-BridgeNewSessionArguments, exactly.
     //   * Copilot and Agency: --session-id <id> --banner, model, effort, context, --allow-all,
@@ -129,7 +132,7 @@ public static class Launchers
     // Model, effort and context are already validated against what the agent offers; empty
     // means pass nothing. The prompt is already flattened to one line (LaunchProtocol.Flatten).
     public static IReadOnlyList<string> Arguments(Launcher launcher, string sessionId, bool resume, string model, string effort, string context,
-        bool allowAll, IReadOnlyList<string> extras, string profile, string prompt, bool oneShot = false, string name = "")
+        bool allowAll, IReadOnlyList<string> extras, string profile, string prompt, bool oneShot = false, string name = "", bool bypassAccepted = false)
     {
         var args = new List<string>();
         var extra = extras.Where(e => !string.IsNullOrWhiteSpace(e)).ToList();
@@ -141,6 +144,8 @@ public static class Launchers
                 if (effort.Length > 0) { args.AddRange(["--effort", effort]); }
                 if (context.Length > 0) { args.AddRange(["--autocompact", context]); }
                 if (allowAll) { args.Add("--dangerously-skip-permissions"); }
+                // A person's own yes to the warning, given from their device (#1008): for this session only, never written to their settings.
+                if (allowAll && bypassAccepted) { args.AddRange(["--settings", SkipBypassWarning]); }
                 args.AddRange(extra);
                 if (prompt.Length > 0) { args.AddRange(["--", prompt]); }
                 return args;

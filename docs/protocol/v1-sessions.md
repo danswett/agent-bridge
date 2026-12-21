@@ -110,6 +110,7 @@ with the wrong type):
 | `RestoreSession`, `RestoreRunSession` | `id` | |
 | `LaunchDefaults`, `LaunchedWith` | | `permissions` |
 | `LaunchRequest`, `LaunchedWith` | | `mcpProfiles` (whole) |
+| `LaunchRequest` | | `bypass` (whole) |
 | `LaunchedTransfer` | `from` | |
 | `TrustQuestion` | | `id`, `agent`, `kind`, `folder`, `root`, `rootNote`, `warning`, `answerable` |
 | `SignedCommand` ([v1-transfer.md](v1-transfer.md)) | | `body`, `by`, `mac` |

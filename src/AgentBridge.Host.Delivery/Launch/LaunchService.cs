@@ -97,6 +97,9 @@ public interface ISessionLauncher
 
     // The devices approved at the machine to answer from (LaunchService.TrustDevices).
     IReadOnlyCollection<string> TrustDevices => [];
+
+    // launch.remoteFolderTrust as it is now (LaunchService.RemoteFolderTrust).
+    bool RemoteFolderTrust => false;
 }
 
 public sealed class LaunchServiceOptions
@@ -1033,7 +1036,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // Everything a launch was settled on before it starts.
     sealed record Plan(Launcher Launcher, string Executable, string Directory, string? Workspace, WorkspaceConfig? Isolated, ResumeEntry? Resume,
-        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null, string? Replaces = null);
+        string Where, string Profile, string Model, string Effort, string Context, bool AllowAll, string Prompt, LaunchTransfer? Transfer = null, string? Role = null, string? CoordinatorRole = null, string? SessionRole = null, bool OneShot = false, string? DisplayRole = null, string? AgentScope = null, string? Name = null, string? Replaces = null, string? BypassBy = null);
 
     // ct: a restore's, cancelled as the host stops or its caller withdraws it. Honoured until the
     // agent is started, never after: a started session is followed whatever happens.
@@ -1726,7 +1729,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var allowAll = (r.Permissions ?? Config.Permissions) == LaunchProtocol.AllowAll;
 
         return (new Plan(launcher, resolved.Executables[launcher.Id], directory, workspace?.Label, workspace?.Isolate == true ? workspace : null, resume, where,
-            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName, r.Replaces), null);
+            profile, model, effort, context, allowAll, LaunchProtocol.Flatten(r.Prompt), r.Transfer, r.Role, r.CoordinatorRole, r.SessionRole, r.OneShot == true, r.DisplayRole, r.AgentScope, r.FleetName, r.Replaces, r.BypassBy), null);
     }
 
     // No account checker is a refusal, not a pass: production always wires one, and a launch must
@@ -2055,8 +2058,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             // empty prompt keeps the session idle.
             if (!restoring && plan.Resume is null && plan.Launcher.Kind == AgentKind.Copilot && prompt.Length > 0 && sessionId.Length > 0
                 && !verifying.ContainsKey(key) && options.InboxReadAtLaunch?.Invoke(fleet) == true) { prompt = FleetInboxPrompt.For(sessionId, options.HostProfile, prompt); }
+            // #1008: Claude's Bypass Permissions warning goes unasked only when the person said yes to it from their own approved device for this
+            // launch (SessionService checked the command); an agent's, a fleet or a pipe launch keeps it for a person at the machine.
+            var bypassBy = plan.AllowAll && plan.Launcher.Tuning == "claude" && plan.BypassBy is { } by && by == principal && agentPrincipal is null && !fleet && !restoring
+                && RemoteFolderTrust && TrustDevices.Contains(by) ? by : null;
+            if (bypassBy is not null) { log($"launch {Short(key)}: Claude's Bypass Permissions warning accepted from device {bypassBy[..Math.Min(8, bypassBy.Length)]}"); }
             var args = Launchers.Arguments(plan.Launcher, sessionId, plan.Resume is not null || newId is not null, plan.Model, plan.Effort, plan.Context, plan.AllowAll,
-                extras, plan.Profile, prompt, plan.OneShot, name: plan.Name ?? "");
+                extras, plan.Profile, prompt, plan.OneShot, name: plan.Name ?? "", bypassAccepted: bypassBy is not null);
             var environment = AgentEnvironment.For(options.CopilotHome, options.ClaudeHome,
                 options.CodexHome, options.ClaudeConfigDirExplicit, locator.ChildPath(),
                 ReplyUrl());

@@ -1043,6 +1043,14 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
         {
             return new LaunchResult(LaunchOutcome.Refused, $"a session from another machine is brought in through the relay, from {Product.Name}");
         }
+        // #1008: a Bypass Permissions yes is a person's, from their own device through the relay; never this machine's pipe.
+        if (request.Bypass is { } bypass)
+        {
+            var refusal = channel is not SecureChannel || TrustAnswers is null ? "Claude's Bypass Permissions warning is confirmed only from a person's device, through the relay"
+                : TrustAnswers.BypassRefusal(channel.PeerId, bypass, request.Request);
+            if (refusal is not null) { return new LaunchResult(LaunchOutcome.Refused, refusal); }
+            request = request with { BypassBy = channel.PeerId };
+        }
         var result = audit is null ? await launcher!.LaunchAsync(request, channel.PeerId)
             : await GateLaunchAudit.LaunchAsync(launcher!, request, channel.PeerId, audit,
                 ingress ?? new("local", "person-client", "person:local", audit.ControlWriterRun));

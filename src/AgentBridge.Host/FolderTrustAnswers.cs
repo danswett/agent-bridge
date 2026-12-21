@@ -43,27 +43,44 @@ public sealed class FolderTrustAnswers(P256KeyPair key, ISessionLauncher launche
         catch (JsonException e) { throw new ArgumentException($"{TrustProtocol.Answer} could not be read: {e.Message}"); }
         if (request?.Command is null || request.Question is null || request.Choice is null) { throw new ArgumentException($"{TrustProtocol.Answer} needs a question, a choice and a command"); }
         if (request.Choice is not (TrustProtocol.Trust or TrustProtocol.Quit)) { return Refused(peer, $"the choice is '{TrustProtocol.Trust}' or '{TrustProtocol.Quit}'"); }
-        if (Volatile.Read(ref presence) is not { } devices) { return Refused(peer, "this machine is not connected to the relay now"); }
-
-        var (c, problem) = SignedCommands.Verify(key, request.Command, TrustProtocol.Action(request.Choice), time.GetUtcNow());
+        var (c, signer, problem) = Check(peer, request.Command, TrustProtocol.Action(request.Choice), request.Question);
         if (c is null) { return Refused(peer, problem!); }
-        if (Trust is { } trust && (!trust.HasRole(peer, TrustedPeerStore.Person) || !trust.PersonKey(request.Command.By)))
+        return await launcher.AnswerTrustAsync(Guid.Parse(c.Request), request.Question, request.Choice == TrustProtocol.Trust, peer, $"{signer!.Kind} {peer[..8]}");
+    }
+
+    // #1008: why a launch's Bypass Permissions yes is not a person's own, for this launch and the warning their device showed; null when it is.
+    // The same checks as a folder-trust answer, with launch.remoteFolderTrust on and the device approved at the machine.
+    public string? BypassRefusal(string peer, SignedCommand command, string request)
+    {
+        var (c, _, problem) = launcher.RemoteFolderTrust ? Check(peer, command, TrustProtocol.Bypass, request)
+            : (null, null, "Bypass Permissions is confirmed from a device only while launch.remoteFolderTrust is on; answer at the machine");
+        problem ??= !launcher.TrustDevices.Contains(peer) ? LaunchService.NotApproved(peer)
+            : c!.Request != request ? "the command is for another launch"
+            : c.Target.Shown != TrustProtocol.BypassShown ? "the command is not for the Bypass Permissions warning this machine shows" : null;
+        if (problem is not null) { log($"bypass confirmation refused from {peer[..Math.Min(8, peer.Length)]}: {problem}"); }
+        return problem;
+    }
+
+    (CommandBody? Command, PresenceEntry? Signer, string? Problem) Check(string peer, SignedCommand command, string action, string target)
+    {
+        if (Volatile.Read(ref presence) is not { } devices) { return (null, null, "this machine is not connected to the relay now"); }
+        var (c, problem) = SignedCommands.Verify(key, command, action, time.GetUtcNow());
+        if (c is null) { return (null, null, problem!); }
+        if (Trust is { } trust && (!trust.HasRole(peer, TrustedPeerStore.Person) || !trust.PersonKey(command.By)))
         {
-            return Refused(peer, "only an independently pinned person key may answer folder trust");
+            return (null, null, "only an independently pinned person key may answer folder trust");
         }
         var me = Wire.DeviceId(key.Public);
-        if (c.To != me) { return Refused(peer, "the command is for another machine to act on"); }
-        if (c.Target.Session != request.Question) { return Refused(peer, "the command is for another question"); }
+        if (c.To != me) { return (null, null, "the command is for another machine to act on"); }
+        if (c.Target.Session != target) { return (null, null, "the command is for another question"); }
         // The device that signed is the one asking, and a person's: a machine of the account can
         // make a key and sign with it, so the MAC alone says nothing about who pressed.
-        if (c.Principal.Device != peer) { return Refused(peer, "the command must come from the device that signed it"); }
-        if (c.Principal.Device == me) { return Refused(peer, "this machine cannot answer for a person"); }
+        if (c.Principal.Device != peer) { return (null, null, "the command must come from the device that signed it"); }
+        if (c.Principal.Device == me) { return (null, null, "this machine cannot answer for a person"); }
         // One reading of the relay's list, which it replaces as devices come and go: the device
         // checked is the device named.
         var signer = devices().FirstOrDefault(d => d.Id == peer);
-        if (NotAPerson(signer) is { } who) { return Refused(peer, who); }
-
-        return await launcher.AnswerTrustAsync(Guid.Parse(c.Request), request.Question, request.Choice == TrustProtocol.Trust, peer, $"{signer!.Kind} {peer[..8]}");
+        return NotAPerson(signer) is { } who ? (null, null, who) : (c, signer, null);
     }
 
     // Why this device cannot answer by what the relay lists it as, or null for a person's device
