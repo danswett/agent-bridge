@@ -1186,17 +1186,20 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
 
     // #8742 P1 (Q17): a Codex box is read back only within what its interrupted send wrote, as Claude's is: a person's matching
     // characters past that count are not the host's, so the real Clear keys are never pressed; exactly that count comes out.
+    // #8537 review: nor is a person's trailing non-ASCII space after it, which a Unicode trim would read as padding.
     [Theory]
-    [InlineData(8, false)]
-    [InlineData(5, true)]
-    public async Task A_stopped_Codex_lane_handoff_takes_out_only_what_its_interrupted_send_wrote(int shown, bool cleared)
+    [InlineData("journal ", false)]
+    [InlineData("journ", true)]
+    [InlineData("journ\u00A0", false)]
+    [InlineData("journ\u3000", false)]
+    public async Task A_stopped_Codex_lane_handoff_takes_out_only_what_its_interrupted_send_wrote(string shown, bool cleared)
     {
         Fixture.Append(claude, Claude.Assistant(second++, "end_turn", Claude.Text("Done.")));
         await source.RefreshAsync();
         console.Rows = CodexIdle();
         var frame = "journal envelope q1 " + new string('x', 110);
         bool Clears(KeyPlan plan) => plan.Sends is [{ Text: "", Submit: SubmitKey.Clear }];
-        console.OnInject = plan => console.Rows = Clears(plan) ? CodexIdle() : CodexIdle(frame[..shown]);
+        console.OnInject = plan => console.Rows = Clears(plan) ? CodexIdle() : CodexIdle(shown);
         console.Result = plan => Clears(plan) ? null
             : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
         var result = await Replier().ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = frame,

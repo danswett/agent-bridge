@@ -129,6 +129,9 @@ public partial class ClaudeAndCodexPlannerTests
     [InlineData(new[] { "› journal enve", "  lope q1" }, false)]
     [InlineData(new[] { "› journal enve", "   lope q1" }, false)]
     [InlineData(new[] { "› journal", "  envelope q1" }, false)]
+    [InlineData(new[] { "› journal envelope\u00A0" }, false)] // #8537 review: a person's trailing non-ASCII space is not padding
+    [InlineData(new[] { "› journal envelope\u2003" }, false)]
+    [InlineData(new[] { "› journal envelope" }, true)]
     public void A_Codex_take_back_claims_only_a_one_row_box(string[] box, bool claimed)
     {
         var found = CodexComposer.Find(["• Done.", "", .. box, "", "  GPT-6.1-Sol default · ~\\repo · Fix it", ""])!;
