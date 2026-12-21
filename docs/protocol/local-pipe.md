@@ -722,7 +722,9 @@ See [the audit log](../host-config.md#the-agent-audit-log).
 
 ### `agent.receipt` (AP5-lite)
 
-Pipe foundation A is merged; sender B is **NOT YET BUILT**, so normal hosts refuse this op as unavailable.
+Pipe foundation A and sender B (#8954) are built. Lookup failure codes are `lookup:off`, `lookup:timeout`,
+`lookup:unsupported` (the target is not known to answer a probe; nothing sent), `lookup:refused` (it refused the probe),
+`lookup:bad-answer`, `lookup:mismatch` (another text's hash), `lookup:channel` and `lookup:unavailable`.
 The lookup/result contract below specifies the separate sender slice, not rollout clearance.
 
 Windows only, pipe only, after `agent.hello` with a live session credential;

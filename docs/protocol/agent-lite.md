@@ -358,7 +358,9 @@ cannot say whether the text was typed, and `reply-session` prints "Delivery is u
 resend automatically". On one machine that was 190 of 1,384 sends in about twelve hours (14%). A channel that never opened, whatever
 ended the open (an I/O error, a refused or failed handshake, a closed relay socket, no answer), is not a lost channel: nothing was
 sent, so the send is offline and the sender's custody holds it for resend under the same request id (#7502). The receiver/probe and pipe foundation A
-are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is **NOT YET BUILT**. The sender contract below is prospective.
+are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is built ([#8954](https://github.com/danswett/agent-bridge/issues/8954)) for
+direct sends: a probe goes only to this host or a peer the sender is told answers one (a strict older host can drop the link on an
+unknown frame), so any other peer answers `unknown` with `lookup:unsupported` and nothing is sent. Relay-route sends keep no record.
 Fleet-tool slice 3 is **DEFERRED**. No new envelope action is added: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
 
 **What already holds.** The envelope id is the request id. The receiver remembers `peer/request` for 150 s (in memory, at most 4,096
@@ -424,7 +426,7 @@ A channel that finishes opening after cancellation must close without sending th
 
 **Slices** (each at most 400 lines, tests first): (1) receiver journal, the probe check and the answer, with spy tests that a probe never
 reaches delivery, a reply is not accepted as a probe and the reverse, and a tampered action fails the signature (an empty reply is
-also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merged; (2B) sender lookup is a separate slice;
+also refused by `LiteDeliver`) is merged; (2A) pipe/contracts foundation is merged; (2B) sender lookup is built (#8954);
 (3) `reply-session` remains DEFERRED. This documentation prerequisite enables no lookup, rollout or full receipt-feature completion.
 
 **Decided (owner; recorded by the Chief on #3875).** (a) A **strict probe**: a lookup only reads the outcome and never types; an
@@ -434,8 +436,8 @@ journal is **memory only, 150 s**: a restart forgets it, and a lookup after one 
 ### Durable lane terminal prerequisite
 
 [Terminal outcomes](https://github.com/danswett/agent-bridge/issues/5315) add a **host-store prerequisite only**,
-separate from the 150-second receiver replay memory above. Production `AgentLiteSender` still does not
-implement `ILiteReceipts`; `agent.receipt` remains unavailable. This is not end-to-end sender status support.
+separate from the 150-second receiver replay memory above. Production `AgentLiteSender` implements
+`ILiteReceipts` from the 120-second sender record only (#8954); it reads no durable terminal. This is not end-to-end sender status support.
 
 The existing lane `delivery.jsonl` records the first terminal fact for a request UUID in the same flushed
 append as its delivery transition: `delivered`, `targetEnded`, or `refused` with a named cause.
@@ -464,8 +466,8 @@ same UUID cannot renew authority, alter priority or enqueue it. A cold unavailab
 Pending/queued/busy are interim. A possibly submitted request stays `unconfirmed` if confirmation cannot
 be durably written; it is never fabricated as delivered or as a safe-to-resend refusal.
 
-**Next sender-adapter slice, not emitted today:** retain credential/account/target ownership of the original
-request, implement `ILiteReceipts`, and extend its reply additively with `at`. Reuse the existing authenticated
+**Next sender-adapter slice, not emitted today:** keep the original request's credential, account and target past the 120-second record,
+and extend the `ILiteReceipts` reply additively with `at`. Reuse the existing authenticated
 pipe call (lowercase canonical UUID), never a new channel:
 
 ```json
