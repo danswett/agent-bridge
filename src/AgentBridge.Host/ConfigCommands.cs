@@ -239,7 +239,7 @@ public static class ConfigCommands
         var (settings, problem) = HostSettings.Parse(text, path);
         // #8629: a retention value already invalid in the file (serve ignores it, as before) is warned about, not a reason to refuse an
         // unrelated change; one this change introduces, or one under the key it sets, is refused.
-        var already = key is not null && File.Exists(path) ? HostSettings.Parse(File.ReadAllText(path), path).Settings.Launch.RetentionWarnings : [];
+        var already = key is not null && File.Exists(path) ? Retention(File.ReadAllText(path)) : [];
         var kept = settings.Launch.RetentionWarnings
             .Where(w => already.Contains(w) && !w.StartsWith(key + " ", StringComparison.Ordinal)).ToList();
         var problems = (problem is null ? [] : new[] { problem }).Concat(settings.SectionProblems).Concat(settings.Launch.RetentionWarnings.Except(kept)).ToList();
@@ -253,5 +253,19 @@ public static class ConfigCommands
         finally { File.Delete(temp); }
         foreach (var w in kept) { error.WriteLine("Warning: " + w); }
         return true;
+    }
+
+    // The file's retention values read on their own: a problem anywhere else (another section, or the launch section past them)
+    // leaves the whole parse with no retention warnings, which would take one already there for one this change introduces.
+    static IReadOnlyList<string> Retention(string text)
+    {
+        try
+        {
+            if (JsonNode.Parse(text, documentOptions: HostSettings.Options) is not JsonObject { } root || root["launch"] is not JsonObject launch) { return []; }
+            var only = new JsonObject();
+            foreach (var name in new[] { "resumableKeep", "resumableMinAgeDays" }) { if (launch[name] is { } v) { only[name] = v.DeepClone(); } }
+            return AgentBridge.Host.Delivery.Launch.LaunchConfig.Read(JsonSerializer.SerializeToElement(only)).Config.RetentionWarnings;
+        }
+        catch (JsonException) { return []; }
     }
 }

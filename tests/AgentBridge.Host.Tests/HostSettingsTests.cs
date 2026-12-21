@@ -494,6 +494,19 @@ public sealed class HostSettingsTests : IDisposable
         Assert.DoesNotContain("Warning", Said);
     }
 
+    // #8632 review: a change repairing an unrelated invalid value (which leaves the file's parse with no retention warnings at all)
+    // still finds the retention value already there, warns about it and writes.
+    [Theory]
+    [InlineData("""{"push":{"enabled":"no"},"launch":{"resumableKeep":10}}""", "push.enabled", "false")]
+    [InlineData("""{"push":{"enabled":false},"launch":{"resumableKeep":10,"permissions":"bogus"}}""", "launch.permissions", "ask")]
+    public void A_repair_elsewhere_keeps_an_invalid_retention_value_already_in_the_file_as_a_warning(string file, string key, string value)
+    {
+        With(file);
+        Assert.Equal(0, Run("config", "set", key, value));
+        Assert.Contains("Warning: launch.resumableKeep is not 0 (off) or at least 50", Said);
+        Assert.DoesNotContain("Not written", Said);
+    }
+
     // #8632 review: an app workspace approval cannot show a warning, so it keeps refusing over an invalid retention value and says why.
     [Fact]
     public void An_app_workspace_approval_still_refuses_over_an_invalid_retention_value_and_names_it()
