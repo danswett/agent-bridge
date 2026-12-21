@@ -26,6 +26,8 @@
 //             after one that failed, kept until the next one is asked for.
 //   atLatest  the newest turns are held. False after the newest end was let go to keep within the
 //             limit (H6); open() brings them back.
+//   replies   { count, lastTurn } the replies the host recorded, as its newest page said, or null
+//             from a host that does not offer sessions.history.replies (#9100).
 //   latest    activity.turn, the id of the session's latest turn: null from a host that says none,
 //             and then the live exchange is drawn after the history held, as v1-history.md says.
 //   partial   a held turn is unreadable or cut short, or the history ends where the host's reading
@@ -177,7 +179,7 @@ export class HistoryStore {
     return {
       hostId, sessionId, turns: [], cursors: new Map(), before: null, start: null, endPartial: false, phase: 'idle', why: null,
       unsupported: false, loading: null, error: null, atLatest: true, latest: null, last: null, recovering: null, seen: false,
-      generation: 0, tail: Promise.resolve(), queued: {}, running: {}, revision: 0, noticeRecovery: null, revisions: new Map(), counted: null,
+      generation: 0, tail: Promise.resolve(), queued: {}, running: {}, revision: 0, noticeRecovery: null, revisions: new Map(), counted: null, replies: null,
     };
   }
 
@@ -231,7 +233,9 @@ export class HistoryStore {
     // The page with no cursor is the newest, and is kept small (HISTORY.firstTurns); `limit`, when
     // given, sets every page's size.
     const limit = this.limit ?? (cursor ? null : this.first);
-    return client.history(e.sessionId, { ...(cursor ? { before: cursor } : {}), ...(limit ? { limit } : {}) });
+    // The newest page alone asks how many replies the host recorded, of a host that says it can.
+    const replies = !cursor && client.capabilities?.includes(HISTORY.repliesCapability);
+    return client.history(e.sessionId, { ...(cursor ? { before: cursor } : {}), ...(limit ? { limit } : {}), ...(replies ? { replies } : {}) });
   }
 
   #fail(e, on, reason, fromHost) {
@@ -256,6 +260,7 @@ export class HistoryStore {
     }
     if (gen !== e.generation) { return; }
     if (result.stale) { this.#fail(e, 'newest', 'the machine called a request with no cursor stale', true); return; }
+    if (result.turns) { e.replies = Number.isSafeInteger(result.replyCount) ? { count: result.replyCount, lastTurn: result.lastReplyTurn ?? null } : null; }
     this.#land(e, result, 'newest', started);
   }
 
@@ -627,6 +632,7 @@ export class HistoryStore {
       atLatest: e.atLatest,
       latest: e.latest,
       revision: e.revision,
+      replies: e.replies,
     };
   }
 

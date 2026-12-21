@@ -13,6 +13,8 @@ export { NO_TIME, readPrompt } from './protocol.js';
 export const HISTORY = Object.freeze({
   op: Ops.sessionHistory,
   capability: Capabilities.sessionsHistory,
+  // A host that offers this says, asked with the newest page, how many replies it recorded (#9100).
+  repliesCapability: Capabilities.sessionsHistoryReplies,
   // Turns a page asks for when the client names no limit, and the most it may (H3).
   defaultTurns: 20,
   maxTurns: 50,
@@ -207,5 +209,8 @@ export function readHistoryResult(raw) {
     before: r.before ? r.before : null,
     start,
     partial: r.partial === true,
+    // Read as the host reads them: one of the wrong type is absent, and the page is still a page.
+    ...(Number.isSafeInteger(r.replyCount) && r.replyCount >= 0 ? { replyCount: r.replyCount } : {}),
+    ...(typeof r.lastReplyTurn === 'string' ? { lastReplyTurn: r.lastReplyTurn } : {}),
   };
 }
