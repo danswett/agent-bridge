@@ -1858,6 +1858,27 @@ public partial class MergeRuleTests
         Assert.Throws<FormatException>(() => MergeRuleConfig.Parse(ConfigYaml.Replace(".github/workflows/auto-arm.yml", "../auto-arm.yml", StringComparison.Ordinal)));
     }
 
+    // Owner ruling Dec 18: Copilot's own review run (a dynamic run, which only GitHub starts) never holds the verdict,
+    // queued or not. A workflow the pull request could start, or a dynamic run with any other job, still counts.
+    [Theory]
+    [InlineData("dynamic", "copilot-pull-request-reviewer", "QUEUED", null, false)]
+    [InlineData("dynamic", "copilot-pull-request-reviewer", "COMPLETED", "FAILURE", false)]
+    [InlineData("pull_request", "copilot-pull-request-reviewer", "QUEUED", null, true)]
+    [InlineData("pull_request_target", "copilot-pull-request-reviewer", "COMPLETED", "FAILURE", true)]
+    [InlineData("dynamic", "other-agent", "QUEUED", null, true)]
+    public void Only_copilots_dynamic_review_run_is_left_out_of_the_checks(string trigger, string job, string status, string? conclusion, bool blocks)
+    {
+        using var doc = JsonDocument.Parse(GraphQLPullRequest(Head, extraSuites:
+        [
+            Suite("github-actions", new { databaseId = 41L, @event = trigger, workflow = new { name = "Copilot" }, file = (object?)null },
+                status, conclusion, Job(410, job, status, conclusion)),
+        ]));
+
+        var facts = MergeRuleCommand.ParseFacts(doc.RootElement.GetProperty("data").GetProperty("repository").GetProperty("pullRequest"), Config);
+
+        Assert.Equal(blocks, facts.Checks.Any(c => (c.Name == "Copilot" || c.Name == job) && c.State != "success"));
+    }
+
     // apple.yml (#260) sits outside quality-gate: a red native-clients must hold the merge on its own.
     [Fact]
     public void A_red_native_clients_job_fails_the_merge_rule_though_quality_gate_passed()
@@ -1890,9 +1911,11 @@ public partial class MergeRuleTests
     //   Upload release halt policy  push to main and dispatch; its one job runs only on refs/heads/main, so a dispatch
     //                               on a pull request's branch ends skipped, which the judge counts as passing.
     //   Infra deploy                the same: push to main and dispatch, every job only on refs/heads/main.
+    //   CI after review             status only: a status run belongs to the default branch's tip, never a pull request's head;
+    //                               it re-runs CI, whose own finish re-judges (merge-rule.yml's workflow_run of CI).
     // None of them posts a commit status or a check by API (no statuses: write or checks: write). A workflow that is not
     // here and not listed in merge-rule.yml fails A_finished_run_of_every_other_workflow_has_the_merge_rule_judge_again.
-    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "Full", "Full red", "Infra deploy", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
+    static readonly string[] CannotReachAPullRequestHead = ["Attest PR test results", "CI after review", "Full", "Full red", "Infra deploy", "Main red", "Playwright browser cache", "Re-run known flakes", "Signed Quality tool", "Upload release halt policy"];
 
     // The second set: workflows with no pull_request, pull_request_target or push trigger, only schedule, workflow_call, a
     // workflow_run of CI on main, or workflow_dispatch. Their scheduled and workflow_run runs sit on the default branch's tip,
@@ -1906,13 +1929,14 @@ public partial class MergeRuleTests
     //   verdict and a finished one needn't re-judge anything, #2454),
     //   Release feed deploy (dispatch only, main only: it deploys the release feed Worker and judges no pull request).
     //   FULL app preparation (uncalled workflow_call only, main-guarded; never gates a merge).
+    //   Attest train provenance (dispatch only, by CI's attest job on a release tag: attests a train behind main's head, #9009).
     //   ab-ci smoke (dispatch only: proves an ab-ci runner's environment by hand, judges no pull request, #4104).
     //   Stale PWA alarm (schedule every 4 h and dispatch, on main: reads the served site and main's history, judges no pull request, #4369).
     //   Publish pending release (schedule every 5 min, CI-on-main workflow_run, dispatch: re-runs a deferred publish job of main's, judges no pull
     //   request; docs/app-windows.md, "Spacing").
     static readonly string[] OnlyOnTheDefaultBranchOrByHand =
     [
-        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Beta acceptance", "Flake hunt", "Lab nightly (held)", "Lab release verification (held)",
+        "ab-ci smoke", "ARM64 self-test loop (non-gating)", "Attest train provenance", "Beta acceptance", "Flake hunt", "Lab nightly (held)", "Lab release verification (held)",
         "FULL app preparation", "Merge rule sweep", "Ops probe", "Pages", "Publish pending release", "Release feed deploy", "Revert culprit", "Stale PWA alarm", "Update gap",
     ];
 
@@ -1983,6 +2007,11 @@ public partial class MergeRuleTests
                 Assert.Equal(["branches"], push.Children.Keys.Select(k => k.ToString()));
                 Assert.Equal(["main"], ((YamlSequenceNode)push.Children[new YamlScalarNode("branches")]).Children.Select(n => n.ToString()));
                 Assert.Contains("is an open pull request's head", File.ReadAllText(file!), StringComparison.Ordinal);
+            }
+            else if (name == "CI after review")
+            {
+                Assert.Equal(["status", "workflow_run"], triggers);
+                Assert.Equal(["CI"], ((YamlSequenceNode)((YamlMappingNode)on.Children[new YamlScalarNode("workflow_run")]).Children[new YamlScalarNode("workflows")]).Children.Select(n => n.ToString()));
             }
             else
             {

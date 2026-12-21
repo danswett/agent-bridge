@@ -150,6 +150,8 @@ export function readLaunchOptions(raw) {
     // L1b: false beside an offered Headless tick while the person's agents.headless.forms is off (that session's forms are cancelled);
     // null otherwise, read as on.
     headlessForms: o.headlessForms === false ? false : null,
+    // #8558: with headless, the permissions a headless launch needs (allowAll: a headless session cannot answer permission prompts).
+    headlessPermissions: str(o.headlessPermissions),
     trust: (Array.isArray(o.trust) ? o.trust : []).map(readTrustQuestion).filter(Boolean),
     // From a host with launch.options.notice: the answer's version, which its notices name.
     ...(Number.isSafeInteger(o.version) ? { version: o.version } : {}),

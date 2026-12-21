@@ -299,6 +299,9 @@ public sealed record LaunchOptions
     // L1b: false beside an offered Headless tick while the person-set agents.headless.forms is off (an agent's forms are then cancelled);
     // absent otherwise, which a client reads as on.
     public bool? HeadlessForms { get; init; }
+    // #8558: with Headless, the permissions a headless launch needs ("allowAll": a headless session cannot answer permission prompts). A
+    // client offers the Headless tick only while these are picked.
+    public string? HeadlessPermissions { get; init; }
     // B3 (#7698): increases with each change within one host run (a restart may start it again, so any other value is a change).
     public int? Version { get; init; }
 }

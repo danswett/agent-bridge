@@ -122,7 +122,7 @@ public abstract partial class LaunchFlowFixture : IAsyncLifetime
     {
         // A test that names a budget is about it running out.
         if (wait is not null || readyWait is not null || trustConfirm is not null || follow is not null) { clock.Run(); }
-        return new(discovery ?? source, gate ?? probe, screens, starterOverride ?? starter, locator, new AgencyCatalog(agencyRunner ?? agency, log: logged.Enqueue), new LaunchServiceOptions
+        return new(discovery ?? source, gate ?? probe, screens, starterOverride ?? starter, locator, new AgencyCatalog(agencyRunner ?? agency), new LaunchServiceOptions
         {
             MachineName = machineName,
             CoordinatorRoles = coordinatorRoles is null ? null : () => coordinatorRoles,
@@ -2247,8 +2247,9 @@ public abstract partial class LaunchFlowFixture
             }
             var args = spec.Arguments.ToList();
             var id = args[args.IndexOf("--session-id") + 1];
-            f.CopilotSession(id, pid, lockWrite: DateTimeOffset.UtcNow.AddSeconds(1));
-            f.Processes.Run(AgentKind.Copilot, pid, $"copilot --session-id {id}", DateTimeOffset.UtcNow);
+            var started = DateTimeOffset.UtcNow;
+            f.CopilotSession(id, pid, lockWrite: started.AddSeconds(1));
+            f.Processes.Run(AgentKind.Copilot, pid, $"copilot --session-id {id}", started);
         }
     }
 }

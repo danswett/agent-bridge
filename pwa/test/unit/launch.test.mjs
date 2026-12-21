@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import * as launch from '../../js/launch.js';
 import * as follow from '../../js/launch-follow.js';
+import * as memory from '../../js/launch-memory.js';
 import { ago } from '../../js/ui/time.js';
 import { LINGER_READ_MS } from '../../js/ui/receipt.js';
 import { LaunchService } from '../../js/launch-service.js';
@@ -131,6 +132,9 @@ test('launch options leave out launchers this app does not know and anything unr
   assert.equal(o.headlessForms, null);
   assert.equal(readLaunchOptions({ headless: true, headlessForms: false }).headlessForms, false);
   for (const raw of [true, 'false', 0]) { assert.equal(readLaunchOptions({ headless: true, headlessForms: raw }).headlessForms, null); }
+  // #8558: the permissions a headless launch needs, as the machine says them.
+  assert.equal(o.headlessPermissions, null);
+  assert.equal(readLaunchOptions({ headless: true, headlessPermissions: 'allowAll' }).headlessPermissions, 'allowAll');
   assert.deepEqual([o.agents[0].headless, o.agents[0].plan], [false, false]);
   const codex = readLaunchOptions({ agents: [{ id: 'codex', label: 'Codex', kind: 'codex', headless: true, plan: true }, { id: 'copilot', label: 'Copilot', kind: 'copilot', headless: 'yes', plan: 1 }] }).agents;
   assert.deepEqual(codex.map((a) => [a.headless, a.plan]), [[true, true], [false, false]]);
@@ -324,7 +328,7 @@ function timerPanel(t, hidden = false) {
     return id;
   };
   const Panel = vm.runInNewContext(`${panelSource}\nLaunchPanel`, {
-    ...launch, ...follow, ago, LINGER_READ_MS, h, document: doc, AbortController, TextEncoder,
+    ...launch, ...follow, ...memory, ago, LINGER_READ_MS, h, document: doc, AbortController, TextEncoder,
     Date: class extends Date { static now() { return now; } },
     setInterval: (fn, ms) => schedule(fn, ms, true),
     setTimeout: (fn, ms) => schedule(fn, ms, false),
