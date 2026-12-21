@@ -69,19 +69,20 @@ public sealed partial class FleetStopTests
     }
 
     [Theory]
-    [InlineData("ambiguous")]
-    [InlineData("ended")]
-    [InlineData("missing")]
-    [InlineData("partial")]
-    [InlineData("unverified")]
-    public async Task An_unresolved_or_ended_roster_target_never_stops_or_claims_end_proof(string problem)
+    [InlineData("ambiguous", "target-ambiguous")]
+    [InlineData("ended", "target-not-found")]
+    [InlineData("missing", "target-not-found")]
+    [InlineData("partial", "roster-incomplete")]
+    [InlineData("unverified", "peer-not-trusted")]
+    public async Task An_unresolved_or_ended_roster_target_never_stops_or_claims_end_proof(string problem, string reason)
     {
         Own();
         var roster = Roster(problem);
         var result = await RosterCli(roster);
         Assert.Equal(5, result.Exit);
-        Assert.Equal(("refused", "scope"), (result.Json.GetProperty("outcome").GetString(),
+        Assert.Equal(("refused", reason), (result.Json.GetProperty("outcome").GetString(),
             result.Json.GetProperty("reason").GetString()));
+        Assert.Contains("fleet end: " + FleetEndCommands.Hint(reason), result.Error);
         Assert.Equal((1, 0), (roster.Reads, injector.Calls));
     }
 
@@ -180,7 +181,17 @@ public sealed partial class FleetStopTests
                 }));
         });
         Assert.Null(result.Session);
-        Assert.Equal(problem == "stale" ? "scope" : "unavailable", result.Problem);
+        Assert.Equal(problem == "stale" ? "target-stale" : "unavailable", result.Problem);
         Assert.Equal(1, calls);
+    }
+
+    // #9129: an offline target is its own local reason with a next step, not "scope".
+    [Fact]
+    public async Task An_offline_roster_lookup_names_its_own_reason()
+    {
+        var result = await FleetEndCommands.ReadTargetAsync(id, Device, (_, _) =>
+            Task.FromResult(JsonSerializer.SerializeToElement(new { result = "offline", fleetScope = "123" })));
+        Assert.Equal((null, "target-offline"), (result.Session, result.Problem));
+        Assert.NotNull(FleetEndCommands.Hint("target-offline"));
     }
 }
