@@ -149,7 +149,8 @@ internal sealed class KeeperQuestionReports(Guid request, Func<string?> session,
         bool gone;
         lock (gate)
         {
-            form.By = over;
+            // A connection the session has since been named away from keeps no claim on the close: the new one may have recorded it already.
+            if (ReferenceEquals(over, taking)) { form.By = over; }
             // It closed while this report was on its way: the host has it now, so the close it was owed is sent after all (if this
             // connection is one that takes closes, which CloseUntilAsync asks before it sends).
             gone = !open.ContainsKey(question);

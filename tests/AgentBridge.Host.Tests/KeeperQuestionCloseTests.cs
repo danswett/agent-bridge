@@ -144,6 +144,24 @@ public sealed class KeeperQuestionCloseTests
     }
 
     [Fact]
+    public async Task An_old_connection_answering_its_open_after_a_reconnect_replayed_it_does_not_take_the_close_from_the_new_one()
+    {
+        var (first, second) = (new QuestionHost { Hold = new() }, new QuestionHost());
+        using var keeper = await QuestionKeeper.On(first);
+        var question = keeper.Open(Asks);
+        await QuestionKeeper.Until(() => first.About(question).Length == 1);
+        await keeper.Name(second); // replayed and recorded on the new connection while the old one's answer is still on its way
+        var held = first.Hold!;
+        first.Hold = null;
+        held.SetResult();
+        await Task.Delay(50);
+        keeper.Say("question-closed", question);
+        await QuestionKeeper.Until(() => second.About(question).Length == 2);
+        await Task.Delay(50);
+        Assert.Equal((1, Close(question)), (first.About(question).Length, second.About(question)[1]));
+    }
+
+    [Fact]
     public async Task A_question_whose_open_the_host_refused_is_not_closed_and_a_refused_close_is_logged_once_and_not_sent_again()
     {
         var refusesOpens = new QuestionHost(text => text.Contains("\"asked\"") ? new { result = "refused", reason = "wrong-keeper" } : null);
