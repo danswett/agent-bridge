@@ -172,3 +172,30 @@ test('floor updates through distinct handles serialize, or refuse without Web Lo
     if (real) { Object.defineProperty(globalThis, 'navigator', real); } else { delete globalThis.navigator; }
   }
 });
+
+test('a stop during start leaves nothing kept and no ready engine (#9057)', async () => {
+  const records = relayRecords();
+  const a = await device(records, textStore(record()));
+  let reached, gate;
+  const put = a.kept.put, held = new Promise((r) => { gate = r; }), arrived = new Promise((r) => { reached = r; });
+  a.kept.put = async (x) => { reached(); await held; return put(x); };
+  const starting = a.start();
+  await arrived;
+  const stopping = stopOrderRoam(a);
+  gate();
+  const [started] = await Promise.all([starting, stopping]);
+  assert.notEqual(started.state, 'ready', 'a start that a stop overtook does not come up');
+  assert.equal(await a.kept.get(), null);
+  assert.equal(await a.floors.get(), null);
+});
+
+test('a sealer from before a stop writes no floors after it (#9057)', async () => {
+  const key = { epochKey: crypto.getRandomValues(new Uint8Array(32)), epoch: 'ab'.repeat(16) };
+  const kept = memory(), floors = memory();
+  const sealer = await orderSealer({ key, account: ACCOUNT, deviceId: 'cd'.repeat(16), floors, now: () => 5 });
+  const body = await sealer.seal(record());
+  await stopOrderRoam({ kept, floors });
+  await assert.rejects(sealer.seal(record()), { code: 'stopped' });
+  await assert.rejects(sealer.open(body), { code: 'stopped' });
+  assert.equal(await floors.get(), null);
+});
