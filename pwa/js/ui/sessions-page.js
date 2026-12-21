@@ -1211,8 +1211,9 @@ export class SessionsPage {
         const stale = hosts.staleOf(id);
         return stale && !stale.grace ? [] : hosts.link(id)?.store.list() ?? [];
       },
-      // The live feed first; a machine not shown has only Fleet's last look (#8940).
-      load: (id) => this.#loads?.load(id) ?? this.probedLoad(id) ?? null,
+      // A machine shown has its own channel, whose feed alone says its load; only one not shown
+      // has Fleet's last look (#8940), so a shown host that stops offering load draws none.
+      load: (id) => (hosts.link(id)?.phase === 'open' ? this.#loads?.load(id) ?? null : this.probedLoad(id) ?? null),
       known: connection.known ?? null,
       forget: this.forget,
       updates: this.updates,

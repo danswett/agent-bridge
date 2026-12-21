@@ -2406,7 +2406,8 @@ machine, online ones first, then the account's offline machines (#213):
          fixed label/bar/value columns, whole percentages, free GB on Memory, and each bar's own
          freshness mark and word. A machine Sessions does not show has no load channel: Fleet's look at
          it (every 5 minutes) reads `load.get` once, and its bars keep those figures greyed with their
-         age, "Last measured 4 min ago", never as live (#8940). A host without the load capability, or
+         age, "Last measured 4 min ago", never as live (#8940); a refused `load.get` drops them, and
+         a machine shown draws only its own feed, never that reading. A host without the load capability, or
          that refuses it, draws no bars; an offline machine draws none. The bars' place is kept on an online
          tile whether they are drawn or not, so bars arriving or going never move a button under a press.
          Each label, value and note keeps to one line, clipped with an ellipsis (the note's full text in

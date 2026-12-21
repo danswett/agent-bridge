@@ -17,7 +17,7 @@
 // count and a usage figure. A machine shown is asked for its hello again on its own channel as
 // often, if it says when that changes (hello.changed); one that doesn't is asked every minute,
 // as before, so its turning read-only (agent-ha-bridge starting there) still shows within one.
-import { HostClient } from './host-client.js';
+import { HostClient, HostError } from './host-client.js';
 import { Capabilities, Ops } from './protocol.js';
 import { USAGE, machineFacts, machineStatus } from './usage.js';
 import { UPDATE, underWay } from './update.js';
@@ -421,7 +421,9 @@ export class FleetStatus {
       } else if (!viewed() && !forgotten()) { this.#signIns.delete(id); }
       // One load.get, no subscription: its channel closes with the look.
       if (hello.capabilities.includes('load')) {
-        const read = readLoad(await client.request('load.get'));
+        // A refusal says the host has no figures, so the last reading goes; no answer says nothing.
+        let read = null;
+        try { read = readLoad(await client.request('load.get')); } catch (e) { if (!(e instanceof HostError && e.fromHost)) { throw e; } }
         if (!viewed() && !forgotten()) { if (read) { this.#loads.set(id, { ...read, readAt: this.now() }); } else { this.#loads.delete(id); } }
       } else if (!viewed() && !forgotten()) { this.#loads.delete(id); }
       this.#retime();
