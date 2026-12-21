@@ -135,7 +135,8 @@ public static partial class CopilotFormScreen
     // The cursor can. It is the box's caret: at the box's first cell while the box is empty, past the words when they are a
     // draft, and one cell on after a single space (column 2, 21 and 3 in both versions). So Empty is the placeholder AND the
     // cursor at that first cell, read together; a read with no cursor proves nothing, and is not empty.
-    // Held: the rows a send into the box is held to (the Other label, the three rules, the box row), as they read now.
+    // Held: the rows a send into the box is held to (the form's top rule through the field's heading, the Other label, the three
+    // rules, the box row), as they read now.
     // The 1.0.105 rail box (PinnedOther) is another layout, and is not this one: null.
     public sealed record OtherBox(int Row, string Text, bool Empty, ScreenCell Start, int Width, IReadOnlyList<ScreenRow> Held)
     {
@@ -171,8 +172,10 @@ public static partial class CopilotFormScreen
         // One row only: a box whose words wrapped, or that the CLI cut with an ellipsis, is not read.
         if (text.Length > rule.Length - 3 || text.Any(char.IsControl) || text.EndsWith('…')) { return null; }
         var start = new ScreenCell(2, bottom + 2);
+        // The form's top rule down to the field's heading (the question among them) are held too, so a replacement prompt is not answered.
         return new(bottom + 2, text, text == OtherPlaceholder && cursor == start, start, rule.Length - 2,
-            [new(labels[0], rows[labels[0]].TrimEnd(' ')), new(bottom, rule), new(bottom + 1, rule), new(bottom + 2, row), new(bottom + 3, rule)]);
+            [.. Enumerable.Range(headed[0] - 1, field - headed[0] + 2).Select(r => new ScreenRow(r, rows[r].TrimEnd(' '))),
+                new(labels[0], rows[labels[0]].TrimEnd(' ')), new(bottom, rule), new(bottom + 1, rule), new(bottom + 2, row), new(bottom + 3, rule)]);
     }
 
     // Null when the rows show this form at field `index`; otherwise why not, said as a reason

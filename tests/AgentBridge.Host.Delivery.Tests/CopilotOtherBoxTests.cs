@@ -43,10 +43,11 @@ public class CopilotOtherBoxTests
         var box = CopilotFormScreen.OpenOther(Open(), Form, new ScreenCell(2, BoxRow + 1));
         Assert.NotNull(box);
         Assert.Equal((BoxRow + 1, "Type your answer...", true, new ScreenCell(2, BoxRow + 1), 118), (box!.Row, box.Text, box.Empty, box.Start, box.Width));
-        // Held to the Other label, the three rules and the box row, as read.
-        Assert.Equal([10, 13, 14, 15, 16], box.Held.Select(r => r.Row));
-        Assert.Equal(" ❯ Other (type your answer below)", box.Held[0].Text);
-        Assert.Equal("❯ Type your answer...", box.Held[3].Text);
+        // Held to the form's top rule through the field's heading, the Other label, the three rules and the box row, as read.
+        Assert.Equal([2, 3, 4, 5, 6, 10, 13, 14, 15, 16], box.Held.Select(r => r.Row));
+        Assert.Equal(" Which colour should the banner be?", box.Held[2].Text);
+        Assert.Equal(" ❯ Other (type your answer below)", box.Held[5].Text);
+        Assert.Equal("❯ Type your answer...", box.Held[8].Text);
     }
 
     // The captured cursor columns, the same in 1.0.103 and 1.0.128: 2 empty; 21 with those very words typed; 3 after one space; 8 after "violet".
@@ -104,17 +105,18 @@ public class CopilotOtherBoxTests
         var box = CopilotFormScreen.OpenOther(Open(), Form, new ScreenCell(2, BoxRow + 1))!;
         var (words, problem) = CopilotPlanner.OtherWords(box, "  violet,\tplease \r\n");
         Assert.Null(problem);
-        // No Enter with the words; held to the label, rules and box row as read, and to the cursor at the box's first cell.
-        Assert.Equal(("violet, please", false), (words!.Text, words.Enter));
+        // No Enter with the words; held to the form's rows as read, to the cursor at the box's first cell and to nothing under the box.
+        Assert.Equal(("violet, please", false, 300), (words!.Text, words.Enter, words.PauseAfterMs));
         Assert.Equal(box.Held, words.Expect);
-        Assert.Equal([(BoxRow + 1, ScreenCheck.CursorAt, "2")], words.Checks!.Select(Shape));
+        Assert.Equal([(BoxRow + 1, ScreenCheck.CursorAt, "2"), (BoxRow + 3, ScreenCheck.BlankFrom, "")], words.Checks!.Select(Shape));
 
         var submit = CopilotPlanner.OtherSubmit(box, "  violet,\tplease \r\n")!;
-        Assert.Equal(("", true), (submit.Text, submit.Enter));
+        // Enter straight after its checks: the paste's pause was taken after the words.
+        Assert.Equal(("", true, 0), (submit.Text, submit.Enter, submit.EnterDelayMs));
         Assert.Equal("❯ violet, please", submit.Expect!.Single(r => r.Row == BoxRow + 1).Text);
         Assert.Equal(box.Held.Where(r => r.Row != BoxRow + 1), submit.Expect!.Where(r => r.Row != BoxRow + 1));
         // The caret straight after the fourteen cells typed.
-        Assert.Equal([(BoxRow + 1, ScreenCheck.CursorAt, "16")], submit.Checks!.Select(Shape));
+        Assert.Equal([(BoxRow + 1, ScreenCheck.CursorAt, "16"), (BoxRow + 3, ScreenCheck.BlankFrom, "")], submit.Checks!.Select(Shape));
 
         // Replayed against the screens: each send holds on its own screen and not on the other's.
         static bool Holds(KeySend send, List<string> rows, ScreenCell cursor) =>
@@ -129,6 +131,17 @@ public class CopilotOtherBoxTests
         Assert.False(Holds(submit, Open("❯ violet, pleaseType your answer..."), new(16, BoxRow + 1)));
         Assert.False(Holds(submit, Open("❯ violet, pleas"), new(15, BoxRow + 1)));
         Assert.False(Holds(submit, typed, new(15, BoxRow + 1)));
+        // Between the sends, a replacement prompt (another question or field heading) or anything drawn under the box stops either.
+        foreach (var send in new[] { words, submit })
+        {
+            var cursor = send == words ? new ScreenCell(2, BoxRow + 1) : new ScreenCell(16, BoxRow + 1);
+            var box0 = send == words ? "❯ Type your answer..." : "❯ violet, please";
+            Assert.False(Holds(send, With(r => r[4] = " Which size should the banner be?", box0), cursor));
+            Assert.False(Holds(send, With(r => r[6] = " size:", box0), cursor));
+            Assert.False(Holds(send, With(r => r.Add("  ❯ 1. Yes"), box0), cursor));
+        }
+        // No Enter for a box that was not proved empty.
+        Assert.Null(CopilotPlanner.OtherSubmit(CopilotFormScreen.OpenOther(Open("❯ violet"), Form, new ScreenCell(8, BoxRow + 1))!, "violet"));
     }
 
     [Fact]
@@ -137,13 +150,16 @@ public class CopilotOtherBoxTests
         var box = CopilotFormScreen.OpenOther(Open(), Form, new ScreenCell(2, BoxRow + 1))!;
         // Four characters, four cells: the caret straight after them. (A CJK word was counted here once, two cells each; such a
         // word is now refused, below: its width is known, but nothing is typed on a width table any more.)
-        Assert.Equal([(BoxRow + 1, ScreenCheck.CursorAt, "6")], CopilotPlanner.OtherSubmit(box, "café")!.Checks!.Select(Shape));
+        Assert.Equal((BoxRow + 1, ScreenCheck.CursorAt, "6"), CopilotPlanner.OtherSubmit(box, "café")!.Checks!.Select(Shape).First());
         foreach (var bad in new[] { "", " \t ", new string('x', 118), "é", "vio​let" })
         {
             Assert.Contains("cannot be read back", CopilotPlanner.OtherWords(box, bad).Problem);
             Assert.Null(CopilotPlanner.OtherSubmit(box, bad));
         }
         Assert.Null(CopilotPlanner.OtherWords(box, new string('x', 116)).Problem);
+        // 117 cells put the caret on the row's last column, still inside it.
+        Assert.Null(CopilotPlanner.OtherWords(box, new string('x', 117)).Problem);
+        Assert.Equal((BoxRow + 1, ScreenCheck.CursorAt, "119"), CopilotPlanner.OtherSubmit(box, new string('x', 117))!.Checks!.Select(Shape).First());
     }
 
     // The same defect a review found in Claude's Other (#7986, P1 at c85306dff), found here by looking for it: the width came

@@ -246,18 +246,22 @@ public static class CopilotPlanner
     {
         if (!box.Empty) { return (null, "something is already typed in Copilot's answer box at the machine, or it could not be shown to be empty; answer at the machine"); }
         if (Typed(box, words) is not { } typed) { return (null, "this answer cannot be read back from Copilot's answer box (it is too long for one row, or holds characters of unknown width); answer at the machine"); }
-        return (new KeySend(typed, false, 0, OtherEchoMs, box.Held, [ScreenRowCheck.Cursor(box.Start)]), null);
+        // The pause that keeps Enter out of the words' paste is taken here, before the Enter's checks, never between them and its key.
+        return (new KeySend(typed, false, 0, Math.Max(OtherEchoMs, ReplyEnterDelayMs), box.Held, [ScreenRowCheck.Cursor(box.Start), Under(box)]), null);
     }
 
     public static KeySend? OtherSubmit(CopilotFormScreen.OtherBox box, string words) =>
-        Typed(box, words) is { } typed && box.After(typed) is { } caret
-            ? new KeySend("", true, ReplyEnterDelayMs, 0, [.. box.Held.Select(r => r.Row == box.Row ? new ScreenRow(r.Row, box.Holding(typed)) : r)], [ScreenRowCheck.Cursor(caret)])
+        box.Empty && Typed(box, words) is { } typed && box.After(typed) is { } caret
+            ? new KeySend("", true, 0, 0, [.. box.Held.Select(r => r.Row == box.Row ? new ScreenRow(r.Row, box.Holding(typed)) : r)], [ScreenRowCheck.Cursor(caret), Under(box)])
             : null;
+
+    // Nothing drawn under the box's bottom rule.
+    static ScreenRowCheck Under(CopilotFormScreen.OtherBox box) => new(box.Row + 2, ScreenCheck.BlankFrom, []);
 
     // The words as they go into the box: control characters and line breaks as spaces, runs of spaces as one, the ends trimmed
     // (Copilot trims what it is given), every character of a known width, and the caret left inside the row.
     static string? Typed(CopilotFormScreen.OtherBox box, string words) =>
-        InjectableText.Flatten(InjectableText.Collapse(words)) is { Length: > 0 } typed && typed.All(OneCell) && box.After(typed) is { } caret && caret.Column < box.Start.Column + box.Width - 1
+        InjectableText.Flatten(InjectableText.Collapse(words)) is { Length: > 0 } typed && typed.All(OneCell) && box.After(typed) is { } caret && caret.Column <= box.Start.Column + box.Width - 1
             ? typed : null;
 
     // One display cell, for certain, by where the character is and never by a table of widths: box.After counts with
