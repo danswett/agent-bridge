@@ -23,6 +23,9 @@ public sealed record LaunchRow(Guid Nonce, string? Keeper, DateTimeOffset Starte
         ? new(nonce, keeper, started, session) : new(nonce, column, started);
 }
 
+// A keeper suspended for a person's update (SuspendIdle): its row's keeper and nonce before, and the nonce it was suspended at.
+public sealed record KeeperHold(Guid Request, string Keeper, string Session, Guid Nonce, Guid Held);
+
 // f2 launch-once rows (§7.6, `launches`): one per request ID, never a second start. MaxLaunches bounds them and BootstrapDb charges them.
 // A launch is never refused for this bookkeeping (owner, Dec 15): at the cap the oldest finished row (given up, or its named session no
 // longer inbox-owned: ended, or moved back to the console) is pruned to make room. Only a store whose every row is live (starting,
@@ -87,6 +90,11 @@ public sealed partial class InboxStore
 
     public IReadOnlyList<(Guid Request, LaunchRow Row)> StartingLaunches() => Rows("SELECT request, nonce, started FROM launches WHERE keeper IS NULL",
         r => (r.GetGuid(0), new LaunchRow(r.GetGuid(1), null, new DateTimeOffset(r.GetInt64(2), TimeSpan.Zero))));
+
+    // #8665: each registered keeper that named its session, as (keeper identity, session); discovery links the keeper's runtime by it.
+    public IReadOnlyList<(string Keeper, string Session)> NamedKeepers() => [.. Rows("SELECT keeper FROM launches WHERE keeper LIKE '% %'",
+            r => LaunchRow.Read(Guid.Empty, r.GetString(0), default))
+        .Where(row => row is { Registered: true, Keeper: not null, Session: not null }).Select(row => (row.Keeper!, row.Session!))];
 
     // Persists `starting(request, nonce)` before any spawn; a known request keeps its row and nonce.
     public string? BeginLaunch(Guid requestId, Guid nonce) => Progress(() =>
@@ -186,9 +194,40 @@ public sealed partial class InboxStore
         return ((string?)null, (IReadOnlyList<Guid>)[.. named.Select(k => k.Request)]);
     });
 
+    // #8864, a person's update waiting out turns: each given keeper registered to its named session and between turns is suspended now (so
+    // no turn starts there) and the rest are named busy; called again until none is. Keepers dispatch on their own, so all-or-none might never
+    // find every session idle at once. A hold given back (Unsuspend) restores the keeper at its old nonce.
+    public (IReadOnlyList<string> Busy, IReadOnlyList<KeeperHold> Held) SuspendIdle(IReadOnlyCollection<(Guid Request, string Keeper)> keepers) => Progress(() =>
+    {
+        using var t = Begin();
+        var (busy, held) = (new List<string>(), new List<KeeperHold>());
+        foreach (var (request, keeper) in keepers)
+        {
+            if (Launch(request) is not { Registered: true, Session: { } session } row || row.Keeper != keeper) { continue; }
+            if (InFlight(session)) { busy.Add(session); continue; }
+            var hold = new KeeperHold(request, keeper, session, row.Nonce, Guid.NewGuid());
+            Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3", request, $"{LaunchRow.SuspendedMark} {session}", hold.Held,
+                $"{keeper} {session}");
+            held.Add(hold);
+        }
+        Commit();
+        return ((IReadOnlyList<string>)busy, (IReadOnlyList<KeeperHold>)held);
+    });
+
+    // A hold given back while still exactly as taken (nothing resumed or gave it up meanwhile): false otherwise, and the row is left as it is.
+    public bool Unsuspend(KeeperHold hold) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Exec("UPDATE launches SET keeper = $1, nonce = $2 WHERE request = $0 AND keeper = $3 AND nonce = $4", hold.Request, $"{hold.Keeper} {hold.Session}",
+            hold.Nonce, $"{LaunchRow.SuspendedMark} {hold.Session}", hold.Held) != 1) { return false; }
+        Commit();
+        return true;
+    });
+
     bool InFlight(string session) => Scalar<long>("SELECT count(*) FROM receipts r JOIN operations o ON o.id = r.op WHERE o.session = $0 AND" +
-        " (r.state IN ($1, $2, $3) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))", session, (int)Contract.ReceiptState.ProviderAdmitted,
-        (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied, (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching) > 0;
+        " ((r.state IN ($1, $2, $3) AND NOT (r.state = $1 AND r.reconciling = 0 AND r.reason IS $6)) OR (r.state = $4 AND r.reconciling = 1 AND r.reason = $5))",
+        session, (int)Contract.ReceiptState.ProviderAdmitted, (int)Contract.ReceiptState.RuntimeIngested, (int)Contract.ReceiptState.Applied,
+        (int)Contract.ReceiptState.Queued, Host.InboxHost.Dispatching, Host.InboxHost.SteerSettled) > 0;
 
     // Transition: a dispatch claim (queued, made reconciling) on a session whose launch is suspended or failed to resume.
     bool ClaimHeld(Guid operationId) => Scalar<long>("SELECT count(*) FROM operations o JOIN launches l ON l.keeper IN ($1 || ' ' || o.session, $2 || ' ' || o.session)" +
