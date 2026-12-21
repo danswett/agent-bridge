@@ -328,6 +328,9 @@ public sealed class McpServerTests
             var broken = await RunInAsync(With(conn), folder, Call(3, "list_fleet_roles"));
             Assert.True((bool?)broken[0]["result"]!["isError"]);
             Assert.Contains("role catalog unavailable", (string?)broken[0]["result"]!["content"]![0]!["text"]);
+            // No profile folder (an explicit pipe with an invalid profile): refused as launch role is, never the working folder's config.json.
+            var none = await RunInAsync(With(conn), "", Call(4, "list_fleet_roles"));
+            Assert.Equal("role catalog unavailable: no host profile folder", (string?)none[0]["result"]!["content"]![0]!["text"]);
         }
         finally { Directory.Delete(folder, true); }
     }
