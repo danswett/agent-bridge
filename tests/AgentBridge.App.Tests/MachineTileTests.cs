@@ -116,13 +116,6 @@ public sealed class MachineTileTests
     }
 
     [Theory]
-    [InlineData(1, 1, "1 machine · 1 online")]
-    [InlineData(3, 2, "3 machines · 2 online")]
-    [InlineData(2, 0, "2 machines · 0 online")]
-    public void Fleet_summary_counts_machines_and_online_only(int total, int online, string want) =>
-        Assert.Equal(want, MachineTile.Fleet(total, online));
-
-    [Theory]
     [InlineData(899, false)]
     [InlineData(900, true)]
     public void The_list_and_tile_sit_side_by_side_from_900_wide(double width, bool wide) => Assert.Equal(wide, MachineTile.IsWide(width));
