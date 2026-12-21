@@ -53,6 +53,8 @@ public static class FleetLaunchCommands
         var sent = false;
         TimeSpan? wait = null;
         IClientChannel? channel = null;
+        // #9072: --help (or -h) right after the command prints the usage, exits 0 and sends nothing.
+        if (args.Count > 2 && args[2] is "--help" or "-h") { output.WriteLine(Usage); return 0; }
         try
         {
             var (launch, profile, requestedWait) = await ParseAsync(args, input, openPromptFile, standardInput, root);
@@ -176,7 +178,14 @@ public static class FleetLaunchCommands
         return exit;
     }
 
-    sealed class ArgumentRefused(string why) : ArgumentException(why);
+    // A refusal before any send that names its argument; fleet end (#9072) uses it too.
+    internal sealed class ArgumentRefused(string why) : ArgumentException(why);
+
+    internal const string Usage = "usage: fleet launch [--grant <uuid>] --request <uuid> --name <name> --workspace <name|path> --agent <id>"
+        + " [--target <node id>] [--resume <session id>] [--replaces <session id>] [--role <class>] [--model <id>] [--effort <level>]"
+        + " [--context <tier>] [--permissions <mode>] [--launch-profile <name>] [--display-role <role>] [--claim <text>]"
+        + " [--prompt <text> | --prompt-file <path|->] [--isolated] [--end-when-idle] [--headless | --typed] [--wait [seconds]]"
+        + " [--profile <name>] [--json <file|->]";
 
     static async Task<(FleetLaunchInput Input, string Profile, TimeSpan? Wait)> ParseAsync(IReadOnlyList<string> args, TextReader input,
         Func<string, Stream>? openPromptFile, Func<Stream>? standardInput, string root)
