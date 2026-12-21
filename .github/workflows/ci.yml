@@ -2458,8 +2458,8 @@ jobs:
           run=
           for _ in $(seq 30); do
             sleep 10
-            run=$(gh run list -R "$REPO" -w attest-train.yml -e workflow_dispatch -L 20 --json databaseId,createdAt,headSha \
-              --jq "[.[] | select(.headSha == \"$COMMIT\" and .createdAt >= \"$since\")] | sort_by(.createdAt) | last | .databaseId // empty")
+            run=$(gh run list -R "$REPO" -w attest-train.yml -e workflow_dispatch -L 20 --json databaseId,createdAt,headSha,displayTitle \
+              --jq "[.[] | select(.createdAt >= \"$since\" and (.displayTitle == \"Attest train $COMMIT for run $GITHUB_RUN_ID\" or (.displayTitle == \"Attest train provenance\" and .headSha == \"$COMMIT\")))] | sort_by(.createdAt) | last | .databaseId // empty")
             [[ -n "$run" ]] && break
           done
           [[ -n "$run" ]] || { echo "::error::no attest-train.yml run started on v$APP_VERSION; v$APP_VERSION has no train provenance (#9012)"; exit 1; }

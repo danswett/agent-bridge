@@ -86,7 +86,13 @@ public sealed class ReleaseNotesWorkflowTests
         Assert.Contains("digests=$(cd \"$RUNNER_TEMP/release\" && sha256sum -- */*)", Field(dispatch, "run"));
         // #9012: the dispatched run is found and waited on, so a tag run that fails or never starts reddens this job.
         Assert.Contains("gh run list -R \"$REPO\" -w attest-train.yml -e workflow_dispatch", Field(dispatch, "run"));
-        Assert.Contains("select(.headSha == \\\"$COMMIT\\\"", Field(dispatch, "run"));
+        // #9041: the run is the one this run dispatched, named by attest-train.yml's run-name; a tag older than that
+        // run-name keeps the default title and falls back to the commit and time.
+        Assert.Contains(".displayTitle == \\\"Attest train $COMMIT for run $GITHUB_RUN_ID\\\"", Field(dispatch, "run"));
+        Assert.Contains(".displayTitle == \\\"Attest train provenance\\\" and .headSha == \\\"$COMMIT\\\"", Field(dispatch, "run"));
+        var attestTrain = new YamlStream();
+        attestTrain.Load(new StringReader(File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "attest-train.yml"))));
+        Assert.Equal("Attest train ${{ inputs.commit }} for run ${{ inputs.run-id }}", Field((YamlMappingNode)attestTrain.Documents[0].RootNode, "run-name"));
         Assert.Contains("gh run watch \"$run\" -R \"$REPO\" --exit-status", Field(dispatch, "run"));
         Assert.NotNull(Field(dispatch, "timeout-minutes"));
         foreach (var sbom in steps.Where(s => Field(s, "name")?.Contains("SBOM", StringComparison.Ordinal) == true))

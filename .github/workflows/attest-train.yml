@@ -1,4 +1,6 @@
 name: Attest train provenance
+# Names the commit and the CI run that dispatched it, so that run's attest job waits on this run and no other (#9041).
+run-name: Attest train ${{ inputs.commit }} for run ${{ inputs.run-id }}
 # A release train's commit may be behind main's head, and the attestation API refuses provenance naming any commit but the
 # run's own OIDC sha (#9009). CI's attest job dispatches this on the release tag, which publish created at the train's
 # commit, so this run's sha, and so its default provenance's source, is that commit. CI still attests the SBOMs itself.
