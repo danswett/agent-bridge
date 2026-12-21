@@ -236,7 +236,10 @@ public static partial class InstallStateFile
             if (writer is null) { return (null, "another writer holds the record"); }
             var disk = Read(root);
             if (expected is null ? disk.Read == StateRead.Ok : disk.State != expected) { return (null, "the record changed since it was read"); }
-            var written = next with { Generation = Math.Max(Math.Max(disk.State?.Generation ?? 0, HighWater(writer)), next.Generation - 1) + 1 };
+            long generation;
+            try { generation = checked(Math.Max(Math.Max(disk.State?.Generation ?? 0, HighWater(writer)), next.Generation - 1) + 1); }
+            catch (OverflowException) { return (null, "the generation can go no higher"); }
+            var written = next with { Generation = generation };
             var json = Kept(path);
             json["Current"] = Node(written.Current);
             json["Previous"] = Node(written.Previous);
@@ -247,7 +250,7 @@ public static partial class InstallStateFile
             var bytes = JsonSerializer.SerializeToUtf8Bytes(json);
             if (bytes.Length > Limit) { return (null, "the next record is larger than a record may be"); }
             // With the lock held no other write is under way, so a staged record here is one a cut left.
-            foreach (var left in Directory.EnumerateFiles(root, ".state-*.tmp").Take(64))
+            foreach (var left in Directory.GetFiles(root, ".state-*.tmp"))
             {
                 try { File.Delete(left); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
@@ -285,20 +288,38 @@ public static partial class InstallStateFile
         }
     }
 
-    // The highest generation written here (#8403 C6), kept in the lock, a fixed 19 digits, before the record it names:
-    // a record rebuilt from damage carries on above it, so no copy read before the damage matches one written after.
-    static long HighWater(FileStream held)
+    // The highest generation written here (#8403 C6), kept in the lock before the record it names: a record rebuilt
+    // from damage carries on above it, so no copy read before the damage matches one written after. Two slots, each
+    // 19 digits, a space and 8 hex digits of their SHA-256; a write goes over the lower or unreadable one only, so a
+    // power cut tearing it leaves the higher whole, and a torn slot fails its check rather than reading lower (#8828).
+    const int MarkSlot = 28;
+
+    static long HighWater(FileStream held) => HighWater(held, out _);
+
+    static long HighWater(FileStream held, out int lower)
     {
-        var digits = new byte[19];
+        var bytes = new byte[MarkSlot * 2];
         held.Position = 0;
-        var read = held.ReadAtLeast(digits, digits.Length, throwOnEndOfStream: false);
-        return long.TryParse(digits.AsSpan(0, read), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var high) ? high : 0;
+        var read = held.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false);
+        var first = Kept(bytes.AsSpan(0, Math.Min(read, MarkSlot)));
+        var second = read > MarkSlot ? Kept(bytes.AsSpan(MarkSlot, read - MarkSlot)) : 0;
+        lower = first <= second ? 0 : 1;
+        return Math.Max(first, second);
     }
+
+    static long Kept(ReadOnlySpan<byte> slot) =>
+        slot.Length == MarkSlot && slot[19] == (byte)' ' && slot[20..].SequenceEqual(Check(slot[..19]))
+        && long.TryParse(slot[..19], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var high) ? high : 0;
+
+    static byte[] Check(ReadOnlySpan<byte> digits) =>
+        System.Text.Encoding.ASCII.GetBytes(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(digits), 0, 4));
 
     static void HighWater(FileStream held, long generation)
     {
-        held.Position = 0;
-        held.Write(System.Text.Encoding.ASCII.GetBytes(generation.ToString("D19", System.Globalization.CultureInfo.InvariantCulture)));
+        HighWater(held, out var lower);
+        var digits = System.Text.Encoding.ASCII.GetBytes(generation.ToString("D19", System.Globalization.CultureInfo.InvariantCulture));
+        held.Position = lower * MarkSlot;
+        held.Write([.. digits, (byte)' ', .. Check(digits)]);
         held.Flush(flushToDisk: true);
     }
 

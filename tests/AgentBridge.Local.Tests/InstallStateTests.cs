@@ -294,4 +294,46 @@ public sealed class InstallStateTests : IDisposable
         Assert.Null(written);
         Assert.Contains("changed", why);
     }
+
+    // #8828: a power cut while the generation is kept in the lock tears that write, as it may, anywhere. Whatever the
+    // lock is left holding, a record rebuilt after damage still carries on above the generation kept before the cut.
+    [Fact]
+    public void A_torn_write_of_the_kept_generation_never_lets_it_go_back()
+    {
+        var kept = Written(null, new InstallState(V1) with { Generation = 19 });
+        var before = System.IO.File.ReadAllBytes(File(".state.lock"));
+        Written(kept, kept with { Pending = V2 });
+        var after = System.IO.File.ReadAllBytes(File(".state.lock"));
+
+        for (var k = 0; k <= Math.Max(before.Length, after.Length); k++)
+        {
+            foreach (var torn in new byte[][] { [.. after.Take(k), .. before.Skip(k)], [.. before.Take(k), .. after.Skip(k)] })
+            {
+                System.IO.File.WriteAllBytes(File(".state.lock"), torn);
+                Record("not json");
+                var rebuilt = Written(null, new(V1));
+                Assert.True(rebuilt.Generation > 19, $"torn at {k}: rebuilt at {rebuilt.Generation}");
+            }
+        }
+    }
+
+    // #8828: at the top of the range the write is refused, not wrapped round to a generation below every one before.
+    [Fact]
+    public void A_generation_at_the_top_of_its_range_is_refused_not_wrapped()
+    {
+        var top = Written(null, new InstallState(V1) with { Generation = long.MaxValue });
+        var (written, why) = InstallStateFile.Write(root, top, top with { Pending = V2 });
+        Assert.Null(written);
+        Assert.Contains("no higher", why);
+        Assert.Equal(top, InstallStateFile.Read(root).State);
+    }
+
+    // #8828: however many staged records cuts have left, the next write clears them all.
+    [Fact]
+    public void Every_staged_record_a_cut_left_is_cleared_by_the_next_write()
+    {
+        for (var i = 0; i < 100; i++) { System.IO.File.WriteAllText(File($".state-{i:D32}.tmp"), "left"); }
+        Written(null, new(V1));
+        Assert.Empty(Directory.GetFiles(root, "*.tmp"));
+    }
 }
