@@ -46,7 +46,8 @@ internal sealed partial class CopilotDoorbellComposer
     // fence's fresh proof, as a recovered Enter does: a restart or one refused key loses the paste's anchor, and a clear must still end it.
     public bool? ClearOwn(string session, string text, Func<bool> fence, (int Pid, long StartedAt)? incarnation = null)
     {
-        if (AgentBound(session) is not null || Bound(session) is not ({ } now, { } p)) { return false; }
+        if (AgentBound(session) is ({ } bound, var agent)) { return AgentClearOwn(session, bound, agent, text, fence, incarnation); }
+        if (Bound(session) is not ({ } now, { } p)) { return false; }
         if (incarnation is { } ring && (ring.Pid != p.Id || ring.StartedAt != p.StartedAt!.Value.UtcTicks)) { return false; }
         if (Read(p.Id) is not { State: { Main: true, Complete: true, Shell: false, Vim: CopilotVimMode.None or CopilotVimMode.Insert } state }
             || !SubmitGuard.Ready(now, state) || state.Content.Length == 0 || !Exact(state, state.Content) || !text.StartsWith(state.Content, StringComparison.Ordinal))

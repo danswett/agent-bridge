@@ -243,7 +243,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                     string[] keys = [];
                     if (log is not null && result["content"]![0]!["text"] is JsonValue shown)
                     {
-                        try { (var text, keys) = log.Admit((string)shown!); result["content"]![0]!["text"] = text; }
+                        try { (var text, keys) = log.Admit((string)shown!); result["content"]![0]!["text"] = text; result["structuredContent"]!["text"] = text; }
                         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw Unrecorded(); }
                     }
                     (commit, log) = ((conn, session, page, log, keys), null);
