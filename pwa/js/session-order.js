@@ -9,7 +9,7 @@
 //   * Pinned rows sit above the rest, in the order they were pinned or moved to.
 //   * Most recent: latest activity first (a prompt, a finished turn, a question or an answer, a status change; #628). Machine: by machine name, then your order.
 //   * A session the host removed is kept in memory as ended, for the Ended group, until the page
-//     goes; nothing else about it is kept.
+//     goes; only its key is kept beyond that, so a synced record does not draw its row back.
 //   * Unread: a new main-agent response turn since the row was last open on screen. A
 //     session seen for the first time is not news: what it did before then was never shown.
 //
@@ -68,6 +68,8 @@ function read(raw) {
     collapsedGroups: strings(v?.collapsedGroups).filter((id) => groupRecords.groups[id] && !groupRecords.groups[id].tombstone),
     // A synced record written but not yet drawn (order-sync.js write, before releaseBatch).
     staged: v?.staged && typeof v.staged === 'object' ? mergeOrder(v.staged) : null,
+    // Rows this device saw end: their registers stay shared, but a batch does not list them again.
+    endedRows: strings(v?.endedRows).slice(-MAX_KEYS),
   };
 }
 
@@ -480,6 +482,7 @@ export class SessionOrder {
     s.pinned = s.pinned.filter((k) => !gone(k));
     let changed = s.order.length + s.pinned.length !== before;
     for (const k of Object.keys(s.seenTurns)) { if (gone(k)) { delete s.seenTurns[k]; changed = true; } }
+    for (const k of Object.keys(this.#all().rows)) { if (gone(k) && !s.endedRows.includes(k)) { this.#endRow(k); changed = true; } }
     if (changed) { this.#save(); }
   }
 
@@ -487,8 +490,14 @@ export class SessionOrder {
     const key = orderKey(hostId, session.id);
     this.#drop(key);
     delete this.#state.seenTurns[key];
+    this.#endRow(key);
     this.#save();
     this.#ended = [{ hostId, session, endedAt: new Date(this.now()).toISOString() }, ...this.#ended.filter((e) => keyOf(e) !== key)].slice(0, MAX_ENDED);
+  }
+
+  #endRow(key) {
+    const s = this.#state;
+    s.endedRows = [...s.endedRows.filter((k) => k !== key), key].slice(-MAX_KEYS);
   }
 
   // The account went: its ended sessions go with it.
@@ -503,10 +512,13 @@ export class SessionOrder {
     const kept = () => { if (!this.#usable) { throw new OrderRecordError('unavailable'); } };
     return Object.freeze({
       read: () => {
+        kept();
         const all = this.#all();
         const pick = (map) => Object.fromEntries(Object.entries(map).filter(([k]) => !k.startsWith('\n')));
         const fit = fitOrder({ rows: pick(all.rows), membership: pick(all.membership), groups: all.groups }, { nowDay: nowDay() });
         if (fit.text === null) { throw new OrderRecordError(fit.reason); }
+        // A record that left registered rows out is not this device's whole order: not synced.
+        if (!fit.fullySynced) { throw new OrderRecordError('limit'); }
         return fit.text;
       },
       write: (text) => {
@@ -521,8 +533,9 @@ export class SessionOrder {
         s.groupRecords = mergeOrder(mergeOrder(s.groupRecords, s.staged), remote);
         s.staged = null;
         const lists = arrangeRows(s.groupRecords, { pinned: s.pinned, order: s.order });
-        s.pinned = lists.pinned;
-        s.order = lists.order;
+        const shown = (k) => !s.endedRows.includes(k);
+        s.pinned = lists.pinned.filter(shown);
+        s.order = lists.order.filter(shown);
         const live = (id) => s.groupRecords.groups[id] && !s.groupRecords.groups[id].tombstone;
         s.collapsedGroups = s.collapsedGroups.filter(live);
         this.#save(false);

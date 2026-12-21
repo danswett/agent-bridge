@@ -45,7 +45,7 @@ function device(server) {
 }
 
 test('keyBetween is strictly between its bounds, at most 32 digits, or null', () => {
-  const cases = [['', null], ['', 'a'], ['a', 'b'], ['a', 'a1'], ['az', 'b'], ['zz', null], ['a0', 'a01'], ['', '001']];
+  const cases = [['', null], ['', 'a'], ['a', 'b'], ['a', 'a1'], ['az', 'b'], ['zz', null], ['a0', 'a01'], ['', '001'], ['a', 'a00'], ['', '00']];
   for (const [lo, hi] of cases) {
     const k = keyBetween(lo, hi);
     assert.ok(k > lo && (hi === null || k < hi) && /^[0-9a-z]{1,32}$/.test(k), `${lo}..${hi} gave ${k}`);
@@ -130,4 +130,44 @@ test('a list with no room left between two keys is re-keyed in its drawn order',
   copy.arrange(list);
   copy.syncStore().applyBatch(order.syncStore().read());
   assert.deepEqual(ids(copy.arrange(list).sessions), ids(order.arrange(list).sessions));
+});
+
+// #8194 review: a store that could not keep a pin publishes nothing it may not have kept.
+test('read refuses once the store could not save', () => {
+  const storage = new MemoryStorage();
+  const order = new SessionOrder({ storage, now: () => Date.UTC(2026, 11, 16) });
+  order.arrange(list);
+  storage.setItem = () => { throw new Error('quota'); };
+  order.setPinned(key('b'), true);
+  assert.throws(() => order.syncStore().read(), { code: 'unavailable' });
+});
+
+// #8194 review: a record that leaves out registered rows past the limit is not a complete one, so the sync is not synced.
+test('a device with more registered rows than a record holds is not reported synced', async () => {
+  const many = Array.from({ length: LIMITS.rows + 1 }, (_, i) => entry(`s${i}`, i % 60));
+  const order = new SessionOrder({ storage: new MemoryStorage(), now: () => Date.UTC(2026, 11, 16) });
+  order.arrange(many);
+  order.place(key('s1'), key('s0'));
+  const sync = createOrderSync({ transport: relay(), sealer, order: order.syncStore(), clock: { now: () => 0 } });
+  assert.notEqual((await sync.push()).state, 'synced');
+});
+
+// #8194 review: a pin this device saw end stays out of its lists when an unrelated batch draws, register kept.
+test('an ended pinned row is not drawn back by a later batch', async () => {
+  const server = relay();
+  const one = device(server), two = device(server);
+  one.order.setPinned(key('b'), true);
+  await one.sync.push();
+  const told = [];
+  one.order.onPinsChange((keys) => told.push(keys));
+  one.order.observe({ type: 'remove', hostId: 'h1', session: list[1].session });
+  assert.deepEqual(one.order.pinnedKeys, []);
+  await two.sync.pull(); two.sync.releaseBatch();
+  two.order.place(key('c'), key('a'));
+  await two.sync.push();
+  await one.sync.pull(); one.sync.releaseBatch();
+  assert.deepEqual(one.order.pinnedKeys, []);
+  assert.deepEqual(told, [[]]);
+  await one.sync.push(); await two.sync.pull(); two.sync.releaseBatch();
+  assert.deepEqual(two.order.pinnedKeys, [key('b')], 'the shared register is kept');
 });
