@@ -834,6 +834,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         }
         // Nor is what the classifier takes for a listed parent's search (Claude only; see Classify).
         accounted.UnionWith(observed.SearchHelpers);
+        // #9142: and a helper a session's own Claude process started directly (Claude Code's `rg --ant-search-server`), unless it is a session itself.
+        accounted.UnionWith(observed.ClaudeChildOf.Where(c => pids.Contains(c.Value) && !pids.Contains(c.Key)).Select(c => c.Key));
         // The host's own usage probe is nobody's session (#200), and nor is the `claude auth status`
         // it asks before one, though only when this host started it: a person's own run of it holds
         // as any Claude process does.
