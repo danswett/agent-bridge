@@ -588,6 +588,26 @@ public sealed class McpServerTests
         Assert.Contains("for the person or a lead", (string?)refused[0]["result"]!["content"]![0]!["text"]);
     }
 
+    // #8966: a failure carries the exit code its CLI verb gives the same outcome (DoorOutcomes): fleet resume's arguments 2, refused before
+    // sending 4, host refusal 5, host unavailable 6; get's arguments 2 and every other failure 1. A tool with no row yet carries none.
+    [Fact]
+    public async Task A_failure_carries_the_exit_code_its_CLI_verb_gives_the_same_outcome()
+    {
+        const string Resume = "{\"version\":1,\"request\":\"22222222-2222-4222-8222-222222222222\",\"session\":\"11111111-1111-4111-8111-111111111111\"}";
+        static int? Code(JsonNode reply) => (int?)reply["result"]!["structuredContent"]?["exit_code"];
+        var host = new Conn("agent:m/s", "sessions.read", "sessions.launch") { Answer = _ => throw new McpToolException("refused: not yours", McpFailure.Refused) };
+        var replies = await RunAsync(With(host), Call(1, "resume_agent_session", "{\"version\":1}"), Call(2, "resume_agent_session", Resume),
+            Call(3, "read_agent_session", "{}"), Call(4, "read_agent_session", "{\"session_id\":\"s1\"}"), Call(5, "launch_agent_session", "{}"));
+        Assert.All(replies, r => Assert.True((bool?)r["result"]!["isError"]));
+        Assert.Equal<int?>([2, 5, 2, 1, null], replies.Select(Code));
+        Assert.Equal("refused: not yours", (string?)replies[1]["result"]!["content"]![0]!["text"]);
+
+        var unlaunched = await RunAsync(With(new Conn("agent:m/s", "sessions.read")), Call(1, "resume_agent_session", Resume));
+        Assert.Equal(4, Code(unlaunched[0]));
+        var absent = await RunAsync(With(null), Call(1, "resume_agent_session", Resume), Call(2, "read_agent_session", "{\"session_id\":\"s1\"}"));
+        Assert.Equal<int?>([6, 1], absent.Select(Code));
+    }
+
     [Fact]
     public async Task A_host_that_fails_a_call_gives_an_error_result_with_its_words_and_the_server_goes_on()
     {
