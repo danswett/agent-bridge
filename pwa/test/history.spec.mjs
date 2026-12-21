@@ -292,6 +292,27 @@ test('a focused earlier reply time keeps its focus and popover while a later rep
   await expect(page.locator('.msg-time-pop')).toBeVisible();
 });
 
+// #4581 review: replies past the 50 kept drop the oldest, so the rest move up. A rule follows the
+// reply whose time it shows, by id, not by place: the focused one keeps its node and its instant.
+test('a focused reply time stays with its reply when an older reply is dropped', async ({ page }) => {
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const held = await page.evaluate(async () => {
+    const { drawReplies } = await import('/js/ui/history-view.js');
+    const div = document.createElement('div');
+    document.body.append(div);
+    const at = (i) => `2026-12-05T20:0${i}:00Z`;
+    const reply = (i) => ({ id: `r${i}`, text: `Reply ${i}`, at: at(i) });
+    drawReplies(div, [reply(0), reply(1), reply(2)]);
+    const time = (iso) => [...div.querySelectorAll('.reply-break .msg-time')].find((b) => b.dataset.at === iso);
+    const before = time(at(1));
+    drawReplies(div, [reply(1), reply(2)]);
+    const after = time(at(1));
+    return { same: before === after, connected: before.isConnected, at: before.dataset.at, rules: div.querySelectorAll('.reply-break').length };
+  });
+  expect(held).toEqual({ same: true, connected: true, at: '2026-12-05T20:01:00Z', rules: 1 });
+});
+
 // #8869: the latest turn holds a question, so the history draws its streaming reply. Each update
 // is drawn through the card's pacing (#2736), and a draw still waiting is dropped with the view.
 test('the latest question turn\'s streaming reply is paced, and dropped with the view', async ({ page }) => {

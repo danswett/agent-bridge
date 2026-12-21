@@ -182,6 +182,41 @@ test('invalidating a focused recorded time keeps focus local without scrolling, 
   expect(await sc.evaluate((el) => el.scrollTop)).toBe(before);
 });
 
+// #4581 review: a focused time between two live replies moves, when a same-turn question hides the
+// live reply, to the stored reply sent at that instant.
+test('a same-turn recorded question moves a focused live reply time to its stored reply', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-11-10T20:00:30Z') });
+  await page.goto('?demo=1&static=1');
+  await page.waitForSelector('html[data-demo-ready]');
+  const at = ['2026-11-10T20:00:05Z', REPLIED];
+  const turn = (question) => ({ id: 'live-time', at: SENT, prompt: { text: 'Again', from: 'person' }, parts: [
+    { id: 'r0', kind: 'response', text: 'First reply.', at: at[0] },
+    ...(question ? [{ id: 'closed-time', kind: 'question', at: REPLIED, outcome: 'cancelled', question: { id: 'closed-time', kind: 'form', askedAt: REPLIED, message: 'Continue?', fields: [] } }] : []),
+    { id: 'r1', kind: 'response', text: 'Second reply.', at: at[1] },
+  ] });
+  await page.evaluate(({ id, t }) => {
+    const d = window.agentBridgeDemo;
+    d.host.historyTurns.set(id, []);
+    d.upsert({ ...d.host.get(id), status: 'idle', question: null, updatedAt: new Date().toISOString(),
+      activity: { turn: 'live-time', responseTurn: 'live-time', responseId: 'r1', userMessage: 'Again', response: 'Second reply.' } });
+    d.host.historyTurns.set(id, [t]);
+  }, { id: LIVE_ID, t: turn(false) });
+  await open(page, LIVE_ID);
+  const v = view(page, LIVE_ID);
+  await page.evaluate(async (id) => { const d = window.agentBridgeDemo; await d.view.history.open(d.host.machine.id, id); }, LIVE_ID);
+  const rule = v.locator('.response .reply-break .msg-time');
+  await expect(rule).toHaveAttribute('data-at', at[0]);
+  await rule.focus();
+  await page.evaluate(async ({ id, t }) => {
+    const d = window.agentBridgeDemo;
+    d.host.historyTurns.set(id, [t]);
+    await d.view.history.open(d.host.machine.id, id);
+  }, { id: LIVE_ID, t: turn(true) });
+  const stored = v.locator('.history-turn[data-turn="live-time"]');
+  await expect(stored.locator('.question.resolved')).toHaveCount(1);
+  await expect(stored.locator(`.msg-time[data-at="${at[0]}"]`)).toBeFocused();
+});
+
 for (const [from, source, target] of [
   ['person', '.user-message .msg-time', '.history-prompt .msg-time'],
   ['agent', '.stream > .prompt-origin .msg-time', '.prompt-origin .msg-time'],
