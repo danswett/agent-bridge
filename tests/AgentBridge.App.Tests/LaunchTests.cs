@@ -1,7 +1,9 @@
 using System.Text.Json;
+using System.Threading.Channels;
 using AgentBridge.App.Core;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
+using AgentBridge.Transport;
 using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
@@ -1345,6 +1347,42 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         await Wait.UntilAsync(() => launch.ShowSourcesIncomplete, "the laptop named as missing");
         Assert.Equal("Sessions on Laptop are not listed: it did not answer. Reload choices to try again.", launch.SourcesIncompleteText);
         Assert.Equal($"@{LaptopId}/{Brought}", launch.Resume!.Value);
+    }
+
+    // Copilot review (#8837): a read that fails in a way the host never answered (its channel disposed under it) is a machine that failed too.
+    [Fact]
+    public async Task A_machine_whose_channel_is_disposed_under_the_read_is_named_as_missing()
+    {
+        var fail = false;
+        link.Through = (id, ch) => id == LaptopId ? new DisposedOn(ch, LaunchProtocol.Options, () => fail) : ch;
+        await LaptopOnlineAsync();
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => launch.Resumes.Any(r => r.Value == $"@{LaptopId}/{Brought}"), "the laptop's session offered");
+        fail = true;
+
+        await launch.RefreshAsync();
+
+        await Wait.UntilAsync(() => launch.ShowSourcesIncomplete, "the laptop named as missing");
+        Assert.Equal("Sessions on Laptop are not listed: it did not answer. Reload choices to try again.", launch.SourcesIncompleteText);
+    }
+
+    sealed class DisposedOn(IClientChannel inner, string op, Func<bool> fail) : IClientChannel
+    {
+        public string PeerId => inner.PeerId;
+        public string PeerName => inner.PeerName;
+        public string PeerKind => inner.PeerKind;
+        public bool IsOpen => inner.IsOpen;
+        public Task Closed => inner.Closed;
+        public Exception? CloseReason => inner.CloseReason;
+        public ChannelReader<ChannelEvent> Events => inner.Events;
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => inner.SendEventAsync(name, data, ct);
+        public ValueTask DisposeAsync() => inner.DisposeAsync();
+        public Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string name, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
+            name == op && fail() ? Task.FromException<(JsonElement, long)>(new ObjectDisposedException("channel")) : inner.RequestOrderedAsync(name, data, timeout, ct, progress);
+        public Task<JsonElement> RequestAsync(string name, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
+            name == op && fail() ? Task.FromException<JsonElement>(new ObjectDisposedException("channel")) : inner.RequestAsync(name, data, timeout, ct, progress);
     }
 
     // Eng R7b, #7708: a machine that does not answer in time counts as one that failed, so the page says so rather than waiting on it.
