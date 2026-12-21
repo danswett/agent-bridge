@@ -4,9 +4,9 @@
 // beside the list on a desktop, or pushes it on a phone.
 //
 // The row: the status glyph (aligned to line 1), the title, and the status words (or "Driven
-// by an agent"), lane badge and queued count/oldest age when reported, then the machine with
-// several shown, or else the repository. The activity age trails it, or the new-activity dot
-// does. The model, SHA and pid are in Details.
+// by an agent"), then the machine with several shown, or else the repository; below them, the
+// lane badge and queued count/oldest age when reported. The activity age trails it, or the
+// new-activity dot does. The model, SHA and pid are in Details.
 //
 // The view: a header (title; one meta line of glyph · status · machine · repository; Pin,
 // Details, and the inspector's toggle, or on a phone Back and an overflow menu), then the
@@ -580,13 +580,16 @@ export class SessionCard {
     e.rowLine1 = h('span', { class: 'row-line1' }, e.rowTitle);
     e.rowFacts = h('span', { class: 'row-facts' });
     e.rowQueue = h('span', { class: 'row-queue', hidden: true });
+    // Line 3 (#6851): a parked lane's badge, then the queue, so neither a long status nor a long
+    // machine name can push the badge off the end of line 2.
+    e.rowLane = h('span', { class: 'row-lane', hidden: true });
     e.rowAge = h('time', { class: 'row-age' });
     // Named by #nameRow (ui.md §9.1 A1). The spaces between its lines draw nothing in the grid,
     // but without them the title, the facts and the age read as run-together words
     // ("…AppWaiting on you"), which no name can contain (axe label-content-name-mismatch, #365).
     e.open = h('button', { type: 'button', class: 'row-main', id: this.ids.row, onclick: () => this.onSelect(this) },
       h('span', { class: 'row-glyph' }, e.rowGlyph), ' ',
-      h('span', { class: 'row-text' }, e.rowLine1, ' ', e.rowFacts, ' ', e.rowQueue), ' ',
+      h('span', { class: 'row-text' }, e.rowLine1, ' ', e.rowFacts, ' ', e.rowLane), ' ',
       e.rowAge);
     this.element = h('div', { class: 'session' }, e.open);
   }
@@ -937,9 +940,10 @@ export class SessionCard {
         ? h('span', { class: 'row-status driver', dataset: { tone: 'agent' }, title: s.driverPrincipal ?? null }, 'Driven by an agent')
         : h('span', { class: `row-status${badgeFirst ? ' badge req' : ''}`, dataset: { tone: rw.tone } }, firstFact);
       const badge = laneBadge && !badgeFirst ? h('span', { class: 'badge req' }, laneBadge) : null;
-      setFacts(e.rowFacts, [status, badge, this.labelled && this.machineName ? h('span', { class: 'machine-label' }, this.machineName) : whereView()]);
+      setFacts(e.rowFacts, [status, this.labelled && this.machineName ? h('span', { class: 'machine-label' }, this.machineName) : whereView()]);
       e.rowQueue.textContent = queue ?? '';
       e.rowQueue.hidden = !queue;
+      e.rowLane.hidden = !setFacts(e.rowLane, [badge, queue ? e.rowQueue : null]);
     }
     // The row's name (ui.md §9.1 A1, #365) starts with the words it draws, in the order drawn:
     // its title, its second line's facts, then its age (#nameRow). What else §9.2's name holds
@@ -951,7 +955,7 @@ export class SessionCard {
     // glyph's name (§9.2).
     const remaining = statusWithoutQueue(s, rw);
     this.#rowName = {
-      drawn: [title, aloud(firstFact), badgeFirst ? null : laneBadge, this.labelled && this.machineName ? this.machineName : where, queue],
+      drawn: [title, aloud(firstFact), this.labelled && this.machineName ? this.machineName : where, badgeFirst ? null : laneBadge, queue],
       unsaid: [
         drivenDrawn || badgeFirst ? remaining.spoken : remaining.facts.slice(1).map(aloud).join(' \u00b7 '),
         rw.driven && !drivenDrawn ? 'driven by an agent' : null,

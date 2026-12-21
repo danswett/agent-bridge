@@ -1075,13 +1075,14 @@ owner changes them too.
 - **Leading:** the status glyph, aligned to line 1.
 - **Line 1:** the title. Semibold means unread messages, and the 6 px Bridge dot appears at
   the trailing edge.
-- **Line 2:** at most two facts, plus a PWA lane badge when needed, for example "3 delegates · DEV-VM1", "Editing
+- **Line 2:** at most two facts, for example "3 delegates · DEV-VM1", "Editing
   LaunchView.xaml.cs · ULTRA" or "Driven by an agent · ULTRA" (in agent colour).
 - **Trailing:** the age (tabular), when there's no unread dot.
 - **PWA lane state:** an errored row uses an Errored or Lane parked badge in place of
-  its status words; a parked lane alongside a question adds the badge without replacing
-  the existing status. A separate line shows the reported queued count and oldest
-  diagnostic age, so they remain readable at phone width. Missing ages stay absent;
+  its status words; a parked lane alongside another status adds the badge without replacing
+  it, at the start of the line below, before the reported queued count and oldest diagnostic
+  age, so none of them is cut at phone width (#6851). A badge is never cut: line 2 gives up its
+  machine or repository first, then its status. Missing ages stay absent;
   stale rows show connection state instead of lane figures. No new action is offered.
 - **Never on a row:** the model, the repo SHA, turn and compaction counts, or the pid.
   Those live in session details. Nor a question's words: a waiting row says only its status
