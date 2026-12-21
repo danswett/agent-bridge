@@ -623,6 +623,16 @@ public sealed class McpServerTests
         Assert.Equal<int?>([6, 6], absent.Select(Code));
     }
 
+    // #8966 S2: CLI send exits 1 for every failure before sending (usage, credential, not sent); after sending, outcomes are results.
+    [Fact]
+    public async Task A_send_that_fails_before_sending_carries_the_send_verbs_exit_code_1()
+    {
+        static int? Code(JsonNode reply) => (int?)reply["result"]!["structuredContent"]?["exit_code"];
+        var replies = await RunAsync(With(new Conn("agent:m/s")), Call(1, "send_to_agent_session", "{\"text\":\"hi\"}"));
+        var absent = await RunAsync(With(null), Call(1, "send_to_agent_session", "{\"session_id\":\"11111111-1111-4111-8111-111111111111\",\"text\":\"hi\"}"));
+        Assert.All(replies.Concat(absent), r => Assert.True((bool?)r["result"]!["isError"]));
+        Assert.Equal<int?>([1, 1], replies.Concat(absent).Select(Code));
+    }
     [Fact]
     public async Task A_host_that_fails_a_call_gives_an_error_result_with_its_words_and_the_server_goes_on()
     {
