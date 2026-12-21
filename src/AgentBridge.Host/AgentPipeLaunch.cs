@@ -75,7 +75,7 @@ public sealed class AgentPipeLaunch
     string? Still(AgentCredential caller, LaunchRequest r)
     {
         if (!credentials.IsLive(caller)) { return "the credential is no longer live"; }
-        var (policy, problem) = HostSettings.CurrentAgents(folder);
+        var (policy, problem) = HostSettings.CurrentLaunchAgents(folder);
         var grant = problem is null && policy.Enabled ? policy.InboundLocal.Launch : null;
         if (grant is null || !grant.Agents.Contains(r.Agent ?? "", StringComparer.Ordinal) || !grant.Workspaces.Contains("approved", StringComparer.Ordinal)
             && !grant.Workspaces.Contains(r.Workspace ?? "", StringComparer.Ordinal))
@@ -124,7 +124,7 @@ public sealed class AgentPipeLaunch
         {
             if (context?.Starting == true) { return fleetGrants!.Finish(context, new(LaunchOutcome.Unconfirmed)); }
             var reason = e is FleetLaunchDenied ? e.Message : e is JsonException ? "bad-argument" : "policy";
-            if (reason == "policy") { Write(Log, $"fleet launch refused: request={input?.Request.ToString("D") ?? "none"} principal={Clean(caller.Principal)} reason={reason} cause={Cause(e)}"); }
+            if (reason is "policy" or "account" or "settings") { Write(Log, $"fleet launch refused: request={input?.Request.ToString("D") ?? "none"} principal={Clean(caller.Principal)} reason={reason} cause={Cause(e)}"); }
             if (e is not FleetLaunchDenied && reason == "policy") { Write(Log, $"fleet launch {input?.Request.ToString("N")[..8] ?? "(unread)"}: refused policy ({e.Message})"); }
             try { LocalApi.AuditRefusal(caller.Principal, caller.Chain, LaunchProtocol.Launch, data, audit, reason, refusals); }
             catch (InvalidOperationException) { reason = "audit-unavailable"; }
@@ -186,8 +186,9 @@ public sealed class AgentPipeLaunch
         // The seat role never travels in this request's JSON; a fleet launch restores it from its own trusted, parsed input.
         request = request with { Request = asked.ToString("D"), SeatRole = fleet?.Request?.SeatRole, SeatClass = fleet?.Request?.SeatClass, Replaces = fleet?.Request?.Replaces };
         var (settings, settingsProblem) = HostSettings.Load(folder);
-        var (policy, policyProblem) = HostSettings.CurrentAgents(folder);
-        if (settingsProblem is not null || policyProblem is not null) { throw Refusal("the launch settings cannot be read safely"); }
+        var (policy, policyProblem) = HostSettings.CurrentLaunchAgents(folder);
+        if (settingsProblem is not null || policyProblem is not null)
+        { throw fleet is null ? Refusal("the launch settings cannot be read safely") : new FleetLaunchDenied("settings", "the launch settings cannot be read safely"); }
         if (AgentLaunchRequestCheck.Check(data, request.Agent is { } named ? settings.Launch.Agent(named).ExtraArgs : [], fleet is not null) is { } invalid)
         { throw Refusal(invalid); }
         var ungranted = fleet?.Ungranted == true;

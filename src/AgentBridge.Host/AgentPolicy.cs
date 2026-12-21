@@ -306,9 +306,16 @@ public sealed record AgentPolicy
     static (AgentPolicy, IReadOnlyList<string>) Denied(List<string> problems, string? why = null)
     {
         if (why is not null) { problems.Add(why); }
-        problems.Add("agents: the agents policy is off until this is fixed; agent.send and non-fleet Home Assistant launches carry on; HA fleet launches require readable policy");
+        problems.Add(DeniedProblem);
         return (Off, problems);
     }
+
+    const string DeniedProblem = "agents: the agents policy is off until this is fixed; agent.send and non-fleet Home Assistant launches carry on; HA fleet launches require readable policy";
+    const string LaunchRefused = "; agent launch is refused";
+
+    // #9067: a problem that turns the agents policy off or refuses agent launch, so it still refuses with restrictions off. The rest
+    // (an unknown key, a value read the narrower way) is said in config show but no longer refuses a launch while restrictions are off.
+    public static bool Fatal(string problem) => problem == DeniedProblem || problem.EndsWith(LaunchRefused, StringComparison.Ordinal);
 
     static bool Object(JsonElement v, string path, List<string> problems, out JsonElement obj)
     {

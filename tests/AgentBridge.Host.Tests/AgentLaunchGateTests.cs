@@ -348,6 +348,18 @@ public sealed class AgentLaunchGateTests : IDisposable
         Assert.Null(result.Limits);
     }
 
+    // #9067 (owner u74): with restrictions off a problem that does not turn agents or launch off is said in config show but launches.
+    [Theory]
+    [InlineData("off", true)]
+    [InlineData("on", false)]
+    public void An_unknown_agents_key_refuses_launch_only_while_restrictions_are_on(string restrictions, bool allowed)
+    {
+        Write(Config(DefaultLimits).Replace("\"agents\":{\"enabled\":true", $"\"agents\":{{\"restrictions\":\"{restrictions}\",\"futureKey\":1,\"enabled\":true"));
+        var result = new AgentLaunchGate(folder).CheckPolicy();
+        Assert.Equal(allowed, result.Allowed);
+        if (!allowed) { Assert.Contains("agents.futureKey", result.Reason); }
+    }
+
     [Fact]
     public void The_master_switch_and_an_unreadable_file_each_refuse_a_previously_valid_policy()
     {

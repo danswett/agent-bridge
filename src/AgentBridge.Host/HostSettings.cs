@@ -142,8 +142,26 @@ public sealed record HostSettings(bool RemoteApproval)
         return (settings.Agents, problem ?? (settings.AgentsProblems.Count == 0 ? null : string.Join("; ", settings.AgentsProblems)));
     }
 
+    // The agents policy as an agent launch reads it (#9067): CurrentAgents, but with restrictions off only a problem that turns agents or
+    // agent launch off (AgentPolicy.Fatal) refuses; an unknown key or a value read the narrower way is said in config show and launches.
+    public static (AgentPolicy Policy, string? Problem) CurrentLaunchAgents(string folder)
+    {
+        var (settings, problem) = Load(folder);
+        var blocking = Blocking(settings);
+        return (settings.Agents, problem ?? (blocking.Count == 0 ? null : string.Join("; ", blocking)));
+    }
+
     // Phase 1 (#6382): true only when the agents section reads cleanly and agents.restrictions is not "on". Any problem keeps them on.
     public static bool RestrictionsOff(string folder) => CurrentAgentMessaging(folder).RestrictionsOff;
+
+    // The problems that refuse an agent launch (#9067, owner u74): with restrictions on, every section's; with them off, only one that turns
+    // agents, agent launch or the launch section off. The refusal's code is "settings", never "policy".
+    public IEnumerable<string> LaunchProblemsBlocking => Agents.Restrictions ? SectionProblems
+        : Blocking(this).Concat(LaunchProblems.Where(p => p.EndsWith(LaunchConfig.SectionOff, StringComparison.Ordinal)));
+
+    // A fatal problem carries every other agents problem with it, so the refusal still names the key that turned the policy off.
+    static IReadOnlyList<string> Blocking(HostSettings s) =>
+        s.Agents.Restrictions || s.AgentsProblems.Any(AgentPolicy.Fatal) ? s.AgentsProblems : [];
 
     // Every problem a section reported, for the log, config show, and config set's check.
     public IEnumerable<string> SectionProblems => LaunchProblems.Concat(HomeAssistantProblems).Concat(UsageProblems).Concat(DevBoxProblems).Concat(AgentMessagingProblems).Concat(AgentsProblems).Concat(PermissionProblems).Concat(SecurityProblems).Concat(MessageDeliveryProblems);

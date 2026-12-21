@@ -28,13 +28,13 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
     Task? localWorker, disposal;
     static readonly FleetLoadLimits Limits = new(100, 0, 1, 15, true);
 
-    internal static bool Offers(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentLaunchGrant? inbound)
+    internal static bool Offers(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentLaunchGrant? inbound, bool open = false)
     {
         var agent = offered.Agents.SingleOrDefault(a => a.Id == query.Agent);
         return available && offered.Busy is null && agent is not null
-            && (query.Permissions is null or "ask" || query.Permissions == "allowAll" && inbound?.AllowAllLaunch == true)
+            && (query.Permissions is null or "ask" || query.Permissions == "allowAll" && (open || inbound?.AllowAllLaunch == true))
             && (query.Agent == "agency"
-                ? (agent.Profiles ?? []).Any(p => inbound?.Profiles.Contains(p) == true && (query.LaunchProfile is null || query.LaunchProfile == p))
+                ? (agent.Profiles ?? []).Any(p => (open || inbound?.Profiles.Contains(p) == true) && (query.LaunchProfile is null || query.LaunchProfile == p))
                 : query.LaunchProfile is null or "default")
             && (query.Model is null || agent.Models.Contains(query.Model))
             && (query.Effort is null || agent.Efforts.Contains(query.Effort))
@@ -42,12 +42,12 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
     }
 
     // Mirrors grantless admission (#6382): with agents.restrictions off the inbound agent and workspace lists do not gate;
-    // allowAll and Agency profiles stay the owner's opt-ins, and excluded workspaces stay out.
+    // since #9067 (owner u74) the allowAll and Agency-profile opt-ins do not gate either. Excluded workspaces stay out.
     internal static (bool Agent, bool Workspace) Admits(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentPolicy agents)
     {
         var inbound = agents.InboundLocal.Launch;
         var open = query.Ungranted && !agents.Restrictions;
-        return ((open || inbound?.Agents.Contains(query.Agent) == true) && Offers(query, offered, available, inbound),
+        return ((open || inbound?.Agents.Contains(query.Agent) == true) && Offers(query, offered, available, inbound, open),
             offered.Workspaces.Any(w => w.Label == query.Workspace && (open || w.Isolate == true)) && !agents.ExcludedWorkspaces.Contains(query.Workspace)
             && (open || inbound is not null && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(query.Workspace))));
     }
@@ -266,7 +266,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             if (sent) { return FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Unconfirmed), input,
                 e is IOException or UnauthorizedAccessException ? "audit-unavailable" : "unavailable")
                 with { Target = target, PlacementReason = placement }; }
-            return Refuse(e is FleetLaunchDenied ? "policy" : e is LitePeerOfflineException ? "target-offline"
+            return Refuse(e is FleetLaunchDenied denied ? (FleetLaunchCommands.Reasons.Contains(denied.Message, StringComparer.Ordinal) ? denied.Message : "policy") : e is LitePeerOfflineException ? "target-offline"
                 : e is LitePeerNotTrustedException ? "peer-not-trusted"
                 : e is IOException or UnauthorizedAccessException ? "audit-unavailable" : "unavailable");
         }
