@@ -152,6 +152,29 @@ public sealed class AccountKeyringTests
         Assert.Equal(again.Key!.EpochKey, (await a.Ring.PullAsync()).Key!.EpochKey);
     }
 
+    // #9055 review: the retry reads no manifest, then the first write commits just before the retry's own (as
+    // account-keyring.test.mjs does), so only a reused staged candidate leaves the committed key held and recoverable.
+    [Fact]
+    public async Task A_creator_whose_manifest_write_commits_only_after_a_retry_found_none_reuses_its_staged_key()
+    {
+        var records = new Records(); Func<RecordResult>? held = null; var late = true;
+        records.OnPut = (kind, commit) =>
+        {
+            if (kind != "manifest") return commit();
+            if (held is null) { held = commit; return Lost; }
+            if (late) { late = false; held(); }
+            return commit();
+        };
+        var a = Make(records);
+        Assert.Equal(new AccountKeyringPull(AccountKeyringState.Unavailable, Reason: "disconnected"), await a.Ring.PullAsync());
+        var again = await a.Ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, again.State);
+        Assert.Equal(ManifestOf(records).Epoch, again.Key!.Epoch);
+        Assert.True(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        a.Store.Values.Clear();
+        Assert.Equal(again.Key.EpochKey, (await a.Ring.PullAsync()).Key!.EpochKey);
+    }
+
     [Fact]
     public async Task A_creator_whose_self_wrap_failed_retries_it_so_clearing_its_storage_later_still_recovers_the_key()
     {
