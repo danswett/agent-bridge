@@ -318,8 +318,16 @@ a name of at most 255 UTF-8 bytes with no control characters.
 
 - **Where they go.** To a headless (inbox-owned) session on this machine (slice S1) or on another machine of the account that is
   present now (slice S2). A send with files from a script credential, from a host with no attachment store, or to another machine while
-  this host has no relay blob store is refused `unsupported:attachments` before anything is read or sent; a typed (console) session
-  refuses them at the receiver with the same code, before anything is typed. Typed sessions are a later slice.
+  this host has no relay blob store is refused `unsupported:attachments` before anything is read or sent. A typed (console) Copilot or
+  Claude session takes them directly (slice S3), as a person's attached reply goes (host-replies.md): idle only, never queued, and never
+  through the delivery lane, which journals text only. The host claims them under the sender's
+  principal, stages them and types each as `@path` ahead of the framed words. Copilot's go with no fenced handoff, so only an allow-all
+  Copilot target takes them; a strict-composer (`ask`) Copilot target, promised the guarded handoff, refuses files `unsupported:attachments`
+  before any key. Claude's go in the fenced handoff, `@path` mentions and all, into a box proven empty: a draft,
+  turn or dialog drawn before any key, between chunks or before Enter stops it, and a Claude screen that still shows a turn or a dialog
+  refuses `busy` even when discovery says idle. A Codex session, and a request the lane already holds or its journal names (even with the lane off), refuse files
+  `unsupported:attachments`, before anything is typed. A file the replier cannot claim or stage is refused `attachmentFailed: <why>`
+  with nothing typed.
 - **How, on this machine.** The host, running as the same user as the agent, reads each file, hashes it, and puts it in its attachment
   store in 11 KiB chunks under the sender's principal `agent:<machine>/<session>`, the peer the inbox claims it as. A file that changes
   while it is read fails the store's sha256 check and is refused. The relay message names each file `{id, name, size, sha256}`.
@@ -340,9 +348,10 @@ a name of at most 255 UTF-8 bytes with no control characters.
   the text. Ids are not bound. A changed file list is data the envelope did not sign, and is refused.
 - **Retries.** Each id is derived (HMAC-SHA256 under a key the host process keeps in memory) from the sender, the request, the file's
   position, sha256, size and name, so a retry of the same request puts the same files under the same ids and is the same mail to the
-  inbox, not an identity conflict. To another machine each attempt seals its files afresh, so a retry after the target took the first
-  attempt's files is refused `attachmentFailed` (started differently) until the target's hold on them expires (15 minutes); re-offering
-  the first attempt's blobs follows. The sender's
+  inbox, not an identity conflict. To another machine each attempt seals its files afresh; the target matches a file it holds by id,
+  name, size and sha256, never by blob, so a retry finds what it already has (fetching it once, from the blob first named) and the
+  sender deletes each blob once the target reports its file whole. A file the target no longer holds is fetched from the fresh blob.
+  An older target that matches by blob refuses such a retry `attachmentFailed` (started differently) until its hold expires. The sender's
   credential and the mode are checked again after the files are read and again after another machine has fetched them; if either
   changed meanwhile nothing is signed and the copies are discarded.
 - **Custody.** The inbox claims, stages and names the files in the mail exactly as it does an owner reply's uploads (the keeper sends
@@ -397,8 +406,9 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    `lite-action` (case b). A later change to the probe is a different action or answer status, never a silent reinterpretation.
 3. **The answer.** `receipt` carries `delivered`, `pending`, `queued`, `unconfirmed` or `in-flight` in `code`; `receipt-refused` carries
    a proven refusal code; `unknown` has no code. `request` is the asked id; no session or text is exposed. Unproven refusals, including
-   legacy restart/reoffers without history, stay `unconfirmed`. Answers carry the original signed `dataSha256`, unchanged by reoffers
-   or completion, so a sender can require it to match the text it sent.
+   legacy restart/reoffers without history, stay `unconfirmed`. An answer from the replay memory carries the first-seen signed
+   `dataSha256`, unchanged by reoffers or completion; a durable-record answer carries it only as the durable answer below allows, and
+   otherwise none. A sender must require it to match the text it sent, and never takes an answer without it as proof.
 4. **Sender B contract: a small record, not the envelope.** For a send that ends `unconfirmed`, the sender's host must keep the request id, target
    machine, session and credential in memory until signed `issuedAt` + 120 s (at most 64 entries per credential, 256 total;
    all credentials' expired records pruned on insert/lookup, oldest evicted at capacity, all lost on restart) and serve `agent.receipt { request }`. Caller rules are
@@ -415,7 +425,23 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    acknowledgement: the Fleet messenger returns exit 6 for either, as described in the
    [queueable relay adapter](#queueable-relay-adapter-phase-1-wired-on-for-fresh-installs).
 
-**Limits that stay.** The journal is memory only (a restart forgets it, so a lookup after one is `unknown`); beyond the envelope's 120 s
+**Durable answer and the sender's own lookup (Eng ruling, Dec 14).** The receiver now answers a probe from its durable record
+first: the lane's journal or the mailbox row for that request, sender principal and target (`ILiteReceiptRecord`, `LiteDeliver`), so a
+pending answer can be told the lane's later outcome (delivered or queued), and the receiver's state outlives the 150 s replay memory and a
+restart (but see the digest rule below for what a sender may take as proof). A `delivered` in the replay memory still
+wins; a request the record does not hold for that sender, or one it refused or dropped, falls back to the replay memory, then
+`unknown`. The sender no longer waits for a fleet tool: when a direct lite send's acknowledgement times out or its channel is lost
+(and messaging is still on), `AgentLiteSender` sends up to three probes (1 s, then 2 s apart, each bounded to 3 s) before it reports.
+`receipt delivered` reports delivered; `receipt queued` (held durably) reports queued, never unconfirmed; anything else after the
+last probe, an `unknown`, or a refused probe leaves the send `unconfirmed` with its original code. Either success is believed only for
+this text (P1, #7458): the receipt's `dataSha256` must equal the digest of the text this send sealed, so a reused id with edited text
+whose refusal was lost never borrows the earlier message's outcome. The durable record binds its body only by HMAC, so its answer carries
+a digest only from an attempt of the same request whose body the lane itself took against that record (a lane offer that was not
+refused); after a restart, or behind an inbox, refused or rate-limited attempt, it carries none and the send stays `unconfirmed`. A receipt carries no reply marker, so a
+reply send (`replyTo`) is not looked up. The original is never sent again
+and never under a new id. Switched off or killed, nothing is asked. `agent.receipt` (`ILiteReceipts`) is a separate slice.
+
+**Limits that stay.** The replay journal is memory only (a restart forgets it, and the durable record above cannot prove a body without it, so a lookup after one stays `unconfirmed` or is `unknown`); beyond the envelope's 120 s
 a lookup cannot be made; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remains
 the known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed.
 An in-flight lookup must watch the same mode as a send: switching off cancels it, returning `unknown` with `lookup:off`.
@@ -430,7 +456,8 @@ relay message route keeps no record, so its lookup is refused `unknownRequest`);
 
 **Decided (owner; recorded by the Chief on #3875).** (a) A **strict probe**: a lookup only reads the outcome and never types; an
 unseen id answers `unknown`. Exactly-once resend (a re-offer that delivers an unseen id late) is not part of this design. (b) The
-journal is **memory only, 150 s**: a restart forgets it, and a lookup after one is `unknown`.
+journal is **memory only, 150 s**: a restart forgets it. The durable answer above (Eng, Dec 14) can still report the lane's outcome
+after one, but without a digest, so the sender's lookup stays `unconfirmed` (#7458).
 
 ### Durable lane terminal prerequisite
 

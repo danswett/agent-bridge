@@ -19,6 +19,8 @@ public partial class AgentLiteSenderTests
         public readonly Dictionary<string, byte[]> Sealed = [];
         public readonly List<string> Forgotten = [];
         public Exception? FetchFails;
+        public Func<byte[], bool> Fails = _ => true;
+        public readonly List<string> Order = [];
         public int Puts;
 
         public async Task<BlobRef> PutAsync(string to, string path, string sha256, CancellationToken ct)
@@ -27,7 +29,7 @@ public partial class AgentLiteSenderTests
             var bytes = await File.ReadAllBytesAsync(path, ct);
             if (Attachments.Base64Url(SHA256.HashData(bytes)) != sha256) { throw new ArgumentException("changed"); }
             var id = Guid.NewGuid().ToString("N");
-            lock (Sealed) { Sealed[id] = bytes; Puts++; }
+            lock (Sealed) { Sealed[id] = bytes; Order.Add(id); Puts++; }
             return new BlobRef { Id = id, Key = Attachments.Base64Url(RandomNumberGenerator.GetBytes(32)) };
         }
 
@@ -37,7 +39,9 @@ public partial class AgentLiteSenderTests
         {
             byte[] bytes;
             lock (Sealed) { bytes = Sealed[blob.Id]; }
-            if (FetchFails is { } e) { throw e; }
+            // As the relay: a forgotten blob is deleted, whoever asked.
+            lock (Forgotten) { if (Forgotten.Contains(blob.Id)) { throw new HttpRequestException("no such blob"); } }
+            if (FetchFails is { } e && Fails(bytes)) { throw e; }
             await output.WriteAsync(bytes, cancellationToken);
             progress(bytes.Length);
         }
@@ -52,6 +56,8 @@ public partial class AgentLiteSenderTests
         public LiteChannel Channel = new(AgentLiteSenderTests.Self, "host", OwnStatic, Other, AgentLiteSenderTests.Account, true);
         public Func<JsonElement, JsonElement>? Answer;
         public int Asked;
+        // The file ids of the first ask.
+        public List<string> FirstIds = [];
         public Target(BlobRelay relay) => Store = new(new AttachmentOptions { StagingRoot = Path.Combine(Folder, "staging") }, sweep: false, blobs: relay);
         public string Self => AgentLiteSenderTests.Self;
         public string Account => AgentLiteSenderTests.Account;
@@ -59,7 +65,7 @@ public partial class AgentLiteSenderTests
         public Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement request, CancellationToken ct)
         {
             Assert.Equal((Other, LiteAttachments.Op), (peerId, op));
-            Asked++;
+            if (Asked++ == 0 && request.TryGetProperty("files", out var sent)) { FirstIds = [.. sent.EnumerateArray().Select(f => f.GetProperty("id").GetString()!)]; }
             return Task.FromResult(Answer?.Invoke(request) ?? JsonSerializer.SerializeToElement(new LiteAttachments.Receiver(Mode, () => Store).Serve(Channel, request)));
         }
         public void Dispose() { Store.Dispose(); try { Directory.Delete(Folder, true); } catch (IOException) { } }
@@ -188,6 +194,45 @@ public partial class AgentLiteSenderTests
         Assert.Equal(LiteKind.Refused, noStore.Kind);
         Assert.StartsWith(LiteAttachments.Unsupported, noStore.Code);
         Assert.Equal((0, 0, 0, 0), (relay.Puts, target.Asked, r.Link.Opened, r.Signed));
+    }
+
+    // gpt review of D2: a retry seals every file afresh and the target matches what it holds by content, not blob. One it still holds is
+    // not fetched again (the fresh blob is deleted); one it lost (expired, or the host restarted) comes from the fresh blob, never from
+    // the first attempt's, which the target deleted once it had fetched it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_retry_after_one_file_failed_there_delivers_whether_the_target_still_holds_the_other(bool lost)
+    {
+        using var r = new Rig();
+        using var files = new Files();
+        var relay = new BlobRelay { FetchFails = new InvalidDataException("not what was sealed"), Fails = bytes => bytes[0] == 2 };
+        using var target = new Target(relay);
+        var deliver = new FileDeliver(new LiteDelivery(true, null));
+        ReceivingThere(r, deliver);
+        var sender = Remote(r, relay, target);
+        var input = new LiteSendInput(Other, "agent-b2", "hi", Request: Guid.NewGuid().ToString("D")) { Files = [files.Put("a.txt", [1]), files.Put("b.txt", [2])] };
+        var peer = LiteAttachments.Peer(Self, Caller.Session);
+
+        var first = await sender.SendAsync(Caller, input, default);
+        await UntilAsync(() => { lock (relay.Forgotten) { return relay.Forgotten.Contains(relay.Order[0]); } });
+        if (lost) { target.Store.Discard(peer, target.FirstIds[0]); }
+        relay.FetchFails = null;
+        var again = await sender.SendAsync(Caller, input, default);
+
+        Assert.StartsWith($"{LiteAttachments.Failed}: b.txt", first.Code);
+        Assert.True(again.Kind == LiteKind.Delivered, again.Code);
+        Assert.Equal(["a.txt", "b.txt"], deliver.Files!.Select(f => f.Name));
+        Assert.True(HeldThere(target, deliver.Files!, peer));
+        Assert.Equal(4, relay.Puts);
+        // The retry's blob for a.txt: deleted by the sender when the target already had it, by the target once fetched when it had not.
+        await UntilAsync(() => { lock (relay.Forgotten) { return relay.Forgotten.Contains(relay.Order[2]); } });
+    }
+
+    static async Task UntilAsync(Func<bool> done)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (!done()) { Assert.True(DateTime.UtcNow < deadline, "timed out"); await Task.Delay(10); }
     }
 
     // A resend re-seals the text alone and the files were staged for one attempt: a message with them is never held for resend.

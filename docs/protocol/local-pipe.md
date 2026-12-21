@@ -284,6 +284,22 @@ stopped. Sessions acting as an agent rather than as the person (design §5.5) ar
 On macOS and Linux the host cannot trace a socket client yet, so nothing there manages the
 host, and there is no app there to do it.
 
+**A lost parent is an accepted residual ([#8488](https://github.com/danswett/agent-bridge/issues/8488)).**
+A parent that has gone, or whose id a later process holds, ends the ancestry complete, so a
+process an agent started detached, whose agent-side parents have all exited, reads as started
+from nothing. If it is the app beside the host, or the host's own program, it is classified as
+the app or the command line. Reaching that takes the same user at the same elevation, and an
+executable the check accepts staged where it accepts it. What still holds: a known agent, by id
+and start time, or an agent CLI anywhere in what was read is an agent; an ancestry read only in
+part is never the app or the command line; and `AGENT_BRIDGE_SESSION`, which survives
+detaching, still refuses the host's own commands and the app's install hooks, which read it in
+their own process (the pipe cannot read a caller's environment). So invariant 13
+is not proved for detached callers. Denying every vanished parent would refuse installers,
+aliases, the updater and desktop or service launches without a matrix of them, so it is not
+done here. A future fail-closed or positive-person check (C1) is not waived by this note
+([verdict](https://github.com/danswett/agent-bridge/issues/8488#issuecomment-7869287662)).
+Tests pin the current behaviour: `LocalPipeTests` and `CallerGuardTests`.
+
 **The restart exception: the host's own command line may restart it.** `agent-bridge-host migrate`
 and `rollback` must restart the host to hand agent-ha-bridge's hook spool over and back
 ([migration.md](../migration.md)), and they are run by a person, from a terminal of their own.
@@ -304,7 +320,10 @@ blank clears. The result is `{ "id", "displayTitle" }`, with `displayTitle: null
 Fresh caller classification refuses agents, MCP children and credentialed script principals.
 Unlike `session.rename`, a relay device of the owner's account may also call it:
 with pin enforcement on, it needs a current person pin; with pins off, the relay must
-list it as a person app (`app`, `pwa` or `phone`).
+list it as a person app (`app`, `pwa` or `phone`). While `agents.restrictions` is `off`
+(#9067), another machine of the account may set one too: with pins on it needs a current
+host pin, with pins off the relay must list it as a `host`. The service role and `test`
+devices stay refused, and an unreadable setting counts as on.
 See [the session-title contract](v1-sessions.md#sessiontitle) for validation, durable storage and
 cross-device snapshots: the fleet name and the display title are separate.
 
@@ -875,6 +894,24 @@ after a lost ack or a host restart (reattach), is acked again while the session 
 only: an admitted keeper names its session while it is off; `headless-off` means the path is not composed and the switch is off. On a refusal
 the keeper ends its runtime. Windows only.
 
+### `keeper.attention` (headless launch, #7646 follow-up)
+
+When its runtime's prompts keep failing or stall, the keeper raises an Error attention on the session it named, and clears it once a prompt
+completes again:
+
+```json
+{ "id": 4, "op": "keeper.attention", "data": { "request": "<launch request id>", "code": "acp-prompt-failed" } }
+```
+
+`code` is `acp-prompt-failed` or `acp-prompt-stalled`; leaving it out clears the attention. The host takes it only from the keeper that named
+the launch's session (identified by the pipe as for `keeper.register`). It shows the session with an Error attention, code `keeper:<code>`,
+in fixed host-written text (never the agent's), so the session reads as needing you. Attention the transcript itself names wins. The reply is
+`{ "result": "recorded" }` or `{ "result": "refused", "reason", "message" }`. Reasons: `unavailable`, `bad-argument`, `keeper-not-spawned`,
+`not-named` (no session this keeper named for that request), and `session-released` (the session is no longer inbox-owned). The host
+holds it in memory only and shows it only while the session is inbox-owned. It goes when the connection that raised it closes, and the keeper
+sends its latest code again over each new connection, so a host restart shows it again. Only a `recorded` reply counts as sent: after a
+timeout or `unavailable` the keeper tries again 30 s later, and after any unacked send a later clear is still sent. Windows only.
+
 ### `keeper.question` (headless ask_user, Q3)
 
 When its runtime opens a question (an `ask_user` form, or a permission request), the keeper reports it to the host so a person's answer can
@@ -895,6 +932,25 @@ reported epoch and turn and wakes the keeper ([inbox-contract.md](inbox-contract
 (`inbox:question-not-open`). An answer to a question the session no longer shows is stale before anything is appended; one that crosses the
 form closing on the runtime is still appended, since the entry outlives the form, and the keeper's fence settles it `stale:question`. Windows
 only.
+
+**What a question asks: the keeper's sending side only.** The host's side (saying it takes this, accepting the member, showing the question)
+is not in this slice: the host above refuses a sixth member `bad-argument`, and never says it takes one. A keeper whose adapter can say what
+its questions ask (`IQuestionSource`, [inbox-contract.md](inbox-contract.md) §6) reads the `keeper.session` ack of each connection it names
+its session on. Only an ack carrying `"questionContent": true` (JSON true; absent, false or any other kind is a host that does not take it)
+makes the keeper add one optional member to the reports it sends on that connection, until it names its session again:
+
+```json
+"asked": { "nativeId": "<1 to 256 printable characters>", "kind": "form" | "approval", "message": "<at most 8 KiB of UTF-8>", "fields": [ { "name": "<non-empty>", "title": "<string>", "description": "<string>", "type": "choice" | "multi" | "text", "options": [ { "value": "<non-empty>", "description": "<string>" } ], "allowOther": false } ], "input": "<at most 16 KiB of UTF-8>" }
+```
+
+`title`, `description` and `input` are absent when there is none, never null. There are 1 to 8 fields with distinct names and 0 to 16 options
+a field; `input` is present exactly when `kind` is `approval`, which is the one field `decision` of type `choice` with the options `Allow` and
+`Deny` and `allowOther` false. The content is read from the adapter once, when the question opens, and that same content is sent again on
+every later connection whose ack says the host takes it. A question whose content is absent, cannot be shown whole
+(`AskedQuestion.Invalid()`), is over a cap, or is larger than one message once escaped is reported with the five members only, never cut to
+fit, with one log line naming the question and the reason and nothing of the content. On a connection whose ack did not say so the keeper
+sends exactly the five members. A refusal of a report with `asked`, `bad-argument` included, is logged and not retried: the keeper never
+sends the question again without its content, because a version difference is told by the ack, not guessed from a refusal.
 
 ### `inbox.register` (#6156)
 
