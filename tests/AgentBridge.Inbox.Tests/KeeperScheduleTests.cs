@@ -165,6 +165,20 @@ public sealed class KeeperScheduleTests : IDisposable
     }
 
     [Fact]
+    public async Task A_reconnect_before_the_created_notices_makes_nothing_twice()
+    {
+        using (var s = Open()) { Assert.Null(s.RecordSchedule("sess", epoch, 1, "report", 3_600_000, true, now.AddMinutes(-30))); }
+        var next = Guid.NewGuid();
+        using var rig = new Rig(Open);
+        await rig.Rearm(next, now);
+        await rig.Rearm(next, now); // the same incarnation again, before its created notice is handled
+        Assert.Equal<string>(["/every 1h report"], rig.Armed);
+        rig.Schedules.Post(new("sess", next, 1, false, "report", 3_600_000, true, now));
+        await rig.Settle();
+        using var after = Open();
+        Assert.Equal((next, 1L), after.Schedules("sess") is [var only] ? (only.Epoch, only.RuntimeId) : default);
+    }
+    [Fact]
     public async Task A_keeper_killed_before_the_created_notice_rearms_once_more_and_keeps_one_row()
     {
         using (var s = Open()) { Assert.Null(s.RecordSchedule("sess", epoch, 1, "report", 3_600_000, true, now.AddMinutes(-30))); }
@@ -239,7 +253,7 @@ public sealed class KeeperScheduleTests : IDisposable
     }
 
     [Theory]
-    [InlineData(1L, "1m"), InlineData(60_000L, "1m"), InlineData(60_001L, "2m"), InlineData(3_600_000L, "1h"), InlineData(5_400_000L, "90m"), InlineData(7_200_000L, "2h")]
+    [InlineData(1L, "1m"), InlineData(60_000L, "1m"), InlineData(60_001L, "2m"), InlineData(3_600_000L, "1h"), InlineData(5_400_000L, "90m"), InlineData(7_200_000L, "2h"), InlineData(long.MaxValue, "153722867280913m")]
     public void A_span_is_whole_minutes_rounded_up_or_hours(long ms, string span) => Assert.Equal(span, KeeperSchedules.Span(ms));
 
     [Fact]

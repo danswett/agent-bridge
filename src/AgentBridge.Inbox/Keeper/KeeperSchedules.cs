@@ -19,6 +19,7 @@ public sealed class KeeperSchedules
     sealed record Rearm(string Session, Guid Epoch, DateTimeOffset Now, Func<string, string?> Arm, TaskCompletionSource Done);
     readonly Channel<object> pending = Channel.CreateUnbounded<object>(new() { SingleReader = true });
     readonly Dictionary<(string Session, string Prompt, long Shape), Queue<Guid>> expected = []; // the loop's own
+    readonly HashSet<(Guid Row, Guid Epoch)> planned = []; // #8305: rows already armed for an incarnation, so a reconnect skips them
     readonly TaskCompletionSource drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     readonly CancellationTokenSource abort = new();
     int started;
@@ -57,6 +58,7 @@ public sealed class KeeperSchedules
         if (!n.Fired && n.Prompt is { } prompt && expected.TryGetValue((n.Session, prompt, Shape(n.IntervalMs, n.Recurring)), out var rows))
         {
             var row = rows.Dequeue();
+            planned.Remove((row, n.Epoch));
             if (rows.Count == 0) { expected.Remove((n.Session, prompt, Shape(n.IntervalMs, n.Recurring))); }
             if (store.Rearmed(row, n.Epoch, n.RuntimeId)) { return null; }
         }
@@ -71,8 +73,8 @@ public sealed class KeeperSchedules
     {
         foreach (var s in store.Schedules(r.Session))
         {
-            if (s.Epoch == r.Epoch) { continue; }
-            var due = s.IntervalMs is { } every ? (s.LastFiredAt ?? s.CreatedAt).AddMilliseconds(every) : (DateTimeOffset?)null;
+            if (s.Epoch == r.Epoch || planned.Contains((s.Id, r.Epoch))) { continue; }
+            var due = s.IntervalMs is { } every ? Later(s.LastFiredAt ?? s.CreatedAt, every) : (DateTimeOffset?)null;
             var overdue = due <= r.Now;
             if (overdue && !(s.Recurring ? store.ScheduleStamped(s.Id, r.Now) : store.DeleteSchedule(s.Id))) { continue; }
             if (overdue && !Arm(r, s.Prompt, log)) { return; }
@@ -85,6 +87,7 @@ public sealed class KeeperSchedules
             var key = (r.Session, s.Prompt, Shape(s.SelfPaced ? null : Minutes(s.IntervalMs!.Value) * 60_000, s.Recurring));
             if (!expected.TryGetValue(key, out var rows)) { expected[key] = rows = new(); }
             rows.Enqueue(s.Id);
+            planned.Add((s.Id, r.Epoch));
         }
     }
 
@@ -92,7 +95,11 @@ public sealed class KeeperSchedules
     // interval is the time it had left).
     static long Shape(long? intervalMs, bool recurring) => intervalMs is not { } every ? 0 : recurring ? every : -1;
 
-    static long Minutes(long ms) => Math.Max(1, (ms + 59_999) / 60_000);
+    // Rounded up without overflowing near long.MaxValue (#8305).
+    static long Minutes(long ms) => Math.Max(1, ms / 60_000 + (ms % 60_000 == 0 ? 0 : 1));
+
+    static DateTimeOffset Later(DateTimeOffset from, long ms) =>
+        ms >= (DateTimeOffset.MaxValue - from).TotalMilliseconds ? DateTimeOffset.MaxValue : from.AddMilliseconds(ms);
 
     static bool Arm(Rearm r, string text, Action<string> log)
     {
