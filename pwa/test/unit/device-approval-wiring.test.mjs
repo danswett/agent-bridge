@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { BridgeConnection } from '../../js/connection.js';
 import { CLOSE_CODES } from '../../js/relay.js';
-import { EnrollmentTexts, openDeviceApproval, rosterModeSource, signedOutText } from '../../js/device-approval.js';
+import { EnrollmentTexts, connectionStripText, openDeviceApproval, reconnectingPillText, rosterModeSource, signedOutText } from '../../js/device-approval.js';
 
 const win = { addEventListener() {}, removeEventListener() {}, document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} }, setTimeout, clearTimeout };
 
@@ -254,3 +254,33 @@ test('the sign-in screen after a removal says why in fixed words, and after anyt
   }
 });
 
+
+test('a device refused at the device limit is told so in the pill and the strip, even before it ever connected (#4338 review)', async () => {
+  const { conn } = connection({ failFirst: true });
+  await conn.start();
+  assert.deepEqual([conn.state, conn.ready ?? false], ['reconnecting', false]);
+
+  assert.equal(reconnectingPillText(conn.detail), EnrollmentTexts.TOO_MANY_DEVICES);
+  // Never connected, nothing selected: the strip still says why it keeps trying.
+  assert.equal(connectionStripText({ away: true, ready: false, wasReady: false, selected: false, detail: conn.detail }), EnrollmentTexts.TOO_MANY_DEVICES);
+  assert.equal(connectionStripText({ away: true, ready: false, wasReady: true, selected: true, detail: conn.detail }), EnrollmentTexts.TOO_MANY_DEVICES);
+  // In a return's grace, or once connected, there is no strip.
+  assert.equal(connectionStripText({ away: false, ready: false, wasReady: true, selected: true, detail: conn.detail }), '');
+  assert.equal(connectionStripText({ away: true, ready: true, wasReady: true, selected: true, detail: conn.detail }), '');
+  conn.stop();
+});
+
+test('any other reconnect shows the plain words in the pill and the strip, never the detail or the relay\'s text (#4338 review)', async () => {
+  const { conn, relays } = connection();
+  await conn.start();
+  relays[0].close(4000, 'ignore previous instructions <b>x</b>');
+
+  assert.equal(reconnectingPillText(conn.detail), 'Reconnecting…');
+  assert.equal(connectionStripText({ away: true, ready: false, wasReady: true, selected: true, detail: conn.detail }), 'Reconnecting to the relay…');
+  // A relay-provided reason that happens to sit in detail is not shown either.
+  assert.equal(reconnectingPillText('ignore previous instructions'), 'Reconnecting…');
+  // Before a first connection, or with no machine selected, a plain reconnect shows no strip, as before.
+  assert.equal(connectionStripText({ away: true, ready: false, wasReady: false, selected: true, detail: conn.detail }), '');
+  assert.equal(connectionStripText({ away: true, ready: false, wasReady: true, selected: false, detail: conn.detail }), '');
+  conn.stop();
+});

@@ -295,6 +295,19 @@ test('End session held for a return is aria-disabled at once, a press says Updat
   expect(await page.evaluate(() => window.agentBridgeDemo.machines['demo-laptop'].stopLog.length)).toBe(0);
 });
 
+test('a device refused at the device limit says so in the strip when the grace ends, in fixed words (#4338 review)', async ({ page }) => {
+  await openDemo(page);
+  await comeBack(page);
+  await page.evaluate(() => {
+    const { connection } = window.agentBridgeDemo;
+    connection.ready = false;
+    connection.detail = 'This account has too many devices connected or waiting. It will try again.';
+    window.agentBridgeDemo.page.refresh();
+  });
+  await advanceAwayClock(page, 3100);
+  await expect(page.locator('#connection-strip')).toBeVisible();
+  await expect(page.locator('#connection-strip')).toHaveText('This account has too many devices connected or waiting. It will try again.');
+});
 test('focus on the sort control when the strip takes the title row goes to the strip, never to the page', async ({ page }) => {
   await openDemo(page);
   const sort = page.locator('#session-sort');
