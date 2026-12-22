@@ -1501,6 +1501,33 @@ public sealed class SendCommandsTests
         finally { Directory.Delete(parent, true); }
     }
 
+    // #7679 review (HjPmq): a send the host has not acknowledged (the wait timed out) may still be reading message.md, so it is kept; the
+    // next long send reaps a leftover folder only once no host operation can still read it (ReapAfter), and leaves a recent one.
+    [Fact]
+    public async Task An_unacknowledged_long_send_keeps_message_md_until_a_later_send_reaps_it_after_the_host_can_no_longer_read_it()
+    {
+        var parent = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            Task<JsonElement> Host(string op, object? data, bool answer) => op == Ops.Hello ? Task.FromResult(JsonSerializer.SerializeToElement(new { capabilities = Files }))
+                : op == FleetList.FindOp ? Task.FromResult(Found())
+                : answer ? Task.FromResult(JsonSerializer.SerializeToElement(new LiteSendReply("delivered", null, Guid.NewGuid().ToString("D")), ProtocolJson.Options))
+                : throw new TimeoutException();
+            var (reply, _) = await SendCommands.ExecuteAsync(new(null, null, "0123456789abcdef", new string('y', 5000)), "unused", "default", null,
+                (op, data) => Host(op, data, false), TextWriter.Null, spillParent: parent);
+            Assert.Equal("unconfirmed", reply.Outcome);
+            var kept = Assert.Single(Directory.GetDirectories(parent));
+            Assert.True(File.Exists(Path.Combine(kept, SendCommands.LongMessage.Name)));
+            var stale = Directory.CreateDirectory(Path.Combine(parent, "agent-bridge-send-" + Guid.NewGuid().ToString("N"))).FullName;
+            Directory.SetLastWriteTimeUtc(stale, DateTime.UtcNow - SendCommands.Spill.ReapAfter - TimeSpan.FromMinutes(1));
+            (reply, _) = await SendCommands.ExecuteAsync(new(null, null, "0123456789abcdef", new string('y', 5000)), "unused", "default", null,
+                (op, data) => Host(op, data, true), TextWriter.Null, spillParent: parent);
+            Assert.Equal("delivered", reply.Outcome);
+            Assert.Equal([kept], Directory.GetDirectories(parent));
+        }
+        finally { Directory.Delete(parent, true); }
+    }
+
     [Fact]
     public async Task Saving_a_long_send_sweeps_week_old_files_and_keeps_its_own_even_when_nothing_was_sent()
     {

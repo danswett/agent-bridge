@@ -149,8 +149,10 @@ public static class SendCommands
 
     // The long text, written as message.md only once it is to go as an attachment (never for a send LongMessages saves), in its own
     // folder made private (PrivateFolder: protected owner-only DACL, or 0700) before a byte is written, since temp may be readable by others.
-    sealed class Spill(string whole, string parent)
+    internal sealed class Spill(string whole, string parent)
     {
+        // Past the host's own bound on a send (AgentLiteSender.StageFor + ForgetFor, within AttachTimeout), no operation can still read one.
+        internal static readonly TimeSpan ReapAfter = TimeSpan.FromHours(1);
         readonly byte[] bytes = new UTF8Encoding(false).GetBytes(whole);
         public long Bytes => bytes.Length;
         public string? Folder { get; private set; }
@@ -163,7 +165,8 @@ public static class SendCommands
             return path;
         }
 
-        // The host has read the file once the send returns. A file held open a moment (a scanner) gets a few tries, then is reported.
+        // The host has read the file once it acknowledges the send (any outcome but unconfirmed). One unacknowledged, or an exception, may
+        // still be read, so it is left for Reap. A file held open a moment (a scanner) gets a few tries, then is reported.
         public async Task RemoveAsync(TextWriter error)
         {
             for (var attempt = 1; Folder is not null; attempt++)
