@@ -135,20 +135,59 @@ public sealed partial class DoorParityTests
     static HashSet<string> Flags(string file) => FlagLiteral().Matches(Source(file)).Select(m => m.Groups[1].Value).ToHashSet();
 
     // #9108 review: each word must be matched by a dispatch construct, not just appear quoted. The first word is dispatched by Program.cs
-    // (command == "w", command is (... "w"), case "w"); a later word at position i by a test on args[i]/arguments[i]/ElementAtOrDefault(i),
-    // there or in the verb's own file, or by a sequence check on the whole verb (SequenceEqual(["a", "b"])).
+    // (command == "w", command is (... "w"), or case "w" directly in switch (command), not in a nested switch); a later word at position i
+    // by a test on args[i]/arguments[i]/ElementAtOrDefault(i), there or in the verb's own file, or by a sequence check on the whole verb
+    // (an array inside SequenceEqual(...)'s arguments; the bare array does not count).
     static bool Routed(string verb, string program, string file)
     {
         var words = verb.Split(' ');
         var whole = $@"\[\s*{string.Join(@"\s*,\s*", words.Select(w => $"\"{Regex.Escape(w)}\""))}\s*\]";
+        var compared = SequenceArguments(file);
+        var cases = CommandCases(program);
         return words.Select((w, i) =>
         {
             var q = $"\"{Regex.Escape(w)}\"";
             var alternatives = $@"\(?\s*(?:""[a-z-]+""\s+or\s+)*{q}";
-            if (i == 0) { return Regex.IsMatch(program, $@"\bcommand\s*(?:==\s*{q}|is\s+{alternatives})|\bcase\s+{q}\s*(?::|when\b)"); }
+            if (i == 0) { return Regex.IsMatch(program, $@"\bcommand\s*(?:==\s*{q}|is\s+{alternatives})") || Regex.IsMatch(cases, $@"\bcase\s+{q}\s*(?::|when\b)"); }
             var at = $@"(?:\b(?:args|arguments)\[{i}\]|\.ElementAtOrDefault\({i}\))\s*(?:[!=]=\s*{q}|is\s+(?:not\s+)?{alternatives})";
-            return Regex.IsMatch(program, at) || Regex.IsMatch(file, at) || Regex.IsMatch(file, whole);
+            return Regex.IsMatch(program, at) || Regex.IsMatch(file, at) || Regex.IsMatch(compared, whole);
         }).All(x => x);
+    }
+
+    // The text directly inside each switch (command) block, without its nested blocks: where a case label dispatches the first word.
+    static string CommandCases(string program)
+    {
+        var text = new StringBuilder();
+        foreach (Match m in Regex.Matches(program, @"\bswitch\s*\(\s*command\s*\)\s*\{"))
+        {
+            for (int at = m.Index + m.Length, depth = 1; at < program.Length && depth > 0; at++)
+            {
+                var c = program[at];
+                if (c == '{') { depth++; }
+                else if (c == '}') { depth--; }
+                else if (depth == 1) { text.Append(c); }
+            }
+            text.Append('\n');
+        }
+        return text.ToString();
+    }
+
+    // The arguments of each SequenceEqual(...) call: a whole-verb array dispatches only where it is compared.
+    static string SequenceArguments(string file)
+    {
+        var text = new StringBuilder();
+        foreach (Match m in Regex.Matches(file, @"\bSequenceEqual\s*\("))
+        {
+            for (int at = m.Index + m.Length, depth = 1; at < file.Length; at++)
+            {
+                var c = file[at];
+                if (c == '(') { depth++; }
+                else if (c == ')' && --depth == 0) { break; }
+                text.Append(c);
+            }
+            text.Append('\n');
+        }
+        return text.ToString();
     }
 
     static async Task<(List<string> Problems, SortedSet<string> Found)> Check(
@@ -244,6 +283,10 @@ public sealed partial class DoorParityTests
     [InlineData("fleet roles", "if (command == \"fleet\") { Log(\"roles\"); }", "", false)]
     [InlineData("fleet roles", "Describe(\"fleet\", \"roles\");", "", false)]
     [InlineData("fleet roles", "if (command == \"fleet\") { }", "const string Help = \"roles\";", false)]
+    [InlineData("watch", "switch (mode) { case \"watch\": break; }", "", false)]
+    [InlineData("watch", "switch (command) { case \"x\": switch (mode) { case \"watch\": break; } break; }", "", false)]
+    [InlineData("fleet resume", "if (command == \"fleet\") { }", "string[] Example = [\"fleet\", \"resume\"];", false)]
+    [InlineData("launches watch", "if (command == \"launches\") { }", "args.Take(2).SequenceEqual(op == 1 ? [\"fleet\", \"resume\"] : [\"launches\", \"watch\"])", true)]
     public void A_verb_is_routed_only_by_a_dispatch_construct_not_any_quoted_word(string verb, string program, string file, bool routed) =>
         Assert.Equal(routed, Routed(verb, program, file));
 }
