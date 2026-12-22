@@ -174,6 +174,30 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // #8308 P2: config_option_updates applied while configuring, and how many had been when the reader read the last answer. A set's answer is
     // applied only if none came after it (one request is in flight at a time while configuring), so a newer update is never overwritten.
     long updates, updatesAtAnswer;
+    // #8308 review: the session's own turn events, permission requests, forms and updates, read after its session/new or session/load answered
+    // but before sessionId is set, are held and replayed in order under the lock that sets it, so none is dropped or left unanswered and
+    // nothing is dispatched until configuration is done. As for pendingConfig: what was read before an answer (a load's replay) is dropped
+    // when the reader reads the answer (OnAnswered), and only the configured session's are kept once its id is known. Bounded by capacity:
+    // past it they are handled as for another session, a permission request failing closed. A held request not replayed is closed, never left.
+    List<(string Of, Action Handle, Action? Drop)>? whileConfiguring;
+    bool abandoned;
+    void Abandon() { lock (gate) { abandoned = true; Replay(keep: false); } }
+    bool Held(string? of, Action handle, Action? drop = null)
+    {
+        if (sessionId is not null || of is null || configuring is not null && of != configuring || lost || abandoned) { return false; }
+        whileConfiguring ??= [];
+        if (whileConfiguring.Count >= capacity) { return false; }
+        whileConfiguring.Add((of, handle, drop));
+        return true;
+    }
+    // Under gate: just after sessionId is set (the gate is reentrant, so each handler takes it again in place), or with keep false when
+    // what was held is superseded (an answer read) or the session never came up.
+    void Replay(bool keep = true)
+    {
+        var waiting = whileConfiguring;
+        whileConfiguring = null;
+        foreach (var (of, handle, drop) in waiting ?? []) { if (keep && of == sessionId) { handle(); } else { drop?.Invoke(); } }
+    }
     readonly List<string> refusals = [];
     public async Task<Negotiation> NegotiateAsync(CancellationToken ct)
     {
@@ -184,6 +208,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // What an open question shows a person: the tool call's title and kind, and the options the agent offered. Null once resolved.
     public AcpQuestion? Question(Guid questionId) { lock (gate) { return questions.GetValueOrDefault(questionId)?.Question; } }
     async Task<Negotiation> Bounded(Task<Negotiation> work)
+    {
+        // A negotiation that fails or times out never sets sessionId: whatever was held for it is closed, and nothing more is held.
+        try { return await Within(work); }
+        catch { Abandon(); throw; }
+    }
+    async Task<Negotiation> Within(Task<Negotiation> work)
     {
         if (NegotiateWithin is not { } within) { return await work; }
         try { return await work.WaitAsync(within); }
@@ -219,13 +249,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 if (failure is null) { await ConfigureAsync(resume, loaded); }
             }
             // A failed load leaves no session, so the runtime is never reported up, and no commands the replay listed are kept.
-            lock (gate) { if (failure is null) { sessionId = resume; Emit("negotiated", null, null); } else { resumeFailure = failure; commands = []; } }
+            lock (gate) { if (failure is null) { sessionId = resume; Emit("negotiated", null, null); Replay(); } else { resumeFailure = failure; commands = []; abandoned = true; Replay(keep: false); } }
             return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
         }
         var session = await acp.RequestAsync("session/new", new(cwd, []), AcpJson.Default.AcpNewSession, default);
         var id = session.GetProperty("sessionId").GetString()!;
         await ConfigureAsync(id, session);
-        lock (gate) { sessionId = id; Emit("negotiated", null, null); }
+        lock (gate) { sessionId = id; Emit("negotiated", null, null); Replay(); }
         return new(Declared, RuntimeEpoch, new(null, new HashSet<Guid>()));
     }
     async Task ConfigureAsync(string id, JsonElement result)
@@ -251,7 +281,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 var answer = await acp.RequestAsync("session/set_config_option", new(id, configId, value), AcpJson.Default.AcpSetConfigOption, bound.Token);
                 lock (gate) { if (updates == updatesAtAnswer) { Advertised(answer); } }
             }
-            catch (AcpException e) { Refused(configId, wanted, $"acp:config-refused: {e.GetType().Name}: {e.Message}"); }
+            // The runtime's error text may echo anything, and this goes to host.log: a fixed label and its code only, as AcpTrace logs shapes.
+            catch (AcpException e) { Refused(configId, wanted, $"acp:config-refused: code {e.Code}"); }
             catch (OperationCanceledException) when (bound.IsCancellationRequested)
             { Refused(configId, wanted, $"acp:config-timeout: no answer within {ConfigureWithin.TotalSeconds:0.###} s"); }
         }
@@ -832,6 +863,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
                 if (!now.SequenceEqual(commands)) { commands = now; Emit("commands", null, null); }
                 return;
             }
+            // #8308 review: the session's own updates (its turn's tool calls, content) read while configuring are handled once it is set.
+            if (method == "session/update" && Text(p, "sessionId") is { } ofSession && Held(ofSession, Replayed(method, p))) { return; }
             if (method == "session/update" && Text(p, "sessionId") == sessionId && Text(update, "sessionUpdate") is "tool_call" or "tool_call_update"
                 && Text(update, "toolCallId") is { } tool && Live is { } toolTurn)
             {
@@ -849,6 +882,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
     }
     static string? Text(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+    Action Replayed(string method, JsonElement p) { var kept = p.Clone(); return () => OnNotified(method, kept); }
     // #8288 row 1: a turn the runtime started, not us (a scheduled prompt). While our own prompt is writing or running, its events are that
     // prompt's turn. A subagent's events (params.agentId) are not the session's foreground. The wire carries no origin, so a runtime turn that
     // starts while our prompt write is in flight is read as ours.
@@ -859,6 +893,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         Asked[] orphaned;
         lock (gate)
         {
+            if (Held(Text(p, "sessionId"), Replayed("github.com/copilot/sessionEvent", p))) { return; }
             if (sessionId is null || Text(p, "sessionId") != sessionId || lost || writing is not null || current is not null) { return; }
             switch (Text(p, "type"))
             {
@@ -893,6 +928,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var call = p.TryGetProperty("toolCall", out var tc) ? tc : default;
         lock (gate)
         {
+            if (Held(session, Requested(id, method, p), Closed(id, form: false))) { return; }
             if (session != sessionId || lost) { return; }
             // prompt-turn#cancellation: a request for a turn being cancelled is answered "cancelled", never opened to anyone. So is one past
             // the open-question cap: failing closed (the tool does not run) rather than evicting a question someone may be answering.
@@ -940,6 +976,7 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             if (lost) { return; }
             var session = Text(p, "sessionId");
+            if (Held(session, Requested(id, "elicitation/create", p), Closed(id, form: true))) { return; }
             var at = current ?? writing;
             // A form shows the agent running the prompt (its ask_user tool ran), so the turn is never stalled or sent again, as for a permission request.
             if (at is not null && session == sessionId) { at.Acted = true; }
@@ -977,11 +1014,13 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     Task Close(JsonElement id, bool form) => form
         ? acp.RespondAsync(id, new AcpElicitationResult("cancel"), AcpJson.Default.AcpElicitationResult, CancellationToken.None)
         : acp.RespondAsync(id, new AcpPermissionResult(new("cancelled", null)), AcpJson.Default.AcpPermissionResult, CancellationToken.None);
+    Action Closed(JsonElement id, bool form) { var kept = id.Clone(); return () => _ = Close(kept, form).ContinueWith(_ => { }, TaskScheduler.Default); }
+    Action Requested(JsonElement id, string method, JsonElement p) { var (i, q) = (id.Clone(), p.Clone()); return () => OnRequested(i, method, q); }
     // Under gate: an opened question leaves for good within its turn.
     void Retire(Guid question, string turn) => retired[question] = turn;
     void Lose(Turn t) { lock (gate) { (t.Op.Now.Reconciling, early) = (true, false); t.Stall.Cancel(); Emit("unknown", t, null); } }
     // A response read during negotiation supersedes any config update read before it (a load's replay); only later ones are kept.
-    void OnAnswered() { lock (gate) { if (sessionId is null && configuring is null) { pendingConfig = null; } updatesAtAnswer = updates; } }
+    void OnAnswered() { lock (gate) { if (sessionId is null && configuring is null) { pendingConfig = null; Replay(keep: false); } updatesAtAnswer = updates; } }
     void OnClosed()
     {
         Op[] dropped;

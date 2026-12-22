@@ -105,10 +105,12 @@ public sealed class CopilotAcpAdapterTests
         try { return adapter.NegotiateAsync(default); }
         finally { SynchronizationContext.SetSynchronizationContext(previous); }
     }
+    // Waits until the reader has handled every line said so far: lines are handled in order, and an elicitation with forms not offered is
+    // answered at once, so its answer comes only after those before it (docs/contributor-workflow.md: a signal, not a sleep).
     async Task Handled()
     {
-        for (var i = 0; i < 200 && agent.Pending > 0; i++) { await Task.Delay(5); }
-        await Task.Delay(100);
+        agent.Say("""{"jsonrpc":"2.0","id":"handled","method":"elicitation/create","params":{"mode":"form"}}""");
+        Assert.Equal("handled", (await agent.Next()).GetProperty("id").GetString());
     }
     static string ConfigUpdate(string option) =>
         """{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess_1","update":{"sessionUpdate":"config_option_update","configOptions":[""" + option + "]}}}";
@@ -202,12 +204,33 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal("session/load", (await agent.Next() is var load ? load : default).GetProperty("method").GetString());
         agent.Reply(load, Configs(Option("model", "sonnet", "sonnet", "opus"), Option("reasoning_effort", "medium", "medium", "xhigh"), Option("mode", Agent, Agent, Plan)));
         var id = (await Set("reasoning_effort", "xhigh")).GetProperty("id").GetInt64();
-        agent.Say($$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32603,"message":"not supported for model"}""" + "}");
+        agent.Say($$"""{"jsonrpc":"2.0","id":{{id}},"error":{"code":-32603,"message":"not supported for model SECRET-MARKER"}""" + "}");
         agent.Reply(await Set("mode", Plan), Configs(Option("mode", Plan, Agent, Plan)));
         await negotiate;
         Assert.Equal("sess_1", adapter.SessionId);
-        Assert.Equal(["reasoning_effort=xhigh: acp:config-refused: AcpException: not supported for model"], adapter.ConfigRefusals);
+        // The runtime's error text never reaches the log, only its code (#8308 review).
+        Assert.Equal(["reasoning_effort=xhigh: acp:config-refused: code -32603"], adapter.ConfigRefusals);
         Assert.Equal(adapter.ConfigRefusals, logged);
+        Assert.DoesNotContain(logged, l => l.Contains("SECRET-MARKER", StringComparison.Ordinal));
+        Assert.True(await agent.Silent());
+    }
+
+    // #8308 review: a runtime turn and its permission request read while a set is in flight are neither dropped nor answered early: they are
+    // reported once negotiation is done, in order, after "negotiated".
+    [Fact]
+    public async Task A_turn_and_a_request_read_while_configuring_are_reported_once_negotiated()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work") { Options = new(null, "high", null, null) };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("reasoning_effort", "medium", "medium", "high"))[1..]);
+        var set = await Set("reasoning_effort", "high");
+        Runtime("assistant.turn_start", """{"turnId":"0"}""");
+        AskPermission();
+        await Handled(); // nothing answered the request while configuring
+        agent.Reply(set, Configs(Option("reasoning_effort", "high", "medium", "high")));
+        await negotiate.WaitAsync(HangGuard);
+        Assert.Equal<string>(["negotiated", "turn-start", "question"], await Events(3));
         Assert.True(await agent.Silent());
     }
 

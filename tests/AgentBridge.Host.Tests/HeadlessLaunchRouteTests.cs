@@ -142,6 +142,23 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal((asked ? 0 : 1, asked ? 1 : 0), (taken.Seen.Count, starter.Specs.Count));
         Assert.Equal(!asked, logged.Any(l => l.Contains("headless by default; the host's default effort 'high' and context '' are not applied", StringComparison.Ordinal)));
         Assert.Equal(asked, logged.Any(l => l.Contains("typed, not headless by default: an effort or context was asked for", StringComparison.Ordinal)));
+        // Said and done: the default is not handed to the keeper either (#8308 review).
+        if (!asked) { Assert.Null(taken.Seen[0].Effort); }
+    }
+
+    // A person's explicit headless launch hands the keeper the effort it named, and never the host's default for one it left out.
+    [Theory]
+    [InlineData(null)]
+    [InlineData("low")]
+    public async Task A_headless_start_gets_only_the_effort_the_request_named(string? effort)
+    {
+        var taken = new Taken();
+        var config = Config(c => c with { Agents = new Dictionary<string, AgentConfig> { ["copilot"] = new() { Effort = "high", Efforts = ["low", "high"] } } });
+        var launcher = Launcher(config, headless: taken, headlessOn: () => true, wait: TimeSpan.FromMilliseconds(200));
+
+        await launcher.LaunchAsync(Request() with { Effort = effort }, "phone");
+
+        Assert.Equal(effort, Assert.Single(taken.Seen).Effort);
     }
 
     // #8539: a headless session cannot answer permission prompts yet, so Ask runs typed by default and an asked-for headless Ask launch is

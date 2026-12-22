@@ -1372,8 +1372,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             result = await headless.LaunchAsync(new(request, key, peer, plan.Directory, plan.Executable, plan.Model.Length > 0 ? plan.Model : null,
                 plan.AllowAll, environment) { Committed = Committed, Ended = () => GiveUp(failed: true), Spawned = (pid, at) => BindCredential(key, pid, at), StillFresh = proofFresh,
-                Depth = agentPrincipal is not null ? 1 : 0, Effort = plan.Effort.Length > 0 ? plan.Effort : null,
-                Context = plan.Context.Length > 0 ? plan.Context : null }, ct);
+                // Only what the request named: the host's own defaults are not applied to a headless start (RunAsync, v1-launch.md).
+                Depth = agentPrincipal is not null ? 1 : 0, Effort = request.Effort is not null && plan.Effort.Length > 0 ? plan.Effort : null,
+                Context = request.Context is not null && plan.Context.Length > 0 ? plan.Context : null }, ct);
         }
         catch { GiveUp(failed: false); throw; }
         if (result.Outcome is LaunchOutcome.Refused or LaunchOutcome.Failed) { GiveUp(failed: false); return result; }
