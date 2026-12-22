@@ -107,6 +107,26 @@ public sealed partial class MailboxDeliveryTests
         Assert.Equal(resumed, rig.Mail.Owed(S));
     }
 
+    // #8824 review: an inherited revocation latches for the incarnation that saw it; a later relaunch is judged anew on its own fence.
+    [Fact]
+    public void An_inherited_revocation_stays_with_its_incarnation_and_a_later_relaunch_is_judged_anew()
+    {
+        var (first, second) = (new DoorbellTarget(S, 43, target.StartedAt + 1), new DoorbellTarget(S, 44, target.StartedAt + 2));
+        DoorbellTarget? now = target; var revoked = false;
+        inherit = (_, _) => (() => true, () => revoked);
+        bound = _ => now;
+        var rig = Open();
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        current = false; doors.Close(target); doors.Advertise(first); now = first;
+        revoked = true;
+        Assert.False(rig.Mail!.Readable(item, () => false));
+        revoked = false;
+        Assert.False(rig.Mail.Readable(item, () => false));
+        doors.Close(first); doors.Advertise(second); now = second;
+        Assert.True(rig.Mail.Readable(item, () => false));
+    }
+
     // #8824: a read whose probe sampled no revocation still sees one another read latched meanwhile (RevocationLatch.Probe's rule).
     [Fact]
     public void An_inherited_read_that_sampled_no_revocation_honours_one_a_racing_read_latched()

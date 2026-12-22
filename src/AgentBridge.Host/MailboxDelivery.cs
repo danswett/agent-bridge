@@ -24,8 +24,9 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
         if (sender is null) { trust.TryRemove(id, out _); } else { trust[id] = sender; }
         authority[id] = (current, revoked);
     }
-    // #8824 Q17: an inherited message's revocation, once seen, stays (Inherit rebuilds its authority on every judgement).
-    readonly ConcurrentDictionary<Guid, byte> inheritedRevoked = new();
+    // #8824 Q17: an inherited message's revocation, once seen, stays (Inherit rebuilds its authority on every judgement), but only
+    // for the incarnation that saw it (#8824 review): a later relaunch is judged anew on its own rebuilt fence.
+    readonly ConcurrentDictionary<Guid, DoorbellTarget?> inheritedRevoked = new();
     internal void Forget(Guid id) { authority.TryRemove(id, out _); trust.TryRemove(id, out _); inheritedRevoked.TryRemove(id, out _); }
     // #6192: a read consults the retained offer fence, not a reconstruction; `unknown` judges mail with none (a restart's recovery).
     internal bool Readable(Guid id, Func<bool> unknown) => authority.TryGetValue(id, out var a) ? !a.Revoked() && a.Current() : unknown(); // revocation first: it latches
@@ -39,13 +40,19 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // Its flag: the offer left an incarnation-free trust this run (Remember's sender).
     internal Func<MailboxEntry, bool, (Func<bool> Current, Func<bool> Revoked)?>? Inherit { get; init; }
     // #8824 Q17: recovery pins only the sender's host, so mail filed this run is inherited only while its offer's own sender trust holds too.
-    (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e) => MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null && Inherit?.Invoke(e, trust.TryGetValue(e.Id, out var held)) is { } r
-        ? (held is not null ? () => held() && r.Current() : r.Current, () => Latched(e.Id, r.Revoked)) : null;
-    bool Latched(Guid id, Func<bool> revoked)
+    (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e)
     {
-        if (inheritedRevoked.ContainsKey(id)) { return true; }
-        if (!revoked()) { return inheritedRevoked.ContainsKey(id); } // another read may have latched it since (RevocationLatch.Probe)
-        inheritedRevoked[id] = 0;
+        if (MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is not null) { return null; }
+        var live = Current?.Invoke(e.Accepted.Session); // before the rebuild, so a relaunch racing it never inherits this latch
+        return Inherit?.Invoke(e, trust.TryGetValue(e.Id, out var held)) is { } r
+            ? (held is not null ? () => held() && r.Current() : r.Current, () => Latched(e.Id, live, r.Revoked)) : null;
+    }
+    bool Latched(Guid id, DoorbellTarget? live, Func<bool> revoked)
+    {
+        bool Seen() => inheritedRevoked.TryGetValue(id, out var at) && at == live;
+        if (Seen()) { return true; }
+        if (!revoked()) { return Seen(); } // another read may have latched it since (RevocationLatch.Probe)
+        inheritedRevoked[id] = live;
         return true;
     }
 
