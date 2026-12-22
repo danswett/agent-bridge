@@ -297,17 +297,20 @@ public sealed class Fleet : IAsyncDisposable
     async Task ReadSeatsAsync()
     {
         JsonElement? seats = null;
+        int account;
         try
         {
             await Task.Delay(SeatsDelay, time).ConfigureAwait(false);
             // Due again from here: a change while the seats are read reads them once more after.
             ui.Post(() => seatsDue = false);
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            account = link.Account;
             seats = await link.SeatsAsync(cts.Token).ConfigureAwait(false);
         }
         // A read that fails leaves the holders as they were; the next change reads again.
         catch (Exception) { ui.Post(() => seatsDue = false); return; }
-        if (seats is { } s) { ui.Post(() => { if (!disposed) { main.SetRoleHolders(RoleSeats.HoldersFrom(s)); } }); }
+        // Seats read under an account a switch has since left are that account's, never the next one's.
+        if (seats is { } s) { ui.Post(() => { if (!disposed && link.Account == account) { main.SetRoleHolders(RoleSeats.HoldersFrom(s)); } }); }
     }
 
     // This machine's own host reached through the relay, as a device reaches it, for what the pipe
