@@ -19,13 +19,13 @@ public sealed partial class AgentLiteSender : ILiteReceipts
 
     public async Task<LiteReceiptReply?> ReceiptAsync(AgentCredential caller, string request, CancellationToken ct)
     {
-        if (!mode.On) { return new("unknown", LookupOff, request); }
         // agent.send's caller rules: only a live session credential's own record answers; anything else is unknown here and asks nobody.
+        // Copilot review (#9134): checked before the mode, so messaging off answers lookup:off only for the caller's own record.
         if (caller.Kind != "session" || string.IsNullOrEmpty(caller.Session) || caller.Principal is not null || !credentialLive(caller)
             || receipts.Find(Tag(caller), request) is not { } sent) { return null; }
         LiteReceiptReply Unknown(string code) => new("unknown", code, request);
         bool Open() => sent.Peer != link.Self && mode is FleetMode fleet ? fleet.RelayOn : mode.On;
-        if (!Open()) { return Unknown(LookupOff); }
+        if (!mode.On || !Open()) { return Unknown(LookupOff); }
         // A receipt carries no reply marker, so it cannot prove a reply send was accepted as one: asked of nobody.
         if (sent.Reply) { return Unknown(LookupUnsupported); }
         var probes = Probes ?? (link is CustodialLiteLink ? null : link);

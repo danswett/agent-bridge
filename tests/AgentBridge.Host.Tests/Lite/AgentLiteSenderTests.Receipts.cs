@@ -157,6 +157,9 @@ public partial class AgentLiteSenderTests
         Assert.Null(await sender.ReceiptAsync(Caller, Guid.NewGuid().ToString("D"), default));
         r.Mode.On = false;
         Assert.Equal(new LiteReceiptReply("unknown", AgentLiteSender.LookupOff, sent.Request), await sender.ReceiptAsync(Caller, sent.Request, default));
+        // Copilot review (#9134): with messaging off, another credential or an unknown request is still unknown, never lookup:off.
+        Assert.Null(await sender.ReceiptAsync(Caller with { Id = "cred-2" }, sent.Request, default));
+        Assert.Null(await sender.ReceiptAsync(Caller, Guid.NewGuid().ToString("D"), default));
         Assert.Equal(1, r.Link.Opened);
 
         // The same record with the gate open: the caller's own cancellation is not turned into an answer.

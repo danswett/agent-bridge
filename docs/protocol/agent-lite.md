@@ -446,7 +446,8 @@ and never under a new id. Switched off or killed, nothing is asked. `agent.recei
 
 **Limits that stay.** The replay journal is memory only (a restart forgets it, and the durable record above cannot prove a body without it, so a lookup after one stays `unconfirmed` or is `unknown`); beyond the envelope's 120 s
 a lookup cannot be made; the Home Assistant fallback keeps its own separate memory, so a double delivery across the two routes remains
-the known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed.
+the known rare limit above. Sender B must return `unknown` with `lookup:off` when the mode is off or killed, for the caller's own
+record only: another credential's or an unknown request stays `unknownRequest` whatever the mode.
 An in-flight lookup must watch the same mode as a send: switching off cancels it, returning `unknown` with `lookup:off`.
 Caller cancellation must propagate; an ordinary timeout stays `unknown` with `lookup:timeout`.
 A channel that finishes opening after cancellation must close without sending the probe; late faults must be observed.
