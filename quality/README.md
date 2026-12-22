@@ -2257,6 +2257,10 @@ head and its `merge-rule-generation` checkpoint, read again in one query just be
 generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
 checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so
 its merges never race each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
+`agent-bridge-quality landing-plan` (docs/design/landing-train.md, slice T2) prints the batch a landing train would take:
+the merge step's candidates, judged through the merge step's own snapshot and `arm-check`, oldest first, up to `--max`
+(8), all read on one main commit and generation. It only reads: it never disarms, merges, comments or writes a ref, and no
+workflow runs it yet (`LandingPlanTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
