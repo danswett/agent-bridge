@@ -94,6 +94,17 @@ public sealed class BusyQueueStore(TimeProvider time)
         lock (gate) { if (Find(request, principal) is { } key) { records.Remove(key); FreeSlot(key); } }
     }
 
+    // Release only while the record is still in the state the caller expects; the check and the removal are one step under the lock.
+    public bool ReleaseIf(string request, Func<Record, bool> still, string? principal = null)
+    {
+        lock (gate)
+        {
+            if (Find(request, principal) is not { } key || !still(records[key])) { return false; }
+            records.Remove(key); FreeSlot(key);
+            return true;
+        }
+    }
+
     public Record? Get(string request, string? principal = null)
     {
         lock (gate) { return Find(request, principal) is { } key ? records[key] : null; }

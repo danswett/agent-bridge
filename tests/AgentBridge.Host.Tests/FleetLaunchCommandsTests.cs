@@ -389,6 +389,25 @@ public sealed class FleetLaunchCommandsTests
         Assert.Contains("resolving by request id", error.ToString());
     }
 
+    // #9072: fleet launch --help (or -h) prints the usage, exits 0 and sends nothing.
+    [Theory]
+    [InlineData("--help")]
+    [InlineData("-h")]
+    public async Task Help_prints_the_usage_and_sends_nothing(string flag)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await FleetLaunchCommands.RunAsync(["fleet", "launch", flag], "unused", output, error, "fixture",
+            (_, _) => throw new InvalidOperationException("sent"), new StringReader("")));
+        Assert.StartsWith("usage: fleet launch ", output.ToString());
+        Assert.Contains("--request", output.ToString());
+        // #9080 review: the exclusive modes are alternatives, not one combined synopsis.
+        Assert.Contains("(--name <name> --workspace <name|path> | --resume <session id> [--name <name>])", output.ToString());
+        Assert.Contains("or: fleet launch --json <file|-> [--profile <name>] [--wait [seconds]]", output.ToString());
+        Assert.DoesNotContain("[--resume", output.ToString());
+        Assert.Empty(error.ToString());
+    }
+
     sealed class LostReplyChannel(bool loses) : IClientChannel
     {
         public readonly List<string> Calls = [];

@@ -41,10 +41,10 @@ Agents: **Cp** Copilot CLI, **Cl** Claude Code, **Cx** Codex, **All**.
 | `Implemented, untested live` | 56 |
 | `Partial` | 2 |
 | `Missing` | 10 |
-| `Intentionally different` | 20 |
+| `Intentionally different` | 21 |
 | `N/A` | 12 |
 | `In flight (…)` | 6: Claude/Codex live 6 |
-| **Total** | **154** feature rows in §1–§18 |
+| **Total** | **155** feature rows in §1–§18 |
 
 Of the 15 §6.3 invariants: 8 `Verified`, 6 `Implemented, untested live`, 1 `Partial`. Every `Missing` and `Partial` row links an issue labelled
 [`parity`](https://github.com/danswett/agent-bridge/issues?q=label%3Aparity).
@@ -89,6 +89,7 @@ Of the 15 §6.3 invariants: 8 `Verified`, 6 `Implemented, untested live`, 1 `Par
 | A resent request returns the first outcome and types nothing; so does the same answer under a new request UUID (a reloaded phone, #1093), while a different answer stays refused | All | `tests/test-p3b-contracts.ps1` (exact-once) | `Implemented, untested live` | `AnswerFlowTests.A_repeated_request_returns_the_first_outcome_and_never_types_again`, `AgentAnswerFlowTests.The_same_answer_sent_again_under_a_new_request_gets_the_first_outcome_and_types_nothing`, `A_different_answer_to_a_prompt_already_typed_into_is_still_refused_and_types_nothing`, `pwa/test/e2e/e2e.spec.mjs: "…an answer in flight when the socket drops is resent and typed once"` (through a real relay in CI) | #39 |
 | **Cancel request** row: decline the question in one tap | All | `CancelOption`, `Read-DaemonFormAnswer`; `tests/test-choices-form.ps1` | `Missing` | No decline control | #56 |
 | Claude `AskUserQuestion`: one to four questions, single or multi | Cl | `Complete-DaemonClaudeAnswer`; `claude/tests/test-claude-ask-parser.ps1` | `In flight (Claude/Codex live)` | `ClaudeAndCodexPlannerTests` (9), `AgentAnswerFlowTests.A_Claude_answer_the_transcript_then_records_by_its_tool_use_id_is_delivered` | |
+| Question shapes Claude Code's own `AskUserQuestion` schema refuses: more than four questions, two with the same text, fewer than two options, a multi-select past its ninth option | Cl | `Complete-DaemonClaudeAnswer` | `Intentionally different` | Refused before any key, `answerAtMachine` (`ClaudeAndCodexPlannerTests.A_prompt_with_more_questions_than_Claude_takes_or_the_same_question_twice_is_not_driven`) | #1001: Claude Code 2.1.333's schema takes 1-4 questions of 2-4 options, texts and labels unique, so no prompt of these shapes is drawn (`docs/host-answers.md` › What can be answered) |
 | Claude's review screen gets exactly one more Enter | Cl | `Complete-DaemonClaudeAnswer` | `In flight (Claude/Codex live)` | `AgentAnswerFlowTests.A_Claude_prompt_left_on_its_review_screen_gets_exactly_one_more_Enter` | |
 | Claude free text ("Type something else") and an empty multi-select | Cl | `Complete-DaemonClaudeAnswer` (marked "not re-verified") | `Partial` | Free text for one question asked by itself, of one option or a multi-select (#42): `ClaudeOtherTests`, `AgentAnswerFlowTests` (#7947). Still refused for several questions, and an empty multi-select: `ClaudeAndCodexPlannerTests.An_empty_multi_select_is_refused_and_other_words_are_offered_only_for_a_question_asked_by_itself_with_one_choice` | #42 |
 | Question forms on the phone with no 255-character, position-encoding or 10-option limits | All | `tests/test-choices-form.ps1`, `test-decision-args.ps1` [HA limits] | `Intentionally different` | `pwa/test/answer.spec.mjs` (16 KiB request, 4 KiB text) | Design §1 parity contract: HA-forced limits go |
