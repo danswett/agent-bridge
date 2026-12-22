@@ -2261,6 +2261,13 @@ its merges never race each other. Anything else merges nothing until the next Me
 the merge step's candidates, judged through the merge step's own snapshot and `arm-check`, oldest first, up to `--max`
 (8), all read on one main commit and generation. It only reads: it never disarms, merges, comments or writes a ref, and no
 workflow runs it yet (`LandingPlanTests`).
+`agent-bridge-quality landing-verdict` (slice T5) reads what the pull request ring said about a candidate, which is tested
+as a pull request from `landing/NAME` into main. It is `green` only when that pull request is open at the candidate's tip,
+main has not moved, GitHub's test merge of it has main and the tip as parents and the candidate's own tree (so the tree the
+ring tested is the tree landing will put on main), and every latest `quality-gate` check run GitHub Actions made on the tip
+succeeded. A gate that has not finished, or a test merge GitHub has not rebuilt yet, is `pending`; a gate that finished
+otherwise is `red`; anything that is not this candidate on this main is `void`. An unreadable answer is exit 1 and no
+verdict. It only reads, and no workflow runs it yet (`LandingVerdictTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is

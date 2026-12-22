@@ -1,0 +1,13 @@
+{"Order":100,"Args":[],"Code":2,"Text":"landing-verdict: usage:","Usage":[
+  "  landing-verdict --repository OWNER/REPO --pr N --main COMMIT --tip COMMIT --tree TREE",
+  "                  [--summary FILE] [--output FILE]",
+  "      What the pull request ring said about a landing train's candidate, and nothing else: no merge,",
+  "      close, comment or ref. N is the candidate's pull request (from landing/NAME into main), COMMIT",
+  "      (--main) the main commit it was built on, COMMIT (--tip) and TREE its tip and tree, as",
+  "      landing-candidate printed them. void: the pull request is not open, is not that branch at that",
+  "      tip, main has moved, or GitHub's test merge of it has another tree than TREE. pending: GitHub has",
+  "      not built the test merge of this main and tip yet, or quality-gate has not finished on the tip.",
+  "      green: every latest quality-gate check run GitHub Actions made on the tip succeeded. red: one did",
+  "      not. Prints \"landing: verdict <green|red|pending|void> pr=#N tip=<commit>\" and the reason; FILE",
+  "      (--summary) gets that line, FILE (--output) gets verdict=. Exit 1 if GitHub couldn't be read."
+]}
