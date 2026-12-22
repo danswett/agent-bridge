@@ -81,7 +81,14 @@ test('in flight, the button keeps focus: aria-disabled and busy, never disabled,
   await view.press();
   assert.equal(calls, 1);
   view.update({ offered: false });
+  assert.equal(view.button.disabled, true);
+  assert.equal(view.button.getAttribute('aria-disabled'), null);
+  view.update({ offered: true });
+  assert.equal(view.button.disabled, false);
   assert.equal(view.button.getAttribute('aria-disabled'), 'true');
+  view.destroy();
+  assert.equal(view.button.disabled, true);
+  assert.equal(view.button.getAttribute('aria-disabled'), null);
 });
 
 test('an outcome after the card has gone still reaches the page, spoken there; with the card, the page shows it unspoken', async () => {

@@ -89,10 +89,12 @@ export class ToHeadless {
     if (kept) { this.#converted = kept.converted; this.#show(kept.text, kept.tone); }
   }
   // In flight (here or on another card for the session) or converted, the button keeps focus (ui.md A4): aria-disabled, never
-  // disabled, so the confirmation sheet can give focus back to it. A press does nothing meanwhile.
+  // disabled, so the confirmation sheet can give focus back to it. A press does nothing meanwhile. Once the action itself is
+  // unavailable (no longer offered, or the card is gone), the button is natively disabled whatever the conversion state.
   #draw() {
     const busy = this.#pending || (this.#key !== null && converting.has(this.#key));
-    const kept = busy || this.#converted;
+    const unavailable = !this.#offered || this.#gone.signal.aborted;
+    const kept = !unavailable && (busy || this.#converted);
     this.button.disabled = !kept && !this.pressable;
     if (kept) { this.button.setAttribute('aria-disabled', 'true'); } else { this.button.removeAttribute('aria-disabled'); }
     this.button.setAttribute('aria-busy', String(busy));
