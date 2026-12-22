@@ -626,7 +626,7 @@ public sealed partial class AgentAuditLog
         var previous = expected.TailSha256;
         foreach (var file in files)
         {
-            var bytes = File.ReadAllBytes(file);
+            var bytes = ReadAllBytes(file);
             var start = 0;
             if (file == files[0])
             {
@@ -751,6 +751,14 @@ public sealed partial class AgentAuditLog
     static Stream OpenRead(string file) => Seen(file, out var name) is { } snapshot ? snapshot.Open(name) : File.OpenRead(file);
     static bool Exists(string file) => Seen(file, out var name) is { } snapshot ? snapshot.Exists(name) : File.Exists(file);
     static long LengthOf(string file) => Seen(file, out var name) is { } snapshot ? snapshot.Length(name) : new FileInfo(file).Length;
+    static byte[] ReadAllBytes(string file)
+    {
+        if (Seen(file, out var name) is not { } snapshot) { return File.ReadAllBytes(file); }
+        using var stream = snapshot.Open(name);
+        var bytes = new byte[stream.Length];
+        stream.ReadExactly(bytes);
+        return bytes;
+    }
     static string ReadAllText(string file)
     {
         if (Seen(file, out var name) is not { } snapshot) { return File.ReadAllText(file); }

@@ -233,6 +233,26 @@ public sealed class AuditVerifiedStateTests(ITestOutputHelper output) : IDisposa
         Assert.False(audit.ActionVerified());
     }
 
+    // #9336 a: a full verify that passes on a snapshot taken before a newer failure was recorded must not clear it.
+    [Fact]
+    public void A_full_verify_of_an_older_snapshot_does_not_clear_a_newer_failure()
+    {
+        Seed();
+        var audit = Log();
+        audit.VerifyInBackground();
+        Assert.True(audit.Append(Reply() with { Reason = "tail-marker" }));
+        Assert.True(audit.ActionVerified());
+        audit.BeforeFullRecord = () =>
+        {
+            audit.BeforeFullRecord = null;
+            FlipByte(Days("agents")[^1], "tail-marker", "tail-markes");
+            Assert.False(audit.VerifyForAction(false).Intact);
+        };
+        Assert.Equal(false, audit.VerifyFull(false)?.Intact);
+        Assert.Equal(false, audit.Verdict(false)?.Intact);
+        Assert.False(audit.ActionVerified());
+    }
+
     [Fact]
     public async Task A_refused_launch_check_refuses_exactly_as_before()
     {

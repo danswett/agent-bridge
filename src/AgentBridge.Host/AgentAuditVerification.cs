@@ -63,8 +63,12 @@ public sealed partial class AgentAuditLog
         key ??= DeviceKey;
         try
         {
+            long since;
+            lock (verdicts) { since = failures.GetValueOrDefault((launch, KeyId(key))); }
             using var snapshot = Snapshot(AuditFolder());
-            return Record(launch, key, Within(snapshot, () => VerifyProfile(profile, launch, log, key: key)));
+            var verdict = Within(snapshot, () => VerifyProfile(profile, launch, log, key: key));
+            BeforeFullRecord?.Invoke();
+            return Record(launch, key, verdict, since: since);
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         { log($"agent audit full verification could not read the audit: {e.GetType().Name}"); return null; }
@@ -102,15 +106,21 @@ public sealed partial class AgentAuditLog
 
     // Test seam: runs after an action's own verify and before it records, where a full verify can land between them.
     internal Action? BeforeActionRecord;
+    // Test seam: runs after a full verify's own snapshot check and before it records.
+    internal Action? BeforeFullRecord;
 
-    // Only a full verify clears a failure; an action's check can latch one but never lift it.
-    (bool Intact, bool LegacyPrefix) Record(bool launch, P256KeyPair? key, (bool Intact, bool LegacyPrefix) verdict, bool clears = true)
+    // Only a full verify clears a failure; an action's check can latch one but never lift it. A full verify clears only a
+    // failure recorded before its snapshot was taken: a newer one was seen on a newer state.
+    readonly Dictionary<(bool, string), long> failures = new();
+
+    (bool Intact, bool LegacyPrefix) Record(bool launch, P256KeyPair? key, (bool Intact, bool LegacyPrefix) verdict, bool clears = true, long? since = null)
     {
         bool? before;
         lock (verdicts)
         {
             before = verdicts.TryGetValue((launch, KeyId(key)), out var held) ? held.Intact : null;
-            if (!clears && verdict.Intact && before == false) { return held; }
+            if (verdict.Intact && before == false && (!clears || since is { } g && failures.GetValueOrDefault((launch, KeyId(key))) != g)) { return held; }
+            if (!verdict.Intact) { failures[(launch, KeyId(key))] = failures.GetValueOrDefault((launch, KeyId(key))) + 1; }
             verdicts[(launch, KeyId(key))] = verdict;
         }
         var stream = launch ? "launch" : "agent";
