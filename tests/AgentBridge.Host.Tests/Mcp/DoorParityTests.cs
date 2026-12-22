@@ -134,9 +134,22 @@ public sealed partial class DoorParityTests
 
     static HashSet<string> Flags(string file) => FlagLiteral().Matches(Source(file)).Select(m => m.Groups[1].Value).ToHashSet();
 
-    // Each word of the verb must be a literal: the first in Program.cs, the rest there or in the verb's own file.
-    static bool Routed(string verb, string program, string file) =>
-        verb.Split(' ').Select((w, i) => program.Contains($"\"{w}\"") || i > 0 && file.Contains($"\"{w}\"")).All(x => x);
+    // #9108 review: each word must be matched by a dispatch construct, not just appear quoted. The first word is dispatched by Program.cs
+    // (command == "w", command is (... "w"), case "w"); a later word at position i by a test on args[i]/arguments[i]/ElementAtOrDefault(i),
+    // there or in the verb's own file, or by a sequence check on the whole verb (SequenceEqual(["a", "b"])).
+    static bool Routed(string verb, string program, string file)
+    {
+        var words = verb.Split(' ');
+        var whole = $@"\[\s*{string.Join(@"\s*,\s*", words.Select(w => $"\"{Regex.Escape(w)}\""))}\s*\]";
+        return words.Select((w, i) =>
+        {
+            var q = $"\"{Regex.Escape(w)}\"";
+            var alternatives = $@"\(?\s*(?:""[a-z-]+""\s+or\s+)*{q}";
+            if (i == 0) { return Regex.IsMatch(program, $@"\bcommand\s*(?:==\s*{q}|is\s+{alternatives})|\bcase\s+{q}\s*(?::|when\b)"); }
+            var at = $@"(?:\b(?:args|arguments)\[{i}\]|\.ElementAtOrDefault\({i}\))\s*(?:[!=]=\s*{q}|is\s+(?:not\s+)?{alternatives})";
+            return Regex.IsMatch(program, at) || Regex.IsMatch(file, at) || Regex.IsMatch(file, whole);
+        }).All(x => x);
+    }
 
     static async Task<(List<string> Problems, SortedSet<string> Found)> Check(
         Dictionary<string, Door> doors, string[] cliOnly, Func<string, HashSet<string>> flags)
@@ -183,8 +196,23 @@ public sealed partial class DoorParityTests
     {
         var (problems, _) = await Check(Doors, CliOnlyVerbs, Flags);
         Assert.True(problems.Count == 0, string.Join("\n", problems));
-        Assert.True(Gaps.Count <= Ceiling, $"Gaps grew to {Gaps.Count}; the list may only shrink (ceiling {Ceiling}).");
+        Assert.Null(CeilingProblem(Ceiling, Gaps.Count));
     }
+
+    // #9108 review: the ceiling is pinned to the #6088 baseline, so raising it fails, and it tracks the list exactly, so a closed gap lowers it.
+    const int Baseline = 47;
+    static string? CeilingProblem(int ceiling, int gaps) =>
+        ceiling > Baseline ? $"Ceiling {ceiling} is above the #6088 baseline {Baseline}; the list may only shrink."
+        : gaps != ceiling ? $"Gaps has {gaps} entries but Ceiling is {ceiling}; set Ceiling to {gaps} (it may only go down)." : null;
+
+    [Theory]
+    [InlineData(47, 47, true)]
+    [InlineData(46, 46, true)]
+    [InlineData(48, 48, false)]
+    [InlineData(47, 48, false)]
+    [InlineData(47, 46, false)]
+    public void Raising_the_ceiling_or_letting_it_drift_from_the_list_fails(int ceiling, int gaps, bool ok) =>
+        Assert.Equal(ok, CeilingProblem(ceiling, gaps) is null);
 
     [Fact]
     public async Task Drift_on_either_door_fails()
@@ -205,4 +233,17 @@ public sealed partial class DoorParityTests
         var (closed, _) = await Check(Doors, [], Flags);
         Assert.Contains("closed gap watch:no-mcp: remove it from Gaps and lower Ceiling", closed);
     }
+
+    // #9108 review: a verb is routed only by a dispatch construct on its own word; the same word quoted in an argument,
+    // a description or a diagnostic does not route it.
+    [Theory]
+    [InlineData("fleet roles", "if (command == \"fleet\" && args.ElementAtOrDefault(1) == \"roles\") { }", "", true)]
+    [InlineData("launches status", "if (command == \"launches\") { }", "if (args[1] is not (\"status\" or \"list\")) { }", true)]
+    [InlineData("fleet resume", "if (command == \"fleet\") { }", "args.Take(2).SequenceEqual([\"fleet\", \"resume\"])", true)]
+    [InlineData("watch", "switch (command) { case \"watch\": break; }", "", true)]
+    [InlineData("fleet roles", "if (command == \"fleet\") { Log(\"roles\"); }", "", false)]
+    [InlineData("fleet roles", "Describe(\"fleet\", \"roles\");", "", false)]
+    [InlineData("fleet roles", "if (command == \"fleet\") { }", "const string Help = \"roles\";", false)]
+    public void A_verb_is_routed_only_by_a_dispatch_construct_not_any_quoted_word(string verb, string program, string file, bool routed) =>
+        Assert.Equal(routed, Routed(verb, program, file));
 }
