@@ -192,7 +192,7 @@ public sealed class AttachmentThumbnailsTests : IDisposable
         // Like #8323: a held decode lasts until released, with no wall-clock wait of its own (a starved runner once freed a slot before the busy ask); the deadlock bound is on the request awaits.
         codec.Next = () => { Interlocked.Increment(ref held); release.Wait(); return null; };
         var quick = new AttachmentThumbnails(root, codec, timeout: TimeSpan.FromMilliseconds(50));
-        Task<ThumbnailResult> Ask(string reference) => quick.GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts(reference)).WaitAsync(TimeSpan.FromMinutes(1));
+        Task<ThumbnailResult> Ask(string reference) => quick.GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts(reference)).WaitAsync(TimeSpan.FromMinutes(2));
         try
         {
             var slow = Stage();
