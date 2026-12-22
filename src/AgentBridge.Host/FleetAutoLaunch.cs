@@ -28,13 +28,13 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
     Task? localWorker, disposal;
     static readonly FleetLoadLimits Limits = new(100, 0, 1, 15, true);
 
-    internal static bool Offers(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentLaunchGrant? inbound)
+    internal static bool Offers(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentLaunchGrant? inbound, bool open = false)
     {
         var agent = offered.Agents.SingleOrDefault(a => a.Id == query.Agent);
         return available && offered.Busy is null && agent is not null
-            && (query.Permissions is null or "ask" || query.Permissions == "allowAll" && inbound?.AllowAllLaunch == true)
+            && (query.Permissions is null or "ask" || query.Permissions == "allowAll" && (open || inbound?.AllowAllLaunch == true))
             && (query.Agent == "agency"
-                ? (agent.Profiles ?? []).Any(p => inbound?.Profiles.Contains(p) == true && (query.LaunchProfile is null || query.LaunchProfile == p))
+                ? (agent.Profiles ?? []).Any(p => (open || inbound?.Profiles.Contains(p) == true) && (query.LaunchProfile is null || query.LaunchProfile == p))
                 : query.LaunchProfile is null or "default")
             && (query.Model is null || agent.Models.Contains(query.Model))
             && (query.Effort is null || agent.Efforts.Contains(query.Effort))
@@ -42,12 +42,12 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
     }
 
     // Mirrors grantless admission (#6382): with agents.restrictions off the inbound agent and workspace lists do not gate;
-    // allowAll and Agency profiles stay the owner's opt-ins, and excluded workspaces stay out.
+    // since #9067 (owner u74) the allowAll and Agency-profile opt-ins do not gate either. Excluded workspaces stay out.
     internal static (bool Agent, bool Workspace) Admits(FleetPlacementQuery query, LaunchOptions offered, bool available, AgentPolicy agents)
     {
         var inbound = agents.InboundLocal.Launch;
         var open = query.Ungranted && !agents.Restrictions;
-        return ((open || inbound?.Agents.Contains(query.Agent) == true) && Offers(query, offered, available, inbound),
+        return ((open || inbound?.Agents.Contains(query.Agent) == true) && Offers(query, offered, available, inbound, open),
             offered.Workspaces.Any(w => w.Label == query.Workspace && (open || w.Isolate == true)) && !agents.ExcludedWorkspaces.Contains(query.Workspace)
             && (open || inbound is not null && (inbound.Workspaces.Contains("approved") || inbound.Workspaces.Contains(query.Workspace))));
     }
@@ -85,7 +85,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 }
             });
             localWorker = worker;
-            _ = worker.ContinueWith(failed => log?.Invoke($"fleet placement discovery failed: {failed.Exception!.GetBaseException().GetType().Name}"),
+            _ = worker.ContinueWith(failed => AgentPipeLaunch.Write(log, $"fleet placement discovery failed: {failed.Exception!.GetBaseException().GetType().Name}"),
                 CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             // A cancelled waiter must not release the slot while synchronous discovery is still blocked.
             return worker.WaitAsync(token);
@@ -133,11 +133,12 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             if (reserved)
             {
                 try { requests!.Refuse(key, reason); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { reason = "audit-unavailable"; }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { log?.Invoke($"fleet placement {input.Request.ToString("N")[..8]}: refused {reason}; its fence was not settled ({e.GetType().Name})"); }
             }
+            // Owner (Dec 14): nothing is sent either way, so an unwritten record or refusal row is logged and the refusal keeps its own reason.
             try { LocalApi.AuditRefusal(credentials.PrincipalOf(caller), caller.Chain, LaunchProtocol.Launch,
                 JsonSerializer.SerializeToElement(input, ProtocolJson.Options), audit, reason, refusals); }
-            catch (InvalidOperationException) { reason = "audit-unavailable"; }
+            catch (InvalidOperationException) { log?.Invoke($"fleet placement {input.Request.ToString("N")[..8]}: refused {reason}; its refusal audit row was not written"); }
             return FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Refused), input, reason)
                 with { Target = target, PlacementReason = placement };
         }
@@ -175,7 +176,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 catch (InvalidOperationException e) when (e.Message.StartsWith("refused: local fleet registry unavailable: ", StringComparison.Ordinal)
                     || e.Message == "refused: local fleet registry update is still being published")
                 {
-                    log?.Invoke("fleet placement: build registry unavailable; remote builds unknown");
+                    AgentPipeLaunch.Write(log, "fleet placement: build registry unavailable; remote builds unknown");
                     return new(StringComparer.Ordinal);
                 }
             }
@@ -189,7 +190,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 if (build.Status == "compatible") { return true; }
                 var warning = build.Warning(id);
                 placement = buildWarning = warning;
-                if (reported.Add(warning)) { log?.Invoke("fleet placement: " + warning); }
+                if (reported.Add(warning)) { AgentPipeLaunch.Write(log, "fleet placement: " + warning); }
                 return build.Status != "outdated";
             }
             async Task<FleetPlacementCandidate> Observe(string id)
@@ -231,7 +232,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                     or LitePeerNotTrustedException or System.Net.WebSockets.WebSocketException or KeyNotFoundException)
                 {
                     unobserved ??= e;
-                    log?.Invoke($"fleet placement: {(id == self ? "this host" : "a peer")} could not be observed ({e.GetType().Name}); not a candidate");
+                    AgentPipeLaunch.Write(log, $"fleet placement: {(id == self ? "this host" : "a peer")} could not be observed ({e.GetType().Name}); not a candidate");
                 }
             }
             var choice = FleetPlacement.Recommend(candidates, Current(), Limits, time.GetUtcNow());
@@ -249,7 +250,12 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
                 || FleetPlacement.Recommend([fresh], true, Limits, time.GetUtcNow()).DeviceId != target)
             { requests.Refuse(key, "policy"); return Refuse("policy"); }
             if (!audit.Append(new("local", input.Request.ToString("D"), credentials.PrincipalOf(caller), caller.Chain,
-                Op, target, "selected", placement))) { return Refuse("audit-unavailable"); }
+                Op, target, "selected", placement)))
+            {
+                // Owner (Dec 14): an ungranted (Phase 1) launch is never refused for the host's own bookkeeping; the placement fence still holds.
+                if (!FleetGrantLaunch.Ungranted(input)) { return Refuse("audit-unavailable"); }
+                log?.Invoke($"fleet placement {input.Request.ToString("N")[..8]}: selected row not written; sending without it");
+            }
             if (!requests.Begin(key)) { return Refuse("audit-unavailable"); }
             sent = true;
             var receipt = await dispatch(caller, input with { Target = target });
@@ -266,7 +272,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
             if (sent) { return FleetGrantLaunch.Receipt(null, new(LaunchOutcome.Unconfirmed), input,
                 e is IOException or UnauthorizedAccessException ? "audit-unavailable" : "unavailable")
                 with { Target = target, PlacementReason = placement }; }
-            return Refuse(e is FleetLaunchDenied ? "policy" : e is LitePeerOfflineException ? "target-offline"
+            return Refuse(e is FleetLaunchDenied denied ? (FleetLaunchCommands.Reasons.Contains(denied.Message, StringComparer.Ordinal) ? denied.Message : "policy") : e is LitePeerOfflineException ? "target-offline"
                 : e is LitePeerNotTrustedException ? "peer-not-trusted"
                 : e is IOException or UnauthorizedAccessException ? "audit-unavailable" : "unavailable");
         }
@@ -274,7 +280,7 @@ public sealed class FleetAutoLaunch(IFleetLaunchLink link, AgentCredentials cred
         {
             try { if (reserved && requests!.Get(key) is { Finished: false }) { requests.Fail(key, "unconfirmed"); } }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-            { log?.Invoke("fleet placement fence could not be settled; retained until restart"); }
+            { AgentPipeLaunch.Write(log, "fleet placement fence could not be settled; retained until restart"); }
         }
     }
 }
