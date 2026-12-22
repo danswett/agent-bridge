@@ -1052,15 +1052,20 @@ retired, and on a slotted machine, or with any keeper running, that Install was 
 checks for, downloads and installs nothing itself: updates come through the app
 ([app-windows.md](app-windows.md)).
 
-What is left, and what an older bridge, `config.json` or state file gets:
+What is left, and what an older bridge, `config.json` or state file gets. The connector itself is
+retired ([#7684](https://github.com/danswett/agent-bridge/issues/7684)) and never starts, so the
+current host publishes and clears nothing in Home Assistant; the first two points are what the
+connector's code does when started, and what an older bridge left behind:
 
 * **The update entity stays, saying only which version runs.** `installed_version` and
   `latest_version` are both the host's version, `in_progress` is false and `stage` is empty,
-  published once at each start. The machine row reads the version from it; an entity with no
-  `latest_version` reads unavailable, and the row with it.
+  published once at each start of a connector. The machine row reads the version from it; an
+  entity with no `latest_version` reads unavailable, and the row with it.
 * **The buttons are withdrawn.** Both discovery topics stay on the machine's list
-  (`HaContract.MachineTopics`), so buttons agent-ha-bridge or an earlier host left are cleared at
-  each start with an empty retained payload, and the dashboard's forget still clears them.
+  (`HaContract.MachineTopics`), so a started connector clears the buttons agent-ha-bridge or an
+  earlier host left with an empty retained payload. With the current host, retained buttons or an
+  entity an older bridge left stay until that bridge, an explicit cleanup (the dashboard's forget)
+  or deleting them on the broker removes them.
   Nothing watches or reads a press: one that arrives late is read by nothing and starts nothing.
 * **`homeAssistant.updates` is not read.** A `config.json` that still has the section, valid or
   not, behaves as one without it.
