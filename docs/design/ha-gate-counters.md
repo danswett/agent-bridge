@@ -301,7 +301,11 @@ Read-only inspection never bootstraps. Same-user removal of both heads is
 indistinguishable from first adoption, within the existing filesystem trust limit.
 Both lock opens retry sharing contention for about two seconds, then refuse.
 A flushed extension with the anchored prefix intact is `audit-incomplete`, not
-coverage loss; a shortened/changed prefix still fails. Replace stale `.head.new`
+coverage loss; a shortened/changed prefix still fails. A head whose stored fault is
+`none` heals instead (#7041 A1) when every line past it is complete, chains from its
+tail hash, and none is marked `previousTailIncomplete`: a stop between the append and
+the head write lost nothing. A head already storing a fault keeps it.
+Replace stale `.head.new`
 only under the writer lock; checkpoint replacement remains atomic and flushed.
 
 ## 5. Continuous run and reset

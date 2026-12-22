@@ -264,9 +264,13 @@ public sealed class LiteDeliver(
         // (never busy, which would allow the one HA fallback and so bypass the cap).
         var store = busyQueue ? BusyStore : null;
         var peer = Principal(body.Principal);
+        // #6061 item 4: a throw after this send claims the slot and before any key goes frees it at once, not after the 150 s record window.
+        // Every other exit has already settled, held or released the record, so only one still in flight with no key is touched.
+        using var unclaim = new Unclaim(store, body.Request, peer);
         if (store is not null)
         {
             var begin = store.TryBegin(body.Request, peer, id);
+            unclaim.Claimed = begin == BusyQueueStore.Begin.Started;
             var process = source.ProcessOf(id)?.StartedAt;
             var transcript = source.Files(id)?.Transcript;
             // A held slot is freed when Claude restarted since (its queue is gone, D2b-2c) or took the prompt after the report (D2b-2b1, #3856).
@@ -276,6 +280,7 @@ public sealed class LiteDeliver(
                 case BusyQueueStore.Begin.Held: return Refused(LiteCodes.QueueHeld);
                 case BusyQueueStore.Begin.Full: return Refused(LiteCodes.StatusFull);
             }
+            unclaim.Claimed = true;
             // The store forgets a host restart; the transcript does not (D2b-2c): a relay prompt enqueued since this Claude process started and not
             // taken still holds the slot. With no known process start, rows count from the last hour.
             if (begin == BusyQueueStore.Begin.Started && transcript is not null && ClaudeQueue.Unconsumed(transcript, process ?? time.GetUtcNow() - TimeSpan.FromHours(1)))
@@ -580,6 +585,15 @@ public sealed class LiteDeliver(
     }
     static bool Ready(Session s, bool busyQueue) => s.Question is null && (s.Status == SessionStatus.Idle ||
         busyQueue && s.Status == SessionStatus.Working || SubmitGuard.BackgroundWaitCandidate(s));
+
+    sealed class Unclaim(BusyQueueStore? store, string request, string principal) : IDisposable
+    {
+        public bool Claimed;
+        public void Dispose()
+        {
+            if (Claimed) { store?.ReleaseIf(request, r => r.State == BusyQueueStore.InFlight && !r.Held, principal); }
+        }
+    }
 
     bool BusyQueueOn()
     {
