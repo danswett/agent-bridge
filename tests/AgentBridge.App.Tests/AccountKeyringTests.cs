@@ -13,11 +13,19 @@ public sealed class AccountKeyringTests
     {
         public readonly Dictionary<string, (long Version, byte[] Body)> Rows = [];
         public Func<string, string, RecordResult?>? Intercept;
+        // Put outcomes to report instead, in order; Committed: true writes the row first (a lost reply).
+        public readonly Queue<(string Kind, bool Committed, string Error)> PutFails = [];
         public Task<RecordResult> GetAsync(string kind, string id) => Task.FromResult(Intercept?.Invoke(kind, id)
             ?? (Rows.TryGetValue($"{kind}/{id}", out var r) ? new RecordResult(null, r.Version, [.. r.Body]) : new("not-found", 0, null)));
         public Task<RecordResult> PutAsync(string kind, string id, long expected, byte[] body)
         {
             var version = Rows.TryGetValue($"{kind}/{id}", out var r) ? r.Version : 0;
+            if (PutFails.TryPeek(out var f) && f.Kind == kind)
+            {
+                PutFails.Dequeue();
+                if (f.Committed && version == expected) { Rows[$"{kind}/{id}"] = (version + 1, [.. body]); }
+                return Task.FromResult(new RecordResult(f.Error, 0, null));
+            }
             if (version != expected) return Task.FromResult(new RecordResult("conflict", version, null));
             Rows[$"{kind}/{id}"] = (version + 1, [.. body]);
             return Task.FromResult(new RecordResult(null, version + 1, null));
@@ -80,6 +88,56 @@ public sealed class AccountKeyringTests
         var again = await a.Ring.PullAsync();
         Assert.Equal(AccountKeyringState.Ready, again.State);
         Assert.Equal(key.EpochKey, again.Key!.EpochKey);
+    }
+
+    // A manifest the relay committed but whose reply never came (or a crash before the key was kept) still has its key here.
+    [Fact]
+    public async Task A_created_manifest_whose_reply_was_lost_keeps_its_key_and_its_own_wrap()
+    {
+        var records = new Records();
+        var a = Make(records);
+        records.PutFails.Enqueue(("manifest", true, "transport"));
+        Assert.Equal(AccountKeyringState.Unavailable, (await a.Ring.PullAsync()).State);
+        var restarted = new AccountKeyring(records, new(a.Id, a.Key), Account, a.Store);
+        var got = await restarted.PullAsync();
+        Assert.Equal((AccountKeyringState.Ready, ManifestOf(records).Epoch), (got.State, got.Key!.Epoch));
+        a.Store.Values.Clear();
+        Assert.Equal(got.Key.EpochKey, (await restarted.PullAsync()).Key!.EpochKey);
+    }
+
+    // A create whose write may still land is retried with the same candidate, and dropped once another device's wins.
+    [Fact]
+    public async Task A_create_that_did_not_land_retries_its_own_candidate_and_yields_to_another_device()
+    {
+        var records = new Records();
+        var a = Make(records);
+        records.PutFails.Enqueue(("manifest", false, "transport"));
+        await a.Ring.PullAsync();
+        var staged = a.Store.Values.Single().Value;
+        var got = await a.Ring.PullAsync();
+        Assert.Equal((AccountKeyringState.Ready, Codec.Hex(staged.AsSpan(0, 16))), (got.State, got.Key!.Epoch));
+
+        var other = new Records();
+        var b = Make(other); var c = Make(other);
+        other.PutFails.Enqueue(("manifest", false, "transport"));
+        await b.Ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, (await c.Ring.PullAsync()).State);
+        Assert.Equal(AccountKeyringState.Waiting, (await b.Ring.PullAsync()).State);
+        Assert.Empty(b.Store.Values);
+    }
+
+    // The only holder's own wrap failed when it created the key: a later pull puts it back, so clearing storage still recovers.
+    [Fact]
+    public async Task A_failed_first_wrap_is_repaired_on_a_later_pull()
+    {
+        var records = new Records();
+        var a = Make(records);
+        records.PutFails.Enqueue(("keywrap", false, "transport"));
+        var key = (await a.Ring.PullAsync()).Key!;
+        Assert.False(records.Rows.ContainsKey($"keywrap/{a.Id}"));
+        Assert.Equal(AccountKeyringState.Ready, (await a.Ring.PullAsync()).State);
+        a.Store.Values.Clear();
+        Assert.Equal(key.EpochKey, (await a.Ring.PullAsync()).Key!.EpochKey);
     }
 
     [Fact]
