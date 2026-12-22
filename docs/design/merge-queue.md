@@ -1,6 +1,6 @@
 # Merge queue for main (#8282)
 
-Status: slice 1 built; slices 2–4 to follow. The queue stays **dark** until the owner adds the `merge_queue` ruleset rule
+Status: slices 1 and 2 built (#8759 carries both: slice 2, #8798, was stacked on it); slices 3–4 to follow. The queue stays **dark** until the owner adds the `merge_queue` ruleset rule
 through the Chief. No slice changes repository settings, variables or rulesets.
 
 Approved design: <https://github.com/danswett/agent-bridge/issues/8282#issuecomment-7872866637> (Eng R7b GO, with
@@ -49,7 +49,8 @@ against a scratch repository.
 `merge-rule.yml` already runs on CI's `workflow_run`. When that run's branch is `gh-readonly-queue/main/*` in this
 repository, the judge step runs `agent-bridge-quality merge-group --sha <group> --ref <branch> --post` instead of
 `merge-rule`, and posts `merge-rule` on the group commit as the merge-rule App. The group's pull requests are the
-commits from the queue's base to the group commit, each named by the `(#N)` GitHub puts at the end of a queued
+commits from the queue's base (the 40-hex SHA that ends the ref `gh-readonly-queue/main/pr-<N>-<sha>`: the commit the
+group was built on, so main or the group ahead of it, not the pull request's head) to the group commit, each named by the `(#N)` GitHub puts at the end of a queued
 squash's title; the last one must be the ref's `pr-<N>`. It is **success** only when:
 
 1. every commit from the base to the group commit was made and signed by GitHub (`web-flow`, verified), so nobody
