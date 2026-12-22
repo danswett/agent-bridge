@@ -491,7 +491,7 @@ public sealed class AutoUpdater
                 requestNow = installRequest is not null && installNow is not null;
                 nowCode = requestNow ? nowWaiting : null;
             }
-            if (request is null && localAttempt is { } mine && !(prefs().LastUpdate?.At >= mine.At)) { request = mine.Id; }
+            request ??= localAttempt;
             var now = fileWait is not null ? UpdatePhase.Waiting : installing ? UpdatePhase.Installing : updater.Phase;
             // A release downloaded that will install because a device asked, at once,
             // or because this machine installs between turns. One downloaded and waiting for
@@ -2039,7 +2039,7 @@ public sealed class AutoUpdater
     {
         log("auto-update: manual Restart to update requested");
         if (Interlocked.Exchange(ref localRestart, 1) == 1) { return "an update is already being installed"; }
-        localAttempt = new(Guid.NewGuid().ToString(), time.GetUtcNow());
+        localAttempt = Guid.NewGuid().ToString();
         try
         {
             // Only the person's own decline here is the owner's cancellation (reason=cancelled).
@@ -2084,7 +2084,7 @@ public sealed class AutoUpdater
             log($"auto-update: manual Restart to update failed reason=exception: {e.Message}");
             throw;
         }
-        finally { localAttempt = null; Volatile.Write(ref localRestart, 0); }
+        finally { localAttempt = null; Volatile.Write(ref localRestart, 0); Changed(); }
     }
 
     internal void LogManualRefusal(string why) =>
@@ -2291,9 +2291,8 @@ public sealed class AutoUpdater
     int claimed;
     int localRestart;
     // Copilot on #8730: a Restart to update's own identity, published as State.Request until it has a result, so a
-    // press after a failure is newer than it; an automatic retry has none, so its failure stays shown.
-    volatile LocalAttempt? localAttempt;
-    sealed record LocalAttempt(string Id, DateTimeOffset At);
+    // press after a failure is newer than it, even while a failed check is remembered behind it; an automatic retry has none.
+    volatile string? localAttempt;
     CancellationTokenSource? deliveryWait;
     public bool WaitingForDelivery => deliveryWait is not null;
     public void CancelDeliveryWait() => deliveryWait?.Cancel();
