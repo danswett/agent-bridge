@@ -107,8 +107,8 @@ internal static partial class FeedbackIssueSummary
         }
         var note = Text(root, "note");
         var body = string.Join("\n", lines.Select(line => "- " + line)) + "\n\n"
-            + (frames is null ? "" : "**Frames** (outermost first; `[external]` is code that is not the app's, `[app]` a method of the app's whose name is not sent):\n\n" + Fenced(string.Join("\n", frames)) + "\n\n")
-            + (string.IsNullOrWhiteSpace(note) ? "**Note:** none" : "**Note** (paths, names, emails, addresses, ids and secrets masked):\n\n" + Fenced(Masked(note, users, machines)))
+            + (frames is null ? "" : "**Frames** (outermost first; `[external]` is code that is not the app's, `[app]` a method of the app's whose name is not sent):\n\n" + Fenced(string.Join("\n", frames), MaxFrames * (MaxFrameChars + 1)) + "\n\n")
+            + (string.IsNullOrWhiteSpace(note) ? "**Note:** none" : "**Note** (paths, names, emails, addresses, ids and secrets masked):\n\n" + Fenced(Masked(note, users, machines), MaxNoteChars))
             + "\n\nThe full record is in the comments below.";
         var when = reported is { } stamp ? " · " + stamp.ToString("yyyy-MM-dd HH:mm'Z'", CultureInfo.InvariantCulture) : "";
         // The known names are masked across everything rendered, not only the note (Eng ruling m242).
@@ -150,6 +150,7 @@ internal static partial class FeedbackIssueSummary
     // one of our own type-and-method names in the journal's identifier grammar. Checked again here, by grammar, because the
     // inbox trusts nothing a sender wrote: one entry out of shape and none is shown.
     const int MaxFrames = 20;
+    const int MaxFrameChars = 400;
     internal const int MaxTitle = 256;
     static IReadOnlyList<string>? Frames(JsonElement listed)
     {
@@ -161,7 +162,7 @@ internal static partial class FeedbackIssueSummary
             string? name;
             try { name = entry.GetString(); }
             catch (InvalidOperationException) { return null; }
-            if (name is not ("[external]" or "[app]") && (name is not { Length: > 0 and <= 400 } || !FramePattern().IsMatch(name))) { return null; }
+            if (name is not ("[external]" or "[app]") && (name is not { Length: > 0 and <= MaxFrameChars } || !FramePattern().IsMatch(name))) { return null; }
             frames.Add(name);
         }
         return frames;
@@ -181,11 +182,12 @@ internal static partial class FeedbackIssueSummary
     }
 
     // A fenced code block whose fence is longer than any backtick run in the note, so nothing in it renders, links, mentions anyone
-    // or closes the block early. Control characters other than line breaks are dropped.
-    static string Fenced(string note)
+    // or closes the block early. Control characters other than line breaks are dropped. max: the note's limit, or for the frames
+    // one that holds every list Frames accepts, so a long list is never cut (#8430).
+    static string Fenced(string note, int max)
     {
         var text = new StringBuilder();
-        foreach (var c in note.Length > MaxNoteChars ? note[..MaxNoteChars] + "…" : note)
+        foreach (var c in note.Length > max ? note[..max] + "…" : note)
         {
             if (c == '\n') { text.Append('\n'); }
             else if (!char.IsControl(c)) { text.Append(c); }
@@ -204,8 +206,9 @@ internal static partial class FeedbackIssueSummary
     private static partial Regex TypePattern();
     [GeneratedRegex(@"\A[a-z0-9][a-z0-9-]{0,47}\z", RegexOptions.CultureInvariant)]
     private static partial Regex CodePattern();
-    // As CrashFrames.NamePattern in the app: our namespaces only, no space, slash, backslash, colon, quote or backtick.
-    [GeneratedRegex(@"\AAgentBridge(\.[A-Za-z0-9_<>|$]+)+(\.\.c?ctor)?\z", RegexOptions.CultureInvariant)]
+    // As CrashFrames.NamePattern in the app: our namespaces only, no space, slash, backslash, colon, quote or backtick; and each
+    // segment an identifier, so none starts with a digit (#8430).
+    [GeneratedRegex(@"\AAgentBridge(\.[A-Za-z_<>|$][A-Za-z0-9_<>|$]*)+(\.\.c?ctor)?\z", RegexOptions.CultureInvariant)]
     private static partial Regex FramePattern();
     // The last type and method of a frame, for the title, only when both are plain: a compiler-made name (a lambda, an
     // async state machine) is left to the list.
