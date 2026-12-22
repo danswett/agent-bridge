@@ -637,7 +637,7 @@ public sealed class TypedDeliveryContractTests
         Assert.Empty(console.Submits);
         Assert.False(end.Recorded, end.ToString());
         if (first) { Assert.False(end.Typed, end.ToString()); }
-        else { Assert.True(end is { Typed: true, State: DeliveryOfferState.Unconfirmed }, end.ToString()); Assert.True(end.Reason is { } why && !why.Contains("nothing was typed") && why.Contains("no longer current"), end.Reason); }
+        else { Assert.True(end is { Typed: true, State: DeliveryOfferState.Unconfirmed }, end.ToString()); Assert.True(end.Reason is { } why && !why.Contains("nothing was typed") && why.Contains("no longer proves the reserved text"), end.Reason); }
     }
     static async Task<End> DeliverAsync(AgentKind agent, ComposerFault fault, DeliveryJournalRecord[]? history = null, DeliverySender? from = null,
         string body = Body, Action<ComposerConsole>? setup = null, Action<ComposerConsole>? settled = null, int passes = 2, bool frame = true, TimeSpan? between = null, Func<bool>? current = null)

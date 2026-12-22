@@ -1632,7 +1632,8 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         if (change == "none") { Assert.Equal(3, console.Plans.Count); return; }
         Assert.Single(console.Plans);
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
-        Assert.Contains("no longer current part way through", result.Reason);
+        // A lane handoff stopped part way is withdrawn (#8504) and says so.
+        Assert.Contains("no longer proves the reserved text", result.Reason);
     }
 
     // #8812 review: a Final that throws in a later chunk's worker, once an earlier chunk went, is no "stopped before typing";
@@ -1655,11 +1656,11 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         var result = await Replier().ReplyAsync(request, Peer);
 
         Assert.Equal(first ? 0 : 1, console.Plans.Count);
-        Assert.Contains("the final check failed", result.Reason);
-        if (first) { Assert.Contains("stopped before typing", result.Reason); return; }
+        if (first) { Assert.Contains("the final check failed", result.Reason); Assert.Contains("stopped before typing", result.Reason); return; }
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.DoesNotContain("stopped before typing", result.Reason);
-        Assert.Contains("part of the reply may have reached the session", result.Reason);
+        // A lane handoff stopped part way is withdrawn (#8504) under the same throwing fence, so its reason is only never "nothing went".
+        Assert.DoesNotContain("nothing was typed", result.Reason);
     }
     [Fact]
     public async Task A_Codex_reply_is_typed_into_its_empty_input_box_and_delivered_once_its_rollout_records_the_same_words()
