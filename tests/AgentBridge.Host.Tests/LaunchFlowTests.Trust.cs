@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
@@ -550,6 +550,29 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(id, Bypass(ch, client.Key, id)));
         var args = Assert.Single(starter.Specs).Arguments;
         Assert.Equal(["--dangerously-skip-permissions", "--settings", Launchers.SkipBypassWarning], args.SkipWhile(a => a != "--dangerously-skip-permissions").Take(3));
+    }
+
+    // #9076 review: an otherwise valid yes carried into an agent's launch still leaves the warning for a person at the machine. A fleet
+    // launch is always an agent's (its principal is the agent principal); a restore cannot carry one, as its request is built from a ResumeAsk.
+    [Theory]
+    [InlineData("a-device", true)]
+    [InlineData("agent:worker", false)]
+    public async Task Only_a_persons_launch_skips_Claudes_Bypass_Permissions_warning(string principal, bool skipped)
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        var launcher = Launcher(Config());
+        launcher.RemoteFolderTrust = true;
+        launcher.TrustDevices = [principal];
+        var request = new LaunchRequest { Request = Guid.NewGuid().ToString("D"), Agent = "claude", Workspace = "App", Prompt = "go", Permissions = LaunchProtocol.AllowAll, BypassBy = principal };
+
+        var result = skipped ? await launcher.LaunchAsync(request, principal) : await launcher.LaunchWorkerAuditedAsync(request, principal, _ => _ => { }, () => null);
+
+        Assert.True(starter.Specs.Count == 1, result.Reason);
+        var args = starter.Specs[0].Arguments;
+        Assert.Contains("--dangerously-skip-permissions", args);
+        Assert.Equal(skipped, args.Contains(Launchers.SkipBypassWarning));
     }
 
     [Fact]
