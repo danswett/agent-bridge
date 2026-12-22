@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
@@ -273,6 +273,20 @@ public partial class AgentLiteSenderTests
         Assert.Contains("network", LiteAttachments.Refusal(Path.Combine(volume, "share", "notes.txt")));
         Assert.Contains("network", LiteAttachments.Refusal(Path.Combine(mup, "notes.txt")));
         Assert.Null(LiteAttachments.Refusal(Path.Combine(volume, Path.GetFileName(local))));
+    }
+
+    // A folder whose attributes cannot be read may still be passed through to a link beneath it: the path is refused, not let through
+    // unchecked. Only a part that is not there (opening it fails) ends the walk with nothing to refuse.
+    [Fact]
+    public void A_path_whose_folders_cannot_be_checked_is_refused_and_a_missing_one_is_not()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        Assert.Contains("cannot tell", LiteAttachments.Refusal(@"C:\locked\share\notes.txt", _ => false,
+            p => p == @"C:\locked" ? throw new UnauthorizedAccessException() : FileAttributes.Directory));
+        Assert.Contains("cannot tell", LiteAttachments.Refusal(@"C:\busy\notes.txt", _ => false,
+            p => p == @"C:\busy" ? throw new IOException("sharing violation") : FileAttributes.Directory));
+        Assert.Null(LiteAttachments.Refusal(@"C:\gone\notes.txt", _ => false, _ => throw new DirectoryNotFoundException()));
+        Assert.Null(LiteAttachments.Refusal(@"C:\here\notes.txt", _ => false, p => p.EndsWith(".txt") ? throw new FileNotFoundException() : FileAttributes.Directory));
     }
 
     [System.Runtime.InteropServices.DllImport("kernel32", EntryPoint = "GetVolumeNameForVolumeMountPointW", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
