@@ -276,7 +276,16 @@ public sealed record HostStatus
     public SignInDevices? SignInDevices { get; init; }
     // Current-host-run tests, latest per selected launcher; no persisted ready flags.
     public IReadOnlyList<AgentVerificationReport>? AgentVerifications { get; init; }
+    // How long this host's start left the machine without one (#8398), measured, last switch only. Absent from an older
+    // host, before this one can receive, and where nothing was measured; an older app ignores it. Nothing acts on it.
+    public SwitchStatus? LastSwitch { get; init; }
 }
+
+// Line: the log's own line for the switch. At: when this host could receive again. AwayMs: the old host stopped accepting
+// work, to this one's pipe listening and stores open. RelayMs: the same start, to the relay connected. Each absent when a
+// phase was not seen or a clock went back. Final: the keepers' minute is over or all are back, and the line will not change.
+public sealed record SwitchStatus(string Line, string Cause, string? From = null, string? To = null, string? Layout = null, DateTimeOffset? At = null,
+    long? AwayMs = null, long? RelayMs = null, int? Keepers = null, int? KeepersBefore = null, bool Final = false);
 
 // host.signIn: start GitHub's device flow through this relay (or the one the profile used).
 public sealed record SignInRequest(string? Relay = null);

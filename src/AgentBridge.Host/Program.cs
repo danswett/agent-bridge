@@ -1,4 +1,4 @@
-using System.Diagnostics;
+﻿using System.Diagnostics;
 using System.Reflection;
 using System.Text.Json;
 using AgentBridge.Hooks;
@@ -9,6 +9,7 @@ using AgentBridge.Host.Core.Diagnostics;
 using AgentBridge.Host.Core.Intake;
 using AgentBridge.Host.Core.Processes;
 using AgentBridge.Host.Core.Restore;
+using AgentBridge.Host.Core.Switches;
 using AgentBridge.Host.Core.Usage;
 using AgentBridge.Host.Core.Watch;
 using AgentBridge.Host.Delivery;
@@ -401,7 +402,9 @@ switch (command)
             var checkStop = Environment.GetEnvironmentVariable(HostLauncherContract.CheckStopVariable) == "1";
             Environment.SetEnvironmentVariable(HostLauncherContract.Variable, null);
             Environment.SetEnvironmentVariable(HostLauncherContract.CheckStopVariable, null);
-            return await HostHandover.RunAsync(ServeAsync, RestartSelf, supervised, checkStop);
+            // The exit is marked in ServeAsync, before the profile's lock is let go, so before a replacement starts and reads the record.
+            Func<HostHandover, Task<int>> serve = ServeAsync;
+            return await HostHandover.RunAsync(serve, RestartSelf, supervised, checkStop);
         }
     case "shadow":
         return await AgentBridge.Host.Shadow.ShadowCommand.RunAsync(arguments, options, HostVersion(), IsDevBuild(), Console.Out, Console.Error);
@@ -538,6 +541,9 @@ async Task<int> ServeAsync(HostHandover handover)
     }
     // Started at logon there is no console; the app shows the end of this file.
     HostLog.OpenFile(Path.Combine(folder, "logs", "host.log"));
+    var switches = new HostSwitch(folder, HostVersion(), Log);
+    // Disposed after everything declared below and before hostLock: the exit is marked while the profile is still this host's.
+    using var exited = new Released(switches.Exited);
     var pathHealth = PathHealth.Capture();
     if (pathHealth.Warning is { } pathWarning) { Log(pathWarning); }
     using var stop = new CancellationTokenSource();
@@ -574,16 +580,25 @@ async Task<int> ServeAsync(HostHandover handover)
     // An update's stop also suspends the headless keepers (HeadlessLauncher.SuspendForUpdate), composed once they exist: null while one is in a
     // turn, so the stop is refused busy and the updater tries again; given back (the update not stopping the host after all), they are resumed.
     Func<Task<IDisposable?>>? suspendKeepers = null;
-    async Task<IDisposable?> PrepareUpdateStop(CancellationToken cancellation)
+    // The measurement is told of a stop only once it is admitted (the fence held), and told again when its lease is given back.
+    async Task<IDisposable?> PrepareAppStop()
     {
-        var fence = await plannedStops.PrepareStopAsync(HostStopRequest.ReplacementFence, cancellation);
-        if (fence is null || suspendKeepers is not { } suspend) { return fence; }
-        if (await suspend() is not { } suspended) { fence.Dispose(); return null; }
-        return new Released(() => { suspended.Dispose(); fence.Dispose(); });
+        if (await PrepareStop() is not { } fence) { return null; }
+        switches.Asked("stop", "app");
+        return new Released(() => { switches.Released(); fence.Dispose(); });
+    }
+    async Task<IDisposable?> PrepareUpdateStop(CancellationToken cancellation, string by)
+    {
+        if (await plannedStops.PrepareStopAsync(HostStopRequest.ReplacementFence, cancellation) is not { } fence) { return null; }
+        switches.Asked("update", by);
+        switches.Held();
+        var suspended = suspendKeepers is { } suspend ? await suspend() : fence;
+        if (suspended is null) { switches.Released(); fence.Dispose(); return null; }
+        return new Released(() => { switches.Released(); if (suspended != fence) { suspended.Dispose(); } fence.Dispose(); });
     }
     async Task StopOnCancelAsync()
     {
-        try { if (await PrepareStop() is not null) { stop.Cancel(); } }
+        try { if (await PrepareStop() is not null) { switches.Asked("stop", "console"); switches.Closed(); stop.Cancel(); } }
         catch (Exception ex) { Log($"the host could not prepare to stop: {ex}"); }
     }
     Console.CancelKeyPress += (_, e) =>
@@ -803,6 +818,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // leaves the host running and the pump must go on. It and its composition end with the host run, the pump first.
     plannedStops.StopHeld = () => liteDeliver.Pump?.BeginStop();
     plannedStops.StopAborted = () => liteDeliver.Pump?.AbortStop();
+    switches.Counts = () => (headless.Channels.Connected().Count, source.Snapshot().Count);
     using var laneComposition = liteDeliver.Composition;
     source.QueueDeferral = laneComposition is null ? null : laneComposition.ReadDeferral;
     await using var lanePump = liteDeliver.Pump;
@@ -865,10 +881,10 @@ async Task<int> ServeAsync(HostHandover handover)
     // serve as Ctrl+C would, once the release is handed to the updater. None on a read-only host
     // (delivery.readOnly), which acts on nothing from another device: the buttons are withdrawn.
     var hostUpdates = VelopackHostUpdates.For(ReadOnlyReason(), OperatingSystem.IsWindows(),
-        () => new VelopackHostUpdates(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, profile, VelopackHostUpdates.StopForUpdate(() => usageMonitor?.AbandonProbesForUpdate(), stop.Cancel), Log,
+        () => new VelopackHostUpdates(Path.GetDirectoryName(identity.Folder) ?? Identity.DefaultRoot, profile, VelopackHostUpdates.StopForUpdate(() => usageMonitor?.AbandonProbesForUpdate(), () => { switches.Closed(); stop.Cancel(); }), Log,
             ready: ct => HostUpdateGate.ReadyAsync(HostUpdateGate.OtherHosts, usageMonitor is null ? null : usageMonitor.SettleProbesAsync, ct,
                 ownsProbes: HostUpdateGate.OwnsProbes(Identity.DefaultRoot, identity.Folder, Log)),
-            prepareStop: () => PrepareUpdateStop(default)));
+            prepareStop: () => PrepareUpdateStop(default, "home-assistant")));
     // Home Assistant's refusals of this machine, counted with every other process of this user so a
     // rejected token is never repeated into a ban (#227); the app shows what it says.
     var haAuth = new AgentBridge.HomeAssistant.HaAuthGuard(AgentBridge.HomeAssistant.HaAuthGuard.FileFor(identity.Folder), log: Log);
@@ -906,11 +922,14 @@ async Task<int> ServeAsync(HostHandover handover)
     // Why this host would leave for a restart, written for the next one at the point it commits (#1964). Null: nobody said why.
     DiagnosticsRestartCause? restartCause = null;
     var restart = new SettledRestart(usageMonitor is null ? null : (t, ct) => usageMonitor.SettleProbesAsync(t, ct),
-        () => { RestartMarker.Write(identity.Folder, restartCause, TimeProvider.System.GetUtcNow()); handingOver?.Invoke(); handover.Request(); }, stop.Cancel, stop.Token,
+        () => { RestartMarker.Write(identity.Folder, restartCause, TimeProvider.System.GetUtcNow()); handingOver?.Invoke(); handover.Request(); switches.Closed(); }, stop.Cancel, stop.Token,
         ct => deliveryGate.PrepareStopAsync(TimeSpan.FromSeconds(15), ct), plannedStops.TryCommitRestart, Log);
     void RestartHost(DiagnosticsRestartCause? cause = null)
     {
         restartCause = cause;
+        // Unasked: the updater, migrate or rollback (HostControl). The watchdog restarts a departure that stuck. A restart
+        // waits for a stop's fence, so asked while an update's stop holds one it is not that update's cause (HostSwitch.Asked).
+        switches.Asked(cause is null ? "update" : "restart", cause?.ToString().ToLowerInvariant() ?? "app-unasked");
         var interrupted = plannedStops.RestartToken();
         _ = Task.Run(() => restart.RunAsync(interrupted));
     }
@@ -1270,16 +1289,20 @@ async Task<int> ServeAsync(HostHandover handover)
             connection?.Cancel();
             wake.Release();
         }),
-        Stop = () => stop.Cancel(),
+        Stop = () => { switches.Closed(); stop.Cancel(); },
         AbandonUsageProbes = () => usageMonitor?.AbandonProbesForUpdate(),
-        PrepareStop = PrepareStop,
-        PrepareUpdateStop = PrepareUpdateStop,
+        PrepareStop = PrepareAppStop,
+        PrepareUpdateStop = cancellation => PrepareUpdateStop(cancellation, "app"),
+        // One snapshot: the entry, its summary and whether it is final were published together.
+        LastSwitch = () => switches.View is { Entry: var last, Summary: var sum } view ? new SwitchStatus(sum.Line, last.Cause, last.From, last.To, last.Layout,
+            last.Marks[SwitchRecord.Stores].At, (long?)sum.Away?.TotalMilliseconds, (long?)sum.Relay?.TotalMilliseconds, last.Keepers, last.KeepersBefore, view.Done) : null,
         PrepareReplacement = () => runningIntake?.PrepareForReplacement(),
         Restart = () => RestartHost(),
         RestartAsked = () => RestartHost(DiagnosticsRestartCause.App),
         HoldProbes = () => usageMonitor?.HoldProbes(TimeSpan.FromMinutes(15)) == true
             ? "Codex's app-server, started to read its allowance, is still answering or finishing" : null,
     }, Log);
+    switches.Changed = control.Refresh;
     diagnostics.Bind(() => control.RelayNow, () => agentReadiness.Snapshot, control.StartedAt, RestartMarker.Consume(identity.Folder, TimeProvider.System.GetUtcNow()));
     agentReadiness.Start();
     // A pass, or keep-awake turned on or off, changes what the app's Settings shows.
@@ -1417,7 +1440,7 @@ async Task<int> ServeAsync(HostHandover handover)
             .ChangePriority(op, data, () => identity.Account?.AccountId, new(Wire.DeviceId(identity.Key.Public), profile), current), mailbox: liteDeliver.Inbox, replyMarkers: replyMarkers,
             // Headless launch (L1a-2b): admitted while agents.headless.copilot is on; the registration is composed with the launch path (L3).
             keeperRegister: new KeeperRegisterOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Registration,
-                details: headless.Details, registered: headless.Channels.Registered),
+                details: headless.Details, registered: (request, channel) => { headless.Channels.Registered(request, channel); switches.Keeper(request); }),
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
             keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel))), Log); }
@@ -1433,6 +1456,7 @@ async Task<int> ServeAsync(HostHandover handover)
         Log($"the local API is off, so apps on this machine cannot reach this host: {e.Message}");
     }
     await using var localLifetime = local;
+    if (local is not null) { switches.Mark(SwitchRecord.Pipe); }
     // Stopped from the app while starting, where its Stop might not have reached this through the
     // pipe or the launcher (HostHandover.StoppedFromTheApp, #420): not served at all.
     if (handover.StoppedFromTheApp(identity.Folder))
@@ -1481,6 +1505,8 @@ async Task<int> ServeAsync(HostHandover handover)
         return null;
     };
     lanePump?.Start();
+    // Serving: every store this host opens before it serves is open, and deliveries run. With the pipe, a session can receive again.
+    switches.Mark(SwitchRecord.Stores, source.Snapshot().Count);
     // The try covers the loop below; its body is left at its old indent so this stays a small diff.
     try
     {
@@ -1554,6 +1580,7 @@ async Task<int> ServeAsync(HostHandover handover)
             manage.Attach(relay);
             Log($"connected as {relay.Login} on {relayUri.Host}{(reconnects > 0 ? $", reconnect {reconnects}" : "")}");
             control.SetRelay(RelayState.Connected, $"as {relay.Login}");
+            switches.Mark(SwitchRecord.Relay);
             backoff.Reset();
             refusals = 0;
             // security.roster: off reads, verifies and logs once; observe keeps the pinned reader fed, read-only.
