@@ -64,9 +64,11 @@ switching `launch:fleet` on. Until then HA stays on for that path.
 Everything below remains the **current compatibility contract**, not an
 alternative authorization path for the optional client.
 
-**HA retirement H3 (#7686):** the host no longer answers, replies, ends or launches from Home Assistant;
-the connector publishes status only, and native answer, reply, end and launch are unchanged. Stages 2-5
-are history, and of the list below only cards, usage, fleet status, update buttons and notifications remain.
+**HA retirement H3 (#7686):** the host no longer answers, replies, ends or launches from Home Assistant,
+and since H1 (#7715) it never starts the connector at all (`HaRunning.Start` logs that it is retired and
+returns null; serve removes its config section and token), so a migrated machine publishes no Home
+Assistant status; only machines still on agent-ha-bridge's daemon do. Native answer, reply, end and launch
+are unchanged. Stages 2-5 are history, and the connector described below is that contract as it stood before H1.
 
 A machine moved off agent-ha-bridge's PowerShell daemon onto `agent-bridge-host` stays on the
 existing Home Assistant dashboard for status: its cards, usage, fleet status, update buttons and
