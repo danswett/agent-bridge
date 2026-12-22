@@ -2261,6 +2261,12 @@ its merges never race each other. Anything else merges nothing until the next Me
 the merge step's candidates, judged through the merge step's own snapshot and `arm-check`, oldest first, up to `--max`
 (8), all read on one main commit and generation. It only reads: it never disarms, merges, comments or writes a ref, and no
 workflow runs it yet (`LandingPlanTests`).
+`agent-bridge-quality landing-candidate` (slice T3) builds that batch's candidate through GitHub's API only: for each member
+it has GitHub merge the exact head into a scratch branch (`landing-scratch/NAME`), then writes one single-parent commit with
+the merge's tree on the candidate's tip, which is the parent and tree GitHub's squash of that member onto main will have. A
+member that conflicts or adds nothing is left out; any other failure stops the build with nothing published. The scratch
+branch is deleted at the end, and only `--publish on` with main unmoved creates `landing/NAME`. It never merges a pull
+request or touches main, it needs a token that may write contents, and no workflow runs it yet (`LandingCandidateTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is

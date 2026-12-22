@@ -1,0 +1,14 @@
+{"Order":100,"Args":[],"Code":2,"Text":"landing-candidate: usage:","Usage":[
+  "  landing-candidate --repository OWNER/REPO --main COMMIT --members N@HEAD[,N@HEAD...] --name NAME",
+  "                    [--publish on] [--summary FILE] [--output FILE]",
+  "      Builds a landing train's candidate on main at COMMIT. For each member in order it asks GitHub to",
+  "      merge the member's exact head into the scratch branch landing-scratch/NAME, then writes one",
+  "      single-parent commit with that merge's tree on the candidate's tip and moves the scratch branch",
+  "      to it: the parent and tree GitHub's squash of that member onto main will have. A member that",
+  "      conflicts, or adds nothing, is left out and named. The scratch branch is deleted at the end. With",
+  "      --publish on, and main still at COMMIT, the branch landing/NAME is created at the tip; without",
+  "      it nothing stays (shadow). Prints \"landing: candidate base=<commit> tip=<commit> tree=<tree>",
+  "      members=#N@<head>,... branch=<name or none>\" or \"landing: no candidate: <reason>\"; FILE",
+  "      (--summary) gets that line, FILE (--output) gets tip=, tree=, branch= and members=. It never",
+  "      merges a pull request or touches main. Exit 1 if GitHub couldn't be read or written."
+]}
