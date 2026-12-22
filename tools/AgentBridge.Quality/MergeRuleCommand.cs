@@ -461,6 +461,38 @@ static partial class MergeRuleCommand
         }
     }
 
+    // Main's session as every pass and the merge step's recompute read it: the same switches, so the same evidence hashes alike.
+    static Session NewSession(IGitHub github, MergeRuleConfig config, string configPath, string slug, Func<DateTimeOffset>? utcNow,
+        Func<string, string?> variable, Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead, TextWriter output, bool headLock) =>
+        new(github, config, slug, config.Arm64Waiver?.Active() == true)
+        {
+            Now = utcNow ?? (() => DateTimeOffset.UtcNow),
+            StartRead = startRead ?? OnOwnThread,
+            CodexWaiver = config.CodexWaiver is { } codexWaiver && codexWaiver.Switch == "CODEX_WAIVER" && variable(codexWaiver.Switch) == "on",
+            PostMerge = PostMergeJobs(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, "catalog.yml"), output),
+            // Case-insensitive, as ci.yml's vars.AB_CI_RELEASE_TRAIN == 'true' compares.
+            ReleaseTrain = string.Equals(variable("AB_CI_RELEASE_TRAIN"), "true", StringComparison.OrdinalIgnoreCase),
+            FreshnessMaxAgeHours = FreshnessMaxAge(variable("FRESHNESS_MAX_AGE_HOURS")),
+            FreshnessShadow = FreshnessOn(variable("FRESHNESS_RULE")),
+            FreshnessEnforce = FreshnessEnforced(variable("FRESHNESS_RULE")),
+            StackTops = variable("MERGE_RULE_STACK_TOPS")?.Trim().ToLowerInvariant() == "on",
+            HeadLock = headLock,
+        };
+
+    static string Generation(Session source) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
+        JsonSerializer.Serialize(new { source.Main, Evidence = source.MainEvidence.Order(StringComparer.Ordinal) }))));
+
+    /// <summary>
+    /// Main's generation as a sweep starting now would compute it from main's CI evidence (the merge step's late-carry
+    /// recompute), or null when main's CI can't be read. It reads with <paramref name="github"/> and never posts.
+    /// </summary>
+    internal static string? MainGeneration(IGitHub github, string configPath, string slug, Func<string, string?> variable, TextWriter output)
+    {
+        var session = NewSession(github, MergeRuleConfig.Load(configPath), configPath, slug, null, variable, null, output, headLock: false);
+        session.Main = ReadMain(session, out _);
+        return session.Main.State == "error" ? null : Generation(session);
+    }
+
     static int RunPass(IReadOnlyList<string> args, TextWriter output, IGitHub github, Func<string, CheckoutFacts>? checkout,
         Func<DateTimeOffset>? utcNow, Func<string, string?>? variable,
         Func<Func<(List<JsonElement> Jobs, bool Unreadable)>, JobsRead>? startRead, List<Exception> drainFailures, ref bool widened, out bool dirty,
@@ -505,20 +537,7 @@ static partial class MergeRuleCommand
         if (options.ContainsKey("force-sweep") && !coalesce)
             throw new ArgumentException("--force-sweep requires --coalesce.");
         var now = (utcNow ?? (() => DateTimeOffset.UtcNow))();
-        var session = new Session(github, config, slug, config.Arm64Waiver?.Active() == true)
-        {
-            Now = utcNow ?? (() => DateTimeOffset.UtcNow),
-            StartRead = startRead ?? OnOwnThread,
-            CodexWaiver = config.CodexWaiver is { } codexWaiver && codexWaiver.Switch == "CODEX_WAIVER" && (variable ?? Environment.GetEnvironmentVariable)(codexWaiver.Switch) == "on",
-            PostMerge = PostMergeJobs(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(configPath))!, "catalog.yml"), output),
-            // Case-insensitive, as ci.yml's vars.AB_CI_RELEASE_TRAIN == 'true' compares.
-            ReleaseTrain = string.Equals((variable ?? Environment.GetEnvironmentVariable)("AB_CI_RELEASE_TRAIN"), "true", StringComparison.OrdinalIgnoreCase),
-            FreshnessMaxAgeHours = FreshnessMaxAge((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_MAX_AGE_HOURS")),
-            FreshnessShadow = FreshnessOn((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_RULE")),
-            FreshnessEnforce = FreshnessEnforced((variable ?? Environment.GetEnvironmentVariable)("FRESHNESS_RULE")),
-            StackTops = (variable ?? Environment.GetEnvironmentVariable)("MERGE_RULE_STACK_TOPS")?.Trim().ToLowerInvariant() == "on",
-            HeadLock = headLock,
-        };
+        var session = NewSession(github, config, configPath, slug, utcNow, variable ?? Environment.GetEnvironmentVariable, startRead, output, headLock);
         var problems = 0;
 
         session.Main = ReadMain(session, out var mainLog);
@@ -528,8 +547,6 @@ static partial class MergeRuleCommand
         if (session.Main.State == "error")
             problems++;
 
-        string Generation(Session source) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
-            JsonSerializer.Serialize(new { source.Main, Evidence = source.MainEvidence.Order(StringComparer.Ordinal) }))));
         var generation = Generation(session);
         if (options.TryGetValue("carry", out var carry))
             return Carry(session, origin, options, carry, generation, configPath, output);
@@ -633,6 +650,9 @@ static partial class MergeRuleCommand
                     && (state == "pending" || current.GetProperty("state").GetString() == state)
                     && !(state == "pending" && (marker is { State: "success" } || !markerReadable) && current.GetProperty("state").GetString() == "success"))
                     return (recorded = true).Value;
+                // Late carry: a checkpoint posted for a generation main's evidence no longer hashes to (a late G1 over G2) is replaced.
+                if (current.ValueKind == JsonValueKind.Object && current.GetProperty("description").GetString() is { } named && named != generation)
+                    output.WriteLine($"merge-rule: restoring generation {generation[..16]} over {MergeRule.Printable(named[..Math.Min(16, named.Length)])}, which main's evidence no longer hashes to.");
                 github.PostStatus(slug, origin.BaseCommit, state, "merge-rule-generation", generation, options.GetValueOrDefault("target-url"));
                 RecordCheckpoint(session, origin.BaseCommit, "merge-rule-generation", state, generation);
                 return (recorded = true).Value;

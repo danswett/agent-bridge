@@ -118,9 +118,9 @@ public sealed partial class AgentAuditLog
     static void Reserve(Dictionary<(string, Guid), long> into, string action, GateAuditMetadata? gate, string outcome, long bytes)
     {
         if (gate is { Phase: "intent" }) { into[(action, gate.Operation)] = bytes * 2 + 4096; }
-        // An unconfirmed terminal spends only its own allowance; the operation remains unresolved.
+        // A terminal that GateAuditProjection still reads as unresolved spends only its own allowance.
         else if (gate is { Phase: "terminal" } && into.TryGetValue((action, gate.Operation), out var left))
-        { if (outcome == "unconfirmed") { into[(action, gate.Operation)] = Math.Max(0, left - bytes - 1); } else { into.Remove((action, gate.Operation)); } }
+        { if (outcome is "attempted" or "reserved" or "unconfirmed") { into[(action, gate.Operation)] = Math.Max(0, left - bytes - 1); } else { into.Remove((action, gate.Operation)); } }
     }
 
     void RememberReservation(string folder, string file, Line line)

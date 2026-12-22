@@ -10,6 +10,19 @@ struct HostTransport: Sendable {
     let peerKey: Data?
 }
 
+/// A terminal unconfirmed reply: the length and SHA-256 of its exact UTF-8 text, never
+/// the text itself, so a relaunch can warn before a repeat and show the outcome.
+struct UnconfirmedReply: Codable, Equatable {
+    let count: Int
+    let digest: String
+    let reason: String?
+    let at: Double
+
+    static func digest(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 struct MutationAttempt {
     let operation: BridgeOperation
     let hostInstance: String
@@ -110,19 +123,50 @@ final class HostStore: Identifiable {
     @ObservationIgnored private var cleanedReplyRequests: [String: UUID] = [:]
 
     /// Answers and notification presses replace the session receipt. Keep the repeat
-    /// warning with the composer without retaining a second copy of its text.
-    @ObservationIgnored private var unconfirmedPrefixes: [String: (count: Int, digest: SHA256.Digest)] = [:]
+    /// warning with the composer without retaining a second copy of its text. An
+    /// unconfirmed reply is terminal (#5800): its mark survives a relaunch and is never
+    /// resent; only a later delivered or queued reply to that session clears it.
+    private(set) var unconfirmedReplies: [String: UnconfirmedReply] = [:]
+    @ObservationIgnored private let replyMarks: UserDefaults?
+    private static let markLimit = 64
 
-    func repeatsUnconfirmedReply(_ text: String, sessionID: String) -> Bool {
-        guard let prefix = unconfirmedPrefixes[sessionID], text.utf8.count >= prefix.count else { return false }
-        return SHA256.hash(data: Data(text.utf8.prefix(prefix.count))) == prefix.digest
+    private var marksKey: String {
+        "bridge.unconfirmedReplies.\(id)"
     }
 
-    init(id: String, name: String, isLocal: Bool, provider: @escaping @Sendable () async throws -> HostTransport) {
+    func repeatsUnconfirmedReply(_ text: String, sessionID: String) -> Bool {
+        guard let prefix = unconfirmedReplies[sessionID], text.utf8.count >= prefix.count else { return false }
+        return UnconfirmedReply.digest(Data(text.utf8.prefix(prefix.count))) == prefix.digest
+    }
+
+    init(id: String, name: String, isLocal: Bool, replyMarks: UserDefaults? = nil,
+         provider: @escaping @Sendable () async throws -> HostTransport)
+    {
         self.id = id
         self.name = name
         self.isLocal = isLocal
+        self.replyMarks = replyMarks
         self.provider = provider
+        if let data = replyMarks?.data(forKey: marksKey),
+           let saved = try? JSONDecoder().decode([String: UnconfirmedReply].self, from: data)
+        {
+            unconfirmedReplies = saved
+        }
+    }
+
+    private func markUnconfirmed(_ sessionID: String, _ mark: UnconfirmedReply?) {
+        unconfirmedReplies[sessionID] = mark
+        while unconfirmedReplies.count > Self.markLimit,
+              let oldest = unconfirmedReplies.min(by: { $0.value.at < $1.value.at })?.key
+        {
+            unconfirmedReplies[oldest] = nil
+        }
+        guard let replyMarks else { return }
+        if unconfirmedReplies.isEmpty {
+            replyMarks.removeObject(forKey: marksKey)
+        } else if let data = try? JSONEncoder().encode(unconfirmedReplies) {
+            replyMarks.set(data, forKey: marksKey)
+        }
     }
 
     var capabilities: Set<String> {
@@ -240,11 +284,12 @@ final class HostStore: Identifiable {
         guard let sent = operation.data["text"]?.string, cleanedReplyRequests[sessionID] != request else { return }
         if outcome == "unconfirmed" {
             if !sent.isEmpty {
-                unconfirmedPrefixes[sessionID] = (sent.utf8.count, SHA256.hash(data: Data(sent.utf8)))
+                markUnconfirmed(sessionID, UnconfirmedReply(count: sent.utf8.count, digest: UnconfirmedReply.digest(Data(sent.utf8)),
+                                                            reason: result["reason"]?.string, at: Date().timeIntervalSince1970))
             }
             return
         }
-        if !sent.isEmpty { unconfirmedPrefixes[sessionID] = nil }
+        if !sent.isEmpty, unconfirmedReplies[sessionID] != nil { markUnconfirmed(sessionID, nil) }
         cleanedReplyRequests[sessionID] = request
         // Keep everything appended while this request was pending. Compare the exact wire
         // prefix; Swift's canonically equivalent String comparison is too broad here.
