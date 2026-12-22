@@ -17,7 +17,9 @@ public sealed partial class FeedbackDialog : ContentDialog
     readonly bool autoSend;
     readonly string? component;
     readonly FeedbackAvailability availability;
-    readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
+    // #7700: one wake when Try again opens (RetryDueIn), not a 1 s tick for the dialog's whole life.
+    readonly DispatcherTimer clock = new();
+    readonly DueWake wake;
     bool closed;
 
     internal FeedbackDialog(IFeedbackBundleSource? source = null, IFeedbackSender? sender = null,
@@ -29,6 +31,7 @@ public sealed partial class FeedbackDialog : ContentDialog
         this.recovery = recovery is not null;
         component = HostCrashOffer.IsComponent(recovery) ? recovery!.Component : null;
         InitializeComponent();
+        wake = new DueWake(() => closed || !opened ? null : send?.RetryDueIn, Arm, Draw);
         if (this.recovery)
         {
             Title = component switch { HostCrashOffer.Component => "Report the host's crash", HostCrashOffer.HookComponent => "Report the agent hook's failure", _ => "Report the previous app run" };
@@ -47,7 +50,7 @@ public sealed partial class FeedbackDialog : ContentDialog
             review.PropertyChanged += Changed;
             send.PropertyChanged += Changed;
         }
-        clock.Tick += UiCallbacks.TimerTicks((_, _) => send?.RefreshRetry());
+        clock.Tick += UiCallbacks.TimerTicks((_, _) => { clock.Stop(); send?.RefreshRetry(); wake.Changed(); });
         Opened += (_, _) =>
         {
             if (GetTemplateChild("CloseButton") is Button close)
@@ -56,13 +59,33 @@ public sealed partial class FeedbackDialog : ContentDialog
                 AutomationProperties.SetName(close, "Close feedback");
             }
             review?.Start();
-            if (review is not null) { clock.Start(); (this.recovery ? Preview : Note).Focus(FocusState.Programmatic); }
+            if (review is not null) { opened = true; wake.Changed(); (this.recovery ? Preview : Note).Focus(FocusState.Programmatic); }
         };
         Closed += (_, _) => Clear();
         Draw();
     }
 
-    void Changed(object? sender, PropertyChangedEventArgs e) { if (!closed) { Draw(); } }
+    void Changed(object? sender, PropertyChangedEventArgs e) { if (!closed) { wake.Changed(); } }
+
+    // The main window on screen or not (minimised, hidden in the tray); see MainWindow.SyncSessionsOnScreen.
+    internal void OnScreen(bool shown)
+    {
+        if (closed || wake.Shown == shown) { return; }
+        if (shown) { send?.RefreshRetry(); }
+        wake.Shown = shown;
+    }
+
+    bool opened;
+
+    // A due-time wake for the one change time alone makes, just past it. The wait is timed on a
+    // monotonic clock, as this timer is, so a wall clock moved either way does not move it.
+    void Arm(TimeSpan? due)
+    {
+        clock.Stop();
+        if (due is not { } d) { return; }
+        clock.Interval = d + TimeSpan.FromMilliseconds(50);
+        clock.Start();
+    }
 
     void Draw()
     {
