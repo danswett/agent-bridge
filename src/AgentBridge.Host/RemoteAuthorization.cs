@@ -11,7 +11,7 @@ public sealed class RemoteAuthorization : IDisposable
     static readonly HashSet<string> HostOperations = [Ops.Hello, UsageProtocol.Get,
         // read_machine_load (owner, m232): a host of this account reads this machine's load once for its own agents, as the person's
         // devices do; never subscribes.
-        "load.get", TransferProtocol.Op, Lite.LiteReceiver.Op, Lite.LiteKill.Op, Lite.FleetFlags.PeerOp,
+        "load.get", TransferProtocol.Op, Lite.LiteReceiver.Op, Lite.LiteKill.Op, Lite.LiteAttachments.Op, Lite.FleetFlags.PeerOp,
         // #5551 S3 row 2: a target host revalidating, at its start slot, a launch this host forwarded; the same channel rule as the kill.
         Lite.LaunchSlotResponder.Op,
         // G9: a host of this account launching under a grant; the receiver judges the same channel rule and its own grant.
@@ -44,8 +44,11 @@ public sealed class RemoteAuthorization : IDisposable
     public TrustedPeerStore Store { get; }
     public event Action? Changed;
 
-    public RemoteAuthorization(bool enabled, TrustedPeerStore store, TimeProvider? time = null)
+    readonly Func<bool>? restrictionsOff;
+
+    public RemoteAuthorization(bool enabled, TrustedPeerStore store, TimeProvider? time = null, Func<bool>? restrictionsOff = null)
     {
+        this.restrictionsOff = restrictionsOff;
         Enabled = enabled;
         Store = store;
         if (enabled)
@@ -95,8 +98,20 @@ public sealed class RemoteAuthorization : IDisposable
     // device signed in with, and the relay holds it to the device's key; it is not a boundary against
     // a hostile client on the account, which with pins off may already reply, launch and stop.
     // Pins are that boundary (Phase 2, #6381). Agents here use the local pipe, which refuses them.
-    bool MayRename(SecureChannel channel) => Enabled ? IsPinnedPerson(channel)
-        : channel.Relay.Presence.Any(p => p.Id == channel.PeerId && RelayPersonKinds.Contains(p.Kind));
+    // That person-only rule is itself Phase 2 (#9067): with agents.restrictions off, another machine
+    // of the account may rename too, a relay-listed host with pins off or a current host pin with pins
+    // on. The read-only service role stays refused. Unwired or unreadable means restrictions are on.
+    bool MayRename(SecureChannel channel) => Enabled
+        ? IsPinnedPerson(channel) || RestrictionsOff() && HasRole(channel, TrustedPeerStore.Host)
+        : channel.Relay.Presence.Any(p => p.Id == channel.PeerId
+            && (RelayPersonKinds.Contains(p.Kind) || RestrictionsOff() && p.Kind == "host"));
+
+    // With pins off, the person is a device the relay lists under a person kind. Renaming may also be open to another host
+    // (agents.restrictions off, above); question.input never is.
+    bool IsRelayPerson(SecureChannel channel) =>
+        channel.Relay.Presence.Any(p => p.Id == channel.PeerId && RelayPersonKinds.Contains(p.Kind));
+
+    bool RestrictionsOff() => restrictionsOff?.Invoke() == true;
 
     static readonly HashSet<string> RelayPersonKinds = ["app", "pwa", "phone"];
 
@@ -123,7 +138,8 @@ public sealed class RemoteAuthorization : IDisposable
         if (op == MailboxPersonCommands.Op) { return sessions.InboxFromDevice(channel, data, IsPinnedPerson(channel)); }
         var audit = op is LaunchProtocol.Launch or Ops.SessionAnswer ? launchAudit : null;
         var ingress = audit is null ? null : new GateLaunchIngress("relay", "person-client", $"person:{channel.PeerId}", audit.ControlWriterRun);
-        if (!Enabled) { return await sessions.HandleAsync(channel, op, data, hello => DiagnosticsFor(channel, hello), op is Ops.SessionStop or Pauses.Op ? launchAudit : audit, ingress); }
+        // question.input only to a person's device (SensitiveFields): never another host or the fleet tools on it, whatever agents.restrictions says.
+        if (!Enabled) { return await sessions.HandleAsync(channel, op, data, hello => DiagnosticsFor(channel, hello), op is Ops.SessionStop or Pauses.Op ? launchAudit : audit, ingress, person: IsRelayPerson(channel)); }
         if (!Allows(channel) || !leases.TryGetValue(channel, out var lease)) { throw new InvalidOperationException("the peer is not authorized"); }
         var operations = lease.Role switch
         {
@@ -132,14 +148,14 @@ public sealed class RemoteAuthorization : IDisposable
             TrustedPeerStore.Service => Reads,
             _ => throw new InvalidOperationException("the peer role is not authorized"),
         };
-        if (!operations.Contains(op)) { throw new InvalidOperationException("the peer role does not allow this operation"); }
+        if (!operations.Contains(op) && op != DisplayTitles.Op) { throw new InvalidOperationException("the peer role does not allow this operation"); }
         if (op == Ops.SessionGet && lease.Role != TrustedPeerStore.Person && data.ValueKind == JsonValueKind.Object
             && data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "queue")
         { throw new InvalidOperationException("the peer role does not allow this operation"); }
         ReplyIntent ReplyIntentNow() => !channel.Closed.IsCompleted && Store.Current(lease, channel.Relay.AccountId)
             ? ReplyIntent.Steer : ReplyIntent.Unknown;
         return await sessions.HandleAsync(channel, op, data, hello => Shape(channel, hello), op is Ops.SessionStop or Pauses.Op ? launchAudit : audit, ingress,
-            replyIntent: op == Ops.SessionReply && lease.Role == TrustedPeerStore.Person ? ReplyIntentNow : null);
+            replyIntent: op == Ops.SessionReply && lease.Role == TrustedPeerStore.Person ? ReplyIntentNow : null, person: lease.Role == TrustedPeerStore.Person);
     };
 
     // What the peer's role lets its hello say. Also what hello.changed compares at each later look
