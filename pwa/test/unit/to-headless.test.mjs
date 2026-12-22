@@ -150,11 +150,14 @@ test('a card removed while its conversion awaits the machine hands the result to
 test('a card that changes session while the sheet is open converts nothing, and says so under the session asked about', async () => {
   let calls = 0;
   let id = 'session-1';
-  const view = new ToHeadless({ machineName: 'Test PC', key: () => `host-1\n${id}`, convert: () => { calls++; return { outcome: 'converted' }; },
+  const reports = [];
+  const view = new ToHeadless({ machineName: 'Test PC', key: () => `host-1\n${id}`, report: (...a) => reports.push(a), convert: () => { calls++; return { outcome: 'converted' }; },
     confirm: () => { id = 'session-2'; view.update({ offered: true }); return true; } });
   view.update({ offered: true });
   await view.press();
   assert.equal(calls, 0);
+  // Nothing was sent, so the page's notice (named for whichever session last converted) is not used.
+  assert.deepEqual(reports, []);
   const asked = new ToHeadless({ machineName: 'Test PC', key: () => 'host-1\nsession-1', confirm: () => true, convert: () => ({}) });
   asked.update({ offered: true });
   assert.equal(asked.status.textContent, 'Not converted: the card moved to another session; open it again.');
