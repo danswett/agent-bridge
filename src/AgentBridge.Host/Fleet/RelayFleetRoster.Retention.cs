@@ -21,6 +21,14 @@ public sealed partial class RelayFleetRoster
     Task checkpointWriter = Task.CompletedTask;
     bool checkpointWriting;
     public bool HasRetainedDisplay => !RegistryReads.FreshRequested && Volatile.Read(ref published) is null && Volatile.Read(ref retained) is not null;
+    RetainedView? restored;
+
+    public IReadOnlyList<FleetMachine> Restored(string account)
+    {
+        var held = Volatile.Read(ref restored);
+        var now = clock.GetUtcNow();
+        return held is null || held.Account != account ? [] : held.Rows.Where(r => r.Expires > now).Select(r => r.Machine).ToList();
+    }
 
     static FleetMachine DisplayOnly(FleetMachine machine) => machine with
     {
@@ -104,6 +112,7 @@ public sealed partial class RelayFleetRoster
             previousRegistry = new(view.Generation, view.Revision,
                 rows.Select(r => JsonSerializer.SerializeToElement(new { machine = r.Machine.Id })).ToImmutableArray());
             Volatile.Write(ref retained, new(view with { CapturedAt = now, Rows = rows }, clock.GetTimestamp()));
+            Volatile.Write(ref restored, view with { CapturedAt = now, Rows = rows });
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or NotSupportedException or ArgumentException)

@@ -23,6 +23,8 @@ public sealed partial class FleetListTests
     {
         public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) => read();
         public async Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => (await read()).Machines;
+        public Func<string, IReadOnlyList<FleetMachine>>? Restore { get; init; }
+        public IReadOnlyList<FleetMachine> Restored(string account) => Restore?.Invoke(account) ?? [];
     }
 
     [WindowsFact("Lookup uses Windows credential attribution")]
@@ -530,6 +532,67 @@ public sealed partial class FleetListTests
             Assert.Equal(Device, held.GetProperty("session").GetProperty("machine").GetString());
             Assert.False(held.GetProperty("session").GetProperty("online").GetBoolean());
         }
+        Assert.Equal("incomplete", (await Find("agent_bridge_fedcba0987654321")).GetProperty("result").GetString());
+        scope = "account-b";
+        Assert.Equal("incomplete", (await Find(Node)).GetProperty("result").GetString());
+    }
+
+    // Copilot review (#9119): the known rows match IDs as fleet.find does, change only once a read completed, and a machine-filtered
+    // notFound forgets only that machine's row.
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task Known_rows_match_any_spelling_change_only_on_completed_reads_and_forget_only_the_filtered_machine()
+    {
+        var reject = false;
+        var clock = new FakeTimeProvider(Started);
+        var op = Waiting(new LookupRoster(async () =>
+        {
+            var read = await roster.ReadScopedAsync(default);
+            return reject ? read with { Completion = _ => throw new InvalidOperationException("refused: the account changed") } : read;
+        }), clock);
+        var caller = Hello(AgentProtocol.ScopeRead);
+        async Task<string?> Find(string id, string? machine = null)
+        {
+            var find = op.FindAsync(caller, Body("{\"sessionId\":\"" + id + "\"" + (machine is null ? "" : ",\"machine\":\"" + machine + "\"") + "}"));
+            for (var s = 0; s < 4 && !find.IsCompleted; s++) { await Step(clock, 5, find); }
+            return JsonSerializer.SerializeToElement(await find.WaitAsync(TimeSpan.FromSeconds(5)), Web).GetProperty("result").GetString();
+        }
+        FleetMachine[] truncated = [new(Device, true, [], Truncated: true, Verified: true, HasRegistryRecord: true)];
+        roster.Machines = [new(Device, true, [new(Node, "s", "idle", Started)], Verified: true, HasRegistryRecord: true),
+            new(OtherDevice, true, [], Verified: true, HasRegistryRecord: true)];
+        Assert.Equal("found", await Find(Node));
+        Assert.Equal("notFound", await Find(Node, OtherDevice));
+        roster.Machines = truncated;
+        Assert.Equal("stale", await Find(Node));
+        roster.Machines = [new(Device, true, [], Verified: true, HasRegistryRecord: true)];
+        reject = true;
+        await Assert.ThrowsAnyAsync<Exception>(() => Find(Node));
+        reject = false;
+        roster.Machines = truncated;
+        Assert.Equal("stale", await Find(Node));
+        Assert.Equal("stale", await Find(Node["agent_bridge_".Length..]));
+    }
+
+    // Copilot review (#9119): after a restart, a session the checkpoint restored for this account answers stale on its truncated
+    // online machine before any lookup found it; another account's checkpoint or an unknown ID keeps incomplete.
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task A_restarted_hosts_checkpoint_rows_answer_stale_on_a_truncated_machine_before_any_found()
+    {
+        var scope = "account-a";
+        var clock = new FakeTimeProvider(Started);
+        var op = Waiting(new LookupRoster(async () => (await roster.ReadScopedAsync(default)) with { FleetScope = scope })
+        { Restore = account => account == "account-a" ? [new(Device, false, [new(Node, "s", "idle", Started)])] : [] }, clock);
+        var caller = Hello(AgentProtocol.ScopeRead);
+        async Task<JsonElement> Find(string id)
+        {
+            var find = op.FindAsync(caller, Body("{\"sessionId\":\"" + id + "\"}"));
+            for (var s = 0; s < 4 && !find.IsCompleted; s++) { await Step(clock, 5, find); }
+            return JsonSerializer.SerializeToElement(await find.WaitAsync(TimeSpan.FromSeconds(5)), Web);
+        }
+        roster.Machines = [new(Device, true, [], Truncated: true, Verified: true, HasRegistryRecord: true)];
+        var held = await Find(Node);
+        Assert.Equal("stale", held.GetProperty("result").GetString());
+        Assert.Equal(Device, held.GetProperty("session").GetProperty("machine").GetString());
+        Assert.False(held.GetProperty("session").GetProperty("online").GetBoolean());
         Assert.Equal("incomplete", (await Find("agent_bridge_fedcba0987654321")).GetProperty("result").GetString());
         scope = "account-b";
         Assert.Equal("incomplete", (await Find(Node)).GetProperty("result").GetString());
