@@ -663,6 +663,44 @@ public class AttentionTests
         Assert.Null(w.Source.Heard("66666666-6666-4666-8666-666666666666"));
     }
 
+    // HaVHU/HbGOX on #8643: a record over the line limit is dropped unread, yet the agent wrote it, so it is heard.
+    [Fact]
+    public async Task A_keepers_deaf_check_hears_a_record_too_long_to_read()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        await using var source = f.Source(stalledAfter: TimeSpan.FromMinutes(10), maxLine: 4096);
+        await source.RefreshAsync();
+        var w = (f, events, source);
+        await Read(w, TimeSpan.Zero, Copilot.User("Carry on", Now), Copilot.TurnStart(Now));
+
+        await Read(w, TimeSpan.FromMinutes(8), Copilot.Assistant(new string('x', 8192), Now + 480));
+
+        Assert.Equal((Fixture.T0.AddSeconds(Now + 480), false, true), source.Heard(Id));
+    }
+
+    // HaVHz on #8643: a cold read parses only the transcript's tail, so a question asked before it is unseen; until a turn
+    // starts inside what was parsed, whether the agent is asking is unknown and the read counts for nothing.
+    [Fact]
+    public async Task A_keepers_deaf_check_does_not_trust_a_question_it_may_not_have_read()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, 100);
+        f.Processes.Run(AgentKind.Copilot, 100);
+        var lines = new List<string> { Copilot.User("Ask me", Now), Copilot.TurnStart(Now), Copilot.ToolStart("q1", "ask_user", new { message = "?" }, Now) };
+        lines.AddRange(Enumerable.Range(0, 40).Select(i => Copilot.Assistant("Still bisecting " + new string('x', 200), Now, agentId: "agent-1")));
+        Fixture.Append(events, [.. lines]);
+        await using var source = f.Source(tailBytes: 4096, stalledAfter: TimeSpan.FromMinutes(10));
+        await source.RefreshAsync();
+
+        Assert.False(source.Heard(Id)!.Value.Read);
+
+        Fixture.Append(events, Copilot.User("Carry on", Now), Copilot.TurnStart(Now));
+        await source.RefreshAsync();
+        Assert.True(source.Heard(Id)!.Value.Read);
+    }
+
     // #634 review, H1: a hung session's transcript stops changing, which is what lets a pass skip
     // building it. The watchdog's deadline passing builds it once; before and after, nothing does.
     [Fact]

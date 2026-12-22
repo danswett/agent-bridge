@@ -131,6 +131,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         public DateTimeOffset? LastEvent;
         public bool TranscriptRead;
         public bool TranscriptComplete;
+        public bool QuestionsKnown = true;
         // When the ending override last changed, which a client sees, so UpdatedAt never
         // goes back behind it.
         public DateTimeOffset? Touched;
@@ -247,10 +248,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
     }
 
     // What a keeper's deaf check goes by (#8439 part 5): when the agent was last heard, whether it is asking, and whether its transcript's
-    // latest read succeeded (a failed read says nothing about the agent, so it neither starts nor clears a deaf episode).
+    // latest read succeeded (a failed read says nothing about the agent, so it neither starts nor clears a deaf episode), nor does
+    // one that parsed only a tail with no turn start in it, which may have missed a question still open (HaVHz).
     public (DateTimeOffset LastEvent, bool Asking, bool Read)? Heard(string id)
     {
-        lock (_gate) { return _entries.TryGetValue(id, out var e) ? (e.LastEvent ?? e.Full.UpdatedAt, e.Full.Question is not null, e.TranscriptRead) : null; }
+        lock (_gate) { return _entries.TryGetValue(id, out var e) ? (e.LastEvent ?? e.Full.UpdatedAt, e.Full.Question is not null, e.TranscriptRead && e.QuestionsKnown) : null; }
     }
 
     public long? StopSafetyGeneration
@@ -646,7 +648,7 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
             Entry? entry;
             lock (_gate) { entry = replaced.Contains(discovered.Id) ? null : _entries.GetValueOrDefault(discovered.Id); }
             var tracker = entry?.Tracker ?? NewTracker(discovered);
-            if (entry is not null) { entry.TranscriptRead = false; }
+            if (entry is not null) { lock (_gate) { entry.TranscriptRead = false; } }
             // A restored session's boundary, before the transcript is read: what the interrupted run
             // left asking is set aside before the status and its times are worked out (#780).
             lock (_gate)
@@ -670,8 +672,6 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 if (_restoreMarks.TryGetValue(discovered.Id, out var read) && tracker.QuestionsFrom == read.Given.At) { read.Interrupted = tracker.InterruptedQuestions; }
             }
             entry ??= new Entry(tracker);
-            entry.TranscriptRead = tracker.TranscriptRead;
-            entry.TranscriptComplete = tracker.TranscriptComplete;
             Commit(entry, full);
         }
         if (unread.Count > 0) { (held, release) = (WithUnread(held, unread), true); }
@@ -1504,9 +1504,12 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var crashed = false;
         lock (_gate)
         {
-            // Under the gate with LastEvent, so Heard never pairs one pass's event time with another's question.
+            // Under the gate with LastEvent, so Heard never pairs one pass's event time with another's question or read (HaVGs).
             entry.Full = full;
             entry.LastEvent = entry.Tracker.LastEventAt;
+            entry.TranscriptRead = entry.Tracker.TranscriptRead;
+            entry.TranscriptComplete = entry.Tracker.TranscriptComplete;
+            entry.QuestionsKnown = entry.Tracker.QuestionsKnown;
             endingSince = _ending.TryGetValue(full.Id, out var at) ? at : null;
             // Continue is for a session that went mid-turn and has not been given a turn since:
             // once a prompt arrives after the restore (Continue pressed, any reply, or typed at the
