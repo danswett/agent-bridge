@@ -124,8 +124,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // §11.2 item 5: a runtime turn whose end is never seen would hold mail for ever. One with no session/update for StuckRuntimeTurn (the
     // keeper's long-turn bound, KeeperWatch.After) is sent session/cancel and ends interrupted ("aborted") on its next assistant.idle, or once
     // a second bound passes without one. A turn with an open question waits on a person, not stuck. Checked every StuckCheckEvery.
-    public TimeSpan StuckRuntimeTurn { get; init; } = KeeperWatch.After;
-    public TimeSpan StuckCheckEvery { get; init; } = KeeperWatch.Every;
+    // Both must be positive: zero would cancel every runtime turn at once or spin the watch, and a negative delay throws inside it.
+    public TimeSpan StuckRuntimeTurn { get; init { ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(value, TimeSpan.Zero); field = value; } } = KeeperWatch.After;
+    public TimeSpan StuckCheckEvery { get; init { ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(value, TimeSpan.Zero); field = value; } } = KeeperWatch.Every;
     long runs;
     // #8288 row 9 (N9): background work the session still runs. `settling`: the main loop went idle (assistant.idle) but the session has not
     // (session.idle defers while background agents or attached shells are in flight, CLI 1.0.129); `agents`: subagents started and not yet

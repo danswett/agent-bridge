@@ -1717,6 +1717,30 @@ public sealed class CopilotAcpAdapterTests
         Assert.Equal<string>(["negotiated", "turn-start", "question", "turn-end:idle", "question-answered", "turn-start", "turn-end:end_turn"], await Events(7));
     }
 
+    // #8353 Hhzjt: an open question alone keeps a runtime turn from being stuck, with no answer write in flight to hold the cancel back.
+    [Fact]
+    public async Task A_runtime_turn_with_an_open_question_is_not_cancelled_past_the_stuck_bound()
+    {
+        var held = await StuckRuntimeTurn();
+        AskPermission("7");
+        await Asked();
+        Advance(31);
+        Assert.True(await agent.Silent());
+        Advance(31);
+        Assert.True(await agent.Silent()); // no session/cancel, and the turn is not closed
+        Assert.Equal("acp-run-1", adapter.Running?.Turn);
+        Assert.False(held.IsCompleted);
+    }
+
+    // #8353 Hhzig: a zero or negative bound would cancel at once or spin the watch, and a negative delay throws inside it, unmonitored.
+    [Theory]
+    [InlineData(0, 1)]
+    [InlineData(-1, 1)]
+    [InlineData(1, 0)]
+    [InlineData(1, -1)]
+    public void The_stuck_bounds_must_be_positive(int stuckMs, int everyMs) => Assert.Throws<ArgumentOutOfRangeException>(() =>
+        new CopilotAcpAdapter(new AcpClient(agent), @"C:\work") { StuckRuntimeTurn = TimeSpan.FromMilliseconds(stuckMs), StuckCheckEvery = TimeSpan.FromMilliseconds(everyMs) });
+
     // P2 on #8353: an earlier answer's write stalls while the turn is stuck and no idle ever comes. The watch cannot send the cancel behind
     // it, but the second bound still closes the turn, with no session/cancel, so mail moves on once the transport frees.
     [Fact]
