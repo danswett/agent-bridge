@@ -113,7 +113,8 @@ public static partial class LiteAttachments
     public static string? Refusal(string path, Func<string, bool>? networkDrive = null, Func<string, FileAttributes>? attributes = null)
     {
         if (!OperatingSystem.IsWindows()) { return null; }
-        var stem = Path.GetFileName(path).Split('.')[0].TrimEnd(' ');
+        // A stream (NUL:foo, CON::$DATA) opens the device as its extension does (COM1.txt): ':' ends the stem as '.' does.
+        var stem = Path.GetFileName(path).Split('.', ':')[0].TrimEnd(' ');
         if (DeviceName().IsMatch(stem)) { return $"{Path.GetFileName(path)} names a Windows device, not a file"; }
         return Remote(Path.GetFullPath(path), networkDrive ?? NetworkDrive, attributes ?? File.GetAttributes, 0);
     }

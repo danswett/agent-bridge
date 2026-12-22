@@ -211,6 +211,8 @@ public partial class AgentLiteSenderTests
     [InlineData("lpt9.log")]
     [InlineData("AUX .md")]
     [InlineData("CONOUT$")]
+    [InlineData("NUL:foo")]
+    [InlineData("CON::$DATA")]
     public async Task A_dos_device_name_is_refused_as_a_device_before_it_is_opened(string name)
     {
         if (!OperatingSystem.IsWindows()) { return; }
