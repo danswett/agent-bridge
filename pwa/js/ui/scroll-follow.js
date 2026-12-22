@@ -259,7 +259,9 @@ export class ScrollFollow {
         const target = this.#unreadMarker;
         if (!target) { return; }
         // Keep the held live exchange: rejoining here would jump past the first unread answer.
-        this.appScroll(() => this.scroll(() => target.scrollIntoView({ block: 'start', behavior: 'instant' })))();
+        // #9101 review: a prompt taller than the scroller would leave the answer below it, so the reply is what is shown.
+        const reply = target.querySelector('.history-reply') ?? target;
+        this.appScroll(() => this.scroll(() => reply.scrollIntoView({ block: 'start', behavior: 'instant' })))();
       } });
       // Right under the scroller: from 760 the reply area is in flow below it, and the button stays over the transcript.
       this.#unreadAnnounce = h('span', { class: 'sr-only conversation-unread-announce', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
