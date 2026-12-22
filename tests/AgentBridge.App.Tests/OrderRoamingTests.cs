@@ -557,7 +557,7 @@ public sealed class OrderRoamingTests
         var a = new Device(time);
         var changes = 0;
         a.Roaming.Changed += () => changes++;
-        a.Roaming.SetEnabled(true);
+        a.Roaming.SetOptedIn([Account]);
         a.Connect(records);
         await Until(() => a.Roaming.State == OrderRoamState.Synced);
         records.Answer = () => new("transport", 0, null);
