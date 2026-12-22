@@ -288,11 +288,12 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     static bool Steerable(Op op) => op.Prompt is not null && !op.Keeper && op.Now.Turn is null && !op.Tried && !op.Prompt.Text.TrimStart().StartsWith('/');
     // Under gate: the running turn to steer into, ours or one the runtime started (its idle settles what was steered). Never while quiesced, as
     // no prompt goes then either, and never into a turn already lost (no definitive end: it stays current, so dispatch stays blocked): nothing
-    // would ever settle the steer.
+    // would ever settle the steer. Nor while a keeper prompt is held or running: mail steered then would get ahead of the re-arm or land in it.
     bool CanSteer(out (string Id, List<Op> Steered) running)
     {
         running = current is { } t ? (t.Id, t.Steered) : runtime is { } r ? (r.Id, r.Steered) : default;
         if (!Steers || lost || quiesced || steering || running.Id is null || cancelling == running.Id) { return false; }
+        if (current?.Op.Keeper == true || held.Any(o => o.Keeper)) { return false; }
         return current is null || !current.Op.Now.Reconciling;
     }
     void Steer(Op op, (string Id, List<Op> Steered) running)
