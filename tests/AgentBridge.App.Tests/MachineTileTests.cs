@@ -134,6 +134,21 @@ public sealed class MachineTileTests
         Assert.Equal(["Header", "Health", "Can run", "Running", "Actions"], sections);
     }
 
+    // Copilot review (#8160): a group peer is not a Tab stop, so a section with only words in it takes the focus itself, with the system
+    // focus rectangle, and Tab and Shift+Tab meet every section in order.
+    [Fact]
+    public void Every_card_section_is_reached_by_tab()
+    {
+        string[] focusable = ["Button", "DisclosureButton", "CheckBox", "TextBox", "ComboBox", "ToggleSwitch", "HyperlinkButton"];
+        foreach (var section in Card().Descendants().Where(e => e.Name.LocalName == "FleetSection"))
+        {
+            var name = (string?)section.Attribute("AutomationProperties.Name");
+            if (section.Descendants().Any(e => focusable.Contains(e.Name.LocalName))) { continue; }
+            Assert.True((string?)section.Attribute("IsTabStop") == "True", $"{name} is not a Tab stop");
+            Assert.True((string?)section.Attribute("UseSystemFocusVisuals") == "True", $"{name} shows no focus");
+        }
+    }
+
     // Text at 200% wraps rather than losing words; icons are left out of the tree (their words say it);
     // and every colour is a theme brush, which high contrast maps to system colours.
     [Fact]
