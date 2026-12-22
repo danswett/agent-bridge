@@ -100,6 +100,9 @@ public interface ISessionLauncher
 
     // launch.remoteFolderTrust as it is now (LaunchService.RemoteFolderTrust).
     bool RemoteFolderTrust => false;
+
+    // Whether this launch request's outcome is remembered now, pending or settled: a resend of it starts nothing.
+    bool RemembersLaunch(Guid request) => false;
 }
 
 public sealed class LaunchServiceOptions
@@ -957,6 +960,8 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     public Task<LaunchResult>? ReplayAuditedAsync(LaunchRequest request, string peer) =>
         Guid.TryParseExact(request.Request, "D", out var key)
             ? requests.Read(key, new LaunchOwner(peer, RequestBinding(request))) : null;
+
+    public bool RemembersLaunch(Guid request) => requests.Knows(request);
 
     static async Task<LaunchResult> AgentResultAsync(Task<LaunchResult> remembered)
     {

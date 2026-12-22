@@ -554,6 +554,79 @@ test.describe('on a phone', () => {
     await expect(tick).toBeChecked();
   });
 
+  // #1008: Claude's Bypass Permissions warning, word for word, answered here before the launch where the machine takes this device's yes.
+  const withClaude = (page, bypass) => page.evaluate((b) => {
+    const h = window.agentBridgeDemo.host;
+    const claude = { id: 'claude', label: 'Claude', kind: 'claude', models: [], efforts: [], contexts: [], profiles: null, defaults: {}, attachments: false, needsPrompt: false };
+    h.launchOptions = { ...h.launchOptions, agents: [...h.launchOptions.agents, claude], ...(b ? { bypass: true } : {}) };
+  }, bypass);
+  const bypassSheet = (page) => page.getByRole('alertdialog', { name: "Claude's Bypass Permissions warning" });
+
+  test("Claude with Allow all shows its Bypass Permissions warning first, and only Yes, I accept sends the launch with that yes", async ({ page }) => {
+    await openDemo(page);
+    await withClaude(page, true);
+    await openPanel(page);
+    await field(page, 'agent').selectOption('claude');
+    await field(page, 'permissions').selectOption('allowAll');
+    await field(page, 'prompt').fill('Tidy the docs.');
+    await launchButton(page).tap();
+    await expect(bypassSheet(page).locator('.bypass-warning')).toHaveText(/^WARNING: Claude Code running in Bypass Permissions mode\s+In Bypass Permissions mode,[\s\S]+running in Bypass Permissions mode\.$/);
+    await expect(bypassSheet(page).getByRole('button', { name: 'No, exit' })).toBeFocused();
+    await bypassSheet(page).getByRole('button', { name: 'No, exit' }).tap();
+    await expect(status(page)).toHaveText("Not launched: Claude's Bypass Permissions warning was not accepted.");
+    expect(await log(page)).toEqual([]);
+
+    await launchButton(page).tap();
+    await bypassSheet(page).getByRole('button', { name: 'Yes, I accept' }).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ agent: 'claude', permissions: 'allowAll', prompt: 'Tidy the docs.' });
+    const body = JSON.parse(Buffer.from(sent.bypass.body, 'base64url').toString('utf8'));
+    expect(body).toMatchObject({ action: 'launch.bypass:accept', request: sent.request, target: { session: sent.request, shown: 'f393d5816894840d6761ac363bc00517e4167be73f44358bbda66b5053082f11' } });
+  });
+
+  test('a presence update for the same machine while the warning is open does not drop the accepted launch', async ({ page }) => {
+    await openDemo(page);
+    await withClaude(page, true);
+    await openPanel(page);
+    await field(page, 'agent').selectOption('claude');
+    await field(page, 'permissions').selectOption('allowAll');
+    await launchButton(page).tap();
+    await expect(bypassSheet(page)).toHaveCount(1);
+    await page.evaluate(() => window.agentBridgeDemo.retarget());
+    await bypassSheet(page).getByRole('button', { name: 'Yes, I accept' }).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    const [sent] = await log(page);
+    expect(sent).toMatchObject({ agent: 'claude', permissions: 'allowAll' });
+    expect(sent.bypass).toBeTruthy();
+  });
+
+  test("a machine that would not take this device's yes shows no warning, and sends none", async ({ page }) => {
+    await openDemo(page);
+    await withClaude(page, false);
+    await openPanel(page);
+    await field(page, 'agent').selectOption('claude');
+    await field(page, 'permissions').selectOption('allowAll');
+    await launchButton(page).tap();
+    await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+    await expect(bypassSheet(page)).toHaveCount(0);
+    expect((await log(page)).map((l) => 'bypass' in l)).toEqual([false]);
+  });
+
+  for (const [agent, permissions] of [['claude', 'ask'], ['copilot', 'allowAll']]) {
+    test(`${agent} with ${permissions} shows no warning even where the machine would take the yes`, async ({ page }) => {
+      await openDemo(page);
+      await withClaude(page, true);
+      await openPanel(page);
+      await field(page, 'agent').selectOption(agent);
+      await field(page, 'permissions').selectOption(permissions);
+      await launchButton(page).tap();
+      await expect(panel(page)).toHaveAttribute('data-launch', 'started');
+      await expect(bypassSheet(page)).toHaveCount(0);
+      expect((await log(page)).map((l) => 'bypass' in l)).toEqual([false]);
+    });
+  }
+
   test('a machine with no approved folder says to approve one at it, never here', async ({ page }) => {
     await openDemo(page);
     await page.evaluate(() => { const h = window.agentBridgeDemo.host; h.launchOptions = { ...h.launchOptions, workspaces: [], resumable: [] }; });

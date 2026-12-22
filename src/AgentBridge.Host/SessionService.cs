@@ -432,6 +432,7 @@ public sealed class SessionService
                 return new PushListResult([]);
             case LaunchProtocol.Options when launcher is not null:
                 var options = await launcher.OptionsAsync();
+                options = options with { Bypass = BypassOffered(channel) ? true : null };
                 return options.Trust is null ? options : options with { Trust = [.. options.Trust.Select(q => ForPeer(channel, q))] };
             case LaunchProtocol.Launch when launcher is not null:
                 return await LaunchAsync(channel, data, actionAudit, launchIngress);
@@ -1054,18 +1055,40 @@ async Task<LaunchResult> LaunchAsync(IProtocolChannel channel, JsonElement data,
             return new LaunchResult(LaunchOutcome.Refused, $"a session from another machine is brought in through the relay, from {Product.Name}");
         }
         // #1008: a Bypass Permissions yes is a person's, from their own device through the relay; never this machine's pipe.
+        // A resend of a launch already admitted is answered by its remembered outcome once its yes has expired (#9086 review), and only
+        // then: a yes refused for anything but its age, or a request this device did not send word for word, is refused as ever. Nothing
+        // starts again for it, and BypassBy stays unset, so a launch not remembered after all keeps Claude's warning.
         if (request.Bypass is { } bypass)
         {
             var refusal = channel is not SecureChannel || TrustAnswers is null ? "Claude's Bypass Permissions warning is confirmed only from a person's device, through the relay"
                 : TrustAnswers.BypassRefusal(channel.PeerId, bypass, request.Request);
-            if (refusal is not null) { return new LaunchResult(LaunchOutcome.Refused, refusal); }
-            request = request with { BypassBy = channel.PeerId };
+            Guid.TryParseExact(request.Request, "D", out var key);
+            var binding = key != Guid.Empty ? LaunchService.RequestBinding(request) : "";
+            var remembered = refusal is not null && channel is SecureChannel && TrustAnswers is not null && key != Guid.Empty
+                && bypassAdmitted.TryGetValue(key, out var admitted) && admitted == (channel.PeerId, binding)
+                && launcher!.RemembersLaunch(key) && TrustAnswers.BypassRefusal(channel.PeerId, bypass, request.Request, allowExpired: true) is null;
+            if (refusal is not null && !remembered) { return new LaunchResult(LaunchOutcome.Refused, refusal); }
+            if (refusal is null)
+            {
+                foreach (var gone in bypassAdmitted.Keys.Where(k => !launcher!.RemembersLaunch(k)).ToList()) { bypassAdmitted.TryRemove(gone, out _); }
+                if (key != Guid.Empty) { bypassAdmitted.TryAdd(key, (channel.PeerId, binding)); }
+                request = request with { BypassBy = channel.PeerId };
+            }
         }
         var result = audit is null ? await launcher!.LaunchAsync(request, channel.PeerId)
             : await GateLaunchAudit.LaunchAsync(launcher!, request, channel.PeerId, audit,
                 ingress ?? new("local", "person-client", "person:local", audit.ControlWriterRun));
         return result.Trust is null ? result : result with { Trust = ForPeer(channel, result.Trust) };
     }
+
+    // #9086 review: each launch a Bypass yes was taken for, by its request UUID: the device that sent it and the request word for word
+    // (LaunchService.RequestBinding). Kept while the launcher remembers the launch, so only that device's exact resend is answered.
+    readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, (string Peer, string Binding)> bypassAdmitted = new();
+
+    // #1008: whether this caller's yes to Claude's Bypass Permissions warning would be taken now, by FolderTrustAnswers.BypassRefusal's
+    // own conditions short of the command itself, so a device offers the warning only where its yes would not refuse the launch.
+    bool BypassOffered(IProtocolChannel channel) => channel is SecureChannel secure && TrustAnswers is { } answers && launcher is { RemoteFolderTrust: true }
+        && launcher.TrustDevices.Contains(secure.PeerId) && answers.NotAPerson(secure.PeerId) is null;
 
     // A folder-trust question as this caller may answer it: the machine says whether it can be
     // answered at all, and this says whether by this device. Only a device a person approved at

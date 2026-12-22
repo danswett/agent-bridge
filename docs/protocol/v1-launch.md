@@ -74,6 +74,7 @@ Request `data`: `{}`. Result, what `session.launch` can name on this machine now
 | `agentLaunch` | `true` when the host's agent launch switch is on (`agents.enabled` and `agents.launch.enabled`): a client may then offer the "May start agents" tick (`agentScope` on the launch), except for Codex, whose self-chosen session id does not yet support scoped credentials. Absent otherwise (#2777) |
 | `headless` | `true` when the host would admit a headless launch now: its headless path is composed and the person-set `agents.headless.copilot` is on. A client may then offer a Headless tick (`headless` on the launch) for a new `copilot` session in a workspace that is not `isolate`, ticked by default and ticked again after a launch starts (owner, Dec 15: headless by default; the app and PWA do), and hidden for an `isolate` workspace, which launches a console session; a headless launch carries no `agentScope` (the host refuses one), so a client hides its agent launch choice while Headless is ticked. Absent otherwise ([session-adoption.md](../design/session-adoption.md) section 4) |
 | `headlessPermissions` | With `headless`: the permissions a headless launch needs, `allowAll` (#8558): a headless session cannot answer permission prompts. A client offers the Headless tick only while these are picked, and with any other says the tick needs them; the Windows app and PWA do. A client may also hold a Codex headless launch to `allowAll` itself. Absent without `headless` |
+| `bypass` | `true` when this device's yes to Claude's Bypass Permissions warning would be taken (#1008): the reply goes over the relay to a person's device (not the account's machines, not an agent), `launch.remoteFolderTrust` is on and the device is in `launch.remoteFolderTrustDevices`. A client then shows the warning word for word before a Claude launch with `allowAll` that is not headless, "No, exit" focused, and sends `bypass` only on "Yes, I accept"; the PWA does. Without it, Claude shows the warning at the machine. Absent on this machine's pipe |
 | `trust` | Present when launched agents are waiting on a question: at most 4 folder-trust [`TrustQuestion`s](#folder-trust), newest first, then up to 16 launches [left waiting](#left-waiting-at-a-question) |
 
 The result fits 40 KiB: a host drops the oldest resumable sessions, then the longest model
@@ -240,7 +241,7 @@ Claude's Bypass Permissions warning (Allow all, "No, exit / Yes, I accept") make
 `busy` in the same way, but is not a folder-trust question: the outcome and the busy reason name
 it, its result carries no `trust` question, and only a person at the machine answers it. A person answers it at the machine or, where the machine allows it, from
 their phone, browser or Windows app ([Folder trust](#folder-trust)); the session then registers
-and appears like any other. A person launching from such a device may instead say yes to it before the launch (`bypass` above), and it is then not shown.
+and appears like any other. A person launching from such a device may instead say yes to it before the launch where `launch.options` offers `bypass` (`bypass` above), and it is then not shown.
 
 **One start at a time.** A host starts one launch at a time (worktree, then the agent's
 process); a second press waits its turn. Each launch is bound to its session by the id it was

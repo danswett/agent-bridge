@@ -4,6 +4,7 @@ using AgentBridge.Host.Delivery;
 using AgentBridge.Host.Delivery.Launch;
 using AgentBridge.Protocol;
 using AgentBridge.Transport;
+using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // launch.trust end to end: a person answering a launched agent's folder-trust question from their
@@ -75,10 +76,10 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         "╰──────────────────────────╯",
     ];
 
-    FolderTrustAnswers ServeTrust(LaunchConfig config, TimeSpan? trustConfirm = null, TimeSpan? follow = null)
+    FolderTrustAnswers ServeTrust(LaunchConfig config, TimeSpan? trustConfirm = null, TimeSpan? follow = null, TimeProvider? time = null)
     {
         var launcher = trustLauncher = Launcher(config, trustConfirm: trustConfirm, follow: follow);
-        var answers = new FolderTrustAnswers(host.Key, launcher);
+        var answers = new FolderTrustAnswers(host.Key, launcher, time: time);
         answers.Attach(host.Relay);
         host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: launcher) { TrustAnswers = answers }.HandleAsync;
         return answers;
@@ -552,6 +553,43 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         Assert.Equal(["--dangerously-skip-permissions", "--settings", Launchers.SkipBypassWarning], args.SkipWhile(a => a != "--dangerously-skip-permissions").Take(3));
     }
 
+    // #9086 review: the yes lives 5 minutes, a client resends for longer. A resend of a launch that already started, its answer lost, gets
+    // that launch's outcome once the yes has expired; a new launch with an expired yes is still refused.
+    [Fact]
+    public async Task A_resend_after_the_Bypass_yes_expired_gets_the_launchs_own_outcome_and_a_new_launch_is_still_refused()
+    {
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        starter.Registers = false;
+        screens.Rows = [" WARNING: Claude Code running in Bypass Permissions mode", "", " ❯ 1. No, exit", "   2. Yes, I accept"];
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        ServeTrust(Trusting(), time: time);
+        var ch = await OpenAsync();
+        var id = Guid.NewGuid().ToString();
+        var launch = ClaudeLaunch(id, Bypass(ch, client.Key, id));
+        var first = await RequestAsync(ch, LaunchProtocol.Launch, launch);
+        Assert.NotEqual("refused", first.GetProperty("outcome").GetString());
+
+        time.Advance(TimeSpan.FromMinutes(6));
+        var again = await RequestAsync(ch, LaunchProtocol.Launch, launch);
+        Assert.Equal(first.GetProperty("outcome").GetString(), again.GetProperty("outcome").GetString());
+        Assert.Single(starter.Specs);
+
+        // Only for its age, and only the request word for word: the same UUID asking for something else, or a yes refused for anything
+        // but its age, is refused as ever (Copilot on #9086).
+        var changed = JsonSerializer.SerializeToNode(launch, ProtocolJson.Options)!.AsObject();
+        changed["prompt"] = "something else";
+        var swapped = await RequestAsync(ch, LaunchProtocol.Launch, JsonSerializer.SerializeToElement(changed, ProtocolJson.Options));
+        Assert.Equal(("refused", "the command has expired; press again"), (swapped.GetProperty("outcome").GetString(), swapped.GetProperty("reason").GetString()));
+        var stranger = await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(id, Bypass(ch, P256KeyPair.Generate(), id)));
+        Assert.Equal("refused", stranger.GetProperty("outcome").GetString());
+        Assert.Single(starter.Specs);
+
+        var other = Guid.NewGuid().ToString();
+        var late = await RequestAsync(ch, LaunchProtocol.Launch, ClaudeLaunch(other, Bypass(ch, client.Key, other)));
+        Assert.Equal(("refused", "the command has expired; press again"), (late.GetProperty("outcome").GetString(), late.GetProperty("reason").GetString()));
+        Assert.Single(starter.Specs);
+    }
+
     // #9076 review: an otherwise valid yes carried into an agent's launch still leaves the warning for a person at the machine. A fleet
     // launch is always an agent's (its principal is the agent principal); a restore cannot carry one, as its request is built from a ResumeAsk.
     [Theory]
@@ -587,6 +625,54 @@ public sealed class LaunchTrustFlowTests : LaunchFlowFixture
         var args = Assert.Single(starter.Specs).Arguments;
         Assert.Contains("--dangerously-skip-permissions", args);
         Assert.DoesNotContain("--settings", args);
+    }
+
+    // #1008: launch.options says bypass only to a caller whose yes would be taken, so no device offers a warning whose yes refuses the launch.
+    [Fact]
+    public async Task Launch_options_offer_the_Bypass_Permissions_warning_only_to_a_persons_approved_device_while_the_setting_is_on()
+    {
+        var answers = ServeTrust(Trusting());
+        await using var other = await relay.ConnectAsync(relay.TokenFor(1, "octo"), "Other host", "host");
+        var ch = await OpenAsync();
+        async Task<bool> Offered(SecureChannel c) => (await RequestAsync(c, LaunchProtocol.Options, new { })).TryGetProperty("bypass", out var b) && b.GetBoolean();
+
+        Assert.True(await Offered(ch));
+        trustLauncher.RemoteFolderTrust = false;
+        Assert.False(await Offered(ch));
+        trustLauncher.RemoteFolderTrust = true;
+        trustLauncher.TrustDevices = [];
+        Assert.False(await Offered(ch));
+        // Even approved, a machine of the account is not a person's device.
+        await other.Relay.WaitForPeerAsync(p => p.Id == host.Id, Patience);
+        trustLauncher.TrustDevices = [Wire.DeviceId(client.Key.Public), Wire.DeviceId(other.Key.Public)];
+        Assert.False(await Offered(await other.Hub.OpenAsync(host.Id)));
+        Assert.True(await Offered(ch));
+        var piped = await new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers }
+            .HandleAsync(new PipeChannel(), LaunchProtocol.Options, JsonSerializer.SerializeToElement(new { }));
+        Assert.Null(Assert.IsType<LaunchOptions>(piped).Bypass);
+        // The same digest the PWA's BYPASS.shown pins (pwa/test/unit/transfer.test.mjs), so a device never signs other words.
+        Assert.Equal("f393d5816894840d6761ac363bc00517e4167be73f44358bbda66b5053082f11", TrustProtocol.BypassShown);
+    }
+
+    // #1008, Phase 1: with key pins off (restrictions off, the default) a person's device is any device of the account the relay lists as a
+    // phone, browser or Windows app; no pin is needed for the offer. Pins on, the same unpinned device is not offered it.
+    [Fact]
+    public async Task With_pins_off_any_signed_in_persons_device_is_offered_Bypass_without_a_pin()
+    {
+        ServeTrust(Trusting());
+        var pins = new TrustedPeerStore(Path.Combine(f.Root, "bypass-pins"), host.Key.Public, () => host.Relay.AccountId);
+        pins.Reset();
+        async Task<bool> Offered(bool pinsOn)
+        {
+            using var trust = new RemoteAuthorization(pinsOn, pins);
+            var answers = new FolderTrustAnswers(host.Key, trustLauncher) { Trust = trust };
+            answers.Attach(host.Relay);
+            host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", "Test host", "windows", "0.1.0"), launcher: trustLauncher) { TrustAnswers = answers }.HandleAsync;
+            return (await RequestAsync(await OpenAsync(), LaunchProtocol.Options, new { })).TryGetProperty("bypass", out var b) && b.GetBoolean();
+        }
+
+        Assert.True(await Offered(pinsOn: false));
+        Assert.False(await Offered(pinsOn: true));
     }
 
     // #995, Creative 6680283740: a worker that did not start is not a window that changed. The

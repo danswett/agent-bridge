@@ -306,6 +306,10 @@ public sealed record LaunchOptions
     // #8558: with Headless, the permissions a headless launch needs ("allowAll": a headless session cannot answer permission prompts). A
     // client offers the Headless tick only while these are picked.
     public string? HeadlessPermissions { get; init; }
+    // #1008: true only for a caller whose yes to Claude's Bypass Permissions warning the host would take now (bypass on session.launch):
+    // through the relay, from a person's device approved at the machine, with launch.remoteFolderTrust on. A client offers the warning only
+    // then; a bypass from any other caller refuses the whole launch. Absent otherwise.
+    public bool? Bypass { get; init; }
     // B3 (#7698): increases with each change within one host run (a restart may start it again, so any other value is a change).
     public int? Version { get; init; }
 }
