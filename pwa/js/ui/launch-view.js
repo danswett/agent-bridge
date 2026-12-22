@@ -167,6 +167,9 @@ export class LaunchPanel {
   #remote = [];
   #asking = null;
   #loading = null;
+  // Waiting for the choices asked for last to be drawn (#settled): told when the newest ask ends,
+  // never held up by one it superseded.
+  #drawnWaits = [];
   #error = null;
   #unwatch = null;
   #jumped = null;
@@ -425,6 +428,7 @@ export class LaunchPanel {
     this.#asking = null;
     this.#error = cached?.error ?? null;
     this.#loading = null;
+    this.#settleDrawnWaits();
     // The last machine's questions go at once: their buttons must never act on this one.
     this.els.trust.replaceChildren();
     this.els.trust.hidden = true;
@@ -588,6 +592,7 @@ export class LaunchPanel {
       // which shows no busy.
       this.#follow.listed(target.hostId, target.inspectOnly ? null : this.#options, this.sessions(target.hostId));
       this.#draw();
+      this.#settleDrawnWaits();
     });
     this.#draw();
     return loading;
@@ -1218,12 +1223,18 @@ export class LaunchPanel {
     // Focused once the choices drawn are the last asked for: a newer refresh (noticed, Reload) may
     // have replaced this one and may hide that picker. Not once the person has put the value right.
     if (refusal?.kind === 'notOffered') {
-      const drawn = async () => { for (let p = refreshed; p; p = this.#loading) { await p; } };
-      drawn().then(() => {
+      const drawn = () => new Promise((resolve) => { if (this.#loading) { this.#drawnWaits.push(resolve); } else { resolve(); } });
+      (refreshed ? drawn() : Promise.resolve()).then(() => {
         if (this.#open && hostId === this.#target?.hostId && this.service.get(hostId)?.request === entry.request
           && this.#dismissed.get(hostId) !== entry.request) { this.#focusPicker(refusal.control); }
       });
     }
+  }
+
+  #settleDrawnWaits() {
+    const waits = this.#drawnWaits;
+    this.#drawnWaits = [];
+    for (const resolve of waits) { resolve(); }
   }
 
   #focusPicker(control) {

@@ -573,6 +573,18 @@ test("a refused value's picker waits for a newer refresh and is not focused once
   loads[pending].resolve(options);
   await flush(); await flush();
   assert.deepEqual(focused, [], 'not focused after the person changed the refused setting');
+
+  // The newer refresh answers first: focused then, not once the superseded one is done with.
+  refuse('r3');
+  const old = loads.length - 1;
+  view.noticed('h1');
+  assert.equal(loads.length, old + 2, 'noticed() asked again');
+  loads[old + 1].resolve(options);
+  await flush(); await flush();
+  assert.equal(focused.length, 1, 'focused once the newest refresh is drawn, the superseded one still out');
+  loads[old].resolve(options);
+  await flush(); await flush();
+  assert.equal(focused.length, 1, 'the superseded refresh focuses nothing more');
 });
 
 // ---- A launch on its way across a reload (#7843 G20b) ----
