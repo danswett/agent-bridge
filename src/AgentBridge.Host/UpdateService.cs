@@ -237,9 +237,13 @@ public sealed class UpdateService
             return s with { Status = null };
         }
         var text = status?.Text;
-        if (text is not null && Interlocked.Exchange(ref statusSaid, text) != text) { log($"[update-status] {text}"); }
+        if (Changed(ref statusSaid, text)) { log($"[update-status] {text}"); }
         return s with { Status = status };
     }
+
+    // Whether a status line is new enough to log. The last line is forgotten while there is none, so the same text coming
+    // back after a gap is logged again: it is a real change.
+    internal static bool Changed(ref string? said, string? text) => Interlocked.Exchange(ref said, text) != text && text is not null;
 
     // Why Update now can't be pressed now, as UpdateNowWhy's code (each the same word as the press's
     // refusal code), or null when it can: the switch on, the machine not read-only, the app running,

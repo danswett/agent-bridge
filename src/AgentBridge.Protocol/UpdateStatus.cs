@@ -37,7 +37,7 @@ public static class UpdateStatus
             var when = s.UpdateNowAt is { } at ? $"at {Clock(at, zone)}" : $"once {s.Waiting?.TrimEnd('.') ?? "the machine is quiet"}";
             return new(UpdateStatusKind.Ready, $"Ready: switching to {next} {when}.{still}");
         }
-        if (s.Last is { Outcome: UpdateOutcome.Failed or UpdateOutcome.Refused } last)
+        if (failed && s.Last is { Outcome: UpdateOutcome.Failed or UpdateOutcome.Refused } last)
         {
             var then = s.UpdateNowAt is { } retry ? $"Try again after {Clock(retry, zone)}."
                 : s.Automatic ? "It tries again at the next update check." : "Update again to retry.";

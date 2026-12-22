@@ -63,6 +63,9 @@ public sealed class UpdateStatusTests
             "Could not switch to 0.1.6: the installer for 0.1.6 failed: exit code 1603. Still on 0.1.5, which works. Update again to retry."), Of(s));
         Assert.Equal(UpdateStatusKind.CouldNotSwitch, Of(s with { Request = null })!.Kind);
         Assert.NotEqual(UpdateStatusKind.CouldNotSwitch, Of(s with { Request = "r2" })!.Kind);
+        // With no phase as well: a later press hides the earlier failure (Copilot on #8730).
+        Assert.NotEqual(UpdateStatusKind.CouldNotSwitch, Of(s with { Phase = UpdatePhase.Idle, Request = "r2" })?.Kind);
+        Assert.Equal(UpdateStatusKind.CouldNotSwitch, Of(s with { Phase = UpdatePhase.Idle })!.Kind);
     }
 
     [Theory]

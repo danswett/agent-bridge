@@ -159,6 +159,17 @@ public sealed class UpdateFlowTests : IAsyncLifetime
         }
     }
 
+    // The same line coming back after a gap with no line is a change and is logged again (Copilot on #8730).
+    [Fact]
+    public void A_status_line_that_comes_back_after_none_is_logged_again()
+    {
+        string? said = null;
+        Assert.True(UpdateService.Changed(ref said, "a"));
+        Assert.False(UpdateService.Changed(ref said, "a"));
+        Assert.False(UpdateService.Changed(ref said, null));
+        Assert.True(UpdateService.Changed(ref said, "a"));
+    }
+
     [Fact]
     public async Task A_subscriber_hears_each_change_the_app_reports_and_the_app_going_away()
     {
