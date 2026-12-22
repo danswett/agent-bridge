@@ -15,16 +15,13 @@ internal sealed class FragmentMarkStore : IFragmentMarks
 {
     const int MaxFileBytes = 4 * 1024;
     readonly string folder;
-    readonly TimeProvider time;
     readonly Action<string> log;
-    sealed record Saved(string Session, int ProcessId, long ProcessStarted, long At);
+    sealed record Saved(string Session, int ProcessId, long ProcessStarted);
 
-    internal FragmentMarkStore(string hostFolder, Action<string> log) : this(hostFolder, TimeProvider.System, log) { }
-
-    internal FragmentMarkStore(string hostFolder, TimeProvider time, Action<string> log)
+    internal FragmentMarkStore(string hostFolder, Action<string> log)
     {
         folder = PrivateFolder.Ensure(Path.Combine(hostFolder, "handoff-marks"), "the handoff-marks folder", "no stopped handoff's mark outlives a restart");
-        (this.time, this.log) = (time, log);
+        this.log = log;
     }
 
     // #9132 review: a folder that cannot be opened or made private leaves the marks in memory only, never the host down.
@@ -46,7 +43,7 @@ internal sealed class FragmentMarkStore : IFragmentMarks
         {
             using (var stream = PrivateFolder.CreateNew(temp))
             {
-                stream.Write(JsonSerializer.SerializeToUtf8Bytes(new Saved(mark.Session, mark.ProcessId, mark.ProcessStarted.UtcTicks, time.GetUtcNow().UtcTicks)));
+                stream.Write(JsonSerializer.SerializeToUtf8Bytes(new Saved(mark.Session, mark.ProcessId, mark.ProcessStarted.UtcTicks)));
                 stream.Flush(true);
             }
             File.Move(temp, file, true);
@@ -92,7 +89,7 @@ internal sealed class FragmentMarkStore : IFragmentMarks
         try
         {
             var saved = JsonSerializer.Deserialize<Saved>(bytes);
-            return saved is { Session.Length: > 0, ProcessId: > 0 } && Ticks(saved.ProcessStarted) && Ticks(saved.At) ? saved : null;
+            return saved is { Session.Length: > 0, ProcessId: > 0 } && Ticks(saved.ProcessStarted) ? saved : null;
         }
         catch (JsonException) { return null; }
     }

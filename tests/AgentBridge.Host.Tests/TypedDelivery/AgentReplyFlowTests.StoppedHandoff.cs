@@ -227,16 +227,16 @@ public sealed partial class AgentReplyFlowTests
         var dir = Path.Combine(Path.GetTempPath(), "marks-" + Guid.NewGuid().ToString("N")[..8]);
         try
         {
-            var store = new AgentBridge.Host.FragmentMarkStore(dir, clock, _ => { });
+            var store = new AgentBridge.Host.FragmentMarkStore(dir, _ => { });
             store.Save(new FragmentMark(CodexId, live.Id, live.StartedAt!.Value));
             store.Save(new FragmentMark("c0de0000-0000-4000-8000-0000000000ff", 402, Fixture.T0.AddHours(-2)));
             clock.Advance(TimeSpan.FromDays(8));
             console.Rows = CodexIdle("journal envelope q1 left");
             var restarted = Replier();
-            restarted.UseMarks(new AgentBridge.Host.FragmentMarkStore(dir, clock, _ => { }));
+            restarted.UseMarks(new AgentBridge.Host.FragmentMarkStore(dir, _ => { }));
             var next = await restarted.ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
             Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
-            Assert.Equal([CodexId], new AgentBridge.Host.FragmentMarkStore(dir, clock, _ => { }).All().Select(m => m.Session));
+            Assert.Equal([CodexId], new AgentBridge.Host.FragmentMarkStore(dir, _ => { }).All().Select(m => m.Session));
         }
         finally { try { Directory.Delete(dir, true); } catch (IOException) { } }
     }

@@ -1,18 +1,16 @@
 using AgentBridge.Host;
 using AgentBridge.Host.Delivery;
-using Microsoft.Extensions.Time.Testing;
 using Xunit;
 
 // #8623: a stopped handoff's occupied mark is read back after a restart, removed when dropped, and never restored once stale or unreadable.
 public sealed class FragmentMarkStoreTests : IDisposable
 {
     readonly string root = Path.Combine(Path.GetTempPath(), "handoff-marks-" + Guid.NewGuid().ToString("N")[..8]);
-    readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 21, 8, 0, 0, TimeSpan.Zero));
     readonly List<string> logs = [];
 
     public void Dispose() { try { Directory.Delete(root, true); } catch (IOException) { } }
 
-    FragmentMarkStore Open() => new(root, time, logs.Add);
+    FragmentMarkStore Open() => new(root, logs.Add);
     static FragmentMark Mark(string session = "c0de0000-0000-4000-8000-000000000012") =>
         new(session, 400, new DateTimeOffset(2026, 12, 21, 7, 0, 0, TimeSpan.Zero));
 
@@ -26,6 +24,11 @@ public sealed class FragmentMarkStoreTests : IDisposable
         Assert.Single(Open().All());
         Open().Drop(mark.Session);
         Assert.Empty(Open().All());
+        // #9132 review: a mark saved before the unused time was dropped still reads back.
+        Open().Save(mark);
+        var file = Assert.Single(Directory.GetFiles(Path.Combine(root, "handoff-marks"), "*.json"));
+        File.WriteAllText(file, $$"""{"Session":"{{mark.Session}}","ProcessId":400,"ProcessStarted":{{mark.ProcessStarted.UtcTicks}},"At":{{mark.ProcessStarted.UtcTicks}}}""");
+        Assert.Equal(mark, Assert.Single(Open().All()));
     }
 
     // Copilot review (#9132): age alone never removes a mark (only its process going does, judged by the reply service); one that
@@ -36,7 +39,6 @@ public sealed class FragmentMarkStoreTests : IDisposable
         var store = Open();
         var old = Mark("old-session");
         store.Save(old);
-        time.Advance(TimeSpan.FromDays(8));
         var fresh = Mark();
         store.Save(fresh);
         File.WriteAllText(Path.Combine(root, "handoff-marks", new string('a', 32) + ".json"), "{");
@@ -53,7 +55,7 @@ public sealed class FragmentMarkStoreTests : IDisposable
         var store = Open();
         var folder = Path.Combine(root, "handoff-marks");
         store.Save(Mark("s"));
-        File.WriteAllText(Assert.Single(Directory.GetFiles(folder)), $$"""{"Session":"s","ProcessId":1,"ProcessStarted":{{long.MaxValue}},"At":{{time.GetUtcNow().UtcTicks}}}""");
+        File.WriteAllText(Assert.Single(Directory.GetFiles(folder)), $$"""{"Session":"s","ProcessId":1,"ProcessStarted":{{long.MaxValue}}}""");
         var fresh = Mark();
         store.Save(fresh);
         File.WriteAllBytes(Path.Combine(folder, new string('c', 32) + ".json"), new byte[4 * 1024 + 1]);
