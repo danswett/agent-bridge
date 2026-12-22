@@ -69,7 +69,9 @@ public sealed partial class ReplyService
             if (screen.Rows is not { } rows || Find(t.Agent, rows, rows.Count, t.Owned, screen.Cursor) is not { } box) { return "composer-unverified"; }
             if (box.Empty && (!t.Pressed || t.Lost)) { return EmptiedUnpressed; }
             if (box.Empty && !t.Unchanged()) { return TranscriptAdvanced; }
-            if (box.Empty && probed) { return null; }
+            // #8962 review: trimmed rows hide a person's space past the cursor, so after the Ctrl+E look only a known cursor on the
+            // box's first cell credits the clear (Find already reads any other known cursor as a box not empty).
+            if (box.Empty && probed) { return screen.Cursor == new ScreenCell(2, box.Rows[1].Row) ? null : "composer-unverified"; }
             // Copilot review (#8962): Ctrl+U erased only up to the cursor, so a person's space after it still reads as an empty
             // box. Ctrl+E alone, held to the empty box's first cell, moves past any such space; a box no longer empty is not ours.
             if (box.Empty && (round > WithdrawRounds || screen.Cursor != new ScreenCell(2, box.Rows[1].Row) || t.Fence() is not null)) { return "composer-unverified"; }
