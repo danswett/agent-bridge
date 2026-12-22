@@ -158,11 +158,11 @@ jobs:
     env:
       # A landing train's candidate (docs/design/landing-train.md, slice T4): the pull request the train opens from landing/NAME so
       # that this ring tests a batch's tree. It is known by its author and its head branch together, both from the event: the train's
-      # login (repository variable AB_LANDING_TRAIN_LOGIN; unset, no pull request is a candidate), this repository, a landing/ head.
+      # login (repository variable AB_LANDING_TRAIN_LOGIN; unset, none is a candidate), which must be a bot's, this repository, a landing/ head.
       # No label and nothing in its tree can claim it. A candidate skips two steps below, the wait for review receipts and the size
       # cap, because it is several reviewed pull requests at once. It is never merged: the merge rule still wants receipts on its
       # head and still sizes it. An expression, not a step: the value is 'true' or 'false' and no script reads the event.
-      LANDING_CANDIDATE: ${{ github.event_name == 'pull_request' && vars.AB_LANDING_TRAIN_LOGIN != '' && github.event.pull_request.user.login == vars.AB_LANDING_TRAIN_LOGIN && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'landing/') }}
+      LANDING_CANDIDATE: ${{ github.event_name == 'pull_request' && vars.AB_LANDING_TRAIN_LOGIN != '' && github.event.pull_request.user.login == vars.AB_LANDING_TRAIN_LOGIN && github.event.pull_request.user.type == 'Bot' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'landing/') }}
     steps:
       # On the release pool's and the pull-request light lane's Windows runners, bash must be Git's, not WSL's launcher in System32
       # (as in product-complete): the release check, reuse-head and the silent-revert guard run bash.

@@ -260,7 +260,7 @@ A docs-only draft runs just `plan` and the gate.
 **A landing train's candidate** (docs/design/landing-train.md, slice T4; nothing opens one yet). The train will test a
 batch as a pull request from `landing/NAME` into main, so the ring every pull request gets tests the batch's tree. The
 plan job's `LANDING_CANDIDATE` value (an expression, no script) knows that pull request by its author and its head branch together, both from
-the event: the login in the repository variable `AB_LANDING_TRAIN_LOGIN` (unset, no pull request is a candidate), this
+the event: the login in the repository variable `AB_LANDING_TRAIN_LOGIN` (unset, none is a candidate; the author must be a bot, so a person's login set there matches nothing), this
 repository, and a `landing/` head. No label and nothing in the tree can claim it. A candidate skips two plan steps only:
 the wait for review receipts below, and the size cap above (it is several reviewed pull requests at once). Every job, gate
 and runner choice is the same as for any ready pull request. A candidate is never merged: the merge rule is unchanged, so

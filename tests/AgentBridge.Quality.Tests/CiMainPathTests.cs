@@ -198,7 +198,7 @@ public sealed class CiMainPathTests
         var steps = ((YamlSequenceNode)plan["steps"]).Children.Cast<YamlMappingNode>().ToList();
         var env = (YamlMappingNode)plan["env"];
         Assert.Equal(["LANDING_CANDIDATE"], env.Children.Keys.Select(k => k.ToString()));
-        Assert.Equal("${{ github.event_name == 'pull_request' && vars.AB_LANDING_TRAIN_LOGIN != '' && github.event.pull_request.user.login == vars.AB_LANDING_TRAIN_LOGIN"
+        Assert.Equal("${{ github.event_name == 'pull_request' && vars.AB_LANDING_TRAIN_LOGIN != '' && github.event.pull_request.user.login == vars.AB_LANDING_TRAIN_LOGIN && github.event.pull_request.user.type == 'Bot'"
             + " && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.event.pull_request.head.ref, 'landing/') }}", env["LANDING_CANDIDATE"].ToString());
 
         var readers = steps.Where(s => s.Children.TryGetValue("if", out var i) && i.ToString().Contains("LANDING_CANDIDATE", StringComparison.Ordinal)).ToList();
