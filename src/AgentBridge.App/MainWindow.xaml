@@ -250,7 +250,7 @@
                                                     AutomationProperties.AccessibilityView="Raw" />
                                                 <StackPanel Grid.Column="1" Spacing="2">
                                                     <!-- The status in the name's own style, so the two share line 1's baseline. -->
-                                                    <local:FleetSection Spacing="2" AutomationProperties.Name="Header">
+                                                    <local:FleetSection Spacing="2" IsTabStop="True" UseSystemFocusVisuals="True" AutomationProperties.Name="Header">
                                                         <Grid ColumnSpacing="12">
                                                             <Grid.ColumnDefinitions>
                                                                 <ColumnDefinition Width="*" />
@@ -270,7 +270,7 @@
                                                     </local:FleetSection>
                                                     <!-- Health: one word and a shape icon, never colour alone; its not-reported form until the
                                                          roster reports health (F3). Its place is kept, so a refresh moves nothing. -->
-                                                    <local:FleetSection Spacing="2" Margin="0,8,0,0" AutomationProperties.Name="Health">
+                                                    <local:FleetSection Spacing="2" Margin="0,8,0,0" IsTabStop="True" UseSystemFocusVisuals="True" AutomationProperties.Name="Health">
                                                         <StackPanel
                                                             Orientation="Horizontal"
                                                             Spacing="6"
