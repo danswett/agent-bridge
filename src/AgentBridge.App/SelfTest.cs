@@ -352,13 +352,17 @@ static partial class SelfTest
             await CheckMessageTimes(window, main, Check);
             await CheckHistoryScrollBudget(window, main, demo, Check, result);
             await CheckHistoryLine(window, main, demo, Check);
+            CheckLayoutCycleTrace(window, Check);
 
         launch:
             if (!Stage("launch")) { goto approve; }
             // Launch a session from the Launch page: it starts, its row appears, and Open goes to it.
             window.ShowPage("launch");
-            var ready = await Until(() => launch.ShowForm && launch.Machines.Count == 2 && ById<Button>(window.RootElement, "LaunchButton") is { IsEnabled: true }, TimeSpan.FromSeconds(10));
+            // Both demo machines can launch; the relay's offline one is listed too, but cannot be picked (ui.md §6.15 rule 2).
+            var ready = await Until(() => launch.ShowForm && launch.Machines.Count(c => c.Why is null) == 2 && ById<Button>(window.RootElement, "LaunchButton") is { IsEnabled: true }, TimeSpan.FromSeconds(10));
             Check(ready, "offers both machines on the Launch page");
+            Check(main.OfflineMachines.All(o => launch.Machines.Any(c => c.Value == o.Id && c.Disabled && c.Why is { Length: > 0 })),
+                $"lists each offline machine on the Launch page, unpickable and saying why ({string.Join(", ", launch.Machines.Select(c => $"{c.Label}: {c.Why ?? "ready"}{(c.Disabled ? ", disabled" : "")}"))})");
             // Wider than a page's column, which is where they once spilled off the right edge.
             Resize(window, 1000, 900);
             await Task.Delay(700);
@@ -964,10 +968,14 @@ static partial class SelfTest
         window.ShowPage("machines");
         // The window's timer is not started in a self-test: the roster is read here, as showing the page would.
         await main.ReadRosterAsync();
-        List<Grid> Rows() => Find<Grid>(window.RootElement).Where(g => AutomationProperties.GetAutomationId(g) == "MachineRow" && g.ActualHeight > 0).ToList();
+        // Visible: the machine list kept until a roster is read is collapsed once it is, and its rows keep their last height.
+        List<Grid> Rows() => Find<Grid>(window.RootElement).Where(g => AutomationProperties.GetAutomationId(g) == "MachineRow" && Visible(g)).ToList();
         await Until(() => main.FleetCards.Count > 0 && Rows().Count == main.FleetCards.Count, TimeSpan.FromSeconds(5));
         var rows = Rows();
         check(rows.Count == main.FleetCards.Count && rows.Count >= 4, $"draws a card for every machine in the roster on the Fleet page ({rows.Count} of {main.FleetCards.Count})");
+        var unnamed = rows.Where(r => FrameworkElementAutomationPeer.CreatePeerForElement(r) is not { } p || p.GetAutomationControlType() != AutomationControlType.Group || p.GetName() != ById<TextBlock>(r, "MachineName")?.Text)
+            .Select(r => ById<TextBlock>(r, "MachineName")?.Text ?? "?").ToList();
+        check(unnamed.Count == 0, $"makes each machine's card a group named for the machine (rule 15){(unnamed.Count > 0 ? $": not {string.Join(", ", unnamed)}" : "")}");
         var crooked = new List<string>();
         foreach (var row in rows)
         {
@@ -981,7 +989,7 @@ static partial class SelfTest
         check(crooked.Count == 0, $"aligns each machine's icon and status with its name's line, inside the row{(crooked.Count > 0 ? $": not {string.Join(", ", crooked)}" : "")}");
         var facts = rows.Select(r => ById<TextBlock>(r, "MachineFacts")?.Text ?? "").ToList();
         check(facts.All(f => f.Split(" · ").Length <= 2 && !f.Contains("read-only", StringComparison.OrdinalIgnoreCase) && !f.EndsWith('.')), $"keeps every machine row to two facts, with no sentence ({string.Join(" | ", facts)})");
-        var buttons = rows.SelectMany(r => Find<Button>(r)).Where(b => b.Visibility == Visibility.Visible && b.ActualHeight > 0).ToList();
+        var buttons = rows.SelectMany(r => Find<Button>(r)).Where(b => b.Visibility == Visibility.Visible && b.ActualHeight > 0 && AutomationProperties.GetAutomationId(b) != "RunningOpen").ToList();
         var heights = buttons.Select(b => Math.Round(b.ActualHeight)).Distinct().ToList();
         check(buttons.Count > 0 && buttons.All(b => b.Style == buttons[0].Style) && heights.Count == 1, $"gives every button on the Machines page one style ({buttons.Count} buttons, heights {string.Join(", ", heights)})");
         var grid = Find<CardGrid>(window.RootElement).FirstOrDefault();
