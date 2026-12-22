@@ -100,6 +100,19 @@ public class CopilotOtherBoxTests
     }
 
     [Fact]
+    public void A_box_whose_key_hints_changed_after_it_was_read_takes_neither_send()
+    {
+        var box = CopilotFormScreen.OpenOther(Open(), Form, new ScreenCell(2, BoxRow + 1))!;
+        var words = CopilotPlanner.OtherWords(box, "violet").Send!;
+        var submit = CopilotPlanner.OtherSubmit(box, "violet")!;
+        static bool Holds(KeySend send, List<string> rows, ScreenCell cursor) =>
+            send.Expect!.All(e => e.Row < rows.Count && rows[e.Row].TrimEnd(' ') == e.Text) && send.Checks!.All(c => c.Passes(rows, cursor));
+        const string NoAccept = " ↑/↓ select · ctrl+d decline · esc cancel";
+        Assert.False(Holds(words, With(r => r[12] = NoAccept), new(2, BoxRow + 1)));
+        Assert.False(Holds(submit, With(r => r[12] = NoAccept, "❯ violet"), new(8, BoxRow + 1)));
+    }
+
+    [Fact]
     public void The_words_are_typed_only_into_the_empty_box_as_read_and_Enter_goes_only_once_the_box_reads_as_them()
     {
         var box = CopilotFormScreen.OpenOther(Open(), Form, new ScreenCell(2, BoxRow + 1))!;
