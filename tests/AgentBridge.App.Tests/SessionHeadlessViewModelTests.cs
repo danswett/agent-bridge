@@ -79,6 +79,25 @@ public sealed class SessionHeadlessViewModelTests
         Assert.Equal(notice is null ? [] : [(notice, Tone.Warn)], said);
     }
 
+    // Removed before the reply, the card can no longer say anything, so whatever the reply says is the press's only answer: a success, and a
+    // refusal that left the console alone, still reach the notice, once.
+    [Theory]
+    [InlineData("converted", null, null, Tone.Ok, "Fix the build: Converted to headless on Test PC.")]
+    [InlineData("refused", "in-turn", false, Tone.Warn, "Fix the build: Not converted: it is in a turn; try again once it is between turns.")]
+    public async Task A_reply_after_the_card_went_is_said_in_the_notice_once_whatever_the_console_did(string outcome, string? reason, bool? exited,
+        Tone tone, string notice)
+    {
+        var reply = new TaskCompletionSource<JsonElement>();
+        var said = new List<(string, Tone)>();
+        var model = new SessionHeadlessViewModel(() => reply.Task, () => true, () => "Test PC", () => "Fix the build", (t, k) => said.Add((t, k)));
+        var press = model.PressAsync();
+        model.Removed();
+        reply.SetResult(JsonSerializer.SerializeToElement(new { outcome, reason, exited }));
+        await press;
+        model.Removed();
+        Assert.Equal([(notice, tone)], said);
+    }
+
     // A host error is Bad and says nothing of the console: it follows the card into the notice once, whichever comes first.
     [Theory]
     [InlineData(true)]
