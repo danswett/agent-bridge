@@ -45,6 +45,13 @@ A sender must be able to tell accepted-but-never-rung mail from mail that was ru
    and records the range again. So nothing is lost while the mail is still queued. The only way to
    lose it for good is a TTL drop before that pass, so after a start the host runs no TTL expiry
    for a session until that session's first doorbell pass has finished.
+   **Concurrent writers.** The sidecar is shared by every session, so each change to it (recording
+   a range, dropping read or removed mail, closing on a ring, a tombstone, pruning) is one
+   read-modify-write under a single host-wide sidecar lock, not a session's ingest lock: the writer
+   takes the lock, loads the current sidecar, applies its change, writes a temporary file under a
+   name unique to that write, renames it over `unrung.txt`, and only then releases the lock. Two
+   sessions' doorbell passes therefore serialize, and neither can rename a copy that lacks the
+   other's range.
 2. **Where it is kept: a sidecar, never the journal.** The ranges live in `mailbox\unrung.txt`,
    MACed with the journal's HMAC key. The journal gains no record type and no drop reason, so an
    older host replaying this journal parses only what it already knows. A new journal record
@@ -90,7 +97,8 @@ Size: the sidecar and its MAC, the closure rule, three readers of it, and tests.
 260 WHOLE.
 
 Tests (fakes only, no live inbox.db): a narrow console keeps one range per new range and none per
-pass, across a restart, with no journal line; a crash after acceptance but before the sidecar
+pass, across a restart, with no journal line; two sessions refused for width at once both keep
+their ranges (a fake that interleaves the two passes between load and rename); a crash after acceptance but before the sidecar
 rename (and one that leaves a torn temporary file) re-records the range on the first pass after
 restart, before any TTL expiry of that session's mail; a console that narrows after a sighted ring records
 only the newer messages; an altered sidecar names nothing; a later ring closes it only once
