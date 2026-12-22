@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -38,17 +39,55 @@ internal static class UpdateLabVerdictCommand
         return UpdateLabVerdict.ExitCode(result.Verdict, mode);
     }
 
-    // Each output is its own file: --out and --summary never name each other or either receipt read.
+    // Each output is its own file: --out and --summary never name each other or either receipt read,
+    // not by a symbolic link (resolved to its final target), a hard link (same file identity) or a
+    // name differing only in case. Case is always ignored: refusing two distinct files on a
+    // case-sensitive disk costs a rerun, whereas missing an alias rewrites a receipt.
     internal static void RejectAliases(Dictionary<string, string> options)
     {
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        var named = new[] { "out", "summary", "run", "samples" }
-            .Where(options.ContainsKey).Select(name => (name, path: Path.GetFullPath(options[name]))).ToList();
+        var named = new[] { "out", "summary", "run", "samples" }.Where(options.ContainsKey).Select(name =>
+        {
+            var path = Resolved(options[name]);
+            return (name, path, id: Identity(path));
+        }).ToList();
         for (var i = 0; i < named.Count && named[i].name is "out" or "summary"; i++)
             for (var j = i + 1; j < named.Count; j++)
-                if (string.Equals(named[i].path, named[j].path, comparison))
+                if (string.Equals(named[i].path, named[j].path, StringComparison.OrdinalIgnoreCase)
+                    || (named[i].id is { } id && id == named[j].id))
                     throw new ArgumentException($"--{named[i].name} and --{named[j].name} name the same file.");
     }
+
+    static string Resolved(string path)
+    {
+        var full = Path.GetFullPath(path);
+        try { return new FileInfo(full).ResolveLinkTarget(returnFinalTarget: true)?.FullName ?? full; }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return full; }
+    }
+
+    // The volume and file index of an existing file, which hard links share; null where it cannot be read
+    // (no such file yet, or not Windows, where the update lab does not run).
+    static (uint Volume, ulong Index)? Identity(string path)
+    {
+        if (!OperatingSystem.IsWindows() || !File.Exists(path)) return null;
+        try
+        {
+            using var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            return GetFileInformationByHandle(handle, out var info) ? (info.VolumeSerialNumber, ((ulong)info.FileIndexHigh << 32) | info.FileIndexLow) : null;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileInformation
+    {
+        public uint FileAttributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime, LastAccessTime, LastWriteTime;
+        public uint VolumeSerialNumber, FileSizeHigh, FileSizeLow, NumberOfLinks, FileIndexHigh, FileIndexLow;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file, out FileInformation information);
 
     static UpdateLabResult Judge(string runFile, string samplesFile, long limit, out JsonElement? record)
     {

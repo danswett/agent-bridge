@@ -29,6 +29,31 @@ public sealed class UpdateLabVerdictCommandTests : IDisposable
         Assert.Empty(Directory.EnumerateFileSystemEntries(scratch));
     }
 
+    // A link is another name for the receipt: writing --out or --summary through it would rewrite the run record.
+    [Theory]
+    [InlineData("hard", "out")]
+    [InlineData("hard", "summary")]
+    [InlineData("symbolic", "out")]
+    [InlineData("case", "out")]
+    public void An_output_that_is_a_link_to_a_receipt_is_refused_and_the_receipt_kept(string link, string output)
+    {
+        var run = Path.Combine(scratch, "run.json");
+        File.WriteAllText(run, "receipt");
+        var alias = Path.Combine(scratch, link == "case" ? "RUN.JSON" : "alias.json");
+        if (link == "hard" && (!OperatingSystem.IsWindows() || !CreateHardLink(alias, run, IntPtr.Zero))) return;
+        if (link == "symbolic")
+            try { File.CreateSymbolicLink(alias, run); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return; }
+        string[] args = ["update-lab-verdict", "--run", run, "--samples", Path.Combine(scratch, "s"), "--mode", "gate",
+            "--out", output == "out" ? alias : Path.Combine(scratch, "o"), .. output == "summary" ? new[] { "--summary", alias } : []];
+        using var writer = new StringWriter();
+        Assert.Equal($"--{output} and --run name the same file.", Assert.Throws<ArgumentException>(() => Program.Run(args, writer)).Message);
+        Assert.Equal("receipt", File.ReadAllText(run));
+    }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateHardLink(string fileName, string existingFileName, IntPtr securityAttributes);
+
     (int Exit, string Summary, JsonElement Result) Verdict(string mode, string? run, string? samples, params string[] more)
     {
         var (runFile, samplesFile, resultFile) = (Path.Combine(scratch, "run.json"), Path.Combine(scratch, "samples.jsonl"), Path.Combine(scratch, "result.json"));
