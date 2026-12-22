@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.App.Core.Feedback;
 using AgentBridge.Local;
@@ -657,7 +657,8 @@ public partial class App : Application
     }
 
     // The old window's side: once a take-over says it is ready, the window keeps its place and lets go, then quits.
-    // Heard once; a take-over that gave up meanwhile (no longer holding .next) leaves this window as it is.
+    // Heard each time until this window quits; it acts only on an offer it accepts, so a take-over that gave up
+    // meanwhile leaves this window as it is, and one that accepted cannot give up.
     void ListenForTakeOver(string appData)
     {
         takeOverReady = new EventWaitHandle(false, EventResetMode.AutoReset, NamedHandoverSignals.ReadyName(single.Name));
@@ -665,14 +666,14 @@ public partial class App : Application
         // Unguarded on purpose, as the update quit: a hand-over that fails midway must end this process, never strand two.
         takeOverWait = ThreadPool.RegisterWaitForSingleObject(takeOverReady, (_, _) => queue.TryEnqueue(() =>
         {
-            if (quitting || !NamedHandoverSignals.Waiting(single.Name)) { return; }
+            if (quitting || !NamedHandoverSignals.Accept(single.Name)) { return; }
             AppLog.Write("window hand-over: a take-over is ready; letting go");
             WindowHandover.HandOver(() =>
             {
                 window?.SavePlacement();
                 new WindowView(window?.IsShown == true).Save(ViewFile(appData));
             }, single.ReleaseMain, Quit, AppLog.Write);
-        }), null, Timeout.Infinite, executeOnlyOnce: true);
+        }), null, Timeout.Infinite, executeOnlyOnce: false);
     }
 
     string ViewFile(string appData) => Path.Combine(appData, $"{options.Profile}-view.json");

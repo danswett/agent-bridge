@@ -1,18 +1,30 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 
 namespace AgentBridge.App.Core;
 
 // The named objects of a profile's window hand-over (#8404), beside its single-instance lock
 // (Local\<name>): the next window's own lock (.next), so one take-over runs at a time, and its
-// "ready" signal (.ready) to the old window. The main lock is the single-instance one, opened
+// "ready" signal (.ready) to the old window, with the offer (.offer) the old window accepts or the
+// take-over withdraws, exactly one of the two. The main lock is the single-instance one, opened
 // unowned by the new app; a lock abandoned by an old window that died counts as let go.
 public sealed class NamedHandoverSignals(string name, Mutex main) : IHandoverSignals, IDisposable
 {
     readonly EventWaitHandle ready = new(false, EventResetMode.AutoReset, ReadyName(name));
+    readonly Semaphore offer = new(0, 1, OfferName(name));
     Mutex? next;
     bool nextHeld;
 
     public static string ReadyName(string name) => $@"Local\{name}.ready";
+    static string OfferName(string name) => $@"Local\{name}.offer";
+
+    // The old window's side: takes the offer of a take-over still waiting, so it can no longer give up.
+    // An offer left by a take-over that is gone (no longer holding .next) is not taken.
+    public static bool Accept(string name)
+    {
+        if (!Waiting(name)) { return false; }
+        using var offer = new Semaphore(0, 1, OfferName(name));
+        return offer.WaitOne(0);
+    }
 
     // Whether a take-over holds .next, so is still waiting for this window to let go. Asked of a lock this thread never holds.
     public static bool Waiting(string name)
@@ -33,7 +45,15 @@ public sealed class NamedHandoverSignals(string name, Mutex main) : IHandoverSig
         return nextHeld;
     }
 
-    public void SayReady() => ready.Set();
+    public void SayReady()
+    {
+        // One offer at most: drop any left by a take-over that died before withdrawing it (this one holds .next).
+        offer.WaitOne(0);
+        offer.Release();
+        ready.Set();
+    }
+
+    public bool Withdraw() => offer.WaitOne(0);
 
     public bool TakeMain(TimeSpan wait)
     {
@@ -48,6 +68,7 @@ public sealed class NamedHandoverSignals(string name, Mutex main) : IHandoverSig
             catch (ApplicationException) { }
         next?.Dispose();
         ready.Dispose();
+        offer.Dispose();
     }
 }
 

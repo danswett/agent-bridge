@@ -1,4 +1,4 @@
-namespace AgentBridge.App.Core;
+﻿namespace AgentBridge.App.Core;
 
 // When the app window may be swapped for a newer version's (#8404, D4): at once if it is not in
 // front; otherwise after 30 s with no input; in any case 10 minutes after the version was prepared.
@@ -28,6 +28,8 @@ public interface IHandoverSignals
     bool ClaimNext();
     void SayReady();
     bool TakeMain(TimeSpan wait);
+    // Takes back the ready offer; false once the old window has accepted it and is letting go.
+    bool Withdraw();
 }
 
 // The swap itself (#8404). The new version's app loads hidden while the old window stays up, says
@@ -48,7 +50,14 @@ public static class WindowHandover
         signals.SayReady();
         // An old window that does not let go within the gap is one that cannot hand over (an
         // older version, or a hung one): it stays, and the supervisor closes it the ordinary way.
-        if (!signals.TakeMain(Gap)) { log($"window take-over: the old window did not let go within {Gap.TotalSeconds:0} s; it stays"); return HandoverOutcome.OldStayed; }
+        if (!signals.TakeMain(Gap))
+        {
+            if (signals.Withdraw()) { log($"window take-over: the old window did not let go within {Gap.TotalSeconds:0} s; it stays"); return HandoverOutcome.OldStayed; }
+            // Accepted as the gap ran out: the old window is saving its view and will let go (or die,
+            // which lets go too), so this one stays to show rather than leave no window at all.
+            log("window take-over: the old window accepted as the gap ran out; waiting for it to let go");
+            signals.TakeMain(Timeout.InfiniteTimeSpan);
+        }
         show();
         log("window take-over: shown");
         return HandoverOutcome.Shown;
