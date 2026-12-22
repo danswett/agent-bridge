@@ -376,8 +376,8 @@ How the host's `Session` maps to what the daemon kept, where the two differ:
   `own`'s. That holds for the card text, the activity line, the trail and the "finished"
   push (stage 5b). A main agent with no words of its own shows none, never the delegate's.
   This is a deliberate difference from agent-ha-bridge, which by the owner's decision of
-  2026-11-01 keeps showing the latest writer's. The shadow labels it `main-agent-only (#175)`
-  ([host-shadow.md](host-shadow.md)). The connector reads each session **before** the
+  2026-11-01 keeps showing the latest writer's. The shadow labelled it `main-agent-only (#175)`.
+  The connector reads each session **before** the
   protocol's 40 KiB budget (`ISessionSource.GetForms`), within the field limits only.
   `SessionBudget.Fit` trims the fields older clients ignore first, `own` among them, so in a
   session over it the budgeted form can have lost the main agent's reply while a delegate's
@@ -1317,9 +1317,8 @@ does, so the usage sensors are compared too. Each topic is reported `same`, `dif
 with a note where the difference is by design (the launch card, whose choices are the launcher's, which a shadow does not ask for; the update buttons, as a shadow looks for no release; the transfer controls; the answer and
 stop controls when the host cannot use them; usage when no reading was given). It needs `baseUrl` and the stored token but not
 `enabled`, and it ignores G5: it is the one thing that is meant to run while the daemon does,
-for the week of shadow running before a machine's cutover (§10 stage 4). It complements
-`agent-bridge-host shadow`, which compares what the host *knows* with the daemon's local state
-files; `ha shadow` compares what each would *publish* to Home Assistant.
+for the week of shadow running before a machine's cutover (§10 stage 4). `ha shadow` compares
+what each would *publish* to Home Assistant.
 
 ## Lifecycle
 

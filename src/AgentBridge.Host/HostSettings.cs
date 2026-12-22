@@ -31,13 +31,11 @@ namespace AgentBridge.Host;
 //
 // delivery.readOnly: a host that only shows sessions, and takes no answer, reply, stop, launch,
 // approval or transfer from another device, whatever agent-ha-bridge is doing (ReadOnlyGate). Off
-// when absent; on for the shadow host (docs/host-shadow.md). A value that is not true or false,
-// or a file that cannot be read, turns it on.
+// when absent. A value that is not true or false, or a file that cannot be read, turns it on.
 //
 // push.enabled: whether this machine sends Web Push notifications to the account's phones (on
-// when absent). Off for a machine that should be seen but never heard from, as the shadow host
-// beside agent-ha-bridge is (docs/host-shadow.md). A value that is not true or false, or a file
-// that cannot be read, turns it off.
+// when absent). Off for a machine that should be seen but never heard from. A value that is not
+// true or false, or a file that cannot be read, turns it off.
 //
 // usage: how agents' allowances are read (UsageSettings): whether at all, the pace, and further
 // Copilot accounts. What is wrong is said, and read in the direction that does least.

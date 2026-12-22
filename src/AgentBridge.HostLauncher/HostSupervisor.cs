@@ -5,7 +5,7 @@ namespace AgentBridge.HostLauncher;
 // Starts the host again after it crashed (#106), a few times, sooner rather than later, then
 // gives up and says so. Task Scheduler's restart-on-failure was meant to do this, but it acts only
 // when the task fails to launch, never when its process exits with an error: on 2026-10-30 a
-// shadow host crashed (#103's cause) and its task sat Ready, 0xE0434352, for hours, the machine
+// host crashed (#103's cause) and its task sat Ready, 0xE0434352, for hours, the machine
 // dark on every phone.
 //
 // The exit-code contract: everything the host does on purpose ends with a small code (0 stopped,

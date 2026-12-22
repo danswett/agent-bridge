@@ -114,8 +114,7 @@ public sealed class PushFlowTests : IAsyncLifetime
 
     JsonElement Open(FakePushService.Push p) => JsonDocument.Parse(WebPushCrypto.Decrypt(p.Body, browser, auth)).RootElement.GetProperty("notification");
 
-    // The shadow host beside agent-ha-bridge (docs/host-shadow.md): seen from the phone, never
-    // heard from, since agent-ha-bridge already notifies it.
+    // A machine seen from the phone but never heard from.
     [Fact]
     public async Task A_machine_with_notifications_off_offers_none_says_so_to_a_phone_that_asks_and_sends_nothing()
     {

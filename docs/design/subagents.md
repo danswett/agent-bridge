@@ -254,8 +254,7 @@ Details: [ha-connector.md](../ha-connector.md), stage 1 and stage 2.
 shadow compares with the daemon's, so a real parser mismatch is never waived. What changed
 is what the HA connector projects. While the two sides agree on the latest writer's text
 and it is a sub-agent's, the host's card shows the main agent's instead. The shadow labels
-that `main-agent-only (#175)`, as an intentional known difference
-([host-shadow.md](../host-shadow.md)). `reasoning` is not compared.
+that `main-agent-only (#175)`, as an intentional known difference. `reasoning` is not compared.
 
 ## 8. Questions for the owner (decided)
 

@@ -114,7 +114,7 @@ PR:
 |---|---|---|
 | **#37** | Hook intake | The host consumes `agent-bridge-hook`'s spool and keeps its heartbeat. It writes the Claude and Codex registrations and the Codex approval marker. `agent-bridge-host hook --fallback` prints the fixed safe reply |
 | **#38** | Migrate and roll back | `agent-bridge-host migrate [--dry-run]` and `agent-bridge-host rollback`. Migrate disables (not deletes) `AgentBridgeDaemon_<id>`, moves the hook fallback to the host, imports `newSession.*` into `launch.*`, refuses on the publication writer, and never writes `~/.agent-ha-bridge`. Rollback restores registrations, instruction blocks and config byte for byte |
-| **#40** | Shadow comparison (#63, merged) | `agent-bridge-host shadow run\|once\|summary` ([host-shadow.md](host-shadow.md)): read-only, from the daemon's own files, with a daily verdict `clean`, `mismatches` or `no data` |
+| **#40** | Shadow comparison (#63, merged) | Retired with Home Assistant (#7689): the daemon migration it gated is over |
 | **#41** | Claude and Codex replies | `sessions.reply` delivers to Claude and Codex |
 | **#43** | Discovery holds | An incomplete pass holds removal, resume offers and reclaim |
 | **#44** | Sessions cannot manage their host | `host.restart` and `host.stop` from a process inside a session the host can see are refused |
@@ -405,7 +405,7 @@ Volatile files found so far: none. In run 1 (2026-10-31) B-08 was identical, byt
 | **C-02** | §13 "Never writes" | Tool | G5 keeps the host read-only while the daemon runs | Reading only; no answer, reply, end or launch is offered | `agent-bridge-rehearsal host --expect-read-only --expect-cap sessions.read --expect-no-cap sessions.answer --expect-no-cap sessions.reply --expect-no-cap sessions.stop --expect-no-cap sessions.launch --step C-02` | |
 | **C-03** | §13 "Never writes" | Tool | Leave it running for five minutes with a Copilot session open, then end the session | Not a byte of agent-ha-bridge's install, hooks or agent config changed | `agent-bridge-rehearsal baseline compare --baseline $base --step C-03` | |
 | **C-04** | §17 "Only the user" | PWA, Phone | Sign the PWA in on VM-W and on the iPhone, with the same account | Both list REHEARSAL-M | Screenshot of the PWA's machine list: `agent-bridge-rehearsal note --step C-04 --result pass --detail "listed on both" --screenshot <file>` | |
-| **S-01** | §13 "Copilot sessions from live locks" | Tool (VM-M) | **Optional, before migrating**, with agent-ha-bridge running: `agent-bridge-host shadow once`, then `agent-bridge-host shadow run` through at least an hour of use with a session of each agent, then `agent-bridge-host shadow summary --days 1` | `once` exits 0. Today's verdict is `clean`, or each mismatch is listed and explained | `agent-bridge-rehearsal note --step S-01 --result pass --detail "<verdict, minutes compared, mismatches by kind>"` | #40 |
+| **S-01** | §13 "Copilot sessions from live locks" | Tool (VM-M) | Retired: the shadow comparison was deleted with Home Assistant (#7689) | None | None | #40 |
 
 ## Phase D: migrate
 

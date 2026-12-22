@@ -30,10 +30,6 @@ public sealed class HostDecisionBoundaryTests
     static readonly HashSet<Type> Forbidden =
     [
         typeof(IHomeAssistant), typeof(HomeAssistantClient),
-        typeof(AgentBridge.Host.Shadow.IDaemonHomeAssistant),
-        typeof(AgentBridge.Host.Shadow.DaemonHaReader),
-        typeof(AgentBridge.Host.Shadow.CachedDaemonHomeAssistant),
-        typeof(AgentBridge.Host.Shadow.HomeAssistantAccess),
         typeof(ILiteLaunches), typeof(LiteLaunchLog), typeof(LaunchOwnerLog),
         typeof(McpTools.LaunchLedger), typeof(LaunchStatusLedger), typeof(LaunchRequestStore),
     ];
