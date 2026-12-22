@@ -6,8 +6,8 @@ Own-account `agent.send` and agent launch are live (Phase 1, `agents.restriction
 (owner decision, Dec 8, 2026 21:28 PT, [#6382](https://github.com/danswett/agent-bridge/issues/6382)).
 This note was written as a design investigation for #519. It refines design.md
 [§5.5](../design.md#55-command-envelope) and [§5.6](../design.md#56-authorization). Where they
-disagree, this note is the newer reasoning, and design.md will be updated once the decisions are
-made. It builds on the signed device roster proposed for #55 in PR #391,
+disagree, this note is the newer reasoning. design.md §5.6 now marks its `agent@session` rows Phase 2;
+its other sections are not yet rewritten to match the owner's answers recorded here. It builds on the signed device roster proposed for #55 in PR #391,
 [`docs/design/device-approval.md`](https://github.com/danswett/agent-bridge/blob/ed9ca862f4cbffc08dc754f9cccd64cb779f00b0/docs/design/device-approval.md)
 (revision 2, head `ed9ca862`, not yet merged). In this note, "#391 §n" means a section of that
 note, and a bare "§n" means a section of this one.

@@ -5,7 +5,8 @@
 checks below apply only with `agents.restrictions` `on`. In Phase 1, the default (`off`), agent launches follow the
 [`agents.restrictions` row in host-config.md](../host-config.md); the only authorization limits kept are the
 own-account boundary and the kill switches. Operational refusals listed there (exclusions, low disk, malformed
-settings, an approved workspace the launcher no longer has, configured extra arguments) still apply.
+settings, configured extra arguments) still apply. Until the Dec 20 code change ships, so does the refusal for an
+approved workspace the launcher no longer has; after it, that check is Phase 2 with `launch.workspaces`.
 
 **Fleet exception superseded, December 1, 2026, 21:35/21:40 PT:**
 the dispatcher/per-process-grant fleet proposal below is historical.
