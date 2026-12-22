@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -96,8 +98,22 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
     AccountKeyWrapContext Context(P1Manifest m, string recipient, string add, string hash) =>
         new(account, Generation, m.Epoch, recipient, add, hash);
 
+    // One pass at a time per store and account: overlapping creates would each stage a candidate,
+    // and the later one would overwrite a key the relay may already have committed.
+    static readonly ConditionalWeakTable<IKeyValueStore, ConcurrentDictionary<string, SemaphoreSlim>> gates = new();
+
     // One pass: Ready with the key, Waiting for a device no holder has wrapped to yet, or Unavailable.
+    // An identity whose device id is not its key's publishes nothing.
     public async Task<AccountKeyringPull> PullAsync()
+    {
+        if (Codec.Hex(SHA256.HashData(Point).AsSpan(0, 16)) != Me) return Unavailable("identity");
+        var gate = gates.GetValue(store, _ => new()).GetOrAdd(account, _ => new(1, 1));
+        await gate.WaitAsync();
+        try { return await PassAsync(); }
+        finally { gate.Release(); }
+    }
+
+    async Task<AccountKeyringPull> PassAsync()
     {
         var got = await records.GetAsync(ManifestKind, ManifestId);
         if (got.Error == "not-found") return await CreateAsync();
@@ -184,7 +200,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         var m = new P1Manifest(account, epoch, commitment, [Me], []);
         var put = await records.PutAsync(ManifestKind, ManifestId, 0, EncodeManifest(m));
         // Another device created it, or this one's earlier put landed: the next pass keeps or drops the candidate.
-        if (put.Error == "conflict") return await PullAsync();
+        if (put.Error == "conflict") return await PassAsync();
         if (put.Error is not null) return Unavailable(put.Error);
         await Keep(epoch, epochKey);
         // Its own wrap (§4), so it can recover the key if this device's storage is cleared.
