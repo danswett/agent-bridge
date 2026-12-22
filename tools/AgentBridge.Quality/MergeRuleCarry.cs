@@ -48,7 +48,7 @@ static partial class MergeRuleCommand
             if (origin.Dirty || origin.OtherRules || origin.BaseCommit is null || !SameSha(origin.Head, origin.BaseCommit)) return "the evaluator and rules are not main's";
             if (session.Main.State == "error") return "main's CI could not be read";
             fault = false;
-            if (generation != judged) return $"main's evidence now hashes to generation {generation[..16]}, not {judged[..16]}";
+            if (generation != judged) return $"superseded: main's evidence now hashes to generation {generation[..16]}, not {judged[..16]}";
             // Condition 2, from the immutable pair alone: C as GitHub stores it, its parents and its diff against its one
             // parent, every page, each entry's name and previous name. Never the pull request's file list, which follows
             // whatever its head is when read. A page that can't be read, or a diff past GitHub's 3,000 files, carries nothing.

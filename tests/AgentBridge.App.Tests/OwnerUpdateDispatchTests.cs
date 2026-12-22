@@ -330,6 +330,19 @@ public sealed class OwnerUpdateDispatchTests
         Assert.NotNull(Assert.Single(main.MachineRows).Update);
         Assert.Null(main.UpdateAnnouncement);
     }
+    [Fact]
+    public async Task Connection_events_reach_the_view_models_on_the_test_UI_turn()
+    {
+        // As on the app's UI thread: run inline on the pipe's thread, a SyncMachineRows from an
+        // update event ran beside the test's own SetOffline ("Collection was modified").
+        await using var fixture = await Fixture.OpenAsync();
+        var ui = TestUi.ForTest;
+        var turns = new List<bool>();
+        fixture.Connection.Changed += () => turns.Add(ui.OnIt);
+        await fixture.PublishAsync(fixture.Dispatch.State with { Progress = 1 });
+        Assert.NotEmpty(turns);
+        Assert.All(turns, Assert.True);
+    }
     sealed class Fixture : IAsyncDisposable
     {
         public FakeTimeProvider Clock { get; } = new(Make.T0);
@@ -343,7 +356,7 @@ public sealed class OwnerUpdateDispatchTests
         public List<string> Requests { get; } = [];
         Fixture()
         {
-            var ui = new InlineDispatcher();
+            var ui = new LockedDispatcher();
             Connection = new HostConnection(_ => Task.FromResult<IClientChannel>(Dispatch), ui);
             Machine = new Machine("desk", Connection, new CardContext
             {
