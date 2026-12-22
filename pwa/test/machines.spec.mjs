@@ -436,27 +436,44 @@ test.describe('live load wiring', () => {
   });
 
   // Q13 P3: on a phone the note sits in a narrow column; however long it is, the slot keeps its
-  // height so a record arriving mid-press still leaves the button where the press began.
+  // height so a record arriving mid-press still leaves the button where the press began. The
+  // measured note comes only from Fleet's look at a machine whose own link is not open (#8940).
   for (const [width, scale] of [[320, 100], [360, 100], [320, 200]]) {
-    for (const [name, record] of [['fresh', {}], ['stale', { ageMs: 15001 }], ['measured', { measuredAgoMs: 59 * 60000 }]]) {
+    for (const [name, record] of [['fresh', {}], ['stale', { ageMs: 15001 }], ['measured', null]]) {
       test(`at ${width}px and ${scale}% text a ${name} load record drawn mid-press leaves the button where it was`, async ({ page }) => {
         await page.setViewportSize({ width, height: 800 });
         await openDemo(page);
         await page.evaluate((scale) => document.documentElement.style.setProperty('--text-scale', scale / 100), scale);
         await go(page, 'machines');
-        await attach(page, 'load.subscribe', 'load.get');
-        await page.evaluate(({ measuredAgoMs, ...r }) => {
-          window.loadRecord = { ...window.loadRecord, ...r, ...(measuredAgoMs ? { readAt: Date.now() - measuredAgoMs } : {}) };
-        }, record);
-        await expect.poll(() => ops(page)).toEqual(['load.get']);
+        if (record) {
+          await attach(page, 'load.subscribe', 'load.get');
+          await page.evaluate((r) => { window.loadRecord = { ...window.loadRecord, ...r }; }, record);
+          await expect.poll(() => ops(page)).toEqual(['load.get']);
+        } else {
+          await page.evaluate((id) => {
+            const { hosts, machines } = window.agentBridgeDemo;
+            hosts.reopenMs = 600000;
+            hosts.retryMs = 600000;
+            machines[id].failOpen = true;
+            machines[id].disconnect();
+          }, LAPTOP);
+          await expect.poll(() => page.evaluate((id) => window.agentBridgeDemo.hosts.link(id)?.phase ?? null, LAPTOP)).not.toBe('open');
+          await expect(tile(page).locator('.machine-view')).toBeVisible();
+        }
         const action = tile(page).locator('.machine-view');
         await action.scrollIntoViewIfNeeded();
         const box = await action.boundingBox();
         await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
         await page.mouse.down();
-        await page.evaluate(() => window.heldLoad());
+        if (record) { await page.evaluate(() => window.heldLoad()); } else {
+          await page.evaluate(({ sample, id }) => {
+            const { page: sessions } = window.agentBridgeDemo;
+            sessions.probedLoad = (m) => (m === id ? { ...sample, readAt: Date.now() - 59 * 60000 } : null);
+            sessions.refresh();
+          }, { sample, id: LAPTOP });
+        }
         await expect(tile(page).locator('.machine-load')).toHaveCount(2);
-        if (name === 'measured') { await expect(tile(page).locator('.machine-load-state').first()).toHaveText(/Last measured 59 min ago$/); }
+        if (!record) { await expect(tile(page).locator('.machine-load-state').first()).toHaveText(/Last measured 59 min ago$/); }
         expect(await action.boundingBox()).toEqual(box);
         for (const track of await tile(page).locator('.machine-load-track').all()) { expect((await track.boundingBox()).width).toBeGreaterThan(8); }
         for (const note of await tile(page).locator('.machine-load-note').all()) {
