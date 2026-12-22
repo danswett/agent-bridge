@@ -146,3 +146,19 @@ test('a card removed while its conversion awaits the machine hands the result to
   other.update({ offered: true });
   assert.equal(other.status.textContent, '');
 });
+
+test('a card that changes session while the sheet is open converts nothing, and says so under the session asked about', async () => {
+  let calls = 0;
+  let id = 'session-1';
+  const view = new ToHeadless({ machineName: 'Test PC', key: () => `host-1\n${id}`, convert: () => { calls++; return { outcome: 'converted' }; },
+    confirm: () => { id = 'session-2'; view.update({ offered: true }); return true; } });
+  view.update({ offered: true });
+  await view.press();
+  assert.equal(calls, 0);
+  const asked = new ToHeadless({ machineName: 'Test PC', key: () => 'host-1\nsession-1', confirm: () => true, convert: () => ({}) });
+  asked.update({ offered: true });
+  assert.equal(asked.status.textContent, 'Not converted: the card moved to another session; open it again.');
+  const now = new ToHeadless({ machineName: 'Test PC', key: () => 'host-1\nsession-2', confirm: () => true, convert: () => ({}) });
+  now.update({ offered: true });
+  assert.equal(now.status.textContent, '');
+});
