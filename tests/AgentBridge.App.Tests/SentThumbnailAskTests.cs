@@ -61,4 +61,30 @@ public sealed class SentThumbnailAskTests
         }
         finally { card.Detach(); }
     }
+
+    // Copilot on #8687: a disposal or a second notification on another thread, landing between a notification's look and
+    // its claim, never lets the wait run after disposal or twice.
+    [Fact]
+    public void A_wait_disposed_between_a_notifications_look_and_its_claim_never_runs()
+    {
+        var ran = 0;
+        var unsubscribed = 0;
+        var wait = new SessionCardViewModel.OnceWait(() => true, () => ran++, () => unsubscribed++);
+        SessionCardViewModel.OnceWait.AfterLook.Value = wait.Dispose;
+        try { wait.Notify(); }
+        finally { SessionCardViewModel.OnceWait.AfterLook.Value = null; }
+        Assert.Equal(0, ran);
+        Assert.Equal(1, unsubscribed);
+    }
+
+    [Fact]
+    public void Two_notifications_that_both_look_before_either_claims_run_the_wait_once()
+    {
+        var ran = 0;
+        var wait = new SessionCardViewModel.OnceWait(() => true, () => ran++, () => { });
+        SessionCardViewModel.OnceWait.AfterLook.Value = () => { SessionCardViewModel.OnceWait.AfterLook.Value = null; wait.Notify(); };
+        try { wait.Notify(); }
+        finally { SessionCardViewModel.OnceWait.AfterLook.Value = null; }
+        Assert.Equal(1, ran);
+    }
 }

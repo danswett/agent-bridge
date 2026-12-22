@@ -138,14 +138,32 @@ public sealed partial class SessionCardViewModel : Observable
     {
         if (ThumbnailsAskable) { then(); return new Unwait(null); }
         if (ctx.Host is not { } host) { return new Unwait(null); }
-        // Disposed during a notification already under way (Copilot on #8690), it still never runs.
-        var stopped = false;
-        void Changed() { if (!stopped && ThumbnailsAskable) { stopped = true; host.Changed -= Changed; then(); } }
+        OnceWait? wait = null;
+        void Changed() => wait!.Notify();
+        wait = new OnceWait(() => ThumbnailsAskable, then, () => host.Changed -= Changed);
         // Subscribed before it looks again (Copilot on #8687): a host that became askable between the first look and the
-        // subscription raised its only notification unheard; stopped keeps the two from both running it.
+        // subscription raised its only notification unheard; the wait keeps the two from both running it.
         host.Changed += Changed;
-        Changed();
-        return new Unwait(() => { stopped = true; host.Changed -= Changed; });
+        wait.Notify();
+        return wait;
+    }
+    // A wait for the host to become askable. Disposed during a notification already under way (Copilot on #8690), it
+    // still never runs.
+    internal sealed class OnceWait(Func<bool> ready, Action then, Action unsubscribe) : IDisposable
+    {
+        int claimed;
+        // Test seam: runs after a notification has looked and before it claims the wait.
+        internal static readonly AsyncLocal<Action?> AfterLook = new();
+        public void Notify()
+        {
+            if (Volatile.Read(ref claimed) != 0 || !ready()) { return; }
+            AfterLook.Value?.Invoke();
+            // Only the first claim, by a notification or by disposal, acts.
+            if (Interlocked.Exchange(ref claimed, 1) != 0) { return; }
+            unsubscribe();
+            then();
+        }
+        public void Dispose() { if (Interlocked.Exchange(ref claimed, 1) == 0) { unsubscribe(); } }
     }
     sealed class Unwait(Action? stop) : IDisposable { public void Dispose() => stop?.Invoke(); }
     public string HostKey => ctx.MachineKey;
