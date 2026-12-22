@@ -22,9 +22,11 @@ public static class FleetHealth
         // The record's own age past the record's own limit, as the PWA's bars read it: still no timer.
         if (state is MachineLoadState.Fresh or MachineLoadState.Partial && load.AgeMs > load.StaleAfterMs) { state = MachineLoadState.Stale; }
         if (state == MachineLoadState.Unavailable) { return new(null, "Can't be measured on this machine", false); }
-        var figures = Figures(load);
-        var age = load.AgeMs is long ms && ms >= 0
-            ? MessageTime.Label(now.AddMilliseconds(-ms), now, zone ?? TimeZoneInfo.Local, culture ?? CultureInfo.CurrentCulture)
+        culture ??= CultureInfo.CurrentCulture;
+        var figures = Figures(load, culture);
+        // An age reaching back before year 1 (the wire allows 2^53 ms) is no age to say.
+        var age = load.AgeMs is long ms && ms >= 0 && ms <= (now - DateTimeOffset.MinValue).TotalMilliseconds
+            ? MessageTime.Label(now.AddMilliseconds(-ms), now, zone ?? TimeZoneInfo.Local, culture)
             : null;
         if (state == MachineLoadState.Stale) { return new(figures, age is null ? "Not measured recently" : $"Last measured {age}", figures is not null); }
         var updated = age is null ? null : $"Updated {age}";
@@ -34,24 +36,35 @@ public static class FleetHealth
         return new(figures, updated is null ? partial : $"{partial} · {updated}", false);
     }
 
-    static string? Figures(MachineLoad load)
+    // The widest figures and note a card can show, one under the other: kept, unseen, under the lines so the card is that tall from
+    // the first frame, wrapping as they would, and a refresh moves nothing (rule 14).
+    public static string Reserve(CultureInfo? culture = null)
+    {
+        culture ??= CultureInfo.CurrentCulture;
+        var at = new DateTime(2026, 12, 28, 22, 58, 0);
+        var most = Size((long)(888.8 * Gb), culture);
+        return $"CPU 100% · {most} free of {most}\n"
+            + $"Partial · 999 of 999 sessions measured · Updated {at.ToString("MMM d, yyyy", culture)}, {at.ToString("t", culture)}";
+    }
+
+    static string? Figures(MachineLoad load, CultureInfo culture)
     {
         var parts = new List<string>(2);
         if (load.Cpu?.Percent is double cpu && cpu is >= 0 and <= 100)
         {
-            parts.Add($"CPU {Math.Round(cpu, MidpointRounding.AwayFromZero).ToString(CultureInfo.CurrentCulture)}%");
+            parts.Add($"CPU {Math.Round(cpu, MidpointRounding.AwayFromZero).ToString(culture)}%");
         }
         if (load.Memory?.AvailableBytes is long free && free >= 0)
         {
-            parts.Add(load.Memory.TotalBytes is long total && total >= free && total > 0 ? $"{Size(free)} free of {Size(total)}" : $"{Size(free)} free");
+            parts.Add(load.Memory.TotalBytes is long total && total >= free && total > 0 ? $"{Size(free, culture)} free of {Size(total, culture)}" : $"{Size(free, culture)} free");
         }
         return parts.Count == 0 ? null : string.Join(" · ", parts);
     }
 
     // Whole gigabytes as a whole ("32 GB"), anything else to a tenth ("9.1 GB"): the units Windows shows memory in.
-    static string Size(long bytes)
+    static string Size(long bytes, CultureInfo culture)
     {
         var gb = Math.Round(bytes / Gb, 1, MidpointRounding.AwayFromZero);
-        return $"{gb.ToString(gb == Math.Floor(gb) ? "0" : "0.0", CultureInfo.CurrentCulture)} GB";
+        return $"{gb.ToString(gb == Math.Floor(gb) ? "0" : "0.0", culture)} GB";
     }
 }

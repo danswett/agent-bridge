@@ -97,7 +97,11 @@ public sealed class MachineUpdateViewModel : Observable
     };
 
     bool Settled => State is { Installer: true, Phase: UpdatePhase.Idle };
-    public bool CanCheck => !busy && !held && Settled;
+    public bool CanCheck => !busy && Settled && !held;
+
+    // Held by an Update all machines run (#7774): its own Check would race the run's wait for the check under way.
+    bool held;
+    internal bool Held { get => held; set { if (held != value) { held = value; Raise(nameof(CanCheck)); } } }
     public bool CanInstall => !busy && Settled && State?.Available is not null;
     public string InstallName => $"Install {State?.Available ?? "the update"} on {Name}";
     public string CheckName => $"Check {Name} for updates";
@@ -121,9 +125,6 @@ public sealed class MachineUpdateViewModel : Observable
     internal UpdateState? Shown => State;
     internal bool Checking => busy || State?.Phase == UpdatePhase.Checking || CheckAsked;
     internal bool NowInFlight => nowInFlight;
-    // Set while Update all machines runs (#8208): a check of its own could cut into a turn or its confirmation.
-    internal bool Held { get => held; set { if (held != value) { held = value; Raise(nameof(CanCheck)); } } }
-    bool held;
     // A check the machine accepted, until it is seen to finish (#8208). The host answers with its last reported state before its
     // app takes the ask, so that answer says nothing: the check ends with a newer checkedAt, a last naming it, or its request
     // seen and then gone (v1-update.md), or with the connection.

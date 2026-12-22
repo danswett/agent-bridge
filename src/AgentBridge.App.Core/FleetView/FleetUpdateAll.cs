@@ -3,8 +3,8 @@ using AgentBridge.Protocol;
 
 namespace AgentBridge.App.Core.FleetView
 {
-    // One machine's place in an Update all machines run (v1-update.md, #6365), by its key: the run keeps it past a reconnect that
-    // replaces the machine's update row. Its words are the summary's.
+    // One machine's place in an Update all machines run (v1-update.md, #6365), by its card's id: the run keeps it past a reconnect
+    // that replaces the machine's update row. Its words are the summary's.
     sealed class UpdateAllTurn(string key)
     {
         public string Key { get; } = key;
@@ -38,17 +38,15 @@ namespace AgentBridge.App.Core.FleetView
             _ => u.Note == UpdateNowWords.NotSent ? NotSent : NoAnswer,
         };
 
-        // A turn follows its press from when it is sent, not from the host's answer (#8208): the machine can finish, and a later
-        // event replace its last, before that answer comes back.
-        internal static void Sending(UpdateAllTurn turn, MachineUpdateViewModel? u)
-        {
-            if (turn.Phase == UnderWay && u is { NowInFlight: true, NowRequest: { } r } && r != turn.Request) { (turn.Request, turn.Seen) = (r, false); }
-        }
+        // A row that can take Update now, or whose check is still under way (its turn waits for it), joins a run (#7774).
+        internal static bool Eligible(MachineUpdateViewModel u) => u.CanUpdateNow || u.Checking;
 
-        // The answer ends a turn still under way; one the machine was already seen to end keeps that.
-        internal static void Answered(UpdateAllTurn turn, MachineUpdateViewModel u)
+        // After the press returns: its request (if the row's change did not already give it), and how it ended, unless the machine's
+        // result already ended the turn while the reply was on its way (#7774).
+        internal static void Settle(UpdateAllTurn turn, MachineUpdateViewModel u)
         {
-            if (turn.Phase == UnderWay) { (turn.Phase, turn.Request) = (Ended(u), u.NowRequest ?? turn.Request); }
+            turn.Request ??= u.NowRequest;
+            if (turn.Phase == UnderWay) { turn.Phase = Ended(u); }
         }
 
         // A press under way or unanswered ends once the machine's result names its request; one replaced by a newer Update now, once
@@ -79,27 +77,39 @@ namespace AgentBridge.App.Core
         public string UpdateAllText => updatingAll ? "Updating all machines\u2026" : "Update all machines";
         public string? UpdateAllSummary { get; private set; }
 
-        static bool Pending(FleetCardViewModel c) => c.UpdatePending && c.Actions?.Update is not null;
+        static bool Pending(FleetCardViewModel c) => c.UpdatePending && c.Actions?.Update is { } u && UpdateAll.Eligible(u);
+
+        MachineUpdateViewModel? TurnRow(UpdateAllTurn turn) => FleetCards.FirstOrDefault(c => c.Id == turn.Key)?.Actions?.Update;
 
         // Each in turn, as the person's own press (so past the update window); a busy machine's confirmation comes in its turn, and
-        // Cancel there skips it. A check under way there finishes first, waited for at most TurnWait.
+        // Cancel there skips it. A check under way there finishes first, waited for at most TurnWait; one still under way is not sent.
+        // A sign-in change (a new account generation) ends the run: the rest are not sent. Checks on the run's machines are held meanwhile.
         public async Task UpdateAllAsync(Func<MachineUpdateNowPrompt, Task<bool>> confirm)
         {
             if (updatingAll) { return; }
-            var turns = FleetCards.Where(Pending).Select(c => new UpdateAllTurn(c.Actions!.Update!.Key)).ToList();
+            var turns = FleetCards.Where(Pending).Select(c => new UpdateAllTurn(c.Id)).ToList();
             if (turns.Count == 0) { return; }
+            var account = fleet?.Account;
             (updatingAll, updateAllTurns) = (true, turns);
             DrawUpdateAll();
             try
             {
                 foreach (var turn in turns)
                 {
-                    if (MachineUpdates.FirstOrDefault(u => u.Key == turn.Key) is { } first) { await TurnAsync(first); }
-                    if (MachineUpdates.FirstOrDefault(u => u.Key == turn.Key) is not { } u) { turn.Phase = UpdateAll.NotSent; DrawUpdateAll(); continue; }
+                    if (TurnRow(turn) is { } first) { await TurnAsync(first); }
+                    if (fleet?.Account != account)
+                    {
+                        foreach (var rest in turns.Where(t => t.Phase == UpdateAll.Waiting)) { rest.Phase = UpdateAll.NotSent; }
+                        break;
+                    }
+                    if (TurnRow(turn) is not { Checking: false } u) { turn.Phase = UpdateAll.NotSent; DrawUpdateAll(); continue; }
                     turn.Phase = UpdateAll.UnderWay;
                     DrawUpdateAll();
-                    await InstallMachineUpdateNowAsync(u, confirm);
-                    UpdateAll.Answered(turn, u);
+                    PropertyChangedEventHandler sent = (_, _) => { if (turn.Request is null && u.NowRequest is { } r) { turn.Request = r; DrawUpdateAll(); } };
+                    u.PropertyChanged += sent;
+                    try { await InstallMachineUpdateNowAsync(u, confirm); }
+                    finally { u.PropertyChanged -= sent; }
+                    UpdateAll.Settle(turn, u);
                     DrawUpdateAll();
                 }
             }
@@ -121,17 +131,13 @@ namespace AgentBridge.App.Core
         // card's place in the run, and the summary line.
         void DrawUpdateAll()
         {
-            foreach (var turn in updateAllTurns)
-            {
-                var row = MachineUpdates.FirstOrDefault(u => u.Key == turn.Key);
-                UpdateAll.Sending(turn, row);
-                UpdateAll.Follow(turn, row?.Shown);
-            }
-            foreach (var u in MachineUpdates) { u.Held = updatingAll; }
+            var held = updatingAll ? updateAllTurns.Select(TurnRow).OfType<MachineUpdateViewModel>().ToHashSet() : [];
+            foreach (var u in MachineUpdates) { u.Held = held.Contains(u); }
+            foreach (var turn in updateAllTurns) { UpdateAll.Follow(turn, TurnRow(turn)?.Shown); }
             var shown = updatingAll || FleetCards.Count(Pending) >= 2;
             foreach (var card in FleetCards)
             {
-                var turn = card.Actions?.Update is { } u ? updateAllTurns.FirstOrDefault(t => t.Key == u.Key) : null;
+                var turn = updateAllTurns.FirstOrDefault(t => t.Key == card.Id);
                 card.Together = shown;
                 card.TurnLine = turn is null ? null : turn.Phase == UpdateAll.Waiting ? UpdateAll.WaitingLine : $"In Update all machines: {turn.Phase}";
             }

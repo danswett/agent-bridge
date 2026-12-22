@@ -19,6 +19,9 @@ public static class Ui
     public static double Fade(bool on) => on ? 1.0 : 0.0;
     // A disclosure's chevron: right while shut, down while open.
     public static double Turn(bool open) => open ? 90 : 0;
+    // Words drawn over a control that already says them (a Fleet Needs you row): left out of the tree, so they are heard once.
+    public static Microsoft.UI.Xaml.Automation.Peers.AccessibilityView Heard(bool elsewhere) =>
+        elsewhere ? Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw : Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Content;
 
     public static Brush Brush(string key) => (Brush)Application.Current.Resources[key];
 
