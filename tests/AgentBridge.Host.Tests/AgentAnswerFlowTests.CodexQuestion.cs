@@ -212,8 +212,11 @@ public sealed partial class AgentAnswerFlowTests
         {
             if (i != 1) { return; }
             var bytes = File.ReadAllBytes(rollout);
-            File.Delete(rollout);
+            // Moved aside, not deleted, until the replacement exists: on Linux a deleted file's inode can be given to the next one (#8041 review).
+            var aside = rollout + ".aside";
+            File.Move(rollout, aside);
             File.WriteAllBytes(rollout, bytes);
+            File.Delete(aside);
         };
         var entered = false;
         codex.Entered = _ => entered = true;
