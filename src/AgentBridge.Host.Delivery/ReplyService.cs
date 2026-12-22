@@ -254,11 +254,10 @@ public sealed partial class ReplyService : ISessionReplier
         if (request.ClaimGeneration == Guid.Empty) { return Refused("claim generation must be a nonempty UUID"); }
         if (string.IsNullOrWhiteSpace(request.Id) || request.Id.Length > 1024) { return Refused("a canonical session id is required"); }
         // r-0: a session whose input the inbox owns never takes console input (§6 exclusive inputOwner); nothing is read or typed.
-        if (options.InputOwnership?.InboxOwns(request.Id) == true)
-        { return options.InboxReply is { } inbox ? await inbox(request, peer, cancellationToken) : Refused(IInputOwnership.ConsoleRetired); }
+        var inboxOwned = options.InputOwnership?.InboxOwns(request.Id) == true;
         const string Revoked = "the clear authorization changed; no remembered outcome can be disclosed";
         var authority = request.ClearAuthorization;
-        if (authority is not null && !authority.Current()) return Refused(Revoked);
+        if (!inboxOwned && authority is not null && !authority.Current()) return Refused(Revoked);
         // Signed relay redispatches use stable authority, while host-only callers retain
         // callback ownership. Neither path shares escrow with another authorization.
         var person = request.Intent == ReplyIntent.Steer;
@@ -285,9 +284,18 @@ public sealed partial class ReplyService : ISessionReplier
                 return (new(AnswerOutcome.Unconfirmed, $"{store} history could not be checked ({e.GetType().Name}); retry the same UUID to recheck history, not a new reply") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }, false);
             }
         }
+        // Across a conversion to headless (§7.6): a retry of a request the console path remembers or recorded gets that outcome below,
+        // never a second delivery through the inbox; only one it never saw goes to the inbox.
+        if (inboxOwned && !requests.Knows(request.ClaimGeneration ?? key, scope) && Historical() is null)
+        { return options.InboxReply is { } inbox ? await inbox(request, peer, cancellationToken) : Refused(IInputOwnership.ConsoleRetired); }
+        // A remembered or recorded outcome is disclosed only under a clear authorization that still holds, inbox-owned or not.
+        if (inboxOwned && authority is not null && !authority.Current()) return Refused(Revoked);
         DeliveryTimeline? timeline = null;
         var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => timeline = new DeliveryTimeline(options.Time, "reply", key, log),
-            t => options.History is { } history && person && !ReplyMailboxRouter.Internal(request)
+            // An inbox-owned session reaches here only for a request the console path knew; should it be forgotten meanwhile, nothing is typed.
+            // Ownership is asked again: a session converted to headless since the check above is never typed into.
+            t => inboxOwned || options.InputOwnership?.InboxOwns(request.Id) == true ? Task.FromResult(Refused(IInputOwnership.ConsoleRetired))
+                : options.History is { } history && person && !ReplyMailboxRouter.Internal(request)
                 ? history.DeliverAsync(request, peer ?? "", () => DeliverAsync(request, key, peer ?? "", t, person))
                 : DeliverAsync(request, key, peer ?? "", t, person), settled =>
             {
@@ -360,13 +368,15 @@ public sealed partial class ReplyService : ISessionReplier
             if (!options.PlatformSupported) { return Refused("replying is not supported on this platform yet; reply at the machine"); }
             if (probe.Active() is { } active) { return Refused(active); }
             if (Replies.Check(request) is { } invalid) { return Refused(invalid); }
-            if (request.HandoffText is not null && (request.StillCurrent is null || request.ClearConfirmation is not null ||
-                request.Attachments is { Count: > 0 }))
+            if (request.HandoffText is not null && (request.StillCurrent is null || request.ClearConfirmation is not null))
             { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             var refs = request.Attachments ?? [];
             if (refs.Count > 0 && attachments is null) { return Refused("this host does not take attachments; send the text alone, or attach at the machine"); }
             var session = source.GetForDelivery(request.Id);
             if (session is null) { return Stale("the session has ended"); }
+            // Only Claude's handoff types attachments: their @path mentions are part of the fenced text (#7670 review).
+            if (request.HandoffText is not null && refs.Count > 0 && session.Agent != AgentKind.Claude)
+            { return Refused("delivery handoff requires a fenced text-only reply and current queue capability"); }
             if (request.QueueSubmit && !QueueSubmitPolicy.CanEnqueue(session.Agent, DeliveryTerminalKind.Unknown))
             { return Refused("native queue submission is unverified for this adapter and terminal"); }
             if (request.ClearConfirmation is not null && (request.Intent != ReplyIntent.Steer || session.Agent != AgentKind.Copilot))
@@ -1117,6 +1127,10 @@ public sealed partial class ReplyService : ISessionReplier
             {
                 return Done(Refused($"{name}'s input box at the machine holds a command that a reply would run; send or clear it there first"));
             }
+            // A person's idle-only send with files types no fenced handoff, so the handoff's screen check is made here: a stale Idle while the
+            // screen still shows a turn or a dialog never takes them (#7670 review; an agent's files to Claude take the handoff itself).
+            if (handoff is null && requireIdle && claim is not null && box.ForHandoff(agent, rows, requireIdle).Checks!.Any(c => !c.Passes(rows, screen.Cursor)))
+            { return Done(Refused($"{name}'s screen still shows a turn or a dialog, so nothing was typed") with { Refusal = ReplyRefusal.Busy }); }
             // m125: words already in Claude's unlabeled box (a draft, or a delivery's leftover) go with the reply as one prompt.
             before = agent == AgentKind.Claude && handoff is null && !box.Empty && box.Content.Length > 0 ? box.Content : null;
             // The agent only appends, and a line still being written at this point is not a
