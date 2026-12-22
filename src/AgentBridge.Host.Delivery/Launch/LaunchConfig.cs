@@ -255,7 +255,7 @@ public sealed record LaunchConfig
         var members = a.EnumerateObject().Select(p => p.Name).ToList();
         var source = Get(a, "source") is { } s ? Text(s, $"{at}.source") : null;
         if (source == "login" && members.All(m => m == "source")) { return AgentAccount.StoredLogin; }
-        if (source == "token" && members.All(m => m is "source" or "name") && Get(a, "name") is { } n && Text(n, $"{at}.name") is { } name)
+        if (source == "token" && members.All(m => m is "source" or "name") && Get(a, "name") is { } n && Name(n, $"{at}.name") is { } name)
         {
             return AgentToken.IsName(name) ? new(false, name) : throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -)");
         }
@@ -272,7 +272,7 @@ public sealed record LaunchConfig
             var at = $"launch.tokens[{tokens.Count}]";
             if (e.ValueKind != JsonValueKind.Object || e.EnumerateObject().Any(p => p.Name is not ("name" or "agent" or "expectedLogin" or "note")))
             { throw new FormatException($"{at} is not an object of name, agent, expectedLogin and note"); }
-            var name = Get(e, "name") is { } n ? Text(n, $"{at}.name") : null;
+            var name = Get(e, "name") is { } n ? Name(n, $"{at}.name") : null;
             if (!AgentToken.IsName(name)) { throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -)"); }
             // Windows credential targets ignore case, so `work` and `Work` would be one secret.
             if (tokens.Any(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase))) { throw new FormatException($"launch.tokens names '{name}' twice"); }
@@ -301,6 +301,10 @@ public sealed record LaunchConfig
         var s = v.GetString()!.Trim();
         return s.Length == 0 ? null : s;
     }
+
+    // Names are read as written: a padded name is refused, not trimmed into another secret's name.
+    static string Name(JsonElement v, string at) =>
+        v.ValueKind == JsonValueKind.String ? v.GetString()! : throw new FormatException($"{at} is not a string");
 
     static double Number(JsonElement v, string at, double min, double max, bool whole = false)
     {
