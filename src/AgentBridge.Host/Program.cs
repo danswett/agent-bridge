@@ -1337,10 +1337,11 @@ async Task<int> ServeAsync(HostHandover handover)
         bool FlagsOn() => liteMode.On && ServeReadOnly() is null;
         string? ChiefRole() => HostSettings.Load(identity.Folder).Settings.Agents.ChiefRole;
         bool Live(string id) => source.ProcessOf(id) is not null;
+        var registryOnly = liteFleetRoster.RegistryOnly();
         liteDeliver.MailboxFlag = new AgentBridge.Host.Lite.MailboxFlagSender(FlagsOn, ChiefRole, roleSeats,
             (id, ct) => AgentBridge.Host.Fleet.FleetList.HostOfAsync(liteFleetRoster, id, null, ct), liteLink, offerFlag, Live, Log).Flag;
         service.MailboxFlags = new AgentBridge.Host.Lite.MailboxFlagReceiver(FlagsOn, ChiefRole, roleSeats,
-            async (machine, id, ct) => await AgentBridge.Host.Fleet.FleetList.HostOfAsync(liteFleetRoster, id, machine, ct) == machine, Live, offerFlag, log: Log);
+            async (machine, id, ct) => await AgentBridge.Host.Fleet.FleetList.HostOfAsync(registryOnly, id, machine, ct) == machine, Live, offerFlag, log: Log);
     }
     launcher.NamedLaunch = new AgentBridge.Host.Fleet.FleetLaunchNames(launcher, source, fleetNames, fleetRoster, identity.Folder, Log).RunAsync;
     AgentPipeLaunch? grantPipe = null;

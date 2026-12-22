@@ -24,13 +24,14 @@ public sealed class MailboxFlagSenderTests
     {
         public readonly List<(string Peer, string Account, string Op, string Data)> Sent = [];
         public string Answer = """{"applied":true,"code":"applied"}"""; public bool Throw;
+        public Func<CancellationToken, Task<JsonElement>>? Respond;
         public string Self => "host-a";
         public string Account => "account";
         public IReadOnlyList<AgentBridge.Transport.PresenceEntry> Presence => [];
         public Task<JsonElement> RequestAsync(string peerId, string account, string op, JsonElement request, CancellationToken ct)
         {
             Sent.Add((peerId, account, op, request.GetRawText()));
-            return Throw ? throw new IOException() : Task.FromResult(JsonDocument.Parse(Answer).RootElement);
+            return Throw ? throw new IOException() : Respond?.Invoke(ct) ?? Task.FromResult(JsonDocument.Parse(Answer).RootElement);
         }
     }
 
@@ -51,10 +52,13 @@ public sealed class MailboxFlagSenderTests
     static Roster Registry(string at, bool online) => new(new FleetMachine(at, online,
         [new FleetSession("agent_bridge_6666666677774888", "chief", "idle", Hold.Since, SessionId: Chief)], HasRegistryRecord: true) { MessagingTrust = LiteFleetRoster.Trust });
 
-    async Task<string> Flag(IScopedFleetRoster? registry = null)
+    Action<string, string>? offer;
+
+    async Task<string> Flag(IScopedFleetRoster? registry = null, CancellationToken ct = default)
     {
         Func<string, CancellationToken, Task<string?>> hostOf = registry is null ? (_, _) => Task.FromResult(host) : (id, ct) => FleetList.HostOfAsync(registry, id, null, ct);
-        await new MailboxFlagSender(() => on, () => role, seats, hostOf, link, (c, t) => offered.Add((c, t)), c => live && c == Chief, logged.Add).FlagAsync(S, Hold, default);
+        await new MailboxFlagSender(() => on, () => role, seats, hostOf, link, offer ?? ((c, t) => offered.Add((c, t))), c => live && c == Chief, logged.Add)
+        { WatchEvery = TimeSpan.FromMilliseconds(10) }.FlagAsync(S, Hold, ct).WaitAsync(TimeSpan.FromSeconds(10));
         var line = Assert.Single(logged);
         Assert.EndsWith($" session={S}", line);
         return line["mailbox stuck: ".Length..^$" session={S}".Length];
@@ -116,10 +120,41 @@ public sealed class MailboxFlagSenderTests
     [Theory]
     [InlineData("""{"applied":false,"code":"not-holder"}""", "flag to the Chief refused (not-holder)")]
     [InlineData(null, "flag to the Chief failed (IOException)")]
+    [InlineData("""{"applied":false,"code":"applied"}""", "flag to the Chief refused (unreadable)")]
+    [InlineData("""{"code":"applied"}""", "flag to the Chief refused (unreadable)")]
     public async Task A_refused_or_failed_peer_send_is_logged_with_its_code(string? answer, string expected)
     {
         if (answer is null) { link.Throw = true; } else { link.Answer = answer; }
         Assert.Equal(expected, await Flag());
         Assert.Single(link.Sent);
+    }
+
+    // #7438 review (HtC): the link's open ignores the token, so the try's own limit bounds the wait.
+    [Fact]
+    public async Task A_peer_that_never_answers_ends_at_the_limit_not_after_it()
+    {
+        link.Respond = _ => new TaskCompletionSource<JsonElement>().Task;
+        using var limit = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        Assert.Equal("flag to the Chief failed (TaskCanceledException)", await Flag(ct: limit.Token));
+    }
+
+    // #7438 review (Htt): a switch turned off while the peer handshake is under way cancels the send, as a launch's watch does.
+    [Fact]
+    public async Task A_switch_turned_off_during_the_handshake_cancels_the_send()
+    {
+        var sent = false;
+        link.Respond = async ct => { on = false; await Task.Delay(TimeSpan.FromSeconds(5), ct); sent = true; return default; };
+        Assert.Equal("flag to the Chief cancelled (off)", await Flag());
+        Assert.False(sent);
+    }
+
+    // #7438 review (HgF): a local lane's refusal is logged by its code, not as a bare InvalidOperationException.
+    [Fact]
+    public async Task A_local_lane_refusal_is_logged_with_its_code()
+    {
+        host = "host-a";
+        offer = (_, _) => throw new MailboxFlagRefusedException("targetEnded");
+        Assert.Equal("flag to the Chief refused (targetEnded)", await Flag());
+        Assert.Empty(link.Sent);
     }
 }

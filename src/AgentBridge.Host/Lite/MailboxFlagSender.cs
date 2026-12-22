@@ -13,6 +13,7 @@ public sealed class MailboxFlagSender(Func<bool> on, Func<string?> chiefRole, IR
     IFleetLaunchLink link, Action<string, string> offer, Func<string, bool> live, Action<string> log)
 {
     internal static readonly TimeSpan Limit = TimeSpan.FromSeconds(30);
+    internal TimeSpan WatchEvery { get; init; } = TimeSpan.FromMilliseconds(500);
 
     // From the lane's SendFlags, outside its lock: the reads and the send run apart, so a pass never waits on the network.
     public void Flag(string session, MailboxStuck hold) => _ = Task.Run(async () =>
@@ -50,7 +51,8 @@ public sealed class MailboxFlagSender(Func<bool> on, Func<string?> chiefRole, IR
         if (!on()) { return NotOffered(MailboxFlagReceiver.Off); }
         if (host == link.Self)
         {
-            offer(chief, DeliveryLaneScheduler.StuckText(session, hold.Reason, hold.Held, hold.Since));
+            try { offer(chief, DeliveryLaneScheduler.StuckText(session, hold.Reason, hold.Held, hold.Since)); }
+            catch (MailboxFlagRefusedException e) { return $"flag to the Chief refused ({e.Code})"; }
             return "flag offered to the Chief here";
         }
         var data = JsonSerializer.SerializeToElement(new
@@ -58,8 +60,50 @@ public sealed class MailboxFlagSender(Func<bool> on, Func<string?> chiefRole, IR
             v = 1, session, reason = hold.Reason, held = Math.Min(hold.Held, MailboxFlagReceiver.MaxHeld), since = hold.Since.ToUniversalTime(),
             chief, roleId = RoleSeatId.For(role), epoch = seat.Epoch,
         });
-        var answer = await link.RequestAsync(host, link.Account, MailboxFlagReceiver.Op, data, ct);
+        JsonElement answer;
+        try { answer = await RequestWatchedAsync(host, data, ct); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return $"flag to the Chief cancelled ({MailboxFlagReceiver.Off})"; }
         var code = answer.ValueKind == JsonValueKind.Object && answer.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : "unreadable";
-        return code == MailboxFlagReceiver.Applied ? $"flag offered to the Chief on host {host[..Math.Min(8, host.Length)]}" : $"flag to the Chief refused ({code})";
+        // Offered only when the peer says both: a contradictory answer is unreadable, never success.
+        var applied = answer.ValueKind == JsonValueKind.Object && answer.TryGetProperty("applied", out var a) && a.ValueKind == JsonValueKind.True;
+        if (applied != (code == MailboxFlagReceiver.Applied)) { code = "unreadable"; }
+        return applied && code == MailboxFlagReceiver.Applied ? $"flag offered to the Chief on host {host[..Math.Min(8, host.Length)]}" : $"flag to the Chief refused ({code})";
     }
+
+    // #7438 review: the switch is watched until the answer (as FleetRemoteLaunchSender.RequestWatchedAsync does), so one turned off
+    // during the peer handshake cancels the send; and the wait ends at `ct` even though the link's open ignores it. A late channel
+    // is still closed by the link, and its fault is observed here.
+    async Task<JsonElement> RequestWatchedAsync(string host, JsonElement data, CancellationToken ct)
+    {
+        using var flight = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var watching = new CancellationTokenSource();
+        var watcher = Task.Run(async () =>
+        {
+            try
+            {
+                using var tick = new PeriodicTimer(WatchEvery);
+                while (await tick.WaitForNextTickAsync(watching.Token)) { if (!on()) { flight.Cancel(); return; } }
+            }
+            catch (OperationCanceledException) { }
+        });
+        Task<JsonElement>? sending = null;
+        try
+        {
+            sending = link.RequestAsync(host, link.Account, MailboxFlagReceiver.Op, data, flight.Token);
+            return await sending.WaitAsync(flight.Token);
+        }
+        finally
+        {
+            watching.Cancel();
+            await watcher;
+            _ = sending?.ContinueWith(t => _ = t.Exception, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        }
+    }
+}
+
+// #7438 review: a local lane that refused or dropped the flag, by the lane's code, so the sender logs that code, not a bare failure.
+public sealed class MailboxFlagRefusedException(string code) : InvalidOperationException($"the lane did not take the flag ({code})")
+{
+    public string Code { get; } = code;
 }

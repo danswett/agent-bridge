@@ -20,6 +20,9 @@ internal sealed class LiteFleetRoster(Func<LiteFleetConnection?> connection, ILi
     public Task<FleetRosterSnapshot> ReadScopedAsync(CancellationToken ct) => ReadScopedAsync(null, null, ct);
     public Task<FleetRosterSnapshot> ReadForIdAsync(string id, string? machine, CancellationToken ct) => ReadScopedAsync(id, machine, ct);
 
+    // #7438 review: the same reads with no recent-activity rows, for an ownership check that only a published session may pass.
+    internal LiteFleetRoster RegistryOnly() => new(connection, mode, identityAccount, accountGate, null, displayRoster);
+
     public async Task<FleetRosterSnapshot> ReadDisplayAsync(CancellationToken ct)
     {
         CheckOn();
