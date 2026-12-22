@@ -456,6 +456,7 @@ test.describe('live load wiring', () => {
         await page.mouse.down();
         await page.evaluate(() => window.heldLoad());
         await expect(tile(page).locator('.machine-load')).toHaveCount(2);
+        if (name === 'measured') { await expect(tile(page).locator('.machine-load-state').first()).toHaveText(/Last measured 59 min ago$/); }
         expect(await action.boundingBox()).toEqual(box);
         for (const track of await tile(page).locator('.machine-load-track').all()) { expect((await track.boundingBox()).width).toBeGreaterThan(8); }
         for (const note of await tile(page).locator('.machine-load-note').all()) {
