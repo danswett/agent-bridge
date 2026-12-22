@@ -697,7 +697,9 @@ jobs:
     # with use_ab_ci: its Windows shards queue for ab-ci-release unadmitted, and its Linux shards stay hosted (AB_CI_RELEASE_LINUX_SHARDS aside).
     # So does every pull request while AB_CI_PR_STATIC_SHARDS is set: its listed Windows shards queue for ab-ci-pr unadmitted, the rest
     # (and AB_CI_LINUX_PRODUCT's Linux shards) stay hosted, and no pull-request run waits on a hosted pickup or needs the App key here.
-    if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '') && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && !(github.event_name == 'pull_request' && vars.AB_CI_PR_STATIC_SHARDS != '')"
+    # With AB_CI_MAIN_BORROW_PR true a main push runs it again, for its borrow output alone (docs/design/ci-runners.md, "Main borrows
+    # idle PR runners"): that hosted pickup is the price, paid only while the variable is set; unsetting it is the kill.
+    if: "!(github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_BORROW_PR != 'true') && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && !(github.event_name == 'pull_request' && vars.AB_CI_PR_STATIC_SHARDS != '')"
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -705,6 +707,7 @@ jobs:
     outputs:
       shards: ${{ steps.runner-pool.outcome == 'success' && !contains(github.event.pull_request.labels.*.name, 'fixes-main') && steps.runner-pool.outputs.shards || '[]' }}
       ubuntu-product: ${{ steps.runner-pool.outcome == 'success' && steps.runner-pool.outputs.ubuntu-product || '[]' }}
+      borrow: ${{ steps.runner-pool.outcome == 'success' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_BORROW_PR == 'true' && steps.runner-pool.outputs.borrow || '[]' }}
     steps:
       - name: Runner pool credentials available
         id: pool-credentials
@@ -741,8 +744,11 @@ jobs:
           RUN_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          BORROW: ${{ github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_BORROW_PR || '' }}
+          PUSH_SHARDS: ${{ vars.AB_CI_MAIN_PUSH_SHARDS }}
         run: |
           $shards = @()
+          $borrow = @()
           $ubuntu = @()
           $counts = @{}
           $reason = 'runner inventory unavailable'
@@ -815,6 +821,25 @@ jobs:
             $ubuntu = @(2..4 | Select-Object -First $linux)
             $shards = @($eligible | Select-Object -First ([Math]::Max(0, [Math]::Min($admitted, $counts[$pool] - $kept))))
             $reason = if ($counts[$pool] -eq 0) { 'no eligible runners' } elseif ($shards.Count -lt $eligible.Count -and $admitted -lt $counts[$pool] - $kept) { "per-VM cap ($cap)" } elseif ($shards.Count -lt $eligible.Count) { 'insufficient eligible runners' } else { 'none' }
+            # Main's test shards borrow idle ab-ci-pr runners (AB_CI_MAIN_BORROW_PR; SRE's C1-C4, docs/design/ci-runners.md): only a main
+            # push's static list, only while no ab-ci-main runner is idle (C2), within the per-VM cap, never shard 7, main's NuGet cache
+            # writer (C1). Product has no secret and a read-only token, and a release dispatch never runs this job (C3).
+            if ($env:EVENT -eq 'push' -and $env:BORROW -eq 'true' -and $counts['ab-ci-main'] -eq 0 -and $env:PUSH_SHARDS) {
+              $prIdle = @($pages.runners | Where-Object {
+                $labels = @($_.labels.name)
+                $_.status -eq 'online' -and $_.busy -eq $false -and
+                  @('self-hosted', 'windows', 'x64', 'ab-ci', 'ab-ci-pr').Where({ $_ -notin $labels }).Count -eq 0
+              })
+              $lend = @($prIdle | Where-Object { "$($_.name)" -notmatch '^ab-ci-vm\d+-' }).Count
+              foreach ($vm in @($prIdle | ForEach-Object { if ("$($_.name)" -match '^ab-ci-(vm\d+)-') { $Matches[1] } } | Sort-Object -Unique)) {
+                $base = if ($used.ContainsKey($vm)) { $used[$vm] } else { Busy $vm }
+                $lend += [Math]::Min(@($prIdle | Where-Object { "$($_.name)" -match "^ab-ci-$vm-" }).Count, [Math]::Max(0, $cap - $base))
+              }
+              $listed = @($env:PUSH_SHARDS -split ',' | ForEach-Object { $_.Trim() })
+              $borrow = @(@(5, 6, 8, 9, 3, 4, 2, 1) | Where-Object { "$_" -in $listed } | Select-Object -First $lend)
+            }
+            # A main push with static lists runs this job only to borrow: product keeps its static lists, so admit nothing else.
+            if ($env:EVENT -eq 'push' -and $env:PUSH_SHARDS) { $shards = @(); $ubuntu = @() }
             # While a release of main (a ci.yml dispatch run-named Release dev, train or critical) is queued or running, a pull
             # request's Windows shards all wait for ab-ci-pr rather than take the hosted runners the release's own hosted jobs need.
             # Only with at least 3 ab-ci-pr runners online, and only for a release started in the last 3 hours (a stuck one doesn't hold
@@ -840,8 +865,9 @@ jobs:
                 } catch { }
               }
             }
-          } catch { $shards = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
+          } catch { $shards = @(); $borrow = @(); $ubuntu = @(); '::warning title=runner pool::Runner inventory unavailable; inventory-admitted shards stay hosted' }
           "shards=$(ConvertTo-Json -InputObject @($shards) -Compress)" >> $env:GITHUB_OUTPUT
+          "borrow=$(ConvertTo-Json -InputObject @($borrow) -Compress)" >> $env:GITHUB_OUTPUT
           "ubuntu-product=$(ConvertTo-Json -InputObject @($ubuntu) -Compress)" >> $env:GITHUB_OUTPUT
           "linux=$($counts['ab-ci-linux'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
           "main=$($counts['ab-ci-main'] ?? 'unknown')" >> $env:GITHUB_OUTPUT
@@ -865,7 +891,10 @@ jobs:
           LINUX_COUNT: ${{ steps.runner-pool.outputs.linux }}
           UBUNTU_SHARDS: ${{ steps.runner-pool.outputs.ubuntu-product }}
           REASON: ${{ steps.runner-pool.outputs.reason }}
+          BORROWED: ${{ steps.runner-pool.outputs.borrow }}
         run: |
+          # C4: the run names the main shards it sent to ab-ci-pr.
+          if ($env:BORROWED -and $env:BORROWED -ne '[]') { "Borrowed PR runners: main's Windows shards $env:BORROWED queue for ab-ci-pr (AB_CI_MAIN_BORROW_PR; no ab-ci-main runner idle)" >> $env:GITHUB_STEP_SUMMARY }
           $main = $pr = 'unknown'
           $reason = if ($env:POOLS_ENABLED -ne 'true') { 'runner pools disabled (legacy routing)' }
             elseif ($env:SELF_HOSTED -ne 'true') { 'self-hosted disabled' }
@@ -892,8 +921,10 @@ jobs:
     # runs on: the injector's console calls and the hook are tried there natively (#222).
     # On a pull request and on main, only the selected test projects, on the systems their suites
     # declare (quality/catalog.yml platforms), and only the shipped-binary checks that were selected.
+    # A main push with static lists also runs after a failed runner-pool (AB_CI_MAIN_BORROW_PR, SRE read of #8456): there it only
+    # decides borrowing, so a lost or timed-out hosted job borrows nothing ('[]') and every shard takes its static main runner.
     needs: [plan, runner-pool]
-    if: "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped') && (needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true')"
+    if: "!cancelled() && needs.plan.result == 'success' && (needs.runner-pool.result == 'success' || needs.runner-pool.result == 'skipped' || needs.runner-pool.result == 'failure' && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '') && (needs.plan.outputs.whole-ring == 'true' || needs.plan.outputs.product == 'true')"
     strategy:
       fail-fast: false
       # Leave hosted capacity for main and app jobs; every selected shard still runs. AB_CI_PR_MAX_PARALLEL (1-13, unset 7)
@@ -929,7 +960,7 @@ jobs:
     # A main push also takes the shards listed in AB_CI_MAIN_PUSH_SHARDS (Windows) and AB_CI_MAIN_PUSH_LINUX_SHARDS (Linux); a spilled one (plan's main-spill) takes no self-hosted Windows slot at all.
     # With AB_CI_MAIN_SHARD_LABEL true and that Windows list set, those shards also need the ab-ci-main-shard label: an ab-ci-main runner
     # without it is left to plan, product-complete and quality-gate (Dec 16: 6 of 6 ran shards while 7 plans queued 8-33 min).
-    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (vars.AB_CI_LINUX_PRODUCT == 'true' && contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') && contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard)))) || (matrix.os == 'ubuntu-latest' && matrix.shard != '1' && contains(format(',{0},', github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' && vars.AB_CI_RELEASE_LINUX_SHARDS || ''), format(',{0},', matrix.shard))) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' || github.event_name != 'workflow_dispatch' && (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || vars.AB_CI_PR_STATIC_SHARDS != '' || matrix.shard == '8' || matrix.shard == '9'))) && (needs.plan.outputs.main-spill != 'true' && (contains(format(',{0},', github.event_name == 'pull_request' && vars.AB_CI_PR_STATIC_SHARDS != '' && !contains(github.event.pull_request.labels.*.name, 'fixes-main') && vars.AB_CI_PR_STATIC_SHARDS || ''), format(',{0},', matrix.shard)) || !(github.event_name == 'pull_request' && vars.AB_CI_PR_STATIC_SHARDS != '' && !contains(github.event.pull_request.labels.*.name, 'fixes-main')) && (vars.AB_CI_RUNNER_POOLS != 'true' || github.event_name == 'workflow_dispatch' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard))))))) && ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && fromJSON(matrix.os == 'ubuntu-latest' && (github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || github.event_name == 'push' && (vars.AB_CI_MAIN_SHARD_LABEL == 'true' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && '["self-hosted","windows","x64","ab-ci","ab-ci-main","ab-ci-main-shard"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
+    runs-on: ${{ ((matrix.os == 'ubuntu-latest' && github.event_name != 'workflow_dispatch' && matrix.shard != '1' && (vars.AB_CI_LINUX_PRODUCT == 'true' && contains(fromJSON(needs.runner-pool.outputs.ubuntu-product || '[]'), matrix.shard) || (vars.AB_CI_LINUX_PRODUCT == 'true' || vars.AB_CI_MAIN_LINUX == 'true') && contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && vars.AB_CI_MAIN_PUSH_LINUX_SHARDS || ''), format(',{0},', matrix.shard)))) || (matrix.os == 'ubuntu-latest' && matrix.shard != '1' && contains(format(',{0},', github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' && vars.AB_CI_RELEASE_LINUX_SHARDS || ''), format(',{0},', matrix.shard))) || (matrix.os == 'windows-latest' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch' && vars.AB_CI_SELF_HOSTED == 'true' || github.event_name != 'workflow_dispatch' && (vars.AB_CI_PR_SHARDS == 'true' && (vars.AB_CI_RUNNER_POOLS == 'true' || vars.AB_CI_PR_STATIC_SHARDS != '' || matrix.shard == '8' || matrix.shard == '9'))) && (needs.runner-pool.result == 'success' && contains(fromJSON(needs.runner-pool.outputs.borrow || '[]'), matrix.shard) || needs.plan.outputs.main-spill != 'true' && (contains(format(',{0},', github.event_name == 'pull_request' && vars.AB_CI_PR_STATIC_SHARDS != '' && !contains(github.event.pull_request.labels.*.name, 'fixes-main') && vars.AB_CI_PR_STATIC_SHARDS || ''), format(',{0},', matrix.shard)) || !(github.event_name == 'pull_request' && vars.AB_CI_PR_STATIC_SHARDS != '' && !contains(github.event.pull_request.labels.*.name, 'fixes-main')) && (vars.AB_CI_RUNNER_POOLS != 'true' || github.event_name == 'workflow_dispatch' || contains(fromJSON(needs.runner-pool.outputs.shards || '[]'), matrix.shard) || contains(format(',{0},', github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS || ''), format(',{0},', matrix.shard))))))) && ((vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)) || github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.use_ab_ci) && fromJSON(matrix.os == 'ubuntu-latest' && (github.event_name == 'workflow_dispatch' && '["self-hosted","linux","x64","ab-ci-release"]' || '["self-hosted","linux","x64","ab-ci-linux"]') || github.event_name == 'push' && (needs.runner-pool.result == 'success' && contains(fromJSON(needs.runner-pool.outputs.borrow || '[]'), matrix.shard) && '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]' || vars.AB_CI_MAIN_SHARD_LABEL == 'true' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && '["self-hosted","windows","x64","ab-ci","ab-ci-main","ab-ci-main-shard"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-main"]') || github.event_name == 'workflow_dispatch' && '["self-hosted","windows","x64","ab-ci-release"]' || '["self-hosted","windows","x64","ab-ci","ab-ci-pr"]') || matrix.os }}
     # A clean run takes about five minutes. The Linux test step has hung in dotnet test for hours
     # (#129); this caps what a hang can cost.
     # Keep Windows shard 9's (the remainder's) job cap from cancelling its longer test step.
@@ -1152,9 +1183,10 @@ jobs:
           done
         timeout-minutes: 5
       # Hosted shard 1 writes the hosted key. Self-hosted, shard 7 does: the runner pool admits it first, and shard 1 stays
-      # hosted unless nearly every Windows shard is admitted.
+      # hosted unless nearly every Windows shard is admitted. A main shard borrowed from ab-ci-pr never saves (SRE's C1;
+      # shards are single digits, so a substring of the borrow list is exact and an unset list matches none).
       - name: Save NuGet packages to main's cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true' && contains(fromJSON('["github-hosted-1","self-hosted-7"]'), format('{0}-{1}', runner.environment, matrix.shard))
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.nuget.outputs.cache-hit != 'true' && contains(fromJSON('["github-hosted-1","self-hosted-7"]'), format('{0}-{1}', runner.environment, matrix.shard)) && !(runner.environment == 'self-hosted' && contains(needs.runner-pool.outputs.borrow, format('{0}', matrix.shard)))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/nuget-packages
@@ -2816,9 +2848,15 @@ jobs:
           NEEDS: ${{ steps.waiver.outputs.needs || toJSON(needs) }}
           # Whole jobs the catalog makes post-merge: they skip pull requests, which aren't gated on them.
           PR_OFF: ${{ github.event_name == 'pull_request' && 'app-installer' || '' }}
+          # A main push with static lists runs runner-pool only to borrow (AB_CI_MAIN_BORROW_PR); its failure only means none borrowed.
+          POOL_ADVISORY: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AB_CI_MAIN_PUSH_SHARDS != '' && 'true' || '' }}
         run: |
           $needs = ConvertFrom-Json $env:NEEDS -AsHashtable
           foreach ($job in $needs.GetEnumerator()) { "$($job.Key): $($job.Value.result ?? 'null')" }
+          if ($env:POOL_ADVISORY -ceq 'true' -and $needs['runner-pool'] -and $needs['runner-pool'].result -ceq 'failure') {
+            '::warning title=quality-gate::runner-pool failed on a main push with static lists; nothing was borrowed, so every shard ran on its static runner'
+            $needs['runner-pool'].result = 'skipped'
+          }
           $bad = @($needs.GetEnumerator() | Where-Object { $_.Value.result -cin 'failure', 'cancelled' } | ForEach-Object Key) -join ', '
           if ($bad) {
             "::error title=quality-gate::failed or cancelled: $bad"

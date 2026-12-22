@@ -243,6 +243,34 @@ public sealed class RelayDeployWorkflowTests
         finally { Directory.Delete(dir, true); }
     }
 
+    // Every source the relay image builds from (the Dockerfile's COPY lines) must trigger relay.yml and count as a change
+    // in the gate's diff against production: a Protocol or Roster change otherwise never reached the relay.
+    [Fact]
+    public void Every_path_the_relay_image_copies_triggers_the_workflow_and_the_production_gate()
+    {
+        var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);
+        var copied = File.ReadAllLines(Path.Combine(root, "src", "AgentBridge.Relay", "Dockerfile"))
+            .Select(line => System.Text.RegularExpressions.Regex.Match(line, @"^COPY (?!--)(\S+) "))
+            .Where(m => m.Success).Select(m => m.Groups[1].Value).ToList();
+        Assert.Contains("src/AgentBridge.Protocol", copied);
+        Assert.Contains("src/AgentBridge.Roster", copied);
+        var yaml = new YamlStream();
+        yaml.Load(new StringReader(File.ReadAllText(Path.Combine(root, ".github", "workflows", "relay.yml"))));
+        var on = (YamlMappingNode)((YamlMappingNode)yaml.Documents[0].RootNode)["on"];
+        var gate = Step(Steps(Job("gate")), "gate")["run"].ToString();
+        var diff = System.Text.RegularExpressions.Regex.Match(gate, @"git diff --quiet ""\$running"" ""\$GITHUB_SHA"" -- ([^;]+);")
+            .Groups[1].Value.Replace("\\", " ").Split((char[])[' ', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (var path in copied)
+        {
+            foreach (var trigger in new[] { "push", "pull_request" })
+            {
+                var paths = ((YamlSequenceNode)((YamlMappingNode)on[trigger])["paths"]).Children.Select(c => c.ToString());
+                Assert.Contains(File.Exists(Path.Combine(root, path)) ? path : path + "/**", paths);
+            }
+            Assert.Contains(path, diff);
+        }
+    }
+
     private static YamlMappingNode Job(string name, string workflow = "relay.yml")
     {
         var root = ChangedFiles.RepoRoot(AppContext.BaseDirectory);

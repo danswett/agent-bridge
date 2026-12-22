@@ -123,7 +123,9 @@ codeql:
 # left out: the merge rule's own, which are running while it judges. ignore_workflow_paths leaves out
 # Auto arm, which waits on merge-rule, by its file and only under the events that run main's copy
 # (pull_request_target, workflow_run, schedule): a workflow merely named so, a dispatch (which can run a
-# branch's copy), or a pull_request run of an edited auto-arm.yml, still counts.
+# branch's copy), or a pull_request run of an edited auto-arm.yml, still counts. Copilot's own review run is left out
+# too (owner ruling Dec 18): a dynamic run, which only GitHub starts, whose every job is named copilot_reviewer. Its
+# review is still judged as a review.
 ignore_workflows: [Merge rule]
 ignore_workflow_paths: [.github/workflows/auto-arm.yml]
 

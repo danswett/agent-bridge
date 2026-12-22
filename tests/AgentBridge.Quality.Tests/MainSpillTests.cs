@@ -223,7 +223,7 @@ public sealed class MainSpillTests
             .Single(s => s.Children.TryGetValue("name", out var name) && name.ToString() == MainSpill.ReleaseMarker);
         // Exactly when product-complete's runs-on picks ab-ci-release on a push (RunnerRouting.CompletePools).
         Assert.Equal("github.event_name == 'push' && steps.release-in-flight.outputs.release == 'false'", releaseMarker["if"].ToString());
-        Assert.StartsWith("(needs.plan.outputs.main-spill != 'true' && (", RunnerRouting.ProductCapacity, StringComparison.Ordinal);
+        Assert.StartsWith("(needs.runner-pool.result == 'success' && contains(fromJSON(needs.runner-pool.outputs.borrow || '[]'), matrix.shard) || needs.plan.outputs.main-spill != 'true' && (", RunnerRouting.ProductCapacity, StringComparison.Ordinal);
     }
 
     static Func<string, string?> Env(string ahead, string outputFile) => name => name switch

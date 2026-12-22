@@ -58,7 +58,9 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     {
         null => new(LaunchStatus.Refused, "unknown-request"),
         { GivenUp: true } => new(LaunchStatus.Refused, "host-restarted"),
-        { Registered: true } => new(LaunchStatus.Registered),
+        // A suspended launch started and stays its session's (it is resumed); one whose resume failed is not served again.
+        { Registered: true } or { Suspended: true } => new(LaunchStatus.Registered),
+        { ResumeFailed: true } => new(LaunchStatus.Refused, LaunchRow.ResumeFailedCode),
         _ => new(LaunchStatus.Starting),
     };
 

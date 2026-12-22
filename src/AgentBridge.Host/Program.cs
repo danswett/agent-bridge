@@ -1062,6 +1062,7 @@ async Task<int> ServeAsync(HostHandover handover)
             AuthenticatedActivity = recentFleetActivity.Observe },
         LiteKill = liteKill,
         FleetFlags = fleetFlags,
+        LiteAttach = new AgentBridge.Host.Lite.LiteAttachments.Receiver(liteMode, () => attachments),
     };
     loadService.Pausable = service.Pausable;
     Log(settings.LoadStatus);

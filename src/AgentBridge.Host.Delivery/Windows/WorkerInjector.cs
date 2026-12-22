@@ -110,7 +110,7 @@ public sealed class WorkerInjector : IConsoleInjector
                     try { process.Kill(); } catch (InvalidOperationException) { }
                     return new ConsoleWidth(null, "the injector stopped responding while widening the console", false);
                 }
-                await errors;
+                Note(processId, await errors);
                 if (final == "ok" && width is not null) { return new ConsoleWidth(width, null, false); }
                 if (final is not null)
                 {
@@ -156,7 +156,7 @@ public sealed class WorkerInjector : IConsoleInjector
                 {
                     var output = await process.StandardOutput.ReadToEndAsync(patience.Token);
                     await process.WaitForExitAsync(patience.Token);
-                    await errors;
+                    Note(processId, await errors);
                     var rows = output.Split('\n', StringSplitOptions.RemoveEmptyEntries);
                     if (process.ExitCode == 0 && rows is [var identity, "ok"]
                         && QueueTarget.Decode(identity) is { } target && target.ProcessId == processId
@@ -226,7 +226,7 @@ public sealed class WorkerInjector : IConsoleInjector
                 try { process.Kill(); } catch (InvalidOperationException) { }
                 return new ConsoleScreen(null, "the injector stopped responding while reading the screen");
             }
-            await errors;
+            Note(processId, await errors);
             if (final == "ok") { return new ConsoleScreen(rows, null) { Cursor = cursor }; }
             if (final is not null)
             {
@@ -319,7 +319,7 @@ public sealed class WorkerInjector : IConsoleInjector
                 var exited = await EndAsync(process);
                 return Cancelled(e, exited);
             }
-            await errors;
+            Note(processId, await errors);
 
             if (final == "ok") { return evidence.Apply(new InjectionResult(InjectionStatus.Typed, "ok")); }
             if (final is not null)
@@ -440,6 +440,24 @@ public sealed class WorkerInjector : IConsoleInjector
         ("screen", _) => $"the host could not read the session's screen (error {code}); answer at the machine",
         _ => $"the injector could not type ({stage} error {code}); answer at the machine",
     };
+
+    // What the worker says beside its result, on stderr: an attach that Windows refused with
+    // error 1 and that it tried again ("note attach retried <n> <ms>", ConsoleAttachRetry,
+    // #6168). For the host's log only, never a result, and only that exact shape: whatever else
+    // a failing worker writes there is not the log's to carry (#802).
+    internal static IEnumerable<string> Notes(string stderr) => stderr.Split('\n').Select(line => line.TrimEnd('\r'))
+        .Where(line => line.Split(' ') is ["note", "attach", "retried", var retries, var waited]
+            && int.TryParse(retries, NumberStyles.None, CultureInfo.InvariantCulture, out _)
+            && int.TryParse(waited, NumberStyles.None, CultureInfo.InvariantCulture, out _));
+
+    void Note(int processId, string stderr)
+    {
+        foreach (var note in Notes(stderr))
+        {
+            var parts = note.Split(' ');
+            log($"the injector's attach to pid {processId} was refused (error 1) and tried again {parts[3]} time(s) over {parts[4]} ms");
+        }
+    }
 
     // The worker did not start, so nothing was typed. Fixed words: each caller says it in its own
     // (a reply or an answer "the machine couldn't deliver it", DeliveryReasons.Of; Launch's folder
