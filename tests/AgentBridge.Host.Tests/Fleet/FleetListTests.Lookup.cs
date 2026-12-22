@@ -25,6 +25,9 @@ public sealed partial class FleetListTests
         public async Task<IReadOnlyList<FleetMachine>> ReadAsync(CancellationToken ct) => (await read()).Machines;
         public Func<string, IReadOnlyList<FleetMachine>>? Restore { get; init; }
         public IReadOnlyList<FleetMachine> Restored(string account) => Restore?.Invoke(account) ?? [];
+        public Func<FleetRosterSnapshot>? Display { get; init; }
+        public bool HasRetainedDisplay => Display is not null;
+        public Task<FleetRosterSnapshot> ReadDisplayAsync(CancellationToken ct) => Display is { } d ? Task.FromResult(d()) : read();
     }
 
     [WindowsFact("Lookup uses Windows credential attribution")]
@@ -596,5 +599,50 @@ public sealed partial class FleetListTests
         Assert.Equal("incomplete", (await Find("agent_bridge_fedcba0987654321")).GetProperty("result").GetString());
         scope = "account-b";
         Assert.Equal("incomplete", (await Find(Node)).GetProperty("result").GetString());
+    }
+
+    // Copilot review (#9119): a completed notFound proves the checkpoint's row gone too, so the session never comes back as stale
+    // when its machine next publishes a truncated list; a machine-filtered notFound on another machine leaves it.
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task A_completed_not_found_suppresses_the_checkpoints_row_on_a_later_truncated_list()
+    {
+        var clock = new FakeTimeProvider(Started);
+        var op = Waiting(new LookupRoster(async () => (await roster.ReadScopedAsync(default)) with { FleetScope = "account-a" })
+        { Restore = _ => [new(Device, false, [new(Node, "s", "idle", Started)])] }, clock);
+        var caller = Hello(AgentProtocol.ScopeRead);
+        async Task<string?> Find(string id, string? machine = null)
+        {
+            var find = op.FindAsync(caller, Body("{\"sessionId\":\"" + id + "\"" + (machine is null ? "" : ",\"machine\":\"" + machine + "\"") + "}"));
+            for (var s = 0; s < 4 && !find.IsCompleted; s++) { await Step(clock, 5, find); }
+            return JsonSerializer.SerializeToElement(await find.WaitAsync(TimeSpan.FromSeconds(5)), Web).GetProperty("result").GetString();
+        }
+        FleetMachine[] truncated = [new(Device, true, [], Truncated: true, Verified: true, HasRegistryRecord: true)];
+        roster.Machines = [new(Device, true, [], Verified: true, HasRegistryRecord: true), new(OtherDevice, true, [], Verified: true, HasRegistryRecord: true)];
+        Assert.Equal("notFound", await Find(Node, OtherDevice));
+        roster.Machines = truncated;
+        Assert.Equal("stale", await Find(Node));
+        roster.Machines = [new(Device, true, [], Verified: true, HasRegistryRecord: true)];
+        Assert.Equal("notFound", await Find(Node["agent_bridge_".Length..]));
+        roster.Machines = truncated;
+        Assert.Equal("incomplete", await Find(Node));
+    }
+
+    // Copilot review (#9119): the retained-history fallback answers only for the account the lookup pinned; history another account
+    // retained meanwhile keeps the original refusal, never that account's row.
+    [WindowsFact("Lookup uses Windows credential attribution")]
+    public async Task The_retained_fallback_never_answers_from_another_account_than_the_lookup_pinned()
+    {
+        var retainedFor = "account-a";
+        var op = Lookup(new LookupRoster(() =>
+        {
+            RegistryReads.LookupAccount!.Value ??= "account-a";
+            throw new InvalidOperationException("refused: " + FleetLookupOutcome.CoverageUnknown);
+        })
+        { Display = () => new(retainedFor, [new(Device, false, [new(Node, "s", "idle", Started)]) { ConnectionUnavailable = true }]) });
+        var caller = Hello(AgentProtocol.ScopeRead);
+        async Task<JsonElement> Find() => JsonSerializer.SerializeToElement(await op.FindAsync(caller, Body($$"""{"sessionId":"{{Node}}"}""")), Web);
+        Assert.Equal("stale", (await Find()).GetProperty("result").GetString());
+        retainedFor = "account-b";
+        Assert.DoesNotContain("stale", (await Assert.ThrowsAnyAsync<Exception>(Find)).Message);
     }
 }

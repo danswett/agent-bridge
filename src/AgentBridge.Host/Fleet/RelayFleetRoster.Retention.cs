@@ -21,13 +21,15 @@ public sealed partial class RelayFleetRoster
     Task checkpointWriter = Task.CompletedTask;
     bool checkpointWriting;
     public bool HasRetainedDisplay => !RegistryReads.FreshRequested && Volatile.Read(ref published) is null && Volatile.Read(ref retained) is not null;
-    RetainedView? restored;
+    RetainedState? restored;
 
+    // Copilot review (#9119): aged on the monotonic clock, as ReadDisplayAsync ages the retained view.
     public IReadOnlyList<FleetMachine> Restored(string account)
     {
         var held = Volatile.Read(ref restored);
-        var now = clock.GetUtcNow();
-        return held is null || held.Account != account ? [] : held.Rows.Where(r => r.Expires > now).Select(r => r.Machine).ToList();
+        if (held is null || held.View.Account != account) { return []; }
+        var elapsed = clock.GetElapsedTime(held.Captured);
+        return held.View.Rows.Where(r => r.Expires - held.View.CapturedAt > elapsed).Select(r => r.Machine).ToList();
     }
 
     static FleetMachine DisplayOnly(FleetMachine machine) => machine with
@@ -111,8 +113,9 @@ public sealed partial class RelayFleetRoster
             { cache[row.Machine.Id] = (row.Machine with { ConnectionUnavailable = false, Rehydrated = row.Rehydrated }, clock.GetTimestamp() - (long)((CacheAge - (row.Expires - now)).TotalSeconds * clock.TimestampFrequency)); }
             previousRegistry = new(view.Generation, view.Revision,
                 rows.Select(r => JsonSerializer.SerializeToElement(new { machine = r.Machine.Id })).ToImmutableArray());
-            Volatile.Write(ref retained, new(view with { CapturedAt = now, Rows = rows }, clock.GetTimestamp()));
-            Volatile.Write(ref restored, view with { CapturedAt = now, Rows = rows });
+            var state = new RetainedState(view with { CapturedAt = now, Rows = rows }, clock.GetTimestamp());
+            Volatile.Write(ref retained, state);
+            Volatile.Write(ref restored, state);
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException) { }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or JsonException or NotSupportedException or ArgumentException)

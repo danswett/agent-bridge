@@ -769,6 +769,9 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     // checkpoint restored stand in until the account's own history has one.
     const int KnownRowsKeep = 256;
     readonly List<(string Scope, FindSession Row)> knownRows = [];
+    // Copilot review (#9119): IDs a completed notFound proved absent (on its machine filter, if any), so a restored checkpoint row
+    // stands in for them no longer.
+    readonly List<(string Scope, string? Machine, string Id)> knownAbsent = [];
 
     static bool Matches(FindSession row, string id) => FleetSessionMatch.MatchesId(row.Node, row.SessionId, id);
 
@@ -780,9 +783,17 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
     {
         if (outcome != FleetLookupOutcome.RegistryIncomplete) { return null; }
         List<FindSession> rows;
-        lock (knownRows) { rows = knownRows.Where(k => k.Scope == snapshot.FleetScope && Matches(k.Row, sessionId)).Select(k => k.Row).ToList(); }
+        List<(string Scope, string? Machine, string Id)> absent;
+        lock (knownRows)
+        {
+            rows = knownRows.Where(k => k.Scope == snapshot.FleetScope && Matches(k.Row, sessionId)).Select(k => k.Row).ToList();
+            absent = knownAbsent.Where(a => a.Scope == snapshot.FleetScope).ToList();
+        }
         if (rows.Count == 0)
-        { rows = scoped.Restored(snapshot.FleetScope).SelectMany(m => FleetSessionIndex.Find(m.Sessions, sessionId).Select(s => LastKnownRow(m, s))).ToList(); }
+        {
+            rows = scoped.Restored(snapshot.FleetScope).SelectMany(m => FleetSessionIndex.Find(m.Sessions, sessionId).Select(s => LastKnownRow(m, s)))
+                .Where(r => !absent.Any(a => (a.Machine is null || a.Machine == r.Machine) && Matches(r, a.Id))).ToList();
+        }
         rows = rows.Where(r => (machine is null || r.Machine == machine) && snapshot.Machines.Any(m => m.Id == r.Machine && m.Online && m.Truncated)).ToList();
         if (rows.Count != 1) { return null; }
         return new
@@ -801,9 +812,15 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
                 knownRows.RemoveAll(k => k.Scope == scope && (Matches(k.Row, sessionId) || k.Row.Machine == row.Machine && k.Row.Node == row.Node));
                 if (knownRows.Count >= KnownRowsKeep) { knownRows.RemoveAt(0); }
                 knownRows.Add((scope, row));
+                knownAbsent.RemoveAll(a => a.Scope == scope && Matches(row, a.Id));
             }
             // A machine-filtered notFound proves absence only on that machine.
-            else if (outcome == "notFound") { knownRows.RemoveAll(k => k.Scope == scope && (machine is null || k.Row.Machine == machine) && Matches(k.Row, sessionId)); }
+            else if (outcome == "notFound")
+            {
+                knownRows.RemoveAll(k => k.Scope == scope && (machine is null || k.Row.Machine == machine) && Matches(k.Row, sessionId));
+                if (knownAbsent.Count >= KnownRowsKeep) { knownAbsent.RemoveAt(0); }
+                knownAbsent.Add((scope, machine, sessionId));
+            }
         }
     }
 
@@ -816,6 +833,8 @@ public sealed partial class FleetList(AgentCredentials? credentials, IFleetRoste
         try
         {
             var held = await scoped.ReadDisplayAsync(ct);
+            // Copilot review (#9119): only the account this lookup pinned; another account's retained history keeps the refusal.
+            if (RegistryReads.LookupAccount is { Value: { } pinned } && pinned != held.FleetScope) { return null; }
             var rows = held.Machines.Where(m => m.ConnectionUnavailable && !m.Online && (machine is null || m.Id == machine))
                 .SelectMany(m => FleetSessionIndex.Find(m.Sessions, sessionId).Select(s => LastKnownRow(m, s))).ToList();
             if (rows.Count != 1 || string.IsNullOrWhiteSpace(held.FleetScope)) { return null; }

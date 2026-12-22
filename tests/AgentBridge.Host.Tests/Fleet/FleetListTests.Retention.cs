@@ -85,6 +85,34 @@ public sealed partial class FleetListTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => expired.ReadDisplayAsync(default));
     }
 
+    sealed class JumpClock(DateTimeOffset start) : FakeTimeProvider(start)
+    {
+        public TimeSpan Jump { get; set; }
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + Jump;
+        public override long GetTimestamp() => base.GetUtcNow().UtcTicks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    }
+
+    // Copilot review (#9119): restored rows age on the reader's monotonic clock as the retained view does, so a wall-clock jump
+    // neither drops a live checkpoint row nor keeps one whose time has elapsed.
+    [Fact]
+    public async Task Restored_checkpoint_rows_expire_on_elapsed_time_not_wall_time()
+    {
+        var clock = new JumpClock(DateTimeOffset.Parse("2026-11-30T00:00:00Z"));
+        var path = Path.Combine(root, "checkpoint.json");
+        var original = new RelayFleetRoster(time: clock, currentAccount: () => "account", checkpointPath: path);
+        original.AttachRegistry(new LocalFleetRegistryTests.Connection());
+        await original.FlushCheckpointAsync();
+        clock.Advance(TimeSpan.FromHours(23));
+        var reader = new RelayFleetRoster(time: clock, currentAccount: () => "account", checkpointPath: path);
+        Assert.Single(reader.Restored("account"));
+        clock.Jump = TimeSpan.FromHours(2);
+        Assert.Single(reader.Restored("account"));
+        clock.Jump = TimeSpan.FromHours(-2);
+        clock.Advance(TimeSpan.FromHours(2));
+        Assert.Empty(reader.Restored("account"));
+    }
+
     [Fact]
     public async Task Restarted_reader_does_not_promote_a_replayed_lower_order_baseline()
     {
