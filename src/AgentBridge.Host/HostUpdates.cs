@@ -75,6 +75,11 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
     // The root launcher's answer when slot activation is off (ObserverMode.Off): nothing staged.
     internal const int SwitchOff = 3;
 
+    // Its answer to a window trigger outside the install window or under the person's hold (ObserverMode.NotNow).
+    internal const int SwitchNotNow = 4;
+
+    internal sealed class SwitchNotNowException() : InvalidOperationException("the install window is closed or updates are held");
+
     // True once the switch published the release (this host stays; the observer restarts it); false when it may go on to
     // the in-place install (no root launcher here, or slot activation off on a host run from legacy current). Throws why
     // not otherwise. The package is the one downloaded into the installation's packages, named by its SHA-256 (the
@@ -102,6 +107,7 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
             return true;
         }
         if (code == SwitchOff && unasked) { return false; }
+        if (code == SwitchNotNow && unasked) { throw new SwitchNotNowException(); }
         if (code == SwitchOff && !fromSlot)
         {
             log($"updating to {target.Version}: slot activation is off, so it goes to the in-place install");
@@ -112,14 +118,20 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
             : $"the host-only switch to {target.Version} did not publish it (exit {code}); the launcher's log says why");
     }
 
-    // HeadlessInstall's switch: a release a check here found and downloaded, asked for unasked. True once published.
-    public async Task<bool> SwitchUnaskedAsync(UpdateRelease release)
+    // HeadlessInstall's switch: a release a check here found and downloaded, asked for unasked. Null once published;
+    // otherwise why nothing was installed (no root launcher, activation off, or not now). Throws on a refusal.
+    public async Task<string?> SwitchUnaskedAsync(UpdateRelease release)
     {
         var found = Of(release);
         if (!found.Downloaded) { throw new InvalidOperationException($"{release.Version} has not been downloaded here"); }
         var located = Locator();
-        return await SwitchedAsync(located.RootAppDir, located.PackagesDir, found.Info.TargetFullRelease, profile,
-            RunsFromSlot(image ?? Environment.ProcessPath), runSwitch ?? RunSwitchAsync, log, unasked: true);
+        if (located.RootAppDir is not { Length: > 0 } root || !File.Exists(Path.Combine(root, "agent-bridge-hostw.exe"))) { return "no-root-launcher"; }
+        try
+        {
+            return await SwitchedAsync(root, located.PackagesDir, found.Info.TargetFullRelease, profile,
+                RunsFromSlot(image ?? Environment.ProcessPath), runSwitch ?? RunSwitchAsync, log, unasked: true) ? null : "slot-activation-off";
+        }
+        catch (SwitchNotNowException) { return "outside-install-window-or-held"; }
     }
 
     static async Task<string> HashAsync(string package)

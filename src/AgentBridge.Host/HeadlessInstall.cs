@@ -11,10 +11,11 @@ namespace AgentBridge.Host;
 // policy (admission reads only the shared cached one, which goes stale after six hours), and asks the installation's root
 // launcher for the host-only switch with --trigger window, so admission holds it outside the install window or under the
 // person's hold, and refuses a halted or locked-out release. It never installs in place:
-// with slot activation off nothing is installed. A refused switch is tried again after InstallAgainAfter, doubling to
-// AtMost.
+// with slot activation off, or no root launcher, nothing is installed. Outside the install window or under the hold the
+// launcher stages nothing and says not now: no failure, so the next look tries again. A refused switch is tried again after
+// InstallAgainAfter, doubling to AtMost.
 sealed class HeadlessInstall(Func<CancellationToken, Task<UpdateRelease?>> check, Func<UpdateRelease, CancellationToken, Task> download,
-    Func<UpdateRelease, Task<bool>> switchTo, Func<CancellationToken, Task<HaltPolicySnapshot>> renewHalt, Func<string?> notNow, Action<string> log,
+    Func<UpdateRelease, Task<string?>> switchTo, Func<CancellationToken, Task<HaltPolicySnapshot>> renewHalt, Func<string?> notNow, Action<string> log,
     TimeProvider? time = null)
 {
     public static readonly TimeSpan FirstAfter = TimeSpan.FromMinutes(2), CheckEvery = TimeSpan.FromMinutes(30),
@@ -47,8 +48,8 @@ sealed class HeadlessInstall(Func<CancellationToken, Task<UpdateRelease?>> check
         // Last, after the download and the renewal, which may each have taken a while: the person or the app may have
         // arrived meanwhile.
         if (notNow() is { } late) { return Say(late); }
-        bool published;
-        try { published = await switchTo(release); }
+        string? unpublished;
+        try { unpublished = await switchTo(release); }
         catch (InvalidOperationException e)
         {
             failures++;
@@ -56,7 +57,8 @@ sealed class HeadlessInstall(Func<CancellationToken, Task<UpdateRelease?>> check
             retryAt = time.GetUtcNow() + wait;
             return Say($"switch-refused: {e.Message}");
         }
-        if (!published) { return Say("slot-activation-off"); }
+        // No root launcher, activation off, or not now (the window closed or held): no failure, so no backoff.
+        if (unpublished is not null) { return Say(unpublished); }
         failures = 0;
         log($"update: {release.Version} installed by the host through the host-only switch, with the app closed");
         return said = "published";

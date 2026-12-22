@@ -457,6 +457,37 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.All(switches, s => Assert.Equal(["--trigger", "window"], s.Arguments[^2..]));
     }
 
+    // Unasked, the launcher's not-now (outside the window, or held) is its own refusal: the caller waits for the window
+    // rather than backing off as from a failure.
+    [Fact]
+    public async Task Unasked_a_switch_not_eligible_now_is_told_apart_from_a_failure()
+    {
+        Launcher();
+
+        await Assert.ThrowsAsync<VelopackHostUpdates.SwitchNotNowException>(() =>
+            VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(), "work", false, Answer(VelopackHostUpdates.SwitchNotNow), _ => { }, unasked: true));
+    }
+
+    // HeadlessInstall's reasons: no root launcher, activation off, and not now are each said as what they are.
+    [Theory]
+    [InlineData(false, 0, "no-root-launcher")]
+    [InlineData(true, VelopackHostUpdates.SwitchOff, "slot-activation-off")]
+    [InlineData(true, VelopackHostUpdates.SwitchNotNow, "outside-install-window-or-held")]
+    [InlineData(true, 0, null)]
+    public async Task Unasked_a_switch_that_installs_nothing_says_why(bool launcher, int code, string? why)
+    {
+        if (launcher) { Launcher(); }
+        var sha256 = Feed();
+        var packages = Directory.CreateDirectory(Path.Combine(root, "packages")).FullName;
+        var updates = new VelopackHostUpdates(root, "work", () => { }, _ => { },
+            new TestVelopackLocator("AgentBridgeApp", "0.2.0", packages, null, root, null, "win"), runSwitch: Answer(code));
+        var release = (await updates.CheckAsync(CancellationToken.None))!;
+        updates.download = (f, _, _) => { File.WriteAllText(Path.Combine(packages, "AgentBridgeApp-0.3.0-full.nupkg"), "package"); return Task.CompletedTask; };
+        await updates.DownloadAsync(release, _ => { }, CancellationToken.None);
+
+        Assert.Equal(why, await updates.SwitchUnaskedAsync(release));
+    }
+
     // An installation from before the root launcher: in place from legacy current; nothing to switch with from a slot.
     [Fact]
     public async Task Without_a_root_launcher_nothing_is_switched()

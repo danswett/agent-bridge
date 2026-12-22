@@ -24,6 +24,10 @@ internal static class ObserverMode
     // The trigger's exit when slot activation is off: nothing staged or asked; the caller installs the legacy way.
     internal const int Off = 3;
 
+    // The trigger's exit when a window trigger is not eligible now (outside the install window, or the person's hold):
+    // nothing staged or asked; the caller waits for the window rather than counting a failure. Admission still decides.
+    internal const int NotNow = 4;
+
     internal static bool Requested(string[] args) => args is [Watchdog or Observer or Commit or Switch, ..];
 
     // The installation and profile, or null: exactly [mode, --profile, name] with a name the host accepts, from the
@@ -65,7 +69,8 @@ internal static class ObserverMode
 
     // The trigger: the slot staged, then the switch asked for; 0 once the pointer moved (the observer completes the switch
     // from there), 1 when either refused or failed, each said in the profile's log.
-    internal static async Task<int> SwitchAsync(Func<bool> activated, Func<SlotPointer.Target> stage, Func<SlotPointer.Target, Task<string?>> request, Action<string> log)
+    internal static async Task<int> SwitchAsync(Func<bool> activated, Func<SlotPointer.Target> stage, Func<SlotPointer.Target, Task<string?>> request, Action<string> log,
+        Func<string?>? eligible = null)
     {
         bool on;
         try { on = activated(); }
@@ -74,6 +79,12 @@ internal static class ObserverMode
         {
             log("update switch: slot activation is off; nothing staged");
             return Off;
+        }
+        // Only the window and the hold are "not now"; any other answer goes on to admission, which refuses it.
+        if (eligible?.Invoke() is { } notNow && notNow is "outside-install-window" or "updates-held")
+        {
+            log($"update switch: not now: {notNow}; nothing staged");
+            return NotNow;
         }
         SlotPointer.Target next;
         try { next = stage(); }
@@ -113,7 +124,8 @@ internal static class ObserverMode
                 () => SlotActivation.IsOn(trigger.Root),
                 () => new SlotMigration(trigger.Root, CoordinatorHandoff.RuntimeTarget).Stage(trigger.Package, trigger.Version, trigger.Digest, TimeSpan.FromSeconds(5)),
                 next => new SwitchRequester(trigger.Root, trigger.Profile, SwitchRequester.Launch).RequestAsync(next, trigger: trigger.Trigger),
-                LauncherLog.For(Path.Combine(ProfileFolders.DefaultRoot, trigger.Profile)));
+                LauncherLog.For(Path.Combine(ProfileFolders.DefaultRoot, trigger.Profile)),
+                () => AdmissionGates.Window(trigger.Trigger, SettingsOf(Path.Combine(ProfileFolders.DefaultRoot, trigger.Profile), trigger.Profile), TimeProvider.System));
         }
         if (args is [Commit, ..])
         {
