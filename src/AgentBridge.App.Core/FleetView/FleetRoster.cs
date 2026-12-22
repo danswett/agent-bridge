@@ -21,10 +21,11 @@ public sealed record FleetRoster(IReadOnlyList<RosterMachine> Machines, IReadOnl
     // count and rows, each index in turn, rows sessions in all). Anything else is a failed read (null), never a shorter fleet: a
     // machine whose sessions sit on a page not read would otherwise show a confirmed zero. An entry without its identifying fields
     // is left out; a field that is missing or malformed stays unknown. Machines come from the last page: the host re-checks them for
-    // each page, so an earlier page can carry health that has since expired.
+    // each page, so an earlier page can carry health that has since expired; a last page without a machines array is a failed read.
     public static FleetRoster? Read(params JsonElement[] pages)
     {
-        if (pages.Length == 0 || pages.Any(r => r.ValueKind != JsonValueKind.Object)) { return null; }
+        if (pages.Length == 0 || pages.Any(r => r.ValueKind != JsonValueKind.Object)
+            || !pages[^1].TryGetProperty("machines", out var list) || list.ValueKind != JsonValueKind.Array) { return null; }
         var paged = pages[0].TryGetProperty("page", out var first);
         if (!paged) { return pages.Length == 1 ? Parse(pages[0], Items(pages[0], "sessions")) : null; }
         if (first.ValueKind != JsonValueKind.Object || Text(first, "snapshot") is not { } snapshot
