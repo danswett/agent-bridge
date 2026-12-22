@@ -80,15 +80,26 @@ public sealed class OrderSealer(AccountEpochKey key, string account, string devi
     readonly byte[] writer = Convert.FromHexString(deviceId);
     readonly string me = deviceId.ToLowerInvariant();
     byte[]? lastSealed;
+    (byte[] Body, ulong Counter)? unconfirmed;
 
+    // Spends the counter (Next) but leaves the replay floor (Seen) alone until the put commits, so a
+    // failed put leaves the relay's older record readable.
     public Task<byte[]> Seal(string text)
     {
         var counter = Math.Max(Math.Max(floors.Next, floors.Seen.GetValueOrDefault(me) + 1), (ulong)clock.GetUtcNow().ToUnixTimeMilliseconds());
         var fields = RecordSeal.ChainFields(writer, counter, floors.Seen, lastSealed);
-        (floors.Next, floors.Seen[me]) = (counter + 1, counter);
+        floors.Next = counter + 1;
         var body = RecordSeal.Seal(recordKey, context, new(Convert.FromHexString(key.Epoch), fields.Writer, fields.Counter, fields.Predecessor), Encoding.UTF8.GetBytes(text));
-        lastSealed = body;
+        (lastSealed, unconfirmed) = (body, (body, counter));
         return Task.FromResult(body);
+    }
+
+    // The relay committed body: if this device sealed it, its counter is now the floor.
+    public void Committed(byte[] body)
+    {
+        if (unconfirmed is not { } u || !u.Body.AsSpan().SequenceEqual(body)) { return; }
+        unconfirmed = null;
+        if (floors.Seen.GetValueOrDefault(me) < u.Counter) { floors.Seen[me] = u.Counter; }
     }
 
     public Task<string> Open(byte[] body)
@@ -174,7 +185,7 @@ public sealed class OrderRoaming
     OrderFloors? floors;
     OrderSync? sync;
     int run;
-    bool starting, switched;
+    bool starting, serving, switched;
     ITimer? pushTimer, pullTimer;
 
     public OrderRoaming(SessionOrder order, TimeProvider time, Func<bool> quiet, Action redraw, Action<Action>? post = null, IKeyValueStore? kept = null)
@@ -241,38 +252,58 @@ public sealed class OrderRoaming
 
     public void Tick()
     {
-        if (sync is { } s) { _ = Settle(s.Pull(), run); }
+        if (sync is { } s) { _ = Settle(s.Pull(), run); _ = Serve(run); }
         else if (Enabled && where is { Account: not null, Identity: not null } && !starting) { _ = Begin(); }
     }
 
-    // The list is quiet (MainViewModel's holds ended): what arrived is drawn now.
+    // The list is quiet (MainViewModel's holds ended): what arrived is drawn now. A record staged
+    // before a reconnect or restart is drawn too: the store keeps it, whichever OrderSync wrote it.
     public void Release()
     {
         if (!quiet()) { return; }
-        if (switched) { switched = false; redraw(); }
-        if (sync is not { } s) { return; }
-        try { if (s.ReleaseBatch()) { redraw(); } }
+        var drew = switched;
+        switched = false;
+        try
+        {
+            if (sync?.ReleaseBatch() == true) { drew = true; }
+            else if (order.SyncStore() is { Staged: true } store)
+            {
+                var text = store.Read();
+                OrderRecord.ParseOrder(text);
+                store.ApplyBatch(text);
+                drew = true;
+            }
+        }
         catch (Exception e) when (e is not OutOfMemoryException) { Report(OrderRoamState.NotFullySynced); }
+        if (drew) { redraw(); }
     }
 
     // Follows the app's relay link: connected to an account, reconnecting, or signed out.
     public void Follow(RelayFleetLink link, P256KeyPair key)
     {
-        RelayClient? now = null;
-        void Update()
-        {
-            if (link is { State: FleetState.Connected, Relay: { } relay, AccountId: { } account })
-            {
-                if (relay != now) { now = relay; Connected(new RelayAccountRecords(() => link.Relay), IdentityOf(link.DeviceId, key), account); }
-            }
-            else if (now is not null)
-            {
-                now = null;
-                if (link.State == FleetState.SignedOut) { SignedOut(); } else { Disconnected(); }
-            }
-        }
+        // Each connection's records stay bound to it, so a cycle still in flight after a switch never reaches the next account.
+        void Update() => Saw(link.State, link.Relay, link.AccountId, () => { var relay = link.Relay; return (new RelayAccountRecords(() => relay), IdentityOf(link.DeviceId, key)); });
         link.Changed += () => post(Update);
         post(Update);
+    }
+
+    object? now;
+    bool signedOut;
+
+    // One update from the link: relay is the connection, compared by reference. Signing out is
+    // handled even when the link had already dropped to Connecting.
+    internal void Saw(FleetState state, object? relay, string? account, Func<(IAccountRecords Records, AccountKeyringIdentity? Identity)> connect)
+    {
+        if (state == FleetState.Connected && relay is not null && account is not null)
+        {
+            signedOut = false;
+            if (relay != now) { now = relay; var (records, identity) = connect(); Connected(records, identity, account); }
+            return;
+        }
+        var was = now;
+        now = null;
+        if (state == FleetState.SignedOut) { if (!signedOut) { signedOut = true; SignedOut(); } }
+        else if (was is not null) { Disconnected(); }
     }
 
     // Only raw ECDH is asked of the key, never its private half, so a key the TPM keeps serves too (#759 W6).
@@ -285,8 +316,9 @@ public sealed class OrderRoaming
         Draw(order.UseAccount(account));
         var mine = ++run;
         starting = true;
+        var guarded = new Guarded(this, mine, records);
         AccountKeyringPull got;
-        try { got = await new AccountKeyring(records, identity, account, kept).PullAsync(); }
+        try { got = await new AccountKeyring(guarded, identity, account, guarded).PullAsync(); }
         catch (Exception e) when (e is not OutOfMemoryException) { got = new(AccountKeyringState.Unavailable, null, "keyring"); }
         if (mine != run) { return; }
         starting = false;
@@ -296,8 +328,70 @@ public sealed class OrderRoaming
             return;
         }
         if (floors?.Epoch != epochKey.Epoch) { floors = new(epochKey.Epoch); }
-        sync = new(new OrderTransport(records), new OrderSealer(epochKey, account, identity.DeviceId, floors, time), order.SyncStore(), time);
+        var sealer = new OrderSealer(epochKey, account, identity.DeviceId, floors, time);
+        sync = new(new CommitTransport(new OrderTransport(guarded), sealer), sealer, guarded, time);
         await Settle(sync.Pull(), mine);
+    }
+
+    // A holder's keyring pass while synced, so a device that joins later is wrapped to.
+    async Task Serve(int mine)
+    {
+        if (serving || where is not { Account: { } account, Identity: { } identity, Records: var records }) { return; }
+        serving = true;
+        try
+        {
+            var guarded = new Guarded(this, mine, records);
+            await new AccountKeyring(guarded, identity, account, guarded).PullAsync();
+        }
+        catch (Exception e) when (e is not OutOfMemoryException) { }
+        finally { serving = false; }
+    }
+
+    sealed class CommitTransport(IOrderTransport inner, OrderSealer sealer) : IOrderTransport
+    {
+        public Task<OrderGetResult> Get() => inner.Get();
+        public async Task<OrderPutResult> Put(long version, byte[] body)
+        {
+            var r = await inner.Put(version, body);
+            if (r.Status == OrderTransportStatus.Ok) { sealer.Committed(body); }
+            return r;
+        }
+    }
+
+    // One run's records, kept key and order store: once End() moves the run on, a reply still in
+    // flight reads as a transport failure and nothing it carries reaches the relay, the key or the list.
+    sealed class Guarded(OrderRoaming owner, int mine, IAccountRecords records) : IAccountRecords, IKeyValueStore, IOrderStore
+    {
+        static readonly RecordResult Gone = new("transport", 0, null);
+        readonly IOrderStore store = owner.order.SyncStore();
+        bool Live => owner.run == mine;
+
+        public async Task<RecordResult> GetAsync(string kind, string id)
+        {
+            if (!Live) { return Gone; }
+            var r = await records.GetAsync(kind, id);
+            return Live ? r : Gone;
+        }
+
+        public async Task<RecordResult> PutAsync(string kind, string id, long expectedVersion, byte[] body)
+        {
+            if (!Live) { return Gone; }
+            var r = await records.PutAsync(kind, id, expectedVersion, body);
+            return Live ? r : Gone;
+        }
+
+        public Task<byte[]?> GetAsync(string key) => owner.kept.GetAsync(key);
+        public Task PutAsync(string key, byte[] value) => Live ? owner.kept.PutAsync(key, value) : Task.CompletedTask;
+        public Task DeleteAsync(string key) => owner.kept.DeleteAsync(key);
+
+        public string Read() => store.Read();
+        public bool Staged => store.Staged;
+        public void Write(string text)
+        {
+            if (!Live) { throw new InvalidOperationException("ended"); }
+            store.Write(text);
+        }
+        public void ApplyBatch(string text) => store.ApplyBatch(text);
     }
 
     async Task Settle(Task<OrderSyncResult> cycle, int mine)

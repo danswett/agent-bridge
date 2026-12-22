@@ -116,6 +116,7 @@ public sealed class SessionOrder
                 var moved = state.Order.Where(members.Contains).ToList();
                 state.Order.RemoveAll(members.Contains);
                 state.Order.InsertRange(0, moved);
+                foreach (var k in moved) { Project(k); }
             }, () => shownSessions) { NextCounter = () => NextCounter(), Map = K };
     }
 
@@ -206,18 +207,43 @@ public sealed class SessionOrder
         readonly string? account = o.Account;
         void Mine() { if (o.Account != account) { throw new OrderRecordException("account"); } }
 
+        public bool Staged => o.Account == account && o.state.Staged is not null;
+
         public string Read()
         {
             Mine();
+            var today = nowDay();
+            DateLegacyTombstones(today);
             var all = o.All();
             foreach (var map in new[] { "rows", "membership" })
             {
                 var m = all[map]!.AsObject();
-                foreach (var k in m.Select(p => p.Key).Where(k => k.StartsWith('\n')).ToList()) { m.Remove(k); }
+                // This machine's own rows are keyed under the local sentinel, which means nothing on another device.
+                foreach (var k in m.Select(p => p.Key).Where(k => k.StartsWith('\n') || k.StartsWith(Machine.LocalKey + "\n", StringComparison.Ordinal)).ToList()) { m.Remove(k); }
             }
-            var text = OrderRecord.Canonical(OrderRecord.FromMergeForm(all, nowDay()));
+            var text = OrderRecord.Canonical(OrderRecord.FromMergeForm(all, today));
             OrderRecord.ParseOrder(text);
             return text;
+        }
+
+        // A tombstone kept before tombstones carried a day gets one, once, so every export after it agrees (§7 merge
+        // refuses one tombstone seen with two days). A staged copy of the same register keeps the day it already roamed with.
+        void DateLegacyTombstones(int today)
+        {
+            var changed = false;
+            foreach (var (name, map) in new[] { ("groups", o.state.GroupRecords.Groups), ("membership", o.state.GroupRecords.Membership) })
+            {
+                foreach (var (k, r) in map.Where(p => p.Value.Tombstone && p.Value.Day is null).ToList())
+                {
+                    var staged = o.state.Staged?[name]?[k];
+                    var day = staged is not null && staged["tombstone"]?.GetValueKind() == JsonValueKind.True
+                        && staged["counter"]?.GetValue<double>() == r.Counter && staged["deviceTag"]?.ToString() == r.DeviceTag
+                        && staged["day"] is JsonValue d ? (int)d.GetValue<double>() : today;
+                    map[k] = r with { Day = day };
+                    changed = true;
+                }
+            }
+            if (changed) { o.Save(); }
         }
 
         public void Write(string text)
