@@ -22,8 +22,10 @@ public static class AccountsCommands
 
     // vault: null off Windows. readSecret: the masked prompt or a piped line.
     // check: GitHub's answer for a token (name, value, expectedLogin), the launch's own identity check, before it is saved.
+    // saveConfig: writes config.json (ConfigCommands.Save); tests hand in one that fails, the same on every platform (Copilot review, #7202).
     public static async Task<int> RunAsync(IReadOnlyList<string> args, string folder, ICredentialVault? vault, Func<string?> readSecret,
-        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error, string profile = "default")
+        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error, string profile = "default",
+        Func<string, JsonObject, TextWriter, bool>? saveConfig = null)
     {
         var path = Path.Combine(folder, HostSettings.FileName);
         try
@@ -37,7 +39,7 @@ public static class AccountsCommands
                         error.Write($"Token for '{args[2]}' (masked; or pipe it in): ");
                         var value = readSecret()?.Trim();
                         if (string.IsNullOrEmpty(value)) { error.WriteLine("Nothing was entered; nothing changed."); return 1; }
-                        return await Save(path, vault!, args[2], agent, options.GetValueOrDefault("--expected-login"), options.GetValueOrDefault("--note"), value, check, output, error, profile);
+                        return await Save(path, vault!, args[2], agent, options.GetValueOrDefault("--expected-login"), options.GetValueOrDefault("--note"), value, check, output, error, profile, saveConfig ?? ConfigCommands.Save);
                     }
                 default:
                     return Usage(error);
@@ -78,7 +80,8 @@ public static class AccountsCommands
     }
 
     static async Task<int> Save(string path, ICredentialVault vault, string name, string agent, string? expectedLogin, string? note, string value,
-        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error, string profile)
+        Func<string, string, string?, Task<LaunchAccount>> check, TextWriter output, TextWriter error, string profile,
+        Func<string, JsonObject, TextWriter, bool> saveConfig)
     {
         if (!CopilotCredentials.LooksLikeToken(value)) { error.WriteLine($"That is not a token ({value.Length} characters, or a space or control character in it); nothing changed."); return 1; }
         // The same identity check a launch makes, so a token for the wrong account is never saved.
@@ -116,7 +119,7 @@ public static class AccountsCommands
             }
             var saved = false;
             var putBack = true;
-            try { saved = ConfigCommands.Save(path, root, error); }
+            try { saved = saveConfig(path, root, error); }
             finally { if (!saved) { putBack = PutBack(vault, target, previous, error); } }
             if (!saved) { error.WriteLine($"Token '{name}' was not saved: config.json could not be written{(putBack ? "; nothing changed" : "")}."); return 1; }
         }

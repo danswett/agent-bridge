@@ -46,9 +46,10 @@ public sealed class WindowsCredentialVault : ICredentialVault
     {
         var blob = Encoding.Unicode.GetBytes(value);
         if (blob.Length > MaxBytes) { Array.Clear(blob); throw new ArgumentException($"the value is longer than Credential Manager keeps ({MaxBytes / 2} characters)"); }
-        var buffer = Marshal.AllocHGlobal(Math.Max(blob.Length, 1));
+        var buffer = IntPtr.Zero;
         try
         {
+            buffer = Marshal.AllocHGlobal(Math.Max(blob.Length, 1));
             Marshal.Copy(blob, 0, buffer, blob.Length);
             var credential = new WriteCredential
             {
@@ -59,8 +60,12 @@ public sealed class WindowsCredentialVault : ICredentialVault
         }
         finally
         {
-            Marshal.Copy(new byte[blob.Length], 0, buffer, blob.Length);
-            Marshal.FreeHGlobal(buffer);
+            // The blob is cleared even when the allocation throws, and the copy is zeroed in place (no second managed copy).
+            if (buffer != IntPtr.Zero)
+            {
+                for (var i = 0; i < blob.Length; i++) { Marshal.WriteByte(buffer, i, 0); }
+                Marshal.FreeHGlobal(buffer);
+            }
             Array.Clear(blob);
         }
     }

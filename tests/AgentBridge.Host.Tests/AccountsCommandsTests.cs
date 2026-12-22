@@ -19,6 +19,8 @@ public sealed class AccountsCommandsTests : IDisposable
     string? secret = Value;
     string login = "octo-work";
     string profile = "default";
+    // Set: config.json's write throws this, as a locked or read-only file would, on every platform.
+    Exception? configWriteFails;
 
     public void Dispose() => Directory.Delete(folder, true);
 
@@ -42,7 +44,7 @@ public sealed class AccountsCommandsTests : IDisposable
             checks.Add((name, token, expected));
             return Task.FromResult(expected is { } e && !string.Equals(e, login, StringComparison.OrdinalIgnoreCase)
                 ? LaunchAccount.Refuse($"token '{name}' belongs to {login}, not {e}") : LaunchAccount.Allowed(token));
-        }, output, error, profile);
+        }, output, error, profile, (path, root, e) => configWriteFails is { } fail ? throw fail : ConfigCommands.Save(path, root, e));
 
     LaunchConfig Launch()
     {
@@ -142,9 +144,9 @@ public sealed class AccountsCommandsTests : IDisposable
         var path = Path.Combine(folder, HostSettings.FileName);
         vault.Saved["AgentBridge/agent-token/work"] = "fake-older-pat";
         File.WriteAllText(path, "{}");
-        File.SetAttributes(path, FileAttributes.ReadOnly);
-        try { Assert.Equal(1, await Run("set", "work", "--agent", "copilot")); Assert.Equal(1, await Run("set", "fresh", "--agent", "copilot")); }
-        finally { File.SetAttributes(path, FileAttributes.Normal); }
+        configWriteFails = new UnauthorizedAccessException("config.json is read-only");
+        Assert.Equal(1, await Run("set", "work", "--agent", "copilot"));
+        Assert.Equal(1, await Run("set", "fresh", "--agent", "copilot"));
 
         Assert.Equal(["AgentBridge/agent-token/work"], vault.Saved.Keys);
         Assert.Equal("fake-older-pat", vault.Saved["AgentBridge/agent-token/work"]);
@@ -160,9 +162,8 @@ public sealed class AccountsCommandsTests : IDisposable
         if (earlier) { vault.Saved["AgentBridge/agent-token/work"] = "fake-older-pat"; }
         vault.Fail = new System.ComponentModel.Win32Exception(5);
         File.WriteAllText(path, "{}");
-        File.SetAttributes(path, FileAttributes.ReadOnly);
-        try { Assert.Equal(1, await Run("set", "work", "--agent", "copilot")); }
-        finally { File.SetAttributes(path, FileAttributes.Normal); }
+        configWriteFails = new UnauthorizedAccessException("config.json is read-only");
+        Assert.Equal(1, await Run("set", "work", "--agent", "copilot"));
 
         Assert.Contains("could not be put back", error.ToString());
         Assert.DoesNotContain("nothing changed", error.ToString());
