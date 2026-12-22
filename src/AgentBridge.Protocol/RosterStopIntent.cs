@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 
 namespace AgentBridge.Protocol;
 
@@ -13,10 +13,7 @@ public static class RosterStopIntent
     public static IReadOnlyList<string> Members { get; } = [Member];
     static readonly HashSet<string> States = ["reserved", "attempted", "unconfirmed", "ended"];
 
-    // None carries only its state; any other state carries the stop operation's id and the journal sequence of its latest row.
-    public sealed record Intent(string State, string? Id = null, long? Revision = null);
-
-    public static Intent None { get; } = new("none");
+    public static RosterStopIntentValue None { get; } = new("none");
 
     public static bool ValidRow(JsonElement row) => !row.TryGetProperty(Member, out var v) || Valid(v);
 
@@ -32,3 +29,7 @@ public static class RosterStopIntent
             && v.TryGetProperty("revision", out var r) && r.ValueKind == JsonValueKind.Number && r.TryGetInt64(out var n) && n > 0;
     }
 }
+
+// A row's stopIntent. None carries only its state; any other state carries the stop operation's id and the journal sequence
+// of its latest row. Top level, not nested in RosterStopIntent, so the protocol vectors can name it.
+public sealed record RosterStopIntentValue(string State, string? Id = null, long? Revision = null);

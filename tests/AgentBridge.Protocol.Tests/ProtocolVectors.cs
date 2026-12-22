@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgentBridge.Protocol;
@@ -361,6 +361,9 @@ public static class ProtocolVectors
             .Valid("zero", new(0, 0, null, "medium", "long"))
             .Valid("maximum-counters", new(int.MaxValue, long.MaxValue, null, null, null))
             .Valid("unavailable", new(1, null, "not-found", null, null));
+        f.Record<RosterStopIntentValue>(HostToHost)
+            .Valid("none", RosterStopIntent.None)
+            .Valid("attempted", new("attempted", Request, 7));
         f.Record<PendingMessage>(Host)
             .Valid("pending", new PendingMessage(Request, "agent:node/session", T0, 3, "normal", 7, "preview"));
         f.Record<SessionQueue>(Host).Valid("unavailable", SessionQueue.Unavailable);
@@ -851,6 +854,8 @@ public static class ProtocolVectors
             .Valid("discarded", new AttachmentDiscarded(true))
             .Valid("nothing-to-discard", new AttachmentDiscarded(false));
         f.Record<AttachmentRef>(Client).Valid("one", new AttachmentRef { Id = FileA });
+        // Host-only: what a signed agent message says a file is; never sent on the wire itself.
+        f.Record<AttachmentFacts>(Host).Valid("one", new AttachmentFacts("screenshot.png", 1024, Sha));
         f.Record<BlobRef>(Client).Valid("one", blob);
     }
 

@@ -29,7 +29,7 @@ public sealed class FleetPublication
         Func<string, SessionProcess?, string?>? displayRole = null, Func<DateTimeOffset, MachineHealth>? health = null,
         Func<string, SessionProcess?, RosterScreenProof?>? screen = null, FleetActivations? activations = null, DurableSessionErrors? errors = null,
         Func<string, SessionProcess?, string?>? cliVersion = null, Func<string, (DateTimeOffset Since, int Held, int Urgent)?>? turnHold = null,
-        Func<string, SessionProcess?, string?>? replaces = null, Func<IReadOnlyDictionary<string, RosterStopIntent.Intent>?>? stopIntents = null,
+        Func<string, SessionProcess?, string?>? replaces = null, Func<IReadOnlyDictionary<string, RosterStopIntentValue>?>? stopIntents = null,
         Func<Func<string, RosterLifecycle.Lifecycle?>>? lifecycle = null)
     {
         this.source = source; this.share = share; this.log = log;

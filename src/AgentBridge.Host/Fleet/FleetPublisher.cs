@@ -15,7 +15,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     FleetActivations? activations = null, DurableSessionErrors? errors = null, Func<string, SessionProcess?, string?>? cliVersion = null,
     Func<string, (DateTimeOffset Since, int Held, int Urgent)?>? turnHold = null,
     Func<string, SessionProcess?, string?>? replaces = null,
-    Func<IReadOnlyDictionary<string, RosterStopIntent.Intent>?>? stopIntents = null, Func<Func<string, RosterLifecycle.Lifecycle?>>? lifecycle = null)
+    Func<IReadOnlyDictionary<string, RosterStopIntentValue>?>? stopIntents = null, Func<Func<string, RosterLifecycle.Lifecycle?>>? lifecycle = null)
 {
     readonly TimeProvider clock = time ?? TimeProvider.System;
     readonly string epoch = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8));
