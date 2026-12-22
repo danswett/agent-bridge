@@ -245,10 +245,11 @@ $bridge = "$env:LOCALAPPDATA\AgentBridgeApp\current\agent-bridge-host.exe"
    your machines through the same route as `fleet launch --target`. With `headless` left out, the host
    starts a headless Copilot session whenever it can, and a typed one otherwise (owner, Dec 15); an effort or context you name keeps it typed, and the host's own defaults are dropped for a headless start. `headless: true`
    asks for one, as `fleet launch --headless` (only Copilot or Codex, a workspace that
-   is not a new worktree, no effort or context, and only while that host's `agents.headless.copilot`
-   is on, the default; another machine refuses it until it can honor the source's start-slot proof);
+   is not a new worktree, no effort or context, and only while that host's switch for the agent is on:
+   `agents.headless.copilot` for Copilot (on by default), `agents.headless.codex` for Codex (off
+   unless stated); another machine refuses it until it can honor the source's start-slot proof);
    `headless: false` starts a typed one, as `fleet launch --typed`.
-   For Codex the host's `agents.headless.codex` must be stated on and the launch needs `Allow all`;
+   A Codex launch also needs `Allow all`; Copilot's switch plays no part in it;
    `plan: true` then asks for Plan mode, as `fleet launch --plan`.
    `end_agent_session` ends any session (optional `machine` and `force`), as `fleet end` below.
    Registration does not restore legacy reply or widen the end route.
