@@ -31,6 +31,11 @@ public sealed class HeldMailNotice(Func<IEnumerable<(string Session, KeeperTurn?
     // Whether that turn held urgent mail at the last pass; while its report is unknown, true, so a notice keeps what it said.
     public bool HoldsUrgent(string session, string turn) { lock (gate) { return seen.TryGetValue((session, turn), out var s) && (s.Urgent is not null || s.Held is null); } }
 
+    // What a pass reads from the keepers: an open turn as reported, an unknown report as null, and a session whose keeper said its turn
+    // ended left out, so that turn is forgotten (a notice still waiting drops it) rather than kept as unknown.
+    public static IEnumerable<(string Session, KeeperTurn? Turn)> Reports(IEnumerable<string> sessions, KeeperChannels channels, DateTimeOffset now) =>
+        sessions.Select(s => (Session: s, Report: channels.ReportOf(s, now))).Where(r => !r.Report.Known || r.Report.Turn is not null).Select(r => (r.Session, r.Report.Turn));
+
     public void Pass(DateTimeOffset now)
     {
         var due = new List<Due>();

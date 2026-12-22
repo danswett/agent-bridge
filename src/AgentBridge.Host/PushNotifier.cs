@@ -390,8 +390,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                 var (t, b, h) = (title, body, held?.ToArray());
                 if (h is not null && outbox.FirstOrDefault(o => o.Device == sub.Device && o.Session == key)?.Held is { } waiting)
                 {
-                    // Urgent first: a turn named urgent by either stays urgent.
-                    h = [.. waiting.Concat(h).GroupBy(d => (d.Session, d.Turn)).Select(g => g.First() with { Urgent = g.Any(d => d.Urgent) })];
+                    h = MergeHeld(waiting, h);
                     (t, b) = HeldMailNotice.Compose(h);
                 }
                 outbox.RemoveAll(o => o.Device == sub.Device && o.Session == key);
@@ -415,6 +414,21 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         Signal();
     }
 
+    // Urgent first: a turn named urgent by either stays urgent.
+    static HeldMailNotice.Due[] MergeHeld(IEnumerable<HeldMailNotice.Due> older, IEnumerable<HeldMailNotice.Due> newer) =>
+        [.. older.Concat(newer).GroupBy(d => (d.Session, d.Turn)).Select(g => g.First() with { Urgent = g.Any(d => d.Urgent) })];
+
+    // A held notice that failed in flight while a newer one was queued for the same device hands its turns to that one,
+    // so the retry the newer one replaces loses none.
+    void HandOverHeld(Outgoing failed, PushSubscriber sub)
+    {
+        if (failed.Held is not { } held || outbox.FirstOrDefault(x => x.Device == failed.Device && x.Session == failed.Session) is not { Held: { } waiting } newer) { return; }
+        var merged = MergeHeld(held, waiting);
+        if (merged.SequenceEqual(waiting)) { return; }
+        var (title, body) = HeldMailNotice.Compose(merged);
+        newer.Held = merged;
+        newer.Plain = WatchMessage(sub, HeldKey, title, body, newer.Created);
+    }
     byte[] WatchMessage(PushSubscriber sub, string key, string title, string body, DateTimeOffset at) => PushNotice.Serialize(PushNotice.Fit(new PushMessage
     {
         Notification = new PushNotification
@@ -865,6 +879,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
                     if (sender == via) { broken = via; }
                     if (MayNotify(sub) && store.Get(sub.Device)?.Grant == sub.Grant
                         && !outbox.Any(o => o.Device == next.Device && o.Session == next.Session)) { outbox.Insert(0, next); }
+                    else if (MayNotify(sub) && store.Get(sub.Device)?.Grant == sub.Grant) { HandOverHeld(next, sub); }
                     log($"{Timeline(next)} sent={Ms((next.SentAt ?? time.GetUtcNow()) - QueuedAt(next))} outcome=relay-down");
                     log($"push to {sub.Name} not sent ({e.GetType().Name}); will send after reconnecting");
                     // Still wakes for notices coming due; sending waits for Attach.
@@ -932,7 +947,7 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         if (transient && ++o.Attempts < options.MaxAttempts)
         {
             o.NotBefore = time.GetUtcNow() + options.RetryDelay * Math.Pow(2, o.Attempts - 1);
-            if (!outbox.Any(x => x.Device == o.Device && x.Session == o.Session)) { outbox.Add(o); }
+            if (!outbox.Any(x => x.Device == o.Device && x.Session == o.Session)) { outbox.Add(o); } else { HandOverHeld(o, sub); }
             log($"push to {sub.Name}: {r.Status} {r.Error}; retrying");
             return;
         }

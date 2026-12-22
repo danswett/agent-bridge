@@ -19,6 +19,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
 
     // Each connected keeper's release as the host read it at registration (KeeperRegisterOp.PipeRelease); null when it could not be read.
     readonly ConcurrentDictionary<Guid, string?> releases = new();
+    // The launches whose keeper, on its current connection, reported its turn ended and has not opened another.
+    readonly ConcurrentDictionary<Guid, byte> between = new();
 
     public void Registered(Guid request, IProtocolChannel channel) => Register(request, channel, null);
 
@@ -33,7 +35,8 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     {
         channels[request] = channel;
         releases[request] = release;
-        _ = channel.Closed.ContinueWith(_ => { if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); releases.TryRemove(request, out var _); } }, CancellationToken.None,
+        between.TryRemove(request, out _);
+        _ = channel.Closed.ContinueWith(_ => { if (channels.TryRemove(new(request, channel))) { turns.TryRemove(request, out var _); releases.TryRemove(request, out var _); between.TryRemove(request, out var _); } }, CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
@@ -65,10 +68,12 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
         if (t.ValueKind != JsonValueKind.String || t.GetString() is not { } id)
         {
             if (turns.TryRemove(request, out var ended)) { Log($"[keeper-turn] launch {request:D} turn {ended.Turn.Turn} ended"); }
+            between[request] = 0;
             return new { result = "reported" };
         }
         var turn = new KeeperTurn(id, DateTimeOffset.ParseExact(s.GetString()!, "O", CultureInfo.InvariantCulture), held, urgent, epoch == Guid.Empty ? null : epoch);
         turns[request] = (turn, now);
+        between.TryRemove(request, out _);
         if (was.Turn?.Turn != id)
         {
             if (was.Turn is { } previous) { Log($"[keeper-turn] launch {request:D} turn {previous.Turn} ended"); }
@@ -83,6 +88,13 @@ public sealed class KeeperChannels(Func<string, Guid?> launchOf)
     public (KeeperTurn Turn, DateTimeOffset At)? TurnOf(string session, DateTimeOffset now) =>
         launchOf(session) is { } request && turns.TryGetValue(request, out var report) && now - report.At < KeeperTurnReport.Stale ? report : null;
 
+    // #8151 review: TurnOf's null, told apart. Known with its open turn (a fresh report); known between turns (the keeper on its current
+    // connection said its turn ended); unknown otherwise (no keeper connected, a stale report, or a keeper that has not reported since it
+    // connected), which is not an end.
+    public (bool Known, KeeperTurn? Turn) ReportOf(string session, DateTimeOffset now) =>
+        launchOf(session) is not { } request || !channels.ContainsKey(request) ? (false, null)
+        : turns.TryGetValue(request, out var report) ? (now - report.At < KeeperTurnReport.Stale ? (true, report.Turn) : (false, null))
+        : (between.ContainsKey(request), null);
     // StopOptions.InboxEnd: true once the keeper was asked to end its runtime.
     public Task<bool> EndAsync(string session, CancellationToken ct) => SendAsync(session, KeeperServe.End, ct);
 

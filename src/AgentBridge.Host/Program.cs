@@ -723,8 +723,9 @@ async Task<int> ServeAsync(HostHandover handover)
     // FABLE-TURNS-REVIEW step 2: the phone hears once when urgent mail is held behind a headless turn past ten minutes.
     if (push is not null)
     {
-        // A session with no current report is passed as unknown, not dropped, so its turn keeps what the phone was told.
-        var heldNotice = new HeldMailNotice(() => source.Snapshot().Select(s => (s.Id, headless.Channels.TurnOf(s.Id, DateTimeOffset.UtcNow)?.Turn)),
+        // A session with no current report is passed as unknown, not dropped, so its turn keeps what the phone was told; one whose keeper said
+        // its turn ended is left out, so that turn is forgotten.
+        var heldNotice = new HeldMailNotice(() => HeldMailNotice.Reports(source.Snapshot().Select(s => s.Id), headless.Channels, DateTimeOffset.UtcNow),
             push.NotifyHeld, Log);
         push.StillHeld = heldNotice.Holds;
         push.StillUrgent = heldNotice.HoldsUrgent;

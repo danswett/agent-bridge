@@ -1168,6 +1168,38 @@ public sealed class PushNotifierTests : IDisposable
             (notice.GetProperty("title").GetString(), notice.GetProperty("body").GetString()));
     }
 
+    // #8151 review: a held-mail notice that fails while a newer one for the device is already waiting has its turns taken into
+    // that one, so a turn the loop report has marked told is never lost.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_held_mail_notice_that_fails_in_flight_hands_its_turns_to_the_newer_one_waiting(bool relayDown)
+    {
+        Start();
+        Subscribe(Phone);
+        var first = true;
+        sender.Respond = _ =>
+        {
+            if (!first) { return new PushResult(201, null); }
+            first = false;
+            notifier.NotifyHeld([new("bbbbbbbb", "t2", false)]);
+            return relayDown ? throw new IOException("relay connection ended") : new PushResult(503, "busy");
+        };
+        notifier.NotifyHeld([new("aaaaaaaa", "t1", true)]);
+        await notifier.PumpAsync();
+        if (relayDown)
+        {
+            notifier.Attach(sender);
+            await notifier.PumpAsync();
+        }
+        await After(TimeSpan.FromSeconds(30));
+
+        var notice = Assert.Single(Received()).Notification;
+        Assert.Equal(("Urgent mail is held behind a turn", "Held over 10 min: aaaaaaaa; Mail held over 10 min, may be looping: bbbbbbbb"),
+            (notice.GetProperty("title").GetString(), notice.GetProperty("body").GetString()));
+        Assert.Equal(0, notifier.Pending);
+    }
+
     async Task QueuePromptWatch()
     {
         using var cts = new CancellationTokenSource();

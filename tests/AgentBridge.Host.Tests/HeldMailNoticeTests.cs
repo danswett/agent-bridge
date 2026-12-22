@@ -15,6 +15,39 @@ public class HeldMailNoticeTests
 
     static KeeperTurn Turn(string id, int held, int urgent) => new(id, T0.AddMinutes(-30), held, urgent);
 
+    // #8151 review: a keeper's explicit end is not an unknown report. The turn is forgotten, so a notice still waiting drops it; a closed
+    // connection, a stale report or a reconnected keeper that has not reported yet keeps it.
+    [Fact]
+    public void A_turn_its_keeper_ended_is_forgotten_but_an_unknown_report_keeps_it()
+    {
+        const string session = "6c3f8d2e-1b4a-4f5e-9a7b-2d1c0e9f8a76";
+        var request = Guid.NewGuid();
+        var channels = new KeeperChannels(s => s == session ? request : null);
+        var now = T0;
+        var held = new HeldMailNotice(() => HeldMailNotice.Reports([session], channels, now), _ => { }, _ => { });
+        var keeper = new KeeperChannelsTests.Chan();
+        channels.Registered(request, keeper);
+        channels.Report(keeper, KeeperChannelsTests.Turn(request, "t1", held: 2, urgent: 1), now);
+        held.Pass(now);
+        Assert.True(held.Holds(session, "t1"));
+
+        channels.Report(keeper, KeeperChannelsTests.Turn(request, null), now = T0.AddMinutes(1));
+        held.Pass(now);
+        Assert.False(held.Holds(session, "t1"));
+
+        channels.Report(keeper, KeeperChannelsTests.Turn(request, "t2", held: 1), now);
+        held.Pass(now);
+        held.Pass(now = T0.AddMinutes(1) + KeeperTurnReport.Stale);
+        Assert.True(held.Holds(session, "t2"));
+
+        keeper.Closing.SetResult();
+        held.Pass(now);
+        Assert.True(held.Holds(session, "t2"));
+        channels.Registered(request, new KeeperChannelsTests.Chan());
+        held.Pass(now);
+        Assert.True(held.Holds(session, "t2"));
+    }
+
     [Fact]
     public void Urgent_mail_held_ten_minutes_tells_the_phone_once_counted_from_when_it_was_first_seen()
     {
