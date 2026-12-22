@@ -361,6 +361,12 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
         else { _ = PushStore.Load(path, accountId, log); }
     }
 
+    // Program's start: the push file is kept to the signed-in account; the setting decides only whether a notifier runs.
+    internal static PushNotifier? Open(bool enabled, string path, string? accountId, Func<PushStore, PushNotifier> create, Action<string>? log = null)
+    {
+        return enabled ? create(PushStore.Load(path, accountId, log)) : null;
+    }
+
     void Bind(string accountId)
     {
         Interlocked.Increment(ref accountGeneration);

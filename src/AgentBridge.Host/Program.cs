@@ -694,9 +694,8 @@ async Task<int> ServeAsync(HostHandover handover)
     _ = LimitRaise.WatchAsync(identity.Folder, LimitRaise.ReadEvery, hostMeter.Time.For("LimitRaise"), agentAudit, Log, stop.Token);
     await using var phoneNotices = new PhoneNoticeRecorder(agentAudit, Log);
     var pushPath = Path.Combine(identity.Folder, "push-subscriptions.json");
-    await using var push = settings.Push
-        ? new PushNotifier(source, machine, PushStore.Load(pushPath, identity.Account?.AccountId, Log), log: Log, trust: trustedPeers)
-        : null;
+    await using var push = PushNotifier.Open(settings.Push, pushPath, identity.Account?.AccountId,
+        pushStore => new PushNotifier(source, machine, pushStore, log: Log, trust: trustedPeers), Log);
     if (push is not null)
     {
         push.NoticeOutcome += phoneNotices.Record;
