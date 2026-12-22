@@ -18,6 +18,51 @@ private func reply(_ id: String, _ text: String) -> JSONValue {
     .object(["kind": .string("response"), "id": .string(id), "text": .string(text)])
 }
 
+private struct FourTurnReplay {
+    static let ids = ["owner", "schedule", "notice", "followup"]
+    static let kinds = ["user", "scheduled", "notification", "user"]
+    static let senders: [String?] = [nil, "schedule", "notification", nil]
+    static let seconds = ["00", "05", "10", "12"]
+    let prompts: [String]
+    let texts: [String]
+
+    init(answer: String, repeatedPrompts: Bool) {
+        prompts = repeatedPrompts
+            ? ["Owner question", "Owner question", "Command finished", "Owner question"]
+            : ["Owner question", "Scheduled check", "Command finished", "Next question"]
+        texts = [answer, "Scheduled reply", "Notification reply", "Fourth reply"]
+    }
+
+    func raw(_ index: Int, answered: Bool = true) -> JSONValue {
+        var prompt = ["text": JSONValue.string(prompts[index])]
+        prompt["from"] = Self.senders[index].map { .string($0) }
+        let parts = answered ? [reply("\(Self.ids[index]):reply", texts[index])] : []
+        return .object([
+            "id": .string(Self.ids[index]), "kind": .string(Self.kinds[index]),
+            "at": .string("2026-12-05T20:00:\(Self.seconds[index])Z"), "prompt": .object(prompt), "parts": .array(parts),
+        ])
+    }
+
+    /// What the detail view shows: earlier turns, then the live reply when it belongs to the current turn.
+    func shown(_ history: ConversationHistory, turn: Int, responseTurn: Int, text: String? = nil) throws -> [String] {
+        var activity: [String: JSONValue] = [
+            "turn": .string(Self.ids[turn]), "userMessage": .string(prompts[turn]),
+            "responseTurn": .string(Self.ids[responseTurn]), "responseId": .string("\(Self.ids[responseTurn]):reply"),
+            "response": .string(text ?? texts[responseTurn]),
+        ]
+        activity["userMessageFrom"] = Self.senders[turn].map { .string($0) }
+        let session = try #require(BridgeSession(json: .object(["id": .string("replay"), "activity": .object(activity)])))
+        var replies = history.earlierTurns(for: session).flatMap(\.parts).compactMap { part -> String? in
+            guard case let .response(text) = part.content else { return nil }
+            return text
+        }
+        if turn == responseTurn, let response = session.response {
+            replies.append(response)
+        }
+        return replies
+    }
+}
+
 struct ConversationHistoryTests {
     @Test func refreshedHistoryReplacesOverlappingTurnsInPlaceAndKeepsTheOldestCursor() throws {
         var history = ConversationHistory()
@@ -82,6 +127,43 @@ struct ConversationHistoryTests {
         #expect(history.turns.count == 500)
         #expect(history.turns.first?.id == "20")
         #expect(history.turns.last?.id == "519")
+    }
+
+    /// #2144's pattern: a long answer, a scheduled-prompt turn, a notification turn and a
+    /// follow-up, each starting before the host's history page records the previous reply.
+    @Test(arguments: [false, true])
+    func theFourTurnReplayKeepsEveryAssistantTextInOrderAndNeverReplacesOne(repeatedPrompts: Bool) throws {
+        let answer = String(repeating: "a", count: 800)
+        let replay = FourTurnReplay(answer: answer, repeatedPrompts: repeatedPrompts)
+        var history = ConversationHistory()
+
+        try history.merge(page([replay.raw(0, answered: false)]), older: false)
+        try #expect(replay.shown(history, turn: 0, responseTurn: 0, text: String(answer.prefix(400))) == [String(answer.prefix(400))])
+        try #expect(replay.shown(history, turn: 0, responseTurn: 0) == [answer])
+
+        try #expect(replay.shown(history, turn: 1, responseTurn: 0) == [answer])
+        try history.merge(page([replay.raw(0), replay.raw(1, answered: false)]), older: false)
+        try #expect(replay.shown(history, turn: 1, responseTurn: 0) == [answer])
+        try #expect(replay.shown(history, turn: 1, responseTurn: 1) == Array(replay.texts[..<2]))
+
+        try #expect(replay.shown(history, turn: 2, responseTurn: 1) == Array(replay.texts[..<2]))
+        try history.merge(page([replay.raw(0), replay.raw(1), replay.raw(2, answered: false)]), older: false)
+        try #expect(replay.shown(history, turn: 2, responseTurn: 1) == Array(replay.texts[..<2]))
+        try #expect(replay.shown(history, turn: 2, responseTurn: 2) == Array(replay.texts[..<3]))
+
+        try #expect(replay.shown(history, turn: 3, responseTurn: 2) == Array(replay.texts[..<3]))
+        try history.merge(page([replay.raw(0), replay.raw(1), replay.raw(2), replay.raw(3, answered: false)]), older: false)
+        try #expect(replay.shown(history, turn: 3, responseTurn: 2) == Array(replay.texts[..<3]))
+        try #expect(replay.shown(history, turn: 3, responseTurn: 3, text: "Fourth") == Array(replay.texts[..<3]) + ["Fourth"])
+        try #expect(replay.shown(history, turn: 3, responseTurn: 3) == replay.texts)
+
+        try history.merge(page((0 ..< 4).map { replay.raw($0) }), older: false, restarted: true)
+        try #expect(replay.shown(history, turn: 3, responseTurn: 3) == replay.texts)
+        #expect(history.turns.map(\.id) == FourTurnReplay.ids)
+        #expect(history.turns.compactMap(\.prompt) == replay.prompts)
+        #expect(history.turns.map(\.sender) == [nil, "Scheduled prompt", "Notification", nil])
+        #expect(history.turns.flatMap(\.parts).map(\.id) == FourTurnReplay.ids.map { "\($0):reply" })
+        #expect(history.turns.flatMap(\.parts).map(\.content) == replay.texts.map { .response($0) })
     }
 
     #if DEBUG
