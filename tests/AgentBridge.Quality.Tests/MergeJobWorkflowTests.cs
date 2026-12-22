@@ -41,7 +41,8 @@ public sealed class MergeJobWorkflowTests
         Assert.Equal(["backstop", "evaluate", "merge", "carry"], jobs.Children.Keys.Select(k => k.ToString()));
         Assert.Equal(("evaluate", "merge-step-v1", MergeEnvironment, "ubuntu-latest", "5"),
             (Scalar(merge, "needs"), Scalar(merge, "name"), Scalar(merge, "environment"), Scalar(merge, "runs-on"), Scalar(merge, "timeout-minutes")));
-        Assert.Equal(["contents: read"], ((YamlMappingNode)merge["permissions"]).Children.Select(p => $"{p.Key}: {p.Value}"));
+        // Reads for the recompute (Fable's handover, "Recomputation"): main's CI evidence with the job's own token; no write.
+        Assert.Equal(["actions: read", "checks: read", "contents: read", "statuses: read"], ((YamlMappingNode)merge["permissions"]).Children.Select(p => $"{p.Key}: {p.Value}").Order(StringComparer.Ordinal));
         // A Dependabot-triggered run gets no environment secret: as for evaluate, its failed mint doesn't turn the run red.
         Assert.Equal(("${{ github.actor == 'dependabot[bot]' }}", Scalar(evaluate, "continue-on-error")), (Scalar(merge, "continue-on-error"), Scalar(merge, "continue-on-error")));
         Assert.Equal(("merge-step", "false"), (Scalar(merge["concurrency"], "group"), Scalar(merge["concurrency"], "cancel-in-progress")));
@@ -67,6 +68,11 @@ public sealed class MergeJobWorkflowTests
         Assert.Equal(steps.Count - 2, steps.IndexOf(mint));
         Assert.Single(Regex.Matches(Text(merge), @"steps\.app\.outputs\.token"));
         Assert.Equal("${{ steps.app.outputs.token }}", Scalar(steps[^1]["env"], "GH_TOKEN"));
+        // The recompute reads with the job's GITHUB_TOKEN, never the App's, under evaluate's switches, so it hashes main's evidence as evaluate does.
+        var judge = Step(evaluate, "Judge and post merge-rule");
+        Assert.Equal(new[] { "AB_CI_RELEASE_TRAIN", "CODEX_WAIVER", "FRESHNESS_MAX_AGE_HOURS", "FRESHNESS_RULE", "MERGE_RULE_STACK_TOPS" }
+            .Select(name => $"{name}: {Scalar(judge["env"], name)}").Concat(["GH_TOKEN: ${{ steps.app.outputs.token }}", "MERGE_STEP_READ_TOKEN: ${{ github.token }}"]).Order(StringComparer.Ordinal),
+            ((YamlMappingNode)steps[^1]["env"]).Children.Select(p => $"{p.Key}: {p.Value}").Order(StringComparer.Ordinal));
         Assert.Matches(@"^""\$RUNNER_TEMP/merge-rule-evaluator/agent-bridge-quality"" merge-step --repository ""\$GITHUB_REPOSITORY"" --repo \. --summary ""\$GITHUB_STEP_SUMMARY"" --output ""\$GITHUB_OUTPUT""$", Scalar(steps[^1], "run").Trim());
         // Every job that reads the key anywhere reads it from the merge-rule environment, auto-arm.yml's arming included; ci.yml's
         // runner-pool reads it with no environment today (the owner's move of the key is in the pull request's description).

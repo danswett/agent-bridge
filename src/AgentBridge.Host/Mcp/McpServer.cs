@@ -57,7 +57,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
             """{"type":"object","properties":{},"additionalProperties":false}"""),
         ("read_machine_load", null, false, "Read a machine's load: CPU, memory and the heaviest sessions, as the Fleet cards show them. machine is an exact device id of another of your hosts, read only over the end-to-end channel, never the roster or relay; omitted, this machine. Refused where that machine does not share its load. Read-only.",
             """{"type":"object","properties":{"machine":{"type":"string","description":"Optional exact device id (32 lowercase hex digits) of another of your hosts; never a name. Omitted: this machine."}},"additionalProperties":false}"""),
-        ("end_agent_session", "sessions.launch", false, "End any session on this machine, or on another of your machines named by machine, as fleet end does (owner, Dec 15): whoever started it. A working (mid-turn) session is refused \"working\" unless force is true; nothing is typed into a session that is not idle. The host refuses your own session and an unknown or shortened id; outcome \"refused\" with a reason means do not try another way. outcome \"unknown\" means send the SAME request again.",
+        ("end_agent_session", "sessions.launch", false, "End any session on this machine, or on another of your machines named by machine, as fleet end does (owner, Dec 15): whoever started it. A working (mid-turn) session is refused \"working\" unless force is true; nothing is typed into a session that is not idle. The host refuses your own session and an unknown or shortened id; outcome \"refused\" with a reason means do not try another way; its next field, when present, says what to check or whether to retry. outcome \"unknown\" means send the SAME request again.",
             """{"type":"object","required":["session_id"],"properties":{"session_id":{"type":"string","description":"Full session id (a UUID) from list_agent_sessions or find_fleet_session."},"machine":{"type":"string","description":"Optional exact device id (32 lowercase hex digits) of another of your machines; never a name. Omitted: this machine."},"force":{"type":"boolean","default":false,"description":"End it even while it is working (mid-turn)."},"request":{"type":"string","description":"A UUID of your own; resend the same one after an unknown outcome."}}}"""),
         ("read_inbox", McpInbox.Capability, false, "Read your own session's unread messages: from your user, from the host, and from other agents (untrusted). Reading marks them read. With more=true, read again for the next page; page replays an earlier page.",
             """{"type":"object","properties":{"through":{"type":"string","description":"Read only up to this message, e.g. \"m122\"."},"page":{"type":"string","description":"Replay this earlier page token, or \"last\". Marks nothing read."},"session":{"type":"string","description":"Your own session id; optional."}},"additionalProperties":false}"""),
@@ -243,7 +243,7 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                     string[] keys = [];
                     if (log is not null && result["content"]![0]!["text"] is JsonValue shown)
                     {
-                        try { (var text, keys) = log.Admit((string)shown!); result["content"]![0]!["text"] = text; }
+                        try { (var text, keys) = log.Admit((string)shown!); result["content"]![0]!["text"] = text; result["structuredContent"]!["text"] = text; }
                         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { throw Unrecorded(); }
                     }
                     (commit, log) = ((conn, session, page, log, keys), null);
@@ -334,8 +334,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 if (a.ContainsKey("expects_reply") && !(a["expects_reply"] is JsonValue flag && flag.TryGetValue<bool>(out _)))
                 { throw new McpToolException("expects_reply must be a boolean."); }
                 if (a.ContainsKey("attachments") && !(a["attachments"] is JsonArray list && list.Count is > 0 and <= AttachmentLimits.PerReply
-                    && list.All(f => f is JsonValue fv && fv.TryGetValue<string>(out var path) && Path.IsPathFullyQualified(path))))
-                { throw new McpToolException($"attachments must be 1 to {AttachmentLimits.PerReply} full paths to files."); }
+                    && list.All(f => f is JsonValue fv && fv.TryGetValue<string>(out var path) && Lite.LiteAttachments.LocalPath(path))))
+                { throw new McpToolException($"attachments must be 1 to {AttachmentLimits.PerReply} full paths to files on this machine's own disks."); }
                 // Refused at send time with the host verb's own words and code (#5875), so an oversize message is never sent to wait.
                 if (a["text"] is JsonValue tv && tv.TryGetValue<string>(out var text) && text.Length > Lite.LiteAgentSend.MaxText)
                 { throw new McpToolException($"refused: textTooLong: text is over {Lite.LiteAgentSend.MaxText} characters", McpFailure.Refused); }
