@@ -639,7 +639,7 @@ the reverse). The app restarts its own host onto files already installed once th
 (the host restart, below); any other skew is said, not repaired by itself (the version-skew banner,
 under Ready, below).
 
-The host updater contract (`IHostUpdates` and `UpdateRelease`) lives in
+The host updater contract (`IHostUpdates` and `UpdateRelease`) still lives in
 `AgentBridge.Host.Core.Updates`. Nothing implements it now: the Home Assistant update controls
 that did are removed (#8411).
 

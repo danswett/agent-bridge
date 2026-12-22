@@ -35,8 +35,8 @@ unverified hosts retain the live hold; an unreadable hold refuses apply and Stop
 session/confirmation, authority, other-profile, delivery-fence, package-source, integrity and file
 checks remain unchanged. The separate 15-minute confirmation window is unchanged (#6507).
 
-**Checks.** The app checks on start and every 30 minutes (`CheckEvery`, src/AgentBridge.App.Core/AutoUpdater.cs:72),
-every 5 after a host failed an update (:75). Every check on a machine (the host's own, for Home
+**Checks.** The app checks on start and every 30 minutes (`CheckEvery`, src/AgentBridge.App.Core/AutoUpdater.cs:75),
+every 5 while the host the last update installed has failed (`CheckAfterFailedHost`, :79). Every check on a machine (the host's own, for Home
 Assistant, are removed: #8411) goes through one cache, `ReleaseDiscovery`
 (src/AgentBridge.Host.Core/Updates/ReleaseDiscovery.cs), at most once per `Interval` of 10 minutes plus
 up to 2 of jitter (:63-64). It asks the release relay first (`CdnList`, :51), and GitHub's API
