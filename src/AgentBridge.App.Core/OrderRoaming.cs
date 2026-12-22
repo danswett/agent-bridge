@@ -220,8 +220,14 @@ public sealed class OrderRoaming
         optedIn = [.. accounts];
         if (Consented() == Enabled) { return; }
         Enabled = !Enabled;
-        if (Enabled && where is not null) { Started = Begin(); }
-        else if (!Enabled) { End(); Report(OrderRoamState.Off); _ = Stop(); Draw(order.UseAccount(null)); }
+        if (Enabled)
+        {
+            // The opted-in account's own slot is drawn even without a device key or while reconnecting (as Connected does).
+            Draw(order.UseAccount(last));
+            if (where is { Account: not null, Identity: not null }) { Started = Begin(); }
+            else if (where is not null) { Report(OrderRoamState.Unavailable); }
+        }
+        else { End(); Report(OrderRoamState.Off); _ = Stop(); Draw(order.UseAccount(null)); }
         Timers();
         Changed?.Invoke();
     }
@@ -253,7 +259,8 @@ public sealed class OrderRoaming
     public void SignedOut()
     {
         End(); where = null; _ = Stop(); last = null;
-        if (Enabled) { Enabled = false; Report(OrderRoamState.Off); Draw(order.UseAccount(null)); }
+        // Signing out switches nothing: the account's order stays drawn and comes back with it; only turning sync off draws the local one.
+        if (Enabled) { Enabled = false; Report(OrderRoamState.Off); }
         Timers(); Changed?.Invoke();
     }
 
