@@ -24,7 +24,7 @@ import { LaunchOptionsCache } from '../launch-options-cache.js';
 import { VIEW_ONLY, launchWhy, machineChoices, rosterChoice } from '../launch-machines.js';
 import { awayWords } from '../details-rows.js';
 import { LAUNCH, TRUST, readLaunchOptionsChanged } from '../launch.js';
-import { TRANSFER } from '../transfer.js';
+import { TRANSFER, transferSourcesOf } from '../transfer.js';
 import { Capabilities } from '../protocol.js';
 import { AttachmentLimits } from '../attachments.js';
 import { maxPlain } from '../blobs.js';
@@ -1140,6 +1140,20 @@ export class SessionsPage {
   #launchWhy(l) {
     const away = l.phase === 'open' ? null : awayWords(this.hosts.staleOf(l.id));
     return launchWhy({ away, launches: this.#launches(l), viewOnly: this.#inspectOnly(l) });
+  }
+
+  // The account's other machines that hand sessions on to targetId (#7708, transfer.js transferSourcesOf): a linked one from this
+  // page's kept answer while its host says it is current, else asked again on that link; one not shown by unlinked(hostId, name).
+  // only: that machine alone. kept: what the cache keeps of each linked machine, its last ask's failure as its own, never asked
+  // again (the cache tells of every ask that settles, so asking from that would never end); one with no link is left out.
+  transferSources(targetId, unlinked, { only = null, kept = false } = {}) {
+    const { hosts, launchOptions: cache } = this;
+    const keptOf = (id) => { const c = cache.get(id); return c?.options && !c.error ? c.options : Promise.reject(new Error(c?.error ?? 'not asked yet')); };
+    return transferSourcesOf({
+      presence: (this.connection.presence ?? []).filter((d) => !only || d.id === only), shown: hosts.links().map((l) => l.id).filter((id) => !only || id === only), skip: [this.me, targetId], linkOf: (id) => hosts.link(id), nameOf: (id) => hosts.nameOf(id),
+      read: (id) => (kept ? keptOf(id) : cache.current(id) ? cache.get(id).options : cache.ask(id, () => this.#askMachine(id))),
+      unlinked: kept ? () => null : unlinked,
+    }).filter(Boolean);
   }
 
   #askMachine(id) {
