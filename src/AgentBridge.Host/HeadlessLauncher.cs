@@ -76,6 +76,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     internal Func<Task>? SweepDelay { get; init; }
     // How long a resumed keeper has to load and name its session again (Chief, Dec 15: two minutes each, one at a time).
     public TimeSpan ResumeWait { get; init; } = TimeSpan.FromMinutes(2);
+    // The folder holding every profile (Identity.DefaultRoot): profiles share the user's Copilot home by default, so retention keeps the
+    // sessions any profile's keepers would resume, not only this one's. Unset: only this profile's inbox is read.
+    public string? Profiles { get; init; }
     // A suspended session that was not resumed (session, why): the host pushes it, in its own words.
     public Action<string, string>? ResumeFailed { get; set; }
 
@@ -460,6 +463,37 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             if (ReadSpawn(key, session) is { } kept) { found.Add(kept); } else { GiveUpResume(key, session, "its spawn settings were not kept"); }
         }
         return found;
+    }
+
+    // Every account's store, read-only (the signed-in one too, never opened as a store here): the sessions retention must not archive.
+    public IReadOnlySet<string>? SuspendedSessions()
+    {
+        var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            // Listed, not probed with Exists: Exists answers false for a folder or file it cannot read, which would read as none suspended.
+            // Another profile's folder without an inbox has none; one that cannot be listed throws, and the pass decides nothing.
+            var others = Profiles is null ? [] : Directory.GetDirectories(Profiles)
+                .Where(p => AgentBridge.Transport.Identity.IsValidProfile(Path.GetFileName(p)))
+                .SelectMany(p => Directory.GetDirectories(p, "inbox"))
+                .Where(i => !string.Equals(Path.GetFullPath(i), Path.GetFullPath(root), StringComparison.OrdinalIgnoreCase)).ToList();
+            foreach (var inbox in (string[])[root, .. others])
+            {
+                string[] stores;
+                try { stores = Directory.GetDirectories(inbox); }
+                catch (DirectoryNotFoundException) when (!Directory.Exists(inbox)) { continue; }
+                foreach (var store in stores.Where(d => InboxStore.IsStoreFolder(Path.GetFileName(d))))
+                {
+                    foreach (var file in Directory.EnumerateFiles(store, "inbox.db")) { found.UnionWith(InboxStore.SuspendedSessions(file)); }
+                }
+            }
+            return found;
+        }
+        catch (Exception e)
+        {
+            log($"headless: suspended sessions unreadable ({e.GetType().Name})");
+            return null;
+        }
     }
 
     // One suspended launch: a keeper spawned at a fresh nonce loads the session (--resume), registers and names it again within ResumeWait.

@@ -455,6 +455,46 @@ public sealed class HeadlessLauncherTests : IDisposable
         return (key, session);
     }
 
+    // #8170 read: profiles share the Copilot home, so retention in one profile keeps another profile's suspended session too; a profile
+    // folder that cannot be listed decides nothing.
+    [Fact]
+    public async Task Retention_keeps_every_profiles_suspended_sessions_and_fails_closed_when_the_profiles_cannot_be_listed()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Suspended(Open());
+        store!.Dispose();
+        store = null;
+        var kept = Directory.GetDirectories(root).Single(d => AgentBridge.Inbox.Store.InboxStore.IsStoreFolder(Path.GetFileName(d)));
+        var profiles = Path.Combine(root, "profiles");
+        var mine = Directory.CreateDirectory(Path.Combine(profiles, "work", "inbox")).FullName;
+        Directory.Move(kept, Path.Combine(Directory.CreateDirectory(Path.Combine(profiles, "other", "inbox")).FullName, Path.GetFileName(kept)));
+        Directory.CreateDirectory(Path.Combine(profiles, "no-inbox-yet"));
+        HeadlessLauncher Over(string? all) => new(() => true, () => null, () => null, mine, () => null, (_, _) => Keeper) { Profiles = all };
+
+        Assert.Empty(Over(null).SuspendedSessions()!);
+        Assert.Equal([session], Over(profiles).SuspendedSessions());
+        var unlisted = Path.Combine(root, "not-a-folder");
+        File.WriteAllText(unlisted, "");
+        Assert.Null(Over(unlisted).SuspendedSessions());
+    }
+
+    // #8170 read: a live keeper's session stays kept past the launch's hand-off grace, for as long as the inbox owns it, in any profile.
+    [Fact]
+    public async Task Retention_keeps_an_inbox_owned_session_until_its_ownership_ends()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var headless = Open();
+        var (key, _, launching) = await Begin(headless);
+        var session = Guid.NewGuid().ToString("D");
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Equal(session, (await launching).Session);
+
+        Assert.Equal([session], headless.SuspendedSessions());
+        Assert.Null(Store()!.SetOwner(session, InputOwner.Inbox, InputOwner.Legacy));
+        Assert.Empty(headless.SuspendedSessions()!);
+    }
+
     // #8665: discovery's link from a keeper's `copilot --acp` runtime (no lock, no session on its command line) to its session: under a
     // registered keeper that named it, by pid and start, a resumed keeper too; none while suspended, under another keeper or at another start.
     [Fact]
