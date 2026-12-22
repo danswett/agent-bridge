@@ -1318,6 +1318,34 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
         Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
     }
 
+    // #8962 review: rows read trimmed, so a person's space after the cursor Ctrl+U stopped at reads as an empty box; Ctrl+E
+    // then moves the cursor past it, which only a known cursor shows. A box whose cursor cannot be read after that look is
+    // never credited as the host's clear: it stays parked, unverified.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stopped_lane_handoff_is_cleared_only_when_the_end_of_line_look_shows_the_cursor_at_the_start(bool unread)
+    {
+        await IdleClaudeLaneAsync();
+        var frame = "journal envelope q1 " + new string('x', 84) + " " + new string('x', 30);
+        var injects = 0;
+        console.OnInject = plan =>
+        {
+            switch (Typed(plan))
+            {
+                case "\u0015": (console.Rows, console.Cursor) = (ClaudeCleared(), null); return;
+                case "\u0005": console.NoCursor = unread; return;
+            }
+            console.Rows = ClaudeIdle(frame[..(++injects == 1 ? 100 : 105)]);
+        };
+        console.Result = plan => injects < 2 || Withdrawing(plan) ? null
+            : new InjectionResult(InjectionStatus.Interrupted, "the chunk ended") { TextWritten = 5, SubmitWritten = false, EnterWritten = false };
+        var service = Replier();
+        var result = await HandOffAsync(service, ClaudeId, frame);
+        Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
+        Assert.Equal(unread ? "composer-unverified" : ReplyResult.ResumeCleared, await result.ResumeHandoff!());
+    }
+
     // #8527 review: an empty box after the host's press does not prove its press emptied it (a queued Enter, say, may have
     // sent the words): once the transcript has moved past the handoff's boundary nothing is pressed or offered again.
     [Theory]
