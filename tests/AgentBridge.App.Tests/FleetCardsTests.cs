@@ -235,6 +235,7 @@ public sealed class FleetCardsTests : IAsyncLifetime
         roster = refused;
         await main.ReadRosterAsync();
         Assert.Equal(3, main.FleetCards.Count);
+        Assert.Equal("3 machines · 2 online", main.FleetPageSummary);
     }
 
     // Rule 5 (#7737 review): a Needs you row opens its session as the lane does (§6.1), by the roster's full session id; a row

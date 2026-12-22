@@ -137,7 +137,8 @@ namespace AgentBridge.App.Core
         public ObservableCollection<FleetCardViewModel> FleetCards { get; } = [];
         public string FleetPageSummary { get; private set; } = "";
 
-        // The last roster read whole, and whether the latest read was. A failed read keeps the machines, every figure unconfirmed.
+        // The last roster read whole, and whether the latest read was. A failed read keeps the last roster read whole, every figure
+        // unconfirmed; before any roster has been read, the page stays empty.
         FleetRoster? fleetRoster;
         IReadOnlyDictionary<string, FleetCanRun>? fleetCanRun;
         bool rosterCurrent;
