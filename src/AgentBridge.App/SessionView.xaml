@@ -824,27 +824,58 @@
                         </ItemsControl.ItemsPanel>
                         <ItemsControl.ItemTemplate>
                             <DataTemplate x:DataType="core:DelegateEvent">
-                                <!-- A flowing line, not a horizontal StackPanel: that measured a long name at full
-                                     width and the one-column pane clipped the outcome and age after it. The name
-                                     trims to the line; "reported back · 22m" moves to the next line. -->
-                                <local:FlowPanel Spacing="4" LineSpacing="0">
-                                    <ContentControl Margin="0,0,4,0" VerticalAlignment="Center" Style="{StaticResource AbIconDelegate}" Width="12" Height="12" Foreground="{ThemeResource AbText2}" IsTabStop="False" Visibility="{x:Bind local:Ui.Show(Started), Mode=OneWay}" />
-                                    <local:StatusGlyphView Margin="0,0,4,0" VerticalAlignment="Center" Size="12" Glyph="{x:Bind GlyphShown, Mode=OneWay}" Visibility="{x:Bind local:Ui.Show(HasGlyph), Mode=OneWay}" />
-                                    <TextBlock VerticalAlignment="Center" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind Before, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(Before), Mode=OneWay}" />
-                                    <HyperlinkButton
-                                        VerticalAlignment="Center"
-                                        Padding="0"
-                                        MinHeight="0"
-                                        FontSize="12"
-                                        Tag="{x:Bind AgentId, Mode=OneWay}"
-                                        AutomationProperties.Name="{x:Bind Text, Mode=OneWay}"
-                                        ToolTipService.ToolTip="Show this delegate"
-                                        Visibility="{x:Bind local:Ui.Show(HasName), Mode=OneWay}"
-                                        Click="OnDelegateEvent">
-                                        <TextBlock Text="{x:Bind Name, Mode=OneWay}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
-                                    </HyperlinkButton>
-                                    <TextBlock VerticalAlignment="Center" Margin="{x:Bind local:SessionView.AgeMargin(After), Mode=OneWay}" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind After, Mode=OneWay}" Visibility="{x:Bind local:Ui.Some(After), Mode=OneWay}" />
-                                </local:FlowPanel>
+                                <!-- The icon or outcome glyph, then the line's parts flowing, not a horizontal
+                                     StackPanel: that measured a long name at full width and the one-column pane
+                                     clipped the outcome and age after it. A name trims to the line; the words
+                                     after it move to the next line. -->
+                                <Grid ToolTipService.ToolTip="{x:Bind Tip, Mode=OneWay}">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <ContentControl Margin="0,0,8,0" VerticalAlignment="Center" Style="{StaticResource AbIconDelegate}" Width="12" Height="12" Foreground="{ThemeResource AbText2}" IsTabStop="False" Visibility="{x:Bind local:Ui.Show(Started), Mode=OneWay}" />
+                                    <local:StatusGlyphView Margin="0,0,8,0" VerticalAlignment="Center" Size="12" Glyph="{x:Bind GlyphShown, Mode=OneWay}" Visibility="{x:Bind local:Ui.Show(HasGlyph), Mode=OneWay}" />
+                                    <ItemsControl Grid.Column="1" IsTabStop="False" ItemsSource="{x:Bind Parts}">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <local:FlowPanel Spacing="4" LineSpacing="0" />
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="core:DelegateEventPart">
+                                                <Grid VerticalAlignment="Center" Margin="{x:Bind local:SessionView.PartMargin(Text, Glued)}">
+                                                    <TextBlock VerticalAlignment="Center" Style="{StaticResource AbTypeMeta}" Foreground="{ThemeResource AbText2}" Text="{x:Bind Text}" Visibility="{x:Bind local:Ui.Show(IsWords)}" />
+                                                    <HyperlinkButton
+                                                        VerticalAlignment="Center"
+                                                        Padding="0"
+                                                        MinHeight="0"
+                                                        FontSize="12"
+                                                        Tag="{x:Bind AgentId}"
+                                                        AutomationProperties.Name="{x:Bind Label, Mode=OneWay}"
+                                                        ToolTipService.ToolTip="Show this delegate"
+                                                        Visibility="{x:Bind local:Ui.Show(IsName)}"
+                                                        Click="OnDelegateEvent">
+                                                        <TextBlock Text="{x:Bind Text}" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" />
+                                                    </HyperlinkButton>
+                                                    <!-- "N more" meets A11 with a pointer (ui.md §5.3 D3): its text stays small, a 32×32
+                                                         hit area reaches past it, and the margin keeps the line its meta leading. -->
+                                                    <HyperlinkButton
+                                                        VerticalAlignment="Center"
+                                                        Padding="0"
+                                                        MinWidth="32"
+                                                        MinHeight="32"
+                                                        Margin="0,-8,0,-8"
+                                                        Background="Transparent"
+                                                        FontSize="12"
+                                                        Content="{x:Bind Text}"
+                                                        AutomationProperties.Name="{x:Bind Label, Mode=OneWay}"
+                                                        Visibility="{x:Bind local:Ui.Show(IsMore)}"
+                                                        Click="OnDelegateMore" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </Grid>
                             </DataTemplate>
                         </ItemsControl.ItemTemplate>
                     </ItemsControl>

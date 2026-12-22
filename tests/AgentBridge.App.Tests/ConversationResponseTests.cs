@@ -98,7 +98,7 @@ public sealed class ConversationResponseTests
                 bool ReaderScrolling => scrolling;
                 double? anchoring, keyTarget;
                 string shownHistory = "probe";
-                int pinReleases, responseAnchors;
+                int pinReleases, responseAnchors, endKeepsQueued;
                 object? restoreReading, navigationPending;
                 DrawTimer? historyDraw = null;
                 readonly HashSet<uint> scrollbarPointers = [];
@@ -107,8 +107,12 @@ public sealed class ConversationResponseTests
                 readonly Rows HistoryRows = new();
                 (string Id, double Top)? reading;
                 void SetEndPin(bool value) => pinEnd = value;
+                void EndKeepQueued() => endKeepsQueued++;
+                void EndKeepDone() => endKeepsQueued--;
                 bool UpdateConversationLayout(FrameworkElement content) { content.UpdateLayout(); return true; }
                 bool HistoryAtEnd() => atEnd;
+                bool startShown;
+                bool ReplyStartShown() => startShown;
                 (string Id, double Top)? ReadingHistory() => reading;
                 double Top(FrameworkElement row, Scroll scroll) => row is Block ? scroll.ScrollableHeight - scroll.VerticalOffset : 0;
                 void Anchoring(Scroll scroll, double target) { anchoring = target; scroll.Targets.Add(target); }
@@ -149,6 +153,10 @@ public sealed class ConversationResponseTests
                     Show("First reply.", "t1"); Expect(false, "the first reply shown for a card");
                     Show("A wholly different second reply.", "t2"); Expect(true, "another turn's reply");
                     Show("A wholly different second reply.\n\nAnd a line more.", "t2"); Expect(false, "the same turn growing");
+                    // #7937: the same turn growing with its start in view is held there, as an arrival is, once it outgrows the view.
+                    pane.startShown = true;
+                    Show("A wholly different second reply.\n\nAnd a line more.\n\nAnd another.", "t2"); Expect(true, "the same turn growing, its start in view");
+                    pane.startShown = false;
                     // The same reply redrawn from its stored copy keeps nothing of what was shown, and is no arrival.
                     Show("The second reply as its stored copy words it.", "t2"); Expect(false, "the same turn redrawn whole");
                     Show("A third.", null); Expect(false, "no turn to go by, nothing kept");
