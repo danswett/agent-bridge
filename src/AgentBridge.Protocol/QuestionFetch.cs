@@ -23,9 +23,10 @@ public static class QuestionProtocol
     public static string? Check(QuestionRequest r)
     {
         if (string.IsNullOrWhiteSpace(r.Id)) { return "session.question needs a session id"; }
-        if (r.Id.Length > HistoryLimits.MaxIdBytes) { return $"a session id is at most {HistoryLimits.MaxIdBytes} characters"; }
-        if (string.IsNullOrWhiteSpace(r.Question) || r.Question.Length > MaxQuestionId)
-        { return $"session.question needs a question id of at most {MaxQuestionId} characters"; }
+        // UTF-8 bytes, as documented, not UTF-16 characters.
+        if (System.Text.Encoding.UTF8.GetByteCount(r.Id) > HistoryLimits.MaxIdBytes) { return $"a session id is at most {HistoryLimits.MaxIdBytes} bytes"; }
+        if (string.IsNullOrWhiteSpace(r.Question) || System.Text.Encoding.UTF8.GetByteCount(r.Question) > MaxQuestionId)
+        { return $"session.question needs a question id of at most {MaxQuestionId} bytes"; }
         return null;
     }
 
@@ -42,7 +43,7 @@ public sealed record QuestionRequest
     public required string Question { get; init; }
 }
 
-// Either Outcome (not-found, cut or too-large; Bytes and MaxBytes with too-large), or the whole
+// Either Outcome (not-asking, cut or too-large; Bytes and MaxBytes with too-large), or the whole
 // Question with its Digest, which an answer to it names as AnswerRequest.Whole.
 public sealed record QuestionResult
 {

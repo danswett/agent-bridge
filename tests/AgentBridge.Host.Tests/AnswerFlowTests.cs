@@ -2041,6 +2041,9 @@ public abstract class AnswerFlowTests : IAsyncLifetime
         Assert.Equal(QuestionProtocol.NotAsking, (await WholeAsync(ch, "q0")).GetProperty("outcome").GetString());
         var bad = await ch.RequestAsync(QuestionProtocol.Op, new { id = Id });
         Assert.False(bad.GetProperty("ok").GetBoolean());
+        // The limits are UTF-8 bytes, as documented: 200 characters of 'é' are 400 bytes.
+        var wide = await ch.RequestAsync(QuestionProtocol.Op, new { id = Id, question = new string('\u00e9', 200) });
+        Assert.False(wide.GetProperty("ok").GetBoolean());
     }
 
     [Fact]

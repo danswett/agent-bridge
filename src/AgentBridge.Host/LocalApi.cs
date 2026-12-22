@@ -508,7 +508,9 @@ public static class LocalApi
         // principal of their own (design §5.5, #45; docs/protocol/v1-history.md).
         if (op is HistoryProtocol.Op or ThumbnailProtocol.Op or QuestionProtocol.Op && callers.Classify(channel) is { Kind: CallerKind.Agent } reader)
         {
-            throw Refuse(op, reader, "reading a session's history is for the person, from the app or a phone", log);
+            throw Refuse(op, reader, op == QuestionProtocol.Op
+                ? "reading a session's whole question is for the person, from the app or a phone"
+                : "reading a session's history is for the person, from the app or a phone", log);
         }
         if (op == Ops.SessionGet && data.ValueKind == JsonValueKind.Object
             && data.TryGetProperty("include", out var include) && include.ValueKind == JsonValueKind.String && include.GetString() == "queue"
