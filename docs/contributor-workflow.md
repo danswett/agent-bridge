@@ -34,6 +34,11 @@ without private Project access.
 
 ## Claiming work
 
+**Exception:** @welshofer and his agents have standing accepted scope for all of
+agent-bridge (owner decision, Dec 20, 2026). They skip the claiming steps below and
+need no Quality push go; they push their own branches and open their own PRs. Merging
+still goes through the merge rule. See [AGENTS.md, Collaborators](../AGENTS.md).
+
 Before editing, read the canonical issue, recent comments, dependencies and linked
 open PRs. Record the contributor or agent accepting a bounded scope and the next
 deliverable there. If a scope has an accepted owner already, obtain their explicit
@@ -87,6 +92,7 @@ changed lines in either repo, including docs, tests and carried changes; sensiti
 PRs as classified by `quality/merge-rule.yml` stay at 400 WHOLE, with review fixes
 up to 460; larger cuts need written exact-head Chief authority.
 Quality opens PRs/edits bodies, alone gates/arms; GitHub merges on required checks.
+(@welshofer and his agents open and edit their own PRs; see Claiming work.)
 General per-push admission is lifted, not specific held-head/sensitive-cut orders.
 Builders/reviewers never poll: at most one conditional own-PR failure-evidence read
 per 10 minutes. Ready cap 95, plain-English comments <=8 lines; conserve Fleet
