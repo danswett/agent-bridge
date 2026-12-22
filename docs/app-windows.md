@@ -1686,6 +1686,8 @@ connector's Install button on a machine the dashboard drives.
   in the `app-pack` job, which keeps it as the `sbom-<runtime>-<version>` artifact on every build).
   A train whose commit is behind main's head gets its provenance from `attest-train.yml`, which
   `attest` dispatches on the release tag, so the source named is the train's commit (#9009).
+  `attest-train.yml` attests only if the run it names is CI's `Release train <commit>` run of that commit.
+  `attest` waits on that run, so a train whose provenance run fails or never starts is red (#9012).
   To check a download: `gh attestation verify Slipgates-win-Setup.exe -R
   danswett/agent-bridge`, and add `--predicate-type https://cyclonedx.org/bom` for the SBOM.
 
