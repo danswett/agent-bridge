@@ -137,6 +137,26 @@ public sealed partial class MainViewModel : Observable
     };
     public bool HasBanner => bannerRule.Shown;
 
+    // What an action on a session said after its card had gone (CardContext.Notice): Convert to headless ends the
+    // session's console, which removes its card, often before the machine replies. Up until dismissed or replaced.
+    public string? Notice { get; private set; }
+    public Tone NoticeTone { get; private set; }
+    public bool HasNotice => Notice is not null;
+    public void ShowNotice(string text, Tone tone)
+    {
+        (Notice, NoticeTone) = (text, tone);
+        Raise(nameof(NoticeTone));
+        Raise(nameof(Notice));
+        Raise(nameof(HasNotice));
+    }
+    public void DismissNotice()
+    {
+        if (Notice is null) { return; }
+        Notice = null;
+        Raise(nameof(Notice));
+        Raise(nameof(HasNotice));
+    }
+
     // Called when the link or the host's status changes, and every second: a banner's grace and
     // minimum are measured in time, not in changes.
     void SyncBanner()
@@ -306,6 +326,7 @@ public sealed partial class MainViewModel : Observable
     {
         if (machines.Contains(m)) { return; }
         machines.Add(m);
+        m.Cards.Notice = ShowNotice;
         var sessions = m.Host.Sessions;
         Action<Session> upsert = s => OnUpsert(m, s);
         Action<string> removed = id => OnRemoved(m, id);
@@ -363,6 +384,14 @@ public sealed partial class MainViewModel : Observable
         SyncNeedsYou();
         RefreshLabels();
         if (needsYouFilter && now.Current && !was.Current) { Rearrange(); }
+        MachinesUpdated?.Invoke();
+    }
+
+    // The relay's presence renamed a machine (#7700): shown at once wherever it names one whose host has not said hello.
+    internal void Renamed(Machine m)
+    {
+        if (!machines.Contains(m)) { return; }
+        RefreshLabels();
         MachinesUpdated?.Invoke();
     }
 

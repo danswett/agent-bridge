@@ -141,6 +141,17 @@
                         Severity="Warning"
                         IsOpen="{x:Bind ViewModel.HasBanner, Mode=OneWay}"
                         Message="{x:Bind ViewModel.Banner, Mode=OneWay}" />
+                    <!-- What an action on a session said once its card had gone (Convert to headless): kept until closed. -->
+                    <InfoBar
+                        x:Name="SessionNotice"
+                        Margin="24,12,24,0"
+                        AutomationProperties.AutomationId="SessionNotice"
+                        AutomationProperties.LiveSetting="Polite"
+                        IsClosable="True"
+                        Closed="OnSessionNoticeClosed"
+                        Severity="{x:Bind local:Ui.NoticeSeverity(ViewModel.NoticeTone), Mode=OneWay}"
+                        IsOpen="{x:Bind ViewModel.HasNotice, Mode=OneWay}"
+                        Message="{x:Bind ViewModel.Notice, Mode=OneWay}" />
                     <!-- This machine's update, downloaded and waiting for the person (#516): no dismiss, so the
                          action stays while the release waits, and nothing restarts until it is pressed. -->
                     <InfoBar
