@@ -749,8 +749,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                         $" ({x.GetType().Name}); it resumes at the next host start");
                     return null;
                 }
-                // A retry keeps it owned, so no bulk resume starts it meanwhile; any other way out gives it up.
-                finally { if (!retrying) { refreshOwned.TryRemove(e.Request, out _); Unclaim(); } }
+                // A retry keeps it owned, so no bulk resume starts it meanwhile; any other way out (a cancellation too) gives it up.
+                finally { if (!retrying) { ending = null; refreshOwned.TryRemove(e.Request, out _); Unclaim(); } }
                 ending = null;
                 return e.Request;
             }

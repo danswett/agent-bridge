@@ -75,11 +75,15 @@ public sealed class KeeperRegisterOp(Func<bool> enabled, Func<KeeperRegistration
         if (!Path.IsPathFullyQualified(image)) { return null; }
         try
         {
-            return System.Diagnostics.FileVersionInfo.GetVersionInfo(image).ProductVersion is { Length: > 0 } v && v.Split('+')[0] is var release
-                && AgentBridge.Protocol.MachineHealth.IsVersion(release) ? release : null;
+            return ReleaseOf(System.Diagnostics.FileVersionInfo.GetVersionInfo(image).ProductVersion);
         }
         catch (Exception e) when (e is not OutOfMemoryException) { return null; }
     }
+
+    // 7HfyAp: build metadata is stripped only when the whole value is valid: a version, then at most one bounded [A-Za-z0-9.-] suffix after '+'.
+    internal static string? ReleaseOf(string? productVersion) =>
+        productVersion?.Split('+') is [var release, .. var build] && (build is [] || build is [{ Length: > 0 and <= 64 } b] && b.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-'))
+            && AgentBridge.Protocol.MachineHealth.IsVersion(release) ? release : null;
 
     static string Served => $"this host serves keeper versions {MinAccepted} to {Version}";
 

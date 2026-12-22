@@ -344,6 +344,19 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(["0.9.4", null], recorded);
     }
 
+    // 7HfyAp: the whole product version is checked before its build metadata is stripped; a forged or overlong suffix is unknown, never its prefix.
+    [Theory]
+    [InlineData("1.2.3", "1.2.3")]
+    [InlineData("1.2.3+abc.1-d", "1.2.3")]
+    [InlineData("1.2.3-beta.1+abc", "1.2.3-beta.1")]
+    [InlineData("1.2.3+", null)]
+    [InlineData("1.2.3+\r\nforged", null)]
+    [InlineData("1.2.3+a+b", null)]
+    [InlineData("1.2.3+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", null)]
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    public void A_release_keeps_only_a_wholly_valid_product_version(string? productVersion, string? release) =>
+        Assert.Equal(release, KeeperRegisterOp.ReleaseOf(productVersion));
     [Fact]
     public void The_release_is_the_product_version_of_the_pipe_clients_own_image()
     {
