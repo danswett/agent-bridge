@@ -35,6 +35,16 @@ A sender must be able to tell accepted-but-never-rung mail from mail that was ru
    back over it (a console that narrows after a successful ring records only the new messages).
    It is kept once per new range, as the log line is now, so a waiting narrow session adds one
    entry per new message, not one per pass.
+   **Order and crash recovery.** The mail is accepted (journaled) first, as now; the range is
+   recorded only later, when a doorbell pass is refused for width. That pass writes the sidecar
+   whole to a temporary file with its MAC, flushes it and renames it over `unrung.txt`, and only
+   then returns `doorbell-width`. A crash before the rename leaves the old sidecar intact (a torn
+   temporary file is ignored and removed on load) and loses only that one entry, and the entry is
+   derived state, not a fact only the sidecar holds: after a restart the doorbell pass runs again
+   for every session with queued mail that no sighted ring covers, is refused for width again,
+   and records the range again. So nothing is lost while the mail is still queued. The only way to
+   lose it for good is a TTL drop before that pass, so after a start the host runs no TTL expiry
+   for a session until that session's first doorbell pass has finished.
 2. **Where it is kept: a sidecar, never the journal.** The ranges live in `mailbox\unrung.txt`,
    MACed with the journal's HMAC key. The journal gains no record type and no drop reason, so an
    older host replaying this journal parses only what it already knows. A new journal record
@@ -42,8 +52,9 @@ A sender must be able to tell accepted-but-never-rung mail from mail that was ru
    typed payloads; the sidecar avoids that by construction. An unreadable or altered sidecar names
    no mail unrung (status only). A range is kept while any message in it is still in the mailbox,
    however long that is (`MailboxStore.Trim` keeps unread mail, and the TTL expires only agent
-   `fyi` notices); a message is dropped from its range once it is read or removed, so the sidecar
-   never outgrows the mailbox. An older host ignores the sidecar, so mail it reads or removes
+   `fyi` notices); a message is dropped from its range once it is read or removed, so its open
+   ranges never outgrow the mailbox (the expiry tombstones below are bounded separately, and can
+   outlive the mail they describe). An older host ignores the sidecar, so mail it reads or removes
    leaves the ranges stale; the sidecar is therefore never trusted alone. On load, and again
    whenever status or `inbox show` would say `not rung`, each range is intersected with the
    messages the mailbox and journal hold as queued now: a message no longer queued leaves its
@@ -51,7 +62,8 @@ A sender must be able to tell accepted-but-never-rung mail from mail that was ru
    `ttl` drop of that `m` number and message id. The one exception is a TTL drop of a message in an open range:
    the range gives way to an **expiry tombstone** in the same sidecar (the message's `m` number,
    its message id and the drop time, nothing more). A tombstone is kept for 24 hours after the
-   drop and at most 256 per session, oldest dropped first, so it is bounded by time and count. It
+   drop and at most 256 per session, oldest dropped first, so it is bounded by time and count,
+   not by the mailbox: an empty mailbox can still hold up to 256 tombstones for 24 hours. It
    is what lets the sender's status say `expired; ... not rung` after the message itself is gone.
 3. **What closes it.** Only notification closes it: a later ring that was sighted (`ring-settled`,
    the agent took the pointer). Each sighted ring removes the messages it covers from every open
@@ -78,7 +90,9 @@ Size: the sidecar and its MAC, the closure rule, three readers of it, and tests.
 260 WHOLE.
 
 Tests (fakes only, no live inbox.db): a narrow console keeps one range per new range and none per
-pass, across a restart, with no journal line; a console that narrows after a sighted ring records
+pass, across a restart, with no journal line; a crash after acceptance but before the sidecar
+rename (and one that leaves a torn temporary file) re-records the range on the first pass after
+restart, before any TTL expiry of that session's mail; a console that narrows after a sighted ring records
 only the newer messages; an altered sidecar names nothing; a later ring closes it only once
 sighted, and a parked or recovered-pending ring leaves it open; a sighted ring overlapping part of
 a range after a partial read leaves nothing open; a range outlives eight days while its mail is
