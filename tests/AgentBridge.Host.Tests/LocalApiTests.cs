@@ -1587,7 +1587,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         var state = new UpdateState { Current = "0.2.0", Installer = true, Available = "0.3.0", Automatic = true };
         var app = await ConnectAsync();
         await app.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
         // Not even the app asks through its own pipe: it updates this machine from Settings.
         var asked = await Assert.ThrowsAsync<HostErrorException>(() => app.CallAsync(UpdateProtocol.Install, new { request = Guid.NewGuid().ToString() }));
         Assert.Equal(UpdateService.ThroughTheRelay, asked.Message);
@@ -1600,7 +1600,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             var refused = await Assert.ThrowsAsync<HostErrorException>(() => other.CallAsync(HostOps.UpdateReport, new UpdateReport(state with { Available = "9.9.9" })));
             Assert.StartsWith($"refused: this connection is from pid 4242; only the {Product.App}", refused.Message);
         }
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
     }
 
     [Fact]
@@ -1640,11 +1640,11 @@ public sealed class LocalApiTests : IAsyncLifetime
         var state = new UpdateState { Current = "0.2.0", Installer = true, Available = "0.3.0", Phase = UpdatePhase.Downloading, Progress = 25 };
 
         await reporter.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
         chain = Chain(!agent);
         state = state with { Progress = 75 };
         await reporter.CallAsync(HostOps.UpdateReport, new UpdateReport(state));
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
 
         foreach (var op in new[] { HostOps.Stop, HostOps.Restart, HostOps.UpdateDepart, UpdateProtocol.Install })
         {
@@ -1652,7 +1652,7 @@ public sealed class LocalApiTests : IAsyncLifetime
         }
         Assert.Equal(0, stops);
         Assert.Equal(0, restarts);
-        Assert.Equal(state, updates.State());
+        Assert.Equal(state, updates.State() with { Status = null });
     }
 
     [Theory]

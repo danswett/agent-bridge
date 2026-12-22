@@ -77,6 +77,8 @@ public sealed class UpdateService
     UpdateNowRecord? record;
     int departing;
     string? busySent;
+    // The status line last logged (#8408), so the log has one line per change.
+    string? statusSaid;
     bool busyPushPending;
     DateTimeOffset busyPushedAt;
 
@@ -213,12 +215,30 @@ public sealed class UpdateService
     // Outside the gate: what this host adds to the app's state for Update now, from its own view.
     // canUpdateNow with busy, or, with an update ready, why not. Read-only here is the answer hello
     // offers from (perhaps a moment old); a press reads it afresh.
-    UpdateState Decorate(UpdateState s)
+    UpdateState Decorate(UpdateState s) => Stamp(DecorateNow(s));
+
+    UpdateState DecorateNow(UpdateState s)
     {
         if (now is not { } parts) { return s; }
         var (why, at) = WhyNot(s, parts, OfferedReadOnly ?? ReadOnly);
         if (why is null) { return s with { CanUpdateNow = true, Busy = Busy(parts).Shown() }; }
         return s.Available is null ? s : s with { UpdateNowWhy = why, UpdateNowAt = at };
+    }
+
+    // #8408: the one status line every device shows, worded here; logged whenever its text changes.
+    UpdateState Stamp(UpdateState s)
+    {
+        // The wording is optional: a failure to word it is logged and never fails a read, push or report.
+        UpdateStatusLine? status;
+        try { status = UpdateStatus.From(s with { Status = null }, time.GetUtcNow(), TimeZoneInfo.Local); }
+        catch (Exception e)
+        {
+            log($"[update-status] could not be worded ({e.GetType().Name})");
+            return s with { Status = null };
+        }
+        var text = status?.Text;
+        if (text is not null && Interlocked.Exchange(ref statusSaid, text) != text) { log($"[update-status] {text}"); }
+        return s with { Status = status };
     }
 
     // Why Update now can't be pressed now, as UpdateNowWhy's code (each the same word as the press's
@@ -342,6 +362,7 @@ public sealed class UpdateService
             version++;
         }
         if (took) { AsksChanged?.Invoke(); }
+        SayStatus();
         Push();
         return new { ok = true };
     }
@@ -355,7 +376,15 @@ public sealed class UpdateService
             Volatile.Write(ref carries, false);
             version++;
         }
+        SayStatus();
         Push();
+    }
+
+    // Logs the status line on change even with no device listening; never fails what changed it.
+    void SayStatus()
+    {
+        try { _ = State(); }
+        catch (Exception e) { log($"[update-status] could not be worded ({e.GetType().Name})"); }
     }
 
     public Task<object?> HandleAsync(IProtocolChannel channel, string op, JsonElement data)

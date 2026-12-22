@@ -3237,7 +3237,6 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
     [InlineData(@"installing 0.2.0 failed: C:\Users\dana\AppData\Local\AgentBridge\Update.exe is missing", "the installer reported an error")]
     [InlineData("the host's status could not be read: pipe agent-bridge-7 broken", "the host didn't answer")]
     [InlineData("the update downloaded changed while the host stopped (0.2.0 is no longer the one ready): 0.3.0 is ready now, so choose Restart to update again", "a newer update was downloaded meanwhile")]
-    [InlineData(@"Access to the path 'C:\x\y' is denied (0x80070005)", "of an unexpected error")]
     [InlineData("0.2.0 is no longer the update downloaded (0.3.0 is); nothing was installed", "a newer update was downloaded meanwhile")]
     public void A_failed_install_keeps_its_summary_and_shows_the_exact_refusal(string why, string kind)
     {
@@ -3246,6 +3245,25 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         var hint = why.Contains("runs from this installation", StringComparison.Ordinal) ? $". {AppUpdateViewModel.SlotInstallsHint}" : "";
         Assert.Equal($"The update didn't install because {kind}. Details: {why}{hint}", said);
     }
+
+    // #8408: a reason no rule knows is quoted once, never called "an unexpected error".
+    [Fact]
+    public void An_unknown_refusal_is_quoted_as_the_updaters_words()
+    {
+        const string Why = @"Access to the path 'C:\x\y' is denied (0x80070005)";
+        Assert.Equal($"The update didn't install because the updater said: {Why}.", AppUpdateViewModel.DidNotInstall(Why, again: true));
+    }
+
+    // Copilot on #8767: a multi-line unknown refusal quotes its first line once; Details adds only the rest.
+    [Fact]
+    public void A_multi_line_unknown_refusal_does_not_repeat_its_first_line()
+    {
+        Assert.Equal("The update didn't install because the updater said: Access denied. Details: at Foo()",
+            AppUpdateViewModel.DidNotInstall("Access denied.\nat Foo()", again: true));
+        Assert.Equal("The update didn't install because the updater said: Access denied.",
+            AppUpdateViewModel.DidNotInstall("Access denied.", again: true));
+    }
+
     // Copilot on #709 (r4487867309), folded into #719: a check answered from the machine's shared
     // copy of GitHub's list, overlapping one that fetched it afresh, was given the fresh fetch's
     // time, so the devices were told an old answer was new. Checks through the shared updater now

@@ -576,6 +576,33 @@
           }
         },
         {
+          "name": "stamped-by-the-host",
+          "json": {
+            "current": "0.1.200",
+            "installer": true,
+            "available": "0.1.201",
+            "notes": "Fixes the flaky reconnect.",
+            "checkedAt": "2026-10-28T04:22:43.182Z",
+            "phase": "downloading",
+            "progress": 40,
+            "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "automatic": true,
+            "last": {
+              "outcome": "updated",
+              "from": "0.1.199",
+              "to": "0.1.200",
+              "request": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+              "at": "2026-10-28T04:22:43.182Z"
+            },
+            "canUpdateNow": false,
+            "requestNow": false,
+            "status": {
+              "kind": "downloading",
+              "text": "Downloading 0.1.201 (40%). Still on 0.1.200."
+            }
+          }
+        },
+        {
           "name": "update-now-offered",
           "json": {
             "current": "0.1.200",
