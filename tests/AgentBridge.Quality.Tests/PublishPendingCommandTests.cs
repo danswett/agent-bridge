@@ -275,7 +275,7 @@ public sealed class PublishPendingCommandTests
     {
         // Main's line: Head, then Sha (the latest release, v0.1.19).
         public string Releases = Release("v0.1.19", minutes: 5 * 60), Dispatches = "", Main = Head, R0 = Ring(Head), Full = PublishPendingCommandTests.Full(Head),
-            Daily = """{"conclusion":"success"}""", Tagged = Sha, Plan = """{"name":"plan","conclusion":"success"}""", DailyJobs = "", Compare = "ahead", Trains = "",
+            Daily = Whole(9, "success"), Rings = "", Tagged = Sha, Plan = """{"name":"plan","conclusion":"success"}""", DailyJobs = "", Compare = "ahead", Trains = "",
             Commits = Commit(Head, Sha) + "\n" + Commit(Sha, Older, 6);
         public List<string[]> Calls = [];
         public string Check(string train = "true")
@@ -289,6 +289,7 @@ public sealed class PublishPendingCommandTests
             Calls.Add(args.ToArray());
             var path = args[1] == "-X" ? args[3] : args[1];
             return (0, path.StartsWith("repos/o/r/releases?", StringComparison.Ordinal) ? Releases :
+                path.Contains("event=workflow_dispatch&status=completed", StringComparison.Ordinal) ? Rings :
                 path.Contains("event=workflow_dispatch", StringComparison.Ordinal) ? Dispatches :
                 path.StartsWith("repos/o/r/actions/runs/7/jobs?", StringComparison.Ordinal) ? Plan :
                 path.StartsWith("repos/o/r/actions/runs/9/jobs?", StringComparison.Ordinal) ? DailyJobs :
@@ -303,6 +304,9 @@ public sealed class PublishPendingCommandTests
         }
         public void Waits(string expected) { Assert.Equal(expected, Check()); Assert.DoesNotContain(Calls, c => c.Contains("POST")); }
     }
+    // A daily whole ring as the train reads it: a schedule run, or a Ring dispatch, created hours before Now.
+    static string Whole(int id, string conclusion, double hours = 2, string title = "CI", string evt = "schedule") =>
+        JsonSerializer.Serialize(new { id, @event = evt, display_title = title, conclusion, created_at = Now.AddHours(-hours) });
     static string Ref(string sha) => JsonSerializer.Serialize(new { @ref = "refs/heads/train/" + sha });
     static string Dispatch(string title, string status = "completed", string conclusion = "failure", double hours = 2) =>
         JsonSerializer.Serialize(new { id = 7, display_title = title, status, conclusion, created_at = Now.AddHours(-hours) });
@@ -357,10 +361,37 @@ public sealed class PublishPendingCommandTests
     [Fact]
     public void A_daily_ring_red_only_on_waived_arm64_legs_does_not_hold_the_train()
     {
-        var f = new Train { Daily = """{"id":9,"conclusion":"failure"}""",
+        var f = new Train { Daily = Whole(9, "failure"),
             DailyJobs = """{"name":"app-installer (win-arm64)","conclusion":"failure"}""" + "\n" + """{"name":"product (windows-11-arm)","conclusion":"timed_out"}""" + "\n" + """{"name":"plan","conclusion":"success"}""" };
         Assert.StartsWith("dispatched the release train", f.Check());
         Assert.Contains(f.Calls, c => c[1] == "repos/o/r/actions/runs/9/jobs?filter=latest&per_page=100" && c[2] == "--paginate");
+    }
+
+    // Dec 22: the 04:17 cron fired late or not at all and its last run was red on a stale commit, so nothing released for 37 hours.
+    // The newest completed schedule or Ring (a release=none dispatch of main) counts, red or green; over 36 hours old, none does.
+    [Fact]
+    public void The_newest_schedule_or_ring_is_the_daily_ring_and_one_over_36_hours_old_holds_the_train()
+    {
+        var staleRed = Whole(9, "failure", hours: 30);
+        Assert.StartsWith("dispatched the release train", new Train { Daily = staleRed, Rings = Whole(8, "success", 3, "Ring " + Head, "workflow_dispatch") }.Check());
+        new Train { Daily = Whole(9, "success", 30), Rings = Whole(8, "failure", 3, "Ring " + Head, "workflow_dispatch") }
+            .Waits("the latest daily whole ring is failure; the train waits for it to pass");
+        new Train { Daily = Whole(9, "success", 37) }
+            .Waits("the newest daily whole ring is from 2026-11-30 07:00Z, over 36 hours old; dispatch a Ring (release=none) of main");
+        new Train { Daily = "" }.Waits("no completed daily whole ring (schedule or Ring) on main");
+        var f = new Train(); f.Check();
+        Assert.Contains(f.Calls, c => c[1] == "repos/o/r/actions/workflows/ci.yml/" + DailyRing.Dispatch);
+    }
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public void The_release_guard_reads_the_daily_ring_as_the_train_does()
+    {
+        var ci = File.ReadAllText(Path.Combine(ChangedFiles.RepoRoot(AppContext.BaseDirectory), ".github", "workflows", "ci.yml"));
+        Assert.Contains(DailyRing.Select, ci, StringComparison.Ordinal);
+        Assert.Contains(DailyRing.Schedule, ci, StringComparison.Ordinal);
+        Assert.Contains(DailyRing.Dispatch, ci, StringComparison.Ordinal);
+        Assert.Contains("36 hours ago", ci, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -388,11 +419,11 @@ public sealed class PublishPendingCommandTests
         new Train { R0 = Ring(Head, "failure") + "\n" + Ring(Head) }.Waits($"no commit on main's line from its head {Head} (R0 failure, R1 success) {Waits}");
         new Train { Full = Full(Head, "cancelled") + "\n" + Full(Head, "failure") }.Waits($"no commit on main's line from its head {Head} (R0 success, R1 failure) {Waits}");
         new Train { Full = Full(Sha), Trains = Ref(Head) }.Waits($"no commit on main's line from its head {Head} (R0 success, R1 none) {Waits} for FULL on {Head} (R1 requested)");
-        new Train { Daily = """{"conclusion":"timed_out"}""" }.Waits("the latest daily whole ring is timed_out; the train waits for it to pass");
+        new Train { Daily = Whole(9, "timed_out") }.Waits("the latest daily whole ring is timed_out; the train waits for it to pass");
         // A daily red on another leg, or red with no failed job to show for it, still holds the train.
-        new Train { Daily = """{"id":9,"conclusion":"failure"}""", DailyJobs = """{"name":"app-installer (win-arm64)","conclusion":"failure"}""" + "\n" + """{"name":"product (ubuntu-latest, 2/4)","conclusion":"failure"}""" }
+        new Train { Daily = Whole(9, "failure"), DailyJobs = """{"name":"app-installer (win-arm64)","conclusion":"failure"}""" + "\n" + """{"name":"product (ubuntu-latest, 2/4)","conclusion":"failure"}""" }
             .Waits("the latest daily whole ring is failure; the train waits for it to pass");
-        new Train { Daily = """{"id":9,"conclusion":"failure"}""" }.Waits("the latest daily whole ring is failure; the train waits for it to pass");
+        new Train { Daily = Whole(9, "failure") }.Waits("the latest daily whole ring is failure; the train waits for it to pass");
         new Train { Tagged = Head }.Waits($"{Head} is released already as v0.1.19");
         Assert.StartsWith("::warning::nothing re-run this time: main's head is 'main', not a commit", new Train { Main = "main" }.Check());
         Assert.StartsWith("::warning::nothing re-run this time: --release-train takes true or false", new Train().Check("yes"));

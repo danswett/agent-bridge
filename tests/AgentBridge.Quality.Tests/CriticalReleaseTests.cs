@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Diagnostics;
 using YamlDotNet.RepresentationModel;
 
@@ -56,13 +57,20 @@ public class CriticalReleaseTests
         // MAIN_LINE, the subjects after the commit from MAIN_LOG, and is-ancestor fails when NOT_ANCESTOR is set.
         var script = fake + "git() { case \"$3\" in rev-list) printf '%s\\n' $MAIN_LINE ;; log) printf '%s\\n' \"$MAIN_LOG\" ;; " +
             "merge-base) [ -z \"$NOT_ANCESTOR\" ] ;; *) echo \"$MAIN_HEAD\" ;; esac; }\n" + Step(job, step)["run"];
-        var start = new ProcessStartInfo(bash, ["-c", script]) { RedirectStandardOutput = true, RedirectStandardError = true };
-        foreach (var (key, value) in env.Concat([("SHA", Sha), ("REPO", "danswett/agent-bridge"), ("RUNNER_TEMP", Path.GetTempPath())]))
-            start.Environment[key] = value;
-        using var p = Process.Start(start)!;
-        var output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
-        p.WaitForExit();
-        return (p.ExitCode, output);
+        // From a file, not -c: Git's bash truncates a -c script at about 8K characters, and the guard step is longer.
+        var file = Path.Combine(Path.GetTempPath(), $"step-{Guid.NewGuid():N}.sh");
+        File.WriteAllText(file, script);
+        try
+        {
+            var start = new ProcessStartInfo(bash, [file]) { RedirectStandardOutput = true, RedirectStandardError = true };
+            foreach (var (key, value) in env.Concat([("SHA", Sha), ("REPO", "danswett/agent-bridge"), ("RUNNER_TEMP", Path.GetTempPath())]))
+                start.Environment[key] = value;
+            using var p = Process.Start(start)!;
+            var output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+            p.WaitForExit();
+            return (p.ExitCode, output);
+        }
+        finally { File.Delete(file); }
     }
 
     [Fact]
@@ -79,7 +87,7 @@ public class CriticalReleaseTests
     [InlineData("true", "", "refs/heads/main", "false", "critical-release needs critical-reason")]
     [InlineData("true", " \t\n", "refs/heads/main", "false", "critical-release needs critical-reason")]
     [InlineData("true", "a reason", "refs/heads/fix", "false", "critical-release only on main")]
-    [InlineData("false", "a reason", "refs/heads/main", "false", "a run by hand is only for critical-release=true")]
+    [InlineData("false", "a reason", "refs/heads/fix", "false", "a Ring (release=none) only on main")]
     [InlineData("true", "a reason", "refs/heads/main", "false", "critical-release and release=dev are two releases", "dev")]
     [InlineData("false", "", "refs/heads/fix", "false", "release=train only on main", "train")]
     [InlineData("false", "", "refs/heads/main", "false", "release is none, dev or train, not beta", "beta")]
@@ -92,9 +100,41 @@ public class CriticalReleaseTests
         Assert.DoesNotContain("gh was called", output, StringComparison.Ordinal);
     }
 
+    // A created_at hours ago, as the guard's jq prints it after the run's id and conclusion.
+    static string Ago(double hours) => DateTime.UtcNow.AddHours(-hours).ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+
+    [Fact]
+    [Trait("Category", "Process")]
+    public void A_ring_of_main_passes_the_plan_guard_without_reading_anything()
+    {
+        var (code, output) = RunGuard("false", "", "refs/heads/main");
+        Assert.True(code == 0, output);
+        Assert.Contains("Ring of", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("gh was called", output, StringComparison.Ordinal);
+    }
+
+    // Dec 22: the cron fired late and its last run was red on a stale commit; the newest schedule or Ring run is the daily ring.
+    [Theory]
+    [Trait("Category", "Process")]
+    [InlineData("9 failure", 30, "8 success", 3, true, "R0 and R1 green")]
+    [InlineData("9 success", 30, "8 failure", 3, false, "the latest daily whole ring is failure")]
+    [InlineData("9 success", 37, "", 0, false, "over 36 hours old; dispatch a Ring (release=none) of main")]
+    public void The_newest_schedule_or_ring_is_the_daily_ring_and_one_over_36_hours_old_holds_a_release(string schedule, double scheduleAge,
+        string ring, double ringAge, bool passes, string says)
+    {
+        var api = Green();
+        api["event=schedule"] = $"{schedule} {Ago(scheduleAge)}";
+        api["event=workflow_dispatch&status=completed"] = ring == "" ? "" : $"{ring} {Ago(ringAge)}";
+        api["runs/8/jobs"] = "product (ubuntu-latest, 2/4)";
+        var (code, output) = RunGuard("false", "", "refs/heads/main", release: "train", api: api);
+        Assert.True(passes == (code == 0), output);
+        Assert.Contains(says, output, StringComparison.Ordinal);
+    }
+
     static Dictionary<string, string> Green() => new()
     {
-        ["ci.yml/runs?head_sha="] = "success", ["full.yml/runs"] = "success", ["event=schedule"] = "9 success",
+        ["ci.yml/runs?head_sha="] = "success", ["full.yml/runs"] = "success", ["event=schedule"] = $"9 success {Ago(2)}",
+        ["event=workflow_dispatch&status=completed"] = "",
         ["runs/9/jobs"] = "product (ubuntu-latest, 2/4)",
         ["/releases?"] = "v0.1.100", ["/commits/v0.1.100"] = new string('b', 40), ["/compare/"] = "ahead",
         ["event=workflow_dispatch"] = "101 completed success\n102 in_progress null\n103 completed success",
@@ -110,7 +150,7 @@ public class CriticalReleaseTests
         Assert.True(code == 0, output);
         Assert.Contains($"release={release} of {Sha}: R0 and R1 green", output, StringComparison.Ordinal);
         // Only dev counts today's dispatches; the train's 4-hour cadence is publish-pending's.
-        Assert.Equal(release == "dev", output.Contains("event=workflow_dispatch", StringComparison.Ordinal));
+        Assert.Equal(release == "dev", output.Contains("created=%3E%3D", StringComparison.Ordinal));
     }
 
     [Theory]
@@ -120,6 +160,7 @@ public class CriticalReleaseTests
     [InlineData("full.yml/runs", "none", "train", "R1 (full.yml, Full")]
     [InlineData("full.yml/runs", "failure", "dev", "R1 (full.yml, Full")]
     [InlineData("event=schedule", "9 failure", "train", "the latest daily whole ring is failure")]
+    [InlineData("event=schedule", "", "train", "no completed daily whole ring (schedule or Ring) on main")]
     [InlineData("/commits/v0.1.100", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "train", "is already released as v0.1.100")]
     [InlineData("/commits/v0.1.100", "", "dev", "v0.1.100's commit is '', not a commit")]
     [InlineData("event=workflow_dispatch", "101 completed success\n102 queued null\n103 completed success\n104 in_progress null", "dev", "4 dev or critical releases in the last 24 hours")]
@@ -127,7 +168,7 @@ public class CriticalReleaseTests
     public void A_release_dispatch_is_refused_before_the_build_unless_main_validated_it(string read, string? answer, string release, string says)
     {
         var api = Green();
-        if (answer is null) api.Remove(read); else api[read] = answer;
+        if (answer is null) api.Remove(read); else api[read] = read == "event=schedule" && answer != "" ? $"{answer} {Ago(2)}" : answer;
         var (code, output) = RunGuard("false", "", "refs/heads/main", release: release, api: api);
         Assert.True(code != 0, output);
         Assert.Contains(says, output, StringComparison.Ordinal);
@@ -165,7 +206,7 @@ public class CriticalReleaseTests
     public void A_daily_ring_red_only_on_the_waived_arm64_legs_does_not_hold_a_release(string? failedJobs, bool passes, string says)
     {
         var api = Green();
-        api["event=schedule"] = "9 failure";
+        api["event=schedule"] = $"9 failure {Ago(2)}";
         if (failedJobs is null) api.Remove("runs/9/jobs"); else api["runs/9/jobs"] = failedJobs;
         var (code, output) = RunGuard("false", "", "refs/heads/main", release: "train", api: api);
         Assert.True(passes == (code == 0), output);
