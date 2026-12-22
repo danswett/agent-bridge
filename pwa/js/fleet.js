@@ -406,24 +406,29 @@ export class FleetStatus {
       const hello = await client.hello();
       if (viewed() || forgotten()) { return; }
       this.#note(id, hello.machine, hello.capabilities);
-      if (hello.capabilities.includes(USAGE.capability)) {
-        const report = await client.usage({ shared: hello.capabilities.includes(USAGE.shared) });
-        if (!viewed() && !forgotten()) { this.book.set(id, report, hello.machine?.name); }
-      } else {
-        // Said by the machine itself, so its last report goes; one that cannot be reached keeps it.
-        this.book.delete(id);
-      }
-      if (hello.capabilities.includes(UPDATE.capability)) {
-        const state = await client.updateState();
-        if (!viewed() && !forgotten()) { this.#updates.set(id, state); }
-      } else if (!viewed() && !forgotten()) { this.#updates.delete(id); }
-      // Read on its own: a sign-in devices read that fails must not keep the load from being read.
+      // Each optional read on its own: one that fails (usage, update state, sign-in devices) must not keep the load
+      // from being read, nor a machine that stopped offering load from losing its bars. The first failure is rethrown last.
       let failed = null;
+      try {
+        if (hello.capabilities.includes(USAGE.capability)) {
+          const report = await client.usage({ shared: hello.capabilities.includes(USAGE.shared) });
+          if (!viewed() && !forgotten()) { this.book.set(id, report, hello.machine?.name); }
+        } else {
+          // Said by the machine itself, so its last report goes; one that cannot be reached keeps it.
+          this.book.delete(id);
+        }
+      } catch (e) { failed ??= e; }
+      try {
+        if (hello.capabilities.includes(UPDATE.capability)) {
+          const state = await client.updateState();
+          if (!viewed() && !forgotten()) { this.#updates.set(id, state); }
+        } else if (!viewed() && !forgotten()) { this.#updates.delete(id); }
+      } catch (e) { failed ??= e; }
       if (hello.capabilities.includes(SIGN_IN_DEVICES.capability)) {
         try {
           const read = readSignInDevices(await client.request(SIGN_IN_DEVICES.op));
           if (!viewed() && !forgotten()) { if (read) { this.#signIns.set(id, read); } else { this.#signIns.delete(id); } }
-        } catch (e) { failed = e; }
+        } catch (e) { failed ??= e; }
       } else if (!viewed() && !forgotten()) { this.#signIns.delete(id); }
       // One load.get, no subscription: its channel closes with the look.
       if (hello.capabilities.includes('load')) {
