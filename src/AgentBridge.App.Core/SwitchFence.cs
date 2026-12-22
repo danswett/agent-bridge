@@ -36,9 +36,10 @@ public static class SwitchFence
     // writable stands in for the root's own check in tests. Velopack's apply relaunches itself elevated (runas, which
     // inherits nothing) when the root is not writable (apply_windows_impl.rs is_directory_writable), and its parent gives
     // up on it after 10 minutes: never on this path, where the fence must outlast every worker.
+    // The lock comes first: two installs probing at once could leave the probe file delete-pending, and the winner's
+    // Update.exe would then find the root unwritable and elevate outside the fence. Every refusal lets the lock go.
     public static IDisposable Enter(string root, Func<string, bool>? writable = null)
     {
-        if (!(writable ?? Writable)(root)) { throw new InvalidOperationException("this installation can only be updated in place as an administrator; nothing was installed"); }
         FileStream held;
         try
         {
@@ -46,6 +47,12 @@ public static class SwitchFence
         }
         catch (IOException e) when (e is not FileNotFoundException and not DirectoryNotFoundException)
         { throw new InvalidOperationException("another in-place install is under way", e); }
+        catch (UnauthorizedAccessException e) { throw new InvalidOperationException("this installation can only be updated in place as an administrator; nothing was installed", e); }
+        if (!(writable ?? Writable)(root))
+        {
+            held.Dispose();
+            throw new InvalidOperationException("this installation can only be updated in place as an administrator; nothing was installed");
+        }
         if (Refusal(root) is { } switching)
         {
             held.Dispose();

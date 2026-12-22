@@ -13,7 +13,7 @@ namespace AgentBridge.App.Core;
 public sealed record InPlaceHandoff(string Package, PackageDigest Digest, string Root, string Packages, int Pid, long Started, IReadOnlyList<string> Restart)
 {
     // For tests: the fence against a host-only switch, in place of SwitchFence.Enter for this process.
-    public Func<IDisposable>? Fence { get; init; }
+    internal Func<IDisposable>? Fence { get; init; }
 
     public const string Flag = "--inplace-apply";
     static readonly CultureInfo Inv = CultureInfo.InvariantCulture;

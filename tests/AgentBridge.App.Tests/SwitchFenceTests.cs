@@ -106,6 +106,26 @@ public sealed class SwitchFenceTests : IDisposable
         Assert.Null(SwitchFence.InPlaceUnderWay(root));
     }
 
+    // The lock comes before Velopack's writable probe: two installs probing at once could leave the probe file
+    // delete-pending, so the winner's Update.exe would find the root unwritable and elevate outside the fence. A refusal
+    // by the probe lets the lock go.
+    [Fact]
+    public void The_lock_is_taken_before_the_writable_probe_and_let_go_when_it_refuses()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var probed = false;
+        using (SwitchFence.Enter(root))
+        {
+            Assert.Equal("another in-place install is under way",
+                Assert.Throws<InvalidOperationException>(() => SwitchFence.Enter(root, _ => probed = true)).Message);
+        }
+        Assert.False(probed);
+
+        Assert.Throws<InvalidOperationException>(() => SwitchFence.Enter(root, _ => { probed = true; Assert.NotNull(SwitchFence.InPlaceUnderWay(root)); return false; }));
+        Assert.True(probed);
+        using (SwitchFence.Enter(root)) { }
+    }
+
     // One in-place install at a time: a second waits for the first to let go, however they interleave.
     [Fact]
     public void A_second_in_place_install_is_refused_while_the_first_holds_the_lock()
@@ -120,20 +140,28 @@ public sealed class SwitchFenceTests : IDisposable
     }
 
     // Update.exe, started while the lock is held, holds it too: its starter ending (or letting go) does not free the switch
-    // while it runs.
+    // while it runs. The child waits for a line on its input, so it outlives the assertion however slowly this runs.
     [Fact]
+    [Trait("Category", "Process")]
     public async Task An_updater_started_under_the_lock_keeps_the_switch_off_until_it_ends()
     {
         if (!OperatingSystem.IsWindows()) { return; }
         Process child;
         using (SwitchFence.Enter(root))
         {
-            child = Process.Start(new ProcessStartInfo("cmd.exe", "/c ping -n 4 127.0.0.1 >nul") { UseShellExecute = false, CreateNoWindow = true })!;
+            child = Process.Start(new ProcessStartInfo("cmd.exe", "/c set /p release=")
+                { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true })!;
         }
         using (child)
         {
-            Assert.Equal("an in-place install is under way", SwitchFence.InPlaceUnderWay(root));
-            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            try { Assert.Equal("an in-place install is under way", SwitchFence.InPlaceUnderWay(root)); }
+            finally
+            {
+                child.StandardInput.WriteLine("go");
+                child.StandardInput.Close();
+                // A deadlock guard only: the child ends as soon as it reads the line.
+                await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            }
         }
         Assert.Null(SwitchFence.InPlaceUnderWay(root));
     }
