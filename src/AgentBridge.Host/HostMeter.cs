@@ -22,6 +22,7 @@ public sealed class HostMeter
     readonly ConcurrentDictionary<string, long> calls = new(StringComparer.Ordinal);
     readonly ConcurrentDictionary<string, TimerCounts> timers = new(StringComparer.Ordinal);
     readonly DateTimeOffset since;
+    readonly long started;
     // A new name is admitted under this, so the bounds hold however many arrive at once; a known one is counted without it.
     readonly Lock admit = new();
 
@@ -31,6 +32,7 @@ public sealed class HostMeter
     {
         Time = new(inner ?? TimeProvider.System, this, null);
         since = Time.GetUtcNow();
+        started = Time.GetTimestamp();
     }
 
     internal sealed class TimerCounts { public long Created; public long Fired; }
@@ -67,14 +69,15 @@ public sealed class HostMeter
     public Func<TChannel, string, JsonElement, Task<object?>> Counted<TChannel>(Func<TChannel, string, JsonElement, Task<object?>> handler) =>
         (channel, op, data) => { Call(op); return handler(channel, op, data); };
 
-    public HostMeterSnapshot Snapshot() => new(Schema, since, Time.GetUtcNow(), GC.GetTotalAllocatedBytes(),
+    // Elapsed is on the monotonic clock, so a window between two snapshots holds however the wall clock is set meanwhile.
+    public HostMeterSnapshot Snapshot() => new(Schema, since, Time.GetUtcNow(), Time.GetElapsedTime(started).TotalSeconds, GC.GetTotalAllocatedBytes(),
         [GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2)],
         [.. calls.OrderBy(static c => c.Key, StringComparer.Ordinal).Select(static c => new HostMeterCalls(c.Key, c.Value))],
         [.. timers.OrderBy(static t => t.Key, StringComparer.Ordinal)
             .Select(static t => new HostMeterTimers(t.Key, Interlocked.Read(ref t.Value.Created), Interlocked.Read(ref t.Value.Fired)))]);
 }
 
-public sealed record HostMeterSnapshot(int Schema, DateTimeOffset Since, DateTimeOffset At, long AllocatedBytes, int[] Collections,
+public sealed record HostMeterSnapshot(int Schema, DateTimeOffset Since, DateTimeOffset At, double Elapsed, long AllocatedBytes, int[] Collections,
     HostMeterCalls[] Calls, HostMeterTimers[] Timers);
 public sealed record HostMeterCalls(string Verb, long Count);
 public sealed record HostMeterTimers(string Owner, long Created, long Fired);

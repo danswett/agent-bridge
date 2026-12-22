@@ -168,15 +168,15 @@ See [host CLI status](../host-launch.md#host-cli-read-launch-status).
 
 `host.meter` (B1, [#7696](https://github.com/danswett/agent-bridge/issues/7696)): exactly `{}`. A pipe-only read, agents included,
 never offered over the relay. The result is counts since this host run started, never content:
-`{ "schema": 1, "since", "at" (UTC ISO), "allocatedBytes", "collections": [gen0, gen1, gen2],
+`{ "schema": 1, "since", "at" (UTC ISO), "elapsed" (seconds since this host run started, on its monotonic clock), "allocatedBytes", "collections": [gen0, gen1, gen2],
 "calls": [{ "verb", "count" }], "timers": [{ "owner", "created", "fired" }] }`. `calls` counts every op on the local pipe and
 the relay by its name; a name that is not an op's shape, or past 256 distinct names, counts as `other`. `timers` counts the timers
 made on the clocks the host composition hands out (more components are moved onto it as efficiency slices land), by the owner
 name the composition gives. `agent-bridge-host meter [--profile <name>]` prints it as one JSON line (exit 6 when the host does not
 answer). With `--window <seconds>` (1-86400) it reads it at the start and end of the window and prints rates instead:
 `{ "schema": 1, "from", "to", "windowSeconds", "calls": [{ "verb", "perHour" }], "timers": [{ "owner", "createdPerMinute",
-"firedPerMinute" }], "allocatedBytesPerSecond", "collectionsPerMinute": [gen0, gen1, gen2] }`, each over the host's own clock and
-only names that grew; a host restart during the window gives no rates (exit 6). Run it beside quality's `efficiency-baseline` over
+"firedPerMinute" }], "allocatedBytesPerSecond", "collectionsPerMinute": [gen0, gen1, gen2] }`, each over the window's `elapsed` and
+only names that grew, less the end read's own `hello` and `host.meter` (or `other`, where the name cap put them); a host restart, or its wall clock moving more than 2 s or 5% against `elapsed`, during the window gives no rates (exit 6). Run it beside quality's `efficiency-baseline` over
 the same window for a slice's before and after numbers.
 
 `host.workspace.fleetWorkers` reads or changes the stored fleet-worker tick for one

@@ -54,8 +54,11 @@ public static class HostMeterCommands
             var last = await Read();
             // Another host run in between has counts of its own from zero: a rate across the two would be wrong, so none is given.
             if (last.Since != first.Since) { error.WriteLine("meter unavailable: the host restarted during the window"); return 6; }
-            // The snapshots are read on the host's wall clock: one set back during the window measured no window, so no rate is given.
-            if (last.At <= first.At) { error.WriteLine("meter unavailable: the host's clock moved back during the window"); return 6; }
+            // The window is the host's monotonic elapsed time; a wall clock set back or forward meanwhile (beyond 2s or 5%) makes the
+            // from/to times wrong, so no rate is given. An older host without elapsed measures no window either.
+            var seconds = last.Elapsed - first.Elapsed;
+            if (seconds <= 0 || Math.Abs((last.At - first.At).TotalSeconds - seconds) > Math.Max(2, seconds * 0.05))
+            { error.WriteLine("meter unavailable: the host's clock moved during the window"); return 6; }
             output.WriteLine(JsonSerializer.Serialize(Rates(first, last), ProtocolJson.Options));
             return 0;
         }
@@ -64,11 +67,17 @@ public static class HostMeterCommands
         { error.WriteLine($"meter unavailable: {e.GetType().Name}: {e.Message}"); return 6; }
     }
 
-    // Over the window the two snapshots measured (their own clock), each count's growth only: a name first seen in the window grew from 0.
+    // The calls the end read itself makes (RunAsync's call: one hello, one host.meter), counted before its snapshot is taken.
+    static readonly string[] OwnRead = [Ops.Hello, HostMeter.Op];
+
+    // Over the window the two snapshots measured (the host's monotonic clock), each count's growth only: a name first seen in the window
+    // grew from 0. The end read's own calls are not the host's load, so they are taken off, from "other" where the name cap put them.
     internal static HostMeterRates Rates(HostMeterSnapshot first, HostMeterSnapshot last)
     {
-        var seconds = (last.At - first.At).TotalSeconds;
+        var seconds = last.Elapsed - first.Elapsed;
         var calls = first.Calls.ToDictionary(c => c.Verb, c => c.Count, StringComparer.Ordinal);
+        foreach (var verb in OwnRead.Select(v => last.Calls.Any(c => c.Verb == v) ? v : HostMeter.Other))
+        { calls[verb] = calls.GetValueOrDefault(verb) + 1; }
         var timers = first.Timers.ToDictionary(t => t.Owner, StringComparer.Ordinal);
         return new(HostMeter.Schema, first.At, last.At, Math.Round(seconds, 3),
             [.. last.Calls.Select(c => new HostMeterCallRate(c.Verb, Math.Round((c.Count - calls.GetValueOrDefault(c.Verb)) * 3600 / seconds, 2)))

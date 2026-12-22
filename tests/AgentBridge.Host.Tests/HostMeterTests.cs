@@ -112,7 +112,14 @@ public sealed class HostMeterTests : IDisposable
         meter.Call("launch.options");
         using var timer = meter.Time.For("Tick").CreateTimer(_ => { }, null, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1));
         var calls = 0;
-        Task<JsonElement> Read(LocalEndpoint _) { calls++; return Task.FromResult(JsonSerializer.SerializeToElement(meter.Snapshot(), ProtocolJson.Options)); }
+        // As the host sees a read: its hello and host.meter are counted before the snapshot is taken.
+        Task<JsonElement> Read(LocalEndpoint _)
+        {
+            calls++;
+            meter.Call(Ops.Hello);
+            meter.Call(HostMeter.Op);
+            return Task.FromResult(JsonSerializer.SerializeToElement(meter.Snapshot(), ProtocolJson.Options));
+        }
         Task Wait(TimeSpan span)
         {
             for (var i = 0; i < span.TotalSeconds; i++) { clock.Advance(TimeSpan.FromSeconds(1)); }
@@ -138,7 +145,19 @@ public sealed class HostMeterTests : IDisposable
         var past = meter.Snapshot() with { At = meter.Snapshot().At.AddSeconds(-1) };
         Task<JsonElement> Back(LocalEndpoint _) => Task.FromResult(JsonSerializer.SerializeToElement(back++ == 0 ? meter.Snapshot() : past, ProtocolJson.Options));
         Assert.Equal(6, await HostMeterCommands.RunAsync(["meter", "--window", "5"], root, new StringWriter(), error, Back, _ => Task.CompletedTask));
-        Assert.Contains("clock moved back", error.ToString());
+        Assert.Contains("clock moved", error.ToString());
+        // A wall clock set forward during the window does not stretch it: the window is the host's monotonic elapsed time.
+        var ahead = 0;
+        var start = meter.Snapshot();
+        Task<JsonElement> Ahead(LocalEndpoint _)
+        {
+            clock.Advance(TimeSpan.FromSeconds(10));
+            var now = meter.Snapshot();
+            return Task.FromResult(JsonSerializer.SerializeToElement(ahead++ == 0 ? start : now with { At = now.At.AddHours(1) }, ProtocolJson.Options));
+        }
+        var jumped = new StringWriter();
+        Assert.Equal(6, await HostMeterCommands.RunAsync(["meter", "--window", "5"], root, new StringWriter(), jumped, Ahead, _ => Task.CompletedTask));
+        Assert.Contains("clock moved", jumped.ToString());
         foreach (var bad in new[] { new[] { "meter", "--window", "0" }, ["meter", "--window", "86401"], ["meter", "--window"], ["meter", "--window", "5", "--window", "6"], ["meter", "--profile", "a", "--profile", "b"] })
         { Assert.Equal(2, await HostMeterCommands.RunAsync(bad, root, new StringWriter(), new StringWriter(), Read, Wait)); }
     }
