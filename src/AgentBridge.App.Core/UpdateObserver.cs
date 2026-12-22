@@ -15,7 +15,8 @@ namespace AgentBridge.App.Core;
 public sealed class UpdateObserver(string root)
 {
     public sealed record Identity(int Pid, long Started);
-    public sealed record Readiness(Identity Watchdog, Identity Observer);
+    // Profile: the one the watchdog's observer serves (ObserverMode binds it); null from a watchdog that named none.
+    public sealed record Readiness(Identity Watchdog, Identity Observer, string? Profile = null);
 
     readonly string root = Path.GetFullPath(root);
     string ReadyFile => Path.Combine(root, "watchdog-ready.json");
@@ -68,9 +69,9 @@ public sealed class UpdateObserver(string root)
         + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(Path.GetFullPath(root).TrimEnd('\\', '/').ToUpperInvariant())))[..16];
 
     // The watchdog, holding the observer's handle, says so (again for each observer it relaunches).
-    public void Ready(Identity watchdog, Identity observer)
+    public void Ready(Identity watchdog, Identity observer, string? profile = null)
     {
-        var readiness = new Readiness(watchdog, observer);
+        var readiness = new Readiness(watchdog, observer, profile);
         Check(readiness);
         using var gate = Gate();
         var bytes = JsonSerializer.SerializeToUtf8Bytes(readiness, Json);
@@ -118,8 +119,8 @@ public sealed class UpdateObserver(string root)
     }
 
     // Null admits a helper; anything else is why not: readiness must be readable and name a watchdog and an observer
-    // both proven running.
-    public string? Refusal(Func<int, long, bool>? alive = null)
+    // both proven running and, when a profile is asked for, serving that profile.
+    public string? Refusal(Func<int, long, bool>? alive = null, string? profile = null)
     {
         alive ??= Running;
         Readiness? readiness;
@@ -128,8 +129,11 @@ public sealed class UpdateObserver(string root)
         { return "watchdog-readiness-unreadable"; }
         if (readiness is null) { return "watchdog-not-ready"; }
         if (!alive(readiness.Watchdog.Pid, readiness.Watchdog.Started)) { return "watchdog-gone"; }
-        return alive(readiness.Observer.Pid, readiness.Observer.Started) ? null : "observer-gone";
+        if (!alive(readiness.Observer.Pid, readiness.Observer.Started)) { return "observer-gone"; }
+        return profile is not null && readiness.Profile != profile ? ProfileMismatch : null;
     }
+
+    public const string ProfileMismatch = "observer-profile-mismatch";
 
     public Readiness? Read()
     {

@@ -73,14 +73,14 @@ internal static class ObserverMode
         {
             var image = Environment.ProcessPath ?? throw new InvalidOperationException("Missing launcher image path.");
             return await WatchAsync(where.Root, log, CancellationToken.None,
-                () => new Observed(ProcessLaunch.Start(ObserverStart(image, where.Profile)) ?? throw new InvalidOperationException("the update observer did not start")));
+                () => new Observed(ProcessLaunch.Start(ObserverStart(image, where.Profile)) ?? throw new InvalidOperationException("the update observer did not start")), where.Profile);
         }
         return await ObserveAsync(where.Root, profileFolder, where.Profile, log, CancellationToken.None);
     }
 
     // The watchdog: its own singleton (one watchdog per user root; a second leaves at once, 0), then it keeps the observer
     // running until cancelled (or the process ends). On a thread of its own, which takes the singleton and lets it go.
-    internal static Task<int> WatchAsync(string root, Action<string> log, CancellationToken ct, Func<IObservedProcess> start)
+    internal static Task<int> WatchAsync(string root, Action<string> log, CancellationToken ct, Func<IObservedProcess> start, string? profile = null)
     {
         var done = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         new Thread(() =>
@@ -91,7 +91,7 @@ internal static class ObserverMode
                 if (singleton is null) { log("update watchdog: another watchdog runs"); done.SetResult(0); return; }
                 UpdateObserver.Identity self;
                 using (var me = Process.GetCurrentProcess()) { self = new(me.Id, me.StartTime.ToUniversalTime().Ticks); }
-                try { UpdateWatchdog.WatchAsync(new UpdateObserver(root), self, start, ct).GetAwaiter().GetResult(); }
+                try { UpdateWatchdog.WatchAsync(new UpdateObserver(root), self, start, ct, profile: profile).GetAwaiter().GetResult(); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
                 done.SetResult(0);
             }
