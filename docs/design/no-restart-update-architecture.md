@@ -289,6 +289,11 @@ Future long-lived workers drain and restart individually and receive a §6 row.
    with the downloaded package and its SHA-256: published, the host stays and the observer restarts it; with
    activation off a host run from legacy current goes on to the in-place install, which C5 still refuses once slots are
    in use; any other answer is a refusal. A host run from a slot finds its installation through D3b's slot locator.
+   With the app closed (U7d, `HeadlessInstall`) the host carries out Install between turns itself: only when the
+   profile has it (the default since Dec 14; a person's Restart to update refuses) with downloads on and no app runs for the profile (its run marker's lock); nothing waits on
+   sessions or questions. It checks, downloads, renews the verified halt policy, and asks the switch with
+   `--trigger window` (admission holds it
+   to the window and hold, and refuses a halted or locked-out release), never in place; refusals back off.
    Rollback health (U5, first slice): recovery's previous pair counts as started only once its host answers on the
    profile's pipe (`ObserverRecovery.PipeAnswers`; a refusal is an answer); until then the step stays undone and
    recovery ends in terminal failed recovery at its deadline. Strict rollback health (sessions, registrations) follows.

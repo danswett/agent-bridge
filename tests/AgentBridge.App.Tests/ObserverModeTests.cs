@@ -231,6 +231,21 @@ public sealed class ObserverModeTests : IDisposable
         Assert.Equal(["update switch: slot activation is off; nothing staged", "update switch: slot activation is off; nothing staged"], log);
     }
 
+    // A window trigger outside its window or under the person's hold stages nothing and asks for nothing: the exit says it
+    // is not now (the caller waits for the window, as for no failure), not that it failed.
+    [Fact]
+    public async Task A_trigger_not_eligible_now_stages_nothing_and_the_exit_says_not_now()
+    {
+        var log = new List<string>();
+        var (staged, asked) = (false, false);
+
+        Assert.Equal(ObserverMode.NotNow, await ObserverMode.SwitchAsync(() => true, () => { staged = true; return Next; },
+            _ => { asked = true; return Task.FromResult<string?>(null); }, log.Add, eligible: () => "outside-install-window"));
+        Assert.False(staged);
+        Assert.False(asked);
+        Assert.Equal(["update switch: not now: outside-install-window; nothing staged"], log);
+    }
+
     [Theory]
     [InlineData("p.nupkg", "0.2.0", "")]
     [InlineData("", "0.0.0", "")]

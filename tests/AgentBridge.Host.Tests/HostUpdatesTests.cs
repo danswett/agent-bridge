@@ -1,4 +1,4 @@
-using System.Net;
+﻿using System.Net;
 using System.Text.Json;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.Updates;
@@ -317,14 +317,9 @@ public sealed class HostUpdatesTests : IDisposable
         Assert.Contains("the update observer restarts this host", Assert.Single(log));
     }
 
-    // The whole install from a slot, with the setting on (which refuses a native install, C5): the release a check here
-    // found and downloaded into the installation's packages is the one the switch is asked for, and this host stays.
-    [Fact]
-    public async Task A_host_run_from_a_slot_installs_through_the_switch()
+    // A file feed offering 0.3.0 for win; its package's SHA-256.
+    string Feed()
     {
-        var image = Launcher();
-        var packages = Path.Combine(root, "packages");
-        File.WriteAllText(Path.Combine(root, "slot-activation.json"), """{"On":true,"ChangedAt":"2026-12-13T16:00:00+00:00"}""");
         var feed = Directory.CreateDirectory(Path.Combine(root, "feed")).FullName;
         var bytes = "package"u8.ToArray();
         File.WriteAllBytes(Path.Combine(feed, "AgentBridgeApp-0.3.0-full.nupkg"), bytes);
@@ -333,6 +328,45 @@ public sealed class HostUpdatesTests : IDisposable
             $$"""{"Assets":[{"PackageId":"AgentBridgeApp","Version":"0.3.0","Type":"Full","FileName":"AgentBridgeApp-0.3.0-full.nupkg","SHA1":"{{Convert.ToHexString(System.Security.Cryptography.SHA1.HashData(bytes))}}","SHA256":"{{sha256}}","Size":{{bytes.Length}}}]}""");
         Directory.CreateDirectory(Path.Combine(root, "app"));
         File.WriteAllText(Path.Combine(root, "app", "feed.txt"), feed);
+        return sha256;
+    }
+
+    // U7d: Home Assistant's Install and the unasked install share this updater; a second download waits for the first
+    // rather than failing on Velopack's lock.
+    [Fact]
+    public async Task Downloads_on_one_host_run_one_at_a_time()
+    {
+        Feed();
+        var updates = new VelopackHostUpdates(root, "work", () => { }, _ => { },
+            new TestVelopackLocator("AgentBridgeApp", "0.2.0", Directory.CreateDirectory(Path.Combine(root, "packages")).FullName, null, root, null, "win"));
+        var (running, most) = (0, 0);
+        var first = new TaskCompletionSource();
+        updates.download = async (_, _, _) =>
+        {
+            most = Math.Max(most, Interlocked.Increment(ref running));
+            await first.Task;
+            Interlocked.Decrement(ref running);
+        };
+        var release = (await updates.CheckAsync(CancellationToken.None))!;
+
+        var one = updates.DownloadAsync(release, _ => { }, CancellationToken.None);
+        var two = updates.DownloadAsync(release, _ => { }, CancellationToken.None);
+        await Task.Delay(100);
+        Assert.False(two.IsCompleted);
+        first.SetResult();
+        await Task.WhenAll(one, two).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(1, most);
+    }
+
+    // The whole install from a slot, with the setting on (which refuses a native install, C5): the release a check here
+    // found and downloaded into the installation's packages is the one the switch is asked for, and this host stays.
+    [Fact]
+    public async Task A_host_run_from_a_slot_installs_through_the_switch()
+    {
+        var image = Launcher();
+        var packages = Path.Combine(root, "packages");
+        File.WriteAllText(Path.Combine(root, "slot-activation.json"), """{"On":true,"ChangedAt":"2026-12-13T16:00:00+00:00"}""");
+        var sha256 = Feed();
         // A slot's package another install cached under Velopack's own extension: its download's sweep would delete it.
         var cached = Path.Combine(packages, "AgentBridgeApp-0.2.0-full.nupkg");
         File.WriteAllText(cached, "slot");
@@ -406,6 +440,52 @@ public sealed class HostUpdatesTests : IDisposable
 
         Assert.Contains($"exit {code}", (await Assert.ThrowsAsync<InvalidOperationException>(() =>
             VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(), "work", fromSlot, Answer(code), _ => { }))).Message);
+    }
+
+    // U7d: unasked, the window's trigger; never in place (activation off, or no root launcher, installs nothing), never a throw.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Unasked_the_switch_is_the_windows_and_never_falls_back_in_place(bool fromSlot)
+    {
+        Assert.False(await VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(), "work", fromSlot, Answer(0), _ => { }, unasked: true));
+        Assert.Empty(switches);
+        Launcher();
+
+        Assert.False(await VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(), "work", fromSlot, Answer(VelopackHostUpdates.SwitchOff), _ => { }, unasked: true));
+        Assert.True(await VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(), "work", fromSlot, Answer(0), _ => { }, unasked: true));
+        Assert.All(switches, s => Assert.Equal(["--trigger", "window"], s.Arguments[^2..]));
+    }
+
+    // Unasked, the launcher's not-now (outside the window, or held) is its own refusal: the caller waits for the window
+    // rather than backing off as from a failure.
+    [Fact]
+    public async Task Unasked_a_switch_not_eligible_now_is_told_apart_from_a_failure()
+    {
+        Launcher();
+
+        await Assert.ThrowsAsync<VelopackHostUpdates.SwitchNotNowException>(() =>
+            VelopackHostUpdates.SwitchedAsync(root, Path.Combine(root, "packages"), Target(), "work", false, Answer(VelopackHostUpdates.SwitchNotNow), _ => { }, unasked: true));
+    }
+
+    // HeadlessInstall's reasons: no root launcher, activation off, and not now are each said as what they are.
+    [Theory]
+    [InlineData(false, 0, "no-root-launcher")]
+    [InlineData(true, VelopackHostUpdates.SwitchOff, "slot-activation-off")]
+    [InlineData(true, VelopackHostUpdates.SwitchNotNow, "outside-install-window-or-held")]
+    [InlineData(true, 0, null)]
+    public async Task Unasked_a_switch_that_installs_nothing_says_why(bool launcher, int code, string? why)
+    {
+        if (launcher) { Launcher(); }
+        var sha256 = Feed();
+        var packages = Directory.CreateDirectory(Path.Combine(root, "packages")).FullName;
+        var updates = new VelopackHostUpdates(root, "work", () => { }, _ => { },
+            new TestVelopackLocator("AgentBridgeApp", "0.2.0", packages, null, root, null, "win"), runSwitch: Answer(code));
+        var release = (await updates.CheckAsync(CancellationToken.None))!;
+        updates.download = (f, _, _) => { File.WriteAllText(Path.Combine(packages, "AgentBridgeApp-0.3.0-full.nupkg"), "package"); return Task.CompletedTask; };
+        await updates.DownloadAsync(release, _ => { }, CancellationToken.None);
+
+        Assert.Equal(why, await updates.SwitchUnaskedAsync(release));
     }
 
     // An installation from before the root launcher: in place from legacy current; nothing to switch with from a slot.
