@@ -622,7 +622,7 @@ public sealed class TypedDeliveryContractTests
     [InlineData(AgentKind.Claude, true)]
     [InlineData(AgentKind.Codex, true)]
     [InlineData(AgentKind.Claude, false)]
-    public async Task Authority_lost_at_the_attach_for_a_text_chunk_types_that_chunk_and_no_submit(AgentKind agent, bool first)
+    public async Task Authority_lost_at_the_attach_for_a_text_chunk_types_no_more_and_sends_no_submit(AgentKind agent, bool first)
     {
         var (current, hooked, typedBefore) = (true, false, (string?)null);
         ComposerConsole? console = null;
