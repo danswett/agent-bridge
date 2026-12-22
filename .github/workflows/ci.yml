@@ -224,6 +224,10 @@ jobs:
           [ "$r0" = success ] || fail "R0 (ci.yml's push run) for $SHA is $r0, not green; release=$mode publishes only a validated commit"
           # R1 coalesces, so its run is found by the commit its title names (release-full-run's rule), past skipped and cancelled runs.
           r1=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?branch=main&per_page=100" --jq "[.workflow_runs[] | select(.display_title == \"Full $SHA\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\")][0].conclusion // \"none\"") || unread R1
+          # Or the train's own FULL run on train/<sha> (publish-pending, #9170), for a commit main's pushed FULL stood down on.
+          if [ "$r1" = none ]; then
+            r1=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?branch=train/$SHA&event=workflow_dispatch&per_page=100" --jq "[.workflow_runs[] | select(.display_title == \"Full $SHA\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\")][0].conclusion // \"none\"") || unread R1
+          fi
           [ "$r1" = success ] || fail "R1 (full.yml, Full $SHA) is $r1, not green; release=$mode publishes only a validated commit"
           daily=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq '.workflow_runs[0] // {} | "\(.id // "none") \(.conclusion // "none")"') || unread "the daily ring"
           read -r daily_id daily <<< "$daily"
@@ -766,10 +770,10 @@ jobs:
         if: vars.AB_CI_SELF_HOSTED == 'true' && (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft))
         shell: pwsh
         env:
-          HAS_POOL_KEY: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY != '' }}
+          HAS_POOL_KEY: ${{ (secrets.AB_CI_RUNNER_POOL_APP_KEY || secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY) != '' }}
         run: |
           "available=$env:HAS_POOL_KEY" >> $env:GITHUB_OUTPUT
-          if ($env:HAS_POOL_KEY -ne 'true') { '::warning title=runner pool::AB_CI_AUTOMATION_APP_PRIVATE_KEY absent; inventory-admitted shards stay hosted' }
+          if ($env:HAS_POOL_KEY -ne 'true') { '::warning title=runner pool::no runner pool key (AB_CI_RUNNER_POOL_APP_KEY or AB_CI_AUTOMATION_APP_PRIVATE_KEY); inventory-admitted shards stay hosted' }
       - name: Mint runner pool read token
         id: pool-token
         if: steps.pool-credentials.outputs.available == 'true'
@@ -777,8 +781,8 @@ jobs:
         timeout-minutes: 1
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          app-id: '6005029'
-          private-key: ${{ secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.AB_CI_RUNNER_POOL_APP_KEY != '' && vars.AB_CI_RUNNER_POOL_APP_ID || '6005029' }}
+          private-key: ${{ secrets.AB_CI_RUNNER_POOL_APP_KEY || secrets.AB_CI_AUTOMATION_APP_PRIVATE_KEY }}
           permission-administration: read
       # A main push admits one shard fewer than ab-ci-main has idle runners: the runner it leaves is for the next
       # main push's plan (and Merge rule's backstop), which need ab-ci-main (a count, not a dedicated runner: docs/design/ci-runners.md).

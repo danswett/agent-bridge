@@ -794,7 +794,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - CodeQL on a pull request analyses only the languages the change reaches (`codeql.yml`
      `languages`, #464): C# for `.cs`, `.csproj`, `Directory.*` and the like; JavaScript for
      scripts, pages, npm manifests and `pwa/`; Actions for `.github/`. `main` and the weekly
-     run analyse every language. C# uses the pinned init action's dependency cache: only a
+     run analyse every language, one job per language. A pull request analyses its languages
+     in one job (one multi-language init, P0 Dec 21: one hosted runner, not three) and uploads
+     each language's SARIF under the same `/language:X` category main's jobs use. C# uses the pinned init action's dependency cache: only a
      push to `main` restores and saves (`full`); every other C# context, including fork PRs
      and the weekly run, only restores (`restore`). Other languages disable that cache.
      This caches dependencies, not a scan: every selected language still analyses the
@@ -1583,7 +1585,7 @@ same-repository PR's idle `ab-ci-pr` runners admit (lightest first, as on main; 
 so the owner can switch that back without a workflow change. On Dec 2 (20 main and 40 same-repo PR runs), PR shards 3-4 on
 `ab-ci` waited a median 13 minutes (90th percentile 37, max 52) against hosted shards 1-2's 5 (11, 13), and main's
 shards queued behind them (#5034). Pool labels are now required even without inventory admission; no runner may have both.
-With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each takes
+With a runner pool key (`AB_CI_RUNNER_POOL_APP_KEY`, else `AB_CI_AUTOMATION_APP_PRIVATE_KEY`) and `AB_CI_RUNNER_POOLS=true`, each takes
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
 ([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
 set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. `AB_CI_PR_STATIC_SHARDS` does the same for

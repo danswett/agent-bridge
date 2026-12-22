@@ -68,6 +68,9 @@ does not see it sends no `session.history`, and says "Earlier messages aren't av
 machine" above the oldest message it has (ui.md §6.4 H5). Older clients never send the op and see
 nothing new but `activity.turn` and `activity.responseTurn` ([below](#live-turns-and-history)), which they ignore.
 
+A host that also keeps a journal of the main agent's replies lists `sessions.history.replies`
+([Replies](#replies)).
+
 ## `session.history`
 
 Request `data`, read as every request a client sends is read today (below, and #897):
@@ -81,6 +84,7 @@ Request `data`, read as every request a client sends is read today (below, and #
 | `id` | The session, as in `session.get` |
 | `before` | Absent for the newest page. Otherwise the `before` of the page the client last received for this session: the page holds the turns before it. At most 256 bytes |
 | `limit` | Turns wanted, 1 to 50. Absent means 20 (H3). A host may send fewer, never more |
+| `replies` | `true` asks for `replyCount` and `lastReplyTurn` on the newest page ([Replies](#replies)). Sent only to a host that lists `sessions.history.replies` |
 
 The result is one of:
 
@@ -510,12 +514,31 @@ from the bytes as written.
   questions it carries are never answerable from it: `session.answer` still answers only
   `session.question`, by its id.
 
+### Replies
+
+So a reader can tell that it holds the agent's newest reply (#9100), a host listing
+`sessions.history.replies` adds these fields to a page when the request has `"replies": true` and
+no `before`. It adds none to any other page, so a client that does not ask never sees them.
+
+| Field | Notes |
+|---|---|
+| `replyCount` | The main agent's messages with words in the session, each one a `response` part. A message that only calls tools is not counted |
+| `lastReply` | The id of the newest such message's transcript record. Each of its `response` parts has an `id` starting with this value followed by `.`, whatever page the reader holds |
+| `lastReplyTurn` | The `id` of the turn on this page holding that message. Absent when none does, because the message is older than the page |
+
+All three are absent until the host has read the session's whole transcript once since it
+started. A later read that cannot get through the whole transcript leaves the last whole read's
+values in place. The host keeps no reply text for this. Today only Copilot sessions report replies.
+
 ## Versioning
 
 * New: the `sessions.history` capability, the `session.history` op, `activity.turn` and `activity.responseTurn`, and the
   records above. Hosts never remove or rename a field within v1.
 * An older client never sends the op, and ignores `activity.turn` and `responseTurn`.
 * An older host does not list the capability; a client sending the op anyway gets `unknown op`.
+* Later: `sessions.history.replies`, the request's `replies` and the page's `replyCount`, `lastReply` and
+  `lastReplyTurn` (#9100). An older host ignores `replies`; a client that does not send it gets
+  pages as before.
 * New part kinds, delegate events or outcomes may be added; a client skips a part or event it
   doesn't know and reads an unknown outcome as `unknown`.
 
