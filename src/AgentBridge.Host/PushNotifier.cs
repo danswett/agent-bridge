@@ -346,10 +346,16 @@ public sealed class PushNotifier : IAsyncDisposable, IManageNotices
     }
 
     // The host signed in as this account. Even a return to the same account discards what
-    // was begun under the one in between, so a native request in flight is not saved.
+    // was begun under the one in between, so a native request in flight is not saved. A fresh
+    // credential for the account already signed in is no change: what is in flight goes through.
     public void AccountChanged(string accountId)
     {
-        lock (gate) { signedIn = accountId; Bind(accountId); }
+        lock (gate)
+        {
+            var same = (signedIn ?? store.Account) == accountId;
+            signedIn = accountId;
+            if (!same) { Bind(accountId); }
+        }
         Signal();
     }
 
