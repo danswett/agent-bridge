@@ -1466,7 +1466,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         {
             foreach (var s in headless.Suspended())
             {
-                try { await ResumeOneAsync(headless, s, "after an app update", ct); }
+                // #8257 review: its session's holders read again after the account check, as a launch's resume reads them: one resumed at a
+                // console since the update is given up rather than loaded beside it.
+                try
+                {
+                    await ResumeOneAsync(headless, s, "after an app update", ct, () =>
+                        source.Get(s.Session) is not null || Starting(s.Session) ? "that session is already running; two agents on one session would corrupt it"
+                        : source.OtherHolder(s.Session, new HashSet<SessionProcess>()) is { } other ? $"another process may hold that session ({other}); two agents on one session would corrupt it"
+                        : null);
+                }
                 catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
                 { log($"launch {Short(s.Key)}: its resume stopped ({e.GetType().Name}); it stays suspended until the next host start"); }
             }

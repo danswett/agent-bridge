@@ -264,6 +264,34 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Empty(starter.Specs);
     }
 
+    sealed class Suspending(HeadlessSuspended suspended) : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public readonly List<string> Resumed = [];
+        public readonly System.Collections.Concurrent.ConcurrentQueue<string> GivenUp = new();
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct) => throw new InvalidOperationException("no launch here");
+        public IReadOnlyList<HeadlessSuspended> Suspended() => [suspended];
+        public Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) { Resumed.Add(session); return Task.FromResult<string?>(null); }
+        public void GiveUpResume(Guid key, string session, string reason) => GivenUp.Enqueue(reason);
+    }
+
+    // P1 (#8257): a session an app update suspended that is resumed at a console while its resume's account check is awaited is given up,
+    // not loaded by a keeper beside that console.
+    [Fact]
+    public async Task A_suspended_resume_reads_its_sessions_holders_again_after_the_account_check()
+    {
+        const string Suspended = "4d5e6f7a-8b9c-4d0e-8f1a-2b3c4d5e6f7a";
+        Resumable(Suspended, app, "suspended headless");
+        var suspending = new Suspending(new HeadlessSuspended(Guid.NewGuid(), Suspended, app, null, true, 0));
+        var launcher = Launcher(Config(), headless: suspending, account: new AccountWhile(() => Live(Suspended, 7400)));
+
+        launcher.ResumeSuspended(CancellationToken.None);
+        for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+
+        Assert.Empty(suspending.Resumed);
+        Assert.Equal("that session is already running; two agents on one session would corrupt it", Assert.Single(suspending.GivenUp));
+    }
+
     sealed class Converting : IHeadlessLauncher
     {
         public bool Composed => true;
