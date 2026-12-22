@@ -234,6 +234,23 @@ public sealed class CopilotAcpAdapterTests
         Assert.True(await agent.Silent());
     }
 
+    // #8308 review: a request read while configuring past what may be held is answered "cancelled" there and then, never left unanswered.
+    [Fact]
+    public async Task A_request_read_while_configuring_past_the_hold_cap_is_cancelled_not_left_unanswered()
+    {
+        adapter = new(new AcpClient(agent), @"C:\work", capacity: 1) { Options = new(null, "high", null, null) };
+        var negotiate = adapter.NegotiateAsync(default);
+        agent.Reply(await agent.Next(), """{"protocolVersion":1,"agentCapabilities":{}}""");
+        agent.Reply(await agent.Next(), """{"sessionId":"sess_1",""" + Configs(Option("reasoning_effort", "medium", "medium", "high"))[1..]);
+        var set = await Set("reasoning_effort", "high");
+        AskPermission("7");
+        AskPermission("8");
+        var refused = await agent.Next();
+        Assert.Equal((8, "cancelled"), (refused.GetProperty("id").GetInt32(), refused.GetProperty("result").GetProperty("outcome").GetProperty("outcome").GetString()));
+        agent.Reply(set, Configs(Option("reasoning_effort", "high", "medium", "high")));
+        await negotiate.WaitAsync(HangGuard);
+    }
+
     // A set the runtime never answers is refused as a timeout once its own bound passes; negotiation goes on to the next option, and the
     // abandoned request's late answer is dropped.
     [Fact]

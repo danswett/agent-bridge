@@ -148,7 +148,11 @@ public static class McpTools
         var outcome = (string?)receipt?["outcome"];
         var answer = new JsonObject { ["id"] = id, ["request"] = request, ["outcome"] = outcome == "unconfirmed" ? "unknown" : outcome };
         if (machine is not null) { answer["machine"] = machine; }
-        if (receipt?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0) { answer["reason"] = reason; }
+        if (receipt?["reason"] is JsonValue r && r.TryGetValue<string>(out var reason) && reason.Length > 0)
+        {
+            answer["reason"] = reason;
+            if (FleetEndCommands.Hint(reason) is { } next) { answer["next"] = next; }
+        }
         return answer;
     }
 
