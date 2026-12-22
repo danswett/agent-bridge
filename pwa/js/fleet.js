@@ -17,7 +17,7 @@
 // count and a usage figure. A machine shown is asked for its hello again on its own channel as
 // often, if it says when that changes (hello.changed); one that doesn't is asked every minute,
 // as before, so its turning read-only (agent-ha-bridge starting there) still shows within one.
-import { HostClient } from './host-client.js';
+import { HostClient, HostError } from './host-client.js';
 import { Capabilities, Ops } from './protocol.js';
 import { USAGE, machineFacts, machineStatus } from './usage.js';
 import { UPDATE, underWay } from './update.js';
@@ -304,6 +304,8 @@ export class FleetStatus {
       if (link.phase !== 'open' || !client) { continue; }
       // What the machine says now, refreshed hellos included (read-only, say).
       this.#note(id, link.machine, link.capabilities);
+      // Its own channel draws its live load; a hello that no longer offers it leaves no probed bars behind.
+      if (!link.capabilities.includes('load')) { this.#loads.delete(id); }
       this.#followUpdates(link);
       this.#readSignIns(link);
       if (this.#viewed.get(id) === client) { continue; }
@@ -421,7 +423,8 @@ export class FleetStatus {
       } else if (!viewed() && !forgotten()) { this.#signIns.delete(id); }
       // One load.get, no subscription: its channel closes with the look.
       if (hello.capabilities.includes('load')) {
-        const read = readLoad(await client.request('load.get'));
+        // Refused by the machine itself, its last reading goes; one that got no answer keeps it.
+        const read = await client.request('load.get').then(readLoad, (e) => { if (e instanceof HostError && e.fromHost) { return null; } throw e; });
         if (!viewed() && !forgotten()) { if (read) { this.#loads.set(id, { ...read, readAt: this.now() }); } else { this.#loads.delete(id); } }
       } else if (!viewed() && !forgotten()) { this.#loads.delete(id); }
       this.#retime();
