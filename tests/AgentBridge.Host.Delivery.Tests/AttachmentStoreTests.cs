@@ -196,6 +196,8 @@ public sealed class AttachmentStoreTests : IDisposable
         {
             var path = Assert.Single(s.Stage(claim!));
             Assert.DoesNotContain(path, char.IsWhiteSpace);
+            // Only the spaced part is shortened: the sent views look for an "attachments" part.
+            Assert.Equal("attachments", Path.GetFileName(Path.GetDirectoryName(path)));
             Assert.Equal(bytes, File.ReadAllBytes(path));
             Assert.Single(Directory.GetFiles(spaced));
             return;
@@ -203,6 +205,24 @@ public sealed class AttachmentStoreTests : IDisposable
         var e = Assert.Throws<SpacedFolderException>(() => s.Stage(claim!));
         Assert.Equal("the host's attachment folder has a space in its path, which an @ mention cannot carry", e.Message);
         Assert.False(Directory.Exists(spaced) && Directory.EnumerateFiles(spaced).Any());
+    }
+
+    // The inbox's paths travel in JSON, not a typed @ mention, so it stages under the long name
+    // of a spaced folder, short names or not.
+    [Fact]
+    public void Inbox_staging_keeps_a_spaced_folder_by_its_long_name()
+    {
+        var spaced = Path.Combine(f.Root, "Dan Swett", "attachments");
+        using var s = new AttachmentStore(new AttachmentOptions { StagingRoot = spaced, Time = time }, sweep: false);
+        var bytes = Png(10);
+        var start = Start(bytes);
+        s.Start(Phone, start);
+        s.Chunk(Phone, Chunk(start, bytes, 0, bytes.Length));
+        var (claim, _) = s.Claim(Phone, Refs(start));
+
+        var path = Assert.Single(s.Stage(claim!, mentionable: false));
+        Assert.Equal(Path.GetFullPath(spaced), Path.GetDirectoryName(path));
+        Assert.Equal(bytes, File.ReadAllBytes(path));
     }
 
     static string? ShortName(string folder)

@@ -1,4 +1,5 @@
 using System.Text;
+using AgentBridge.Host.Delivery.Staging;
 using AgentBridge.Protocol;
 using Xunit;
 
@@ -45,6 +46,23 @@ public sealed class AttachmentThumbnailsTests : IDisposable
         Assert.Equal((4000, 3000, "image/png"), (result.Width, result.Height, result.Type));
         Assert.Equal(codec.Bytes, Convert.FromBase64String(result.Data!));
         Assert.Equal((ThumbnailProtocol.MaxSide, ThumbnailProtocol.MaxBytes), codec.Asked);
+    }
+
+    // A typed reply from a spaced folder stages under its short name (#1015), and a thumbnail of it
+    // still comes back; where the volume gives no short name there is nothing to ask for.
+    [Fact]
+    public async Task An_image_staged_under_a_spaced_folders_short_name_comes_back()
+    {
+        var spaced = Path.Combine(root, "Dan Swett", "attachments");
+        Directory.CreateDirectory(spaced);
+        if (AttachmentStore.MentionableFolder(spaced) is not { } alias || alias == spaced) { return; }
+        var name = Path.GetFileName(Stage(folder: spaced)[1..]);
+        var reference = "@" + Path.Join(alias, name);
+
+        var result = await new AttachmentThumbnails(spaced, codec).GetAsync(new ThumbnailRequest { Session = "s", Ref = reference }, Prompts($"look at {reference} please"));
+
+        Assert.Null(result.Outcome);
+        Assert.Equal(codec.Bytes, Convert.FromBase64String(result.Data!));
     }
 
     [Fact]

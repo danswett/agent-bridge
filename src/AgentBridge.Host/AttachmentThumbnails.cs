@@ -73,15 +73,19 @@ public sealed class AttachmentThumbnails(string stagingRoot, IThumbnailCodec cod
 
     // The staged file a ref names, or null unless it is directly in the staging folder, under a
     // name the store gives, as an image by its extension. The path must already be in its full,
-    // normal form: one GetFullPath would change (dots, doubled separators, \\?\) is refused.
+    // normal form: one GetFullPath would change (dots, doubled separators, \\?\) is refused. The
+    // folder may be named as a typed reply stages under it, by the short name of a spaced part; that
+    // name is read as the folder's own (GetFullPath would expand it, so it is checked in long form).
     internal string? Confined(string reference)
     {
         if (!reference.StartsWith('@')) { return null; }
         var path = reference[1..];
         try
         {
-            if (!Path.IsPathFullyQualified(path) || !string.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal)) { return null; }
             var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(stagingRoot));
+            if (AttachmentStore.MentionableFolder(root) is { } alias && !string.Equals(alias, root, StringComparison.Ordinal)
+                && path.StartsWith(alias + Path.DirectorySeparatorChar, PathCase)) { path = Path.Join(root, path[(alias.Length + 1)..]); }
+            if (!Path.IsPathFullyQualified(path) || !string.Equals(Path.GetFullPath(path), path, StringComparison.Ordinal)) { return null; }
             if (!string.Equals(Path.GetDirectoryName(path), root, PathCase)) { return null; }
         }
         catch (Exception e) when (e is ArgumentException or NotSupportedException or PathTooLongException) { return null; }
