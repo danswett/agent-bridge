@@ -838,7 +838,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    an owner or Chief call, may dispatch `critical-release` with a reason. A `release=dev` or `release=train` dispatch
    of `ci.yml` on main is the release dispatch (validation-rings design §3.10): before any build, the plan job's
    guard refuses it unless that commit's `ci.yml` push run and its `Full <sha>` run (not skipped or cancelled) are
-   green, the latest finished daily `schedule` run isn't red (one red only on the waived win-arm64 legs, #2454, isn't), and the commit isn't already the latest release; `dev`
+   green, the newest finished daily ring isn't red (one red only on the waived win-arm64 legs, #2454, isn't; the daily ring is the newest completed `schedule` run or `Ring <sha>` dispatch on main, red or green, and one over 36 hours old means wait), and the commit isn't already the latest release; `dev`
    is also refused once 4 `dev` or `critical` releases are running, succeeded or published (a red run whose `publish`
    job succeeded) in the last 24 hours (`critical` counts but is never refused; `train` doesn't count). Under the
    publish lock, `publish` checks again: main's head must be the commit or one whose R0 and R1 passed, and the commit
@@ -854,6 +854,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    `queue` yet: workflow-lint.yml allows only its exact publish/evaluate locations (#951, #1922). CodeQL,
    perf and the relay
    workflow run apart and don't hold a release.
+   A **Ring** is a dispatch of main with `release=none` (titled `Ring <sha>`): the whole ring, which never publishes
+   and stands in for the daily `schedule` run. The CI lane dispatches one when the 04:17 PT cron is late or the newest
+   daily ring is over 36 hours old (owner P0, Dec 22).
 8. **Keeping the selector honest:** a whole-ring run (ring 2, every gated job) also says in its
    summary which jobs ring 1 chose for the same change. For every ring-2
    failure, a nightly job asks whether ring 1's selection for that PR would have included
@@ -2261,6 +2264,12 @@ its merges never race each other. Anything else merges nothing until the next Me
 the merge step's candidates, judged through the merge step's own snapshot and `arm-check`, oldest first, up to `--max`
 (8), all read on one main commit and generation. It only reads: it never disarms, merges, comments or writes a ref, and no
 workflow runs it yet (`LandingPlanTests`).
+`agent-bridge-quality landing-candidate` (slice T3) builds that batch's candidate through GitHub's API only: for each member
+it has GitHub merge the exact head into a scratch branch (`landing-scratch/NAME`), then writes one single-parent commit with
+the merge's tree on the candidate's tip, which is the parent and tree GitHub's squash of that member onto main will have. A
+member that conflicts or adds nothing is left out; any other failure stops the build with nothing published. The scratch
+branch is deleted at the end, and only `--publish on` with main unmoved creates `landing/NAME`. It never merges a pull
+request or touches main, it needs a token that may write contents, and no workflow runs it yet (`LandingCandidateTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
@@ -2515,7 +2524,9 @@ An event-driven replacement is follow-up design, not behavior retired by this po
   waiting or pending, means waiting; that judge in progress with a start means running (the `backstop` job never
   counts). A re-read costs 2 of 20 reads a sweep, so at most 10 runs are checked (the script acts on 15); the rest
   wait for the next sweep. A run with neither a pull request nor a head_sha is skipped; a listing missing workflow_runs
-  or total_count, or short of its total_count, refuses before any write; an unwritable ghost file refuses before any
+  or total_count refuses before any write. One short of its total_count (run 51066043747: GitHub counted pending runs
+  it never listed) or past the page cap warns and sweeps what it listed, keeping the ghost and holder files whole: a run
+  is not newest only beside a newer listed run, so a missing one can only keep a run. An unwritable ghost file refuses before any
   read, and a failed ghost save still prints every action and exits 1. Pull-request state comes from the sweep's single
   GraphQL snapshot, so a pull request that changes after it is a bounded race: the only write it can lead to is a plain
   cancel of a run the fresh re-read confirms still queued, waiting or pending (2 reads, as above), with that run's
