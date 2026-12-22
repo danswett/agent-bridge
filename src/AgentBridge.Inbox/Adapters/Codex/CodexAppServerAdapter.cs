@@ -173,11 +173,6 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
     public Task<AdapterResult> SendAsync(Envelope envelope, CancellationToken ct)
     {
         var f = envelope.Fields;
-        lock (gate)
-        {
-            if (steers.TryGetValue(f.OperationId, out var known))
-            { return known.Digest.Equals(f.PayloadDigest, StringComparison.OrdinalIgnoreCase) ? known.Attempt.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
-        }
         return QueueAsync(envelope, ct, first: f.Verb == Verb.Append && f.Class == MessageClass.Urgent);
     }
     // Admitted only once turn/start is answered with a turn id; until it is sent a caller cancel withdraws it without effect.
@@ -189,6 +184,10 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
         Op op;
         lock (gate)
         {
+            // In the same lock as the reservation below, so a steer of this operation can't slip in between and write it twice. The
+            // send after a steer is a different envelope (an append, not a steer), so the same message is the same payload digest.
+            if (steers.TryGetValue(f.OperationId, out var known))
+            { return known.Digest.Equals(f.PayloadDigest, StringComparison.OrdinalIgnoreCase) ? known.Attempt.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
             if (ops.TryGetValue(f.OperationId, out var old)) { return old.Key.Fingerprint == envelope.Fingerprint ? old.Admission.Task : Done(Outcome.Refused, "identity-conflict", IdentityConflict); }
             if (lost || threadId is null) { return Done(Outcome.Refused, lost ? "codex:transport-closed" : "codex:not-negotiated"); }
             if (ops.Count >= capacity && ops.Values.FirstOrDefault(o => o.Now.Settled) is { } settled) { ops.Remove(settled.Key.Id); }
