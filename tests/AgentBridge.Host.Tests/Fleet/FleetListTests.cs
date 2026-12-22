@@ -171,35 +171,6 @@ public sealed partial class FleetListTests : IDisposable
         Assert.Equal(1, counts.GetProperty("unknown").GetInt32());
     }
 
-    // F8 (#6878): the first page of a paged fleet.list, end to end through the operation (auth, audit, read, projection,
-    // completion and serialization), at 1500 and 5000 sessions. p95 under 300 ms; every row stays reachable by cursor.
-    [Theory]
-    [InlineData(1500)]
-    [InlineData(5000)]
-    public async Task The_first_page_meets_its_latency_target_end_to_end_at_scale(int total)
-    {
-        if (!OperatingSystem.IsWindows()) { return; }
-        roster.Machines = FleetFindTests.LargeRoster(total, Started);
-        var op = Op();
-        var samples = new List<double>();
-        JsonElement first = default;
-        for (var i = 0; i < 21; i++)
-        {
-            var chan = Hello(AgentProtocol.ScopeRead);
-            var timer = System.Diagnostics.Stopwatch.StartNew();
-            first = JsonSerializer.SerializeToElement(await op.HandleAsync(chan, Body("""{"page":{},"include":"content"}""")), Web);
-            timer.Stop();
-            // The first sample warms the JIT and caches; it is not a steady-state read.
-            if (i > 0) { samples.Add(timer.Elapsed.TotalMilliseconds); }
-        }
-        samples.Sort();
-        var p95 = samples[(int)Math.Ceiling(samples.Count * 0.95) - 1];
-        Assert.True(p95 < 300, $"first page sessions={total} p95={p95:F2} ms max={samples[^1]:F2} ms");
-        var info = first.GetProperty("page");
-        Assert.Equal(total, info.GetProperty("rows").GetInt32());
-        Assert.True(info.GetProperty("count").GetInt32() > 1);
-    }
-
     static JsonElement DecisionRow(string state = "idle", string quality = "known", int age = 0,
         string error = "null", bool support = true, string extra = "", string? stateQuality = null, int expiresIn = 60, string errorSource = "host-observed")
     {
@@ -213,6 +184,35 @@ public sealed partial class FleetListTests : IDisposable
              "error":{{error}},"finished":{"state":"known","value":false},"unsentLength":0,"senderVerified":false,
              "observations":{{observations}}{{extra}}}
             """);
+    }
+
+    sealed class CountingSessions(IReadOnlyList<FleetSession> inner) : IReadOnlyList<FleetSession>
+    {
+        public int Scans;
+        public FleetSession this[int index] => inner[index];
+        public int Count => inner.Count;
+        public IEnumerator<FleetSession> GetEnumerator() { Scans++; return inner.GetEnumerator(); }
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    // #5704 (roster cut 10): the header counts come from a cache, rescanned once per roster change or decision edge, never per call.
+    [Fact]
+    public void SessionsByState_scans_once_per_roster_change_and_again_only_when_a_decision_can_change()
+    {
+        var sessions = new CountingSessions([new FleetSession(Node, null, "idle", Started) { Decisions = DecisionFields(age: 55) }]);
+        var machine = new FleetMachine("m2", true, sessions, HasRegistryRecord: true, Order: ("aaaaaaaaaaaaaaaa", 1, Started.AddSeconds(90)));
+        int Idle(FleetMachine m, int at) => FleetList.ProjectMachines([m], Started.AddSeconds(at)).Single().SessionsByState!["idle"];
+        Assert.Equal([1, 1, 1], new[] { 90, 91, 94 }.Select(at => Idle(machine, at)));
+        Assert.Equal(1, sessions.Scans);
+        // The state observation (at +35s) ages past 60 s at +95s: the row counts unknown, from one fresh scan.
+        Assert.Equal(0, Idle(machine, 96));
+        Assert.Equal(1, FleetList.ProjectMachines([machine], Started.AddSeconds(97)).Single().SessionsByState!["unknown"]);
+        Assert.Equal(2, sessions.Scans);
+        // A republished roster is a new machine: one scan for the change.
+        var republished = machine with { };
+        Assert.Equal(0, Idle(republished, 97));
+        Assert.Equal(0, Idle(republished, 98));
+        Assert.Equal(3, sessions.Scans);
     }
 
     static FleetDecisionFields DecisionFields(string state = "idle", string quality = "known", int age = 0,

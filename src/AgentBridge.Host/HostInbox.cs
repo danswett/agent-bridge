@@ -12,16 +12,25 @@ namespace AgentBridge.Host;
 // A store fault is host attention (host.status inboxStore), cleared by the next read that finds every store readable. Each change tells
 // host.status subscribers (Changed); a fault is logged when it differs from the last one logged or that log is ten minutes old, so a fault
 // alternating with a clear does not log on every read.
+// The host sweeps every store under root (#8568; StartSweeping; #8585 for the others): it is the custodian of everything admitted there (§4), so every settled
+// row is acknowledged and GC collects past retention without waiting for a keeper's drain. Another account's store (left by a sign-out or a
+// switch) still charges the host-wide caps, so it is swept by its folder too. The signed-in store still with no room for a new session's
+// first append after that is its own attention (stuck), which an ownership read's clear does not hide.
 internal sealed class HostInbox(string root, Func<string?> account, Func<DateTimeOffset> clock, Action<string>? log = null) : IDisposable
 {
     readonly Lock gate = new();
     (string Account, InboxStore Store)? open;
     bool disposed;
-    string? attention;
+    string? attention, stuck;
+    Timer? sweeper;
+    int sweeping;
     readonly Lock raising = new();
     (string Text, DateTimeOffset At)? logged;
 
-    public string? Attention => Volatile.Read(ref attention);
+    public string? Attention => Volatile.Read(ref attention) ?? Volatile.Read(ref stuck);
+
+    // Test seam: store caps (StoreLimits.Default when null).
+    internal StoreLimits? Limits { get; init; }
 
     public event Action? Changed;
 
@@ -63,13 +72,15 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
         return new InvalidOperationException("an inbox store cannot be read for input ownership", e);
     }
 
-    void Raise(string? now)
+    void Raise(string? now) => Raise(ref attention, now);
+
+    void Raise(ref string? slot, string? now)
     {
         bool announce;
         lock (raising)
         {
-            if (attention == now) { return; }
-            Volatile.Write(ref attention, now);
+            if (slot == now) { return; }
+            Volatile.Write(ref slot, now);
             var at = clock();
             announce = now is not null && (logged is not { } last || last.Text != now || at - last.At >= TimeSpan.FromMinutes(10));
             if (announce) { logged = (now!, at); }
@@ -79,6 +90,46 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
     }
 
     public InboxStore? OrCreate() => Open(account());
+
+    // One sweep: ack every settled row, collect what retention permits, then check a new session's first append still fits. Every other
+    // account's store under root is swept too (#8585): each still charges the host-wide caps, and its keepers may be gone.
+    internal void Sweep()
+    {
+        var now = account();
+        var store = Open(now);
+        var mine = string.IsNullOrEmpty(now) ? null : Path.GetFileName(Path.GetDirectoryName(InboxStore.FileOf(root, now)));
+        var (acked, collected) = store is null ? (0, 0) : (store.AckAllSettled(), store.Collect());
+        string[] others = [];
+        try { others = [.. Directory.GetDirectories(root).Select(Path.GetFileName).OfType<string>().Where(InboxStore.IsStoreFolder)
+            .Where(f => !string.Equals(f, mine, StringComparison.OrdinalIgnoreCase))]; }
+        catch (DirectoryNotFoundException) { }
+        foreach (var folder in others)
+        {
+            try { var (a, c) = InboxStore.Maintain(root, folder, clock, Limits); (acked, collected) = (acked + a, collected + c); }
+            catch (Exception e) when (e is not ObjectDisposedException) { log?.Invoke($"inbox: sweep of another account's store failed ({e.GetType().Name}: {e.Message})"); }
+        }
+        if (acked > 0 || collected > 0) { log?.Invoke($"inbox: sweep acknowledged {acked} settled and collected {collected} retained operations"); }
+        if (store is null) { Raise(ref stuck, null); return; }
+        Raise(ref stuck, store.Headroom(0) is { } why
+            ? $"Inbox store is stuck at its cap after GC ({why}): new mail and headless launches are refused until settled mail ages out"
+            : null);
+    }
+
+    public void StartSweeping(TimeSpan first, TimeSpan every)
+    {
+        lock (gate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            sweeper ??= new Timer(_ =>
+            {
+                if (Interlocked.Exchange(ref sweeping, 1) == 1) { return; }
+                try { Sweep(); }
+                catch (ObjectDisposedException) { }
+                catch (Exception e) { log?.Invoke($"inbox: sweep failed ({e.GetType().Name}: {e.Message})"); }
+                finally { Volatile.Write(ref sweeping, 0); }
+            }, null, first, every);
+        }
+    }
 
     // The signed-in account's store, kept open; a sign-out or another account closes it, and a read racing that close throws (refused).
     InboxStore? Open(string? now)
@@ -90,7 +141,7 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
             open?.Store.Dispose();
             open = null;
             if (string.IsNullOrEmpty(now)) { return null; }
-            var store = InboxStore.Open(root, now, clock);
+            var store = InboxStore.Open(root, now, clock, Limits);
             store.Alarm = m => log?.Invoke(m);
             open = (now, store);
             return store;
@@ -99,6 +150,10 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
 
     public void Dispose()
     {
-        lock (gate) { disposed = true; open?.Store.Dispose(); open = null; }
+        Timer? timer;
+        lock (gate) { disposed = true; timer = sweeper; sweeper = null; }
+        // Waits for a sweep in flight, so it never runs on a disposed store.
+        if (timer is not null) { using var done = new ManualResetEvent(false); if (timer.Dispose(done)) { done.WaitOne(); } }
+        lock (gate) { open?.Store.Dispose(); open = null; }
     }
 }

@@ -43,7 +43,7 @@ public sealed class ProductShardWorkflowTests
         Assert.Equal(expected, of);
         Assert.Equal(of, plan.Shards);
         Assert.Equal(of, CiPlan.ProductShards(os));
-        Assert.Equal(Enumerable.Range(1, of), legs);
+        Assert.Equal(Enumerable.Range(1, of), legs.Order());
     }
 
     // While a release of main is in flight (plan's release output), AB_CI_PR_RELEASE_MAX_PARALLEL (unset 3) replaces the PR cap.
@@ -100,7 +100,9 @@ public sealed class ProductShardWorkflowTests
     }
 
     [Theory]
-    [InlineData("shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]", "shard: [1, 2, 3, 4, 5, 6]")]
+    [InlineData("shard: [5, 6, 7, 8, 9, 1, 2, 3, 4]", "shard: [5, 6, 7, 8, 9, 1]")]
+    [InlineData("shard: [5, 6, 7, 8, 9, 1, 2, 3, 4]", "shard: [1, 2, 3, 4, 5, 6, 7, 8, 9]")]
+    [InlineData("shard: [5, 6, 7, 8, 9, 1, 2, 3, 4]\n        os: ${{ fromJSON(needs.plan.outputs.product-os) }}", "os: ${{ fromJSON(needs.plan.outputs.product-os) }}\n        shard: [5, 6, 7, 8, 9, 1, 2, 3, 4]")]
     [InlineData("- { os: ubuntu-latest, shard: 9 }", "- { os: ubuntu-latest, shard: 4 }")]
     [InlineData("- { os: windows-11-arm, shard: 4 }", "- { os: windows-11-arm, shard: 1 }")]
     [InlineData("needs: [plan, product]", "needs: [product]")]
