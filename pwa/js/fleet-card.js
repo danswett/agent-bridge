@@ -27,9 +27,10 @@ export function rosterCard(entry) {
 }
 
 // The host's health band and when it was measured; never a figure (roster.md, `health.load`).
-// An unsupported band is wholly unmeasured: no state or time, never "not measured, updated N s ago".
+// A stale reading is the valid not-measured band and keeps when it was last measured; an unsupported band is
+// wholly unmeasured: no state or time, never "not measured, updated N s ago".
 function loadBand(load) {
-  if (!['healthy', 'tight', 'full'].includes(load?.value)) { return { word: 'not-measured', state: null, measuredAt: null }; }
+  if (!['healthy', 'tight', 'full', 'not-measured'].includes(load?.value)) { return { word: 'not-measured', state: null, measuredAt: null }; }
   const at = Date.parse(load.measuredAt ?? '');
   return { word: load.value, state: text(load.state), measuredAt: Number.isFinite(at) ? at : null };
 }

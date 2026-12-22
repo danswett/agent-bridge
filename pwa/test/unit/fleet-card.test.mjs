@@ -28,6 +28,8 @@ test('a Fleet card\'s health is the roster band and its time, never a figure; an
   assert.deepEqual(band({ value: 'tight', state: 'fresh', measuredAt: at, observedAt: at }), { word: 'tight', state: 'fresh', measuredAt: Date.parse(at) });
   assert.deepEqual(band({ value: 'healthy', state: 'stale', observedAt: at }), { word: 'healthy', state: 'stale', measuredAt: null });
   assert.deepEqual(band(undefined), { word: 'not-measured', state: null, measuredAt: null });
+  assert.deepEqual(band({ value: 'not-measured', state: 'stale', measuredAt: at }), { word: 'not-measured', state: 'stale', measuredAt: Date.parse(at) },
+    'a stale reading is a valid band that keeps when it was last measured');
   assert.deepEqual(band({ value: '87%', state: 'fresh', measuredAt: at }), { word: 'not-measured', state: null, measuredAt: null },
     'an unsupported band is wholly unmeasured, never "not measured" updated N s ago');
 });
