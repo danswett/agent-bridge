@@ -171,7 +171,7 @@ internal sealed class LaunchProvenance
             // A headless worker's resume (Preparing's resumes) replaces the fleet records of the session it reopened, as Bound does.
             if (superseding.Remove(request) | earlier.Supersedes)
             {
-                foreach (var old in origins.Where(e => e.Key != request && string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase)).Select(e => e.Key).ToList()) { origins.Remove(old); }
+                RemoveSuperseded(request, session);
             }
             Save();
             return true;
@@ -211,10 +211,19 @@ internal sealed class LaunchProvenance
             prepared.Remove(request);
             if (superseding.Remove(request) | earlier?.Supersedes == true)
             {
-                foreach (var old in origins.Where(e => e.Key != request && string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase)).Select(e => e.Key).ToList()) { origins.Remove(old); }
+                RemoveSuperseded(request, session);
             }
             Save();
         }
+    }
+
+    // Rechecks at binding what Preparing authorized: the session's other records go only while every one of them is still a bound,
+    // settled fleet record; a person or non-fleet launch recorded since keeps them all.
+    void RemoveSuperseded(Guid request, string session)
+    {
+        var others = origins.Where(e => e.Key != request && string.Equals(e.Value.Session, session, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (!others.All(e => e.Value.Grant == "fleet" && e.Value.Process is not null && !e.Value.RecoveryPending)) { return; }
+        foreach (var old in others) { origins.Remove(old.Key); }
     }
 
     public bool Matches(Guid request, string session, SessionProcess process)
