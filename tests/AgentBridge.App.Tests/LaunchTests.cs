@@ -630,6 +630,9 @@ public sealed class LaunchTests : IAsyncLifetime
         Assert.Equal("Can't check running sessions: IOException. Reload choices to try again.", launch.ResumeIncompleteText);
         // #8484 review: a cause that is not a bare type name may carry a path or message, so it is never shown.
         Assert.Equal(LaunchViewModel.ResumeIncomplete("deadline"), LaunchViewModel.ResumeIncomplete(@"unreadable: C:\Users\me\inbox.db is locked"));
+        // #8484 review: a bare type name of any length is shown, as the host sends it uncut.
+        var longName = string.Concat(Enumerable.Repeat("Long", 30)) + "Exception";
+        Assert.Equal($"Can't check running sessions: {longName}. Reload choices to try again.", LaunchViewModel.ResumeIncomplete($"unreadable: {longName}"));
     }
 
     [Fact]

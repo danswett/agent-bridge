@@ -20,6 +20,7 @@ public sealed partial class LaunchFlowTests
         public readonly ManualResetEventSlim Release = new();
         public readonly System.Collections.Concurrent.ConcurrentQueue<string?> Checked = new();
         public readonly TaskCompletionSource<string> Logged = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public readonly SemaphoreSlim HeadlessAsked = new(0);
     }
 
     // newest first: App (checked), API (the stuck one when hold), App (older).
@@ -44,7 +45,7 @@ public sealed partial class LaunchFlowTests
             PassEnded = () => held.Ended.TrySetResult(),
             InputOwnership = ownership?.Invoke(held),
             Headless = headless?.Invoke(held),
-            HeadlessOn = headless is null ? null : () => true,
+            HeadlessOn = headless is null ? null : () => { held.HeadlessAsked.Release(); return true; },
             BeforeFolderCheck = (folder, _) =>
             {
                 held.Checked.Enqueue(folder);
@@ -220,9 +221,11 @@ public sealed partial class LaunchFlowTests
     sealed class StuckAdmission(Held held) : IHeadlessLauncher
     {
         public readonly TaskCompletionSource Asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Calls;
         public bool Composed => true;
         public string? Admits()
         {
+            Interlocked.Increment(ref Calls);
             Asked.TrySetResult();
             held.Release.Wait();
             return null;
@@ -264,6 +267,31 @@ public sealed partial class LaunchFlowTests
 
             Assert.Null(resolved.Options.Headless);
             Assert.Equal([Newest, Stuck, Oldest], resolved.Options.Resumable.Select(r => r.Id));
+        }
+        finally { held.Release.Set(); }
+    }
+
+    // #8484 review: a later refresh while the admission is still stuck waits on that same check rather than start another blocked worker.
+    [Fact]
+    public async Task A_refresh_during_a_stuck_headless_admission_starts_no_second_check()
+    {
+        StuckAdmission? admission = null;
+        var (service, time, held) = await BudgetedAsync(hold: false, headless: h => admission = new StuckAdmission(h));
+        try
+        {
+            var first = service.OptionsResolvedAsync();
+            await admission!.Asked.Task.WaitAsync(Patience);
+            time.Advance(TimeSpan.FromSeconds(60));
+            await first.WaitAsync(Patience);
+
+            var second = service.OptionsResolvedAsync();
+            Assert.True(await held.HeadlessAsked.WaitAsync(Patience));
+            Assert.True(await held.HeadlessAsked.WaitAsync(Patience));
+            time.Advance(TimeSpan.FromSeconds(60));
+            var resolved = await second.WaitAsync(Patience);
+
+            Assert.Null(resolved.Options.Headless);
+            Assert.Equal(1, Volatile.Read(ref admission.Calls));
         }
         finally { held.Release.Set(); }
     }

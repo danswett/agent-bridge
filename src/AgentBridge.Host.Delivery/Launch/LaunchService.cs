@@ -805,12 +805,25 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
 
     // #8584 review: the admission reads the launch store, whose lock a stuck ownership read may hold, so within a budget it runs on a
     // worker and is waited for only until the budget ends; a check that did not finish hides the Headless box. Unbudgeted, as before.
+    // #8484 review: one admission check at a time. A refresh while one is still stuck waits on that same check, so repeated
+    // refreshes behind a held lock add no blocked worker each.
+    Task<string?>? admitting;
+    readonly object admittingGate = new();
+
     async Task<bool> HeadlessAdmitsAsync(IHeadlessLauncher headless, CancellationToken ct, CancellationToken budget)
     {
         if (!budget.CanBeCanceled) { return headless.Admits() is null; }
         if (budget.IsCancellationRequested) { return false; }
-        var probe = Task.Run(headless.Admits, CancellationToken.None);
-        _ = probe.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        Task<string?> probe;
+        lock (admittingGate)
+        {
+            if (admitting is not { IsCompleted: false })
+            {
+                admitting = Task.Run(headless.Admits, CancellationToken.None);
+                _ = admitting.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+            probe = admitting;
+        }
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, budget);
         try { return await probe.WaitAsync(stop.Token) is null; }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { return false; }

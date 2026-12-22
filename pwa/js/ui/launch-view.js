@@ -33,7 +33,7 @@ export const RESUMABLE_INCOMPLETE_NOTE = "Some sessions weren't checked in time.
 export function resumableIncompleteNote(reason) {
   const prefix = 'unreadable: ';
   // Copilot review (#8484): the cause is shown only as a bare type name; one that could carry a path or message is not.
-  return typeof reason === 'string' && reason.startsWith(prefix) && /^[A-Za-z_][A-Za-z0-9_]{0,99}$/.test(reason.slice(prefix.length))
+  return typeof reason === 'string' && reason.startsWith(prefix) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(reason.slice(prefix.length))
     ? `Can't check running sessions: ${reason.slice(prefix.length)}. Reload choices to try again.`
     : RESUMABLE_INCOMPLETE_NOTE;
 }
@@ -103,7 +103,8 @@ export function describeLaunch(entry, { machineName, session = entry?.detail?.se
       // Chief S54 (Dec 18, owner P1): a resume of a session its keeper still holds, in plain words; a host from before sends the code alone.
       // Copilot review (#8484): a host from before sent the code alone for a stale keeper row or an unreadable store too, so it does not say the session runs.
       if (d.code === CONSOLE_RETIRED || entry.reason === CONSOLE_RETIRED) {
-        return { text: session ? 'This session is still running headless. Open it instead.' : "Couldn't resume this session. If it's still in the session list, open it from there.", tone: 'warn' };
+        // Copilot review (#8484): only the reply's own session says it runs, not one the caller passes for the Open button.
+        return { text: d.session ? 'This session is still running headless. Open it instead.' : "Couldn't resume this session. If it's still in the session list, open it from there.", tone: 'warn' };
       }
       return { text: `Not launched: ${sentence(entry.reason ?? 'the machine refused it')}`, tone: 'bad' };
     default:

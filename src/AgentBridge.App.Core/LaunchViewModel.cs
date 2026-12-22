@@ -305,7 +305,7 @@ public sealed partial class LaunchViewModel : Observable
         reason is not null && reason.StartsWith("unreadable: ", StringComparison.Ordinal) && BareTypeName().IsMatch(reason["unreadable: ".Length..])
             ? $"Can't check running sessions: {reason["unreadable: ".Length..]}. Reload choices to try again."
             : ResumeIncompleteNotice;
-    [System.Text.RegularExpressions.GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]{0,99}$")]
+    [System.Text.RegularExpressions.GeneratedRegex("^[A-Za-z_][A-Za-z0-9_]*$")]
     private static partial System.Text.RegularExpressions.Regex BareTypeName();
     public bool ShowWorkspace { get; private set; }
     public bool ShowProfile { get; private set; }

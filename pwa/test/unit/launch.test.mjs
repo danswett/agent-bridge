@@ -151,6 +151,9 @@ test('the incomplete resumable notice matches the shared client wording', () => 
 
 test('an unreadable ownership store says running sessions could not be checked', () => {
   assert.equal(resumableIncompleteNote('unreadable: IOException'), "Can't check running sessions: IOException. Reload choices to try again.");
+  // #8484 review: a bare type name of any length is shown, as the host sends it uncut.
+  const long = `${'Long'.repeat(30)}Exception`;
+  assert.equal(resumableIncompleteNote(`unreadable: ${long}`), `Can't check running sessions: ${long}. Reload choices to try again.`);
   // #8484 review: a cause that is not a bare type name may carry a path or message, so it is never shown.
   for (const other of ['deadline', 'unreadable: ', null, undefined, 'x unreadable: y', 'unreadable: C:\\Users\\me\\inbox.db is locked', 'unreadable: IO Exception']) {
     assert.equal(resumableIncompleteNote(other), RESUMABLE_INCOMPLETE_NOTE);
@@ -254,6 +257,9 @@ test('what a launch says matches its outcome, and a started session says where i
     { text: 'This session is still running headless. Open it instead.', tone: 'warn' });
   // #8484 review: an older host sent the code alone for a stale row or an unreadable store too, so it does not say the session runs.
   assert.deepEqual(describeLaunch(done('refused', { reason: 'unsupported:console-retired' })),
+    { text: "Couldn't resume this session. If it's still in the session list, open it from there.", tone: 'warn' });
+  // #8484 review: only the reply's own session says it runs, never one the caller knows from elsewhere.
+  assert.deepEqual(describeLaunch(done('refused', { reason: 'unsupported:console-retired' }), { session: 's1' }),
     { text: "Couldn't resume this session. If it's still in the session list, open it from there.", tone: 'warn' });
   assert.equal(describeLaunch(done('failed', { reason: 'it exited' })).tone, 'bad');
   assert.equal(describeLaunch({ state: 'waiting' }, { machineName: 'Desk' }).tone, 'progress');
