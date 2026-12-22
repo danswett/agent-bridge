@@ -361,10 +361,13 @@ public sealed class CopilotAcpAdapterTests
         Runtime("assistant.turn_start", """{"turnId":"0"}""");
         await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-start").AsTask().WaitAsync(HangGuard);
         void Succeed() { Runtime("assistant.idle"); Runtime("assistant.turn_start", """{"turnId":"1"}"""); Assert.True(SpinWait.SpinUntil(() => adapter.Running?.Turn == "acp-run-2", HangGuard)); }
-        if (beforeWrite == true) { adapter.BeforeWrite = _ => { adapter.BeforeWrite = null; Succeed(); return true; }; }
+        // The mark runs off the caller's thread: the run is succeeded only once it is seen, never assumed from a quiet wire.
+        var marked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (beforeWrite == true) { adapter.BeforeWrite = _ => { adapter.BeforeWrite = null; Succeed(); marked.SetResult(); return true; }; }
         var urgent = adapter.SendAsync(Urgent("now", OriginKind.Person), default);
         if (beforeWrite == true)
         {
+            await marked.Task.WaitAsync(HangGuard);
             Assert.True(await agent.Silent());
             Runtime("assistant.idle");
             agent.Reply(await Prompted("now"), """{"stopReason":"end_turn"}""");
