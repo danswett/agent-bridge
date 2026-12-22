@@ -142,8 +142,7 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
             || store.LaunchOf(s) is { } r && store.Launch(r) is { Suspended: true };
         var ended = store.HeldSessions().Where(s => !kept(s.Session)).Select(s => (s.Session, Ops: store.OpsOf(s.Session))).ToList();
         var ops = ended.Sum(s => s.Ops.Count);
-        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
-            string.Join("\n", ended.Select(s => s.Session + "\t" + string.Join(",", s.Ops)).Prepend(who)))));
+        var digest = ClearDigest(who, ended);
         var list = ended.Select(s => new { session = s.Session, ops = s.Ops.Count }).ToList();
         if (!data.TryGetProperty("apply", out a) || !a.GetBoolean()) { return new { sessions = list, ops, expect = digest }; }
         if (!data.TryGetProperty("expect", out e) || e.GetString() != digest)
@@ -153,6 +152,10 @@ internal sealed class HostInbox(string root, Func<string?> account, Func<DateTim
         Restuck(store);
         return new { sessions = list, ops, cleared };
     }
+
+    internal static string ClearDigest(string? who, IEnumerable<(string Session, IReadOnlyList<Guid> Ops)> ended) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+            string.Join("\n", ended.Select(s => s.Session + "\t" + string.Join(",", s.Ops)).Prepend(who)))));
 
     void Restuck(InboxStore? store)
     {

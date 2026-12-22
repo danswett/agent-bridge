@@ -224,6 +224,14 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(4, store.HeldSessions().Sum(s => s.Ops));
     }
 
+    // #8593 review (Hgf64): the digest binds the previewed set exactly: a session whose name holds the separators cannot pass for two others.
+    [Fact]
+    public void Clear_ended_digest_tells_apart_sets_whose_names_hold_its_separators()
+    {
+        var (a, b) = (Guid.NewGuid(), Guid.NewGuid());
+        Assert.NotEqual(HostInbox.ClearDigest("acct", [("x", [a]), ("y", [b])]), HostInbox.ClearDigest("acct", [($"x\t{a}\ny", [b])]));
+    }
+
     // #8593 Gdnac: a suspended launch's session (an update stopped its keeper; a new keeper resumes it) is neither discovered nor connected,
     // yet its queued mail is kept for the resume: clear-ended neither lists nor clears it.
     [WindowsFact("the inbox store is DPAPI-sealed")]
