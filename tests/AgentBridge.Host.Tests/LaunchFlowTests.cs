@@ -1727,6 +1727,30 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         public bool InboxOwns(string sessionId) => sessionId == id;
     }
 
+    sealed class AskedOwnership : IInputOwnership
+    {
+        public readonly System.Collections.Concurrent.ConcurrentQueue<string> Asked = new();
+        public bool InboxOwns(string sessionId) { Asked.Enqueue(sessionId); return false; }
+    }
+
+    // #8484 review: a resume by id reads the ownership of the session it names only, so another's stuck read cannot hold it unbounded.
+    [Fact]
+    public async Task A_resume_reads_the_ownership_of_the_session_it_names_only()
+    {
+        const string Id = "56565656-5656-4565-8565-565656565656";
+        Resumable("11111111-1111-4111-8111-111111111111", app, "Fix the flaky test", DateTimeOffset.UtcNow.AddMinutes(-1));
+        Resumable(Id, app, "Ship the release", DateTimeOffset.UtcNow.AddHours(-1));
+        var ownership = new AskedOwnership();
+        host.Hub.Handler = new SessionService(source, new MachineInfo("host-id", machineName, "windows", "0.1.0"), launcher: Launcher(Config(), inputOwnership: ownership)).HandleAsync;
+        var ch = await OpenAsync();
+
+        var o = await LaunchAsync(ch, new { resume = Id, prompt = "carry on" });
+
+        Assert.Equal(("started", Id), (o.Outcome_, o.Session));
+        Assert.NotEmpty(ownership.Asked);
+        Assert.All(ownership.Asked, id => Assert.Equal(Id, id));
+    }
+
     // Eng R5 (Dec 18): an unreadable ownership store fails closed and says so, instead of a quietly short Resume list.
     // Q13 P1: through the real gate over a store that throws, so unreadable never passes for owned ("still running headless").
     [Fact]

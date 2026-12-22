@@ -104,6 +104,45 @@ public sealed partial class LaunchFlowTests
         Assert.Equal([Free], resolved.Options.Resumable.Select(r => r.Id));
     }
 
+    // #8484 review: unbudgeted (a transfer), an ownership not read is not counted as offerable, so the walk does not stop before a session
+    // launch.options would list.
+    [Fact]
+    public async Task A_transfer_still_finds_an_older_session_behind_200_owned_ones()
+    {
+        const string Free = "55555555-5555-4555-8555-555555555555";
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        ClaudeResumable(Free, app, "Free");
+        File.SetLastWriteTimeUtc(Path.Combine(f.ClaudeHome, "projects", "-" + Path.GetFileName(app), Free + ".jsonl"), DateTime.UtcNow.AddDays(-1));
+        var (service, _, _) = await BudgetedAsync(hold: false, ownership: _ => new OwnsAllBut(Free), resumeCount: 1);
+        for (var i = 0; i < 200; i++) { Resumable($"44444444-4444-4444-8444-{i:D12}", app, $"Owned {i}", DateTimeOffset.UtcNow.AddMinutes(-10).AddSeconds(-i)); }
+
+        var (entry, _, problem) = await service.TransferableAsync(Free).WaitAsync(Patience);
+
+        Assert.Null(problem);
+        Assert.Equal(Free, entry!.Id);
+    }
+
+    // #8484 review: a live session among the newest 200 approved is never offered, so it does not count toward ending the pass either.
+    [Fact]
+    public async Task A_live_session_among_the_newest_200_approved_still_leaves_an_older_one_offered()
+    {
+        const string Free = "55555555-5555-4555-8555-555555555555";
+        const string Running = "33333333-3333-4333-8333-333333333333";
+        locator.Installed["claude"] = @"C:\fake\claude.exe";
+        ClaudeResumable(Free, app, "Free");
+        File.SetLastWriteTimeUtc(Path.Combine(f.ClaudeHome, "projects", "-" + Path.GetFileName(app), Free + ".jsonl"), DateTime.UtcNow.AddDays(-1));
+        // Live first: its fixture record is of a folder nobody approved, so the session's own record is written back after.
+        Live(Running, 900);
+        Resumable(Running, app, "Running", DateTimeOffset.UtcNow.AddMinutes(-5));
+        var (service, _, _) = await BudgetedAsync(hold: false, ownership: _ => new OwnsAllBut(Free, Running), resumeCount: 1);
+        // With the fixture's two Copilot sessions and Running, 200: all the Copilot store reads.
+        for (var i = 0; i < 197; i++) { Resumable($"44444444-4444-4444-8444-{i:D12}", app, $"Owned {i}", DateTimeOffset.UtcNow.AddMinutes(-10).AddSeconds(-i)); }
+
+        var resolved = await service.OptionsResolvedAsync();
+
+        Assert.Equal([Free], resolved.Options.Resumable.Select(r => r.Id));
+    }
+
     // #8484 review: sessions left out at the budget and ones whose ownership could not be read are counted apart, and the log names both.
     [Fact]
     public async Task A_budget_omission_and_an_unreadable_ownership_store_are_both_reported()
