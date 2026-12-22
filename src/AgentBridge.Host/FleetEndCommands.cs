@@ -30,7 +30,26 @@ public static class FleetEndCommands
         // A record-backed agent end of a standing worker, which only a person ends (#6860).
         "standing",
         // A working (mid-turn) session, which an end by the record ends only with --force (owner, Dec 15).
-        "working"];
+        "working",
+        // #9129: what the caller's own fleet.find said of a local end's target; made here, so no older peer meets them.
+        "target-not-found", "target-ambiguous", "target-stale", "roster-incomplete"];
+    internal static string? Lookup(string? result) => result switch
+    {
+        "notFound" => "target-not-found", "ambiguous" => "target-ambiguous", "offline" => "target-offline",
+        "incomplete" => "roster-incomplete", "unverified" => "peer-not-trusted", _ => null,
+    };
+    // The cause and the next step for a refusal (#9072), for a person or agent reading the CLI or MCP answer.
+    internal static string? Hint(string? reason) => reason switch
+    {
+        "scope" => "the target host refused this session as out of reach (its host log names the check); check the session id and machine with sessions find",
+        "target-not-found" => "sessions find has no live session with this id on that machine; check the id, or it has already ended",
+        "target-ambiguous" => "the id matches more than one session; pass the full session id",
+        "target-stale" => "the roster row for this session is out of date or its machine is unreachable; retry in a few seconds",
+        "target-offline" => "the target machine is offline; retry when it is back",
+        "roster-incomplete" => "the roster for that machine is incomplete; retry in a few seconds",
+        "peer-not-trusted" => "the target machine is not verified for this account; check fleet list",
+        _ => null,
+    };
     internal static readonly JsonSerializerOptions BatchJson = new(ProtocolJson.Options)
     { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, RespectRequiredConstructorParameters = true, PropertyNameCaseInsensitive = false };
 
@@ -90,6 +109,12 @@ public static class FleetEndCommands
             }
         }
         if (exit != 0) { error.WriteLine($"fleet end: stage={stage} reason={view.Reason}"); }
+        if (exit != 0 && Hint(view.Reason) is { } hint) { error.WriteLine($"fleet end: {hint}"); }
+        // A completed batch exits 0 whatever its rows say, so each refused row gets its own next step.
+        foreach (var row in view.Results ?? [])
+        {
+            if (row.Outcome == "refused" && Hint(row.Reason) is { } next) { error.WriteLine($"fleet end: {row.Session}: {next}"); }
+        }
         if (json) { output.WriteLine(JsonSerializer.Serialize(view, ProtocolJson.Options)); }
         else if (view.Results is { Count: > 0 } results)
         {
@@ -108,14 +133,18 @@ public static class FleetEndCommands
             var reply = await exchange(FleetList.FindOp, new { sessionId = session, machine, fresh = true });
             SessionsFindCommands.Text(reply, "fleetScope");
             var result = SessionsFindCommands.Text(reply, "result");
-            if (result is "ambiguous" or "notFound" or "offline" or "incomplete" or "unverified") { return new(Problem: "scope"); }
+            // #9129: the lookup's own answer, never "scope", which says the session is out of reach of this caller.
+            if (Lookup(result) is { } problem) { return new(Problem: problem); }
             if (result != "found") { throw new JsonException("invalid fleet.find result"); }
             var row = reply.GetProperty("session");
             var match = SessionsFindCommands.ReadRoutingMatch(row, session, machine);
             var full = FleetSessionId.ForNode(SessionsFindCommands.Text(row, "sessionId"), match.Node);
             return row.TryGetProperty("stale", out var stale) && stale.ValueKind != JsonValueKind.False || full is null
-                ? new(Problem: "scope") : new(Session: full);
+                ? new(Problem: "target-stale") : new(Session: full);
         }
+        // A row for the id that is stale, not ended or cached from an offline machine, still after fleet.find's retries.
+        catch (Exception e) when (e is InvalidOperationException or HostErrorException && e.Message == "refused: " + FleetLookupOutcome.TargetUnreachable)
+        { return new(Problem: "target-stale"); }
         catch (Exception e) when (SessionsFindCommands.Failure(e) || e is UnauthorizedAccessException)
         { return new(Problem: "unavailable"); }
     }
