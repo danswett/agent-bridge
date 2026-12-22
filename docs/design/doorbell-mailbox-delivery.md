@@ -666,9 +666,12 @@ principal, so it has no chain or provenance to carry, and the op carries no text
   `FlagEvery` per such try: the rotation bounds how often a hold is passed over, not the receiver's availability.
 - **The op.** `agent.mailbox.flag`, host role only (RemoteAuthorization), one hop, never forwarded.
   Its data is fixed: `{ "v": 1, "session", "reason", "held", "since", "chief", "roleId", "epoch" }`.
-  `session` is the stuck session's full id, `reason` is one of `reader-unproven`, `probe-unfit`,
-  `mailbox-unfiled`, `held` is 1 to 10000, `since` is UTC, and `chief`, `roleId` and `epoch` are the
-  holding the sender resolved. There are no other fields and no free text.
+  JSON types: `v`, `held` and `epoch` are integers; the rest are strings. `session` is the stuck
+  session's full id, `reason` is one of `reader-unproven`, `probe-unfit`, `mailbox-unfiled`, `held`
+  is 1 to 10000, and `since` is when the hold began, an RFC 3339 UTC time ending in `Z` (.NET's `"O"`
+  round-trip form, 7 fractional digits; any other offset or form is `malformed`). The last three name
+  the Chief seat holding the sender resolved: `roleId` is the seat's `RoleSeatId`, `chief` the session
+  id holding it, and `epoch` that holding's seat epoch. There are no other fields and no free text.
 - **The receiver's checks, in order:** (1) the channel passes `LiteChannel.Untrusted` (a present
   same-account host whose channel key hashes to its id), else `untrusted`; (2) a strict parse: unknown
   fields, another reason, `held` out of range, or `since` more than 5 minutes ahead are `malformed`,
@@ -690,7 +693,10 @@ principal, so it has no chain or provenance to carry, and the op carries no text
   as `agent-bridge-host` agent-class mail, filed or typed like any other. It answers
   `{ "applied", "code" }`; the sender logs a refusal and tries again at the next retry.
 - **Switches.** Neither sent nor applied while `FleetMode` is off (LiteKill or fleet messaging off) or
-  the receiver is read-only; the host log and `mailboxStuck` still show the hold. Own account only. A
+  the receiver is read-only; the host log and `mailboxStuck` still show the hold. A receiver that gets
+  one anyway answers it right after check (1), before the parse and uncounted by the caps:
+  `{ "applied": false, "code": "messaging-off" }` or `"read-only"`, codes the sender logs like any
+  refusal. Own account only. A
   flag to another host also needs the sender's `FleetMode.RelayOn`, as any remote send does
   ([fleet-flags.md](fleet-flags.md), `AgentLiteSender`): with `messaging:on, relay:off` it is logged
   `not offered (relay-off)`, and only a holder on this host is offered it.
