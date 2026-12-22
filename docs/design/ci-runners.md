@@ -145,8 +145,8 @@ for ab-ci-pr)`. Pushes are unchanged.
 **Pool wait (`AB_CI_PR_POOL_WAIT`).** Set to `true`, the same hold applies with no release in flight: under the same guards
 (3 `ab-ci-pr` runners online, the cap admitting every idle one) a pull request's Windows shards all wait for `ab-ci-pr`
 rather than spill to hosted `windows-latest`, whose queue can run an hour while `ab-ci-pr` turns over in minutes. It skips the
-dispatch read; the fallback reason is `none (AB_CI_PR_POOL_WAIT: every Windows shard waits for ab-ci-pr)`. Unset or any
-other value is off. Revert: unset it.
+dispatch read; the fallback reason is `none (AB_CI_PR_POOL_WAIT: every Windows shard waits for ab-ci-pr)`. Only exactly `true` (case-sensitive) turns it on; unset or any
+other value, `TRUE` included, is off. Revert: unset it.
 
 **Pull-request product parallelism (`AB_CI_PR_MAX_PARALLEL`).** A pull request runs at most 7 product shards at once, self-hosted
 and hosted together; a push runs all 13. The repository variable `AB_CI_PR_MAX_PARALLEL` (a whole number, 1-13) replaces the 7
