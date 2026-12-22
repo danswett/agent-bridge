@@ -113,7 +113,7 @@ public sealed class CopilotUsageCollector(UsageOptions options, IUsageHttp http,
     // the environment leaves an entry behind, and reporting an account nobody is spending
     // from beside the one that is would be wrong.
     // #6893: the account `copilot` itself last signed in as (config.json lastLoggedInUser), its login and host, read with no
-    // token in hand. A launch on the CLI's own sign-in is pinned by this alone. A host it does not name is left null, never guessed.
+    // token in hand. A launch on the CLI's own sign-in is pinned by it and reads only its token. A host it does not name is left null, never guessed.
     public static (string Login, string? Host)? LastLoggedIn(string copilotHome, long maxBytes = 8L * 1024 * 1024)
     {
         using var config = UsageRead.Json(Path.Combine(copilotHome, "config.json"), maxBytes);

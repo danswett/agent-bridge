@@ -96,7 +96,8 @@ public sealed class DeliveryAdmissionTests
         Assert.Matches(@"restore, agentCredentials, diagnosticsJournal, machine\.Name, agentAudit, id => hooksNotSetUp\(id\)(, Fenced)?(, inputOwnership)?, headless\)", program);
         Assert.Contains("MachineName = machineName,", program);
         Assert.Contains("Log, attachments, credentials: credentials, account: new CopilotLaunchAccount(launchHttp, log: Log,", program);
-        Assert.Contains("signedIn: () => CopilotUsageCollector.LastLoggedIn(options.CopilotHome)));", program);
+        Assert.Contains("signedIn: () => CopilotUsageCollector.LastLoggedIn(options.CopilotHome),", program);
+        Assert.Contains("stored: login => CopilotCredentials.StoredToken(OperatingSystem.IsWindows() ? new WindowsCredentialStore() : null, CopilotCredentials.GitHub, login)));", program);
         // The lease every planned departure takes is composed with remote management (#801), over the same gate.
         Assert.Contains("ManageComposition.For(settings, identity.Key, identity.Folder, deliveryGate,", program);
         Assert.Contains("new LifecycleCoordinator(delivery,", File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "ManageComposition.cs")));
