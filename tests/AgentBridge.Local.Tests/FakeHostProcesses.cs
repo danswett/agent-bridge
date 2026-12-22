@@ -122,7 +122,7 @@ sealed class FakeHostProcesses : IHostProcesses
         return true;
     }
 
-    // The call ("ask", "end", "start", "start <version>" or "proof") that blocks before it returns, until the test is over; and one that
+    // The call ("ask", "end", "start", "start <version>", "alive", "alive <version>" or "proof") that blocks before it returns, until the test is over; and one that
     // takes a second, on the pool, as a real one does.
     public string? Blocks, Slow;
     public int WritesAllowed = int.MaxValue;
@@ -226,6 +226,9 @@ sealed class FakeHostProcesses : IHostProcesses
     public bool Alive(int pid, long started)
     {
         Guard();
+        // "alive 0.1.4" blocks the check on that version's host only.
+        var version = Processes.FirstOrDefault(p => p.Seen.Pid == pid && p.Seen.Started == started)?.Version.Version;
+        Block(Blocks == $"alive {version}" ? Blocks : "alive");
         return AliveNow.Any(p => p.Seen.Pid == pid && p.Seen.Started == started);
     }
 
