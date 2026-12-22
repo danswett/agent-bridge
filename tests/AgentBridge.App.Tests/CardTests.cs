@@ -2722,6 +2722,33 @@ public sealed class CardTests : IAsyncLifetime
         finally { card.Detach(); }
     }
 
+    // The whole and its digest belong to the connection that gave them: after a reconnect the host
+    // may be another process, so the whole is asked for again, and a failure is not kept either.
+    [Fact]
+    public async Task A_whole_question_or_its_failure_is_asked_for_again_after_a_reconnect()
+    {
+        host.Capabilities.Add(QuestionProtocol.Capability);
+        await using var c = host.Connect();
+        await Wait.UntilAsync(() => c.State == LinkState.Connected, "connected");
+        host.On(QuestionProtocol.Op, _ => new QuestionResult { Outcome = QuestionProtocol.Cut });
+        var card = new SessionCardViewModel(Make.Session(question: Make.Choice() with { Truncated = true }), Whole(c));
+        try
+        {
+            await Wait.UntilAsync(() => card.Question?.ReadOnlyNote.Contains("only part") == true, "the failure");
+            var before = c.ConnectionNumber;
+            host.On(QuestionProtocol.Op, _ => new QuestionResult { Question = Make.Choice() with { Message = "Which database? All of it." }, Digest = "new" });
+            await host.StopAsync();
+            await Wait.UntilAsync(() => c.State != LinkState.Connected, "the connection to drop");
+            host.Start();
+            await Wait.UntilAsync(() => c.State == LinkState.Connected && c.ConnectionNumber > before, "reconnected");
+            card.Update(Make.Session(question: Make.Choice() with { Truncated = true }));
+            await Wait.UntilAsync(() => card.Question is { Answerable: true }, "the whole question from the new connection");
+            Assert.Equal("Which database? All of it.", card.Question!.Question.Message);
+            Assert.Equal(2, host.Sent(QuestionProtocol.Op).Count);
+        }
+        finally { card.Detach(); }
+    }
+
     // A whole question is read as a session's is (Received): one it can't read is never shown.
     [Fact]
     public async Task A_malformed_whole_question_is_dropped_and_the_cut_one_stays()

@@ -96,6 +96,8 @@ public sealed partial class SessionCardViewModel : Observable
     string? wholeDigest;
     string? wholeWhy;
     long wholeAskedOn = -1;
+    // The connection the whole or its failure came on: another one may be another host process.
+    long wholeOn = -1;
 
     public SessionCardViewModel(Session session, CardContext ctx)
     {
@@ -577,6 +579,11 @@ public sealed partial class SessionCardViewModel : Observable
             wholeDigest = wholeWhy = null;
             wholeAskedOn = -1;
         }
+        if ((wholeQuestion is not null || wholeWhy is not null) && ctx.Host is { } now && now.ConnectionNumber != wholeOn)
+        {
+            wholeQuestion = null;
+            wholeDigest = wholeWhy = null;
+        }
         if (wholeQuestion is not null)
         {
             return (wholeQuestion with { Waiting = listed.Waiting, AnswerAtMachine = listed.AnswerAtMachine, AnswerAtMachineReason = listed.AnswerAtMachineReason }, wholeDigest, null);
@@ -584,19 +591,20 @@ public sealed partial class SessionCardViewModel : Observable
         if (wholeWhy is null && ctx.Host is { State: LinkState.Connected } host && host.Can(QuestionProtocol.Capability) && wholeAskedOn != host.ConnectionNumber)
         {
             wholeAskedOn = host.ConnectionNumber;
-            _ = FetchWholeAsync(host, wholeListed);
+            _ = FetchWholeAsync(host, wholeListed, wholeAskedOn);
         }
         return (listed, null, wholeWhy);
     }
 
-    async Task FetchWholeAsync(HostConnection host, Question listed)
+    async Task FetchWholeAsync(HostConnection host, Question listed, long on)
     {
         QuestionResult? result;
         try { result = await host.ReadAsync<QuestionResult>(QuestionProtocol.Op, new QuestionRequest { Id = session.Id, Question = listed.Id }, TimeSpan.FromSeconds(15)); }
         catch (Exception e) when (e is not OutOfMemoryException) { return; }
         (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
         {
-            if (!ReferenceEquals(wholeListed, listed) || result is null) { return; }
+            // A reply on a connection since replaced is dropped: the next one asks again.
+            if (!ReferenceEquals(wholeListed, listed) || result is null || host.ConnectionNumber != on) { return; }
             // Only the same question, whole, and no more than the app draws (ReceivedLimits, #493).
             if (result.Question is { } whole && result.Digest is { Length: > 0 } digest && whole.Id == listed.Id && whole.Truncated != true
                 && ReferenceEquals(ReceivedLimits.Fit(session with { Question = whole }).Question, whole))
@@ -606,6 +614,7 @@ public sealed partial class SessionCardViewModel : Observable
             else if (result.Outcome == QuestionProtocol.Cut)
             { wholeWhy = "The machine itself gave only part of this question, so it can't be answered from here."; }
             else { return; }
+            wholeOn = on;
             Sync();
             RaiseAll();
         });
