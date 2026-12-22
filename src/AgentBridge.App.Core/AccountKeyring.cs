@@ -117,7 +117,8 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
     // An identity whose device id is not its key's publishes nothing.
     public async Task<AccountKeyringPull> PullAsync()
     {
-        if (Codec.Hex(SHA256.HashData(Point).AsSpan(0, 16)) != Me) return Unavailable("identity");
+        try { if (Codec.Hex(SHA256.HashData(Point).AsSpan(0, 16)) != Me) return Unavailable("identity"); }
+        catch (Exception e) when (e is AccountKeyException or CryptographicException or ObjectDisposedException) { return Unavailable("identity"); }
         var map = gates.GetValue(store.Scope, _ => []);
         Gate gate;
         lock (map)
@@ -149,7 +150,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         if (key is null && listed && (key = await UnwrapAsync(m, hash)) is not null) selfWrapped = m.Epoch;
         if (key is null)
         {
-            if (!listed) await AskAsync(m, got.Version);
+            if (!listed && await AskAsync(m, got.Version) is { } refused) return Unavailable(refused);
             return new(AccountKeyringState.Waiting);
         }
         if (m.Holders.Contains(Me) && selfWrapped != m.Epoch && await EnsureSelfWrapAsync(m, hash, key.EpochKey)) selfWrapped = m.Epoch;
@@ -232,12 +233,13 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         return new(AccountKeyringState.Ready, new(epochKey, epoch));
     }
 
-    // A conflict means another device changed it; the next pass reads it again.
-    async Task AskAsync(P1Manifest m, long version)
+    // The relay's refusal, or null. A conflict means another device changed it; the next pass reads it again.
+    async Task<string?> AskAsync(P1Manifest m, long version)
     {
-        if (m.Pending.Count >= MaxPending || m.Holders.Count >= MaxHolders) return;
-        await records.PutAsync(ManifestKind, ManifestId, version,
+        if (m.Pending.Count >= MaxPending || m.Holders.Count >= MaxHolders) return null;
+        var put = await records.PutAsync(ManifestKind, ManifestId, version,
             EncodeManifest(m with { Pending = [.. m.Pending, new(Me, Codec.Base64Url(Point))] }));
+        return put.Error is null or "conflict" ? null : put.Error;
     }
 
     async Task<bool> WrapToAsync(P1Manifest m, string hash, byte[] epochKey, P1Pending to)

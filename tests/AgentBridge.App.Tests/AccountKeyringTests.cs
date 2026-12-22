@@ -287,6 +287,36 @@ public sealed class AccountKeyringTests
         Assert.Empty(a.Store.Values);
     }
 
+    // #8196 review: an identity key it cannot read is the same unusable identity, not an exception.
+    [Fact]
+    public async Task An_identity_on_another_curve_or_disposed_is_unavailable_not_thrown()
+    {
+        var records = new Records();
+        using var p384 = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP384);
+        var pull = await new AccountKeyring(records, new(new string('0', 32), p384), Account, new Store()).PullAsync();
+        Assert.Equal(("identity", AccountKeyringState.Unavailable), (pull.Reason, pull.State));
+        var a = Make(records);
+        a.Key.Dispose();
+        pull = await a.Ring.PullAsync();
+        Assert.Equal(("identity", AccountKeyringState.Unavailable), (pull.Reason, pull.State));
+        Assert.Empty(records.Rows);
+    }
+
+    // #8196 review: a device whose ask the relay refused is not waiting to be wrapped.
+    [Fact]
+    public async Task A_refused_ask_is_unavailable_with_its_reason_and_the_next_pass_asks_again()
+    {
+        var records = new Records();
+        var a = Make(records); var b = Make(records);
+        await a.Ring.PullAsync();
+        records.PutFails.Enqueue(("manifest", false, "unauthorized"));
+        var pull = await b.Ring.PullAsync();
+        Assert.Equal(("unauthorized", AccountKeyringState.Unavailable), (pull.Reason, pull.State));
+        Assert.Empty(ManifestOf(records).Pending);
+        Assert.Equal(AccountKeyringState.Waiting, (await b.Ring.PullAsync()).State);
+        Assert.Equal([b.Id], ManifestOf(records).Pending.Select(p => p.Id));
+    }
+
     // Each get waits for the other caller's, so two unserialized pulls both read an empty store,
     // and the second put lags, so one pull's candidate is overwritten after its manifest committed.
     sealed class Meeting(IKeyValueStore inner) : IKeyValueStore
