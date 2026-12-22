@@ -51,6 +51,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     string? haRefused;
     Func<Uri, Action<string, string>, CancellationToken, Task<SignInResult>> signIn = (_, _, _) => Task.FromException<SignInResult>(new InvalidOperationException("no relay in these tests"));
     (SignInResult Account, Uri Relay)? saved;
+    Func<Uri, Uri> relayFor = relay => relay;
     object? rosterStats;
     RelayAccount? credential;
     string? probesFinishing;
@@ -111,6 +112,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             HomeAssistant = () => Volatile.Read(ref haRefused),
             Relay = () => new Uri("https://relay.example/"),
             Credential = () => credential,
+            RelayFor = relay => relayFor(relay),
             RosterStats = () => rosterStats,
             SignIn = (relay, show, ct) => signIn(relay, show, ct),
             SignedIn = (account, relay) => saved = (account, relay),
@@ -251,6 +253,30 @@ public sealed class LocalApiTests : IAsyncLifetime
         if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, AgentBridge.Host.Lite.FleetFlags.SetOp, body))).Message); }
         else { await handler(channel, AgentBridge.Host.Lite.FleetFlags.SetOp, body); }
         Assert.Equal(!accepted, flags.MessagingOn);
+    }
+
+    // #8568 item 4: the person's own terminal (no desktop-shell parent, which PersonInvocation would need) may clear; nothing else may.
+    [Theory]
+    [InlineData("hostCli", true)]
+    [InlineData("agent", false)]
+    [InlineData("app", false)]
+    [InlineData("credential", false)]
+    [InlineData("remote", false)]
+    public async Task Clear_ended_is_only_for_the_uncredentialed_host_cli(string reason, bool accepted)
+    {
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!)], true);
+        var credentials = new AgentCredentials(profile, "machine");
+        var cleared = 0;
+        var kind = reason == "agent" ? CallerKind.Agent : reason == "app" ? CallerKind.App : CallerKind.HostCli;
+        var handler = LocalApi.Handler(service, control, new FixedCallerGuard(new Caller(kind, "fixture")), credentials: credentials,
+            clearEnded: _ => { cleared++; return new object(); });
+        await using var local = PriorityChannel(ancestry);
+        if (reason == "credential") { credentials.Accept(local, credentials.Check(credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead), ancestry).Accepted!); }
+        IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+        var body = JsonSerializer.SerializeToElement(new { });
+        if (!accepted) { Assert.StartsWith("refused:", (await Assert.ThrowsAsync<InvalidOperationException>(() => handler(channel, HostInbox.ClearEndedOp, body))).Message); }
+        else { await handler(channel, HostInbox.ClearEndedOp, body); }
+        Assert.Equal(accepted ? 1 : 0, cleared);
     }
 
     [DesktopPriorityFact]
@@ -1161,6 +1187,25 @@ public sealed class LocalApiTests : IAsyncLifetime
         while (status.SignIn.State != SignInState.Idle);
         Assert.Equal(RelayState.Connecting, status.Relay.State);
         Assert.Equal(("octo", new Uri("https://relay.example")), (saved!.Value.Account.Login, saved.Value.Relay));
+    }
+
+    [Fact]
+    public async Task A_release_host_signs_in_to_the_one_relay_whatever_the_sign_in_names()
+    {
+        relayFor = relay => HostRelayChoice.ForBuild(relay, release: true)!;
+        Uri? asked = null;
+        signIn = (relay, show, _) => { asked = relay; show("ABCD-1234", "https://github.com/login/device"); return Task.FromResult(new SignInResult("token", "acct-1", "octo")); };
+        var ch = await ConnectAsync();
+        await ch.CallAsync<HostStatus>(HostOps.Subscribe);
+
+        await ch.CallAsync<SignInStatus>(HostOps.SignIn, new { relay = "https://staging.slipgates.example" });
+        HostStatus status;
+        do { status = (await NextAsync(ch)).Data.Deserialize<HostStatus>(ProtocolJson.Options)!; }
+        while (status.SignIn.State != SignInState.Idle);
+        Assert.Equal(HostRelayChoice.Production, asked);
+        Assert.Equal(HostRelayChoice.Production, saved!.Value.Relay);
+        Assert.Equal(HostRelayChoice.Production.ToString(), status.Relay.Url);
+        lock (logged) { Assert.Contains("signed in as octo through relay.slipgates.com", logged); }
     }
 
     [Fact]
