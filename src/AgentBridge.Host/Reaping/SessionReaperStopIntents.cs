@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Host.Reaping;
@@ -30,14 +30,14 @@ internal static class SessionReaperStopIntents
     // stays reserved, as the reaper keeps it: a reservation is never released. A row refused before its target was bound names the
     // caller's own request UUID as its target (FleetStopCommands), so it says nothing of any session and is left out: otherwise a caller
     // could pick another session's id as its request and publish that session as reserved.
-    internal static IReadOnlyDictionary<string, RosterStopIntent.Intent>? Project(Func<SessionReaperStopHistory> read, Func<int> pendingUnaudited,
+    internal static IReadOnlyDictionary<string, RosterStopIntentValue>? Project(Func<SessionReaperStopHistory> read, Func<int> pendingUnaudited,
         DateTimeOffset now)
     {
         if (Verified(read, pendingUnaudited, now) is not { } history) { return null; }
         return history.Rows.Where(row => row.Action == "session.stop" && !string.Equals(row.Target, row.Request, StringComparison.OrdinalIgnoreCase))
             .GroupBy(row => row.Target!, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.MaxBy(row => row.Gate!.Sequence)! is var last
-                ? new RosterStopIntent.Intent(StateOf(last.Outcome), last.Gate!.Operation.ToString("D"), last.Gate.Sequence) : RosterStopIntent.None,
+                ? new RosterStopIntentValue(StateOf(last.Outcome), last.Gate!.Operation.ToString("D"), last.Gate.Sequence) : RosterStopIntent.None,
                 StringComparer.OrdinalIgnoreCase);
     }
 
@@ -52,17 +52,17 @@ internal static class SessionReaperStopIntents
     };
 
     // The projection for publication, read at most every 30 s (the journal check hashes the audit history under its lock).
-    internal static Func<IReadOnlyDictionary<string, RosterStopIntent.Intent>?> Cached(AgentAuditLog audit, TimeProvider time)
+    internal static Func<IReadOnlyDictionary<string, RosterStopIntentValue>?> Cached(AgentAuditLog audit, TimeProvider time)
     {
         var gate = new Lock();
-        (IReadOnlyDictionary<string, RosterStopIntent.Intent>? Value, long At)? last = null;
+        (IReadOnlyDictionary<string, RosterStopIntentValue>? Value, long At)? last = null;
         return () =>
         {
             lock (gate)
             {
                 var at = time.GetTimestamp();
                 if (last is { } held && time.GetElapsedTime(held.At, at) < TimeSpan.FromSeconds(30)) { return held.Value; }
-                IReadOnlyDictionary<string, RosterStopIntent.Intent>? value;
+                IReadOnlyDictionary<string, RosterStopIntentValue>? value;
                 try { value = Project(() => Load(audit), () => audit.PendingUnaudited, time.GetUtcNow()); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException or InvalidOperationException or JsonException) { value = null; }
                 last = (value, at);

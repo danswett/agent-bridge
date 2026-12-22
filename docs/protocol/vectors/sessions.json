@@ -1402,6 +1402,34 @@
         }
       ]
     },
+    "RosterStopIntentValue": {
+      "direction": "host-to-host",
+      "valid": [
+        {
+          "name": "none",
+          "json": {
+            "state": "none"
+          }
+        },
+        {
+          "name": "attempted",
+          "json": {
+            "state": "attempted",
+            "id": "3d5e7f90-1a2b-4c3d-8e4f-5a6b7c8d9e0f",
+            "revision": 7
+          }
+        }
+      ],
+      "refused": [
+        {
+          "name": "wrong-type-state",
+          "json": {
+            "state": 42
+          },
+          "refusedBy": "parse"
+        }
+      ]
+    },
     "PendingMessage": {
       "direction": "host",
       "valid": [

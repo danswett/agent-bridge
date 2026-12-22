@@ -1,4 +1,4 @@
-using System.Text.Json;
+﻿using System.Text.Json;
 using AgentBridge.Host.Fleet;
 using AgentBridge.Protocol;
 using AgentBridge.Relay;
@@ -12,7 +12,7 @@ public sealed class FleetStopIntentTests
     readonly FakeTimeProvider time = new(new DateTimeOffset(2026, 12, 14, 9, 0, 0, TimeSpan.Zero));
     readonly FleetPublisherTests.Source source = new();
     readonly List<JsonElement> sent = [];
-    IReadOnlyDictionary<string, RosterStopIntent.Intent>? intents = new Dictionary<string, RosterStopIntent.Intent>(StringComparer.OrdinalIgnoreCase);
+    IReadOnlyDictionary<string, RosterStopIntentValue>? intents = new Dictionary<string, RosterStopIntentValue>(StringComparer.OrdinalIgnoreCase);
 
     Task Put(JsonElement record, CancellationToken ct)
     {
@@ -31,7 +31,7 @@ public sealed class FleetStopIntentTests
         var other = FleetPublisherTests.NewSession(2);
         source.Sessions = [pending, other];
         var operation = Guid.NewGuid().ToString("D");
-        intents = new Dictionary<string, RosterStopIntent.Intent>(StringComparer.OrdinalIgnoreCase) { [pending.Id] = new("attempted", operation, 7) };
+        intents = new Dictionary<string, RosterStopIntentValue>(StringComparer.OrdinalIgnoreCase) { [pending.Id] = new("attempted", operation, 7) };
 
         Assert.True(await Publish(on: true));
         var rows = sent[^1].GetProperty("sessions").EnumerateArray().ToList();
@@ -54,7 +54,7 @@ public sealed class FleetStopIntentTests
         Assert.True(await Publish(on: true));
         Assert.All(sent[^1].GetProperty("sessions").EnumerateArray(), r => Assert.False(r.TryGetProperty("stopIntent", out _)));
 
-        intents = new Dictionary<string, RosterStopIntent.Intent>();
+        intents = new Dictionary<string, RosterStopIntentValue>();
         Assert.True(await Publish(on: false));
         Assert.All(sent[^1].GetProperty("sessions").EnumerateArray(), r => Assert.False(r.TryGetProperty("stopIntent", out _)));
     }

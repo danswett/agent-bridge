@@ -1,4 +1,4 @@
-using System.Net.WebSockets;
+﻿using System.Net.WebSockets;
 using System.Text.Json;
 using System.Threading.Channels;
 using AgentBridge.Host.Core;
@@ -29,7 +29,7 @@ public sealed class FleetPublication
         Func<string, SessionProcess?, string?>? displayRole = null, Func<DateTimeOffset, MachineHealth>? health = null,
         Func<string, SessionProcess?, RosterScreenProof?>? screen = null, FleetActivations? activations = null, DurableSessionErrors? errors = null,
         Func<string, SessionProcess?, string?>? cliVersion = null, Func<string, (DateTimeOffset Since, int Held, int Urgent)?>? turnHold = null,
-        Func<string, SessionProcess?, string?>? replaces = null, Func<IReadOnlyDictionary<string, RosterStopIntent.Intent>?>? stopIntents = null)
+        Func<string, SessionProcess?, string?>? replaces = null, Func<IReadOnlyDictionary<string, RosterStopIntentValue>?>? stopIntents = null)
     {
         this.source = source; this.share = share; this.log = log;
         clock = time ?? TimeProvider.System;
