@@ -80,6 +80,11 @@ size_cap:
     - { pr: 8832, head: 7cc547a252b582e29eaec92ec05c33089f2fb139, reason: "QL R11b Dec 22 size grant for the exact head (stacked squash): 644 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 9043, head: a5c12b685e4486c389e956e79010a713bac0817a, reason: "QL R11b Dec 22 size grant for the exact head: 522 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
     - { pr: 8458, head: b047a4e595a813ce5eadf95bb49beb63c31ac67d, reason: "Chief S56 Dec 22 03:15 size grant (m5919) for the exact head: 1552 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8193, head: 6345198f3ed3b3f8fbe897d7a63ce483c4fed1a3, reason: "QL R11b Dec 22 size grant for the exact head: 546 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 6190, head: e2bfd832cd60bda6d99e7dd3a05c8789219ca917, reason: "QL R11b Dec 22 size grant for the exact head: 699 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 9043, head: 087f2c4ba125ecdd78d44b7228726fa30db23f31, reason: "QL R11b Dec 22 size grant for the exact head: 539 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 8837, head: 1f515c117a7074ae086a9fd5f14871f391259150, reason: "QL R11b Dec 22 size grant for the exact head: 661 WHOLE sensitive, needs two-family security reads, exact head only, void on growth" }
+    - { pr: 7723, head: 3be8628006c3b58051c38115fdc02526aa0401e9, reason: "Chief S56 Dec 22 size grant for the exact head (sensitive; deletion-only), 1524 WHOLE, exact head only, void on growth" }
 
 # Who posts merge-rule, as GraphQL names it (without REST's "[bot]"): the merge-rule GitHub App
 # (docs/merge-rule-app.md, App ID 5607979), so the evaluator recognises its own earlier post and
