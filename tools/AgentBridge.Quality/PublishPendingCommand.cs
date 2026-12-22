@@ -272,14 +272,16 @@ static class PublishPendingCommand
             if (plan.ValueKind != JsonValueKind.Undefined && Equal(Text(plan, "conclusion"), "success"))
                 return $"the train ran for {candidate} already (run {id}, {Text(run, "conclusion")}); it waits for a newer green commit";
         }
-        var daily = Read($"{root}/actions/workflows/{workflow}/runs?branch=main&event=schedule&status=completed&per_page=1",
-            ".workflow_runs[] | {id, conclusion}", "the daily ring");
-        if (daily.Length > 0 && Text(daily[0], "conclusion") is var ring && (Equal(ring, "failure") || Equal(ring, "timed_out")))
+        var rings = Read($"{root}/actions/workflows/{workflow}/{DailyRing.Schedule}", $".workflow_runs[] | {DailyRing.Select} | {{id, conclusion, created_at}}", "the daily ring")
+            .Take(1).Concat(Read($"{root}/actions/workflows/{workflow}/{DailyRing.Dispatch}", $".workflow_runs[] | {DailyRing.Select} | {{id, conclusion, created_at}}", "the Ring dispatches").Take(1));
+        var (daily, stale) = DailyRing.Newest(rings, r => Text(r, "created_at"), now);
+        if (stale is not null) return stale;
+        if (Text(daily!.Value, "conclusion") is var ring && (Equal(ring, "failure") || Equal(ring, "timed_out")))
         {
             // The permanent win-arm64 waiver (#2454): a daily ring red only on those legs isn't red (Dec 15: one
             // app-installer (win-arm64) failure held the train 20 hours). The plan guard reads it the same way.
             var failed = Equal(ring, "failure")
-                ? Read($"{root}/actions/runs/{Number(daily[0], "id")}/jobs?filter=latest&per_page=100", ".jobs[] | {name, conclusion}", "the daily ring's jobs", true)
+                ? Read($"{root}/actions/runs/{Number(daily.Value, "id")}/jobs?filter=latest&per_page=100", ".jobs[] | {name, conclusion}", "the daily ring's jobs", true)
                     .Where(j => Equal(Text(j, "conclusion"), "failure") || Equal(Text(j, "conclusion"), "timed_out")).Select(j => Text(j, "name")).ToList()
                 : [];
             if (failed.Count == 0 || failed.Any(name => !Arm64Waiver.Waivable.Contains(name, StringComparer.Ordinal)))

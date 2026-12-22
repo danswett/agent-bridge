@@ -1,7 +1,8 @@
 name: CI
-# A release by hand is named for its mode, so the plan guard can count today's dev and critical releases; any other run keeps
-# GitHub's own name (a whitespace-only run-name).
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('Release {0} {1}', inputs.critical-release && 'critical' || inputs.release, inputs.release == 'train' && inputs.commit || github.sha) || ' ' }}
+# A release by hand is named for its mode, so the plan guard can count today's dev and critical releases; a Ring (release none,
+# not critical) is 'Ring <sha>', so the release train can count it as the daily whole ring; any other run keeps GitHub's own
+# name (a whitespace-only run-name).
+run-name: ${{ github.event_name == 'workflow_dispatch' && (!inputs.critical-release && inputs.release == 'none' && format('Ring {0}', github.sha) || format('Release {0} {1}', inputs.critical-release && 'critical' || inputs.release, inputs.release == 'train' && inputs.commit || github.sha)) || ' ' }}
 
 on:
   push:
@@ -13,7 +14,8 @@ on:
     # a ready one is the fast ring too until both review receipts are on its head (ci-after-review.yml re-runs it then).
     types: [opened, synchronize, reopened, ready_for_review]
   # By hand, only as a release of main's head: Quality's critical fix (critical-release with a reason; docs/app-windows.md,
-  # "Spacing"), or the release dispatch (release: dev or train; docs/design/validation-rings-and-release-train.md §3.10). The plan
+  # "Spacing"), the release dispatch (release: dev or train; docs/design/validation-rings-and-release-train.md §3.10), or a Ring
+  # (release: none, main only: the daily whole ring when the 04:17 cron is late; it never publishes). The plan
   # job refuses anything else. The apt fallback proof is full.yml's. A run by hand writes no cache and runs every job (the whole ring).
   workflow_dispatch:
     inputs:
@@ -210,7 +212,11 @@ jobs:
             [ -n "$(printf '%s' "$REASON" | tr -d '[:space:][:cntrl:]')" ] || fail "critical-release needs critical-reason: why this fix may not wait"
             exit 0
           fi
-          [ -n "$mode" ] || fail "a run by hand is only for critical-release=true or release=dev|train (the apt fallback proof is full.yml's)"
+          if [ -z "$mode" ]; then
+            [ "$REF" = refs/heads/main ] || fail "a Ring (release=none) only on main, not $REF; critical-release=true or release=dev|train is a release (the apt fallback proof is full.yml's)"
+            echo "::notice title=run by hand::Ring of $HEAD_SHA: the daily whole ring by hand; it publishes nothing"
+            exit 0
+          fi
           [ "$REF" = refs/heads/main ] || fail "release=$mode only on main, not $REF"
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || fail "unexpected commit '$SHA'"
           unread() { fail "couldn't read $1, so release=$mode can't be checked; nothing publishes"; }
@@ -229,8 +235,15 @@ jobs:
             r1=$(gh api "repos/$REPO/actions/workflows/full.yml/runs?branch=train/$SHA&event=workflow_dispatch&per_page=100" --jq "[.workflow_runs[] | select(.display_title == \"Full $SHA\" and .conclusion != \"skipped\" and .conclusion != \"cancelled\")][0].conclusion // \"none\"") || unread R1
           fi
           [ "$r1" = success ] || fail "R1 (full.yml, Full $SHA) is $r1, not green; release=$mode publishes only a validated commit"
-          daily=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq '.workflow_runs[0] // {} | "\(.id // "none") \(.conclusion // "none")"') || unread "the daily ring"
-          read -r daily_id daily <<< "$daily"
+          # The daily whole ring is the newest completed schedule run or Ring dispatch on main, red or green (DailyRing, which a test
+          # pins these reads to; the train reads it the same way). Dec 22: the cron fired late and its last run was red on a stale commit.
+          q='[.workflow_runs[] | select(.event == "schedule" or (.display_title | startswith("Ring "))) | "\(.id) \(.conclusion) \(.created_at)"][0] // ""'
+          sched=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq "$q") || unread "the daily ring"
+          ring=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=100" --jq "$q") || unread "the Ring dispatches"
+          daily=$(printf '%s\n%s\n' "$sched" "$ring" | grep . | sort -k3,3r | head -n1 || true)
+          [ -n "$daily" ] || fail "no completed daily whole ring (schedule or Ring) on main; release=$mode waits for one"
+          read -r daily_id daily daily_at <<< "$daily"
+          [ "$daily_at" \> "$(date -u -d '36 hours ago' +%Y-%m-%dT%H:%M:%SZ)" ] || fail "the newest daily whole ring is from $daily_at, over 36 hours old; dispatch a Ring (release=none) of main"
           # The permanent win-arm64 waiver (#2454; Arm64Waiver.Waivable, which a test pins this list to): a daily ring red only on
           # those legs isn't red. Dec 15: one app-installer (win-arm64) failure held every train release for 20 hours.
           if [ "$daily" = failure ]; then
@@ -272,7 +285,7 @@ jobs:
       # and so may a re-run of the run that published this version. A failed read refuses nothing: a critical release never
       # waits on the API, and publish's own checks hold either way.
       - name: A release that waited its turn isn't one already out
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name == 'workflow_dispatch' && (inputs.critical-release || inputs.release != 'none')
         shell: bash
         env:
           SHA: ${{ inputs.release == 'train' && inputs.commit || github.sha }}
