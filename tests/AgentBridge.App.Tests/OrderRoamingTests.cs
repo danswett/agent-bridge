@@ -218,6 +218,25 @@ public sealed class OrderRoamingTests
         Assert.Equal((false, false, calls, puts), (a.HoldsKey, a.Roaming.Running, records.Calls, records.OrderPuts));
     }
 
+    // #8242 review: signing out turns roaming off but switches nothing; only turning sync off draws this device's own order.
+    [Fact]
+    public async Task Signing_out_keeps_the_accounts_order_drawn_and_turning_off_draws_the_local_one()
+    {
+        var a = new Device(time);
+        a.Roaming.SetOptedIn([Account]);
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        var group = a.Order.Groups.Create("Private");
+        a.Order.Groups.SetGroup(K("b"), group);
+        a.Roaming.SignedOut();
+        Assert.Equal((false, OrderRoamState.Off, Account, group), (a.Roaming.Enabled, a.Roaming.State, a.Order.Account, a.Order.Groups.GroupOf(K("b"))));
+
+        a.Connect(records);
+        await Until(() => a.Roaming.State == OrderRoamState.Synced);
+        a.Roaming.SetOptedIn([]);
+        Assert.Equal(((string?)null, (string?)null), (a.Order.Account, a.Order.Groups.GroupOf(K("b"))));
+    }
+
     // #8427 review: turning back on over the same connection starts afresh, not behind the ended run's guard.
     [Fact]
     public async Task Turning_back_on_over_the_same_connection_syncs_again()
@@ -267,6 +286,24 @@ public sealed class OrderRoamingTests
         a.Roaming.Connected(new Records(), null, "67890");
         Assert.Equal((true, OrderRoamState.Unavailable, "67890"), (a.Roaming.Enabled, a.Roaming.State, a.Order.Account));
         Assert.Empty(a.Order.Groups.Items);
+    }
+
+    // #8242 review: turning sync on while reconnecting or before the device key is available still selects the account's slot,
+    // so what is edited then is not left in the local one and lost from view when the reconnect lands.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Turning_on_without_a_device_key_or_while_reconnecting_selects_the_accounts_slot(bool reconnecting)
+    {
+        var a = new Device(time);
+        if (reconnecting) { a.Connect(records); a.Roaming.Disconnected(); } else { a.Roaming.Connected(records, null, Account); }
+        Assert.Null(a.Order.Account);
+        a.Roaming.SetOptedIn([Account]);
+        Assert.Equal((true, Account), (a.Roaming.Enabled, a.Order.Account));
+        var group = a.Order.Groups.Create("Private");
+        a.Order.Groups.SetGroup(K("b"), group);
+        a.Roaming.Connected(records, reconnecting ? a.Identity : null, Account);
+        Assert.Equal((Account, group), (a.Order.Account, a.Order.Groups.GroupOf(K("b"))));
     }
 
     // #759 W7: signing in to another account on this profile never uploads the first one's order under it.
@@ -426,7 +463,7 @@ public sealed class OrderRoamingTests
         Assert.True(a.HoldsKey);
         Saw(FleetState.SignedOut);
         await Until(() => !a.HoldsKey);
-        Assert.Equal(((string?)null, false, OrderRoamState.Off, (string?)null, false), (a.Roaming.Account, a.Roaming.Enabled, a.Roaming.State, a.Order.Account, a.Roaming.Running));
+        Assert.Equal(((string?)null, false, OrderRoamState.Off, Account, false), (a.Roaming.Account, a.Roaming.Enabled, a.Roaming.State, a.Order.Account, a.Roaming.Running));
     }
 
     [Fact]

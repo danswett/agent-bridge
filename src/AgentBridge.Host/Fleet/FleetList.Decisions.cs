@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using AgentBridge.Protocol;
 
@@ -83,6 +84,24 @@ internal sealed class FleetDecisionFields
         return valid ? value : null;
     }
 
+    static readonly TimeSpan[] Windows = [TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(60)];
+
+    // Every instant at which a Get or State answer can change (#5704): each test in Observed and ValidError flips at one of these,
+    // so between two neighbouring edges the decision is constant. Extra edges only shorten a cached answer's life.
+    internal IEnumerable<DateTimeOffset> Edges()
+    {
+        foreach (var (value, observation) in fields.Values)
+        {
+            if (observation.ValueKind != JsonValueKind.Object) { continue; }
+            if (Time(Single(observation, "expiresAt"), out var expiry)) { yield return expiry; }
+            if (!Time(Single(observation, "observedAt"), out var at)) { continue; }
+            yield return at;
+            foreach (var window in Windows)
+            { if (at <= DateTimeOffset.MaxValue - window) { yield return at + window; } }
+            if (value.ValueKind == JsonValueKind.Object && Time(Single(value, "since"), out var since)) { yield return since; }
+        }
+    }
+
     internal string State(DateTimeOffset now)
     {
         if (!KnownState(publishedState) || Get("errorSupport", now) is null || Get("error", now) is not { } error) { return "unknown"; }
@@ -146,19 +165,38 @@ internal sealed class FleetDecisionFields
 
 public sealed partial class FleetList
 {
-    static Dictionary<string, int>? DecisionCounts(FleetMachine machine, DateTimeOffset now, DateTimeOffset? decisionAt = null)
+    // #5704 (roster cut 10): a published machine is immutable, so its counts hold until the roster republishes it (a new instance)
+    // or now crosses a decision edge. Keyed by instance and dropped with it.
+    sealed record CachedCounts(DateTimeOffset? DecisionAt, DateTimeOffset From, DateTimeOffset Until, IReadOnlyDictionary<string, int> Counts);
+    static readonly ConditionalWeakTable<FleetMachine, CachedCounts> countsCache = new();
+
+    static IReadOnlyDictionary<string, int>? DecisionCounts(FleetMachine machine, DateTimeOffset now, DateTimeOffset? decisionAt = null)
     {
         if (!machine.Online || !machine.HasRegistryRecord || machine.Truncated || machine.Order is not { } order
             || (order.At - now).Duration() > FleetRegistryReader.LiveWindow
             || (order.At - (decisionAt ?? now)).Duration() > FleetRegistryReader.LiveWindow) { return null; }
+        // A decision time inside the cached [From, Until) sees the same states as now, so it counts the same as none: a page's
+        // first read (none) and its recheck (observedAt) share one scan instead of evicting each other.
+        if (countsCache.TryGetValue(machine, out var cached) && cached.From <= now && now < cached.Until
+            && (cached.DecisionAt == decisionAt || (Within(cached, decisionAt) && Within(cached, cached.DecisionAt))))
+        { return cached.Counts; }
         var counts = new Dictionary<string, int>(StringComparer.Ordinal)
         { ["working"] = 0, ["waiting"] = 0, ["idle"] = 0, ["ending"] = 0, ["errored"] = 0, ["unknown"] = 0 };
+        var (from, until) = (DateTimeOffset.MinValue, DateTimeOffset.MaxValue);
         foreach (var session in machine.Sessions)
         {
             var state = session.Decisions?.State(now) ?? "unknown";
             if (decisionAt is { } initial && session.Decisions?.State(initial) != state) { state = "unknown"; }
             counts[state]++;
+            foreach (var edge in session.Decisions?.Edges() ?? [])
+            {
+                if (edge <= now) { if (edge > from) { from = edge; } }
+                else if (edge < until) { until = edge; }
+            }
         }
+        countsCache.AddOrUpdate(machine, new(decisionAt, from, until, counts));
         return counts;
     }
+
+    static bool Within(CachedCounts cached, DateTimeOffset? at) => at is not { } t || (cached.From <= t && t < cached.Until);
 }

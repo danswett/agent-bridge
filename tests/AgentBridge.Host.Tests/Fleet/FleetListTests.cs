@@ -186,6 +186,51 @@ public sealed partial class FleetListTests : IDisposable
             """);
     }
 
+    sealed class CountingSessions(IReadOnlyList<FleetSession> inner) : IReadOnlyList<FleetSession>
+    {
+        public int Scans;
+        public FleetSession this[int index] => inner[index];
+        public int Count => inner.Count;
+        public IEnumerator<FleetSession> GetEnumerator() { Scans++; return inner.GetEnumerator(); }
+        System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+
+    // #5704 (roster cut 10): the header counts come from a cache, rescanned once per roster change or decision edge, never per call.
+    [Fact]
+    public void SessionsByState_scans_once_per_roster_change_and_again_only_when_a_decision_can_change()
+    {
+        var sessions = new CountingSessions([new FleetSession(Node, null, "idle", Started) { Decisions = DecisionFields(age: 55) }]);
+        var machine = new FleetMachine("m2", true, sessions, HasRegistryRecord: true, Order: ("aaaaaaaaaaaaaaaa", 1, Started.AddSeconds(90)));
+        int Idle(FleetMachine m, int at) => FleetList.ProjectMachines([m], Started.AddSeconds(at)).Single().SessionsByState!["idle"];
+        Assert.Equal([1, 1, 1], new[] { 90, 91, 94 }.Select(at => Idle(machine, at)));
+        Assert.Equal(1, sessions.Scans);
+        // The state observation (at +35s) ages past 60 s at +95s: the row counts unknown, from one fresh scan.
+        Assert.Equal(0, Idle(machine, 96));
+        Assert.Equal(1, FleetList.ProjectMachines([machine], Started.AddSeconds(97)).Single().SessionsByState!["unknown"]);
+        Assert.Equal(2, sessions.Scans);
+        // A republished roster is a new machine: one scan for the change.
+        var republished = machine with { };
+        Assert.Equal(0, Idle(republished, 97));
+        Assert.Equal(0, Idle(republished, 98));
+        Assert.Equal(3, sessions.Scans);
+    }
+
+    // #8242 review: a paged read projects with no decision time and then with the page's observedAt; both inside the same
+    // decision interval share one scan instead of replacing each other's cache entry.
+    [Fact]
+    public void SessionsByState_shares_one_scan_between_a_pages_first_read_and_its_recheck()
+    {
+        var sessions = new CountingSessions([new FleetSession(Node, null, "idle", Started) { Decisions = DecisionFields(age: 55) }]);
+        var machine = new FleetMachine("m3", true, sessions, HasRegistryRecord: true, Order: ("aaaaaaaaaaaaaaaa", 1, Started.AddSeconds(90)));
+        int Idle(int at, int? observed) =>
+            FleetList.ProjectMachines([machine], Started.AddSeconds(at), observed is { } o ? Started.AddSeconds(o) : null).Single().SessionsByState!["idle"];
+        Assert.Equal([1, 1, 1, 1], new[] { Idle(90, null), Idle(91, 90), Idle(92, null), Idle(93, 90) });
+        Assert.Equal(1, sessions.Scans);
+        // A decision time before the last edge still counts the row unknown, from its own scan.
+        Assert.Equal(0, Idle(96, 94));
+        Assert.Equal(2, sessions.Scans);
+    }
+
     static FleetDecisionFields DecisionFields(string state = "idle", string quality = "known", int age = 0,
         string error = "null", bool support = true, string extra = "", string? stateQuality = null) =>
         FleetDecisionFields.Read(DecisionRow(state, quality, age, error, support, extra, stateQuality));
