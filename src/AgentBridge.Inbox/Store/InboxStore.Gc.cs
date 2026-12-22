@@ -44,8 +44,9 @@ public sealed partial class InboxStore
         {
             if (disposed || !MaintenanceFree()) { return 0; }
             using var t = Begin();
-            var repriced = Exec($"{RealMeta} WHERE id IN (SELECT o.id FROM operations o JOIN receipts r ON r.op = o.id WHERE NOT {LiveRow()}" +
-                " AND o.meta_bytes >= $0 LIMIT $1)", MetaPerOp, MigrationBatch);
+            // #8593 review (Hgf6K): only rows the real size actually lowers, so a batch that cannot drop is never matched again and the sweep ends.
+            var repriced = Exec($"UPDATE operations SET meta_bytes = {RealSize} WHERE id IN (SELECT operations.id FROM operations JOIN receipts r" +
+                $" ON r.op = operations.id WHERE NOT {LiveRow()} AND operations.meta_bytes >= $0 AND {RealSize} < operations.meta_bytes LIMIT $1)", MetaPerOp, MigrationBatch);
             Commit();
             return repriced;
         }

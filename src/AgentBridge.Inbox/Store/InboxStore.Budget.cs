@@ -41,12 +41,13 @@ public sealed partial class InboxStore
     // real sizes (session, envelope, stream origin, receipt and history reasons) and its real revision count. The keeper row keeps its bound,
     // since a keeper may still finish its journal row after the receipt settles. min() keeps the charge from ever growing.
     const long RealFixed = OpRows - 4 * MaxNameBytes - MaxEnvelopeBytes - Sealing - MaxReasonBytes, RevisionFixed = RevisionRows - MaxReasonBytes;
-    static readonly string RealMeta = $"""
-        UPDATE operations SET meta_bytes = min(meta_bytes, {RealFixed} + 2 * length(CAST(operations.session AS BLOB)) + length(envelope)
+    static readonly string RealSize = $"""
+        ({RealFixed} + 2 * length(CAST(operations.session AS BLOB)) + length(operations.envelope)
             + coalesce((SELECT length(CAST(s.host AS BLOB)) + coalesce(length(CAST(s.session AS BLOB)), 0) FROM streams s WHERE s.stream = operations.stream), {2 * MaxNameBytes})
             + coalesce((SELECT length(CAST(r.reason AS BLOB)) FROM receipts r WHERE r.op = operations.id), 0)
             + (SELECT count(*) * {RevisionFixed} + coalesce(sum(length(CAST(h.reason AS BLOB))), 0) FROM receipt_history h WHERE h.op = operations.id))
         """;
+    static readonly string RealMeta = $"UPDATE operations SET meta_bytes = min(meta_bytes, {RealSize})";
     const int Answers = 2, Cancels = 2, Gaps = 4;
     const long ReservePayload = Answers * (MaxBody + Sealing);
     internal const long ReserveMetadata = (Answers + Cancels + Gaps) * MetaPerOp;
