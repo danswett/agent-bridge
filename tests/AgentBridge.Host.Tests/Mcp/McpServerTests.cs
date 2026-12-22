@@ -442,6 +442,8 @@ public sealed class McpServerTests
     [InlineData("reply_to", "not-a-uuid")]
     [InlineData("reply_to", "00000000-0000-0000-0000-000000000000")]
     [InlineData("reply_to", "{01234567-89ab-cdef-0123-456789abcdef}")]
+    [InlineData("request_id", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    [InlineData("reply_to", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
     public async Task A_send_with_a_request_id_or_reply_to_the_CLI_refuses_is_refused_invalidArgument_with_nothing_sent(string key, string value)
     {
         var conn = new Conn("agent:m/s");

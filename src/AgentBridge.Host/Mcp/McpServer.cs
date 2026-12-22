@@ -345,7 +345,8 @@ public sealed class McpServer(Func<Task<IMcpConnection?>> ensure, string? ingest
                 DeliveryPriorityRequest.Validate((string?)a["priority"] ?? "normal", (string?)a["reason"]);
                 if (a.ContainsKey("expects_reply") && !(a["expects_reply"] is JsonValue flag && flag.TryGetValue<bool>(out _)))
                 { throw new McpToolException("expects_reply must be a boolean."); }
-                Str("request_id", 64, optional: true); Str("reply_to", 64, optional: true);
+                // Type only: the shared send validator refuses a malformed or oversized id invalidArgument, as CLI send.
+                Str("request_id", int.MaxValue, optional: true); Str("reply_to", int.MaxValue, optional: true);
                 if (a.ContainsKey("attachments") && !(a["attachments"] is JsonArray list && list.Count is > 0 and <= AttachmentLimits.PerReply
                     && list.All(f => f is JsonValue fv && fv.TryGetValue<string>(out var path) && Path.IsPathFullyQualified(path))))
                 { throw new McpToolException($"attachments must be 1 to {AttachmentLimits.PerReply} full paths to files."); }
