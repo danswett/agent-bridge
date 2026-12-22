@@ -29,21 +29,25 @@ namespace AgentBridge.Host;
 // a slot refuses. Any other answer is a refusal.
 sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, Action<string> log, IVelopackLocator? locator = null, ReleaseDiscovery? discovery = null,
     Func<CancellationToken, Task<string?>>? ready = null, Func<Task<IDisposable?>>? prepareStop = null, IFileDownloader? downloader = null,
-    Func<string, string[], Task<int>>? runSwitch = null, string? image = null) : IHostUpdates
+    Func<string, string[], Task<int>>? runSwitch = null, string? image = null, TimeProvider? time = null) : IHostUpdates
 {
     public const string Repository = "https://github.com/danswett/agent-bridge";
     readonly object gate = new();
     // Shared with the app and every other profile's host through the app's folder (#530).
     readonly ReleaseDiscovery discovery = discovery ?? new ReleaseDiscovery(Path.Combine(dataRoot, "app"), log: log);
     UpdateManager? manager;
+    IUpdateSource? from;
     string? source;
+    // The last host-only switch this host started: while it runs, even past its budget, no other install starts.
+    Task<int>? switching;
 
     // A release as a check found it, carried in the UpdateRelease the check returned: the install
     // downloads and applies exactly that, from the manager (and so the feed) that found it, never a
     // same-numbered release another check found since.
-    sealed class Found(UpdateManager manager, UpdateInfo info)
+    sealed class Found(UpdateManager manager, IUpdateSource source, UpdateInfo info)
     {
         public UpdateManager Manager { get; } = manager;
+        public IUpdateSource Source { get; } = source;
         public UpdateInfo Info { get; } = info;
         public volatile bool Downloaded;
     }
@@ -109,17 +113,24 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
         return Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(file)).ToLowerInvariant();
     }
 
-    // The root launcher run once, no window; its whole run is bounded by the update's own budget, and a trigger still
-    // running past it is left to finish (it may be committing), the install said to have failed.
+    // The root launcher run once, no window, waited on to its end. Bounded() gives the install its 3-minute answer;
+    // a launcher still running past it is never killed (it may be committing) and blocks any other install until it ends.
     static async Task<int> RunSwitchAsync(string launcher, string[] arguments)
     {
         var info = new System.Diagnostics.ProcessStartInfo(launcher) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(launcher)! };
         foreach (var a in arguments) { info.ArgumentList.Add(a); }
         using var process = AgentBridge.Host.Core.Processes.ProcessLaunch.Start(info) ?? throw new InvalidOperationException("the update launcher did not start");
-        using var bound = new CancellationTokenSource(TimeSpan.FromMinutes(3));
-        try { await process.WaitForExitAsync(bound.Token); }
-        catch (OperationCanceledException) { throw new InvalidOperationException("the host-only switch did not finish in 3 minutes"); }
+        await process.WaitForExitAsync();
         return process.ExitCode;
+    }
+
+    internal static async Task<int> Bounded(Task<int> run, TimeSpan budget, TimeProvider time)
+    {
+        try { return await run.WaitAsync(budget, time); }
+        catch (TimeoutException)
+        {
+            throw new InvalidOperationException("the host-only switch did not finish in 3 minutes; it is left to finish (it may be committing) and no other install starts until it has");
+        }
     }
 
     // C5: a native install replaces root\current, so it is refused once slots are in use or the setting is on; the
@@ -161,15 +172,15 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException) { return true; }
     }
 
-    UpdateManager Manager()
+    (UpdateManager Manager, IUpdateSource Source) Manager()
     {
         lock (gate)
         {
             var feed = Feed();
             var prereleases = Prereleases();
             var key = $"{feed}|{prereleases}";
-            if (manager is not null && source == key) { return manager; }
-            IUpdateSource from = feed.Length == 0
+            if (manager is not null && from is not null && source == key) { return (manager, from); }
+            from = feed.Length == 0
                 ? new DiscoveredGithubSource(Repository, prereleases, discovery, downloader, installed: () => Installed)
                 : Uri.TryCreate(feed, UriKind.Absolute, out var u) && u.Scheme is "http" or "https"
                     ? new SimpleWebSource(feed)
@@ -177,7 +188,7 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
             source = key;
             // The platform's own locator rather than VelopackLocator.Current, which only
             // VelopackApp.Build().Run() sets: that is the app's entry point, and the host has none.
-            return manager = new UpdateManager(from, null, Locator());
+            return (manager = new UpdateManager(from, null, Locator()), from);
         }
     }
 
@@ -215,21 +226,55 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
         await Task.Yield();
         // Flows into this check alone: set inside this async method, it is undone when it returns.
         DiscoveredGithubSource.Pressed.Value = pressed;
-        var m = Manager();
+        var (m, from) = Manager();
         var info = await m.CheckForUpdatesAsync().WaitAsync(cancellationToken);
         if (info is null) { return null; }
         var target = info.TargetFullRelease;
-        return new UpdateRelease(target.Version.ToString(), target.NotesMarkdown, ReleasesUrl) { Handle = new Found(m, info) };
+        return new UpdateRelease(target.Version.ToString(), target.NotesMarkdown, ReleasesUrl) { Handle = new Found(m, from, info) };
     }
 
     public async Task DownloadAsync(UpdateRelease release, Action<int> progress, CancellationToken cancellationToken)
     {
-        // Refused before the download, not only at the install it is for: Velopack's download deletes every other *.nupkg
-        // in its folder, an active slot's cached package among them (Dec 18, 2026), and under slots the app does the installing.
-        RefuseNativeApplyUnderSlots();
+        // Velopack's download deletes every other *.nupkg in its folder, an active slot's cached package among them
+        // (Dec 18, 2026). Under slots it is never used: with the root launcher here the full package is fetched beside the
+        // others, and nothing else is touched, for the switch to install; without one, refused as the install would be.
+        var located = Locator();
+        if (located.RootAppDir is { Length: > 0 } at && SlotLayout.RefusesNativeApply(at))
+        {
+            if (!File.Exists(Path.Combine(at, "agent-bridge-hostw.exe")) || located.PackagesDir is not { Length: > 0 } packages) { RefuseNativeApplyUnderSlots(); return; }
+            await DownloadBesideAsync(Of(release), packages, progress, cancellationToken);
+            Of(release).Downloaded = true;
+            return;
+        }
         var found = Of(release);
         await found.Manager.DownloadUpdatesAsync(found.Info, progress, cancellationToken);
         found.Downloaded = true;
+    }
+
+    // The release's full package into packages\ under its own name, by way of a partial file that only a matching
+    // SHA-256 (SHA-1 where the feed gives none) moves into place.
+    static async Task DownloadBesideAsync(Found found, string packages, Action<int> progress, CancellationToken cancellationToken)
+    {
+        var target = found.Info.TargetFullRelease;
+        var package = Path.Combine(packages, Path.GetFileName(target.FileName));
+        var partial = package + ".partial";
+        Directory.CreateDirectory(packages);
+        try
+        {
+            await found.Source.DownloadReleaseEntry(Velopack.Logging.NullVelopackLogger.Instance, target, partial, progress, cancellationToken);
+            await using (var file = new FileStream(partial, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var (expected, actual) = target.SHA256 is { Length: > 0 } sha256
+                    ? (sha256, Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(file, cancellationToken)))
+                    : (target.SHA1, Convert.ToHexString(await System.Security.Cryptography.SHA1.HashDataAsync(file, cancellationToken)));
+                if (!string.Equals(expected, actual, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new InvalidOperationException($"the {target.Version} package downloaded does not match its feed's digest");
+                }
+            }
+            File.Move(partial, package, overwrite: true);
+        }
+        finally { File.Delete(partial); }
     }
 
     // The updater serve hands the connector: none on a read-only host, which may be driven from no
@@ -268,8 +313,17 @@ sealed class VelopackHostUpdates(string dataRoot, string profile, Action stop, A
         if (located.RootAppDir is not { Length: > 0 } at || !File.Exists(Path.Combine(at, "agent-bridge-hostw.exe"))) { RefuseNativeApplyUnderSlots(); }
         var found = Of(release);
         if (!found.Downloaded) { throw new InvalidOperationException($"{release.Version} has not been downloaded here"); }
+        if (switching is { IsCompleted: false })
+        {
+            throw new InvalidOperationException("an earlier host-only switch is still running; it may yet publish, so no other install starts until it ends");
+        }
         if (await SwitchedAsync(located.RootAppDir, located.PackagesDir, found.Info.TargetFullRelease, profile,
-            RunsFromSlot(image ?? Environment.ProcessPath), runSwitch ?? RunSwitchAsync, log))
+            RunsFromSlot(image ?? Environment.ProcessPath), (launcher, arguments) =>
+            {
+                var run = (runSwitch ?? RunSwitchAsync)(launcher, arguments);
+                switching = run;
+                return Bounded(run, TimeSpan.FromMinutes(3), time ?? TimeProvider.System);
+            }, log))
         {
             return;
         }
