@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
@@ -223,7 +224,9 @@ public static partial class InstallStateFile
     // Members this release does not know are kept. `at` is told each point a power cut could fall at (tests take the
     // disk there): "staging" before the new bytes, "staged" with them durable beside the old record, "marked" with the
     // generation kept in the lock too, "replaced" after the one rename. Whichever it falls at, the record still loads,
-    // the generation never goes back, and the next write clears what a cut left.
+    // the generation never goes back, and the next write tries to clear what a cut left. A staged file it cannot delete (one
+    // held open by a scanner, say) is only clutter: it is never read, and the write goes ahead rather than every later write
+    // failing on it until a person clears it (#8828 review).
     public static (InstallState? Written, string? Why) Write(string root, InstallState? expected, InstallState next, Action<string>? at = null)
     {
         var path = Path.Combine(root, FileName);
@@ -249,7 +252,8 @@ public static partial class InstallStateFile
                 { ["Version"] = p.Version, ["Count"] = p.Count, ["LastAt"] = p.LastAt.ToString("O", System.Globalization.CultureInfo.InvariantCulture) })]);
             var bytes = JsonSerializer.SerializeToUtf8Bytes(json);
             if (bytes.Length > Limit) { return (null, "the next record is larger than a record may be"); }
-            // With the lock held no other write is under way, so a staged record here is one a cut left.
+            // With the lock held no other write is under way, so a staged record here is one a cut left; one that will not go
+            // is left for the next write.
             foreach (var left in Directory.GetFiles(root, ".state-*.tmp"))
             {
                 try { File.Delete(left); }
@@ -262,7 +266,9 @@ public static partial class InstallStateFile
             HighWater(writer, written.Generation);
             at?.Invoke("marked");
             // One rename: a reader sees the old record or the new one, and a power cut leaves one of them whole.
-            File.Move(staging, path, overwrite: true);
+            // On Windows the rename is written through (#8828 review): it is on the disk, not only in the cache, before "replaced".
+            if (!OperatingSystem.IsWindows()) { File.Move(staging, path, overwrite: true); }
+            else if (!MoveFileEx(staging, path, 0x9)) { throw new IOException("write-through replace failed", Marshal.GetHRForLastWin32Error()); } // REPLACE_EXISTING | WRITE_THROUGH
             at?.Invoke("replaced");
             return (written, null);
         }
@@ -274,6 +280,9 @@ public static partial class InstallStateFile
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
     }
+
+    [DllImport("kernel32", EntryPoint = "MoveFileExW", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool MoveFileEx(string from, string to, int flags);
 
     // A handle, so a writer that dies lets go by itself. Tried for a second and then given up: a hung writer delays
     // this look, and the next look tries again.
