@@ -225,6 +225,27 @@ public sealed partial class InboxStoreTests
         Assert.Equal(after + InboxStore.MetaPerOp, s.Usage().Metadata); // repricing settles once
     }
 
+    // #8593 review (Hgf6K): a full batch of settled rows whose real size is not below what they hold is never matched again, so the sweep ends.
+    [Fact]
+    public async Task The_sweep_ends_when_a_batch_of_settled_rows_cannot_be_repriced_lower()
+    {
+        using var s = Open();
+        var ops = Enumerable.Range(1, InboxStore.MigrationBatch + 1).Select(i => E(i)).ToList();
+        Assert.All(ops, e => Assert.Equal("ok", R(s, e)));
+        foreach (var e in ops) { Assert.Null(s.Transition(e.Fields.OperationId, 1, new Receipt(S.Queued).Move(S.Withdrawn))); }
+        var file = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single();
+        using (var raw = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={file};Pooling=False"))
+        {
+            raw.Open();
+            using var c = raw.CreateCommand();
+            c.CommandText = $"UPDATE receipts SET reason = '{new string('r', (int)InboxStore.MetaPerOp)}'; UPDATE operations SET meta_bytes = {InboxStore.MetaPerOp}";
+            c.ExecuteNonQuery();
+        }
+        var sweep = Task.Run(s.Collect);
+        Assert.Same(sweep, await Task.WhenAny(sweep, Task.Delay(TimeSpan.FromSeconds(30))));
+        Assert.Equal(ops.Count * InboxStore.MetaPerOp, s.Usage().Metadata);
+    }
+
     // #8593 review (G8UX5): a settled steer stays provider-admitted but is final, so settling it charges its real size and the sweep
     // reprices one settled at the worst case, as any other final row.
     [Fact]
