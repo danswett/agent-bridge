@@ -43,11 +43,11 @@ public class CopilotOtherBoxTests
         var box = CopilotFormScreen.OpenOther(Open(), Form, new ScreenCell(2, BoxRow + 1));
         Assert.NotNull(box);
         Assert.Equal((BoxRow + 1, "Type your answer...", true, new ScreenCell(2, BoxRow + 1), 118), (box!.Row, box.Text, box.Empty, box.Start, box.Width));
-        // Held to the form's top rule through the field's heading, the Other label, the three rules and the box row, as read.
-        Assert.Equal([2, 3, 4, 5, 6, 10, 13, 14, 15, 16], box.Held.Select(r => r.Row));
+        // Held to the form's top rule through the field's heading, the Other label, the key hints, the three rules and the box row, as read.
+        Assert.Equal([2, 3, 4, 5, 6, 10, 12, 13, 14, 15, 16], box.Held.Select(r => r.Row));
         Assert.Equal(" Which colour should the banner be?", box.Held[2].Text);
         Assert.Equal(" ❯ Other (type your answer below)", box.Held[5].Text);
-        Assert.Equal("❯ Type your answer...", box.Held[8].Text);
+        Assert.Equal("❯ Type your answer...", box.Held[9].Text);
     }
 
     // The captured cursor columns, the same in 1.0.103 and 1.0.128: 2 empty; 21 with those very words typed; 3 after one space; 8 after "violet".
