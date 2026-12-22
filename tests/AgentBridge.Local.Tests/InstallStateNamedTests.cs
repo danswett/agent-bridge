@@ -168,6 +168,7 @@ public sealed class InstallStateNamedTests : IDisposable
     [InlineData("image not listed")]
     [InlineData("another file gone")]
     [InlineData("another file's length changed")]
+    [InlineData("another file's digest not hex")]
     public void A_named_folder_whose_kept_verification_is_missing_or_fails_is_not_accepted(string fault)
     {
         Program(Full(V1), "other.dll");
@@ -184,6 +185,11 @@ public sealed class InstallStateNamedTests : IDisposable
             case "image not listed": File.WriteAllText(ours = Path.Combine(Full(V1), "planted.exe"), "program"); break;
             case "another file gone": File.Delete(Path.Combine(Full(V1), "other.dll")); break;
             case "another file's length changed": File.WriteAllText(Path.Combine(Full(V1), "other.dll"), "longer than it was"); break;
+            case "another file's digest not hex":
+                var json = JsonNode.Parse(File.ReadAllText(kept))!;
+                json["Files"]!.AsArray().Single(f => (string?)f!["Name"] == "other.dll")!["Sha256"] = new string('z', 64);
+                File.WriteAllText(kept, json.ToJsonString());
+                break;
         }
         Assert.False(InstallStateFile.InNamedFolder(root, ours, out why));
         Assert.False(string.IsNullOrWhiteSpace(why));
@@ -219,6 +225,29 @@ public sealed class InstallStateNamedTests : IDisposable
         {
             foreach (var link in new[] { Full(V2), Path.Combine(outside, "round"), through }) { Directory.Delete(link); }
         }
+    }
+
+    // Where ".." is taken away before links are followed (Unix), round/../AgentBridge.exe is the named folder's only by its
+    // text: really it is the file beside wherever round leads. No path with a "." or ".." in it is taken at its word.
+    [Fact]
+    public void An_image_path_that_goes_back_up_through_a_link_does_not_count()
+    {
+        var ours = Program(Full(V1));
+        Record(V1);
+        var outside = Directory.CreateDirectory(Path.Combine(root, "outside", "runtime")).FullName;
+        File.WriteAllText(Path.Combine(root, "outside", "AgentBridge.exe"), "program");
+        var round = Path.Combine(Full(V1), "round");
+        Link(round, outside);
+        try
+        {
+            Assert.True(InstallStateFile.InNamedFolder(root, ours, out var why), why);
+            foreach (var image in new[] { Path.Combine(round, "..", "AgentBridge.exe"), Path.Combine(Full(V1), ".", "AgentBridge.exe") })
+            {
+                Assert.False(InstallStateFile.InNamedFolder(root, image, out why), image);
+                Assert.Contains("\".", why);
+            }
+        }
+        finally { Directory.Delete(round); }
     }
 
     [Fact]
