@@ -1029,8 +1029,16 @@ public sealed partial class ReplyService : ISessionReplier
         // (bounded per session); words it could not take out are marked.
         async Task<Attempt> StoppedAsync(string words, string check, int? typed, int bound, IReadOnlyList<ScreenRow> was)
         {
-            var taking = new Taking(agent, pid, words, bound, Fence, () => Unchanged(hook: false), requireIdle, was);
-            var left = await WithdrawAsync(taking);
+            // #8812 review: a check that throws while taking words back refuses, as a failed one does, so they are marked.
+            string? Refusing()
+            {
+                try { return Fence(); }
+                catch (Exception e) when (e is not OutOfMemoryException) { log($"the fence threw taking back a stopped handoff: {e.GetType().Name}"); return changedReason; }
+            }
+            var taking = new Taking(agent, pid, words, bound, Refusing, () => Unchanged(hook: false), requireIdle, was);
+            string? left;
+            try { left = await WithdrawAsync(taking); }
+            catch (Exception e) when (e is not OutOfMemoryException) { log($"taking back a stopped handoff failed: {e.GetType().Name}"); left = "composer-unverified"; }
             log($"stopped typing a lane handoff into {name} {Short(session.Id)}: check={check}; {(typed is { } count ? $"{count} characters typed" : "typed part way")}; withdraw {left ?? "cleared"}");
             // P1: the box emptied without a press from the host, so its words may have been sent: never offered again.
             if (left == EmptiedUnpressed)

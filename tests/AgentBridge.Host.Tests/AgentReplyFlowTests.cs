@@ -1,4 +1,4 @@
-using System.Security.Cryptography;
+﻿using System.Security.Cryptography;
 using System.Text.Json.Nodes;
 using AgentBridge.Host;
 using AgentBridge.Host.Core;
@@ -1653,13 +1653,42 @@ public sealed partial class AgentReplyFlowTests : IAsyncLifetime
             RequireIdle = true, RequireEmptyBox = true, StillCurrent = () => failing ? throw new InvalidOperationException("fence down") : true,
             HandoffText = () => new string('x', 110) };
 
-        var result = await Replier().ReplyAsync(request, Peer);
+        var service = Replier();
+        var result = await service.ReplyAsync(request, Peer);
 
         Assert.Equal(first ? 0 : 1, console.Plans.Count);
         if (first) { Assert.Contains("the final check failed", result.Reason); Assert.Contains("stopped before typing", result.Reason); return; }
         Assert.Equal(AnswerOutcome.Unconfirmed, result.Outcome);
         Assert.DoesNotContain("stopped before typing", result.Reason);
         // A lane handoff stopped part way is withdrawn (#8504) under the same throwing fence, so its reason is only never "nothing went".
+        Assert.DoesNotContain("nothing was typed", result.Reason);
+        // #8812 review: the throwing check refuses the take-back as any failed fence does, so the words left are marked and the
+        // take-back is kept to retry; no later direct reply is typed on the end of them.
+        Assert.NotNull(result.ResumeHandoff);
+        failing = false;
+        var next = await service.ReplyAsync(new ReplyRequest { Id = ClaudeId, Request = Guid.NewGuid().ToString(), Text = "the next message" }, Peer);
+        Assert.Equal(ReplyRefusal.Occupied, next.Refusal);
+        Assert.Single(console.Plans);
+    }
+
+    // #8812 review: a direct reply (no handoff) stopped by a throwing check after its image was pasted: keys went, so the receipt
+    // is Unconfirmed and never says nothing was sent.
+    [Fact]
+    public async Task A_fenced_direct_reply_stopped_after_its_image_was_pasted_never_says_no_keys_went()
+    {
+        console.Rows = CodexIdle();
+        var shot = Upload(Png(200), "a.png");
+        CodexTakesImages();
+        var failing = false;
+        console.Attached = () => failing |= console.Plans.Count == 1;
+
+        var result = await Replier().ReplyAsync(new ReplyRequest { Id = CodexId, Request = Guid.NewGuid().ToString(), Text = "What changed?",
+            StillCurrent = () => failing ? throw new InvalidOperationException("fence down") : true, Attachments = [new AttachmentRef { Id = shot }] }, Peer);
+
+        Assert.Single(console.Plans);
+        Assert.Equal((AnswerOutcome.Unconfirmed, ReplyKeyDisposition.MayHaveBeenSent), (result.Outcome, result.KeyDisposition));
+        Assert.Contains("part of the reply may have reached the session", result.Reason);
+        Assert.DoesNotContain("stopped before typing", result.Reason);
         Assert.DoesNotContain("nothing was typed", result.Reason);
     }
     [Fact]
