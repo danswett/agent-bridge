@@ -44,6 +44,14 @@ public static class LocalApi
             AuditScriptAction(credentials?.ScriptPrincipal(channel), op, "refused", audit, e.Message);
             throw;
         }
+        // The update observer may ask for a switch's restart (bound by the host to the pending transaction) and nothing
+        // else, reads included. A launch keeps its own audited refusal below; a handler built without a guard classifies no one.
+        ICallerGuard? guard = callers;
+        if (op != LaunchProtocol.Launch && !(op == HostOps.Restart && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("switch", out _))
+            && guard?.Classify(channel) is { Kind: CallerKind.UpdateObserver } observer)
+        {
+            throw Refuse(op, observer, "the update observer may only restart the host for a switch", log);
+        }
         if (op == LaunchProtocol.Launch && credentials?.IsScriptConnection(channel) == true)
         {
             InvalidOperationException FleetRefusal(string why)
