@@ -149,4 +149,25 @@ public sealed class CopilotLaunchAccountTests
             Assert.DoesNotContain("COPILOT_GITHUB_TOKEN", refusal);
         }
     }
+
+    [Fact]
+    public async Task A_named_token_check_that_cannot_complete_names_the_token()
+    {
+        const string Named = "fake-named-pat-not-a-secret";
+        var checks = new[]
+        {
+            new Http(_ => throw new TaskCanceledException("timed out")),
+            new Http(_ => new UsageHttpResponse(502, "")),
+            new Http(_ => Json("""{"id":1}""")),
+            new Http(_ => Json("not json")),
+        };
+
+        foreach (var http in checks)
+        {
+            var result = await Account(http, token: null).CheckTokenAsync("work", Named, null, CancellationToken.None);
+
+            Assert.StartsWith("could not check the account for token 'work'", result.Refusal);
+            Assert.DoesNotContain(Named, result.Refusal);
+        }
+    }
 }
