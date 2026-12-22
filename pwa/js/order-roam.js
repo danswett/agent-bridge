@@ -2,11 +2,11 @@
 // takes, keyed by the Phase 1 keyring (account-key.md §6). Trust is the relay's same-account
 // person admission; Phase 2 adds roster admission in the keyring, not here. Nothing here talks to
 // a socket or storage directly: records and the floor store are passed in.
-import { Keyring, P1 } from './account-keyring.js';
-import { deriveRecordKey } from './account-key.js';
+import { Keyring, P1, addHash, manifestHash, readManifest } from './account-keyring.js';
+import { deriveRecordKey, unwrapEpochKey } from './account-key.js';
 import { chainFields, open, seal } from './record-seal.js';
 import { createOrderSync } from './order-sync.js';
-import { hex } from './roster/codec.js';
+import { hex, tryBase64Url } from './roster/codec.js';
 
 const RECORD = Object.freeze({ kind: 'order', id: 'p1' });
 const unhex = (text) => Uint8Array.from(text.match(/../g), (b) => parseInt(b, 16));
@@ -164,10 +164,13 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
   // A first create's manifest write may commit once sent, so that create keeps its key and writes its
   // own wrap whatever a stop does, and the stop waits for it before forgetting the key.
   const began = generation(account), token = crypto.randomUUID();
-  let mark, bootstrap = null, booted = () => {}, committed = false, uncertain = false;
+  let mark, bootstrap = null, booted = () => {}, committed = false, uncertain = false, lost = false;
   const overtaken = async () => generation(account) !== began || await marked(floors) !== mark;
+  // A create whose manifest write lost stays open until the keyring's reread settles its unused
+  // candidate, so a stop drains that too; only its kept-key steps and reads stay unfenced (#8193 review).
   const open = () => bootstrap !== null;
-  const fencedRecords = fenced(records, ['get', 'put'], account, began, false, open);
+  const sending = () => open() && !lost;
+  const fencedRecords = { ...fenced(records, ['get'], account, began, false, open), ...fenced(records, ['put'], account, began, false, sending) };
   const raw = {
     get: fencedRecords.get,
     put: (kind, id, version, body) => {
@@ -186,7 +189,7 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
       // Another device's manifest won: nothing of this create's committed, so nothing is owed.
       // Any other failure may have committed with its reply lost, so it is reconciled before the stop goes on.
       return Promise.resolve(op).then((r) => {
-        if (r?.error === 'conflict') { booted(); bootstrap = null; } else if (r && !r.error) { committed = true; } else { uncertain = true; }
+        if (r?.error === 'conflict') { lost = true; } else if (r && !r.error) { committed = true; } else { uncertain = true; }
         return r;
       }, (e) => { if (sent) { uncertain = true; } else { booted(); bootstrap = null; } throw e; });
     },
@@ -195,7 +198,7 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
   // while the stored stop mark is this start's, so another window's stop refuses them; a first create's do not.
   const relay = {
     get: raw.get,
-    put: (kind, id, version, body) => ((kind === 'manifest' && version === 0 && !bootstrap) || open() ? raw.put(kind, id, version, body)
+    put: (kind, id, version, body) => ((kind === 'manifest' && version === 0 && !bootstrap) || sending() ? raw.put(kind, id, version, body)
       : exclusive(floors, account, async () => { if (await marked(floors) !== mark) { refuseStopped(); } return raw.put(kind, id, version, body); })),
   };
   // A stop in another window shares only the stores: each kept-key write runs under the floor lock, which
@@ -207,12 +210,21 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
   const keyring = () => new Keyring({ records: relay, identity, account, store });
   // A stop forgets the key only once nothing is staged here or this device's wrap holds it. A first create
   // whose outcome is unknown, or whose key that wrap does not hold yet, pulls again, which keeps a committed
-  // key and wraps it to this device.
-  const safe = async () => {
-    if (!await kept.get()) { return true; }
-    const wrap = await records.get('keywrap', identity.deviceId);
-    return !wrap?.error && wrap?.body?.length === 163;
+  // key and wraps it to this device. The wrap counts only once it opens to the current manifest's key, as
+  // the keyring's own unwrap checks it, not by its length (#8193 review).
+  const recovers = async () => {
+    try {
+      const me = identity.deviceId, got = await records.get('manifest', P1.id);
+      const m = got?.error ? null : await readManifest(got.body, account);
+      if (!m || (!m.holders.includes(me) && !m.pending.some((p) => p.id === me))) { return false; }
+      const wrap = await records.get('keywrap', me);
+      if (wrap?.error || !(wrap?.body instanceof Uint8Array)) { return false; }
+      const c = { account, generation: P1.generation, epoch: m.epoch, recipient: me, add: await addHash(identity.key.public), manifestHash: await manifestHash(m) };
+      await unwrapEpochKey(identity.key.privateKey, c, wrap.body, tryBase64Url(m.commitment));
+      return true;
+    } catch { return false; }
   };
+  const safe = async () => !await kept.get() || recovers();
   const reconcile = async () => {
     const again = uncertain || !await safe() ? await keyring().pull().catch(() => null) : null;
     if (again?.state === 'ready') { committed = true; }
@@ -243,8 +255,7 @@ export async function startOrderRoam({ records, identity, account, kept, floors,
       await exclusive(floors, account, async () => {
         const { hold: was, ...s } = (await floors.get()) ?? {};
         if (was !== token) { return; }
-        const wrap = await records.get('keywrap', identity.deviceId);
-        if (!wrap?.error && wrap?.body?.length === 163) { await kept.delete(); await floors.put(s); }
+        if (await recovers()) { await kept.delete(); await floors.put(s); }
       }).catch(() => {});
     }
     return stopped;
