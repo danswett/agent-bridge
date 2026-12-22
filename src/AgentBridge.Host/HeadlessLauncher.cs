@@ -627,15 +627,17 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         try
         {
             var (until, busy) = (clock() + wait, 0);
+            IReadOnlyList<string> inTurn = [];
             while (true)
             {
-                // The bound first (Q17): a last turn that ends only past it still refuses the stop.
+                // The bound first (Q17): a last turn that ends only past it still refuses the stop, naming the turn it waited for (#8389).
                 if (busy > 0 && clock() >= until)
                 {
-                    log($"not stopping for the update: {busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted");
+                    Refuse(new(StopRefusalKind.HeadlessTurn, Session: inTurn[0], Name: NameOf(inTurn[0])),
+                        $" ({busy} headless session(s) still in a turn after {wait.TotalMinutes:0.#} min; none was interrupted)");
                     throw new TurnsBusyException(busy, wait);
                 }
-                var (inTurn, held) = current.SuspendIdle([.. Connected(current).Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
+                (inTurn, var held) = current.SuspendIdle([.. Connected(current).Where(k => holds.All(h => h.Request != k.Key)).Select(k => (k.Key, k.Value))]);
                 holds.AddRange(held);
                 Holding(held);
                 busy = inTurn.Count;

@@ -842,6 +842,31 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Contains(lines, l => l.StartsWith($"not stopping for the update yet: {refusals[0].Says()}: 1 suspended keeper(s) could not be asked to end", StringComparison.Ordinal));
     }
 
+    // #8389 review (Jx1): a person's update that waited out its bound reports the turn it waited for, named, as SuspendForUpdateAsync's busy
+    // turn does, so the app says which session held it up and not only how many.
+    [Fact]
+    public async Task A_persons_update_past_its_bound_reports_the_turn_it_waited_for_by_name()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = new DateTimeOffset(2026, 12, 21, 21, 0, 0, TimeSpan.Zero);
+        var (lines, refusals) = (new List<string>(), new List<AgentBridge.Local.StopRefusal>());
+        var headless = Open(clock: () => now, log: lines.Add);
+        headless.StopRefused = refusals.Add;
+        var busy = await Named(headless);
+        headless.SessionName = s => s == busy.Session ? "SG Builder" : null;
+        Turn(busy.Session);
+
+        var waiting = headless.HoldTurnsAsync(TimeSpan.FromMinutes(10));
+        await Until(() => headless.TurnWaiting is not null);
+        Assert.Empty(refusals);
+        now = now.AddMinutes(10);
+        Assert.Equal(1, (await Assert.ThrowsAsync<TurnsBusyException>(() => waiting)).Busy);
+
+        var refused = Assert.Single(refusals);
+        Assert.Equal((AgentBridge.Local.StopRefusalKind.HeadlessTurn, busy.Session, "SG Builder"), (refused.Kind, refused.Session, refused.Name));
+        Assert.Contains(lines, l => l == $"not stopping for the update yet: {refused.Says()} (1 headless session(s) still in a turn after 10 min; none was interrupted)");
+    }
+
     // A launcher with what it logs and the refusals it reports.
     (HeadlessLauncher, List<string>, List<AgentBridge.Local.StopRefusal>) Refusing()
     {
