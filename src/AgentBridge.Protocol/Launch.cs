@@ -68,7 +68,8 @@ public static partial class LaunchProtocol
         // A role is matched exactly against launch.workerMcp and names MCP servers to start, so
         // only a plain name is taken.
         // `login` or a named token's name (docs/design/agent-accounts.md); never echoed, as it is checked before anything logs it.
-        if (launch.Account is not null && !AccountName().IsMatch(launch.Account)) { return "the account is not login or a token name (1-64 of A-Za-z0-9 . _ -, starting with a letter or digit)"; }
+        // `default` in any case and `login` in any other case are reserved, so neither names a token.
+        if (launch.Account is not null && (!AccountName().IsMatch(launch.Account) || Reserved(launch.Account))) { return "the account is not login or a token name (1-64 of A-Za-z0-9 . _ -, starting with a letter or digit)"; }
         if (launch.Role is not null && !RoleName().IsMatch(launch.Role)) { return $"'{Cut(launch.Role)}' is not a role name; use letters, digits and hyphens, at most {MaxRole}"; }
         if (launch.CoordinatorRole is not null && !RoleName().IsMatch(launch.CoordinatorRole)) { return $"'{Cut(launch.CoordinatorRole)}' is not a coordinator role name; use letters, digits and hyphens, at most {MaxRole}"; }
         if (launch.CoordinatorRole is not null && (launch.Resume is not null || launch.Transfer is not null)) { return "a coordinator role is for a new session"; }
@@ -171,6 +172,10 @@ public static partial class LaunchProtocol
 
     [GeneratedRegex(@"\A[A-Za-z0-9][A-Za-z0-9._-]{0,63}\z")]
     private static partial Regex AccountName();
+
+    static bool Reserved(string account) =>
+        string.Equals(account, "default", StringComparison.OrdinalIgnoreCase)
+        || (string.Equals(account, "login", StringComparison.OrdinalIgnoreCase) && account != "login");
 
     [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")]
     private static partial Regex RoleName();
