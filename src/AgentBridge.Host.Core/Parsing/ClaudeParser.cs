@@ -75,7 +75,9 @@ internal sealed class ClaudeParser(SessionState state, TimeProvider time) : Tran
 
     protected override IReadOnlyList<byte[]> SkimMarkers => Markers;
 
-    static readonly byte[] AssistantEntry = Marker("\"type\":\"assistant\"");
+    // The bare token, as the markers above, so JSON spaced after a colon still matches; the
+    // sidechain check only saves parsing: Skimmed drops a delegate's entry however it is spaced.
+    static readonly byte[] AssistantEntry = Marker("\"assistant\"");
     static readonly byte[] Sidechain = Marker("\"isSidechain\":true");
 
     // As Copilot's: while the session needs sign-in or an error is still unanswered, the main

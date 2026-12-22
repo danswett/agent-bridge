@@ -117,11 +117,15 @@ public sealed class ClaudeApiErrorTests
     [InlineData("authentication_failed", 401, false, AttentionKind.SignInNeeded)]
     [InlineData("authentication_failed", 401, true, null)]
     [InlineData("rate_limit", 429, false, AttentionKind.Error)]
-    public async Task An_api_error_before_the_parsed_tail_is_still_read_with_whatever_cleared_it(string error, int status, bool answered, AttentionKind? expected)
+    [InlineData("authentication_failed", 401, true, null, true)]
+    public async Task An_api_error_before_the_parsed_tail_is_still_read_with_whatever_cleared_it(string error, int status, bool answered, AttentionKind? expected, bool spaced = false)
     {
         await using var w = new Watched(tailBytes: 4096);
         var lines = new List<string> { Claude.User("Go", 1), ApiError(2, error, status) };
-        if (answered) { lines.Add(Claude.Assistant(3, "end_turn", Claude.Text("Done."))); }
+        // Valid JSON spaced after the colon (#7291 review) is skimmed too: the marker is the bare token.
+        var reply = Claude.Assistant(3, "end_turn", Claude.Text("Done."));
+        if (spaced) { reply = reply.Replace("\"type\":\"assistant\"", "\"type\": \"assistant\"", StringComparison.Ordinal); }
+        if (answered) { lines.Add(reply); }
         lines.AddRange(Enumerable.Range(0, 40).Select(i => Delegate(10 + i)));
 
         var session = await w.After([.. lines]);
