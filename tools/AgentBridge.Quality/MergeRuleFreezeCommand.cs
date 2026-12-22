@@ -10,12 +10,12 @@ namespace AgentBridge.Quality;
 static class MergeRuleFreezeCommand
 {
     const string Usage = """
-          merge-rule-freeze --repository OWNER/REPO [--now TIME] [--success-minutes 90] [--queued-minutes 30]
+          merge-rule-freeze --repository OWNER/REPO [--now TIME] [--success-minutes 90] [--queued-minutes 30 (under 360)]
               Read-only merge-rule freeze alarm. Exit 1 when no merge-rule judge succeeded in
               the window, a run did not start (startup failure, or no job), or a job waited
               with no runner too long; unreadable evidence also fails. Exit 0 otherwise.
         """;
-    static readonly string[] Active = ["queued", "pending", "waiting", "in_progress"];
+    static readonly string[] Active = ["requested", "queued", "pending", "waiting", "in_progress"];
     static readonly string[] Waiting = ["queued", "pending", "waiting"];
     static readonly string[] Judges = ["merge-rule-sweep-v1", "merge-rule-scoped-v1"];
     static readonly string[] Downstream = ["merge-step-v1", "merge-carry-v1"]; // wait on their own locks after the judge
@@ -42,7 +42,7 @@ static class MergeRuleFreezeCommand
         if (!options.TryGetValue("--repository", out var repo) ||
             !Regex.IsMatch(repo, @"\A[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*\z") ||
             !Minutes(options, "--success-minutes", 90, out var successMinutes) ||
-            !Minutes(options, "--queued-minutes", 30, out var queuedMinutes))
+            !Minutes(options, "--queued-minutes", 30, out var queuedMinutes) || queuedMinutes >= GhostMinutes)
             return Refuse(output);
         var at = now ?? DateTimeOffset.UtcNow;
         if (options.TryGetValue("--now", out var stamp) &&
@@ -95,7 +95,7 @@ static class MergeRuleFreezeCommand
             findings.Add($"no merge-rule judge has succeeded for {Whole(quiet)} min; the limit is {successMinutes} min");
 
         foreach (var run in Read(Runs("status=startup_failure&per_page=10"), "workflow_runs"))
-            if (Age(run, "created_at") <= successMinutes)
+            if (Attempt(run) <= successMinutes)
                 findings.Add($"run {Id(run)} did not start (startup_failure, zero jobs): merge-rule.yml may be invalid");
 
         var pages = Active.Select(s => Read(Runs($"status={s}&per_page=100"), "workflow_runs")).ToList();

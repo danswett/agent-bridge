@@ -16,6 +16,7 @@ public sealed class MergeRuleFreezeCommandTests
         {
             [Success] = [WorkflowRun(1, "completed")],
             [Runs + "status=startup_failure&per_page=10"] = [],
+            [Runs + "status=requested&per_page=100"] = [],
             [Runs + "status=queued&per_page=100"] = [],
             [Runs + "status=pending&per_page=100"] = [],
             [Runs + "status=waiting&per_page=100"] = [],
@@ -84,10 +85,12 @@ public sealed class MergeRuleFreezeCommandTests
     public void A_recent_startup_failure_is_red_but_an_old_one_is_not()
     {
         var f = new Fake();
-        f.Lists[Runs + "status=startup_failure&per_page=10"] = [WorkflowRun(8, "completed", created: 20), WorkflowRun(9, "completed", created: 200)];
+        f.Lists[Runs + "status=startup_failure&per_page=10"] = [WorkflowRun(8, "completed", created: 20), WorkflowRun(9, "completed", created: 200),
+            WorkflowRun(7, "completed", created: 2000, started: 20)];
         var (code, text) = f.Run();
         Assert.Equal(1, code);
         Assert.Contains("run 8 did not start (startup_failure, zero jobs)", text);
+        Assert.Contains("run 7 did not start (startup_failure, zero jobs)", text);
         Assert.DoesNotContain("run 9", text);
     }
 
@@ -97,6 +100,7 @@ public sealed class MergeRuleFreezeCommandTests
         var f = new Fake();
         f.Lists[Runs + "status=pending&per_page=100"] = [WorkflowRun(10, "pending", created: 31), WorkflowRun(11, "pending", created: 29)];
         f.Lists[Runs + "status=waiting&per_page=100"] = [WorkflowRun(12, "waiting", created: 300), WorkflowRun(13, "waiting", created: 1868)];
+        f.Lists[Runs + "status=requested&per_page=100"] = [WorkflowRun(14, "requested", created: 45)];
         f.Jobs[12] = [Job("merge-rule-sweep-v1", "waiting", 299)];
         f.Jobs[1] = [Job("merge-rule-sweep-v1", "completed", 12, "skipped", 10)];
         var (code, text) = f.Run();
@@ -104,6 +108,7 @@ public sealed class MergeRuleFreezeCommandTests
         Assert.Contains("no merge-rule judge (merge-rule-sweep-v1 or merge-rule-scoped-v1) succeeded in the last 10 successful runs", text);
         Assert.Contains("run 10 (status) has been pending for 31 min with zero jobs: admission is held", text);
         Assert.Contains("job merge-rule-sweep-v1 of run 12 has been waiting for 299 min behind a concurrency lock or environment", text);
+        Assert.Contains("run 14 (status) has been requested for 45 min with zero jobs: admission is held", text);
         Assert.DoesNotContain("run 11", text);
         Assert.DoesNotContain(f.Called, p => p.Contains("/runs/13/"));
     }
@@ -142,6 +147,7 @@ public sealed class MergeRuleFreezeCommandTests
     [Theory]
     [InlineData("--repository")]
     [InlineData("--repository", "o/r", "--queued-minutes", "0")]
+    [InlineData("--repository", "o/r", "--queued-minutes", "360")]
     [InlineData("--repository", "o/r", "--success-minutes", "x")]
     [InlineData("--repository", "o/r", "--bogus", "1")]
     public void Bad_arguments_exit_2_without_reading(params string[] args)
