@@ -130,9 +130,9 @@ internal sealed class TranscriptTail(string path, SessionSourceOptions options)
         var restart = !_started;
         if (_started)
         {
-            if (length < _offset || !AnchorStillMatches(stream)) { restart = true; }
-            // A read that parsed and then failed before capturing its anchor has none: take it now.
-            else if (length == _offset) { _anchorLength = _anchorLength == 0 ? ReadAnchor(stream, _offset, _anchor) : _anchorLength; return TailOutcome.Unchanged; }
+            // A read that parsed and then failed before capturing its anchor has none: a same-size rewrite could not be told, so it is read again.
+            if (length < _offset || (_anchorLength == 0 && _offset > 0) || !AnchorStillMatches(stream)) { restart = true; }
+            else if (length == _offset) { return TailOutcome.Unchanged; }
         }
         if (restart)
         {

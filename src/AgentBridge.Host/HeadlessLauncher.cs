@@ -531,8 +531,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             // A commit that won the race (accepted under the claim, or Committed removed it first) is a resume, not a failure.
             if (why is not null && Abandon(start.Key, waiting) && pending.TryRemove(new(start.Key, waiting)))
             {
-                // Still loading past ResumeWait: its keeper is ended too, so it never names the session it gave up.
-                if (!Gone(waiting) && waiting.Keeper is { } slow && !End(start.Key, slow, "loaded no session in time")) { unended[start.Key] = slow; }
+                // Still loading past ResumeWait: its keeper is ended too, so it never names the session it gave up. Ending only requests
+                // the exit, so it is kept until alive says it has gone, whatever End returned.
+                if (!Gone(waiting) && waiting.Keeper is { } slow) { End(start.Key, slow, "loaded no session in time"); unended[start.Key] = slow; }
                 return Failed(why, nonce);
             }
         }
