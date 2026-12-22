@@ -284,7 +284,8 @@ switch (command)
         {
             await using var source = new SessionSource(options);
             await source.RefreshAsync();
-            Console.WriteLine(JsonSerializer.Serialize(new SessionList(source.Snapshot(), source.Revision, null, source.Held), pretty));
+            // A debug dump: question.input (sensitive) is never in it, whoever runs it.
+            Console.WriteLine(JsonSerializer.Serialize(SensitiveFields.ForOthers(new SessionList(source.Snapshot(), source.Revision, null, source.Held)), pretty));
             return 0;
         }
     case "get" when arguments.Count > 1:
@@ -292,7 +293,7 @@ switch (command)
             await using var source = new SessionSource(options);
             await source.RefreshAsync();
             var session = source.Get(arguments[1]);
-            Console.WriteLine(session is null ? "{\"missing\":true}" : JsonSerializer.Serialize(session, pretty));
+            Console.WriteLine(session is null ? "{\"missing\":true}" : JsonSerializer.Serialize(SensitiveFields.ForOthers(session), pretty));
             if (session is null) { Console.Error.WriteLine("agent-bridge-host get: session not found."); }
             return session is null ? 1 : 0;
         }
@@ -334,8 +335,10 @@ switch (command)
             var json = Flag("--json");
             try
             {
-                await foreach (var ev in subscription.Events.ReadAllAsync(stop.Token))
+                await foreach (var raw in subscription.Events.ReadAllAsync(stop.Token))
                 {
+                    // A debug stream, as `sessions` and `get`: question.input (sensitive) is never in it, whoever runs it.
+                    var ev = raw.Data is Session session ? raw with { Data = SensitiveFields.ForOthers(session) } : raw;
                     Console.WriteLine(json ? JsonSerializer.Serialize(new { ev = ev.Name, data = ev.Data }, ProtocolJson.Options) : SessionCommands.Describe(ev));
                 }
             }
