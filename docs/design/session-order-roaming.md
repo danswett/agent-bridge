@@ -255,7 +255,9 @@ No automatic group creation, role-name grouping or special treatment of any grou
 
 **Phase 1 (grantless, Dec 16, 2026; #4977 R9).** The PWA keys a row whose session holds a role
 seat by that role (`role-seats.js`), so a successor seated in the same role takes the row's
-position, pin and group. The key is spelled `role`, a line feed and the ROLE ID: the v1 order
+position, pin and group. The key is spelled `role`, a line feed and `account/roleId`, the seat's
+account then its role ID. A role ID is the same in every account, so the account part keeps one
+account from inheriting another account's row, pin and group. The v1 order
 record's row key is a host and a session (order-records.md §3), so `role` stands as a reserved
 host and the row roams with no schema change. The evidence is the relay's seat store (person
 `seat-read`, `roleSeatsV1`): only the machine hosting a session can claim a seat for it, fenced
