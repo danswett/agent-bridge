@@ -261,7 +261,9 @@ Check 'the update lab harness parses, bounds every wait and reports only fixed c
     $harness = Get-Content $path -Raw
     Assert ($harness -notmatch '\.WaitForExit\(\)|Start-Process[^\r\n]*-Wait\b|Wait-Process|while \(\$true\)') 'a wait with no bound'
     Assert ($harness -notmatch "throw '(?!lab:[a-z0-9-]+'|acceptance relay was not empty and healthy')") 'a failure that is not a fixed code'
-    Assert ($harness -notmatch 'Copy-Item') 'the harness must not copy the product''s logs into what is uploaded'
+    # Only the lab's own feeds and the candidate's publish folder are ever copied: never the product's logs or data.
+    $copies = @([regex]::Matches($harness, '(?m)^.*Copy-Item.*$') | ForEach-Object { $_.Value.Trim() })
+    Assert (-not ($copies | Where-Object { $_ -cnotin 'Copy-Item $publish $bad -Recurse', 'Copy-Item $feed (Join-Path $to ''releases'') -Recurse' })) 'the harness copies something other than its own feeds'
     Assert ($harness -notmatch '(?<!@)\(Get-LabProcess[^)]*\)\.Count') 'a count of what may be one process or none: strict mode refuses it'
     Assert ($harness -match '\[ValidateRange\(1, 60\)\]\[int\]\$WaitMinutes = 20') 'the wait for an update is not bounded at 20 minutes by default'
 }
@@ -290,6 +292,71 @@ Check 'an update lab stage records its phase, ends cleanly on failure and skips 
         Assert ($run.arch -eq 'arm64' -and @($run.updates).Count -eq 0 -and @($run.after).Count -eq 0) 'the run record is not the one the judge reads'
     }
     finally { Remove-Item -LiteralPath $out -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+Check 'the update lab stages its faults on files the product really reads, and only there' {
+    $harness = Get-Content (Join-Path $PSScriptRoot 'update-lab.ps1') -Raw
+    $src = [IO.Path]::Combine($PSScriptRoot, '..', '..', 'src')
+    $owner = Get-Content ([IO.Path]::Combine($src, 'AgentBridge.App.Core', 'HostManager.InstallOwnership.cs')) -Raw
+    Assert ($owner -match 'Path\.Combine\(layout\.ProfileFolder, "host\.update\.json"\)') 'the app keeps its install record somewhere else'
+    Assert ($owner -match 'record InstallOwnership\(string Id, string User, string Installation, string ProfileFolder, InstallHost\? Host,\s+bool Stopped = false,') 'the install record has other fields than the lab plants'
+    Assert ($harness -match "Join-Path \`$dataRoot 'default' 'host\.update\.json'") 'the lab plants the install record somewhere else'
+    Assert ((Get-Content ([IO.Path]::Combine($src, 'AgentBridge.Host', 'AgentBridge.Host.csproj')) -Raw) -match '<AssemblyName>agent-bridge-host</AssemblyName>') 'the host''s assembly has another name than the one the bad release overwrites'
+    $pack = Get-Content ([IO.Path]::Combine($PSScriptRoot, '..', '..', 'build', 'pack-app.ps1')) -Raw
+    Assert ($pack -match "Publish 'src/AgentBridge\.Host/AgentBridge\.Host\.csproj' \`$hostFlags" -and $pack -match "\`$hostFlags = @\('--self-contained'\)") 'the host is no longer published as files beside the app: overwriting its assembly may not be what makes it exit'
+    Assert ((Get-Content ([IO.Path]::Combine($src, 'AgentBridge.App', 'MainWindow.xaml.cs')) -Raw) -match 'AppWindow\.Closing \+=') 'closing the window is no longer the app''s to turn into the tray'
+    # The plan's staging names are the ones this script knows, and the cases it accepts are the judge's.
+    $known = @([regex]::Matches($harness, "(?m)^        (?:'([a-z-]+)'|\{ \`$_ -in '([a-z-]+)', '([a-z-]+)' \}) \{") | ForEach-Object { $_.Groups[1..3].Value } | Where-Object { $_ } | Sort-Object)
+    Assert (($known -join ' ') -eq 'damage-feed end-app end-host-when-downloaded fill-feed plant-install-record plant-partial-package to-tray') "the staging steps are: $known"
+}
+
+Check 'the update lab''s staging changes only what it says, and refuses what it does not know' {
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'update-lab.ps1'), [ref]$null, [ref]$null)
+    foreach ($f in $ast.FindAll({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in 'Get-LabProcess', 'Wait-Lab', 'Invoke-LabStaging' }, $false)) {
+        . ([scriptblock]::Create($f.Extent.Text))
+    }
+    $Out = Join-Path ([IO.Path]::GetTempPath()) "update-lab-test-$([guid]::NewGuid().ToString('N'))"
+    $installDir = Join-Path $Out 'install'
+    $dataRoot = Join-Path $Out 'data'
+    try {
+        $feed = Join-Path $Out 'n/releases'
+        $null = New-Item -ItemType Directory $feed, (Join-Path $dataRoot 'default')
+        $package = [byte[]](0..999 | ForEach-Object { $_ % 251 })
+        [IO.File]::WriteAllBytes((Join-Path $feed 'Lab-1.2.3-full.nupkg'), $package)
+        Set-Content (Join-Path $feed 'releases.win.json') '{"Assets":[]}'
+        $listing = { param($d) @(Get-ChildItem $d | ForEach-Object { "$($_.Name) $($_.Length)" }) -join '; ' }
+
+        Invoke-LabStaging 'fill-feed' ''
+        Assert ((& $listing (Join-Path $Out 'later/releases')) -eq (& $listing $feed)) 'the feed that comes back is not the one that was packed'
+        Assert (-not (Compare-Object $package ([IO.File]::ReadAllBytes((Join-Path $Out 'later/releases/Lab-1.2.3-full.nupkg'))))) 'the feed that comes back was changed'
+
+        Invoke-LabStaging 'damage-feed' ''
+        Assert ((& $listing (Join-Path $Out 'damaged/releases')) -eq (& $listing $feed)) 'the damaged feed differs in more than bytes'
+        $damaged = [IO.File]::ReadAllBytes((Join-Path $Out 'damaged/releases/Lab-1.2.3-full.nupkg'))
+        $changed = @(0..999 | Where-Object { $damaged[$_] -ne $package[$_] })
+        Assert ($changed.Count -eq 64 -and $changed[0] -eq 500 -and $changed[-1] -eq 563) "the damage is $($changed.Count) bytes from $($changed | Select-Object -First 1)"
+        Assert ((Get-Content (Join-Path $Out 'damaged/releases/releases.win.json') -Raw) -eq (Get-Content (Join-Path $feed 'releases.win.json') -Raw)) 'the damaged feed''s index was changed: it must still give the checksum of what was packed'
+        Assert (-not (Compare-Object $package ([IO.File]::ReadAllBytes((Join-Path $feed 'Lab-1.2.3-full.nupkg'))))) 'the good feed was damaged too'
+
+        Invoke-LabStaging 'plant-partial-package' ''
+        $half = [IO.File]::ReadAllBytes((Join-Path $installDir 'packages/Lab-1.2.3-full.nupkg'))
+        Assert ($half.Length -eq 500 -and -not (Compare-Object $half $package[0..499])) 'the partial package is not the first half of the real one'
+
+        if ($IsWindows) {
+            Invoke-LabStaging 'plant-install-record' ''
+            $record = Get-Content (Join-Path $dataRoot 'default/host.update.json') -Raw | ConvertFrom-Json
+            Assert ((@($record.PSObject.Properties.Name) -join ' ') -ceq 'Id User Installation ProfileFolder Host Stopped') 'the planted record is not the one the app writes'
+            Assert ($record.Id -match '^[0-9a-f]{32}$' -and $record.User -match '^S-1-' -and $record.Installation -eq (Join-Path $installDir 'current') -and $record.ProfileFolder -eq (Join-Path $dataRoot 'default') -and
+                $null -eq $record.Host -and $record.Stopped -eq $false) 'the planted record names another installation'
+            $again = try { Invoke-LabStaging 'plant-install-record' ''; '' } catch { $_.Exception.Message }
+            Assert ($again -eq 'lab:install-record-present') 'a record already there was overwritten'
+        }
+        $unknown = try { Invoke-LabStaging 'restart-windows' ''; '' } catch { $_.Exception.Message }
+        Assert ($unknown -eq 'lab:unknown-staging') 'a staging step the harness does not know was accepted'
+        $twice = try { Invoke-LabStaging 'damage-feed' ''; '' } catch { 'refused' }
+        Assert ($twice -eq 'refused') 'a feed was damaged over one already there'
+    }
+    finally { Remove-Item -LiteralPath $Out -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
 Check 'the update lab runs a second time only when the first attempt left no pass and no fail' {
