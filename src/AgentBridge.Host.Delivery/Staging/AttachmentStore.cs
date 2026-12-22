@@ -23,6 +23,12 @@ public sealed class AttachmentOptions
     // sent in chunks over a direct channel, are on disk.
     public int MaxHeld { get; init; } = 32;
 
+    // Of those, how many agents' files (peer "agent:...") may hold at once, together and per
+    // sending agent, so agents can never take the slots a person's uploads need.
+    public int MaxHeldByAgents { get; init; } = 16;
+
+    public int MaxHeldPerAgent { get; init; } = AttachmentLimits.PerReply;
+
     // Bytes of large attachments held at once on disk in the private folder: fetched or being
     // fetched from the blob store, or arriving in chunks over a direct channel.
     public long MaxHeldBlobBytes { get; init; } = 1024L * 1024 * 1024;
@@ -80,9 +86,10 @@ internal sealed class Held(string peer, AttachmentStart start, byte[] sha256)
 
     public static bool OnDisk(AttachmentStart start) => start.Blob is not null || start.Size > AttachmentLimits.Bytes;
 
+    // A blob is only where the bytes come from, and they are checked against the sha256 either way: one started again with
+    // another blob (a sender's retry seals its files afresh) is the same attachment, fetched once, from the blob it first named.
     public static bool Same(AttachmentStart a, AttachmentStart b) =>
-        a.Size == b.Size && a.Name == b.Name && string.Equals(a.Sha256, b.Sha256, StringComparison.Ordinal)
-        && string.Equals(a.Blob?.Id, b.Blob?.Id, StringComparison.Ordinal) && string.Equals(a.Blob?.Key, b.Blob?.Key, StringComparison.Ordinal);
+        a.Size == b.Size && a.Name == b.Name && string.Equals(a.Sha256, b.Sha256, StringComparison.Ordinal) && (a.Blob is null) == (b.Blob is null);
 }
 
 // Attachments reserved for one reply, until it is typed or not.
@@ -119,6 +126,7 @@ public sealed partial class AttachmentStore : IDisposable
     readonly AttachmentOptions options;
     readonly Action<string> log;
     readonly IBlobSource? blobs;
+    const string AgentPeer = "agent:";
     readonly Lock gate = new();
     readonly Dictionary<Guid, Held> held = [];
     // Attachments a typed reply has used: starting one again (a client resending after a lost
@@ -193,6 +201,17 @@ public sealed partial class AttachmentStore : IDisposable
             if (held.Count >= options.MaxHeld)
             {
                 throw new InvalidOperationException($"the host is already holding {options.MaxHeld} attachments; send or remove some first");
+            }
+            if (peer.StartsWith(AgentPeer, StringComparison.Ordinal))
+            {
+                if (held.Values.Count(x => x.Peer == peer) >= options.MaxHeldPerAgent)
+                {
+                    throw new InvalidOperationException($"the host is already holding {options.MaxHeldPerAgent} attachments from this agent; send or remove some first");
+                }
+                if (held.Values.Count(x => x.Peer.StartsWith(AgentPeer, StringComparison.Ordinal)) >= options.MaxHeldByAgents)
+                {
+                    throw new InvalidOperationException($"the host is already holding {options.MaxHeldByAgents} attachments from agents; send or remove some first");
+                }
             }
             var item = new Held(peer, start, Attachments.Sha256(start.Sha256)!) { Touched = Now };
             if (start.Blob is not null) { BeginFetch(item); }
@@ -397,6 +416,9 @@ public sealed partial class AttachmentStore : IDisposable
                 if (h.Failed is { } failed) { return (null, $"attachment {Short(r.Id)} could not be fetched: {failed}"); }
                 if (!h.Complete) { return (null, $"attachment {Short(r.Id)} has not finished arriving; send it again"); }
                 if (h.Claimed) { return (null, $"attachment {Short(r.Id)} is being sent with another reply"); }
+                if (r.Signed is { } s && (s.Size != h.Start.Size || !string.Equals(s.Name, h.Start.Name, StringComparison.Ordinal)
+                    || !string.Equals(s.Sha256, h.Start.Sha256, StringComparison.Ordinal)))
+                { return (null, $"attachment {Short(r.Id)} is not the file the message names; send it again"); }
                 taken.Add(h);
             }
             foreach (var h in taken) { h.Claimed = true; }
