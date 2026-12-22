@@ -30,3 +30,16 @@ test('a Fleet card\'s health is the roster band and its time, never a figure; an
   assert.deepEqual(band(undefined), { word: 'not-measured', state: null, measuredAt: null });
   assert.equal(band({ value: '87%', state: 'fresh' }).word, 'not-measured');
 });
+
+test('a Fleet card keeps the record\'s completeness: a legacy companion is partial, with its total', () => {
+  const rows = Array.from({ length: 64 }, (_, i) => ({ id: `s${i}`, state: 'idle' }));
+  const partial = rosterCard(entry({ truncated: true, total: 100, sessions: rows }));
+  assert.equal(partial.sessions.length, 64);
+  assert.deepEqual([partial.complete, partial.total], [false, 100]);
+  const held = rosterCard(entry({ truncated: true, sessions: [] }));
+  assert.deepEqual([held.complete, held.total], [false, null], 'a discovery hold has no total and is never absence');
+  const whole = rosterCard(entry({ sessions: [] }));
+  assert.deepEqual([whole.complete, whole.total], [true, null]);
+  assert.equal(rosterCard(entry({ truncated: true, total: -1, sessions: [] })).total, null);
+  assert.equal(rosterCard(entry({ truncated: true, total: '9', sessions: [] })).total, null);
+});

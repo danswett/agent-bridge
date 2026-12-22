@@ -17,7 +17,10 @@ export function rosterCard(entry) {
     id: String(s.id), title: text(s.name), running: running(s.state),
     model: text(s.model), effort: text(s.effort), context: text(s.contextTier),
   }));
-  return { sessions, health: loadBand(record.health?.load) };
+  // A legacy companion or a discovery hold is partial (roster.md, Dual view): its rows are not all.
+  const complete = record.truncated !== true;
+  const total = !complete && Number.isInteger(record.total) && record.total >= 0 ? record.total : null;
+  return { sessions, health: loadBand(record.health?.load), complete, total };
 }
 
 // The host's health band and when it was measured; never a figure (roster.md, `health.load`).

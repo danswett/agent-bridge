@@ -118,6 +118,28 @@ test('a Fleet Running list shows the first five, then Show all N, and all once a
   assert.equal(byClass(runningTile(sessions.slice(0, 5)), 'tile-running-all').length, 0);
 });
 
+test('a complete roster with no sessions reads No sessions running, never the host\'s own count', () => {
+  const drawn = runningTile([], { roster: { complete: true, total: null } });
+  assert.equal(text(byClass(drawn, 'tile-running-toggle')[0]), 'Running, No sessions running');
+  assert.equal(elements(drawn, 'li').length, 0);
+});
+
+test('a partial roster says its counts are partial and how many of the total it lists', () => {
+  const sessions = Array.from({ length: 64 }, (_, i) => held('idle', { id: `s${i}` }));
+  const drawn = runningTile(sessions, { roster: { complete: false, total: 100 } });
+  const [toggle] = byClass(drawn, 'tile-running-toggle');
+  assert.equal(text(toggle), 'Running, 64 idle \u00b7 partial, 64 of 100');
+  const [all] = byClass(drawn, 'tile-running-all');
+  assert.equal(text(all), 'Show 64 of 100');
+  assert.equal(all.props['aria-label'], 'Show 64 of 100 running sessions on Test machine');
+  const untotalled = runningTile(sessions, { roster: { complete: false, total: null } });
+  assert.equal(text(byClass(untotalled, 'tile-running-toggle')[0]), 'Running, 64 idle \u00b7 partial');
+  assert.equal(text(byClass(untotalled, 'tile-running-all')[0]), 'Show 64 listed');
+  const said = (total) => text(byClass(runningTile([], { roster: { complete: false, total } }), 'tile-running-toggle')[0]);
+  assert.equal(said(300), 'Running, 300 sessions \u00b7 none listed');
+  assert.equal(said(null), 'Running, Partial \u00b7 none listed', 'a discovery hold is never read as absence');
+});
+
 for (const [name, sessions] of [['missing', undefined], ['empty', []]]) {
   test(`the Fleet Running disclosure invents no list or rows when session data is ${name}`, () => {
     const drawn = runningTile(sessions);
@@ -143,7 +165,7 @@ test('Fleet cards take Running rows and Health only from a live roster record, n
   const draw = vm.runInNewContext(`${pageSource}\nSessionsPage.prototype.drawMachines`, {
     renderMachines: (_list, o) => { options = o; return 1; },
     renderMachineTabs() {},
-    rosterCard: (e) => e.live ? { sessions: [{ id: 's', title: 'From the roster' }], health: { word: 'healthy' } } : null,
+    rosterCard: (e) => e.live ? { sessions: [{ id: 's', title: 'From the roster' }], health: { word: 'healthy' }, complete: true, total: null } : null,
   }, { filename: 'sessions-page.js' });
   const facts = () => null;
   const page = {
@@ -155,9 +177,11 @@ test('Fleet cards take Running rows and Health only from a live roster record, n
   assert.deepEqual(options.sessions('a').map((s) => s.title), ['From the roster']);
   assert.equal(options.facts, facts, 'the status line stays on the host facts');
   assert.equal(options.health('a').word, 'healthy');
+  assert.deepEqual({ ...options.roster('a') }, { complete: true, total: null }, 'a known-empty roster is not missing data');
   for (const id of ['b', 'unknown']) {
     assert.equal(options.sessions(id).length, 0, "a host's own list is never shown");
     assert.equal(options.health(id), null);
+    assert.equal(options.roster(id), null);
   }
 });
 
