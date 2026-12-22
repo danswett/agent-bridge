@@ -242,6 +242,21 @@ public sealed class LaunchOnceTests : IDisposable
         Assert.Equal((LaunchStatus.Refused, LaunchRow.ResumeFailedCode), (failed.Status, failed.Refused));
     }
 
+    // The first keeper of an adopted resume registers at the adopt nonce before its session/load: if it then exits without keeper.session,
+    // the row is marked resume-failed, so a replay never reports it as started.
+    [Fact]
+    public async Task An_adopted_resume_whose_keeper_registered_then_failed_to_load_is_marked_failed()
+    {
+        Restart();
+        var session = await Named();
+        var resume = Guid.NewGuid();
+        var (_, nonce) = await host.ResumeEndedAsync(resume, session, new AdoptSource(request, $"keeper-1 {session}"));
+        Assert.Null(store!.Register(resume, nonce!.Value, "keeper-2"));
+        Assert.True(store.FailResume(resume, nonce.Value));
+        var replay = (await host.ResumeEndedAsync(resume, session, new AdoptSource(request, $"keeper-1 {session}"))).Reply;
+        Assert.Equal((LaunchStatus.Refused, LaunchRow.ResumeFailedCode), (replay.Status, replay.Refused));
+    }
+
     // A headless launch at a fresh request whose keeper registered and named a session; its input is inbox-owned source the start.
     async Task<string> Named()
     {

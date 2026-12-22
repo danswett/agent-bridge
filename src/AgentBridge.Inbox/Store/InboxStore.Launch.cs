@@ -307,6 +307,8 @@ public sealed partial class InboxStore
             if (from is null) { Exec("INSERT INTO sessions VALUES($0, $1)", session, clock().UtcTicks); }
             Fault?.Invoke("before-adopt-commit");
             Commit();
+            // The adopt nonce is a resume's too: its first keeper registers before session/load and may still fail it (FailResume).
+            lock (resumes) { resumes.Add((requestId, nonce)); }
             Fault?.Invoke("after-adopt");
             return (string?)null;
         });
