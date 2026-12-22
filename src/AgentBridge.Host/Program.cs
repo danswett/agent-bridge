@@ -128,6 +128,7 @@ if (command == "grants") { return await GrantCommands.RunAsync(args, Identity.De
 if (command == "fleet" && args.Length > 1 && args[1] == "options") { return await FleetOptionsCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.Length > 1 && args[1] == "end") { return await FleetEndCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "list") { return await FleetListCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
+if (command == "review" && args.ElementAtOrDefault(1) == "read") { return await ReviewReadCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "resume") { return await AgentDoorCommands.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "roles") { return await FleetRoleCatalog.RunAsync(args, Identity.DefaultRoot, Console.Out, Console.Error); }
 if (command == "fleet" && args.ElementAtOrDefault(1) == "headless")
@@ -484,6 +485,7 @@ switch (command)
         Console.Error.WriteLine("       " + SeatClaimCommands.Usage);
         Console.Error.WriteLine("       " + SessionsFindCommands.Usage);
         Console.Error.WriteLine("       " + FleetListCommands.Usage);
+        Console.Error.WriteLine("       " + ReviewReadCommands.Usage);
         Console.Error.WriteLine("       " + StopCommands.Usage);
         Console.Error.WriteLine("       " + HeadlessCommands.Usage);
         Console.Error.WriteLine("       " + InboxCommands.Usage);
@@ -882,6 +884,7 @@ async Task<int> ServeAsync(HostHandover handover)
     // Clear and send (#804): the same approved devices, and off unless replies.clearAndSend is confirm.
     // #6866 step 4: a session launched into a catalog role claims its seat through this (the launch hook, LANE-NATIVE).
     using var roleSeats = new AgentBridge.Host.Fleet.RoleSeatClient(log: Log);
+    var reviewReader = new AgentBridge.Host.Fleet.ReviewRecordReader(agentCredentials);
     var replyClear = new ReplyClearConfirmations(identity.Key, settings.ClearAndSend,
         EscapedApprovals.Devices(settings.EscapedApprovalDevices, () => launcher.RemoteFolderTrust, () => launcher.TrustDevices), Log) { Trust = trustedPeers };
     // Before the connector, which launches from the card through it.
@@ -1455,7 +1458,7 @@ async Task<int> ServeAsync(HostHandover handover)
             keeperSession: new KeeperSessionOp(() => HostSettings.CurrentAgents(identity.Folder) is { Problem: null, Policy.HeadlessCopilot: true }, headless.Launch,
                 committed: headless.Committed, claim: headless.CommitClaimed, refusedNaming: (request, _) => agentCredentials?.RevokeLaunch(LaunchService.Provisional(request))),
             keeperAttention: new KeeperAttentionOp(headless.Launch, keeperAttentions),
-            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel))), Log); }
+            keeperQuestion: new KeeperQuestionOp(headless.Launch, headless.Questions), meter: hostMeter, loadReads: machineLoads, keeperTurns: headless.Channels, turnCancel: new(headless.Channels, inboxDelivery.Cancel), reviews: reviewReader)), Log); }
     catch (EndpointInUseException e)
     {
         Log(e.Message);
@@ -1477,18 +1480,23 @@ async Task<int> ServeAsync(HostHandover handover)
     }
     // Only now: a host stopped while starting, whose pipe the app could not reach, must start no
     // usage probe it would cut short on its way out, past the app's probe hold (#238 review).
-    usageMonitor?.Start();
-    await using var reaper = AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token,
-        credentials: agentCredentials, profile: profile);
-    reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
-    reaper.Start();
-    await using var rosterSnapshotJob = new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>
+    // One VM (#8602): timed, and started only while the host is not stopping.
+    var tail = new HostStartupTail(stop.Token, Log);
+    tail.Run("usage", () => usageMonitor?.Start());
+    await using var reaper = tail.Make("reaper", () => AgentBridge.Host.Reaping.SessionReaperHost.Create(identity.Folder, machine.Id, source, Log, stop.Token,
+        credentials: agentCredentials, profile: profile));
+    if (reaper is not null)
+    {
+        reaper.ReadStopIntents = () => AgentBridge.Host.Reaping.SessionReaperStopIntents.Read(agentAudit, Log);
+        tail.Run("reaper start", reaper.Start);
+    }
+    await using var rosterSnapshotJob = tail.Make("roster job", () => new AgentBridge.Host.Fleet.RosterSnapshotJob(identity.Folder, fleetRoster, () =>
     {
         var (settings, problem) = HostSettings.Load(identity.Folder);
         if (problem is not null) { throw new InvalidDataException("host config unavailable"); }
         return settings.FleetRosterSnapshot;
-    }, Log, stopping: stop.Token);
-    rosterSnapshotJob.Start();
+    }, Log, stopping: stop.Token));
+    if (rosterSnapshotJob is not null) { tail.Run("roster snapshot", rosterSnapshotJob.Start); }
     var hostVersion = HostVersion();
     diagnosticsJournal.Record(JournalEvents.HostStarted(hostVersion));
     var backoff = new ReconnectBackoff();
@@ -1501,7 +1509,7 @@ async Task<int> ServeAsync(HostHandover handover)
     Exception? stoppedBy = null;
     startGate.Serving();
     // Headless sessions an app update suspended: resumed now that their keepers can reach the pipe (none while it is off: they stay suspended).
-    if (local is not null) { launcher.ResumeSuspended(stop.Token); }
+    if (local is not null) { tail.Run("resume suspended", () => launcher.ResumeSuspended(stop.Token)); }
     void ResumeAfter(IReadOnlyList<AgentBridge.Inbox.Launch.KeeperProcess> ended) => _ = Task.Run(async () =>
     {
         try { await headless.KeepersEndedAsync(ended, stop.Token); }
@@ -1518,7 +1526,8 @@ async Task<int> ServeAsync(HostHandover handover)
         resume.Dispose();
         return null;
     };
-    lanePump?.Start();
+    tail.Run("lane pump", () => lanePump?.Start());
+    tail.Done();
     // The try covers the loop below; its body is left at its old indent so this stays a small diff.
     try
     {
@@ -1588,6 +1597,7 @@ async Task<int> ServeAsync(HostHandover handover)
             escapedApprovals.Attach(relay);
             replyClear.Attach(relay);
             roleSeats.Attach(relay);
+            reviewReader.Attach(relay);
             updates.Attach(relay);
             manage.Attach(relay);
             Log($"connected as {relay.Login} on {relayUri.Host}{(reconnects > 0 ? $", reconnect {reconnects}" : "")}");
@@ -1693,6 +1703,7 @@ async Task<int> ServeAsync(HostHandover handover)
             escapedApprovals.Attach(null);
             replyClear.Attach(null);
             roleSeats.Attach(null);
+            reviewReader.Attach(null);
             updates.Attach(null);
             manage.Attach(null);
         }

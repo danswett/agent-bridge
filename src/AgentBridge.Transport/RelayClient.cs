@@ -284,6 +284,9 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
         finally { rosterReads.TryRemove(id, out _); }
     }
 
+    // How long SeatRequestAsync waits for the relay's answer; a caller of a host that waits this long must outwait it.
+    public static readonly TimeSpan SeatRequestBudget = TimeSpan.FromSeconds(30);
+
     // One roleSeatsV1 request (docs/design/roster-seats-phase1.md "Wire"): message builds the frame from its id; the reply is
     // the relay's seat-result. Callers check the roleSeatsV1 capability first; an older relay never answers.
     public async Task<JsonElement> SeatRequestAsync(Func<long, object> message, CancellationToken ct = default)
@@ -294,7 +297,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
         try
         {
             await SendTextAsync(message(id), ct);
-            return await tcs.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            return await tcs.Task.WaitAsync(SeatRequestBudget, ct);
         }
         finally { seatRequests.TryRemove(id, out _); }
     }
@@ -526,8 +529,9 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
                         case "feedback-result":
                             if (blobRequests.TryRemove(j.GetProperty("id").GetInt64(), out var b)) { b.TrySetResult(j.Clone()); }
                             break;
+                        // reviewRecordsV1's review-result shares the seat requests' ids (review-records.md S1b).
                         // A custody message is answered as custody-result (subjectCustodyV1), on the same request IDs.
-                        case "seat-result" or "custody-result":
+                        case "seat-result" or "review-result" or "custody-result":
                             if (j.TryGetProperty("id", out var sid) && sid.TryGetInt64(out var skey) && seatRequests.TryRemove(skey, out var seat)) { seat.TrySetResult(j.Clone()); }
                             else { Unhandled?.Invoke(j.Clone()); }
                             break;
