@@ -3,6 +3,7 @@ import { HistoryView, shownParts } from './history-view.js';
 import { awayFrom } from './jump-latest.js';
 
 export const BOTTOM_TOLERANCE_PX = 4;
+const replied = (t) => shownParts(t).some((p) => p.kind === 'response' && p.text);
 const JUMP_LIMIT_MS = 1500;
 const streamedTurns = new WeakMap();
 
@@ -50,13 +51,15 @@ export class ScrollFollow {
   #unreadMarker = null;
   #unreadTurns = [];
   #knownTurns = new Set();
+  #repliedTurns = new Set();
+  #lateReplies = new Set();
   #unreadAnnounce = null;
   #announcedTurns = new Set();
   #announceTimer = null;
   #announceReady = false;
 
-  constructor(element, { input = element, content = () => element.children, scroll = (fn) => fn(), visible = () => element.getClientRects().length > 0, canFollow = () => true, canDefer = () => true, onFollow = () => {}, onPosition = () => {} } = {}) {
-    Object.assign(this, { element, input, content, scroll, visible, canFollow, canDefer, onFollow, onPosition });
+  constructor(element, { input = element, content = () => element.children, scroll = (fn) => fn(), visible = () => element.getClientRects().length > 0, canFollow = () => true, canDefer = () => true, onFollow = () => {}, onPosition = () => {}, onUnread = () => {} } = {}) {
+    Object.assign(this, { element, input, content, scroll, visible, canFollow, canDefer, onFollow, onPosition, onUnread });
     const { signal } = this.#listeners;
     element.addEventListener('scroll', () => this.read(), { signal, passive: true });
     for (const type of ['wheel', 'touchstart', 'touchmove', 'pointerdown', 'keydown']) {
@@ -143,7 +146,7 @@ export class ScrollFollow {
     onMove();
     this.scroll(() => {
       release = this.appScroll(() => {
-        if (this.#pending.size) { this.#rejoin(); }
+        if (this.#pending.size || this.#lateReplies.size) { this.#rejoin(); }
         el.scrollTo({ top: Math.max(0, el.scrollHeight - el.clientHeight), behavior });
       }, false);
     });
@@ -151,7 +154,7 @@ export class ScrollFollow {
     const finish = () => {
       if (ended.signal.aborted || this.#jump !== done) { return; }
       this.following = true;
-      if (this.#pending.size) { this.#rejoin(); }
+      if (this.#pending.size || this.#lateReplies.size) { this.#rejoin(); }
       if (ended.signal.aborted) { return; }
       done();
       this.scroll(() => { el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight); });
@@ -174,7 +177,7 @@ export class ScrollFollow {
   open() {
     this.following = true;
     this.resume();
-    if (this.#pending.size) { this.#rejoin(); } else { this.after(); }
+    if (this.#pending.size || this.#lateReplies.size) { this.#rejoin(); } else { this.after(); }
   }
 
   #rejoin() {
@@ -213,26 +216,32 @@ export class ScrollFollow {
       // Carried notices have their own id without advancing activity.turn.
       for (const t of snapshot.turns.slice(held + 1)) {
         if (!this.#knownTurns.has(t.id)) { this.#pending.add(t.id); }
+        // Drawn before the scroll back with no reply yet: its first reply is unread where it is.
+        else if (!this.#pending.has(t.id) && !this.#repliedTurns.has(t.id) && replied(t)) { this.#lateReplies.add(t.id); }
       }
     }
     this.#knownTurns = new Set(snapshot.turns.map((t) => t.id));
+    this.#repliedTurns = new Set(snapshot.turns.filter(replied).map((t) => t.id));
     // The held turn is kept as drawn only once activity has moved past it; until then it is still the live turn.
     if (!this.#pending.size || this.#rendered?.id !== id || this.#latest?.activity.turn === id) {
       this.#rendered = { id, turn: snapshot.turns.find((t) => t.id === id) };
     }
     const head = !this.#pending.size ? snapshot.turns : snapshot.turns.flatMap((t) => t.id === id ? (this.#rendered.turn ? [this.#rendered.turn] : []) : [t]);
-    if (!this.#pending.size) { return { ...snapshot, turns: head }; }
+    const late = snapshot.turns.filter((t) => this.#lateReplies.has(t.id));
+    if (!this.#pending.size) {
+      if (this.#lateReplies.size) { this.#unreadTurns = late; this.#drawUnread(); }
+      return { ...snapshot, turns: head };
+    }
     if (!this.#tail) {
       const view = new HistoryView();
-      this.#unreadAnnounce = h('span', { class: 'sr-only conversation-unread-announce', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
-      this.#announceReady = false;
-      this.#tail = { view, root: h('div', { class: 'stream' }, this.#unreadAnnounce, view.element) };
+      this.#tail = { view, root: h('div', { class: 'stream' }, view.element) };
       this.#tail.root.style.marginBlockStart = 'var(--ab-space-6)';
       this.element.append(this.#tail.root);
     }
     const turns = snapshot.turns.filter((t) => this.#pending.has(t.id)).map(streamedTurn);
     this.#tail.view.render({ ...snapshot, turns }, null, inline);
-    this.#unreadTurns = turns.filter((t) => shownParts(t).some((p) => p.kind === 'response' && p.text));
+    // Late replies were known before any turn the tail holds, so they come first in transcript order.
+    this.#unreadTurns = [...late, ...turns.filter(replied)];
     this.#tail.view.onSettled = () => this.#drawUnread();
     this.#drawUnread();
     return { ...snapshot, turns: head.filter((t) => !this.#pending.has(t.id)) };
@@ -243,7 +252,7 @@ export class ScrollFollow {
     this.#unreadMarker = null;
     if (!this.#unreadTurns.length) { this.#clearUnread(); return; }
     const id = this.#unreadTurns[0].id;
-    this.#unreadMarker = [...this.#tail.view.element.querySelectorAll('.history-turn')].find((el) => el.dataset.turn === id) ?? null;
+    this.#unreadMarker = [...this.element.querySelectorAll('.history-turn')].find((el) => el.dataset.turn === id) ?? null;
     this.#unreadMarker?.setAttribute('data-first-unread', '');
     if (!this.#unreadButton) {
       this.#unreadButton = h('button', { type: 'button', class: 'history-load conversation-unread', onclick: () => {
@@ -253,7 +262,9 @@ export class ScrollFollow {
         this.appScroll(() => this.scroll(() => target.scrollIntoView({ block: 'start', behavior: 'instant' })))();
       } });
       // Right under the scroller: from 760 the reply area is in flow below it, and the button stays over the transcript.
-      this.#unreadAnchor = h('div', { class: 'conversation-unread-anchor' }, this.#unreadButton);
+      this.#unreadAnnounce = h('span', { class: 'sr-only conversation-unread-announce', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
+      this.#announceReady = false;
+      this.#unreadAnchor = h('div', { class: 'conversation-unread-anchor' }, this.#unreadAnnounce, this.#unreadButton);
       this.element.after(this.#unreadAnchor);
     }
     this.#unreadButton.textContent = `${this.#unreadTurns.length} new \u00b7 Jump to first unread`;
@@ -263,6 +274,7 @@ export class ScrollFollow {
       for (const t of fresh) { this.#announcedTurns.add(t.id); }
       this.#say(fresh);
     }
+    this.onUnread(this.#unreadButton);
   }
 
   // Any owner reply in the batch is the one worth naming.
@@ -290,12 +302,15 @@ export class ScrollFollow {
     this.#announceTimer = null;
     this.#unreadMarker?.removeAttribute('data-first-unread');
     this.#unreadMarker = null;
+    const shown = !!this.#unreadAnchor;
     this.#unreadAnchor?.remove();
     this.#unreadAnchor = null;
     this.#unreadButton = null;
+    this.#unreadAnnounce = null;
     this.#unreadTurns = [];
+    this.#lateReplies.clear();
     this.#announcedTurns.clear();
-    if (this.#unreadAnnounce) { this.#unreadAnnounce.textContent = ''; }
+    if (shown) { this.onUnread(null); }
   }
 
   get questionHost() { return this.#pending.size ? this.#tail?.root : null; }

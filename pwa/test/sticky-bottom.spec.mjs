@@ -304,7 +304,9 @@ test('a carried notice that gets its first reply after the reader scrolls back i
   await expect(v.getByRole('button', { name: '1 new · Jump to first unread' })).toBeVisible();
   await expect(pane.locator('[data-first-unread]')).toHaveAttribute('data-turn', `${ID}-turn-13`);
   await expect(v.locator('.conversation-unread-announce')).toHaveText('Scheduled run replied. 1 new reply.');
-  expect(await position(pane)).toEqual(held);
+  // Earlier history may be drawn above meanwhile (scroll-anchored): the same paragraph stays at the same pixel.
+  const { text, y } = await position(pane);
+  expect({ text, y }).toEqual({ text: held.text, y: held.y });
 });
 
 // Scrolled more than a screen up with an unread reply, both pills show; neither may cover the other.

@@ -1829,6 +1829,10 @@ joined words at a separator, since a fact can carry a delegate's name (#286).
   person is scrolled back and offers "N new · Jump to first unread". It counts reply turns
   once, not streaming updates or prompts without replies, and jumps to the first in transcript
   order without rejoining the latest. Reaching the bottom clears the marker and count.
+  A prompt already drawn without a reply, such as a carried notice, counts as unread when its
+  first reply arrives after the scroll back, and stays where it was drawn. The button stands
+  above Jump to latest or Question waiting, whichever shows, and like Jump to latest is lifted
+  clear of a question's options or approval buttons, or hidden if nowhere clear is left.
   Deferred replies announce politely once per turn: "New reply" for the person's answer,
   "Scheduled run replied" for scheduled and notification replies, with the unread count.
   This does not complete turn-specific unread persistence, queued-owner states, missing-reply

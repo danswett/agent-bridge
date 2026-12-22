@@ -847,6 +847,8 @@ export class SessionCard {
       canDefer: () => !!this.historyStore && (!e.user.hidden || !e.prompt.hidden || !e.agentBlock.hidden),
       onFollow: () => this.update(this.#s),
       onPosition: (state) => this.#syncLatest(state),
+      // Drawn mid-render: placed clear of the answers and the pills under it before the next paint.
+      onUnread: (button) => { this.#unread = button; if (button) { cancelAnimationFrame(this.#jumpFrame); this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); } },
     });
     const foot = new CollapsingFoot({ view: this.view, slot: e.reply, bar: e.replyBar, copy: e.replyCopy, scroller: e.scroll, onCoverage: (height) => { const covered = `${height}px`; if (e.jumpRow.style.getPropertyValue('--jump-covered') !== covered) { e.jumpRow.style.setProperty('--jump-covered', covered); this.#placeJump(); } } });
     this.collapse = new CollapsingHeader({ view: this.view, head: e.head, top: e.top, bar: e.bar, scroller: e.scroll, foot });
@@ -2067,25 +2069,40 @@ export class SessionCard {
 
   #placeJump() {
     cancelAnimationFrame(this.#jumpFrame);
-    const e = this.els, jump = e.jump;
-    if (jump.hidden) { return; }
-    const rect = jump.getBoundingClientRect(), base = rect.bottom + (parseFloat(jump.style.marginBottom) || 0);
-    let bottom = base;
-    const controls = [...e.question.querySelectorAll(`${QUESTION_CONTROLS}, textarea`)].map((el) => el.getBoundingClientRect())
-      .filter((r) => r.width && r.height && r.left < rect.right && r.right > rect.left).sort((a, b) => b.top - a.top);
-    for (const r of controls) { if (r.top < bottom && r.bottom > bottom - rect.height) { bottom = r.top - 8; } }
-    jump.style.marginBottom = `${base - bottom}px`;
-    // A tall question can fill every safe position; its answers take precedence.
-    const hidden = bottom - rect.height < e.scroll.getBoundingClientRect().top + (this.collapse?.covered() ?? 0);
-    if (hidden && jump === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
-    jump.style.visibility = hidden ? 'hidden' : '';
+    const e = this.els;
+    // Each pill keeps clear of the question's answers; the unread button also of the pills under it.
+    let floor = (e.jump.hidden ? null : this.#clearOfAnswers(e.jump)) ?? Infinity;
+    if (this.#unread?.isConnected) {
+      if (!e.waiting.hidden) { floor = Math.min(floor, e.waiting.getBoundingClientRect().top - 8); }
+      this.#clearOfAnswers(this.#unread, floor);
+    }
     // Footer motion changes position, not size: keep checking until it settles.
     if (this.view.classList.contains('fanimating')) { this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); }
   }
 
+  // Where the pill ends at or under floor, lifted above any answer it would cover; then where a pill over it must end, or null if hidden.
+  #clearOfAnswers(pill, floor = Infinity) {
+    const e = this.els;
+    const rect = pill.getBoundingClientRect(), base = rect.bottom + (parseFloat(pill.style.marginBottom) || 0);
+    let bottom = Math.min(base, floor);
+    const controls = [...e.question.querySelectorAll(`${QUESTION_CONTROLS}, textarea`)].map((el) => el.getBoundingClientRect())
+      .filter((r) => r.width && r.height && r.left < rect.right && r.right > rect.left).sort((a, b) => b.top - a.top);
+    for (const r of controls) { if (r.top < bottom && r.bottom > bottom - rect.height) { bottom = r.top - 8; } }
+    pill.style.marginBottom = `${base - bottom}px`;
+    // A tall question can fill every safe position; its answers take precedence.
+    const hidden = bottom - rect.height < e.scroll.getBoundingClientRect().top + (this.collapse?.covered() ?? 0);
+    if (hidden && pill === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    pill.style.visibility = hidden ? 'hidden' : '';
+    return hidden ? null : bottom - rect.height - 8;
+  }
+
+  #unread = null;
+
   #syncWaiting() {
     const e = this.els, hidden = !this.#s?.question || this.#questionSeen || !e.jump.hidden;
     if (hidden && e.waiting === document.activeElement) { e.scroll.tabIndex = -1; e.scroll.focus({ preventScroll: true }); }
+    // Watched, not measured (see the observer): the unread button is placed over it in the next frame.
+    if (e.waiting.hidden !== hidden && this.#unread) { cancelAnimationFrame(this.#jumpFrame); this.#jumpFrame = requestAnimationFrame(() => this.#placeJump()); }
     e.waiting.hidden = hidden;
   }
 
