@@ -782,11 +782,11 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 // Copilot on #8626: a keeper suspended and asked to end is still shown until it disconnects.
                 if (store.Launch(request) is not { Session: { } session } row || !(row.Registered || row.Suspended)) { continue; }
                 // Silence counts only from when the turn opened (and from then if nothing was heard yet, never from a shown change);
-                // a failed transcript read keeps what was shown.
+                // a failed or missing transcript observation keeps what was shown (7HfpMf).
                 var opened = Channels.TurnOf(session, at) is { } turn && at - turn.Turn.Since >= DeafAfter ? turn.Turn.Since : (DateTimeOffset?)null;
                 var seen = opened is null ? null : observed?.Invoke(session);
                 var wasDeaf = shownKeepers.TryGetValue(session, out var was) && was.Deaf;
-                var silent = seen is { Read: false } ? wasDeaf : seen is { Asking: false, Tool: false } heard && at - (heard.LastEvent ?? opened!.Value) >= DeafAfter;
+                var silent = opened is not null && (seen is null or { Read: false } ? wasDeaf : seen is { Asking: false, Tool: false } heard && at - (heard.LastEvent ?? opened.Value) >= DeafAfter);
                 var deaf = silent && (wasDeaf || !newlyDeaf);
                 if (deaf && !wasDeaf)
                 {

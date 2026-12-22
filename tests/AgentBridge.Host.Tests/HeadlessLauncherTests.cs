@@ -1113,12 +1113,12 @@ public sealed class HeadlessLauncherTests : IDisposable
         var session = Store()!.Launch(request)!.Session!;
         var channel = new KeeperChannelsTests.Chan();
         headless.Channels.Registered(request, channel, "1.0.1");
-        var (heard, read) = (now - TimeSpan.FromMinutes(30), true);
+        var (heard, read, unseen) = (now - TimeSpan.FromMinutes(30), true, false);
         var opened = now.ToString("O");
         bool Deaf()
         {
             headless.Channels.Report(channel, KeeperChannelsTests.Turn(request, "acp-turn-1", opened), now);
-            headless.KeepersChanged("1.0.1", _ => (heard, false, false, read));
+            headless.KeepersChanged("1.0.1", _ => unseen ? null : (heard, false, false, read));
             return headless.KeeperOf(session)!.Value.Deaf;
         }
 
@@ -1131,6 +1131,9 @@ public sealed class HeadlessLauncherTests : IDisposable
         read = true;
         Assert.True(Deaf());
         read = false;
+        Assert.True(Deaf());
+        // 7HfpMf: no observation at all is not hearing the agent either.
+        (read, unseen) = (true, true);
         Assert.True(Deaf());
     }
 

@@ -27,7 +27,6 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     // Whether every question the agent may still be asking was parsed (HaVHz on #8643): a read that started past the
     // transcript's start saw none asked before it, until a turn starts in what it parsed.
     public bool QuestionsKnown { get; private set; } = true;
-    bool _skimming;
 
     void ILineSink.Record(TranscriptRecord record) => _record = record;
 
@@ -59,11 +58,10 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         {
             _line = line;
             _lineAt = Json.Time(d.RootElement, "timestamp");
-            _skimming = true;
             try { Count(d.RootElement); }
             // A backstop: text that still can't be read costs this record, never the session.
             catch (InvalidOperationException) { Unreadable(line.Span); }
-            finally { _line = default; _lineAt = null; _skimming = false; }
+            finally { _line = default; _lineAt = null; }
         }
         else { Unreadable(line.Span); }
     }
@@ -80,7 +78,8 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
     {
         S.TurnId = RecordId;
         S.TurnStartedAt = S.TurnId is null ? null : _lineAt;
-        if (!_skimming) { QuestionsKnown = true; }
+        // A skim clears QuestionsKnown first and records no questions, so a turn start it reads still makes them known (7HgTW4).
+        QuestionsKnown = true;
     }
 
     // What a record that may start a turn carries (Conversation.TurnMarks); null for an agent
@@ -100,7 +99,17 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
 
     // A line longer than the tail reads, of which only its start was seen: as history decides
     // (HistoryReader.Examine), by that start alone. Counted: the agent wrote it, so it was heard (HaVHU on #8643).
-    void ILineSink.Dropped(ReadOnlySpan<byte> head) { DroppedLines++; LoseProvenance(); Unreadable(head); }
+    void ILineSink.Dropped(ReadOnlySpan<byte> head)
+    {
+        DroppedLines++;
+        LoseProvenance();
+        // An unread record that may open a question leaves questions unknown until a turn starts (7Hg3ib/7HhaMI on #8643).
+        if (MayAsk(head)) { QuestionsKnown = false; }
+        Unreadable(head);
+    }
+
+    // Whether a record, of which only its start was seen, may open a question; any may, unless its agent says.
+    protected virtual bool MayAsk(ReadOnlySpan<byte> head) => true;
 
     internal int DroppedLines { get; private set; }
 
