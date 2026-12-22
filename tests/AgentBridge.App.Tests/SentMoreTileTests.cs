@@ -38,4 +38,22 @@ public sealed class SentMoreTileTests
         Assert.Equal(1, starts);
         Assert.False(new SentMoreTile([]).CanOpen(shown: 0));
     }
+
+    // Copilot on #8690: an image that cannot be asked for yet (the host reconnecting) is asked for by the next opening.
+    [Fact]
+    public async Task An_image_not_yet_askable_stays_for_the_next_opening()
+    {
+        var askable = false;
+        var starts = 0;
+        var tile = new SentMoreTile([() => askable ? Task.FromResult(starts++) : null]);
+
+        await tile.OpenAsync(() => 0);
+        Assert.Equal(0, starts);
+        Assert.True(tile.CanOpen(shown: 0));
+
+        askable = true;
+        await tile.OpenAsync(() => 0);
+        Assert.Equal(1, starts);
+        Assert.False(tile.CanOpen(shown: 0));
+    }
 }

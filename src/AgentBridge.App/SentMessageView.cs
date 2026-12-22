@@ -20,6 +20,14 @@ public sealed partial class SentMessageView : StackPanel
     public static readonly DependencyProperty MessageProperty = DependencyProperty.Register(
         nameof(Message), typeof(string), typeof(SentMessageView), new PropertyMetadata("", (d, _) => ((SentMessageView)d).Draw()));
     public string Message { get => (string)GetValue(MessageProperty); set => SetValue(MessageProperty, value); }
+    // The card the bubble is drawn for (Copilot on #8690): SessionsPage reuses one SessionView, so a new card
+    // with the same message text still redraws, and nothing asked for the old card's host fills the new one.
+    public static readonly DependencyProperty OwnerProperty = DependencyProperty.Register(
+        nameof(Owner), typeof(object), typeof(SentMessageView), new PropertyMetadata(null, (d, e) =>
+        {
+            if (e.OldValue != e.NewValue) { var view = (SentMessageView)d; view.shown = null; view.Draw(); }
+        }));
+    public object? Owner { get => GetValue(OwnerProperty); set => SetValue(OwnerProperty, value); }
     public bool Reading { get; set; } = true;
     int generation;
     string? shown;
@@ -305,7 +313,7 @@ public sealed partial class SentMessageView : StackPanel
         var behind = read.Count > 4 && card is not null ? read.Skip(3).Where(r => r.Picture is null && r.File.Cached is null && !Here(r.File.Path)).Select(r => r.File).ToList() : [];
         async Task Behind(Attachment file, Task<SentThumbnail> fetch) { if (await Fetched(file, fetch, version, card!) is ({ } picture, _) && version == generation) { pictures.Add(picture); } }
         // It opens even when the first three show nothing (#8391), then waits for what is behind it.
-        var tile = new SentMoreTile(behind.Select(file => (Func<Task>)(() => card!.AskThumbnail("@" + file.Path) is { } fetch ? Behind(file, fetch) : Task.CompletedTask)));
+        var tile = new SentMoreTile(behind.Select(file => (Func<Task?>)(() => card!.AskThumbnail("@" + file.Path) is { } fetch ? Behind(file, fetch) : null)));
         for (var i = 0; i < count; i++)
         {
             var (file, p) = read[i];
@@ -340,6 +348,8 @@ public sealed partial class SentMessageView : StackPanel
                     {
                         button.Content = new TextBlock { Text = $"+{read.Count - 3}\nNot available", TextAlignment = TextAlignment.Center };
                         AutomationProperties.SetName(button, $"{read.Count - 3} more images, Not available on this device");
+                        // Those not yet asked for (the host reconnecting) are asked for by the next opening.
+                        button.IsEnabled = tile.CanOpen(0);
                         return;
                     }
                     button.IsEnabled = true;

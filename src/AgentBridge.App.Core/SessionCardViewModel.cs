@@ -137,9 +137,11 @@ public sealed partial class SessionCardViewModel : Observable
     {
         if (ThumbnailsAskable) { then(); return new Unwait(null); }
         if (ctx.Host is not { } host) { return new Unwait(null); }
-        void Changed() { if (ThumbnailsAskable) { host.Changed -= Changed; then(); } }
+        // Disposed during a notification already under way (Copilot on #8690), it still never runs.
+        var stopped = false;
+        void Changed() { if (!stopped && ThumbnailsAskable) { stopped = true; host.Changed -= Changed; then(); } }
         host.Changed += Changed;
-        return new Unwait(() => host.Changed -= Changed);
+        return new Unwait(() => { stopped = true; host.Changed -= Changed; });
     }
     sealed class Unwait(Action? stop) : IDisposable { public void Dispose() => stop?.Invoke(); }
     public string HostKey => ctx.MachineKey;
