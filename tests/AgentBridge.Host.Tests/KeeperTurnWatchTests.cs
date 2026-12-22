@@ -64,13 +64,17 @@ public sealed class KeeperTurnWatchTests
         {
             File.WriteAllText(path, "{\"type\":\"assistant.turn_end\"}\n");
             long? read = new FileInfo(path).Length;
-            Assert.True(KeeperTurnWatch.Current(read, path));
-            Assert.False(KeeperTurnWatch.Current(null, path));
-            Assert.False(KeeperTurnWatch.Current(read, null));
+            var anchor = File.ReadAllBytes(path);
+            Assert.True(KeeperTurnWatch.Current(read, path, anchor));
+            Assert.False(KeeperTurnWatch.Current(null, path, anchor));
+            Assert.False(KeeperTurnWatch.Current(read, null, anchor));
+            // #8458 review: rewritten to the same size since it was read is not the transcript the host read.
+            File.WriteAllText(path, "{\"type\":\"assistant.turn_xyz\"}\n");
+            Assert.False(KeeperTurnWatch.Current(read, path, anchor));
             File.AppendAllText(path, "{\"type\":\"assistant.turn_start\"}\n");
-            Assert.False(KeeperTurnWatch.Current(read, path));
+            Assert.False(KeeperTurnWatch.Current(read, path, anchor));
             File.Delete(path);
-            Assert.False(KeeperTurnWatch.Current(read, path));
+            Assert.False(KeeperTurnWatch.Current(read, path, anchor));
         }
         finally { File.Delete(path); }
     }
@@ -80,22 +84,25 @@ public sealed class KeeperTurnWatchTests
     {
         var now = T0 + Ten;
         (string, string, DateTimeOffset)? open = (K, "acp-turn-1", B);
-        var recovered = new List<(string, string)>();
+        var recovered = new List<(string, string, DateTimeOffset)>();
         var lines = new List<string>();
-        var watch = new KeeperTurnWatch(() => [Idle(T0)], (_, _) => open, (s, t, _) => { recovered.Add((s, t)); return Task.FromResult<string?>(null); }, () => now, lines.Add);
+        var watch = new KeeperTurnWatch(() => [Idle(T0)], (_, _) => open, (s, t, _) => { recovered.Add((s, t.Turn, t.Since)); return Task.FromResult<string?>(null); }, () => now, lines.Add);
 
         await watch.SweepAsync(CancellationToken.None);
         await watch.SweepAsync(CancellationToken.None);
-        Assert.Equal([(Id, "acp-turn-1")], recovered);
+        Assert.Equal([(Id, "acp-turn-1", B)], recovered);
         Assert.Contains(lines, l => l.Contains("resumed after its turn never ended"));
 
+        // #8458 review: a report missing for a sweep, or another turn read between, never makes a turn already tried new again.
         open = (K, "acp-turn-2", B);
         await watch.SweepAsync(CancellationToken.None);
         open = null;
         await watch.SweepAsync(CancellationToken.None);
         open = (K, "acp-turn-1", B);
         await watch.SweepAsync(CancellationToken.None);
-        Assert.Equal([(Id, "acp-turn-1"), (Id, "acp-turn-2"), (Id, "acp-turn-1")], recovered);
+        open = (K, "acp-turn-1", B.AddSeconds(-30));
+        await watch.SweepAsync(CancellationToken.None);
+        Assert.Equal([(Id, "acp-turn-1", B), (Id, "acp-turn-2", B), (Id, "acp-turn-1", B.AddSeconds(-30))], recovered);
     }
 
     // Turn ids restart at acp-turn-1 in every keeper (Fable's read): the new keeper's first turn, stuck too, is its own turn, not the old one's.

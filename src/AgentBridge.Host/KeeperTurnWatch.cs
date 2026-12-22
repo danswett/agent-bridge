@@ -15,7 +15,7 @@ public sealed class KeeperTurnWatch
 
     readonly Func<IEnumerable<Session>> sessions;
     readonly Func<string, DateTimeOffset, (string Keeper, string Turn, DateTimeOffset Since)?> turnOf;
-    readonly Func<string, string, CancellationToken, Task<string?>> recover;
+    readonly Func<string, (string Keeper, string Turn, DateTimeOffset Since), CancellationToken, Task<string?>> recover;
     readonly Func<DateTimeOffset> clock;
     readonly Action<string> log;
     readonly TimeSpan after;
@@ -33,7 +33,7 @@ public sealed class KeeperTurnWatch
     // turnOf: the keeper's open turn as last reported (KeeperChannels.TurnOf); recover: suspends that turn's keeper and resumes the session,
     // null once resumed, else why not.
     public KeeperTurnWatch(Func<IEnumerable<Session>> sessions, Func<string, DateTimeOffset, (string Keeper, string Turn, DateTimeOffset Since)?> turnOf,
-        Func<string, string, CancellationToken, Task<string?>> recover, Func<DateTimeOffset>? clock = null, Action<string>? log = null, TimeSpan? after = null)
+        Func<string, (string Keeper, string Turn, DateTimeOffset Since), CancellationToken, Task<string?>> recover, Func<DateTimeOffset>? clock = null, Action<string>? log = null, TimeSpan? after = null)
     {
         this.sessions = sessions;
         this.turnOf = turnOf;
@@ -53,7 +53,7 @@ public sealed class KeeperTurnWatch
     // Fable's read of #8458: the host's reading is current at the moment it acts only if the transcript holds nothing that reading has not seen:
     // its size now is the position the host's last successful, complete pass consumed (read; Q8 P1-1: never a size taken before a read that
     // then failed). One that grew since, a position never consumed, or a transcript that cannot be read now, leaves the turn alone.
-    public static bool Current(long? read, string? transcript)
+    public static bool Current(long? read, string? transcript, byte[]? anchor)
     {
         if (read is null || string.IsNullOrWhiteSpace(transcript)) { return false; }
         try { return new FileInfo(transcript).Length == read; }
@@ -135,7 +135,7 @@ public sealed class KeeperTurnWatch
     async Task RecoverAsync(string session, (string Keeper, string Turn, DateTimeOffset Since) turn, DateTimeOffset at, CancellationToken ct)
     {
         string? failed;
-        try { failed = await recover(session, turn.Turn, ct); }
+        try { failed = await recover(session, turn, ct); }
         catch (OperationCanceledException) { return; }
         catch (Exception e) when (e is not OutOfMemoryException) { failed = e.GetType().Name; }
         if (failed is not null && failed.StartsWith(HeadlessStart.RetryPrefix, StringComparison.Ordinal))

@@ -1521,9 +1521,9 @@ async Task<int> ServeAsync(HostHandover handover)
             async (session, turn, ct) =>
             {
                 string? cause = null;
-                return await headless.SuspendStuckAsync(session, turn, ct,
+                return await headless.SuspendStuckAsync(session, turn.Turn, ct,
                     since => source.TurnReading(session) is { } r && KeeperTurnWatch.Stuck(r.Session, since, DateTimeOffset.UtcNow, KeeperTurnWatch.After)
-                        && KeeperTurnWatch.Current(r.Consumed, r.Transcript),
+                        && KeeperTurnWatch.Current(r.Consumed, r.Transcript, null),
                     why => cause = why) is { } suspended
                     ? await Resumed(session, KeeperTurnWatch.ResumeWithBackoffAsync(session, (retry, c) => launcher.ResumeStuckAsync(suspended, retry, c, ServeReadOnly), KeeperTurnWatch.Backoff, Log, ct,
                         why => _ = push?.NotifyMachine("", machine.Name, "A Copilot session whose turn never ended has not resumed yet. The host keeps trying every 15 minutes.", silent: false)))

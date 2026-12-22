@@ -651,7 +651,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // runtime, re-checked before anything changes, given when the turn began: unless it is still stuck (KeeperTurnWatch.Stuck), null. Once the keeper is gone, what that runtime ingested
     // is marked closed by the host (Eng R5, Fable): it keeps its state, outcome unknown, is never sent again and no longer holds an update.
     public async Task<HeadlessSuspended?> SuspendStuckAsync(string session, string turn, CancellationToken ct, Func<DateTimeOffset, bool>? idle = null,
-        Action<string>? failed = null)
+        Action<string>? failed = null, string? turnKeeper = null, DateTimeOffset? turnSince = null)
     {
         if (Existing() is not { } current || current.LaunchOf(session) is not { } request
             || Channels.TurnOf(session, clock())?.Turn is not { } open || open.Turn != turn

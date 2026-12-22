@@ -901,14 +901,18 @@ public sealed class HeadlessLauncherTests : IDisposable
         await launching;
         var channel = new KeeperChannelsTests.Chan();
         headless.Channels.Registered(key, channel);
-        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", DateTimeOffset.UtcNow.AddHours(-1).ToString("O")), DateTimeOffset.UtcNow);
+        var opened = DateTimeOffset.UtcNow.AddHours(-1);
+        headless.Channels.Report(channel, KeeperChannelsTests.Turn(key, "acp-turn-7", opened.ToString("O")), DateTimeOffset.UtcNow);
 
         Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-6", CancellationToken.None));
         Assert.Null(await headless.SuspendStuckAsync(Guid.NewGuid().ToString("D"), "acp-turn-7", CancellationToken.None));
+        // #8458 review: the turn the watch saw is its keeper's and its start's too; a keeper or start that changed since is not that turn.
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, turnKeeper: "another-keeper", turnSince: opened));
+        Assert.Null(await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, turnKeeper: headless.KeeperOf(session), turnSince: opened.AddSeconds(1)));
         Assert.True(Store()!.Launch(key)!.Registered);
         Assert.Empty(channel.Sent);
 
-        var suspended = await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None);
+        var suspended = await headless.SuspendStuckAsync(session, "acp-turn-7", CancellationToken.None, turnKeeper: headless.KeeperOf(session), turnSince: opened);
         Assert.Equal(new HeadlessSuspended(key, session, @"C:\work", "gpt-6.1-sol", true, 0), suspended);
         Assert.True(Store()!.Launch(key)!.Suspended);
         Assert.Equal(["keeper.end"], channel.Sent);

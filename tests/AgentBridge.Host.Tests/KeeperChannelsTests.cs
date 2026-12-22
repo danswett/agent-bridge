@@ -121,6 +121,22 @@ public sealed class KeeperChannelsTests
             $"[keeper-turn] launch {request:D} turn acp-turn-3 opened 18:00:00Z, 0 held (0 urgent)"], log);
     }
 
+    // #8458 review: a reconnect replacing a keeper's connection drops the old connection's turn at once, so the replacement is never asked to
+    // end a turn it did not report; its own turn is only what it reports.
+    [Fact]
+    public void A_replaced_connections_turn_is_forgotten_with_it()
+    {
+        var channels = new KeeperChannels(s => s == Session ? request : null, r => r == request ? Session : null);
+        var (old, replacement) = (new Chan(), new Chan());
+        var now = DateTimeOffset.Parse("2026-12-16T18:05:00Z");
+        channels.Registered(request, old);
+        channels.Report(old, Turn(request, "acp-turn-1"), now);
+        Assert.NotNull(channels.OpenTurnSince(Session, now));
+        channels.Registered(request, replacement);
+        Assert.Null(channels.TurnOf(Session, now));
+        Assert.Null(channels.OpenTurnSince(Session, now));
+    }
+
     // #8458 (c): the fleet row asks for a session's turn on every publish; with no turn open on any keeper, the launch is not looked up.
     [Fact]
     public void With_no_turn_open_the_launch_is_not_looked_up()
