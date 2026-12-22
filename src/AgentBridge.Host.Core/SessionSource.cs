@@ -644,7 +644,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 tracker.SetQuestionsFrom(restoreMark?.Given.At, restoreMark?.Known);
             }
             Session full;
-            try { full = tracker.Update(discovered); }
+            try
+            {
+                _options.BeforeTrackerUpdate?.Invoke(discovered.Id);
+                full = tracker.Update(discovered);
+            }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException)
             {
                 // One unreadable session must not stall every other; it is tried again

@@ -162,6 +162,29 @@ public sealed class SwitchHealthReportTests : IDisposable
         Assert.Equal((true, true), (Written!.Restored, Written.Unresolved.Count == 0));
         Assert.Equal("s1", Assert.Single(Written.Sessions).SessionId);
     }
+
+    // A pass that fails to read the session keeps it from the last pass, but not that pass's "no transcript yet": what this
+    // pass read is unknown, so it is unresolved (Copilot on #7279).
+    [Fact]
+    public async Task A_session_whose_read_failed_after_it_had_no_transcript_is_unresolved()
+    {
+        using var f = new Fixture();
+        var started = DateTimeOffset.Parse("2026-12-09T11:00:00Z");
+        f.CopilotSession("s1", lockPid: 4242, lockWrite: started);
+        f.Processes.Run(AgentKind.Copilot, 4242, startedAt: started);
+        var failing = false;
+        await using var source = new AgentBridge.Host.Core.SessionSource(f.Options(beforeTrackerUpdate: _ => { if (failing) { throw new IOException("read failed"); } }), f.Processes, f.Time);
+        await source.RefreshAsync();
+        Assert.True(Assert.Single(source.CaptureStopSafety()!.Sessions).TranscriptMissing);
+        failing = true;
+        await source.RefreshAsync();
+        Assert.False(Assert.Single(source.CaptureStopSafety()!.Sessions).TranscriptMissing);
+        Baseline(source);
+
+        await Drive(Report(source: source));
+
+        Assert.Equal(["session s1: its transcript was not read"], Written!.Unresolved);
+    }
     [Fact]
     public async Task It_waits_for_the_relay_and_reports_by_its_budget_what_holds()
     {
