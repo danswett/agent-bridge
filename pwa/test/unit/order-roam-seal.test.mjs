@@ -261,10 +261,11 @@ test('another window\'s stop during a first create leaves no key kept here (#819
   records.put = async (...args) => { if (args[0] === 'manifest') { published.reached(); await published.held; } return put(...args); };
   const starting = a.start();
   await published.arrived;
-  await other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: a.floors });
+  const stopped = await other.stopOrderRoam({ account: ACCOUNT, kept: a.kept, floors: a.floors }).then(() => 'forgot', (e) => e.code);
   published.open();
   await starting;
-  assert.equal(await a.kept.get(), null, 'the key written after the other window\'s stop is not kept');
+  assert.equal(stopped, 'kept', 'the stop keeps the staged key while its manifest may commit');
+  assert.equal(await a.kept.get(), null, 'once its own wrap holds the committed key, the create forgets it here');
   records.put = put;
   assert.equal((await a.start()).state, 'ready', 'the committed key is recovered through this device\'s own wrap');
 });
