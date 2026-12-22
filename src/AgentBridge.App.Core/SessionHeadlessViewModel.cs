@@ -34,13 +34,15 @@ public sealed class SessionHeadlessViewModel(Func<Task<JsonElement>> convert, Fu
         ["holders-unknown"] = "that machine could not tell whether another Copilot has it open; try again, or convert it at the machine",
     };
     bool pending, disposed, removed;
+    // Converted: like the PWA's #converted, the card never offers a second conversion.
+    bool converted;
     // A result that asks for recovery after its console exited, said only on this card so far.
     (string Text, Tone Tone)? unsaid;
     string statusText = "";
     Tone statusTone;
     public string MachineName => machine() ?? "this machine";
     public string Confirmation => $"The session's console on {MachineName} closes between turns, and the session goes on there with no window. Messages for it go to its inbox.";
-    public bool CanPress => !disposed && !pending && current();
+    public bool CanPress => !disposed && !pending && !converted && current();
     public string StatusText { get => statusText; private set { Set(ref statusText, value); Say(); } }
     public Tone StatusTone { get => statusTone; private set => Set(ref statusTone, value); }
     public string Announcement { get; private set; } = "";
@@ -60,7 +62,7 @@ public sealed class SessionHeadlessViewModel(Func<Task<JsonElement>> convert, Fu
     // Called once the person confirmed.
     public async Task<string> PressAsync()
     {
-        if (pending) { return StatusText; }
+        if (pending || converted) { return StatusText; }
         if (!CanPress) { StatusTone = Tone.Bad; return StatusText = "Not converted: the session is no longer current or connected."; }
         pending = true;
         unsaid = null;
@@ -73,7 +75,8 @@ public sealed class SessionHeadlessViewModel(Func<Task<JsonElement>> convert, Fu
             var result = await convert();
             var outcome = result.ValueKind == JsonValueKind.Object && result.TryGetProperty("outcome", out var o) && o.ValueKind == JsonValueKind.String ? o.GetString() : null;
             var reason = result.ValueKind == JsonValueKind.Object && result.TryGetProperty("reason", out var r) && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
-            StatusTone = outcome == "converted" ? Tone.Ok : Tone.Warn;
+            converted = outcome == "converted";
+            StatusTone = converted ? Tone.Ok : Tone.Warn;
             exited = outcome != "converted" && reason?.StartsWith("its console exited", StringComparison.Ordinal) == true;
             StatusText = outcome == "converted" ? $"Converted to headless on {MachineName}."
                 : $"Not converted: {(reason is null ? "the machine refused" : Words.GetValueOrDefault(reason, reason))}.";

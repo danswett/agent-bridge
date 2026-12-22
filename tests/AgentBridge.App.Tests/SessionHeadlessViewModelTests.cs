@@ -18,6 +18,18 @@ public sealed class SessionHeadlessViewModelTests
         Assert.Equal((tone, said), (model.StatusTone, model.Announcement));
     }
 
+    // Like the PWA's: once converted, the card never offers a second conversion.
+    [Fact]
+    public async Task A_converted_session_cannot_be_pressed_again()
+    {
+        var calls = 0;
+        using var model = new SessionHeadlessViewModel(() => { calls++; return Task.FromResult(JsonSerializer.SerializeToElement(new { outcome = "converted" })); }, () => true, () => "Test PC");
+        await model.PressAsync();
+        Assert.False(model.CanPress);
+        Assert.Equal("Converted to headless on Test PC.", await model.PressAsync());
+        Assert.Equal(1, calls);
+    }
+
     [Fact]
     public async Task A_lost_answer_says_to_look_and_a_stale_or_disposed_card_sends_nothing()
     {
