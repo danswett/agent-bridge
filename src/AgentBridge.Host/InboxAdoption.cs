@@ -26,9 +26,10 @@ internal static class InboxAdoption
     internal static Result HandOverAll(string session, string account, InboxStore inbox, MailboxStore mailbox, DeliveryJournal journal,
         DeliveryLaneScheduler lane, Func<Guid, DeliveryQueueItem?> load, DateTimeOffset now)
     {
-        var mail = HandOver(session, account, inbox, mailbox, journal, load, now);
-        var (moved, left, pending) = lane.HandOverToInbox(session, load, item => Admit(session, account, inbox, item, item.Sender.Owner, now));
-        return new(mail.Moved + moved, [.. mail.Left, .. left], pending);
+        // The mailbox moves inside the lane's lock, after its pending check: a Pending result has moved nothing.
+        var (moved, left, pending) = lane.HandOverToInbox(session, load, item => Admit(session, account, inbox, item, item.Sender.Owner, now),
+            () => HandOver(session, account, inbox, mailbox, journal, load, now) is var mail ? (mail.Moved, mail.Left) : default);
+        return new(moved, left, pending);
     }
 
     // Null once the inbox holds this message: newly admitted, or already there from a run a crash cut short (same session and payload).

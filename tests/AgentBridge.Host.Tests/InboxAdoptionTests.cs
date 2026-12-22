@@ -149,4 +149,27 @@ public sealed class InboxAdoptionTests : IDisposable
         Assert.Equal(DeliveryOfferState.Queued, restarted.Query(agent.Request, Session, agent.Sender).State);
         Assert.False(restarted.HasPending(Session));
     }
+
+    // All or nothing: while a lane handoff is in flight the mailbox's mail stays put too; Pending is never returned after anything moved.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public void A_handoff_in_flight_leaves_the_mailbox_mail_where_it_is()
+    {
+        using var journal = Journal();
+        var mailbox = Mailbox(journal);
+        var a = Item("first words");
+        Assert.Equal(MailboxAdmission.Queued, mailbox.Accept(a, "agent", "normal"));
+        var lane = new DeliveryLaneScheduler(journal, new AgentBridge.Host.Delivery.DeliveryGate(time), _ => (true, true),
+            (_, _, _) => throw new InvalidOperationException("never typed"), _ => { }, time);
+        using var inbox = Inbox();
+        InboxAdoption.Result Run() => InboxAdoption.HandOverAll(Session, "account", inbox, mailbox, journal, lane, id => blobs.GetValueOrDefault(id), time.GetUtcNow());
+        journal.Ring(Session, new(Guid.NewGuid().ToString("D"), 0, 1, 1, 1, 0, 42, time.GetUtcNow().AddHours(-1).UtcTicks, default));
+
+        Assert.Equal((0, true), Run() is var held ? (held.Moved, held.Pending) : default);
+        Assert.Empty(inbox.Outbox(0));
+        Assert.Equal("mailboxed", Assert.Single(journal.Mailbox(Session)).State);
+
+        journal.CloseRing(Session, journal.Rings(Session).Single(), "ring-retired", "not-typed");
+        Assert.Equal((1, false), Run() is var r ? (r.Moved, r.Pending) : default);
+        Assert.Equal(("dropped", "inbox"), Assert.Single(journal.Mailbox(Session)) is var e ? (e.State, e.Reason) : default);
+    }
 }
