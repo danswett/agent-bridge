@@ -218,9 +218,9 @@ public static class FleetLaunchCommands
             if (!seen.Add(flag)) { Invalid(flag); }
             if (flag == "--isolated") { values.Add("isolated", true); continue; }
             if (flag == "--end-when-idle") { values.Add("endWhenIdle", true); continue; }
-            if (flag == "--headless") { if (!values.TryAdd("headless", true)) { Invalid(); } continue; }
+            if (flag == "--headless") { if (!values.TryAdd("headless", true)) { Invalid("headless"); } continue; }
             // Headless is the default where the host can take it (owner, Dec 15); --typed opts out.
-            if (flag == "--typed") { if (!values.TryAdd("headless", false)) { Invalid(); } continue; }
+            if (flag == "--typed") { if (!values.TryAdd("headless", false)) { Invalid("headless"); } continue; }
             if (flag == "--wait")
             {
                 var seconds = 600;
@@ -254,7 +254,7 @@ public static class FleetLaunchCommands
             // --resume (owner, Dec 15) reopens a stored session in its own folder: no --workspace, and --name is optional (never a fleet name).
             if (values.GetValueOrDefault("resume") is string resumed)
             {
-                if (values.ContainsKey("workspace")) { throw new ArgumentRefused("--resume reopens the session in its own folder; leave out --workspace", "--workspace"); }
+                if (values.ContainsKey("workspace")) { throw new ArgumentRefused("--resume reopens the session in its own folder; leave out --workspace", "resume"); }
                 values["workspace"] = "";
                 values.TryAdd("name", "resume " + resumed);
             }

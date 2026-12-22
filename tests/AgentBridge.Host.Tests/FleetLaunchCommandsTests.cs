@@ -214,7 +214,14 @@ public sealed class FleetLaunchCommandsTests
             if (op == LaunchProtocol.Launch) { sent = Assert.IsType<FleetLaunchInput>(data); }
             return Task.FromResult(JsonSerializer.SerializeToElement(op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty, Generation = 0, Caps = null, Usage = null }) : new { }, ProtocolJson.Options));
         });
-        if (withWorkspace) { Assert.Equal((2, (FleetLaunchInput?)null), (result.Exit, sent)); return; }
+        if (withWorkspace)
+        {
+            Assert.Equal((2, (FleetLaunchInput?)null), (result.Exit, sent));
+            // #8247 review: a resume-rule refusal names resume, as the equivalent JSON input does.
+            Assert.Equal("resume", result.Json.GetProperty("field").GetString());
+            Assert.Contains("fleet launch: bad field resume", result.Error);
+            return;
+        }
         Assert.Equal((resumed, "", "resume " + resumed), (sent!.Resume, sent.Workspace, sent.Name));
     }
 
@@ -906,6 +913,14 @@ public sealed class FleetLaunchCommandsTests
         Assert.Contains("\"headless\":false", JsonSerializer.Serialize(sent, ProtocolJson.Options));
     }
 
+    [Fact]
+    public async Task Typed_then_headless_refuses_naming_headless()
+    {
+        var result = await Run([.. HeadlessFlags[..^1], "--typed", "--headless"], (_, _) => throw new Exception("must not connect"));
+        Assert.Equal((2, "headless"), (result.Exit, result.Json.GetProperty("field").GetString()));
+        Assert.Contains("fleet launch: bad field headless", result.Error);
+    }
+
     [Theory]
     [InlineData("--headless")]
     [InlineData("--typed")]
@@ -919,7 +934,7 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(2, result.Exit);
         Assert.Equal("bad-argument", result.Json.GetProperty("reason").GetString());
         // #8247 review: the flag refusal names headless, as the equivalent JSON input does.
-        if (extra.Split(' ')[0] is "--effort" or "--context")
+        if (extra.Split(' ')[0] is "--effort" or "--context" or "--typed")
         {
             Assert.Equal("headless", result.Json.GetProperty("field").GetString());
             Assert.Contains("fleet launch: bad field headless", result.Error);
