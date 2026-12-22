@@ -1143,11 +1143,13 @@ function begin(account) {
 
   $('signout').onclick = async () => {
     await sentImages.clear();
-    connection.stop();
     earlyLink = null;
     followLink = null;
     setLinked(null);
+    // Roaming fences itself at once but waits for a first create already sent, which needs the
+    // relay to answer (each request gives up in 30s): its key goes only once its own wrap is out.
     await roaming.signedOut().catch((e) => console.error(e));
+    connection.stop();
     hosts.forget();
     fleet.clear();
     page.clear();
