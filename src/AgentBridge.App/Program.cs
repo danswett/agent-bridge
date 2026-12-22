@@ -155,25 +155,36 @@ sealed class SingleInstance : IDisposable
 {
     readonly Mutex mutex;
     public EventWaitHandle Show { get; }
+    public string Name { get; }
+    // The lock itself, for a take-over to wait on (#8404).
+    public Mutex Main => mutex;
 
-    SingleInstance(Mutex mutex, EventWaitHandle show)
+    SingleInstance(Mutex mutex, EventWaitHandle show, string name)
     {
         this.mutex = mutex;
         Show = show;
+        Name = name;
     }
 
     public static SingleInstance? TryClaim(AppOptions options)
     {
         // The self-test runs beside anything, and claims nothing.
         var name = options.SelfTest is not null ? $"AgentBridgeApp.selftest.{Environment.ProcessId}" : options.Demo ? "AgentBridgeApp.demo" : $"AgentBridgeApp.{options.Profile}";
-        var mutex = new Mutex(true, $@"Local\{name}", out var mine);
-        if (!mine && options.Handover && options.SelfTest is null) { AppHandover.Confirm(options.Profile); mine = AppHandover.Claim(mutex, AppHandover.Wait); }
+        // A take-over (#8404) starts beside the window it replaces and takes the lock once that one lets go (App.TakeOver).
+        var mutex = new Mutex(!options.TakeOver, $@"Local\{name}", out var mine);
+        if (!mine && options.Handover && !options.TakeOver && options.SelfTest is null) { AppHandover.Confirm(options.Profile); mine = AppHandover.Claim(mutex, AppHandover.Wait); }
         var show = new EventWaitHandle(false, EventResetMode.AutoReset, $@"Local\{name}.show");
-        if (mine) { return new SingleInstance(mutex, show); }
+        if (mine || options.TakeOver) { return new SingleInstance(mutex, show, name); }
         if (!options.Background && !options.ToastActivated) { show.Set(); }
         show.Dispose();
         mutex.Dispose();
         return null;
+    }
+
+    // On the thread that took it; again, or never taken, it does nothing.
+    public void ReleaseMain()
+    {
+        try { mutex.ReleaseMutex(); } catch (ApplicationException) { }
     }
 
     bool disposed;
@@ -181,7 +192,7 @@ sealed class SingleInstance : IDisposable
     {
         if (disposed) { return; }
         disposed = true;
-        try { mutex.ReleaseMutex(); } catch (ApplicationException) { }
+        ReleaseMain();
         mutex.Dispose();
         Show.Dispose();
     }
