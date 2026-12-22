@@ -44,7 +44,8 @@ public static class LocalApi
             AuditScriptAction(credentials?.ScriptPrincipal(channel), op, "refused", audit, e.Message);
             throw;
         }
-        string? PersonTrust() => channel is LocalChannel && !channel.Closed.IsCompleted && credentials?.Of(channel) is null
+        // IsCredentialed, not Of: a revoked or expired credential never makes its pipe the person's.
+        string? PersonTrust() => channel is LocalChannel && !channel.Closed.IsCompleted && credentials?.IsCredentialed(channel) != true
             && callers.Classify(channel, fresh: true).Kind == CallerKind.App ? null : "only the person in the local app may answer folder trust";
         if (op == HostOps.LaunchFolder)
         {
