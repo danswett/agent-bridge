@@ -132,7 +132,7 @@ public sealed class AgentLiteSender(
                 (text, issuedAt) => LiteProfile.Seal(relayFrom, new LiteTarget(input.Machine, input.Session, Zero12), request, text, issuedAt,
                     (signer() ?? throw new RelayMessageSender.NoSignerException()).Sign),
                 Open, () => credentialLive(caller), ct).ConfigureAwait(false);
-            if (Uncertain(put, input)) { Remember(new(caller.Id, relayFrom, input.Machine, input.Session, account, time.GetUtcNow(), Digest(input, [])), put.Request); }
+            if (!script && Uncertain(put, input)) { Remember(new(caller.Id, relayFrom, input.Machine, input.Session, account, time.GetUtcNow(), Digest(input, [])), put.Request); }
             return put;
         }
         Observe();
@@ -173,7 +173,7 @@ public sealed class AgentLiteSender(
         if (relayed)
         {
             var (staged, refused) = await StageAsync(caller, input, request, peerId, account, Open, ct).ConfigureAwait(false);
-            return staged is null ? refused! : Kept((await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter, staged).ConfigureAwait(false)) with { Files = staged }, staged);
+            return staged is null ? Kept(refused!, []) : Kept((await FlyAsync(from, input, request, peerId, account, key, Open, send, ct, heldText, retryAfter, staged).ConfigureAwait(false)) with { Files = staged }, staged);
         }
         // Put in the store under the principal the receiver names this sender by, so only this agent's message can claim them.
         var store = Files!.Invoke() ?? throw new InvalidOperationException();

@@ -369,7 +369,7 @@ cannot say whether the text was typed, and `reply-session` prints "Delivery is u
 resend automatically". On one machine that was 190 of 1,384 sends in about twelve hours (14%). A channel that never opened, whatever
 ended the open (an I/O error, a refused or failed handshake, a closed relay socket, no answer), is not a lost channel: nothing was
 sent, so the send is offline and the sender's custody holds it for resend under the same request id (#7502). The receiver/probe and pipe foundation A
-are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is built (`AgentLiteSender` implements `ILiteReceipts`).Fleet-tool slice 3 is **DEFERRED**. No new envelope action is added: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
+are merged ([A](https://github.com/danswett/agent-bridge/pull/5250)); sender B is built (`AgentLiteSender` implements `ILiteReceipts`). Fleet-tool slice 3 is **DEFERRED**. No new envelope action is added: the vectors in `docs/protocol/vectors/agent-envelope.json` do not change.
 
 **What already holds.** The envelope id is the request id. The receiver remembers `peer/request` for 150 s (in memory, at most 4,096
 ids, a restart forgets them), and a same-id offer from the same peer never types a second time: it is refused `replay` (or, with the
@@ -415,7 +415,7 @@ first attempt became. The receiver journal/probe answers it; that alone does not
    (at most 64 entries per credential, 256 total; all credentials' expired records pruned on insert/lookup, oldest evicted at capacity,
    all lost on restart) and serve `agent.receipt { request }` with one bounded probe (3 s) per ask. Caller rules are   `agent.send`'s: an agent connection with its session credential, the same scope, the same refusals; script connections are
    refused; an audit entry like `agent.send`'s. A request id that is unknown, or was made by another credential, is refused locally as
-   unknown and sent nowhere. See [agent operations](agent-operations.md) and [the pipe contract](local-pipe.md#agentreceipt-ap5-lite).
+   `refused: unknownRequest` and sent nowhere. See [agent operations](agent-operations.md) and [the pipe contract](local-pipe.md#agentreceipt-ap5-lite).
 5. **Fleet tool (deferred).** After `unconfirmed`, the planned `reply-session` lookup asks `agent.receipt` up to three times, 5 s apart (about 40 s with each ask up to
    10 s, while it holds its send lock; the whole lookup is capped at 45 s), and prints: delivered (confirmed by receipt); accepted when
    the receipt is `queued` (exit 6, #3828); not delivered, with the code, only for a `receipt-refused` answer (a); and for everything else
