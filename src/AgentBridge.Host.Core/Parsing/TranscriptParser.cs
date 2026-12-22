@@ -21,7 +21,12 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         S.Reset();
         _record = null;
         _completePrefix = true;
+        Malformed = false;
     }
+
+    // #8458 Hp5Kx: a line read in full that could not be applied may have been any event (a turn start, a tool, a question), so the
+    // status may not be the runtime's own until a later readable, dated event moves it (or a reset).
+    internal bool Malformed { get; private set; }
 
     void ILineSink.Record(TranscriptRecord record) => _record = record;
 
@@ -91,7 +96,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
 
     // A line longer than the tail reads, of which only its start was seen: as history decides
     // (HistoryReader.Examine), by that start alone.
-    void ILineSink.Dropped(ReadOnlySpan<byte> head) { LoseProvenance(); Unreadable(head); }
+    void ILineSink.Dropped(ReadOnlySpan<byte> head) { Malformed = true; LoseProvenance(); Unreadable(head); }
 
     void ILineSink.Skipped()
     {
@@ -117,6 +122,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         using var doc = TryParse(line);
         if (doc is not { RootElement.ValueKind: JsonValueKind.Object } d)
         {
+            Malformed = true;
             LoseProvenance();
             Unreadable(line.Span);
             return;
@@ -129,6 +135,7 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
         _line = line;
         _lineAt = at;
         bool visible;
+        var applied = true;
         try { visible = Apply(d.RootElement, at); }
         catch (InvalidOperationException)
         {
@@ -136,9 +143,11 @@ internal abstract class TranscriptParser(SessionState state, TimeProvider time) 
             LoseProvenance();
             Unreadable(line.Span);
             visible = true;
+            applied = false;
         }
         finally { _line = default; _lineAt = null; }
         S.Observe(at, before, visible);
+        Malformed = applied ? Malformed && (at is null || S.Effective == before) : true;
         if (_mainText is { } text)
         {
             var record = _record is { } r ? r with { CompletePrefix = r.CompletePrefix && _completePrefix } : null;

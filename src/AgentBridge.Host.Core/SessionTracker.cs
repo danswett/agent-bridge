@@ -19,7 +19,7 @@ internal sealed class SessionTracker
     // whole file; null otherwise. A stat taken before a failed read is not a reading (KeeperTurnWatch.Current).
     // Nor is one since the transcript was read anew (emptied or replaced: Q8 at dfb20a52) until its own events date the status (_undated).
     // A new read epoch marks that reset even when the read then fails (Q17 at f04588e9), so a later unchanged pass stays undated.
-    internal long? TranscriptConsumed { get => _undated ? null : field; private set; }
+    internal long? TranscriptConsumed { get => _undated || _parser.Malformed ? null : field; private set; }
     // The bytes just before TranscriptConsumed, so a same-size rewrite is not taken for that reading (KeeperTurnWatch.Current).
     internal byte[]? TranscriptAnchor { get; private set; }
     byte[]? _anchor;
