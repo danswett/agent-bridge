@@ -118,14 +118,16 @@ public static class Transfers
             var options = cache.Fresh(h.Can(LaunchProtocol.Notice)) ? cache.Options : null;
             if (options is null)
             {
+                using var cts = new CancellationTokenSource(); // a read past the deadline is cancelled, not left running (Copilot review, #8837)
                 try
                 {
                     var asked = cache.Generation;
-                    options = await h.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: deadline).WaitAsync(deadline, time);
+                    options = await h.ReadAsync<LaunchOptions>(LaunchProtocol.Options, timeout: deadline, ct: cts.Token).WaitAsync(deadline, time);
                     cache.Offer(options, asked);
                 }
                 catch (Exception e) when (e is not OutOfMemoryException)
                 {
+                    cts.Cancel();
                     cache.Failed();
                     lock (missing) { missing.Add((p.HostId, p.Machine.Name)); }
                     return null;

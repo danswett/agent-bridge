@@ -1389,7 +1389,7 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         Assert.Equal("Sessions on Laptop are not listed: it did not answer. Reload choices to try again.", launch.SourcesIncompleteText);
     }
 
-    sealed class DisposedOn(IClientChannel inner, string op, Func<bool> fail) : IClientChannel
+    sealed class DisposedOn(IClientChannel inner, string op, Func<bool> fail, Action<CancellationToken>? asked = null) : IClientChannel
     {
         public string PeerId => inner.PeerId;
         public string PeerName => inner.PeerName;
@@ -1401,9 +1401,10 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => inner.SendEventAsync(name, data, ct);
         public ValueTask DisposeAsync() => inner.DisposeAsync();
         public Task<(JsonElement Response, long EventsBefore)> RequestOrderedAsync(string name, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
-            name == op && fail() ? Task.FromException<(JsonElement, long)>(new ObjectDisposedException("channel")) : inner.RequestOrderedAsync(name, data, timeout, ct, progress);
+            Asked(name, ct) && fail() ? Task.FromException<(JsonElement, long)>(new ObjectDisposedException("channel")) : inner.RequestOrderedAsync(name, data, timeout, ct, progress);
         public Task<JsonElement> RequestAsync(string name, object? data = null, TimeSpan? timeout = null, CancellationToken ct = default, Action<JsonElement>? progress = null) =>
-            name == op && fail() ? Task.FromException<JsonElement>(new ObjectDisposedException("channel")) : inner.RequestAsync(name, data, timeout, ct, progress);
+            Asked(name, ct) && fail() ? Task.FromException<JsonElement>(new ObjectDisposedException("channel")) : inner.RequestAsync(name, data, timeout, ct, progress);
+        bool Asked(string name, CancellationToken ct) { if (name != op) { return false; } asked?.Invoke(ct); return true; }
     }
 
     // Eng R7b, #7708: a machine that does not answer in time counts as one that failed, so the page says so rather than waiting on it.
@@ -1426,6 +1427,28 @@ public sealed class RemoteLaunchTests : IAsyncLifetime
         hold.SetResult();
     }
 
+    // Copilot review (#8837): a read that misses the deadline is cancelled, not left running to pile up behind later refreshes.
+    [Fact]
+    public async Task A_read_that_misses_the_deadline_is_cancelled()
+    {
+        var hold = Hold();
+        var read = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        link.Through = (id, ch) => id == LaptopId ? new DisposedOn(ch, LaunchProtocol.Options, () => false, ct => read.TrySetResult(ct)) : ch;
+        await LaptopOnlineAsync();
+        localHost.Capabilities.Add(TransferProtocol.ServeCapability);
+        var launch = LaunchPage.Open(main, ui);
+        await Wait.UntilAsync(() => launch.Machines.Count(m => m.Why is null) == 2 && launch.ShowForm, "both machines");
+        ui.Post(() => launch.SelectedMachine = launch.Machines[1]);
+        await Wait.UntilAsync(() => read.Task.IsCompleted && fleet.Loopback()!.Host.LaunchOptionsCache.Options is not null, "the laptop asked, this machine answered");
+        var ct = await read.Task;
+        Assert.False(ct.IsCancellationRequested);
+
+        clock.Advance(LaunchViewModel.SourcesDeadline);
+
+        await Wait.UntilAsync(() => launch.ShowSourcesIncomplete, "the laptop named as missing");
+        Assert.True(ct.IsCancellationRequested);
+        hold.SetResult();
+    }
     // QL Q16, #7708: a link with no key to sign for, or one without TRANSFER.serve, is asked over a short channel under the same
     // deadline, as the PWA does (transferSourcesOf); one that cannot answer there is named, never left out quietly.
     [Fact]
