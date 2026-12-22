@@ -794,7 +794,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - CodeQL on a pull request analyses only the languages the change reaches (`codeql.yml`
      `languages`, #464): C# for `.cs`, `.csproj`, `Directory.*` and the like; JavaScript for
      scripts, pages, npm manifests and `pwa/`; Actions for `.github/`. `main` and the weekly
-     run analyse every language. C# uses the pinned init action's dependency cache: only a
+     run analyse every language, one job per language. A pull request analyses its languages
+     in one job (one multi-language init, P0 Dec 21: one hosted runner, not three) and uploads
+     each language's SARIF under the same `/language:X` category main's jobs use. C# uses the pinned init action's dependency cache: only a
      push to `main` restores and saves (`full`); every other C# context, including fork PRs
      and the weekly run, only restores (`restore`). Other languages disable that cache.
      This caches dependencies, not a scan: every selected language still analyses the
@@ -2255,6 +2257,10 @@ head and its `merge-rule-generation` checkpoint, read again in one query just be
 generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
 checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so
 its merges never race each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
+`agent-bridge-quality landing-plan` (docs/design/landing-train.md, slice T2) prints the batch a landing train would take:
+the merge step's candidates, judged through the merge step's own snapshot and `arm-check`, oldest first, up to `--max`
+(8), all read on one main commit and generation. It only reads: it never disarms, merges, comments or writes a ref, and no
+workflow runs it yet (`LandingPlanTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
