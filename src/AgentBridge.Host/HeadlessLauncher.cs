@@ -614,7 +614,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // update waits for it (Chief, Dec 15: no turn is interrupted). A keeper not connected now is not suspended, and the update waits for it.
     // The end is sent before the stop is accepted (the host's stop closes the pipes). A keeper it does not reach stays suspended (its link
     // broken, it reconnects, is refused stale-nonce and exits) and the stop is refused (Complete false): all of them are then resumed as after
-    // an abandoned stop. Null if busy.
+    // an abandoned stop. Busy throws TurnsBusyException naming the turn (#9039); null if the keepers could not be suspended.
     public async Task<KeeperSuspension?> SuspendForUpdateAsync(TurnHold? held = null, CancellationToken ct = default)
     {
         List<KeeperHold> holds = [];
@@ -627,7 +627,12 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             {
                 if (keepers.Count == 0) { return new([], true); }
                 var (busy, all) = current.SuspendAll([.. keepers.Select(k => (k.Key, k.Value))]);
-                if (busy is not null) { log($"not stopping for the update yet: headless session {busy[..Math.Min(8, busy.Length)]} is in a turn"); return null; }
+                if (busy is not null)
+                {
+                    var why = $"headless session {busy[..Math.Min(8, busy.Length)]} is in a turn";
+                    log($"not stopping for the update yet: {why}");
+                    throw new TurnsBusyException(1, why);
+                }
                 suspended = all;
             }
             else
@@ -641,7 +646,8 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 {
                     log($"not stopping for the update yet: {busy.Count} headless session(s) began a turn while it waited");
                     GiveBack(current, holds);
-                    return null;
+                    throw new TurnsBusyException(busy.Count,
+                        $"{busy.Count} headless session{(busy.Count == 1 ? "" : "s")} began a turn while the update waited", resumed: true);
                 }
                 foreach (var h in holds) { keepers[h.Request] = h.Keeper; }
                 suspended = [.. holds.Select(h => h.Request)];
@@ -658,7 +664,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 : $"not stopping for the update yet: {missed} suspended headless keeper(s) could not be asked to end; all are resumed once they have exited");
             return new(ended, missed == 0);
         }
-        catch (Exception e) when (e is not OutOfMemoryException)
+        catch (Exception e) when (e is not OutOfMemoryException and not TurnsBusyException)
         {
             if (holds.Count > 0 && Existing() is { } current) { GiveBack(current, holds); }
             log($"not stopping for the update yet: headless keepers could not be suspended ({e.GetType().Name})");
@@ -798,7 +804,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 public sealed record KeeperSuspension(IReadOnlyList<KeeperProcess> Ended, bool Complete);
 
 // HeadlessLauncher.HoldTurnsAsync past its bound (#8864): how many headless sessions were still in a turn; every hold was given back.
-public sealed class TurnsBusyException(int busy, TimeSpan wait) : Exception(HostStopRequest.TurnsBusy(busy, wait))
+// SuspendForUpdateAsync (#9039): the turn that refused the stop, named, rather than the plain DeliveryBusy.
+public sealed class TurnsBusyException : Exception
 {
-    public int Busy => busy;
+    public TurnsBusyException(int busy, TimeSpan wait) : base(HostStopRequest.TurnsBusy(busy, wait)) { Busy = busy; }
+    public TurnsBusyException(int busy, string why, bool resumed = false) : base(HostStopRequest.TurnBusyNow(why, resumed)) { Busy = busy; }
+    public int Busy { get; }
 }

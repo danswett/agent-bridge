@@ -144,6 +144,39 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         Assert.Equal(asked, logged.Any(l => l.Contains("typed, not headless by default: an effort or context was asked for", StringComparison.Ordinal)));
     }
 
+    sealed class Excluding(HashSet<string> excluded) : ILaunchAccount
+    {
+        public Task<LaunchAccount> CheckAsync(string? expectedLogin, CancellationToken cancellationToken)
+        { excluded.Add("App"); return Task.FromResult(LaunchAccount.Allowed("fake-pat-headless")); }
+    }
+
+    sealed class Spawning(HashSet<string> excluded) : IHeadlessLauncher
+    {
+        public bool Composed => true;
+        public string? Admits() => null;
+        public Task<LaunchResult> LaunchAsync(HeadlessStart start, CancellationToken ct)
+        {
+            excluded.Add("App");
+            return Task.FromResult(start.StillFresh?.Invoke() is { } stale ? new LaunchResult(LaunchOutcome.Refused, stale) : new(LaunchOutcome.Unconfirmed, "keeper starting"));
+        }
+    }
+
+    // #9075 review: an agent's headless launch by path is held to the person's agent exclusions after its awaited checks and at the keeper's spawn.
+    [Theory]
+    [InlineData("account")]
+    [InlineData("spawn")]
+    public async Task An_agents_headless_launch_by_path_is_refused_scope_for_an_exclusion_made_while_it_waited(string when)
+    {
+        var excluded = new HashSet<string>();
+        var inside = Directory.CreateDirectory(Path.Combine(app, "sub")).FullName;
+        var launcher = when == "account"
+            ? Launcher(Config(), headless: new Taken(), account: new Excluding(excluded), agentExcludedWorkspace: excluded.Contains)
+            : Launcher(Config(), headless: new Spawning(excluded), agentExcludedWorkspace: excluded.Contains);
+        var result = await launcher.LaunchWorkerAuditedAsync(Request() with { Workspace = inside }, "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal((LaunchOutcome.Refused, "scope"), (result.Outcome, result.Reason));
+        Assert.Empty(starter.Specs);
+    }
+
     // #8539: a headless session cannot answer permission prompts yet, so Ask runs typed by default and an asked-for headless Ask launch is
     // refused before anything starts; allowAll stays headless.
     [Theory]
@@ -625,8 +658,9 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
             case "none" or "proved":
                 Assert.Equal((LaunchOutcome.Started, Session), (result.Outcome, result.Session));
                 var start = Assert.Single(playing.Seen);
-                Assert.Equal(proof == "proved", start.StillFresh is not null);
-                if (proof == "proved") { Assert.Null(start.StillFresh!()); }
+                // #9075: the spawn re-runs the dispatch check too, so StillFresh is set even with no proof; it reports fresh.
+                Assert.NotNull(start.StillFresh);
+                Assert.Null(start.StillFresh!());
                 break;
             case "refused" or "throws":
                 Assert.Equal(LaunchOutcome.Refused, result.Outcome);
