@@ -62,13 +62,14 @@ public sealed partial class LaunchViewModel
         Raise(nameof(BriefNote));
     }
 
-    // Another machine, or its choices drawn again: what was previewed was that machine's text, so it is asked for again.
-    (Machine?, bool) briefDrawn;
+    // Another machine, or its choices read again: a preview that failed, or one the machine has changed since, is asked for again.
+    // The choices are compared by reference, since a reload that reads the same values is still a fresh read.
+    (Machine?, bool, object?) briefDrawn;
     void DrawBrief()
     {
         Raise(nameof(ShowBrief));
-        if (briefDrawn == (machine, ShowBrief)) { return; }
-        briefDrawn = (machine, ShowBrief);
+        if (briefDrawn.Item1 == machine && briefDrawn.Item2 == ShowBrief && ReferenceEquals(briefDrawn.Item3, options)) { return; }
+        briefDrawn = (machine, ShowBrief, options);
         PreviewBrief();
     }
 
