@@ -46,6 +46,13 @@ public static class UpdateStatus
             {
                 return new(UpdateStatusKind.CouldNotSwitch, $"The update has not finished: {Reason(last.Reason)}. {then}");
             }
+            // The switch took but the host then failed (AutoUpdater.WatchHostAsync): the installed release is named
+            // with the host's own reason, which is not the updater's.
+            if (last.Step == "host-start")
+            {
+                var why = string.IsNullOrWhiteSpace(last.Reason) ? Reason(null) : last.Reason.TrimEnd('.');
+                return new(UpdateStatusKind.CouldNotSwitch, $"Switched to {last.To ?? running}, but the host failed after the update: {why}. {then}");
+            }
             // A newer release found since never hides the failure: the switch that failed is still named.
             if (last.To is { } to && to != running)
             {
@@ -69,7 +76,7 @@ public static class UpdateStatus
         if (s.Available is { } found)
         {
             return s.Downloaded == true
-                ? new(UpdateStatusKind.Ready, $"Ready: {found} is downloaded and switches when the app restarts.{still}")
+                ? new(UpdateStatusKind.Ready, $"Ready: {found} is downloaded. Restart to update.{still}")
                 : new(UpdateStatusKind.Current, $"Running {running}; {found} is available.");
         }
         return new(UpdateStatusKind.Current, $"Up to date ({running}).");

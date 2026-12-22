@@ -59,9 +59,22 @@ public sealed class UpdateStatusTests
             Back = new("0.1.199", "0.1.200", null, Now.AddHours(-2)),
         };
         Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Current, "Running 0.1.200; 0.1.201 is available."), Of(s));
-        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Ready, "Ready: 0.1.201 is downloaded and switches when the app restarts. Still on 0.1.200."),
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.Ready, "Ready: 0.1.201 is downloaded. Restart to update. Still on 0.1.200."),
             Of(s with { Downloaded = true }));
         Assert.Equal("Updated to 0.1.200, host was away 3.0 s.", Of(s with { Available = "0.1.200" })!.Text);
+    }
+    // The host failing to start after a switch is not a switch that failed (Copilot on #8730): the release installed is
+    // the one running, so it is named with the host's failure, never "could not switch ... which works".
+    [Fact]
+    public void A_host_that_failed_after_the_switch_is_named_as_such()
+    {
+        var s = new UpdateState
+        {
+            Current = "0.1.6", Automatic = true,
+            Last = new() { Outcome = UpdateOutcome.Failed, From = "0.1.5", To = "0.1.6", Step = "host-start", Reason = "the host exited with code 3", At = Now },
+        };
+        Assert.Equal(new UpdateStatusLine(UpdateStatusKind.CouldNotSwitch,
+            "Switched to 0.1.6, but the host failed after the update: the host exited with code 3. It tries again at the next update check."), Of(s));
     }
     // A phase never hides a failed or refused switch (Copilot on #8730): only a later press (another Request) is newer.
     [Theory]

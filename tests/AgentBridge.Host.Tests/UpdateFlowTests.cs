@@ -163,11 +163,26 @@ public sealed class UpdateFlowTests : IAsyncLifetime
     [Fact]
     public void A_status_line_that_comes_back_after_none_is_logged_again()
     {
-        string? said = null;
-        Assert.True(UpdateService.Changed(ref said, "a"));
-        Assert.False(UpdateService.Changed(ref said, "a"));
-        Assert.False(UpdateService.Changed(ref said, null));
-        Assert.True(UpdateService.Changed(ref said, "a"));
+        var said = new UpdateService.StatusSaid();
+        var logged = new List<string>();
+        said.Say(1, "a", logged.Add);
+        said.Say(2, "a", logged.Add);
+        said.Say(3, null, logged.Add);
+        said.Say(4, "a", logged.Add);
+        Assert.Equal(["[update-status] a", "[update-status] a"], logged);
+    }
+
+    // A read worded from an older state than one already logged is not logged (Copilot on #8730): no A → B → A for one change.
+    [Fact]
+    public void A_stale_read_never_steps_the_status_log_back()
+    {
+        var said = new UpdateService.StatusSaid();
+        var logged = new List<string>();
+        said.Say(1, "A", logged.Add);
+        said.Say(2, "B", logged.Add);
+        said.Say(1, "A", logged.Add);
+        said.Say(2, "B", logged.Add);
+        Assert.Equal(["[update-status] A", "[update-status] B"], logged);
     }
 
     [Fact]
