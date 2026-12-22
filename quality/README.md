@@ -2268,6 +2268,17 @@ ring tested is the tree landing will put on main), and every latest `quality-gat
 succeeded. A gate that has not finished, or a test merge GitHub has not rebuilt yet, is `pending`; a gate that finished
 otherwise is `red`; anything that is not this candidate on this main is `void`. An unreadable answer is exit 1 and no
 verdict. It only reads, and no workflow runs it yet (`LandingVerdictTests`).
+`agent-bridge-quality landing-land` (slice T5) lands a candidate: it squash-merges the members in order, each with
+`expectedHeadOid`. Before the first merge it reads the candidate's commits from the tip back to main (one single-parent
+commit a member, so it knows the tree main must have after each merge), requires `landing-verdict`'s green, judges every
+member as the merge step judges its one merge (arm-check's yes at that head, not armed, `CLEAN` or `UNSTABLE`, all on the
+candidate's main and one generation), and runs the merge step's own last check of main (`MergeStepCommand.MainStill`: the
+commit, the checkpoint and its poster, the recomputed generation). So a batch lands only where the merge step would have
+merged its first member. After each merge main must be exactly the commit that merge made, with the candidate's tree at
+that step; at the first miss, or a refused merge, it stops and merges nothing more, and says how many landed. That check
+is a read after a write: it finds a main something else wrote, it does not prevent one, and what then is on main is an
+ordinary untested merge that main's own run tests (docs/design/landing-train.md, section 4). After the last member the
+same check is the after-check: main's tree is the tree the ring tested. No workflow runs it yet (`LandingLandTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is

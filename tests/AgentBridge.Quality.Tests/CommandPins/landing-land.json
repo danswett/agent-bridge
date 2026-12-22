@@ -1,0 +1,14 @@
+{"Order":100,"Args":[],"Code":2,"Text":"landing-land: usage:","Usage":[
+  "  landing-land --repository OWNER/REPO --repo DIR --pr N --main COMMIT --tip COMMIT",
+  "               --members N@HEAD[,N@HEAD...] [--summary FILE] [--output FILE]",
+  "      Lands a landing train's candidate: squash-merges its members in order (expectedHeadOid HEAD).",
+  "      Nothing is merged unless the candidate's commits lead from the tip to main at COMMIT through one",
+  "      single-parent commit a member, landing-verdict says green for pull request N at that tip and",
+  "      tree, every member has arm-check's yes at HEAD on that main and generation, is not armed and is",
+  "      CLEAN or UNSTABLE, and main is still what merge-step requires just before a merge. After each",
+  "      merge main must be the commit that merge made, with the candidate's tree at that step; at the",
+  "      first miss, or a refused merge, it stops and merges nothing more. Prints \"landing: landed #N at",
+  "      <head> as <commit>\" for each merge, then \"landing: complete main=<commit> tree=<tree>\" or",
+  "      \"landing: stopped after K of M: <reason>\". --output gets landed=<JSON list of pr, head, commit>,",
+  "      complete=true|false, main= and generation=. Exit 1 if GitHub couldn't be read."
+]}
