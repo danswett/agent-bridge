@@ -31,7 +31,7 @@ param(
     [ValidateSet('record', 'gate')][string]$Mode = 'record',
     # 2 is the one retry of an invalid run; -First is the folder the first attempt's result.json was downloaded to.
     [ValidateSet(1, 2)][int]$Attempt = 1,
-    [ValidateSet('main', 'app-closed', 'host-killed', 'damaged-package', 'feed-away', 'in-tray', 'leftover-package', 'leftover-record', 'bad-release')][string]$Case = 'main',
+    [ValidateSet('main', 'app-closed', 'host-killed', 'damaged-package', 'feed-away', 'in-tray', 'leftover-package', 'leftover-record', 'bad-release', 'slotted-update', 'junction-root', 'first-conversion', 'kept-file-deleted', 'kept-file-corrupt', 'pointer-truncated', 'inplace-slots-off')][string]$Case = 'main',
     [string]$First,
     # How long each offered update is watched before it counts as never having happened.
     [ValidateRange(1, 60)][int]$WaitMinutes = 20)
@@ -168,10 +168,15 @@ $stopProbe = Join-Path $Out 'probe.stop'
 $processes = [Collections.Generic.List[object]]::new()
 $state = @{ Installed = $false; Relay = $null; Probe = $null; Plan = $null }
 $run['case'] = $Case
+# #8485's checks, which read the host's log after the offers (UpdateLabCases: after:*).
+$slotCases = 'slotted-update', 'junction-root', 'first-conversion', 'kept-file-deleted', 'kept-file-corrupt', 'pointer-truncated', 'inplace-slots-off'
 
-# The product's processes from this installation, whatever folder under it they run from.
+# The product's processes from this installation, whatever folder under it they run from, and
+# through the junction to it when a case started the copy that way.
+$script:junction = $null
 function Get-LabProcess([string]$Name) {
-    try { @(Get-Process -Name $Name -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($installDir, [StringComparison]::OrdinalIgnoreCase) }) }
+    $roots = @($installDir) + @($script:junction | Where-Object { $_ })
+    try { @(Get-Process -Name $Name -ErrorAction SilentlyContinue | Where-Object { $path = $_.Path; $path -and @($roots | Where-Object { $path.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count }) }
     catch { @() } # One ended as it was read.
 }
 
@@ -187,7 +192,8 @@ function Read-LabVersion([string]$Name, [datetime]$Since, [string]$Before) {
         $folder = Split-Path $p.Path
         $record = Join-Path $folder 'sq.version'
         if ((Test-Path $record) -and (Get-Content $record -Raw) -match '<version>([^<]+)</version>') { return $Matches[1] }
-        if ((Split-Path $folder -Leaf) -match '^\d+\.\d+\.\d+$') { return $Matches[0] }
+        # A slot's folder is named for its version and digest (<version>-<sha256>).
+        if ((Split-Path $folder -Leaf) -match '^(\d+\.\d+\.\d+)(?:-[0-9a-f]{64})?$') { return $Matches[1] }
     }
     catch { Write-Verbose "$Name could not be read: $($_.Exception.Message)" }
     return ''
@@ -275,6 +281,41 @@ function Invoke-LabStaging([string]$Action, [string]$Target) {
             [ordered]@{ Id = [guid]::NewGuid().ToString('N'); User = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
                 Installation = (Join-Path $installDir 'current'); ProfileFolder = (Join-Path $dataRoot 'default'); Host = $null; Stopped = $false
             } | ConvertTo-Json -Compress | Set-Content $record
+        }
+        'slots-on' {
+            # As a person turns slots on: the launcher's own command, from the installed copy.
+            $out = & (Join-Path $installDir 'current/agent-bridge-hostw.exe') slots on 2>&1
+            if ($LASTEXITCODE -ne 0) { Write-Host "slots on ($LASTEXITCODE): $out"; throw 'lab:slots-not-on' }
+        }
+        'install-through-junction' {
+            # The copy run again through a junction to its install folder, so the host's root is a link above the root.
+            Stop-LabProduct
+            $script:junction = Join-Path $env:LOCALAPPDATA 'AgentBridgeLink'
+            if (Test-Path $script:junction) { $script:junction = $null; throw 'lab:junction-present' }
+            $null = cmd /c mklink /J "$script:junction" "$installDir" 2>&1
+            if ($LASTEXITCODE -ne 0) { $script:junction = $null; throw 'lab:no-junction' }
+            $null = Start-Process (Join-Path $script:junction 'current/AgentBridge.exe') -PassThru
+            if (-not (Wait-Lab 120 { @(Get-LabProcess 'AgentBridge' | Where-Object { $_.MainWindowHandle -ne 0 }).Count -gt 0 })) { throw 'lab:app-not-started' }
+        }
+        { $_ -in 'delete-kept-verification', 'corrupt-kept-verification' } {
+            # The kept verification of the slot the pointer names as Current.
+            $pointer = Join-Path $installDir 'active-slot.json'
+            if (-not (Test-Path $pointer)) { throw 'lab:no-pointer' }
+            $kept = (Join-Path $installDir (Get-Content $pointer -Raw | ConvertFrom-Json).Current.Slot.RelativePath) + '.verified.json'
+            if (-not (Test-Path $kept)) { throw 'lab:no-kept-file' }
+            if ($Action -eq 'delete-kept-verification') { Remove-Item $kept -Force } else { Set-Content $kept '{}' -NoNewline }
+        }
+        'truncate-pointer' {
+            # The pointer cut to the first half of its bytes, as a write interrupted part way would leave it.
+            $pointer = Join-Path $installDir 'active-slot.json'
+            if (-not (Test-Path $pointer)) { throw 'lab:no-pointer' }
+            $bytes = [IO.File]::ReadAllBytes($pointer)
+            [IO.File]::WriteAllBytes($pointer, $bytes[0..([int][Math]::Floor($bytes.Length / 2) - 1)])
+        }
+        'start-app-from-entry' {
+            # As a person opens it from the Start menu: the stable entry at the root. No window is a finding, not a gap.
+            $null = Start-Process (Join-Path $installDir 'AgentBridge.exe') -PassThru
+            if (-not (Wait-Lab 120 { @(Get-LabProcess 'AgentBridge' | Where-Object { $_.MainWindowHandle -ne 0 }).Count -gt 0 })) { throw 'lab:app-not-started' }
         }
         default { throw 'lab:unknown-staging' }
     }
@@ -398,6 +439,37 @@ try {
             $back = $run.after[-1]
             if ($back.outcome -eq 'fail' -and -not (Wait-Lab 10 { (Read-BetaHealth $state.Relay).ok })) { $back.outcome = 'invalid'; $back.detail = 'relay-down'; Save-Run }
         }
+        if ($went -and $Case -in $slotCases) {
+            # #8485's checks: the host never refused the app it was installed with, and its slot notes are the ones the case allows.
+            $hostLog = @(Get-ChildItem (Join-Path $dataRoot 'default/logs') -Filter '*.log' -ErrorAction SilentlyContinue)
+            Phase after 'host-log-refusals' {
+                if ($hostLog | Select-String -Pattern 'AgentBridge\.exe \(pid \d+\), which is not the') { throw 'lab:app-refused' }
+            }
+            Phase after 'slot-notes' {
+                $notes = @($hostLog | Select-String -Pattern 'no app is trusted|accepted without a kept verification|has no verification that matches it|trusting the app the launcher falls back to')
+                $count = { param($pattern) @($notes | Where-Object { $_.Line -match $pattern }).Count }
+                switch ($Case) {
+                    'inplace-slots-off' { if ($notes) { throw 'lab:slot-note-with-slots-off' } }
+                    { $_ -in 'kept-file-deleted', 'kept-file-corrupt' } {
+                        if (& $count 'no app is trusted|has no verification that matches it') { throw 'lab:slot-refused' }
+                        # Logged once by each host that met the slot without one; the launcher then verified it again and kept it.
+                        if ((& $count 'accepted without a kept verification') -gt 2) { throw 'lab:note-repeated' }
+                        $pointer = Join-Path $installDir 'active-slot.json'
+                        $kept = (Join-Path $installDir (Get-Content $pointer -Raw | ConvertFrom-Json).Current.Slot.RelativePath) + '.verified.json'
+                        if (-not (Test-Path $kept)) { throw 'lab:kept-file-not-rewritten' }
+                        # What the launcher's full verification writes (SlotPointer.Remember): the '{}' the case left is not it.
+                        if ($Case -eq 'kept-file-corrupt') { try { $k = Get-Content $kept -Raw | ConvertFrom-Json } catch { $k = $null }; $kt = if ($k -is [psobject]) { $k.PSObject.Properties['Target'] } else { $null }; $kf = if ($k -is [psobject]) { $k.PSObject.Properties['Files'] } else { $null }; if (-not ($kt -and $kt.Value -and $kf -and @($kf.Value).Count)) { throw 'lab:kept-file-not-rewritten' } }
+                    }
+                    'pointer-truncated' {
+                        if (& $count 'no app is trusted') { throw 'lab:slot-refused' }
+                        if (-not (& $count 'trusting the app the launcher falls back to')) { throw 'lab:no-fallback-note' }
+                    }
+                    default { if (& $count 'no app is trusted|has no verification that matches it') { throw 'lab:slot-refused' } }
+                }
+                "$($notes.Count) note(s)"
+            }
+        }
+
         # The probe watched to the end only with a complete reading past the settle time after the last arrival, and still reading now.
         $arrived = @($run.updates | Where-Object { $_.reachedUtc } | ForEach-Object { [DateTimeOffset]$_.reachedUtc } | Sort-Object) | Select-Object -Last 1
         Phase after 'probe-alive' {
@@ -426,6 +498,7 @@ finally {
         Set-Content $stopProbe 'stop'
         if (-not $state.Probe.WaitForExit(15000)) { Write-Host 'the probe did not stop by itself' }
     }
+    if ($script:junction) { $null = cmd /c rmdir "$script:junction" 2>&1 }
     if ($state.Installed) {
         Phase after 'uninstall' {
             # As beta-acceptance.ps1 step 6: the uninstaller a person runs, then what it left.

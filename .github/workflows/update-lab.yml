@@ -45,7 +45,7 @@ on:
         description: The case to run (main is the plain path; all runs every case, each on its own runner)
         type: choice
         default: main
-        options: [main, all, app-closed, host-killed, damaged-package, feed-away, in-tray, leftover-package, leftover-record, bad-release]
+        options: [main, all, app-closed, host-killed, damaged-package, feed-away, in-tray, leftover-package, leftover-record, bad-release, slotted-update, junction-root, first-conversion, kept-file-deleted, kept-file-corrupt, pointer-truncated, inplace-slots-off]
 
 permissions: {}
 
@@ -72,7 +72,7 @@ jobs:
         arch: [x64, arm64]
         # The one case asked for, or every one. The input is a choice, and it reaches a script only
         # as LAB_CASE, which the harness checks against the cases it knows.
-        case: ${{ fromJSON(inputs.case == 'all' && '["main","app-closed","host-killed","damaged-package","feed-away","in-tray","leftover-package","leftover-record","bad-release"]' || format('["{0}"]', inputs.case)) }}
+        case: ${{ fromJSON(inputs.case == 'all' && '["main","app-closed","host-killed","damaged-package","feed-away","in-tray","leftover-package","leftover-record","bad-release","slotted-update","junction-root","first-conversion","kept-file-deleted","kept-file-corrupt","pointer-truncated","inplace-slots-off"]' || format('["{0}"]', inputs.case)) }}
         include:
           - { arch: x64, runner: windows-latest }
           - { arch: arm64, runner: windows-11-arm }
