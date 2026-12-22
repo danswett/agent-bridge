@@ -253,6 +253,8 @@ public sealed record LaunchConfig
     {
         if (a.ValueKind != JsonValueKind.Object) { throw new FormatException($"{at} is not an object"); }
         var members = a.EnumerateObject().Select(p => p.Name).ToList();
+        // A member written twice is refused, never settled by whichever one the parser keeps (Copilot review, #7183).
+        if (members.Count != members.Distinct(StringComparer.Ordinal).Count()) { throw new FormatException($"{at} names a member twice"); }
         var source = Get(a, "source") is { } s ? Text(s, $"{at}.source") : null;
         if (source == "login" && members.All(m => m == "source")) { return AgentAccount.StoredLogin; }
         if (source == "token" && members.All(m => m is "source" or "name") && Get(a, "name") is { } n && Name(n, $"{at}.name") is { } name)
@@ -270,8 +272,9 @@ public sealed record LaunchConfig
         foreach (var e in t.EnumerateArray())
         {
             var at = $"launch.tokens[{tokens.Count}]";
-            if (e.ValueKind != JsonValueKind.Object || e.EnumerateObject().Any(p => p.Name is not ("name" or "agent" or "expectedLogin" or "note")))
-            { throw new FormatException($"{at} is not an object of name, agent, expectedLogin and note"); }
+            if (e.ValueKind != JsonValueKind.Object || e.EnumerateObject().Any(p => p.Name is not ("name" or "agent" or "expectedLogin" or "note"))
+                || e.EnumerateObject().GroupBy(p => p.Name, StringComparer.Ordinal).Any(g => g.Count() > 1))
+            { throw new FormatException($"{at} is not an object of name, agent, expectedLogin and note, each at most once"); }
             var name = Get(e, "name") is { } n ? Name(n, $"{at}.name") : null;
             if (!AgentToken.IsName(name)) { throw new FormatException($"{at}.name is not a token name (1-64 of A-Za-z0-9 . _ -)"); }
             // Windows credential targets ignore case, so `work` and `Work` would be one secret.

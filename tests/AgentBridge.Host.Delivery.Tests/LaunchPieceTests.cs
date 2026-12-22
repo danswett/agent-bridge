@@ -1729,6 +1729,11 @@ public sealed class LaunchPieceTests : IDisposable
     // Copilot review (#7183): a name is read as written, never trimmed into a different one.
     [InlineData("""{"tokens":[{"name":" work ","agent":"copilot"}]}""", "launch.tokens[0].name")]
     [InlineData("""{"agents":{"copilot":{"account":{"source":"token","name":" work "}}}}""", "account")]
+    // Copilot review (#7183): a member written twice is refused, not settled by whichever the parser keeps.
+    [InlineData("""{"tokens":[{"name":"x","name":"y","agent":"copilot"}]}""", "launch.tokens[0]")]
+    [InlineData("""{"tokens":[{"name":"x","agent":"claude","agent":"copilot"}]}""", "launch.tokens[0]")]
+    [InlineData("""{"agents":{"copilot":{"account":{"source":"token","name":"x","name":"y"}}}}""", "account")]
+    [InlineData("""{"agents":{"copilot":{"account":{"source":"login","source":"login"}}}}""", "account")]
     public void A_token_list_or_account_that_is_not_exactly_names_turns_launching_off_and_says_where(string json, string where)
     {
         var (config, problems) = Config(json);
