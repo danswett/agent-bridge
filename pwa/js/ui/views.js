@@ -1541,7 +1541,8 @@ function machineTile({ name, header = null, raw, health, now, bars = null, sessi
   return h('section', { class: 'machine-tile', 'aria-label': name }, header, h('div', { class: 'tile-body' },
     machineHealth(health),
     h('p', { class: 'tile-measured' }, measurementAge(health, now)),
-    bars ? machineLoadBar(bars.cpu, 'CPU', bars) : null, bars ? machineLoadBar(bars.memory, 'Memory', bars) : null,
+    // The bars' place is kept with or without them: one arriving or going never moves the buttons.
+    h('div', { class: 'tile-load' }, bars ? [machineLoadBar(bars.cpu, 'CPU', bars), machineLoadBar(bars.memory, 'Memory', bars)] : null),
     h('div', { class: 'tile-running' }, toggle, contents),
     h('div', { class: 'tile-actions' },
       why ? h('p', { class: 'tile-actions-note' }, why)
@@ -1631,7 +1632,7 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
   // update of every machine shown, and a button replaced between a tap's touch and its release
   // takes no click: a tap at startup, with every machine sending its sessions, was lost.
   const key = JSON.stringify([current, together, allSaid, updates?.updatingAll === true, hosts.map((d) => [d.id, d.name, lines.get(d.id).key, rows.get(d.id).key, signInRows.get(d.id).key, diagnoses.get(d.id).key,
-    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context]), loads.get(d.id) != null]),
+    runningSessions.get(d.id).map((session) => [session.id, displayName(session), runningState(session), session.model, session.effort, session.context])]),
     // lastSeen itself, not only how it reads: Forget sends it, to tell a machine that came back.
     offline.map((k) => [k.id, k.name, k.lastSeen, k.start ?? null, ago(k.lastSeen, now), forget?.stateOf(k.id) ?? null, rows.get(k.id).key]), !!forget, [...restarting], leftNow.map((id) => [id, rows.get(id).key])]);
   const ageKey = JSON.stringify(hosts.map((d) => { const b = loads.get(d.id); return [d.id, healths.get(d.id)?.word ?? null, measurementAge(healths.get(d.id), now), b?.state, b?.cpu, b?.memory]; }));
@@ -1643,11 +1644,9 @@ export function renderMachines(list, { presence, me, current, onSelect, onLaunch
         if (healths.has(id)) { row.querySelector('.tile-health')?.replaceWith(machineHealth(healths.get(id))); }
         const age = row.querySelector('.tile-measured');
         if (age) { age.textContent = measurementAge(healths.get(row.dataset.deviceId), now); }
-        const bars = loads.get(row.dataset.deviceId), tracks = row.querySelectorAll('.machine-load');
-        if (bars) {
-          tracks[0]?.replaceWith(machineLoadBar(bars.cpu, 'CPU', bars));
-          tracks[1]?.replaceWith(machineLoadBar(bars.memory, 'Memory', bars));
-        }
+        // Bars come, change and go here too: a first record or a refused feed keeps the controls.
+        const bars = loads.get(row.dataset.deviceId);
+        row.querySelector('.tile-load')?.replaceChildren(...(bars ? [machineLoadBar(bars.cpu, 'CPU', bars), machineLoadBar(bars.memory, 'Memory', bars)] : []));
       }
       drawnMachineHealth.set(list, ageKey);
     }
