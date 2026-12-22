@@ -1,4 +1,5 @@
-﻿using System.Runtime.CompilerServices;
+﻿using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -48,9 +49,10 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // Turn-content session/update variants (prompt-turn#session-updates); command, mode, config, info and usage updates may come outside any turn.
     static readonly HashSet<string> TurnContent = ["user_message_chunk", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"];
     // The session events a runtime turn is read from: assistant.turn_start opens one (a run has several model turns) and assistant.idle settles it.
-    // session.idle and the subagent events are its background work (#8288 row 9).
+    // session.idle and the subagent events are its background work (#8288 row 9); session.schedule_created and a scheduled prompt's
+    // user.message feed the schedule ledger (Scheduled).
     static readonly AcpClientMeta Subscribed = new(new(["assistant.turn_start", "assistant.idle", "session.idle", "subagent.started", "subagent.completed",
-        "subagent.failed"], Interactive: false));
+        "subagent.failed", "session.schedule_created", "user.message"], Interactive: false));
     // Only identity, progress and result outlive submission: the payload is dropped once its prompt write was attempted or it was withdrawn.
     sealed class Op(Guid id, string fingerprint, InboxPromptBody prompt)
     {
@@ -151,6 +153,9 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         lock (gate) { return commands.Contains(name, StringComparer.Ordinal); }
     }
     public Guid RuntimeEpoch { get; } = Guid.NewGuid();
+    // #8288 row 1 (N1b): the runtime's schedules as it reports them (created, fired), for the keeper's ledger (KeeperSchedules). The runtime
+    // keeps them in memory only, so the ledger is what outlives it. Raised on the reader, outside the gate: a handler must not block.
+    public event Action<ScheduleNotice>? Scheduled;
     public bool CanLoadSession { get; private set; }
     // promptCapabilities.image from initialize: whether an attached image may go inline rather than as a link to its staged copy.
     public bool TakesImages { get; private set; }
@@ -763,6 +768,21 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
     }
     static string? Text(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+    static long? Long(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number
+        && v.TryGetInt64(out var n) && n > 0 ? n : null;
+    static bool True(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
+    // session.schedule_created {id, intervalMs?, prompt, recurring, selfPaced?} is a schedule made (/every, /after; a self-paced one has no
+    // interval). A fire is the user.message the runtime sends for it, its source "schedule-<id>". Anything else, or a malformed one, is not a schedule.
+    ScheduleNotice? ScheduleOf(string session, string? type, JsonElement data) => type switch
+    {
+        "session.schedule_created" when Long(data, "id") is { } id && Text(data, "prompt") is { Length: > 0 } prompt
+            && (Long(data, "intervalMs") is not null || True(data, "selfPaced")) =>
+            new(session, RuntimeEpoch, id, false, prompt, True(data, "selfPaced") ? null : Long(data, "intervalMs"), True(data, "recurring"), Clock()),
+        "user.message" when Text(data, "source") is { } source && source.StartsWith("schedule-", StringComparison.Ordinal)
+            && long.TryParse(source.AsSpan("schedule-".Length), NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0 =>
+            new(session, RuntimeEpoch, id, true, null, null, false, Clock()),
+        _ => null,
+    };
     // #8288 row 1: a turn the runtime started, not us (a scheduled prompt). While our own prompt is writing or running, its events are that
     // prompt's turn. A subagent's events (params.agentId) are not the session's foreground. The wire carries no origin, so a runtime turn that
     // starts while our prompt write is in flight is read as ours.
@@ -786,6 +806,16 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         }
         if (sub) { return; }
         Asked[] orphaned;
+        ScheduleNotice? notice;
+        lock (gate)
+        {
+            // Before the turn checks: a schedule is the session's whatever turn is running. Load's replay comes before sessionId is set, so
+            // a replayed history never records a schedule again.
+            notice = sessionId is null || Text(p, "sessionId") != sessionId ? null : ScheduleOf(sessionId, Text(p, "type"), data);
+            // #8303 HIAAC: a schedule made shows the prompt ran, so an error answering it never sends it again (that would make it twice).
+            if (notice is { Fired: false } && (current ?? writing) is { } at) { at.Acted = true; }
+        }
+        if (notice is not null) { Scheduled?.Invoke(notice); return; }
         lock (gate)
         {
             if (sessionId is null || Text(p, "sessionId") != sessionId || lost || writing is not null || current is not null) { return; }
