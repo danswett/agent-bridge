@@ -52,6 +52,8 @@ public sealed partial class HostManagerTests
         Assert.Equal(0, await SlotsMode.RunAsync(["slots", "off"], m, off, new StringWriter(), () => null));
         Assert.False(SlotActivation.IsOn(root));
         Assert.StartsWith("slots: off.", off.ToString());
+        // #8860: an app still running from a slot is refused by an older host in current\, so the person is told to restart it.
+        Assert.Contains("quit Slipgates and start it from the Start menu", off.ToString(), StringComparison.Ordinal);
         Assert.Contains(logs, l => l.StartsWith("slots turned on", StringComparison.Ordinal));
         Assert.Contains(logs, l => l.StartsWith("slots turned off", StringComparison.Ordinal));
         status = new StringWriter();
