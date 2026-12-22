@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using AgentBridge.App.Core;
 using AgentBridge.Local;
+using AgentBridge.Transport.Tests;
 using Xunit;
 
 // U4 N3c: recovery's actions are each true only once proven: the failed pair ended, the previous pair running.
@@ -384,10 +385,9 @@ public sealed class ObserverRecoveryTests : IDisposable
     }
 
     // A launcher named in another case is still one on Windows: its root alias is ended first and proven gone.
-    [Fact]
+    [WindowsFact("launcher image names compare case-insensitively on Windows")]
     public void A_launcher_image_in_another_case_is_still_a_launcher_on_windows()
     {
-        if (!OperatingSystem.IsWindows()) { return; }
         Pair(300, 301, Next.Slot.RelativePath);
         table[301] = [new(301, T.AddMinutes(1), Path.Combine(root, Next.Slot.RelativePath, "AGENT-BRIDGE-HOSTW.EXE")), table[301][1]];
         table[300] = [table[300][0], table[301][0]];
