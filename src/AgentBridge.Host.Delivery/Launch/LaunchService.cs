@@ -606,7 +606,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Busy = BusyReason(status: true),
             AgentLaunch = options.AgentLaunchOn?.Invoke() == true ? true : null,
             // Only while a launch would be admitted now: a full headless store hides the app's and phone's Headless box (#7634).
-            Headless = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true && options.Headless.Admits() is null ? true : null,
+            Headless = options.Headless is { Composed: true } && options.HeadlessOn?.Invoke() == true && await HeadlessAdmitsAsync(options.Headless, ct, budget) ? true : null,
             Trust = TrustQuestions() is { Count: > 0 } trust ? trust : null,
             ResumableIncomplete = omitted is { Count: >= 1 } ? new ResumableIncomplete(omitted.Count, omitted.Reason) : null,
         };
@@ -726,7 +726,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var labels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var unchecked_ = 0;
         string? cause = null;
-        foreach (var (e, workspace) in eligible)
+        foreach (var (e, workspace, read) in eligible)
         {
             if (offered.Count >= Config.ResumeCount) { break; }
             var title = Title(e, prefixed);
@@ -736,9 +736,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 if (!labels.Add(title)) { continue; }
             }
             if (excluded.Contains(e.Id)) { continue; }
-            var read = options.InputOwnership?.Read(e.Id) ?? default;
-            if (read.Unreadable is { } why) { unchecked_++; cause ??= why; }
-            else if (!read.Owned) { offered.Add(new Offered(e, title, workspace!.Label)); }
+            // Unbudgeted (a transfer, a resume), ownership is read only for a session that would be offered (#8584 review).
+            var owned = budget.CanBeCanceled ? read : options.InputOwnership?.Read(e.Id, ct) ?? default;
+            if (owned.Unreadable is { } why) { unchecked_++; cause ??= why; }
+            else if (!owned.Owned) { offered.Add(new Offered(e, title, workspace!.Label)); }
         }
         // Eng R5 (Dec 18): an unreadable ownership gate still leaves its sessions out (fail closed), and says so rather than show a short or empty list.
         if (unchecked_ > 0)
@@ -752,10 +753,10 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // and newest first, so the older sessions past the limit are never asked about. The pass runs
     // on a worker: at the budget the caller stops waiting and takes what was checked, and the
     // worker, which checks its token before each folder and each step, starts nothing more.
-    // A session not checked is never approved. The caller's own cancellation still throws.
-    async Task<(List<(ResumeEntry Entry, WorkspaceConfig? Workspace)> Eligible, Omission? Omitted)> ApprovedWithinBudgetAsync(List<ResumeEntry> ordered, CancellationToken ct, CancellationToken budget)
+    // A session not checked (approved and its ownership read) is never offered. The caller's own cancellation still throws.
+    async Task<(List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead Read)> Eligible, Omission? Omitted)> ApprovedWithinBudgetAsync(List<ResumeEntry> ordered, CancellationToken ct, CancellationToken budget)
     {
-        var checkedSoFar = new List<(ResumeEntry Entry, WorkspaceConfig? Workspace)>();
+        var checkedSoFar = new List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead Read)>();
         var gate = new object();
         var closed = false;
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, budget);
@@ -775,10 +776,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 options.BeforeFolderCheck?.Invoke(e.Folder, token);
                 WorkspaceConfig? w = null;
                 if (e.Folder is { Length: > 0 } folder && !approvals.TryGetValue(folder, out w)) { approvals[folder] = w = Approved(folder, token); }
+                // #8564 (Eng R7b, option c): an approved session's input ownership is read here, under the same token, so a stuck
+                // read is held to the budget too; a session whose read has not finished at the budget is left out as not checked.
+                var read = w is null || !budget.CanBeCanceled ? default : options.InputOwnership?.Read(e.Id, token) ?? default;
                 lock (gate)
                 {
                     if (closed) { return; }
-                    checkedSoFar.Add((e, w));
+                    checkedSoFar.Add((e, w, read));
                 }
                 if (w is not null && ++approved >= KindsAmong) { return; }
             }
@@ -789,7 +793,7 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         var expired = false;
         try { await pass.WaitAsync(token); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { expired = true; }
-        List<(ResumeEntry Entry, WorkspaceConfig? Workspace)> done;
+        List<(ResumeEntry Entry, WorkspaceConfig? Workspace, OwnershipRead Read)> done;
         lock (gate)
         {
             closed = true;
@@ -797,6 +801,19 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         }
         var left = ordered.Count - done.Count;
         return ([.. done.Where(x => x.Workspace is not null).Take(KindsAmong)], expired && left > 0 ? new Omission(left, "deadline") : null);
+    }
+
+    // #8584 review: the admission reads the launch store, whose lock a stuck ownership read may hold, so within a budget it runs on a
+    // worker and is waited for only until the budget ends; a check that did not finish hides the Headless box. Unbudgeted, as before.
+    async Task<bool> HeadlessAdmitsAsync(IHeadlessLauncher headless, CancellationToken ct, CancellationToken budget)
+    {
+        if (!budget.CanBeCanceled) { return headless.Admits() is null; }
+        if (budget.IsCancellationRequested) { return false; }
+        var probe = Task.Run(headless.Admits, CancellationToken.None);
+        _ = probe.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct, budget);
+        try { return await probe.WaitAsync(stop.Token) is null; }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && budget.IsCancellationRequested) { return false; }
     }
 
     // A label already offered, told apart by the start of its session's id.
