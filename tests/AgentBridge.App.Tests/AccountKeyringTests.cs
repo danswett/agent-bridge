@@ -379,4 +379,33 @@ public sealed class AccountKeyringTests
         Assert.Equal(ManifestOf(records).Commitment, Codec.Base64Url(AccountKey.KeyCommitment(after.Key!.EpochKey,
             new(Account, AccountKeyring.Generation, after.Key.Epoch))));
     }
+
+    // Adapters that name their persisted storage by path, each with its own string object.
+    sealed class PathAdapter(IKeyValueStore inner, string path) : IKeyValueStore
+    {
+        public object Scope { get; } = new string(path.ToCharArray());
+        public Task<byte[]?> GetAsync(string key) => inner.GetAsync(key);
+        public Task PutAsync(string key, byte[] value) => inner.PutAsync(key, value);
+        public Task DeleteAsync(string key) => inner.DeleteAsync(key);
+    }
+
+    [Fact]
+    public async Task Overlapping_creates_through_adapters_with_equal_but_distinct_scope_strings_stage_one_key()
+    {
+        var records = new Records();
+        var a = Make(records);
+        var store = new Meeting(a.Store);
+        var path = @"C:\keys\" + Guid.NewGuid().ToString("N");
+        PathAdapter first = new(store, path), second = new(store, path);
+        Assert.NotSame(first.Scope, second.Scope);
+        var one = new AccountKeyring(records, new(a.Id, a.Key), Account, first);
+        var two = new AccountKeyring(records, new(a.Id, a.Key), Account, second);
+        records.PutFails.Enqueue(("manifest", true, "network"));
+        await Task.WhenAll(one.PullAsync(), two.PullAsync());
+        Assert.Equal(0, AccountKeyring.GatesHeld(path));
+        var after = await one.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, after.State);
+        Assert.Equal(ManifestOf(records).Commitment, Codec.Base64Url(AccountKey.KeyCommitment(after.Key!.EpochKey,
+            new(Account, AccountKeyring.Generation, after.Key.Epoch))));
+    }
 }
