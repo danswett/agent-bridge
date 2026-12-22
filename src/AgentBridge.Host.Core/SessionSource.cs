@@ -1653,11 +1653,13 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
                 // message moves AnsweredAt, the durable-error recovery observation (#6398). Kept current, with no revision.
                 // So can the title a person gave it (NamedTitle, which the fleet roster publishes) when the shown title does not move,
                 // and the roster's lastActivityAt (#5728): a tool result whose call the tracker does not hold moves it alone.
-                // TurnStartedAt needs no check: it moves only with activity.turn, which clients see.
+                // TurnStartedAt (the roster's turn.startedAt) and AnsweredAt (its lastProgressAt) are checked too: a client's own JSON
+                // cannot tell a time that moved alone, and the publisher must still be woken for it (#7589 review).
                 if (entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.NamedTitle != shown.NamedTitle
-                    || entry.ListForm?.LastActivityAt != shown.LastActivityAt)
+                    || entry.ListForm?.LastActivityAt != shown.LastActivityAt || entry.ListForm?.TurnStartedAt != shown.TurnStartedAt)
                 {
-                    rosterMoved = entry.ListForm?.NamedTitle != shown.NamedTitle || entry.ListForm?.LastActivityAt != shown.LastActivityAt;
+                    rosterMoved = entry.ListForm?.NamedTitle != shown.NamedTitle || entry.ListForm?.LastActivityAt != shown.LastActivityAt
+                        || entry.ListForm?.AnsweredAt != shown.AnsweredAt || entry.ListForm?.TurnStartedAt != shown.TurnStartedAt;
                     entry.GetForm = getForm;
                     entry.ListForm = listForm;
                     entry.Unbudgeted = shown;

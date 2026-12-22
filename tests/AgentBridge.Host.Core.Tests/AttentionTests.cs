@@ -278,6 +278,24 @@ public class AttentionTests
         Assert.Equal(revision, s.Source.Revision);
     }
 
+    // #7589 review: a tool-only answer stamped before the newest activity moves only the host-only AnsweredAt, the roster's
+    // lastProgressAt, and still wakes the publisher.
+    [Fact]
+    public async Task A_progress_only_record_still_wakes_the_publisher()
+    {
+        await using var s = new Session_();
+        await s.After(Copilot.User("Carry on", 1), Copilot.TurnStart(2), Copilot.Assistant("Working.", 3),
+            Copilot.Event("tool.execution_complete", new { toolCallId = "call-unknown", success = true, result = new { content = "ok" } }, 9));
+        var revision = s.Source.Revision;
+        var woken = 0;
+        s.Source.RosterOnlyChanged += () => Interlocked.Increment(ref woken);
+        await s.After(Copilot.Event("assistant.message", new { messageId = "m7", content = "", toolRequests = new[] { new { toolCallId = "call-7", name = "powershell" } } }, 7));
+        var after = Assert.Single(s.Source.Snapshot());
+        Assert.Equal((Fixture.T0.AddSeconds(7), Fixture.T0.AddSeconds(9)), (after.AnsweredAt, after.LastActivityAt));
+        Assert.Equal(revision, s.Source.Revision);
+        Assert.True(Volatile.Read(ref woken) >= 1);
+    }
+
     // The later of node-a's two failures, as the fixture's times are taken from it.
     static readonly DateTimeOffset Failed = Fixture.T0.AddSeconds(400);
 
