@@ -239,6 +239,8 @@ static partial class SelfTest
                 // CI saw a peak of 95 against the storm limit of 60 here (a streaming reply legitimately raises many), so a bound
                 // would be a guess; the number is evidence for what the limit should be.
                 AppLog.Write($"self-test: scroll-preserve layout passes: peak {view.ConversationLayoutPeak} in a second, {view.ConversationLayoutStorms} storms");
+                // Last, so what it leaves (a reader back from the end, two more turns) is under no check above.
+                await ReportArrivalNearEnd(view, scroll, demo, fixture, card, check);
             }
             finally
             {
