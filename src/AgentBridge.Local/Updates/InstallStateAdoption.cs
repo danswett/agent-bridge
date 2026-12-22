@@ -39,16 +39,17 @@ public static partial class InstallStateFile
     // active-slot.json read as SlotLayout.ActiveEntry reads it: only the members needed, whatever else it holds.
     static InstallState? Pointer(string root)
     {
-        if (Bytes(Path.Combine(root, PointerFileName), 16 * 1024, out _) is not { } bytes) { return null; }
         try
         {
+            if (Bytes(Path.Combine(root, PointerFileName), 16 * 1024, out _) is not { } bytes) { return null; }
             using var document = JsonDocument.Parse(bytes, new() { MaxDepth = 8 });
             var json = document.RootElement;
             if (json.ValueKind != JsonValueKind.Object || Slot(json, "Current") is not { } current) { return null; }
             return new(current, Slot(json, "Previous"), null, Number(json, "Generation") is > 0 and var generation ? generation : 0, []);
         }
-        // A damaged pointer is no pointer: the version folders are looked at next.
-        catch (JsonException) { return null; }
+        // A damaged or unreadable pointer is no pointer: the version folders are looked at next.
+        catch (Exception e) when (e is JsonException or IOException or UnauthorizedAccessException
+            or System.Security.SecurityException) { return null; }
     }
 
     static VersionRef? Slot(JsonElement json, string name)

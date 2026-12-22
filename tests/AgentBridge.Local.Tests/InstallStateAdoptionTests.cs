@@ -69,6 +69,16 @@ public sealed class InstallStateAdoptionTests : IDisposable
     }
 
     [Fact]
+    public void A_pointer_that_cannot_be_read_still_lets_the_verified_folders_be_adopted()
+    {
+        Directory.CreateDirectory(File("active-slot.json"));   // opening it throws, as an unreadable file does
+        Folder(V1); Folder(V2);
+        Assert.Equal(new InstallState(V2, V1), InstallStateFile.Adopt(root));
+        Assert.Equal([Path.GetFullPath(Path.Combine(root, V2.Folder)), Path.GetFullPath(Path.Combine(root, V1.Folder))],
+            InstallStateFile.NamedFolders(root));
+    }
+
+    [Fact]
     public void With_no_record_and_no_pointer_the_verified_folders_are_adopted_newest_as_current()
     {
         Folder(V1); Folder(V2); Folder(V3, verified: false);   // an unverified folder is a prepare that did not finish
@@ -125,7 +135,7 @@ public sealed class InstallStateAdoptionTests : IDisposable
         Assert.True(Directory.Exists(link), "the test could not make a link");
     }
 
-    [Fact]
+    [Fact, Trait("Category", "Process")]
     public void A_link_below_the_root_is_not_followed_and_one_above_it_changes_nothing()
     {
         var elsewhere = Directory.CreateDirectory(Path.Combine(root, "elsewhere")).FullName;
