@@ -44,7 +44,7 @@ public sealed partial class DoorParityTests
         ["find_fleet_session"] = new("sessions find", "SessionsFindCommands.cs", new()
         {
             ["sessionId"] = "--session-id", ["name"] = "--name", ["machine"] = "--machine", ["displayRole"] = null, ["state"] = null,
-            ["include"] = null, ["fresh"] = null,
+            ["include"] = null, ["fresh"] = null, ["roleClass"] = "--role-class", ["subject"] = "--subject",
         }),
         ["resume_agent_session"] = new("fleet resume", "AgentDoorCommands.cs", new() { ["version"] = null, ["request"] = "--request", ["session"] = "--session" }),
         ["wait_for_launch"] = new("launches watch", "AgentDoorCommands.cs", new() { ["request"] = "--request", ["deadline"] = "--deadline" }),
