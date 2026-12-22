@@ -151,6 +151,19 @@ public sealed partial class HeadlessLauncherTests
     public void A_keepers_program_is_in_the_installation_when_it_is_under_any_payload_an_update_replaces(string image, string hostFolder, bool replaceable) =>
         Assert.Equal(replaceable, KeeperImage.Replaceable(Local(image), Local(hostFolder)));
 
+    // Program's top-level code cannot be called from a test, so this pins the order: which keepers are the installation's is known before the
+    // host serves, so an update pressed at once never takes every keeper for the installation's and suspends one that runs elsewhere.
+    [Fact]
+    public void The_host_knows_which_keepers_are_the_installations_before_it_serves()
+    {
+        var root = new DirectoryInfo(AppContext.BaseDirectory);
+        while (!File.Exists(Path.Combine(root.FullName, "AgentBridge.slnx"))) { root = root.Parent ?? throw new IOException("repository root not found"); }
+        var program = System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(Path.Combine(root.FullName, "src", "AgentBridge.Host", "Program.cs")),
+            @"(?m:^[ \t]*//.*$)", "");
+        int Line(string statement) => Assert.Single(System.Text.RegularExpressions.Regex.Matches(program, @"(?m)^[ \t]*" + System.Text.RegularExpressions.Regex.Escape(statement))).Index;
+        Assert.True(Line("headless.InPackage = ") < Line("startGate.Serving();"));
+    }
+
     // The cases are written as Windows paths; elsewhere they are the same paths in that platform's form.
     static string Local(string path) => OperatingSystem.IsWindows() ? path : path.Replace("C:", "", StringComparison.Ordinal).Replace('\\', '/');
 }
