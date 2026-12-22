@@ -138,6 +138,26 @@ public partial class ClaudeAndCodexPlannerTests
         Assert.Equal(claimed, found.BeginsExactly(AgentKind.Codex, "journal envelope q1 words", 19));
     }
 
+    // #8808: Codex's screen gives no width to prove a wrap by, so only ASCII padding is trimmed; a takeback refuses a second
+    // row, and a handoff's readback steps over only ASCII spaces and newlines at one.
+    [Theory]
+    [InlineData("abc", "abc", true, true)]
+    [InlineData("abc  ", "abc", true, true)]
+    [InlineData("abc", "abc\u00A0", false, false)]
+    [InlineData("abc", "abc\t", false, false)]
+    [InlineData("abc def", "abc\ndef", true, false)]
+    [InlineData("abc\ndef", "abc\ndef", true, false)]
+    [InlineData("abc\u00A0def", "abc\ndef", false, false)]
+    [InlineData("abc\tdef", "abc\ndef", false, false)]
+    [InlineData("abc def", "abc\n\u00A0def", false, false)]
+    public void Codex_readback_trims_only_padding_spaces_and_a_takeback_refuses_unproven_rows(string words, string input, bool holds, bool begins)
+    {
+        var lines = input.Split('\n');
+        string[] rows = ["• Done.", "", "› " + lines[0] + "   ", .. lines.Skip(1).Select(line => "  " + line), "", "  gpt · ~\\p", "  tab to queue"];
+        var box = CodexComposer.Find(rows, reserved: words)!;
+        Assert.Equal((holds, begins), (box.HoldsExactly(AgentKind.Codex, words), box.BeginsExactly(AgentKind.Codex, words, words.Length)));
+    }
+
     [Theory]
     [InlineData("────── name ─")] // six line characters lead, not seven
     [InlineData("─────── name")] // nothing closes it

@@ -258,11 +258,10 @@ public sealed partial class ReplyService : ISessionReplier
         if (request.ClaimGeneration == Guid.Empty) { return Refused("claim generation must be a nonempty UUID"); }
         if (string.IsNullOrWhiteSpace(request.Id) || request.Id.Length > 1024) { return Refused("a canonical session id is required"); }
         // r-0: a session whose input the inbox owns never takes console input (§6 exclusive inputOwner); nothing is read or typed.
-        if (options.InputOwnership?.InboxOwns(request.Id) == true)
-        { return options.InboxReply is { } inbox ? await inbox(request, peer, cancellationToken) : Refused(IInputOwnership.ConsoleRetired); }
+        var inboxOwned = options.InputOwnership?.InboxOwns(request.Id) == true;
         const string Revoked = "the clear authorization changed; no remembered outcome can be disclosed";
         var authority = request.ClearAuthorization;
-        if (authority is not null && !authority.Current()) return Refused(Revoked);
+        if (!inboxOwned && authority is not null && !authority.Current()) return Refused(Revoked);
         // Signed relay redispatches use stable authority, while host-only callers retain
         // callback ownership. Neither path shares escrow with another authorization.
         var person = request.Intent == ReplyIntent.Steer;
@@ -289,9 +288,18 @@ public sealed partial class ReplyService : ISessionReplier
                 return (new(AnswerOutcome.Unconfirmed, $"{store} history could not be checked ({e.GetType().Name}); retry the same UUID to recheck history, not a new reply") { KeyDisposition = ReplyKeyDisposition.NoKeysSent }, false);
             }
         }
+        // Across a conversion to headless (§7.6): a retry of a request the console path remembers or recorded gets that outcome below,
+        // never a second delivery through the inbox; only one it never saw goes to the inbox.
+        if (inboxOwned && !requests.Knows(request.ClaimGeneration ?? key, scope) && Historical() is null)
+        { return options.InboxReply is { } inbox ? await inbox(request, peer, cancellationToken) : Refused(IInputOwnership.ConsoleRetired); }
+        // A remembered or recorded outcome is disclosed only under a clear authorization that still holds, inbox-owned or not.
+        if (inboxOwned && authority is not null && !authority.Current()) return Refused(Revoked);
         DeliveryTimeline? timeline = null;
         var result = await requests.Once(request.ClaimGeneration ?? key, watch, () => timeline = new DeliveryTimeline(options.Time, "reply", key, log),
-            t => options.History is { } history && person && !ReplyMailboxRouter.Internal(request)
+            // An inbox-owned session reaches here only for a request the console path knew; should it be forgotten meanwhile, nothing is typed.
+            // Ownership is asked again: a session converted to headless since the check above is never typed into.
+            t => inboxOwned || options.InputOwnership?.InboxOwns(request.Id) == true ? Task.FromResult(Refused(IInputOwnership.ConsoleRetired))
+                : options.History is { } history && person && !ReplyMailboxRouter.Internal(request)
                 ? history.DeliverAsync(request, peer ?? "", () => DeliverAsync(request, key, peer ?? "", t, person))
                 : DeliverAsync(request, key, peer ?? "", t, person), settled =>
             {
