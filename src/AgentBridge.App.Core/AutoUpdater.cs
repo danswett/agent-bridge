@@ -2076,7 +2076,12 @@ public sealed class AutoUpdater
                 Finish(ref installRequest, consent.Request, UpdateOutcome.Refused, NotNow, code: ManageReason.Cancelled);
                 log($"auto-update: manual Restart to update refused reason={ManageReason.Cancelled}: {NotNow}");
             }
-            else if (why is not null) { LogManualRefusal(why); }
+            else if (why is not null)
+            {
+                LogManualRefusal(why);
+                // Nothing else records this one: the shared status names the profile, not "ready".
+                if (consent.OtherProfile) { Remember(UpdateOutcome.Refused, why, Pending, localAttempt, UpdateCode.OtherProfile); }
+            }
             return why;
         }
         catch (Exception e) when (e is not (OutOfMemoryException or StackOverflowException))
@@ -2131,7 +2136,7 @@ public sealed class AutoUpdater
             }
             if (Pending is not { } to) { return "no update has been downloaded yet"; }
             if (Stale()) { return Again(to); }
-            if (await OthersAsync() is { } others) { return others; }
+            if (await OthersAsync() is { } others) { consent.OtherProfile = true; return others; }
             // Settings may have checked, or changed the feed, meanwhile: still the very release
             // read above, or nothing is stopped.
             if (Stale() || Pending != to) { return Again(to); }
@@ -2304,6 +2309,8 @@ public sealed class AutoUpdater
         public bool Accepted { get; set; }
         public bool Retrying { get; set; }
         public string? Request { get; set; }
+        // Refused before anything stopped because another profile runs from this installation.
+        public bool OtherProfile { get; set; }
     }
 
     // Cancelled from within (ObservedUpdater.InternalCancellation): no failure counted, the press
