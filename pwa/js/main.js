@@ -456,6 +456,8 @@ async function startDemo() {
     inbox: params.get('inbox') === '1',
     // ?brief=1: a host that composes a launch brief, shown in the launch form.
     briefing: params.get('brief') === '1',
+    // ?notice=1: a host that announces each change to what it can launch (#7698).
+    noticing: params.get('notice') === '1',
   });
   if (params.get('signin') === '1') { demoSignIn(host); }
   host.updateStepMs = Number(params.get('updateStep')) || host.updateStepMs;

@@ -191,7 +191,7 @@ public static class McpTools
         var data = new FleetLaunchInput(1, id, Guid.Empty, (string?)options["name"] ?? $"MCP {id:D}",
             (string?)options["workspace"] ?? "", (string)options["agent"]!, Target: machine, Model: role is null ? (string?)options["model"] : role.Model,
             LaunchProfile: (string?)options["profile"], Effort: effort, Context: context, Permissions: permissions, Prompt: prompt,
-            DisplayRole: role?.Kind, Headless: headless, Resume: (string?)options["resume"]);
+            DisplayRole: role?.Kind, Headless: headless, Resume: (string?)options["resume"], Replaces: (string?)options["replaces"]);
         var answer = new JsonObject { ["request"] = request, ["launch_request"] = id.ToString("D"), ["registered"] = false };
         if (machine is not null) { answer["machine"] = machine; }
         FleetLaunchReceipt Read(JsonElement wire)
@@ -278,7 +278,7 @@ public static class McpTools
 
         async Task<JsonElement> CallAsync(string op, object? data)
         {
-            try { return await host.CallAsync(op, data, SendTimeout, ct); }
+            try { return await host.CallAsync(op, data, op == LiteAgentSend.Op && attachments is not null ? SendCommands.AttachTimeout : SendTimeout, ct); }
             // McpHost wraps wire refusals; restore their type for the shared fleet.find retry and fresh-target fences.
             catch (McpToolException e) when (e.Kind == McpFailure.Refused) { throw new AgentBridge.Local.HostErrorException(e.Message); }
         }

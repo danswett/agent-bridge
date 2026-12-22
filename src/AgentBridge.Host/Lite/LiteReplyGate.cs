@@ -85,7 +85,18 @@ public static class LiteComposition
                 new ComposerSamples(Path.Combine(folder, "logs", "composer-samples"), TimeProvider.System, copilotHome, log)), folder, log,
                 recovery: recovery) { Diagnostics = diagnostics, RelayAdmission = RecoveryFence(source, targetFence, account, trusted, admission: true), ReceivingAccount = account, MailboxOff = () => MailboxDelivery.IsOff(MailboxMode(folder, () => HostSettings.Load(folder).Settings.MessageDelivery, readOnly)), OpenMailbox = Mailbox(source, injector, folder, () => HostSettings.Load(folder).Settings.MessageDelivery, mailRecovery, account, gate, adverts,
                     opened => reader = opened, TimeProvider.System, log, KeyFence(copilotHome, guard, processes, launcher.HeldForReply), readOnly,
-                    id => launcher.IsFleetWorker(id, source.ProcessOf(id)), drivers, ownership, senderNames) };
+                    id => launcher.IsFleetWorker(id, source.ProcessOf(id)), drivers, ownership, senderNames),
+                // Owner (Dec 13): a stuck box is flagged to the Chief; until role send ships only this host's own Chief session is reached
+                // (Chief S53, plan A), as ordinary agent-class mail from the host, so it is filed or typed like any other.
+                Flag = (stuck, text) =>
+                {
+                    if (HostSettings.Load(folder).Settings.Agents.ChiefRole is not { } role ||
+                        source.Snapshot().FirstOrDefault(s => launcher.LaunchRole(s.Id) == role)?.Id is not { } chief || chief == stuck ||
+                        source.ProcessOf(chief) is not { } process) { log($"mailbox stuck: no Chief session on this host; logged only ({stuck})"); return; }
+                    var request = Guid.NewGuid();
+                    var item = new DeliveryQueueItem(request, chief, chief, new DeliverySender("agent-bridge-host"), text, account() ?? "", process, DateTimeOffset.UtcNow);
+                    lane!.Offer(request, chief, item.Sender, text, () => true, durable: item);
+                } };
             pump = new DeliveryDispatchPump(lane, source, log, startHeld: true);
             notices = new LaneNoticeSink(lane);
         }
@@ -149,7 +160,7 @@ public static class LiteComposition
                 // #6191: one capture whose transcript is read (a cold skim still parses the latest turns) and whose process is the ring's.
                 Seen = t => source.CaptureStopSafety()?.Sessions.FirstOrDefault(e => e.Session.Id == t.Session) is { TranscriptRead: true, Process: { StartedAt: { } at } p, Session: { Activity: { } a } s }
                     && p.Id == t.Pid && at.UtcTicks == t.StartedAt ? (a.UserMessage, Consumed(s, a.Turn is { } turn && turns.TryGetValue(t.Session, out var before) && turn != before)) : null,
-                Time = time, Current = adverts.Incarnation,
+                Time = time, Current = adverts.Incarnation, Log = log,
             };
             opened(new MailboxReader(store, journal, queue, item => Writable() && delivery.Readable(item.Request, () => recovery(item).Current()), () => source.Snapshot()
                 .Select(s => source.ProcessOf(s.Id) is { } p ? new InboxSession(s.Id, p, account() ?? "") : null).OfType<InboxSession>().ToArray(), log));

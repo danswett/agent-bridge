@@ -243,6 +243,10 @@ public sealed record LaunchRequest
     public string? SeatRole { get; init; }
     [JsonIgnore]
     public string? SeatClass { get; init; }
+    // The exact full session id a fleet launch replaces (roster replaces); in process only, like SeatRole.
+    [JsonIgnore]
+    public string? Replaces { get; init; }
+
     // shared-launch-brief.md T2b: the role, provider and digest a fleet launch's prompt was composed from, for its results ledger row.
     // In process only, like SeatRole: set from the fleet input FleetGrantLaunch already checked, never read from a wire request.
     [JsonIgnore]
@@ -257,14 +261,14 @@ public sealed record LaunchBriefDigest(string Role, string Provider, string Dige
         && role.All(char.IsAsciiLetterLower) && provider.All(char.IsAsciiLetterLower)
         && digest.StartsWith("sha256:", StringComparison.Ordinal) && digest[7..].All(char.IsAsciiHexDigitLower);
 
-    // The digest of a brief's standing text, as the host's LaunchBrief computes it.
-    public static string Of(string text) =>
-        "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text)));
+    // The digest of a brief's standing text with the role and provider it was composed for bound in, as the host's LaunchBrief computes it.
+    public static string Of(string role, string provider, string text) =>
+        "sha256:" + Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{role}\n{provider}\n{text}")));
 
     // A brief.preview answer a form may show and send back: its text is present and is the text its digest is of.
     public static bool Shows(string role, string provider, BriefPreviewResult? preview) =>
         preview is { Text: { Length: > 0 } text, Digest: { } digest } && Valid(new(role, provider, digest))
-        && string.Equals(Of(text), digest, StringComparison.Ordinal);
+        && string.Equals(Of(role, provider, text), digest, StringComparison.Ordinal);
 }
 
 // T5: the launch form's brief choice (launchBrief on session.launch).
@@ -346,6 +350,9 @@ public sealed record LaunchOptions
     // Set when the host admits a headless Copilot launch now (its headless path is composed and agents.headless.copilot is on): a client may
     // then offer the Headless tick (headless on the launch).
     public bool? Headless { get; init; }
+    // #8558: with Headless, the permissions a headless launch needs ("allowAll": a headless session cannot answer permission prompts). A
+    // client offers the Headless tick only while these are picked.
+    public string? HeadlessPermissions { get; init; }
     // B3 (#7698): increases with each change within one host run (a restart may start it again, so any other value is a change).
     public int? Version { get; init; }
 }

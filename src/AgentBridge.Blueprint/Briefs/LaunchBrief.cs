@@ -1,11 +1,10 @@
-using System.Security.Cryptography;
 using System.Text;
 using AgentBridge.Protocol;
 
 namespace AgentBridge.Blueprint.Briefs;
 
-// What a fleet launch sends: the standing text and the task as one prompt, and the digest of the standing text alone,
-// which the launch row records for display.
+// What a fleet launch sends: the standing text and the task as one prompt, and the digest binding the role, the provider
+// and the standing text (not the task), which the launch row records for display.
 public sealed record ComposedBrief(string Role, string Provider, string Prompt, string Digest);
 
 // docs/design/shared-launch-brief.md, Option A: the one composer every fleet launch producer uses. It joins launch-common,
@@ -34,7 +33,7 @@ public static class LaunchBrief
         var prompt = standing + Separator + assignment;
         return Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt
             ? Refuse($"the launch brief and assignment together are over {LaunchProtocol.MaxPrompt} bytes")
-            : (new(role, provider, prompt, Digest(standing)), null);
+            : (new(role, provider, prompt, Digest(role, provider, standing)), null);
     }
 
     // T5 (brief.preview): the standing text a launch form shows for a role and provider, and its digest, which the form sends back as
@@ -45,7 +44,7 @@ public static class LaunchBrief
     {
         if (Named(role, provider) is { } unnamed) { return (null, null, unnamed); }
         var (standing, problem) = Standing(role, provider, resource);
-        return standing is null ? (null, null, problem) : (standing, Digest(standing), null);
+        return standing is null ? (null, null, problem) : (standing, Digest(role, provider, standing), null);
     }
 
     static string? Named(string role, string provider) =>
@@ -66,13 +65,17 @@ public static class LaunchBrief
             ? (null, "the launch brief holds an unresolved placeholder") : (standing, null);
     }
 
-    // A prompt composed elsewhere, taken as bound: its standing text must still match the digest it was sent with.
-    public static (string? Prompt, string? Problem) Receive(string prompt, string digest)
+    // A prompt composed elsewhere, taken as bound: its standing text, with the role and provider it claims, must still match
+    // the digest it was sent with, so a prompt composed for one role or provider is never received as another.
+    public static (string? Prompt, string? Problem) Receive(string prompt, string role, string provider, string digest)
     {
+        // Checked before hashing: a label holding a newline could move standing text into the digest input unchanged.
+        if (!Roles.Contains(role, StringComparer.Ordinal) || !Providers.Contains(provider, StringComparer.Ordinal)) { return (null, "the role or provider is not one a brief is composed for"); }
         var at = prompt.IndexOf(Separator, StringComparison.Ordinal);
         if (at <= 0) { return (null, "the prompt holds no composed launch brief"); }
+        if (string.IsNullOrWhiteSpace(prompt[(at + Separator.Length)..])) { return (null, "the assignment is empty"); }
         if (Encoding.UTF8.GetByteCount(prompt) > LaunchProtocol.MaxPrompt) { return (null, $"the prompt is over {LaunchProtocol.MaxPrompt} bytes"); }
-        return Digest(prompt[..at]) == digest ? (prompt, null) : (null, "the launch brief does not match its digest");
+        return Digest(role, provider, prompt[..at]) == digest ? (prompt, null) : (null, "the launch brief does not match its digest");
     }
 
     internal static string? Resource(string name)
@@ -83,7 +86,7 @@ public static class LaunchBrief
         return reader.ReadToEnd().ReplaceLineEndings("\n").Trim();
     }
 
-    static string Digest(string standing) => "sha256:" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(standing)));
+    static string Digest(string role, string provider, string standing) => LaunchBriefDigest.Of(role, provider, standing);
 
     static (ComposedBrief?, string?) Refuse(string problem) => (null, problem);
 }

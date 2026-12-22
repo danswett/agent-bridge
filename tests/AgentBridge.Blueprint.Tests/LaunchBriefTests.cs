@@ -105,7 +105,7 @@ public class LaunchBriefTests
         Assert.Equal(composed.Digest, digest);
         Assert.Equal(composed.Prompt[..composed.Prompt.IndexOf("\n\n" + LaunchBrief.AssignmentHeading, StringComparison.Ordinal)], text);
         // A form checks the text it shows against the digest it sends back (Q16 on #8475), with the same digest the host composes with.
-        Assert.Equal(digest, LaunchBriefDigest.Of(text!));
+        Assert.Equal(digest, LaunchBriefDigest.Of("reviewer", "ado", text!));
         Assert.True(LaunchBriefDigest.Shows("reviewer", "ado", new(text!, digest!)));
         Assert.False(LaunchBriefDigest.Shows("reviewer", "ado", new(text! + " ", digest!)));
         Assert.NotNull(LaunchBrief.Preview("reviewer", "").Problem);
@@ -116,7 +116,7 @@ public class LaunchBriefTests
     public void A_composed_prompt_is_bound_as_is_and_never_composed_again()
     {
         var sent = Composed("quality", "github");
-        var (received, problem) = LaunchBrief.Receive(sent.Prompt, sent.Digest);
+        var (received, problem) = LaunchBrief.Receive(sent.Prompt, "quality", "github", sent.Digest);
         Assert.Null(problem);
         Assert.Equal(sent.Prompt, received);
         Assert.Matches("^sha256:[0-9a-f]{64}$", sent.Digest);
@@ -131,10 +131,34 @@ public class LaunchBriefTests
     {
         var sent = Composed("builder", "github");
         var tampered = sent.Prompt.Replace(Migration, "Use whatever scripts you like.", StringComparison.Ordinal);
-        Assert.Null(LaunchBrief.Receive(tampered, sent.Digest).Prompt);
-        Assert.Null(LaunchBrief.Receive(Task, sent.Digest).Prompt);
+        Assert.Null(LaunchBrief.Receive(tampered, "builder", "github", sent.Digest).Prompt);
+        Assert.Null(LaunchBrief.Receive(Task, "builder", "github", sent.Digest).Prompt);
+        // Valid role and provider, but not the ones this standing text was composed for.
+        Assert.NotNull(LaunchBrief.Receive(sent.Prompt, "reviewer", "github", sent.Digest).Problem);
+        Assert.NotNull(LaunchBrief.Receive(sent.Prompt, "builder", "ado", sent.Digest).Problem);
         Assert.Equal(Composed("builder", "github", "another task").Digest, sent.Digest);
         Assert.NotEqual(Composed("builder", "ado").Digest, sent.Digest);
         Assert.True(Encoding.UTF8.GetByteCount(sent.Prompt) <= LaunchProtocol.MaxPrompt);
+    }
+
+    // #8359 read: "github\n<first line>" as the provider hashes the same as "github" with that line still in the standing text.
+    [Fact]
+    public void A_received_prompt_is_refused_when_a_label_is_not_one_a_brief_is_composed_for()
+    {
+        var sent = Composed("builder", "github");
+        var line = sent.Prompt.IndexOf('\n', StringComparison.Ordinal);
+        var shifted = (Prompt: sent.Prompt[(line + 1)..], Provider: "github\n" + sent.Prompt[..line]);
+        Assert.Equal(("the role or provider is not one a brief is composed for", (string?)null),
+            (LaunchBrief.Receive(shifted.Prompt, "builder", shifted.Provider, sent.Digest).Problem, LaunchBrief.Receive(sent.Prompt, "builder\n", "github", sent.Digest).Prompt));
+    }
+
+    [Fact]
+    public void A_received_prompt_whose_assignment_was_removed_is_refused()
+    {
+        var sent = Composed("builder", "github");
+        var emptied = sent.Prompt[..(sent.Prompt.LastIndexOf(Task, StringComparison.Ordinal))] + " \n";
+        var (received, problem) = LaunchBrief.Receive(emptied, "builder", "github", sent.Digest);
+        Assert.Null(received);
+        Assert.Equal("the assignment is empty", problem);
     }
 }

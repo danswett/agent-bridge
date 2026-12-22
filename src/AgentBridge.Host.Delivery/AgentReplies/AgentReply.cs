@@ -79,6 +79,16 @@ public sealed class AgentReply
             && said.StartsWith(head, StringComparison.Ordinal) && said.EndsWith(words, StringComparison.Ordinal);
     }
 
+    // P0 (Chief S54, after #8011): the other half of m125. Words left typed in Claude's box (a lane send whose Enter did not take)
+    // go to the agent as the start of the next prompt, with what was typed after them. The agent did take these words then, so
+    // the send that typed them is delivered, not left unconfirmed for good. Compared as SaysAfter; something must follow.
+    public bool SaysBefore(AgentPrompt prompt)
+    {
+        static string Bare(string s) => string.Concat(s.Where(c => !char.IsWhiteSpace(c)));
+        var (said, words) = (Bare(prompt.Text), Bare(Words));
+        return images == 0 && words.Length > 0 && said.Length > words.Length && said.StartsWith(words, StringComparison.Ordinal);
+    }
+
     // Whether the agent took in every file staged for the reply.
     public bool Attached(AgentPrompt prompt) =>
         Files.All(f => prompt.Files.Any(r => string.Equals(r, f, StringComparison.OrdinalIgnoreCase)));

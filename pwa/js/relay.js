@@ -25,6 +25,9 @@ export class Relay {
   #forgets = new Map();
   #nextForget = 0;
   #nextRegistry = 0;
+  // Account record requests waiting for their result, by request number.
+  #records = new Map();
+  #nextRecord = 0;
   // Liveness probes waiting for any frame from the relay (probe()).
   #probes = new Set();
   // When the latest frame of any kind came from the relay (Date.now()), 0 before the first.
@@ -52,7 +55,7 @@ export class Relay {
   get open() { return this.#ws?.readyState === OPEN; }
 
   // Whether a blob or forget request awaits the relay's answer.
-  get busy() { return this.#storageRequests.size > 0 || this.#forgets.size > 0; }
+  get busy() { return this.#storageRequests.size > 0 || this.#forgets.size > 0 || this.#records.size > 0; }
 
   // Resolves once the relay has accepted the proof; rejects if the socket closes first.
   connect(token) {
@@ -71,6 +74,8 @@ export class Relay {
         this.#storageRequests.clear();
         for (const [, p] of this.#forgets) { p.reject(new Error('the relay connection ended')); }
         this.#forgets.clear();
+        for (const [, p] of this.#records) { p.reject(new Error('the relay connection ended')); }
+        this.#records.clear();
         for (const settle of [...this.#probes]) { settle(false); }
         if (!ready) { reject(Object.assign(new Error(`the relay closed the connection (${e.code}${e.reason ? ` ${e.reason}` : ''})`), info)); }
         else { this.onClose?.(info); }
@@ -118,6 +123,12 @@ export class Relay {
         if (p) {
           this.#forgets.delete(m.id);
           p.resolve(typeof m.error === 'string' ? m.error : null);
+        }
+      } else if (m.t === 'records.get-result' || m.t === 'records.put-result') {
+        const p = this.#records.get(m.request);
+        if (p?.result === m.t) {
+          this.#records.delete(m.request);
+          p.resolve(recordResult(m));
         }
       } else if (m.t === 'blob-result' || m.t === 'feedback-result') {
         const p = this.#storageRequests.get(m.id);
@@ -189,6 +200,27 @@ export class Relay {
     });
   }
 
+  // An account record (AccountRecords.cs): resolves to { error, version, body }, where error is
+  // null, or the relay's word for a normal outcome (not-found, conflict) or a refusal
+  // (needs-device-approval, unavailable, too-large, bad-request); body is the stored bytes.
+  recordGet(kind, id) { return this.#recordRequest({ t: 'records.get', kind, id }, 'records.get-result'); }
+
+  // Replaces the record if it is still at expectedVersion (0: absent). A conflict's version is the winner's.
+  recordPut(kind, id, expectedVersion, body) {
+    return this.#recordRequest({ t: 'records.put', kind, id, expectedVersion, body: base64(body) }, 'records.put-result');
+  }
+
+  #recordRequest(message, result, timeoutMs = 30000) {
+    if (!this.open) { return Promise.reject(new Error('not connected to the relay')); }
+    const request = ++this.#nextRecord;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { if (this.#records.delete(request)) { reject(new Error('the relay did not answer the record request')); } }, timeoutMs);
+      this.#records.set(request, { result, resolve: (r) => { clearTimeout(timer); resolve(r); }, reject: (e) => { clearTimeout(timer); reject(e); } });
+      // The relay reads a large records.put by its first bytes, so t stays first.
+      this.#ws.send(JSON.stringify({ ...message, request }));
+    });
+  }
+
   // Asks the relay to forget one of the account's machines that is offline. Resolves to null
   // once forgotten, or the relay's reason (not-allowed, online, not-found, rate-limited,
   // disabled). The relay takes it only from a person's device: this one is.
@@ -215,4 +247,19 @@ export class Relay {
   close(code = 1000, reason = '') {
     try { this.#ws?.close(code, reason); } catch { /* already closing */ }
   }
+}
+
+function base64(bytes) {
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) { text += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); }
+  return btoa(text);
+}
+
+export function recordResult(m) {
+  const version = Number.isSafeInteger(m.version) && m.version >= 0 ? m.version : 0;
+  let body = null;
+  if (typeof m.body === 'string') {
+    try { body = Uint8Array.from(atob(m.body), (c) => c.charCodeAt(0)); } catch { return { error: 'bad-response', version: 0, body: null }; }
+  }
+  return { error: typeof m.error === 'string' ? m.error : null, version, body };
 }
