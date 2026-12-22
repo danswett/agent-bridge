@@ -284,7 +284,8 @@ switch (command)
         {
             await using var source = new SessionSource(options);
             await source.RefreshAsync();
-            Console.WriteLine(JsonSerializer.Serialize(new SessionList(source.Snapshot(), source.Revision, null, source.Held), pretty));
+            // A debug dump: question.input (sensitive) is never in it, whoever runs it.
+            Console.WriteLine(JsonSerializer.Serialize(SensitiveFields.ForOthers(new SessionList(source.Snapshot(), source.Revision, null, source.Held)), pretty));
             return 0;
         }
     case "get" when arguments.Count > 1:
@@ -292,7 +293,7 @@ switch (command)
             await using var source = new SessionSource(options);
             await source.RefreshAsync();
             var session = source.Get(arguments[1]);
-            Console.WriteLine(session is null ? "{\"missing\":true}" : JsonSerializer.Serialize(session, pretty));
+            Console.WriteLine(session is null ? "{\"missing\":true}" : JsonSerializer.Serialize(SensitiveFields.ForOthers(session), pretty));
             if (session is null) { Console.Error.WriteLine("agent-bridge-host get: session not found."); }
             return session is null ? 1 : 0;
         }
@@ -334,8 +335,10 @@ switch (command)
             var json = Flag("--json");
             try
             {
-                await foreach (var ev in subscription.Events.ReadAllAsync(stop.Token))
+                await foreach (var raw in subscription.Events.ReadAllAsync(stop.Token))
                 {
+                    // A debug stream, as `sessions` and `get`: question.input (sensitive) is never in it, whoever runs it.
+                    var ev = raw.Data is Session session ? raw with { Data = SensitiveFields.ForOthers(session) } : raw;
                     Console.WriteLine(json ? JsonSerializer.Serialize(new { ev = ev.Name, data = ev.Data }, ProtocolJson.Options) : SessionCommands.Describe(ev));
                 }
             }
@@ -1378,7 +1381,7 @@ async Task<int> ServeAsync(HostHandover handover)
             var (current, problem) = HostSettings.Load(identity.Folder);
             var offered = await launcher.NewLaunchOptionsAsync(ct);
             var (agent, workspace) = FleetAutoLaunch.Admits(query, offered, launcher.Available, current.Agents);
-            var eligible = problem is null && !current.SectionProblems.Any() && !current.ReadOnly
+            var eligible = problem is null && !current.LaunchProblemsBlocking.Any() && !current.ReadOnly
                 && current.Launch.Enabled && current.Agents.Enabled && current.Agents.LaunchEnabled
                 && grantCredentials.FleetGrant.Disk.Refusal() is null && agent;
             var device = Wire.DeviceId(identity.Key.Public);
@@ -1751,8 +1754,8 @@ LaunchService Launcher(ISessionSource source, IAgentHaBridgeProbe g5, Attachment
         MachineName = machineName,
         CoordinatorRoles = () => HostSettings.CurrentAgents(serveFolder!).Policy.ResumeRoles,
         // Unreadable settings exclude: an agent's resume is held to the person's workspace exclusions (owner, Dec 15).
-        AgentExcludedWorkspace = label => HostSettings.Load(serveFolder!) is var (s, p) && (p is not null || s.SectionProblems.Any() || s.Agents.ExcludedWorkspaces.Contains(label)),
-        AgentLaunchOn = () => HostSettings.CurrentAgents(serveFolder!) is { Problem: null, Policy: { Enabled: true, LaunchEnabled: true } },
+        AgentExcludedWorkspace = label => HostSettings.Load(serveFolder!) is var (s, p) && (p is not null || s.LaunchProblemsBlocking.Any() || s.Agents.ExcludedWorkspaces.Contains(label)),
+        AgentLaunchOn = () => HostSettings.CurrentLaunchAgents(serveFolder!) is { Problem: null, Policy: { Enabled: true, LaunchEnabled: true } },
         AgentsOn = () => HostSettings.CurrentAgents(serveFolder!) is { Problem: null, Policy.Enabled: true },
         InputOwnership = owners,
         CopilotHome = options.CopilotHome,
