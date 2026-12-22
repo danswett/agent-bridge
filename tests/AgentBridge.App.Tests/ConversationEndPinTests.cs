@@ -1098,6 +1098,598 @@ public sealed class ConversationEndPinTests
         Assert.False(view.Pinned);
     }
 
+    // #1756 (owner, Dec 16: "at the very bottom, a long new message pulls the view to its END, past where it starts").
+    // A view following the end is taken to the start of a new reply that does not fit, and lets go of the end there,
+    // so nothing pulls the reader on while they read down. A reply that fits is followed to the end as before.
+    [Theory]
+    [InlineData("tall", 49500.0, 560.0)]
+    [InlineData("fits", 48200.0, 560.0)]
+    [InlineData("taller-than-the-list-keeps-laid-out", 60000.0, null)]
+    public void A_new_reply_under_a_followed_end_is_shown_from_its_start_when_it_does_not_fit(string reply, double extent, double? top)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = extent;
+
+        view.ArrivalForProbe(top);
+
+        Assert.Equal(reply == "fits", view.Pinned);
+        Assert.Equal(reply switch { "tall" => [48560.0], "fits" => [48200.0], _ => [] }, view.Scroller.Targets);
+        Assert.Equal(top is null ? 1 : 0, view.LedToStartForProbe);
+        // Let go at the start: a line streaming into that reply, or the next message, does not pull the reader on.
+        if (reply == "fits") { return; }
+        if (view.Scroller.Targets.Count > 0) { view.Moved(view.Scroller.Targets[^1]); }
+        view.Scroller.Targets.Clear();
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = extent + 300;
+        view.ReplyForProbe();
+        view.DrainForProbe();
+        Assert.Empty(view.Scroller.Targets);
+    }
+
+    // The reader who is not at the end is left where they are whatever arrives. A reply growing under a followed end is
+    // followed while it fits; once following would push its start above the view, the end is let go and its start held
+    // at the top (Eng, Dec 18, #7937). A reader back at the end with that start out of view is followed again.
+    [Fact]
+    public void A_reader_back_from_the_end_is_not_moved_by_a_long_arrival_and_a_streaming_reply_keeps_its_start_in_view()
+    {
+        var back = new SessionView { MeasuredExtent = 48000 };
+        (back.Scroller.ViewportHeight, back.Scroller.ScrollableHeight) = (600, 48000);
+        back.Moved(48000);
+        back.Scroller.Wheel(120); back.Moved(47000);
+        back.MeasuredExtent = back.Scroller.ScrollableHeight = 49500;
+        back.ArrivalForProbe(1560);
+        Assert.Empty(back.Scroller.Targets);
+        Assert.Equal(0, back.LedToStartForProbe);
+
+        var streaming = new SessionView { MeasuredExtent = 48000 };
+        (streaming.Scroller.ViewportHeight, streaming.Scroller.ScrollableHeight) = (600, 48000);
+        streaming.Moved(48000);
+        streaming.GrowForProbe(100, 48050);
+        Assert.Equal(48050.0, streaming.Scroller.Targets[^1]);
+        Assert.True(streaming.Pinned);
+        streaming.Moved(48050);
+        // Taller than the viewport now: its start, at 50 in the view, is held at the top and the end let go.
+        streaming.Scroller.Targets.Clear();
+        streaming.GrowForProbe(50, 48800);
+        Assert.Equal([48100.0], streaming.Scroller.Targets);
+        Assert.False(streaming.Pinned);
+        streaming.Moved(48100);
+        streaming.Scroller.Targets.Clear();
+        streaming.GrowForProbe(0, 49600);
+        Assert.Empty(streaming.Scroller.Targets);
+
+        // The reader scrolls to the end: the start is out of view, so the rest of the reply is followed.
+        var followed = new SessionView { MeasuredExtent = 48000 };
+        (followed.Scroller.ViewportHeight, followed.Scroller.ScrollableHeight) = (600, 48000);
+        followed.Moved(48000);
+        followed.GrowForProbe(-1500, 48400);
+        Assert.Equal(48400.0, followed.Scroller.Targets[^1]);
+        Assert.True(followed.Pinned);
+    }
+
+    // Owner, Dec 15 ("the view doesn't stay pinned to the bottom when it should"): a reply streams in, so the view is a line
+    // short of the end between our corrections, and the reader turns the wheel down to be sure of the end. That notch is
+    // not "at the very end" (#4313), so it released the pin; it then landed where the end had been when it began, a line
+    // short of where the reply had got to, and nothing re-engaged: every later line arrived below the view.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void A_wheel_turned_toward_the_end_while_a_reply_streams_keeps_following_it(int notches)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.FollowState.PointerOver(7);
+        var end = 48000.0;
+        void Grow() => view.MeasuredExtent = view.Scroller.ScrollableHeight = end += 24;
+        for (var notch = 0; notch < notches; notch++)
+        {
+            Grow();
+            var landing = end;
+            view.Scroller.Wheel(-120);
+            view.Moved(landing - 12, final: false);
+            Grow();
+            view.Moved(landing);
+            view.Follow();
+            view.DrainForProbe();
+            if (view.Scroller.Targets.Count > 0) { view.Moved(view.Scroller.Targets[^1]); }
+        }
+        view.LapseWheelForProbe();
+        view.DrainForProbe();
+        Assert.True(view.Pinned, $"the wheel toward the end let go of it: {view.PinState()}");
+        Assert.Equal(end, view.Scroller.VerticalOffset);
+        Assert.Equal(0, view.Releases);
+        Grow();
+        view.Scroller.Targets.Clear();
+        view.ReplyForProbe();
+        view.DrainForProbe();
+        Assert.Equal([end], view.Scroller.Targets);
+    }
+
+    // Owner, Dec 1 and Dec 15 ("wheeling down at the bottom makes the view jump back up about 20 px, then repeat"): with
+    // the pin let go by that notch, the correction a turn after each layout was the top block's, not the end's. Rows the
+    // notch brought into the cache were measured, the block at the top edge moved a line under the still view, and
+    // putting it back took the view a line up from the end the reader had just wheeled to; the next notch did it again.
+    [Fact]
+    public void Spinning_the_wheel_at_the_end_of_a_streaming_reply_never_moves_the_view_back_up()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.FollowState.PointerOver(7);
+        var (end, offsets) = (48000.0, new List<double> { 48000 });
+        void Grow() => view.MeasuredExtent = view.Scroller.ScrollableHeight = end += 24;
+        for (var notch = 0; notch < 8; notch++)
+        {
+            Grow();
+            var landing = end;
+            view.Scroller.Targets.Clear();
+            view.Scroller.Wheel(-120);
+            view.Moved(landing - 12, final: false);
+            Grow();
+            view.Moved(landing);
+            offsets.Add(view.Scroller.VerticalOffset);
+            // The list measures what the notch brought in: the block at the top edge is 20 higher under a still view.
+            view.TakeAnchorForProbe(40);
+            view.BlockTopForProbe = 20;
+            view.AfterLayoutForProbe();
+            view.DrainForProbe();
+            if (view.Scroller.Targets.Count > 0) { view.Moved(view.Scroller.Targets[^1]); }
+            offsets.Add(view.Scroller.VerticalOffset);
+        }
+        var back = offsets.Zip(offsets.Skip(1), (a, b) => a - b).Max();
+        Assert.True(back <= 0.5 && Math.Abs(offsets[^1] - end) <= 0.5,
+            $"offset after each notch and each layout: {string.Join(", ", offsets)} (end {end}, worst move back {back}) {view.PinState()}");
+    }
+
+    // The reader had scrolled back, so the pin was theirs to let go, and now wheels down to the end while the reply is
+    // still streaming. The last notch stops where the end was when it began. That is as far as there was to scroll, so
+    // the end is followed again; a notch that stops short of it is the reader still reading, and nothing follows.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Wheeling_back_down_to_the_end_of_a_streaming_reply_follows_it_again_and_stopping_short_does_not(bool reachesEnd)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.FollowState.PointerOver(7);
+        view.Scroller.Wheel(120); view.Moved(47856, final: false); view.Moved(reachesEnd ? 47900 : 47700);
+        Assert.False(view.Pinned);
+        view.Scroller.Wheel(-120);
+        view.Moved(47960 - (reachesEnd ? 0 : 200), final: false);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48048;
+        view.Moved(reachesEnd ? 48000 : 47844);
+        view.LapseWheelForProbe();
+        view.Follow();
+        view.DrainForProbe();
+        Assert.Equal(reachesEnd, view.Pinned);
+        Assert.Equal(reachesEnd ? [48048.0] : [], view.Scroller.Targets);
+    }
+
+    // A notch that raises no view change (the list took it for nothing, or another scroller did) ends when its start
+    // window lapses. A kept pin is followed from there, not at whatever layout comes next; and the end a reader's notch
+    // was aimed at is forgotten, so a later move that is not that notch's cannot take the end for them.
+    [Fact]
+    public void A_wheel_toward_the_end_that_moves_nothing_lets_go_of_its_hold_but_not_of_the_end()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48024;
+        view.Scroller.Wheel(-120);
+        view.Follow();
+        Assert.Empty(view.Scroller.Targets);
+        view.LapseWheelForProbe();
+        Assert.Equal([48024.0], view.Scroller.Targets);
+        Assert.Equal(0, view.Releases);
+
+        var back = new SessionView { MeasuredExtent = 48000 };
+        (back.Scroller.ViewportHeight, back.Scroller.ScrollableHeight) = (600, 48000);
+        back.Moved(48000);
+        back.Scroller.Wheel(120); back.Moved(47700);
+        back.Scroller.Wheel(-120);
+        back.LapseWheelForProbe();
+        back.MeasuredExtent = back.Scroller.ScrollableHeight = 48300;
+        // Not the notch's landing: a screen reader's own scroll, long after it.
+        back.Moved(48000);
+        Assert.False(back.Pinned, back.PinState());
+    }
+
+    // Owner, Dec 16 ("scrolled up a little reading the last reply, a new message yanks the view away"), and the hosted
+    // measure on #7933: 200 back and not followed, the next reply moved the line being read 12,253 and left the end
+    // followed. The reply being read leaves the live list for a history row, the conversation is shorter for a moment,
+    // and the list clamps the view onto the new end. Being at the end then re-engaged following, by the view change
+    // itself or by the next update's look at where the view is, and the end was followed wherever it went.
+    [Theory]
+    [InlineData("the view is clamped up onto the lower end")]
+    [InlineData("the end comes down to a view that does not move")]
+    public void A_reader_back_from_the_end_is_not_taken_to_it_when_the_conversation_gets_shorter_under_them(string how)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(47900, final: false); view.Moved(47800);
+        Assert.False(view.Pinned);
+        var releases = view.Releases;
+
+        if (how.StartsWith("the view is clamped", StringComparison.Ordinal))
+        {
+            view.MeasuredExtent = view.Scroller.ScrollableHeight = 46500;
+            view.Moved(46500);
+        }
+        else { view.MeasuredExtent = view.Scroller.ScrollableHeight = 47800; }
+
+        Assert.False(view.Pinned, view.PinState());
+        Assert.False(view.HistoryEnd, view.PinState());
+        // The stored turn and the new reply are drawn: the end moves on, and the reader is not taken with it.
+        var at = view.Scroller.VerticalOffset;
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 50000;
+        view.Scroller.Targets.Clear();
+        view.ReplyForProbe();
+        view.DrainForProbe();
+        view.Follow();
+        Assert.DoesNotContain(50000.0, view.Scroller.Targets);
+        Assert.False(view.Pinned);
+        Assert.Equal(releases, view.Releases);
+        Assert.Equal(at, view.Scroller.VerticalOffset);
+    }
+
+    // What still counts as the reader returning: their own move to the end, by the wheel, a key or a screen reader
+    // (a view change that goes DOWN to the end), and the wheel turned down at an end the list had put them on.
+    [Theory]
+    [InlineData("scrolls down to the end")]
+    [InlineData("turns the wheel down at the clamped end")]
+    public void A_reader_who_goes_to_the_end_themselves_is_followed_again(string how)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(47900, final: false); view.Moved(47800);
+        if (how.StartsWith("scrolls", StringComparison.Ordinal))
+        {
+            // A screen reader's own scroll: one final view change, no wheel or key.
+            view.Moved(48000);
+        }
+        else
+        {
+            view.MeasuredExtent = view.Scroller.ScrollableHeight = 46500;
+            view.Moved(46500);
+            Assert.False(view.Pinned);
+            view.Scroller.Wheel(-120);
+        }
+        Assert.True(view.Pinned, view.PinState());
+        var end = view.Scroller.ScrollableHeight + 300;
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = end;
+        view.Scroller.Targets.Clear();
+        view.ReplyForProbe();
+        view.DrainForProbe();
+        view.LapseWheelForProbe();
+        Assert.Contains(end, view.Scroller.Targets);
+    }
+
+    // Owner on 0.1.15455 (#1756 regression): scrolling down to the end bounced back and the end was not followed again.
+    // The reader's own notch toward the end is under way when the list realises the last rows and the extent drops, so
+    // the view lands on the lower end from above the old one: that is not #7943's view clamped up under a reader who
+    // stayed put, it is the reader reaching the end, and it is followed again.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_reader_who_wheels_down_to_an_end_the_list_remeasures_on_the_way_is_followed_again(bool clampedInFinal)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(47900, final: false); view.Moved(47400);
+        Assert.False(view.Pinned);
+
+        view.Scroller.Wheel(-120);
+        view.Moved(47700, final: false);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 47650;
+        if (clampedInFinal) { view.Moved(47650); }
+        else { view.Moved(47650, final: false); view.Moved(47650); }
+
+        Assert.True(view.Pinned, view.PinState());
+        var end = view.Scroller.ScrollableHeight + 300;
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = end;
+        view.Scroller.Targets.Clear();
+        view.ReplyForProbe();
+        view.DrainForProbe();
+        view.LapseWheelForProbe();
+        Assert.Contains(end, view.Scroller.Targets);
+    }
+
+    // Owner's Dec 16 case 1 on 0.1.15455, whole: at the very bottom a long reply arrives and is shown from its start
+    // (#7937), the reader wheels down through it, and the last notch lands on an end the list remeasured on the way.
+    // That is the reader reaching the end: it is followed again, not left a remeasure short of every later line.
+    [Fact]
+    public void A_long_reply_shown_from_its_start_and_read_down_to_its_end_is_followed_again()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 49500;
+        view.ArrivalForProbe(560);
+        Assert.Equal([48560.0], view.Scroller.Targets);
+        view.Moved(48560);
+        Assert.False(view.Pinned);
+
+        view.Scroller.Wheel(-120); view.Moved(48800, final: false); view.Moved(49000);
+        view.Scroller.Wheel(-120); view.Moved(49300, final: false); view.Moved(49480, final: false);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 49440;
+        view.Moved(49440);
+
+        Assert.True(view.Pinned, view.PinState());
+        view.Scroller.Targets.Clear();
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 49740;
+        view.ReplyForProbe();
+        view.DrainForProbe();
+        view.LapseWheelForProbe();
+        Assert.Contains(49740.0, view.Scroller.Targets);
+    }
+
+    // Owner's Dec 16 case 2: a reader scrolled up only a little, reading the last reply, is not yanked by a new
+    // message, short or long.
+    [Theory]
+    [InlineData(48200.0)]
+    [InlineData(49500.0)]
+    public void A_reader_scrolled_up_a_little_is_not_moved_by_a_new_message(double extent)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(47960, final: false); view.Moved(47900);
+        view.LapseWheelForProbe();
+        view.Scroller.Targets.Clear();
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = extent;
+        view.ArrivalForProbe(100);
+        view.ReplyForProbe();
+        view.DrainForProbe();
+
+        Assert.Empty(view.Scroller.Targets);
+        Assert.False(view.Pinned, view.PinState());
+    }
+
+    // Owner, Dec 18 (HOME, 0.1.15455): pinned at the very end, a streaming reply or a new message moved the view up a little
+    // and it stayed there. The list remeasures the grown reply and its own anchoring lands the view short of the new end
+    // before our correction runs; that move came with no input, and as it wasn't a whole viewport short it was taken for a
+    // screen reader's and let go of the end, so the correction then queued was dropped.
+    // A landing split over view changes (review on #8511: 47950 then 47930) is the same landing, bounded by the remeasure.
+    [Theory]
+    [InlineData(48300.0, 47950.0, 47950.0)]
+    [InlineData(48400.0, 47700.0, 47700.0)]
+    [InlineData(49500.0, 47900.0, 47900.0)]
+    [InlineData(48300.0, 47950.0, 47930.0)]
+    [InlineData(48400.0, 47900.0, 47700.0)]
+    public void A_pinned_reader_is_kept_at_the_end_when_the_list_lands_a_growing_reply_short_of_it(double extent, double first, double landed)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = extent;
+        view.ReplyForProbe();
+        view.Moved(first, final: false); view.Moved(landed);
+        view.DrainForProbe();
+
+        Assert.True(view.Pinned, view.PinState());
+        Assert.Equal(extent, view.Scroller.Targets[^1]);
+        Assert.Equal(0, view.Releases);
+    }
+
+    // A screen reader's own move back while a reply's correction is queued is still the person's, the extent unchanged or
+    // grown by less than the move (review on #8511: a pixel of growth made a 1,000 move back look like the list's landing).
+    [Theory]
+    [InlineData(48000.0)]
+    [InlineData(48001.0)]
+    public void A_screen_readers_move_back_while_a_reply_correction_is_queued_still_lets_go_of_the_end(double grown)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = grown;
+        view.ReplyForProbe();
+        view.Moved(47700);
+        view.DrainForProbe();
+
+        Assert.False(view.Pinned, view.PinState());
+        Assert.Empty(view.Scroller.Targets);
+    }
+    // A correction that ran without moving the view (review on #8511: ChangeView rejected) closes its window: the next
+    // reply's correction does not inherit its landing allowance, so an unremeasured move back is the reader's.
+    [Fact]
+    public void A_split_landing_allowance_ends_with_its_correction_even_when_the_view_did_not_move()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300;
+        view.ReplyForProbe();
+        view.Moved(47950, final: false);
+        view.DrainForProbe();
+
+        view.ReplyForProbe();
+        view.Moved(47700);
+        view.DrainForProbe();
+
+        Assert.False(view.Pinned, view.PinState());
+    }
+    // The same for a remeasure seen with the view still (review on #8511: extent-only 48000 to 48300): it allowed the
+    // closed window's landing, not the next one's, so an unremeasured retreat under a new correction is the reader's.
+    [Fact]
+    public void A_still_remeasure_allowance_ends_with_its_correction_even_when_the_view_did_not_move()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300;
+        view.Moved(48000, final: false);
+        view.ReplyForProbe();
+        view.DrainForProbe();
+
+        view.ReplyForProbe();
+        view.Moved(47900);
+        view.DrainForProbe();
+
+        Assert.False(view.Pinned, view.PinState());
+    }
+    // A landing ends with its final view change (review on #8511): a separate final move back before the correction
+    // runs is a screen reader's, not more of the landing, and lets go of the end.
+    [Fact]
+    public void A_separate_final_move_after_a_landing_still_lets_go_of_the_end()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300;
+        view.ReplyForProbe();
+        view.Moved(47950);
+        view.Moved(47800);
+        view.DrainForProbe();
+
+        Assert.False(view.Pinned, view.PinState());
+        Assert.Empty(view.Scroller.Targets);
+    }
+    // Split over view changes, the landing is still bounded by the remeasure: a move past it is the reader's.
+    [Fact]
+    public void A_screen_readers_move_back_after_a_split_landing_still_lets_go_of_the_end()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300;
+        view.ReplyForProbe();
+        view.Moved(47950, final: false); view.Moved(47000);
+        view.DrainForProbe();
+
+        Assert.False(view.Pinned, view.PinState());
+        Assert.Empty(view.Scroller.Targets);
+    }
+
+    // The queued-correction window end to end (review on #8511, GueOJ): the window opens with the first queued
+    // correction and closes when the last one has run; a landing already under way when it closes is still the list's
+    // until its final view change, but a closed window's allowance never carries into the next one's.
+    // Steps: E = extent-only remeasure to 48300 with the view still, X = extent 48300, R = reply (queues a correction),
+    // D = drain the queue, m/f = an intermediate/final view change to that offset.
+    [Theory]
+    [InlineData("X R m47950 D f47930", true)]
+    [InlineData("X R m47950 f47930 D", true)]
+    [InlineData("E R f47900 D", true)]
+    [InlineData("X R m47950 D f47930 f47800", false)]
+    [InlineData("X R m47950 D f47000", false)]
+    [InlineData("X R m47950 D R f47700 D", false)]
+    [InlineData("E R D R f47900 D", false)]
+    [InlineData("X R f47950 f47800 D", false)]
+    [InlineData("X R m47950 f47000 D", false)]
+    public void A_queued_corrections_landing_allowance_lives_exactly_as_long_as_its_window(string steps, bool pinned)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+
+        foreach (var step in steps.Split(' '))
+        {
+            switch (step[0])
+            {
+                case 'X': view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300; break;
+                case 'E': view.MeasuredExtent = view.Scroller.ScrollableHeight = 48300; view.Moved(view.Scroller.VerticalOffset, final: false); break;
+                case 'R': view.ReplyForProbe(); break;
+                case 'D': view.DrainForProbe(); break;
+                case 'm': view.Moved(double.Parse(step[1..], System.Globalization.CultureInfo.InvariantCulture), final: false); break;
+                case 'f': view.Moved(double.Parse(step[1..], System.Globalization.CultureInfo.InvariantCulture)); break;
+            }
+        }
+
+        Assert.True(pinned == view.Pinned, $"{steps}: {view.PinState()}");
+    }
+    // The same remeasure under a reader far back from the end, mid-notch down, is still #7943's shrink under them:
+    // the end came to the view, the reader did not go to it, and they are not followed.
+    [Fact]
+    public void A_reader_far_back_whose_notch_down_the_list_clamps_onto_a_shorter_end_is_not_followed()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(47000, final: false); view.Moved(46000);
+        Assert.False(view.Pinned);
+
+        view.Scroller.Wheel(-120);
+        view.Moved(46100, final: false);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 45000;
+        view.Moved(45000, final: false); view.Moved(45000);
+
+        Assert.False(view.Pinned, view.PinState());
+    }
+
+    // Review on #8511: a notch is near the end only if it began within a viewport of it. Moving on, or the end shrinking
+    // toward the view mid-notch, does not make one from further back the reader reaching the end.
+    [Theory]
+    [InlineData(46000.0, 46100.0, 46600.0, 45000.0)]
+    [InlineData(47300.0, 47500.0, 48000.0, 47000.0)]
+    public void A_notch_that_began_more_than_a_viewport_back_is_not_followed_when_the_list_clamps_it_onto_the_end(
+        double start, double moved, double remeasured, double clamped)
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(start);
+
+        view.Scroller.Wheel(-120);
+        view.Moved(moved, final: false);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = remeasured;
+        view.Moved(moved, final: false);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = clamped;
+        view.Moved(clamped, final: false); view.Moved(clamped);
+
+        Assert.False(view.Pinned, view.PinState());
+    }
+
+    // Review on #8511: a notch the list clamps onto a remeasured end mid-way has reached the end, even if the reply then
+    // grows before the notch's final view change: the reader is followed again.
+    [Fact]
+    public void A_notch_clamped_onto_the_end_mid_way_still_takes_the_end_when_the_reply_then_grows()
+    {
+        var view = new SessionView { MeasuredExtent = 48000 };
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(47700);
+
+        view.Scroller.Wheel(-120);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 47650;
+        view.Moved(47650, final: false);
+        view.MeasuredExtent = view.Scroller.ScrollableHeight = 47800;
+        view.Moved(47650);
+
+        Assert.True(view.Pinned, view.PinState());
+    }
+
+    // Review P1 on #7929: the end a downward notch was aimed at outlived a reset of the view's input (a detach and
+    // rewatch before that notch finished or lapsed). A later view change at the old end then re-pinned a reader who
+    // had let go, 12,000 short of the end as it had become. Without the reset the same notch, finishing at the end
+    // it was aimed at, is still the reader asking for the end.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_notch_toward_the_end_that_a_reset_cut_short_does_not_take_the_end_later(bool reset)
+    {
+        var view = new SessionView();
+        (view.Scroller.ViewportHeight, view.Scroller.ScrollableHeight) = (600, 48000);
+        view.Moved(48000);
+        view.Scroller.Wheel(120); view.Moved(47700);
+        view.Scroller.Wheel(-120);
+        if (reset) { view.ResetSessionForProbe(); }
+        view.Scroller.ScrollableHeight = 60000;
+        view.Moved(48000);
+        Assert.Equal(!reset, view.Pinned);
+    }
+
     [Fact]
     public void Follow_does_not_correct_the_end_while_the_person_is_scrolling()
     {

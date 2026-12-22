@@ -17,6 +17,9 @@ public static class ReceivedLimits
         var question = s.Question is { } q && Limits.KeepStart(q.Message, Limits.QuestionMessage) is { } message && message.Length != q.Message.Length
             ? q with { Message = message, Truncated = true }
             : s.Question;
+        // An approval's call is shown whole or not at all, and then it is answered at the machine.
+        if (question is { Input: { } input } && System.Text.Encoding.UTF8.GetByteCount(input) > Limits.QuestionInput)
+        { question = question with { Input = null, Truncated = true }; }
         return ReferenceEquals(activity, s.Activity) && ReferenceEquals(question, s.Question) ? s : s with { Activity = activity, Question = question };
     }
 

@@ -25,7 +25,9 @@ public sealed class FeedbackScreenshotDrop(string directory, string runUrl)
             File.WriteAllBytes(Path.Combine(directory, name), png);
             return name;
         }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+        // A folder the workflow names badly (an invalid or unsupported path) is skipped like a full disk: the record still files.
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException
+            or System.Security.SecurityException) { return null; }
     }
 
     internal static byte[]? Png(string? content)
