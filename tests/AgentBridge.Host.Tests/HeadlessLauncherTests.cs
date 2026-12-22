@@ -1051,6 +1051,141 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Equal(kept, File.ReadAllText(file));
     }
 
+    // #8257 review: a replay naming another session than its confirmed row is refused stale-source, never answered with the row's session.
+    [Fact]
+    public async Task A_replayed_resume_naming_another_session_than_its_confirmed_row_is_refused()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var ended = true;
+        var headless = Open(exited: k => Volatile.Read(ref ended));
+        var key = Guid.NewGuid();
+        var resuming = headless.LaunchAsync(Reopen(key, session), CancellationToken.None);
+        Volatile.Write(ref ended, false);
+        Assert.Null(await headless.Registration()!.RegisterAsync(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper));
+        Assert.Null(headless.Launch()!.CommitSession(key, Keeper.Identity, session));
+        headless.Committed(key, session);
+        Assert.Equal(LaunchOutcome.Started, (await resuming).Outcome);
+        var before = spawned.Count;
+        var replay = await headless.LaunchAsync(Reopen(key, Guid.NewGuid().ToString("D")), CancellationToken.None);
+        Assert.Equal((LaunchOutcome.Refused, null), (replay.Outcome, replay.Session));
+        Assert.StartsWith("stale-source", replay.Reason);
+        Assert.Equal(before, spawned.Count);
+    }
+
+    // #8257 review: a replayed resume whose kept spawn settings are gone is refused (as recovery refuses that row), never spawned with the
+    // replay's own settings; the row stays suspended.
+    [Fact]
+    public async Task A_replayed_resume_whose_spawn_settings_were_lost_is_refused_not_spawned()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var key = Guid.NewGuid();
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Open(TimeSpan.FromMilliseconds(50), exited: _ => true).LaunchAsync(Reopen(key, session), CancellationToken.None)).Outcome);
+        store!.Dispose();
+        store = null; // the host stops before the resumed keeper registered
+        File.Delete(Path.Combine(root, "launches", key.ToString("N") + ".json"));
+
+        var before = spawned.Count;
+        var result = await Open(exited: _ => true).LaunchAsync(Reopen(key, session), CancellationToken.None);
+        Assert.Equal((LaunchOutcome.Refused, "its spawn settings were not kept, so it was not resumed"), (result.Outcome, result.Reason));
+        Assert.Equal(before, spawned.Count);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+    }
+
+    // #8257 review: a holder read that throws inside the adopt's transaction leaves no claim, prompt hold or kept settings: a retry of the
+    // same request resumes rather than being refused as already starting.
+    [Fact]
+    public async Task A_headless_resume_whose_adopt_throws_leaves_no_claim_and_can_be_retried()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (old, session) = await Ended();
+        var headless = Open(TimeSpan.FromMilliseconds(50), exited: _ => true);
+        var reads = -1;
+        var prompt = headless.HoldFirstPrompt;
+        headless.HoldFirstPrompt = (request, text, peer) => { Interlocked.CompareExchange(ref reads, 0, -1); return prompt?.Invoke(request, text, peer) ?? true; };
+        var released = new List<Guid>();
+        headless.ReleaseFirstPrompt = released.Add;
+        string? Holder() => Volatile.Read(ref reads) >= 0 && Interlocked.Increment(ref reads) == 2 ? throw new IOException("the holders could not be read") : null;
+        var key = Guid.NewGuid();
+        var before = spawned.Count;
+        await Assert.ThrowsAsync<IOException>(() => headless.LaunchAsync(Reopen(key, session) with { Holder = Holder }, CancellationToken.None));
+        Assert.Equal(key, Assert.Single(released));
+        Assert.Equal(before, spawned.Count);
+        Assert.Null(Store()!.Launch(key));
+        Assert.Equal((false, old), (Store()!.Launch(old)!.GivenUp, Store()!.LaunchOf(session)));
+        Assert.False(File.Exists(Path.Combine(root, "launches", key.ToString("N") + ".json")));
+
+        var retried = await headless.LaunchAsync(Reopen(key, session), CancellationToken.None);
+        Assert.Equal(LaunchOutcome.Unconfirmed, retried.Outcome);
+        Assert.Equal(before + 1, spawned.Count);
+    }
+
+    // #8257 review: a resumed keeper the host cannot read (exited unknown, alive false) is not proof it ended: the row is not marked
+    // resume-failed, since that mark is permanent.
+    [Fact]
+    public async Task A_headless_resume_whose_keeper_cannot_be_read_is_not_marked_resume_failed()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var resuming = true;
+        var headless = Open(TimeSpan.FromMilliseconds(300), alive: _ => false, exited: _ => Volatile.Read(ref resuming) ? true : null);
+        var key = Guid.NewGuid();
+        var launching = headless.LaunchAsync(Reopen(key, session), CancellationToken.None);
+        Volatile.Write(ref resuming, false);
+        var result = await launching.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(LaunchOutcome.Unconfirmed, result.Outcome);
+        Assert.False(Store()!.Launch(key)!.ResumeFailed);
+        Assert.True(Store()!.Launch(key)!.Suspended);
+    }
+
+    // #8257 review: FailResume marks only a row still resuming; a resume's row whose keeper confirmed its load is never failed afterwards.
+    [Fact]
+    public async Task A_confirmed_resume_is_never_marked_resume_failed()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (old, session) = await Ended();
+        Assert.True(Store()!.Suspend(old, Keeper.Identity));
+        var nonce = Guid.NewGuid();
+        Assert.True(Store()!.Resume(old, nonce));
+        Assert.Null(Store()!.Register(old, nonce, Keeper.Identity));
+        Assert.True(Store()!.Launch(old)!.Loading);
+        Assert.Null(Open().Launch()!.CommitSession(old, Keeper.Identity, session));
+        Assert.False(Store()!.FailResume(old, nonce));
+        Assert.Equal((false, true), (Store()!.Launch(old)!.ResumeFailed, Store()!.Launch(old)!.Registered));
+    }
+
+    // #8257 review: after a restart, a loading row whose keeper may still run is looked at on every sweep pass (not once), and is marked
+    // resume-failed once its keeper is proven exited.
+    [Fact]
+    public async Task A_loading_row_a_restart_left_is_watched_by_the_sweep_until_its_keeper_exits()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (_, session) = await Ended();
+        var key = Guid.NewGuid();
+        Assert.Equal(LaunchOutcome.Unconfirmed, (await Open(TimeSpan.FromMilliseconds(50), exited: _ => true).LaunchAsync(Reopen(key, session), CancellationToken.None)).Outcome);
+        Assert.Null(Store()!.Register(key, Guid.Parse(Value(spawned[^1].Arguments, "--nonce")), Keeper.Identity));
+        store!.Dispose();
+        store = null;
+
+        bool? gone = false;
+        var passes = 0;
+        var gate = new SemaphoreSlim(0);
+        var restarted = new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, exited: _ => gone)
+        { SweepDelay = async () => { Interlocked.Increment(ref passes); await gate.WaitAsync(); } };
+        restarted.Recover();
+        gate.Release();
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref passes) == 2, TimeSpan.FromSeconds(5)));
+        Assert.True(Store()!.Launch(key)!.Loading);
+        gone = null; // unreadable: still not proof
+        gate.Release();
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref passes) == 3, TimeSpan.FromSeconds(5)));
+        Assert.True(Store()!.Launch(key)!.Loading);
+        gone = true;
+        gate.Release();
+        Assert.True(SpinWait.SpinUntil(() => Store()!.Launch(key) is { ResumeFailed: true }, TimeSpan.FromSeconds(5)));
+    }
     // Crash safety (m827 condition 3): a host that stops after the adopt committed but before the new keeper registered finds the new row
     // suspended with its spawn settings, kept before the commit, and resumes it as an update's; the session is never left unowned.
     [Fact]

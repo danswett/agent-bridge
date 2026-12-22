@@ -350,7 +350,38 @@ public sealed class HeadlessLaunchRouteTests : LaunchFlowFixture
         for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
 
         Assert.Empty(suspending.Resumed);
-        Assert.Equal("that session is already running; two agents on one session would corrupt it", Assert.Single(suspending.GivenUp));
+        Assert.StartsWith("another process may hold that session (", Assert.Single(suspending.GivenUp));
+    }
+
+    // #8257 review: a suspended resume whose session's holders cannot be read (here a console resuming a session it does not name) is
+    // neither given up nor resumed; it stays suspended, and the next host start resumes it once they read clear.
+    [Fact]
+    public async Task A_suspended_resume_whose_holders_cannot_be_read_waits_and_is_resumed_once_they_read_clear()
+    {
+        const string Suspended = "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b";
+        Resumable(Suspended, app, "suspended headless");
+        f.Processes.Run(AgentKind.Copilot, 7500, "copilot --continue", DateTimeOffset.UtcNow.AddSeconds(-5));
+        await source.RefreshAsync();
+        var suspending = new Suspending(new HeadlessSuspended(Guid.NewGuid(), Suspended, app, null, true, 0));
+        var launcher = Launcher(Config(), headless: suspending);
+        var retry = LaunchService.UnsureRetry;
+        LaunchService.UnsureRetry = TimeSpan.FromMilliseconds(50);
+        try
+        {
+            launcher.ResumeSuspended(CancellationToken.None);
+            await Task.Delay(500);
+            Assert.Empty(suspending.Resumed);
+            Assert.Empty(suspending.GivenUp);
+
+            // The next host start, the console gone: resumed.
+            f.Processes.Exit(AgentKind.Copilot, 7500);
+            await source.RefreshAsync();
+            launcher.ResumeSuspended(CancellationToken.None);
+            for (var i = 0; i < 200 && suspending.GivenUp.IsEmpty && suspending.Resumed.Count == 0; i++) { await Task.Delay(25); }
+            Assert.Equal(Suspended, Assert.Single(suspending.Resumed));
+            Assert.Empty(suspending.GivenUp);
+        }
+        finally { LaunchService.UnsureRetry = retry; }
     }
 
     sealed class Converting : IHeadlessLauncher

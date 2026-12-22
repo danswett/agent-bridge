@@ -296,7 +296,7 @@ public sealed partial class InboxStore
     // keeper the caller proved gone. In the same transaction that launch is given up, compared with its keeper column exactly as the caller
     // read it, and the new row is born suspended with the session: one launch names it before and after, and the input never leaves the
     // inbox. A crash before the commit leaves the old row as it was (still resumable); after it, the new row holds the session.
-    public string? Adopt(Guid requestId, Guid nonce, string session, AdoptSource? from = null)
+    public string? Adopt(Guid requestId, Guid nonce, string session, AdoptSource? from = null, Func<string?>? holder = null)
     {
         if (!Guid.TryParseExact(session, "D", out var id) || id.ToString("D") != session) { return "bad-session"; }
         return Progress(() =>
@@ -323,32 +323,38 @@ public sealed partial class InboxStore
             }
             if (from is null && Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
             if (Measure().Wal + LaunchWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
+            // #8257 review: the session's holders read once more after every store wait, last before the handover commits; a refusal leaves
+            // the source as it was and no row.
+            if (holder?.Invoke() is { } held) { return held; }
             if (from is { } given && Exec("UPDATE launches SET keeper = '' WHERE request = $0 AND keeper = $1", given.Request, given.Keeper) != 1) { return "stale-source"; }
             Exec("INSERT INTO launches VALUES($0, $1, $2, $3)", requestId, nonce, $"{LaunchRow.SuspendedMark} {session}", clock().UtcTicks);
             if (from is null) { Exec("INSERT INTO sessions VALUES($0, $1)", session, clock().UtcTicks); }
             Fault?.Invoke("before-adopt-commit");
             Commit();
-            // The adopt nonce is a resume's too: its first keeper registers before session/load and may still fail it (FailResume).
-            lock (resumes) { resumes.Add((requestId, nonce)); }
             Fault?.Invoke("after-adopt");
             return (string?)null;
         });
     }
 
     // Before a suspended row's keeper is spawned again: the nonce that keeper is given (only it can register). False when the row is not suspended.
+    // holder (#8257 review): a replayed handover's holders read after the store wait; a refusal leaves the row suspended at its nonce.
+    public string? Resume(Guid requestId, Guid fresh, Func<string?> holder) => Progress(() =>
+    {
+        using var t = Begin();
+        if (Launch(requestId) is not { Suspended: true }) { return "not-suspended"; }
+        if (holder() is { } held) { return held; }
+        if (Exec($"UPDATE launches SET nonce = $1 WHERE request = $0 AND keeper LIKE '{LaunchRow.SuspendedMark} %'", requestId, fresh) != 1) { return "not-suspended"; }
+        Commit();
+        return (string?)null;
+    });
+
     public bool Resume(Guid requestId, Guid fresh) => Progress(() =>
     {
         using var t = Begin();
         if (Exec($"UPDATE launches SET nonce = $1 WHERE request = $0 AND keeper LIKE '{LaunchRow.SuspendedMark} %'", requestId, fresh) != 1) { return false; }
         Commit();
-        lock (resumes) { resumes.Add((requestId, fresh)); }
         return true;
     });
-
-    // The nonces Resume gave out in this host's lifetime: a registered row is failed only from one of them, so a launch never suspended (its
-    // first keeper's nonce) is never marked resume-failed. A resume does not outlive its host: the next host resumes only suspended rows. The set is process-wide (resume nonces are
-    // fresh) because the host reopens the store on an account switch while a resume's session/load may still be pending.
-    static readonly HashSet<(Guid Request, Guid Nonce)> resumes = [];
 
     // The resumed keeper could not load its session (or never registered): the row keeps the session, marked failed, so it is not loaded again.
     // From the resume's nonce only, suspended or registered by that resume's keeper; false when another state won.
@@ -356,7 +362,8 @@ public sealed partial class InboxStore
     {
         using var t = Begin();
         if (Launch(requestId) is not { Session: { } session } row || row.Nonce != nonce || row.ResumeFailed || row.GivenUp) { return false; }
-        lock (resumes) { if (!row.Suspended && !row.Loading && !resumes.Contains((requestId, nonce))) { return false; } }
+        // #8257 review: only a row still resuming (suspended, or registered and loading); a confirmed or first-launch row is never failed.
+        if (!row.Suspended && !row.Loading) { return false; }
         Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND nonce = $2", requestId, $"{LaunchRow.FailedMark} {session}", nonce);
         Commit();
         return true;

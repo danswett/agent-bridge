@@ -164,15 +164,16 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         // A failed pass resumes where it stopped (HeadlessLaunch keeps its candidates): tried three times, a grace apart. A pass that ran
         // before the grace (the wall clock set back meanwhile) handles none and leaves them waiting: it is waited out again, not counted.
-        var loadingSwept = false;
+        // #8257 review: loading rows are looked at every pass until each confirms or its keeper is proven gone; a failed read is retried.
+        var loading = true;
         for (var failures = 0; failures < 3;)
         {
             try
             {
                 await (SweepDelay?.Invoke() ?? Task.Delay(SweepAfter));
-                if (!loadingSwept) { loadingSwept = true; RecoverLoading(); }
+                if (loading) { loading = RecoverLoading(); }
                 if (await launch.SweepAsync() is > 0 and var given) { log($"headless: {given} launch(es) a host restart left starting were given up (relaunch them)"); }
-                if (!launch.Waiting) { return; }
+                if (!launch.Waiting && !loading) { return; }
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
@@ -187,11 +188,14 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     // #8257 review: after a restart, each resume whose keeper registered but never confirmed its load, and whose keeper is gone, is marked
     // resume-failed, so it is neither reported running nor left resuming. One whose keeper may still run is left to confirm (or end).
-    void RecoverLoading()
+    // True while any is still loading (its keeper may still run), so the sweep looks again.
+    bool RecoverLoading()
     {
-        if (Existing() is not { } current) { return; }
-        var failed = current.LoadingLaunches().Count(x => FailedLoading(x.Request, x.Row));
+        if (Existing() is not { } current) { return false; }
+        var rows = current.LoadingLaunches();
+        var failed = rows.Count(x => FailedLoading(x.Request, x.Row));
         if (failed > 0) { log($"headless: {failed} resume(s) a host restart left loading had ended unconfirmed and are marked {LaunchRow.ResumeFailedCode}"); }
+        return rows.Count > failed;
     }
 
     public KeeperRegistration? Registration() => Compose()?.Registration;
@@ -279,6 +283,9 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     {
         if (!enabled()) { return new(LaunchOutcome.Refused, Off); }
         if (Launch() is not { } headless) { return new(LaunchOutcome.Refused, "this host is not signed in to an account, so no headless session was started"); }
+        // #8257 review: a request id whose row names another session (reused after a restart) never answers or acts for that row.
+        if (start.Request.Resume is { } asked && store()?.Launch(start.Key) is { Session: { } held } && !string.Equals(held, asked, StringComparison.OrdinalIgnoreCase))
+        { return new(LaunchOutcome.Refused, ResumeRefusal("stale-source")!); }
         // A replay of a launch whose keeper already named its session answers with it, read before anything of this attempt is started. A
         // resume's row holds its session from birth (born suspended), so it counts only once a keeper registered at its nonce.
         if (store()?.Launch(start.Key) is { Session: { } named } replayed && (start.Request.Resume is null || replayed.Registered))
@@ -303,8 +310,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         // A new launch's first prompt would be dropped while the inbox side is unbound: refused before anything is held or started.
         if (!Composed) { return new(LaunchOutcome.Refused, NotComposed); }
         // #8257 review: a replayed resume whose request already has a row spawns with the settings that row was adopted with, never the replay's.
-        if (start.Request.Resume is { } resuming && Existing()?.Launch(start.Key) is not null && ReadSpawn(start.Key, resuming) is { } kept)
+        // One whose settings cannot be read is refused, as recovery refuses that row, never spawned with the replay's.
+        if (start.Request.Resume is { } resuming && Existing()?.Launch(start.Key) is { Suspended: true })
         {
+            if (ReadSpawn(start.Key, resuming) is not { } kept) { return new(LaunchOutcome.Refused, "its spawn settings were not kept, so it was not resumed"); }
             start = start with { Directory = kept.Directory, Model = kept.Model, AllowAll = kept.AllowAll, Depth = kept.Depth };
         }
         var waiting = new Pending(start, new(TaskCreationOptions.RunContinuationsAsynchronously)) { Resume = start.Request.Resume, Reopens = start.Request.Resume is not null };
@@ -318,6 +327,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             return new(LaunchOutcome.Refused, NotHeld);
         }
         LaunchReply reply;
+        string? heldLate = null;
         if (start.Request.Resume is { } session)
         {
             // Kept before the adopt commits, so a host that stops after it resumes the row at its next start as an update's (ResumeSuspended):
@@ -343,7 +353,22 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
                 }
                 return new(LaunchOutcome.Refused, holderNow);
             }
-            (reply, var nonce) = await headless.ResumeEndedAsync(start.Key, session, source, ct);
+            Guid? nonce;
+            // #8257 review: the same holder and freshness reads run again inside the store's transaction, after any store wait.
+            var fresh = Existing()?.Launch(start.Key) is null;
+            string? Recheck() => heldLate = start.Holder?.Invoke() ?? (fresh ? start.StillFresh?.Invoke() : null);
+            try { (reply, nonce) = await headless.ResumeEndedAsync(start.Key, session, source, ct, Recheck); }
+            catch
+            {
+                // #8257 review: a store failure before the keeper starts leaves no claim behind; an adoption that did not commit leaves no prompt or settings.
+                pending.TryRemove(new(start.Key, waiting));
+                if (Existing()?.Launch(start.Key) is null)
+                {
+                    ReleaseFirstPrompt?.Invoke(start.Key);
+                    try { File.Delete(SpawnFile(start.Key)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                }
+                throw;
+            }
             waiting.ResumeNonce = nonce;
             if (nonce is null && Existing()?.Launch(start.Key) is null)
             {
@@ -357,6 +382,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         {
             pending.TryRemove(new(start.Key, waiting));
             if (start.Request.Resume is not null && Existing()?.Launch(start.Key) is null) { ReleaseFirstPrompt?.Invoke(start.Key); }
+            if (start.Request.Resume is not null && reply.Refused is { } said && said == heldLate) { return new(LaunchOutcome.Refused, said); }
             return new(LaunchOutcome.Refused, ResumeRefusal(reply.Refused) ?? $"the headless launch was refused ({reply.Refused})");
         }
         // F25 #7807: raced against the keeper's exit, so a keeper that dies before naming a session fails the launch now, not at CommitWait.
@@ -382,7 +408,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
 
     public const string KeeperEnded = "the headless keeper ended without naming a session";
 
-    bool Gone(Pending waiting) => waiting.Keeper is { } keeper && alive is not null && !alive(keeper);
+    // #8257 review: a resume's keeper counts as gone only once it is proven exited (a failed open is not proof), since a resume's end is
+    // recorded permanently as resume-failed.
+    bool Gone(Pending waiting) => waiting.Keeper is { } keeper && alive is not null && !alive(keeper)
+        && (!(waiting.Reopens || waiting.Resume is not null) || exited is null || exited(keeper) == true);
 
     // A headless resume's keeper gone before naming its session could not load it: its row, at the nonce it was spawned at, is marked
     // resume-failed (FailResume), so it is never loaded again. False for a new launch, or once another state won.
@@ -649,7 +678,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
         {
             await Task.WhenAny(waiting.Session.Task, Task.Delay(KeeperCheck, ct));
             if (waiting.Session.Task.IsCompleted) { break; }
-            var why = waiting.Keeper is { } keeper && alive is not null && !alive(keeper) ? "its keeper ended without loading the session"
+            var why = Gone(waiting) ? "its keeper ended without loading the session"
                 : clock() >= until ? $"it was not loaded within {ResumeWait.TotalSeconds:0} s" : null;
             // A commit that won the race (accepted under the claim, or Committed removed it first) is a resume, not a failure.
             if (why is not null && Abandon(start.Key, waiting) && pending.TryRemove(new(start.Key, waiting)))

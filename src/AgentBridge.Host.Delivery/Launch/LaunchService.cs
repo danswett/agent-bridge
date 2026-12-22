@@ -1310,7 +1310,13 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
         Task<LaunchResult> Registered(Task<LaunchResult> registering, string? session) => RegisteredAsync(registering, session, launched, plan.Where);
         // A replay (a host restart between the keeper naming its session and that session registering) finishes the launch's record; nothing
         // is spawned or audited again (the audit's own replay answers an audited one).
-        if (headless.Named(key) is { } named) { return await HeadlessReplayAsync(key, named, peer, launched, plan.Where); }
+        if (headless.Named(key) is { } named)
+        {
+            // #8257 review: a reused request id whose launch named another session is refused, never answered with that session.
+            if (plan.Resume is { } wanted && !string.Equals(named, wanted.Id, StringComparison.OrdinalIgnoreCase))
+            { return Refused("that launch request already resumed a different session; send a new request id"); }
+            return await HeadlessReplayAsync(key, named, peer, launched, plan.Where);
+        }
         if (dispatch?.Invoke() is { } denied) { return Refused(denied); }
         var account = await CheckAccount(key, ct);
         if (account.Refusal is { } why) { return Refused(why); }
@@ -1488,10 +1494,16 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
                 // console since the update is given up rather than loaded beside it.
                 try
                 {
+                    // #8257 review: a roster entry (possibly stale after the update) or unreadable holders are inconclusive: the row stays
+                    // suspended and is read again, never given up for them; only another process seen holding it gives it up.
                     await ResumeOneAsync(headless, s, "after an app update", ct, () =>
-                        source.Get(s.Session) is not null || Starting(s.Session) ? "that session is already running; two agents on one session would corrupt it"
-                        : source.OtherHolder(s.Session, new HashSet<SessionProcess>()) is { } other ? $"another process may hold that session ({other}); two agents on one session would corrupt it"
-                        : null);
+                        source.OtherHolder(s.Session, new HashSet<SessionProcess>()) switch
+                        {
+                            "holders-unknown" => Unsure + "that session's holders could not be read",
+                            { } other => $"another process may hold that session ({other}); two agents on one session would corrupt it",
+                            null when source.Get(s.Session) is not null || Starting(s.Session) => Unsure + "that session may still be running",
+                            null => null,
+                        });
                 }
                 catch (Exception e) when (e is not (OutOfMemoryException or OperationCanceledException))
                 { log($"launch {Short(s.Key)}: its resume stopped ({e.GetType().Name}); it stays suspended until the next host start"); }
@@ -1515,6 +1527,9 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
     // runtime that resumed it since is left alone and the launch given up rather than loaded beside it. The keeper's own spawn and ACP
     // initialize still come after it.
     const string HeldPrefix = "held: ";
+    const string Unsure = "unsure: ";
+    const int UnsureTries = 5;
+    internal static TimeSpan UnsureRetry = TimeSpan.FromSeconds(2);
     async Task<string?> ResumeOneAsync(IHeadlessLauncher headless, HeadlessSuspended s, string why, CancellationToken ct, Func<string?>? held = null)
     {
 
@@ -1537,8 +1552,15 @@ public sealed partial class LaunchService : ISessionLauncher, ISessionResumer
             Committed = session => { if (credentials is not null) { _ = NameWithRetryAsync(s.Key, session, provisional); } },
             Spawned = (pid, at) => BindCredential(s.Key, pid, at, provisional), Depth = s.Depth,
         };
-        if (held?.Invoke() is { } holder)
+        for (var tries = 1; held?.Invoke() is { } holder; tries++)
         {
+            if (holder.StartsWith(Unsure, StringComparison.Ordinal))
+            {
+                if (tries < UnsureTries) { await Task.Delay(UnsureRetry, options.Time, ct); continue; }
+                DropCredential(s.Key, holder, provisional);
+                log($"launch {Short(s.Key)}: not resumed yet, {holder[Unsure.Length..]}; it stays suspended until the next host start");
+                return HeldPrefix + holder[Unsure.Length..];
+            }
             DropCredential(s.Key, holder, provisional);
             log($"launch {Short(s.Key)}: not resumed, {holder}");
             headless.GiveUpResume(s.Key, s.Session, holder);

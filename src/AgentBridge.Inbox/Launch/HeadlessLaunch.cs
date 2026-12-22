@@ -45,14 +45,16 @@ public sealed class HeadlessLaunch(InboxStore store, IKeeperSpawner spawner, Fun
     // up (InboxStore.Adopt with from, one transaction), and its keeper is spawned at the nonce. A replay of the same request while its row is
     // still suspended (the spawn failed or the host restarted before it registered) turns the nonce over and spawns again; a registered row
     // answers its status, a failed one resume-failed. Returns the nonce spawned at, for FailResume when the keeper exits without loading.
-    public async Task<(LaunchReply Reply, Guid? Nonce)> ResumeEndedAsync(Guid requestId, string session, AdoptSource from, CancellationToken ct = default)
+    public async Task<(LaunchReply Reply, Guid? Nonce)> ResumeEndedAsync(Guid requestId, string session, AdoptSource from, CancellationToken ct = default, Func<string?>? holder = null)
     {
         var nonce = Guid.NewGuid();
-        var refused = store.Adopt(requestId, nonce, session, from);
+        var refused = store.Adopt(requestId, nonce, session, from, holder);
         if (refused == "known-request")
         {
-            if (store.Launch(requestId) is not { Suspended: true } row) { return (Status(requestId), null); }
-            if (row.Session != session || !store.Resume(requestId, nonce)) { return (new(LaunchStatus.Refused, "stale-source"), null); }
+            // #8257 review: a request id whose row names another session answers nothing of that row.
+            if (store.Launch(requestId) is not { } row || row.Session != session) { return (new(LaunchStatus.Refused, "stale-source"), null); }
+            if (!row.Suspended) { return (Status(requestId), null); }
+            if (store.Resume(requestId, nonce, holder ?? (() => null)) is { } why) { return (new(LaunchStatus.Refused, why == "not-suspended" ? "stale-source" : why), null); }
         }
         else if (refused is not null) { return (new(LaunchStatus.Refused, refused), null); }
         await Spawn(requestId, nonce, ct);
