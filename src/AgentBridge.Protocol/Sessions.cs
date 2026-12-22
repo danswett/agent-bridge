@@ -109,10 +109,16 @@ public static class Limits
     // session.effort and session.context: an agent's own option id (v1-launch.md); a longer one is left out.
     public const int OptionId = 64;
     public const int QuestionMessage = 8 * 1024;
+    // question.input: an approval's call as written. A longer one is not sent, and the question is truncated.
+    public const int QuestionInput = 8 * 1024;
     public const int History = 50;
     // activity.background.shells (v1-sessions.md "Background"): a shell whose latest start or "still running"
     // mark is older than this stops counting, so a finished session whose shell never reported back reads idle (#1108).
     public static readonly TimeSpan BackgroundShellStale = TimeSpan.FromHours(4);
+    // A background agent whose run ended still counts this long while its starter has not taken the notice of that end: an idle
+    // starter is woken by it within seconds, so the session is not idle in that gap (owner P0, Dec 12: end-when-idle ended a reader
+    // between its sub-agent finishing and the reader taking the result). A notice that never comes stops counting after it.
+    public static readonly TimeSpan BackgroundNoticeOwed = TimeSpan.FromMinutes(2);
     // Free text in an answer (session.answer's text, or a field's other) is as long as a reply (#2752): a person can paste diagnostics. The request
     // is that text plus an envelope for what is around it (the ids, the request UUID, the flags), so a maximum answer fits whole.
     public const int AnswerText = ReplyText;
@@ -246,7 +252,7 @@ public static class SessionBudget
             // The escaped text goes with the message it describes: the same marks, those still in it,
             // and the digest of what is now sent. Cut, it is truncated, which is never confirmed.
             var kept = Limits.KeepStart(q1.Message, 2 * 1024)!;
-            s = s with { Question = q1 with { Message = kept, Truncated = true, Escaped = q1.Escaped is { } e ? EscapedApproval.Cut(e, kept) : null } };
+            s = s with { Question = q1 with { Message = kept, Input = null, Truncated = true, Escaped = q1.Escaped is { } e ? EscapedApproval.Cut(e, kept) : null } };
         }
         if (!fits(s) && s.Question is { } q2)
         {
@@ -725,6 +731,37 @@ public sealed record Question
     // time, this one first (#690). A client says "1 of N permissions waiting"; the next one
     // comes as a new question, with its own id, once this one is answered.
     public int? Waiting { get; init; }
+    // An approval's call exactly as the agent wrote it (a command line, a file's changes): what an
+    // Approve lets run, which Message need not render whole. Sensitive, as it can hold secrets: only
+    // the person's own surfaces carry it (SensitiveFields.ForOthers strips it for every other
+    // reader), and the question printed into a log never shows it. Too long for the budget, it is
+    // dropped and the question marked truncated: an approval is never answered on part of its call.
+    [Strict(Strictness.Security), Sensitive]
+    public string? Input { get; init; }
+
+    // Printed (a log line, an exception message), never with Input's text, nor what it asks.
+    public override string ToString() =>
+        $"Question {{ Id = {Id}, Kind = {Kind}, AskedAt = {AskedAt:O}, Truncated = {Truncated}, AnswerAtMachine = {AnswerAtMachine}, Agent = {Agent}, Input = {(Input is null ? "" : $"[sensitive, {Input.Length} chars]")} }}";
+}
+
+// The fields only a person's own surfaces carry ([Sensitive]): what a session.get, sessions.list or
+// subscription sends to any other reader (an agent, a script, a service or host peer) has them
+// stripped. Home Assistant and notifications build their own payloads and never read them.
+public static class SensitiveFields
+{
+    public static Session ForOthers(Session s)
+    {
+        var question = s.Question is { Input: not null } q ? q with { Input = null } : s.Question;
+        var notice = s.Activity.Notice is { } n && n.Parts.Any(p => p.Question?.Input is not null) ? ForOthers(n) : s.Activity.Notice;
+        return ReferenceEquals(question, s.Question) && ReferenceEquals(notice, s.Activity.Notice) ? s
+            : s with { Question = question, Activity = ReferenceEquals(notice, s.Activity.Notice) ? s.Activity : s.Activity with { Notice = notice } };
+    }
+
+    public static SessionList ForOthers(SessionList list) => list with { Sessions = [.. list.Sessions.Select(ForOthers)] };
+
+    public static HistoryTurn ForOthers(HistoryTurn turn) => turn.Parts.Any(p => p.Question?.Input is not null)
+        ? turn with { Parts = [.. turn.Parts.Select(p => p.Question is { Input: not null } q ? p with { Question = q with { Input = null } } : p)] }
+        : turn;
 }
 
 // What the host escaped in an approval's message, and how Approve is given for it (#803).
