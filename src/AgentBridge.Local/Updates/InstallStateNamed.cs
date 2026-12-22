@@ -21,8 +21,6 @@ public static partial class InstallStateFile
     // What this does NOT do: it does not ask who started the image. Whether the caller is an agent is the caller
     // check's own question (its ancestry), and a "yes" here is no answer to it.
     // Cost of one lookup: three small files read, one stat for each file of the folder, and one hash of the image.
-    // On macOS the final path is still found by name (no portable way to ask an open file), so there the place and the
-    // bytes are two looks; Windows and Linux ask the open file itself.
     public static bool InNamedFolder(string root, string image, out string? why)
     {
         try
@@ -35,7 +33,7 @@ public static partial class InstallStateFile
             { why = "the image's path holds \".\" or \"..\", which is not followed through links"; return false; }
             if (Final(Path.GetFullPath(root)) is not { } realRoot) { why = "the installation's folder cannot be resolved"; return false; }
             using var file = Open(image);
-            if (file is null || Final(file, image) is not { } real) { why = "the image cannot be resolved to a file"; return false; }
+            if (file is null || Final(file) is not { } real) { why = "the image cannot be resolved to a file"; return false; }
             foreach (var (folder, version) in named)
             {
                 // Where the folder must be once resolved: a named folder that leads anywhere else names nothing.
@@ -84,18 +82,33 @@ public static partial class InstallStateFile
     [DllImport("libc", SetLastError = true)]
     static extern int open(string path, int flags);
 
-    // Where the open file finally is: the system's answer for the handle on Windows, the process's own descriptor link
-    // on Linux, and the path followed by name elsewhere.
-    static string? Final(FileStream file, string image)
+    // Where the open file finally is, asked of the open file itself and never by name: the system's answer for the
+    // handle on Windows, the process's own descriptor link on Linux, and the descriptor's vnode path on macOS
+    // (proc_pidfdinfo, not fcntl(F_GETPATH): fcntl is variadic, and a variadic call's arguments are not where a P/Invoke
+    // puts them on Apple silicon). Null, so nothing is accepted, when the system has no answer.
+    internal static string? Final(FileStream file)
     {
         if (OperatingSystem.IsWindows()) { return FinalOf(file.SafeFileHandle); }
+        var fd = (int)file.SafeFileHandle.DangerousGetHandle();
         if (OperatingSystem.IsLinux())
         {
-            var target = new FileInfo($"/proc/self/fd/{file.SafeFileHandle.DangerousGetHandle()}").LinkTarget;
+            var target = new FileInfo($"/proc/self/fd/{fd}").LinkTarget;
             return target is not null && Path.IsPathFullyQualified(target) && !target.EndsWith(" (deleted)", StringComparison.Ordinal) ? target : null;
         }
-        return Final(image);
+        if (!OperatingSystem.IsMacOS()) { return null; }
+        // struct vnode_fdinfowithpath: proc_fileinfo and vnode_info, then the path in its last MAXPATHLEN bytes.
+        var info = new byte[VnodeFdInfoWithPathSize];
+        if (proc_pidfdinfo(Environment.ProcessId, fd, ProcPidFdVnodePathInfo, info, info.Length) != info.Length) { return null; }
+        var path = info.AsSpan(info.Length - MaxPathLength);
+        var end = path.IndexOf((byte)0);
+        var text = System.Text.Encoding.UTF8.GetString(end < 0 ? path : path[..end]);
+        return Path.IsPathFullyQualified(text) ? Path.TrimEndingDirectorySeparator(text) : null;
     }
+
+    const int ProcPidFdVnodePathInfo = 2, MaxPathLength = 1024, VnodeFdInfoWithPathSize = 1200;
+
+    [DllImport("libc", SetLastError = true)]
+    static extern int proc_pidfdinfo(int pid, int fd, int flavor, byte[] buffer, int size);
 
     static string? FinalOf(SafeFileHandle handle)
     {

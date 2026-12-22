@@ -225,6 +225,25 @@ public sealed class InstallStateNamedTests : IDisposable
         Assert.Contains(OperatingSystem.IsLinux() ? "agentbridge.exe is not a file of the verified folder" : "not the file that was verified", why);
     }
 
+    // #8563 review: where an open image is must be asked of the open file, so a name swapped after the open cannot
+    // point the place at one file while the bytes hashed are another's.
+    [Fact]
+    public void The_place_of_an_open_image_is_where_that_file_is_even_after_its_name_is_reused()
+    {
+        var folder = Directory.CreateDirectory(Path.Combine(root, "moved")).FullName;
+        var first = Path.Combine(folder, "first.exe");
+        var moved = Path.Combine(folder, "moved.exe");
+        File.WriteAllText(first, "program");
+        using var open = new FileStream(first, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        File.Move(first, moved);
+        File.WriteAllText(first, "decoy");
+
+        var place = InstallStateFile.Final(open);
+
+        Assert.NotNull(place);
+        Assert.EndsWith(Path.DirectorySeparatorChar + "moved.exe", place);
+    }
+
     [Fact]
     public async Task A_fifo_is_refused_without_waiting_for_a_writer()
     {
