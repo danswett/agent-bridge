@@ -1719,7 +1719,8 @@ public sealed class CopilotAcpAdapterTests
         finally { Directory.Delete(folder, true); }
     }
 
-    // A replay covering less than was kept (after compaction) keeps the older turns and replaces only the overlap, as the same turns.
+    // A replay covering less than was kept (after compaction) keeps the older turns and matches only the overlap, as the same turns. A
+    // completed turn matches only its exact answer (#8316 review), so the replay repeats it.
     [Fact]
     public void A_shorter_replay_never_shrinks_the_transcript()
     {
@@ -1738,14 +1739,14 @@ public sealed class CopilotAcpAdapterTests
             var before = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
             var resumed = new KeeperTranscript(folder);
             resumed.BeginReplay();
-            foreach (var (kind, text) in new[] { ("user_message_chunk", "p1"), ("agent_message_chunk", "old+new"), ("user_message_chunk", "p2"), ("agent_message_chunk", "old+new") })
+            foreach (var (kind, text) in new[] { ("user_message_chunk", "p1"), ("agent_message_chunk", "old"), ("user_message_chunk", "p2"), ("agent_message_chunk", "old") })
             {
                 resumed.ApplyReplay(Update(kind, text));
             }
             resumed.CommitReplay("sess_1");
             resumed.Flush();
             var after = KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!;
-            Assert.Equal<string>(["p0:old", "p1:old+new", "p2:old+new"], after.Select(t => t.Prompt!.Text + ":" + t.Parts[0].Text));
+            Assert.Equal<string>(["p0:old", "p1:old", "p2:old"], after.Select(t => t.Prompt!.Text + ":" + t.Parts[0].Text));
             Assert.Equal(before.Select(t => (t.Id, t.Kind, t.At)), after.Select(t => (t.Id, t.Kind, t.At)));
         }
         finally { Directory.Delete(folder, true); }
@@ -1788,8 +1789,10 @@ public sealed class CopilotAcpAdapterTests
             JsonElement Update(string kind, string text) => JsonSerializer.SerializeToElement(new { sessionUpdate = kind, content = new { type = "text", text } });
             var kept = new KeeperTranscript(folder);
             kept.Begin(AgentBridge.Protocol.TurnKind.User, "mine");
+            kept.Apply(Update("agent_message_chunk", "ok"));
             kept.End("sess_1");
             kept.Begin(AgentBridge.Protocol.TurnKind.User, "theirs", AgentBridge.Protocol.UserMessageFrom.Agent);
+            kept.Apply(Update("agent_message_chunk", "ok"));
             kept.End("sess_1");
             kept.Flush();
             Assert.Equal<AgentBridge.Protocol.UserMessageFrom?>([null, AgentBridge.Protocol.UserMessageFrom.Agent], KeeperTranscript.Read(folder, "sess_1", null, 50).Turns!.Select(t => t.Prompt!.From));

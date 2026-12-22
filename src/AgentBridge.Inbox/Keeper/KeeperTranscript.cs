@@ -136,10 +136,30 @@ public sealed partial class KeeperTranscript(string folder, Func<DateTimeOffset>
         (kept, first, limited, replayed, replaying, running, replayLimited) = (merged, first + over, limited || replayLimited || over > 0, null, null, null, false);
         pending = new(session, [.. kept], limited, first);
     }
-    // One turn, saved and replayed: the same prompt, and a replayed response holding the saved one (a turn saved mid-way keeps its start, a
-    // cut part its end), so a different turn asking the same thing is never taken for it.
-    static bool Same(HistoryTurn saved, HistoryTurn replay) => saved.Prompt?.Text == replay.Prompt?.Text && Said(replay).Contains(Said(saved), StringComparison.Ordinal);
+    // One turn, saved and replayed: the same prompt, the same tool calls and the same response. Only what the keeper is known to have cut
+    // may differ: a turn saved while running holds the start of both, and a cut turn or part holds less, in order (#8316 review). So an
+    // answer merely containing the saved one ("NOT OK" holding "OK"), or a tool-only turn calling other tools, is never taken for it.
+    static bool Same(HistoryTurn saved, HistoryTurn replay)
+    {
+        if (saved.Prompt?.Text != replay.Prompt?.Text) { return false; }
+        string[] savedTools = Tools(saved), replayTools = Tools(replay);
+        string said = Said(saved), heard = Said(replay);
+        if (saved.Running == true) { return replayTools.Take(savedTools.Length).SequenceEqual(savedTools) && heard.StartsWith(said, StringComparison.Ordinal); }
+        if (saved.Truncated == true || saved.PartsMore > 0 || saved.Parts.Any(p => p.Truncated == true))
+        {
+            return Within(savedTools, replayTools) && (said.Length > 0 ? heard.Contains(said, StringComparison.Ordinal) : savedTools.Length > 0 || heard.Length == 0);
+        }
+        return savedTools.SequenceEqual(replayTools) && said == heard;
+    }
     static string Said(HistoryTurn turn) => string.Concat(turn.Parts.Where(p => p.Kind == HistoryPartKind.Response).Select(p => p.Text));
+    static string[] Tools(HistoryTurn turn) => [.. turn.Parts.Where(p => p.Tool is not null).Select(p => p.Tool!.Id)];
+    // Every saved tool call, in order, among the replayed ones.
+    static bool Within(string[] saved, string[] replay)
+    {
+        var at = 0;
+        foreach (var id in replay) { if (at < saved.Length && saved[at] == id) { at++; } }
+        return at == saved.Length;
+    }
     public void AbortReplay() => (replayed, replaying, replayLimited) = (null, null, false);
 
     // Writes the latest completed state, whole, through a temporary file. A failed write leaves the last good file; the next turn rewrites all.
