@@ -90,6 +90,24 @@ public sealed class AccountKeyringTests
         Assert.Equal(key.EpochKey, again.Key!.EpochKey);
     }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static async Task<WeakReference> PulledAndDropped(Records records)
+    {
+        var a = Make(records);
+        Assert.Equal(AccountKeyringState.Ready, (await a.Ring.PullAsync()).State);
+        Assert.Equal(0, AccountKeyring.GatesHeld(a.Store));
+        return new WeakReference(a.Store);
+    }
+
+    // The pass gate outlives neither the pass nor its store: a dropped adapter's store can be collected.
+    [Fact]
+    public async Task A_finished_pass_keeps_no_gate_and_a_dropped_store_can_be_collected()
+    {
+        var gone = await PulledAndDropped(new Records());
+        for (var i = 0; i < 5 && gone.IsAlive; i++) { GC.Collect(); GC.WaitForPendingFinalizers(); }
+        Assert.False(gone.IsAlive);
+    }
+
     // A manifest the relay committed but whose reply never came (or a crash before the key was kept) still has its key here.
     [Fact]
     public async Task A_created_manifest_whose_reply_was_lost_keeps_its_key_and_its_own_wrap()
@@ -254,5 +272,140 @@ public sealed class AccountKeyringTests
         var (_, b) = FromPwa("pending", 2, records);
         Assert.Equal(b.Id, ManifestOf(records).Holders[^1]);
         Assert.Equal(T(V["epochKey"]), Codec.Hex((await b.Ring.PullAsync()).Key!.EpochKey));
+    }
+
+    [Fact]
+    public async Task An_identity_whose_device_id_is_not_its_keys_publishes_nothing()
+    {
+        var records = new Records();
+        var a = Make(records);
+        var ring = new AccountKeyring(records, new(new string('0', 32), a.Key), Account, a.Store);
+        var pull = await ring.PullAsync();
+        Assert.Equal(AccountKeyringState.Unavailable, pull.State);
+        Assert.Equal("identity", pull.Reason);
+        Assert.Empty(records.Rows);
+        Assert.Empty(a.Store.Values);
+    }
+
+    // #8196 review: an identity key it cannot read is the same unusable identity, not an exception.
+    [Fact]
+    public async Task An_identity_on_another_curve_or_disposed_is_unavailable_not_thrown()
+    {
+        var records = new Records();
+        using var p384 = ECDiffieHellman.Create(ECCurve.NamedCurves.nistP384);
+        var pull = await new AccountKeyring(records, new(new string('0', 32), p384), Account, new Store()).PullAsync();
+        Assert.Equal(("identity", AccountKeyringState.Unavailable), (pull.Reason, pull.State));
+        var a = Make(records);
+        a.Key.Dispose();
+        pull = await a.Ring.PullAsync();
+        Assert.Equal(("identity", AccountKeyringState.Unavailable), (pull.Reason, pull.State));
+        Assert.Empty(records.Rows);
+    }
+
+    // #8196 review: a device whose ask the relay refused is not waiting to be wrapped.
+    [Fact]
+    public async Task A_refused_ask_is_unavailable_with_its_reason_and_the_next_pass_asks_again()
+    {
+        var records = new Records();
+        var a = Make(records); var b = Make(records);
+        await a.Ring.PullAsync();
+        records.PutFails.Enqueue(("manifest", false, "unauthorized"));
+        var pull = await b.Ring.PullAsync();
+        Assert.Equal(("unauthorized", AccountKeyringState.Unavailable), (pull.Reason, pull.State));
+        Assert.Empty(ManifestOf(records).Pending);
+        Assert.Equal(AccountKeyringState.Waiting, (await b.Ring.PullAsync()).State);
+        Assert.Equal([b.Id], ManifestOf(records).Pending.Select(p => p.Id));
+    }
+
+    // Each get waits for the other caller's, so two unserialized pulls both read an empty store,
+    // and the second put lags, so one pull's candidate is overwritten after its manifest committed.
+    sealed class Meeting(IKeyValueStore inner) : IKeyValueStore
+    {
+        int arrived, puts;
+        readonly TaskCompletionSource both = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task<byte[]?> GetAsync(string key)
+        {
+            var value = await inner.GetAsync(key);
+            if (Interlocked.Increment(ref arrived) >= 2) { both.TrySetResult(); }
+            await Task.WhenAny(both.Task, Task.Delay(300));
+            return value;
+        }
+        public async Task PutAsync(string key, byte[] value)
+        {
+            if (Interlocked.Increment(ref puts) == 2) await Task.Delay(300);
+            await inner.PutAsync(key, value);
+        }
+        public Task DeleteAsync(string key) => inner.DeleteAsync(key);
+    }
+
+    [Fact]
+    public async Task Overlapping_creates_on_one_device_stage_one_key_so_a_lost_reply_never_loses_it()
+    {
+        var records = new Records();
+        var a = Make(records);
+        var store = new Meeting(a.Store);
+        var one = new AccountKeyring(records, new(a.Id, a.Key), Account, store);
+        var two = new AccountKeyring(records, new(a.Id, a.Key), Account, store);
+        // The first manifest put commits, but its reply is lost.
+        records.PutFails.Enqueue(("manifest", true, "network"));
+        await Task.WhenAll(one.PullAsync(), two.PullAsync());
+        var after = await one.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, after.State);
+        Assert.Equal(ManifestOf(records).Commitment, Codec.Base64Url(AccountKey.KeyCommitment(after.Key!.EpochKey,
+            new(Account, AccountKeyring.Generation, after.Key.Epoch))));
+    }
+
+    // A second adapter object over the same persisted store, as a separate service instance would be.
+    sealed class Adapter(IKeyValueStore inner) : IKeyValueStore
+    {
+        public object Scope => inner;
+        public Task<byte[]?> GetAsync(string key) => inner.GetAsync(key);
+        public Task PutAsync(string key, byte[] value) => inner.PutAsync(key, value);
+        public Task DeleteAsync(string key) => inner.DeleteAsync(key);
+    }
+
+    [Fact]
+    public async Task Overlapping_creates_through_separate_adapters_of_one_store_stage_one_key()
+    {
+        var records = new Records();
+        var a = Make(records);
+        var store = new Meeting(a.Store);
+        var one = new AccountKeyring(records, new(a.Id, a.Key), Account, new Adapter(store));
+        var two = new AccountKeyring(records, new(a.Id, a.Key), Account, new Adapter(store));
+        records.PutFails.Enqueue(("manifest", true, "network"));
+        await Task.WhenAll(one.PullAsync(), two.PullAsync());
+        var after = await one.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, after.State);
+        Assert.Equal(ManifestOf(records).Commitment, Codec.Base64Url(AccountKey.KeyCommitment(after.Key!.EpochKey,
+            new(Account, AccountKeyring.Generation, after.Key.Epoch))));
+    }
+
+    // Adapters that name their persisted storage by path, each with its own string object.
+    sealed class PathAdapter(IKeyValueStore inner, string path) : IKeyValueStore
+    {
+        public object Scope { get; } = new string(path.ToCharArray());
+        public Task<byte[]?> GetAsync(string key) => inner.GetAsync(key);
+        public Task PutAsync(string key, byte[] value) => inner.PutAsync(key, value);
+        public Task DeleteAsync(string key) => inner.DeleteAsync(key);
+    }
+
+    [Fact]
+    public async Task Overlapping_creates_through_adapters_with_equal_but_distinct_scope_strings_stage_one_key()
+    {
+        var records = new Records();
+        var a = Make(records);
+        var store = new Meeting(a.Store);
+        var path = @"C:\keys\" + Guid.NewGuid().ToString("N");
+        PathAdapter first = new(store, path), second = new(store, path);
+        Assert.NotSame(first.Scope, second.Scope);
+        var one = new AccountKeyring(records, new(a.Id, a.Key), Account, first);
+        var two = new AccountKeyring(records, new(a.Id, a.Key), Account, second);
+        records.PutFails.Enqueue(("manifest", true, "network"));
+        await Task.WhenAll(one.PullAsync(), two.PullAsync());
+        Assert.Equal(0, AccountKeyring.GatesHeld(path));
+        var after = await one.PullAsync();
+        Assert.Equal(AccountKeyringState.Ready, after.State);
+        Assert.Equal(ManifestOf(records).Commitment, Codec.Base64Url(AccountKey.KeyCommitment(after.Key!.EpochKey,
+            new(Account, AccountKeyring.Generation, after.Key.Epoch))));
     }
 }

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
@@ -20,6 +21,9 @@ public interface IKeyValueStore
     Task<byte[]?> GetAsync(string key);
     Task PutAsync(string key, byte[] value);
     Task DeleteAsync(string key);
+    // What a keyring pass is serialized on: every adapter over the same persisted storage returns
+    // the same value (by reference, or equal strings).
+    object Scope => this;
 }
 
 public sealed record AccountKeyringIdentity(string DeviceId, ECDiffieHellman Key);
@@ -96,8 +100,62 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
     AccountKeyWrapContext Context(P1Manifest m, string recipient, string add, string hash) =>
         new(account, Generation, m.Epoch, recipient, add, hash);
 
+    // One pass at a time per store scope and account, whichever adapter reached it: overlapping
+    // creates would each stage a candidate, and the later one would overwrite a key the relay may
+    // already have committed. The scope is held weakly and each account's gate is counted out when
+    // its last pass ends, so neither dropped stores nor switched accounts accumulate. A string scope is
+    // matched by value (equal paths from separate adapters share a gate) and counted out the same way.
+    static readonly ConditionalWeakTable<object, Dictionary<string, Gate>> gates = new();
+    static readonly Dictionary<(string Scope, string Account), Gate> named = [];
+    sealed class Gate { public readonly SemaphoreSlim Lock = new(1, 1); public int Users; }
+
+    internal static int GatesHeld(object scope)
+    {
+        if (scope is string s) { lock (named) return named.Keys.Count(k => k.Scope == s); }
+        if (!gates.TryGetValue(scope, out var map)) return 0;
+        lock (map) return map.Count;
+    }
+
+    static (Gate Gate, Action Leave) Enter(object scope, string account)
+    {
+        if (scope is string s)
+        {
+            var key = (s, account);
+            Gate g;
+            lock (named)
+            {
+                if (!named.TryGetValue(key, out g!)) named[key] = g = new();
+                g.Users++;
+            }
+            return (g, () => { lock (named) { if (--g.Users == 0) named.Remove(key); } });
+        }
+        var map = gates.GetValue(scope, _ => []);
+        Gate gate;
+        lock (map)
+        {
+            if (!map.TryGetValue(account, out gate!)) map[account] = gate = new();
+            gate.Users++;
+        }
+        return (gate, () => { lock (map) { if (--gate.Users == 0) map.Remove(account); } });
+    }
+
     // One pass: Ready with the key, Waiting for a device no holder has wrapped to yet, or Unavailable.
+    // An identity whose device id is not its key's publishes nothing.
     public async Task<AccountKeyringPull> PullAsync()
+    {
+        try { if (Codec.Hex(SHA256.HashData(Point).AsSpan(0, 16)) != Me) return Unavailable("identity"); }
+        catch (Exception e) when (e is AccountKeyException or CryptographicException or ObjectDisposedException) { return Unavailable("identity"); }
+        var (gate, leave) = Enter(store.Scope, account);
+        try
+        {
+            await gate.Lock.WaitAsync();
+            try { return await PassAsync(); }
+            finally { gate.Lock.Release(); }
+        }
+        finally { leave(); }
+    }
+
+    async Task<AccountKeyringPull> PassAsync()
     {
         var got = await records.GetAsync(ManifestKind, ManifestId);
         if (got.Error == "not-found") return await CreateAsync();
@@ -109,7 +167,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         if (key is null && listed && (key = await UnwrapAsync(m, hash)) is not null) selfWrapped = m.Epoch;
         if (key is null)
         {
-            if (!listed) await AskAsync(m, got.Version);
+            if (!listed && await AskAsync(m, got.Version) is { } refused) return Unavailable(refused);
             return new(AccountKeyringState.Waiting);
         }
         if (m.Holders.Contains(Me) && selfWrapped != m.Epoch && await EnsureSelfWrapAsync(m, hash, key.EpochKey)) selfWrapped = m.Epoch;
@@ -184,7 +242,7 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         var m = new P1Manifest(account, epoch, commitment, [Me], []);
         var put = await records.PutAsync(ManifestKind, ManifestId, 0, EncodeManifest(m));
         // Another device created it, or this one's earlier put landed: the next pass keeps or drops the candidate.
-        if (put.Error == "conflict") return await PullAsync();
+        if (put.Error == "conflict") return await PassAsync();
         if (put.Error is not null) return Unavailable(put.Error);
         await Keep(epoch, epochKey);
         // Its own wrap (§4), so it can recover the key if this device's storage is cleared.
@@ -192,12 +250,13 @@ public sealed class AccountKeyring(IAccountRecords records, AccountKeyringIdenti
         return new(AccountKeyringState.Ready, new(epochKey, epoch));
     }
 
-    // A conflict means another device changed it; the next pass reads it again.
-    async Task AskAsync(P1Manifest m, long version)
+    // The relay's refusal, or null. A conflict means another device changed it; the next pass reads it again.
+    async Task<string?> AskAsync(P1Manifest m, long version)
     {
-        if (m.Pending.Count >= MaxPending || m.Holders.Count >= MaxHolders) return;
-        await records.PutAsync(ManifestKind, ManifestId, version,
+        if (m.Pending.Count >= MaxPending || m.Holders.Count >= MaxHolders) return null;
+        var put = await records.PutAsync(ManifestKind, ManifestId, version,
             EncodeManifest(m with { Pending = [.. m.Pending, new(Me, Codec.Base64Url(Point))] }));
+        return put.Error is null or "conflict" ? null : put.Error;
     }
 
     async Task<bool> WrapToAsync(P1Manifest m, string hash, byte[] epochKey, P1Pending to)
