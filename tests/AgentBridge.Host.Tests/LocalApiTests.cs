@@ -59,6 +59,7 @@ public sealed class LocalApiTests : IAsyncLifetime
     int probesAbandoned;
     Func<Task<IDisposable?>> prepareStop = () => Task.FromResult<IDisposable?>(new CancellationTokenSource());
     Func<CancellationToken, Task<IDisposable?>>? prepareUpdateStop;
+    TimeSpan? updateTurnWait;
 
     public LocalApiTests()
     {
@@ -117,7 +118,7 @@ public sealed class LocalApiTests : IAsyncLifetime
             AbandonUsageProbes = () => Interlocked.Increment(ref probesAbandoned),
             PrepareReplacement = () => Interlocked.Increment(ref replacementsPrepared),
             PrepareStop = () => prepareStop(),
-            PrepareUpdateStop = ct => prepareUpdateStop is { } update ? update(ct) : prepareStop(),
+            PrepareUpdateStop = (wait, ct) => { updateTurnWait = wait; return prepareUpdateStop is { } update ? update(ct) : prepareStop(); },
             Restart = () => Interlocked.Increment(ref restarts),
             HoldProbes = () => { Interlocked.Increment(ref probeHolds); return probesFinishing; },
             Crashes = () => crashes,
@@ -159,6 +160,36 @@ public sealed class LocalApiTests : IAsyncLifetime
         typeof(LocalChannel).GetProperty(nameof(LocalChannel.Peer))!.SetValue(local,
             new PipePeer(int.MaxValue, "fixture", false, "host") { Ancestry = ancestry });
         return local;
+    }
+
+    [Theory]
+    [InlineData("app", true)]
+    [InlineData("hostCli", true)]
+    [InlineData("agent", false)]
+    [InlineData("other", false)]
+    [InlineData("credential", false)]
+    [InlineData("remote", false)]
+    public async Task Question_input_reaches_only_the_uncredentialed_person_on_this_machine(string reason, bool shown)
+    {
+        const string secret = "rm -rf C:\\secret-token-6c1";
+        var fixture = new FleetPublisherTests.Source();
+        fixture.Sessions = [fixture.Sessions[0] with { Status = SessionStatus.Waiting,
+            Question = FleetPublisherTests.Ask(QuestionKind.Approval) with { Input = secret } }];
+        var kind = reason switch { "agent" => CallerKind.Agent, "other" => CallerKind.Other, "hostCli" => CallerKind.HostCli, _ => CallerKind.App };
+        var credentials = new AgentCredentials(profile, "machine");
+        var handler = LocalApi.Handler(new SessionService(fixture, new MachineInfo("host-id", "Test host", "windows", "0.1.0")), control,
+            new FixedCallerGuard(new Caller(kind, "fixture")), credentials: credentials);
+        var ancestry = new ProcessAncestry([new PeerProcess(int.MaxValue, Fixture.T0, Environment.ProcessPath!)], true);
+        await using var local = PriorityChannel(ancestry);
+        if (reason == "credential") { credentials.Accept(local, credentials.Check(credentials.Mint("fixture", "launch", int.MaxValue, Fixture.T0, AgentProtocol.ScopeRead), ancestry).Accepted!); }
+        IProtocolChannel channel = reason == "remote" ? new OtherPriorityChannel() : local;
+        var id = fixture.Sessions[0].Id;
+        foreach (var (op, body) in new (string, object)[] { (Ops.SessionGet, new { id }), (Ops.SessionsList, new { }) })
+        {
+            var sent = JsonSerializer.Serialize(await handler(channel, op, JsonSerializer.SerializeToElement(body)), ProtocolJson.Options);
+            Assert.Contains("private question text", sent);
+            Assert.Equal(shown, sent.Contains("secret-token-6c1", StringComparison.Ordinal));
+        }
     }
 
     [Theory]
@@ -1277,6 +1308,18 @@ public sealed class LocalApiTests : IAsyncLifetime
 
         Assert.True((await stopping).GetProperty("stopping").GetBoolean());
         await HostWait.UntilAsync(() => Volatile.Read(ref stops) == 1, "the update's stop once the delivery finished", Patience);
+    }
+
+    [Fact]
+    public async Task A_persons_update_stop_gives_turns_its_wait_capped_and_any_other_stop_gives_none()
+    {
+        var ch = await ConnectAsync();
+        await ch.CallAsync(HostOps.Stop, new HostStopRequest(PlannedReplacement: true, TurnWait: TimeSpan.FromMinutes(3)));
+        Assert.Equal(TimeSpan.FromMinutes(3), updateTurnWait);
+        await ch.CallAsync(HostOps.Stop, new HostStopRequest(PlannedReplacement: true, TurnWait: TimeSpan.FromDays(1)));
+        Assert.Equal(HostStopRequest.PersonTurnWait, updateTurnWait);
+        await ch.CallAsync(HostOps.Stop, new HostStopRequest(PlannedReplacement: true));
+        Assert.Null(updateTurnWait);
     }
 
     [Fact]
