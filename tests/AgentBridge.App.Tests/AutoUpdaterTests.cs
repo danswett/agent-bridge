@@ -5930,6 +5930,42 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.Equal(("0.1.0", betweenTurns ? null : Press), (prefs.UpdatedFrom, prefs.UpdateRequest));
     }
 
+    // #9035 (vm0X, 16325 to 16349): the host refused every stop for a delivery, so every try ended silently after the
+    // first hold, and nothing said so. Each hold is logged, and holds refusing every try past their bound are "Needs you".
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task An_install_held_by_delivery_on_every_try_is_logged_each_time_and_told_as_Needs_you_within_its_bound()
+    {
+        updaterUi = new Recording([]);
+        InstallBetweenTurns();
+        await StartAsync();
+        host.On(HostOps.Stop, _ => throw new InvalidOperationException(HostStopRequest.DeliveryBusy));
+
+        await TwoIdleTicksAsync();
+        await Wait.UntilAsync(() => auto.State.Waiting?.Contains(AutoUpdater.DeliveryHold) == true, "the install held by delivery");
+        var started = time.GetUtcNow();
+        while (time.GetUtcNow() - started < AutoUpdater.DeliveryHoldAtMost)
+        {
+            var stops = host.Sent(HostOps.Stop).Count;
+            Assert.DoesNotContain("Needs you", auto.State.Waiting ?? "");
+            time.Advance(TimeSpan.FromMinutes(5));
+            await auto.TickAsync();
+            await Wait.UntilAsync(() => host.Sent(HostOps.Stop).Count > stops && auto.State.Phase == UpdatePhase.Waiting, "the install held again");
+        }
+
+        Assert.False(updater.Applied);
+        Assert.Single(log, l => l.Contains($"waiting to install 0.2.0: {AutoUpdater.DeliveryHold}"));
+        Assert.Equal(host.Sent(HostOps.Stop).Count - 1, log.Count(l => l.Contains("auto-update: still waiting to install 0.2.0 (held ", StringComparison.Ordinal)));
+        Assert.StartsWith("Needs you: the update to 0.2.0", auto.State.Waiting);
+        Assert.Contains(AutoUpdater.DeliveryHold, auto.State.Waiting);
+
+        // The delivery finishes: the next try installs, and nothing is left to tell.
+        host.StopsWhenAsked();
+        time.Advance(TimeSpan.FromMinutes(5));
+        await auto.TickAsync();
+        await Wait.UntilAsync(() => updater.Applied, "the install after delivery");
+    }
+
     [Theory]
     [InlineData(true, HostStopRequest.DeliveryBusy)]
     [InlineData(false, "the host refused to stop for another reason")]
