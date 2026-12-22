@@ -57,6 +57,24 @@ public sealed class InboxReplies(string account, Func<InboxStore?> store, Action
         return Map(inbox.Outcome(key)?.Receipt ?? receipt);
     }
 
+    // A retry of a reply already admitted: its retained outcome, read before the session's ownership, so one admitted before its session
+    // ended is told target-ended, never not-owned (and resent elsewhere). The same sender, session and text only; else refused undisclosed.
+    // Null for a request this store has not admitted.
+    public ReplyResult? Replied(ReplyRequest request, string? peer)
+    {
+        if (!Guid.TryParseExact(request.Request, "D", out var key) || store() is not { } inbox || inbox.Sent(key) is not { } first) { return null; }
+        var origin = request.Sender is { Owner: false } agent
+            ? new Origin(OriginKind.Agent, peer ?? "local", agent.Id) : new Origin(OriginKind.Person, peer ?? "local", null);
+        // Attachments are named by their staged paths, which a retry restages: their text is not compared, the rest is.
+        var text = request.Attachments is { Count: > 0 } ? null : Encoding.UTF8.GetBytes(request.Text ?? "");
+        if (first.Origin != origin || first.Fields.Verb != Verb.Append || first.Fields.Destination.LogicalSessionId != request.Id
+            || (text is not null && !first.Fields.PayloadDigest.Equals(Convert.ToHexStringLower(SHA256.HashData(text)), StringComparison.OrdinalIgnoreCase)))
+        {
+            return Refused("identity-conflict");
+        }
+        return inbox.Outcome(key) is { } outcome ? Map(outcome.Receipt) : null;
+    }
+
     // Headless ask_user Q3: a person's answer to a form the session's keeper reported open (keeper.question), as an inbox Answer, never typed.
     // It is targeted (§2): addressed to that keeper's runtime epoch exactly, fenced on the turn and question it reported and owner revision 0,
     // and keyed, as a reply is, by its request on a stream of its own, so a retry reports the first operation. Its body is the form's content:

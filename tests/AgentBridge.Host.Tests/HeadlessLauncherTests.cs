@@ -919,14 +919,15 @@ public sealed class HeadlessLauncherTests : IDisposable
     }
 
     // A keeper that cannot be read (a refused open, an unread start time) is not proven gone: its session is kept, said once (#7791).
-    [Fact]
-    public async Task A_keeper_that_cannot_be_read_is_not_reaped()
+    // Presence alone (alive unset) is enough to reap (#9271).
+    [Theory, InlineData(true), InlineData(false)]
+    public async Task A_keeper_that_cannot_be_read_is_not_reaped(bool withAlive)
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var lines = new System.Collections.Concurrent.ConcurrentQueue<string>();
         var presence = KeeperPresence.Unknown;
         var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
-            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Enqueue, alive: _ => true)
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, log: lines.Enqueue, alive: withAlive ? _ => true : null)
         { CommitWait = TimeSpan.FromSeconds(30), KeeperCheck = TimeSpan.FromMilliseconds(10), Presence = _ => presence });
         var (key, _, launching) = await Begin(headless);
         var session = Guid.NewGuid().ToString("D");

@@ -96,6 +96,19 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         }
     }
 
+    // A reply this host's inbox already admitted (ReplyOptions.InboxReplied): its retained outcome, so a retry after its session ended is
+    // told target-ended rather than typed into a console; null for one not admitted here.
+    public ReplyResult? Replied(ReplyRequest request, string? peer)
+    {
+        if (account() is not { Length: > 0 } owner) { return null; }
+        try { return inbox.OrCreate() is not { } store ? null : new InboxReplies(owner, () => store, _ => { }, clock).Replied(request, peer); }
+        catch (Exception e) when (e is not (OperationCanceledException or OutOfMemoryException))
+        {
+            log($"inbox: a reply's outcome for {request.Id} could not be read ({e.GetType().Name})");
+            return null;
+        }
+    }
+
     // The envelope names the account, and the store refuses another account's (busy), so a sign-in change never moves input across accounts.
     async Task<ReplyResult> AppendAsync(string? owner, ReplyRequest request, string? peer, CancellationToken ct, bool first)
     {
@@ -105,13 +118,14 @@ internal sealed class HostInboxDelivery(HostInbox inbox, Func<string?> account, 
         try
         {
             if (inbox.OrCreate() is not { } store) { return new(AnswerOutcome.Busy, Unavailable); }
-            if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return new(AnswerOutcome.Busy, InboxStore.NotOwned); }
+            var replies = new InboxReplies(owner, () => store, session => _ = WakeAsync(session), clock);
+            // A retry of a reply admitted before its session ended is told its retained outcome, never not-owned.
+            if (store.OwnerOf(request.Id) != InputOwner.Inbox) { return (first ? null : replies.Replied(request, peer)) ?? new(AnswerOutcome.Busy, InboxStore.NotOwned); }
             // The launch answers Started before its first prompt is appended: a reply that comes first appends that prompt first, so the keeper
             // (draining in admission order) never runs a follow-up before its instructions.
             if (!first && store.LaunchOf(request.Id) is { } launch && held.ContainsKey(launch) &&
                 await DeliverHeldAsync(launch, request.Id, ct) is { Outcome: AnswerOutcome.Busy })
             { return new(AnswerOutcome.Busy, "inbox:first-prompt-pending"); }
-            var replies = new InboxReplies(owner, () => store, session => _ = WakeAsync(session), clock);
             return request.Attachments is { Count: > 0 } && !first
                 ? await AttachedAsync(replies, request, peer, ct) : await replies.ReplyAsync(request, peer, ct);
         }

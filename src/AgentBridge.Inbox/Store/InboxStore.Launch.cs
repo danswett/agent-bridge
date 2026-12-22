@@ -78,6 +78,7 @@ public sealed partial class InboxStore
             if (OwnerOf(session) == InputOwner.Inbox) { return "session-owned"; }
             if (Scalar<long>("SELECT count(*) FROM launches WHERE keeper LIKE '% ' || $0", session) > 0) { return "session-named-elsewhere"; }
             if (Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
+            Exec("DELETE FROM ended WHERE session = $0", session);
             Exec("INSERT INTO sessions VALUES($0, $1)", session, clock().UtcTicks);
             Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND keeper = $2", requestId, $"{keeper} {session}", keeper);
             Commit();
@@ -107,6 +108,12 @@ public sealed partial class InboxStore
         if (Scalar<long>("SELECT count(*) FROM launches") >= MaxLaunches)
         {
             if (Finished() is not { } old) { return "backpressure: launches"; }
+            // #8306: a pruned ended row still fences late appends (Admit); the memory is bounded like the rows it outlives.
+            if (Launch(old) is { Ended: true, Session: { } gone })
+            {
+                Exec("INSERT OR IGNORE INTO ended VALUES($0, (SELECT coalesce(max(at), 0) + 1 FROM ended))", gone);
+                Exec("DELETE FROM ended WHERE at <= (SELECT max(at) FROM ended) - $0", MaxLaunches);
+            }
             Exec("DELETE FROM launches WHERE request = $0", old);
         }
         // New custody, like an admission: it leaves the completion headroom above the admission threshold to accepted work (§4).
@@ -286,6 +293,7 @@ public sealed partial class InboxStore
             if (Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
             if (Measure().Wal + LaunchWal > limits.WalBackpressure) { retry.Change(0, Timeout.Infinite); return "backpressure: wal"; }
             Exec("INSERT INTO launches VALUES($0, $1, $2, $3)", requestId, nonce, $"{LaunchRow.SuspendedMark} {session}", clock().UtcTicks);
+            Exec("DELETE FROM ended WHERE session = $0", session);
             Exec("INSERT INTO sessions VALUES($0, $1)", session, clock().UtcTicks);
             Commit();
             return (string?)null;
@@ -344,5 +352,5 @@ public sealed partial class InboxStore
         Exec("UPDATE launches SET keeper = $1 WHERE request = $0 AND keeper = $2", requestId, $"{LaunchRow.EndedMark} {session}", $"{keeper} {session}");
         Commit();
         return (int?)open.Count;
-    });
+    }, EndWal);
 }

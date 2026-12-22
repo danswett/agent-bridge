@@ -23,15 +23,15 @@ public sealed class EndSessionTests : IDisposable
         if (Directory.Exists(root)) { Directory.Delete(root, true); }
     }
 
-    InboxStore Open()
+    InboxStore Open(StoreLimits? limits = null)
     {
         store?.Dispose();
-        return store = OperatingSystem.IsWindows() ? InboxStore.Open(root, "acct", () => now) : InboxStore.Open(root, "acct", () => now, (key, _) => key);
+        return store = OperatingSystem.IsWindows() ? InboxStore.Open(root, "acct", () => now, limits) : InboxStore.Open(root, "acct", () => now, (key, _) => key, limits);
     }
 
-    InboxStore Named()
+    InboxStore Named(StoreLimits? limits = null)
     {
-        var s = Open();
+        var s = Open(limits);
         Assert.Null(s.BeginLaunch(request, nonce));
         Assert.Null(s.Register(request, nonce, "keeper-1"));
         Assert.Null(s.NameSession(request, "keeper-1", session));
@@ -45,10 +45,10 @@ public sealed class EndSessionTests : IDisposable
         return e.Fields.OperationId;
     }
 
-    Envelope Mail(Verb verb = Verb.Append)
+    Envelope Mail(Verb verb = Verb.Append, int size = 0)
     {
-        var bytes = verb == Verb.CancelTurn ? [] : Encoding.UTF8.GetBytes("hi " + ++seq);
-        if (verb == Verb.CancelTurn) { seq++; }
+        var bytes = verb == Verb.CancelTurn ? [] : size > 0 ? RandomNumberGenerator.GetBytes(size) : Encoding.UTF8.GetBytes("hi " + (seq + 1));
+        seq++;
         return Envelope.Create(new(1, Guid.NewGuid(), "acct", new(session, AddressMode.Exact, E1), stream, 1, seq, verb, MessageClass.Normal,
             verb == Verb.CancelTurn ? Schedule.NextTurn : Schedule.NextEligibleBoundary, verb == Verb.CancelTurn ? "t1" : null, verb == Verb.CancelTurn ? 0 : null,
             null, "text/plain", bytes.Length, Convert.ToHexString(SHA256.HashData(bytes)), bytes, now, null, "c", null, null), new(OriginKind.Agent, "pc", "s1"));
@@ -66,6 +66,18 @@ public sealed class EndSessionTests : IDisposable
         Assert.Equal((null, InboxStore.NotOwned), s.Admit(late));
         Assert.Null(s.Outcome(late.Fields.OperationId));
         Assert.Equal(S.TargetEnded, s.Admit(before).Receipt!.State);
+    }
+
+    // The fence outlives the ended launch row: MaxLaunches later launches prune it, and a late append is still refused, across an open.
+    [Fact]
+    public void A_late_append_is_refused_after_the_ended_launch_row_is_pruned()
+    {
+        var s = Named();
+        Assert.Equal(0, s.EndSession(request, "keeper-1"));
+        for (var i = 0; i < InboxStore.MaxLaunches; i++) { Assert.Null(s.BeginLaunch(Guid.NewGuid(), Guid.NewGuid())); }
+        Assert.Null(s.Launch(request));
+        Assert.Equal((null, InboxStore.NotOwned), s.Admit(Mail()));
+        Assert.Equal((null, InboxStore.NotOwned), Open().Admit(Mail()));
     }
 
     [Fact]
@@ -124,5 +136,26 @@ public sealed class EndSessionTests : IDisposable
         Assert.Equal((S.Queued, 1L), (s.Outcome(queued)!.Value.Receipt.State, s.Outcome(queued)!.Value.Revision));
         Assert.True(s.Launch(request)!.Registered);
         Assert.Equal(1, s.EndSession(request, "keeper-1"));
+    }
+
+    // #8306 fix 4: the end settles every open operation of the session in one transaction, so its WAL waits for EndWal, not one
+    // transition's ProgressWal. The worst case is a session full to its caps: most body bytes freed, or most operations settled.
+    [Theory]
+    [InlineData((256 << 10) - 1024)]
+    [InlineData(0)]
+    public void The_worst_case_end_stays_within_its_wal_reservation(int size)
+    {
+        var s = Named(StoreLimits.Default with { Wal = 1L << 30, WalBackpressure = 1L << 30, CheckpointAbove = 1L << 30 });
+        var n = 0;
+        string? why = null;
+        while (n < 1000 && (why = s.Admit(Mail(size: size)).Refused) is null) { n++; }
+        Assert.True(n is > 1 and < 1000, $"n={n} why={why}");
+        Assert.True(s.Checkpoint());
+        var wal = Directory.GetFiles(root, "inbox.db", SearchOption.AllDirectories).Single() + "-wal";
+        var before = File.Exists(wal) ? new FileInfo(wal).Length : 0;
+        Assert.Equal(n, s.EndSession(request, "keeper-1"));
+        var grew = new FileInfo(wal).Length - before;
+        Assert.True(grew > InboxStore.ProgressWal, $"n={n} grew={grew}");
+        Assert.InRange(grew, 1, InboxStore.EndWal);
     }
 }

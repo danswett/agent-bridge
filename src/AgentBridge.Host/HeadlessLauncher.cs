@@ -182,7 +182,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // While this composition is current: a keeper that exited (a user's stop, a crash, a reboot) no longer owns its session's input (#7791).
     async Task ReapAsync(InboxStore over)
     {
-        if (alive is null) { return; }
+        if (alive is null && Presence is null) { return; }
         var failing = false;
         while (composed is { } held && ReferenceEquals(held.Store, over))
         {
@@ -207,13 +207,13 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // holds, so a keeper registered meanwhile keeps its session; a suspended (update) row is never ended. How many sessions ended.
     internal int Reap(InboxStore current)
     {
-        if (alive is null) { return 0; }
+        if (alive is null && Presence is null) { return 0; }
         var connected = Channels.Connected().ToHashSet();
         var ended = 0;
         foreach (var (request, keeper) in current.NamedLaunches())
         {
             if (pending.ContainsKey(request) || connected.Contains(request) || Process(keeper) is not { } process) { continue; }
-            var presence = Presence?.Invoke(process) ?? (alive(process) ? KeeperPresence.Alive : KeeperPresence.Gone);
+            var presence = Presence?.Invoke(process) ?? (alive!(process) ? KeeperPresence.Alive : KeeperPresence.Gone);
             if (presence == KeeperPresence.Unknown && unread.TryAdd(request, 0))
             { log($"headless: launch {request:D}'s keeper could not be read; its session is kept until it is known to be gone"); }
             if (presence != KeeperPresence.Unknown) { unread.TryRemove(request, out _); }

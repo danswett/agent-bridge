@@ -48,6 +48,7 @@ public sealed partial class InboxStore
             if (next == InputOwner.Inbox)
             {
                 if (Scalar<long>("SELECT count(*) FROM sessions") >= MaxOwnedSessions) { return "backpressure: sessions"; }
+                Exec("DELETE FROM ended WHERE session = $0", logicalSession);
                 Exec("INSERT INTO sessions VALUES($0, $1)", logicalSession, clock().UtcTicks);
             }
             else { Exec("DELETE FROM sessions WHERE session = $0", logicalSession); }

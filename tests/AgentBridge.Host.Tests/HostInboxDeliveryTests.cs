@@ -261,6 +261,29 @@ public sealed class HostInboxDeliveryTests : IDisposable
         Assert.Equal(["s1"], woken);
     }
 
+    // #8306: a retry of a reply admitted before its session ended is told its retained outcome (target ended), not "not owned", so the
+    // sender never resends it elsewhere; the same key with other text is still refused without disclosing the first.
+    [WindowsFact("the inbox store is DPAPI-sealed")]
+    public async Task A_retry_of_a_reply_admitted_before_the_session_ended_reports_its_outcome()
+    {
+        using var inbox = new HostInbox(root, () => account, () => now);
+        using var delivery = Open(inbox);
+        var (launch, nonce, session) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid().ToString("D"));
+        var store = inbox.OrCreate()!;
+        Assert.Null(store.BeginLaunch(launch, nonce));
+        Assert.Null(store.Register(launch, nonce, "keeper-1"));
+        Assert.Null(store.NameSession(launch, "keeper-1", session));
+        var reply = Reply(session);
+        Assert.Equal(AnswerOutcome.Queued, (await delivery.ReplyAsync(reply, "phone", default)).Outcome);
+        Assert.Equal(1, store.EndSession(launch, "keeper-1"));
+
+        Assert.Equal(AnswerOutcome.Stale, (await delivery.ReplyAsync(reply, "phone", default)).Outcome);
+        Assert.Equal(AnswerOutcome.Stale, delivery.Replied(reply, "phone")!.Outcome);
+        Assert.Equal(new ReplyResult(AnswerOutcome.Refused, "identity-conflict"), await delivery.ReplyAsync(reply with { Text = "other" }, "phone", default));
+        Assert.Equal(new ReplyResult(AnswerOutcome.Busy, InboxStore.NotOwned), await delivery.ReplyAsync(Reply(session), "phone", default));
+        Assert.Null(delivery.Replied(Reply(session), "phone"));
+    }
+
     // The launch answers Started before its first prompt is appended; a reply arriving in between, or while the host is read-only, never
     // overtakes it: the keeper drains in admission order.
     [WindowsFact("the inbox store is DPAPI-sealed")]

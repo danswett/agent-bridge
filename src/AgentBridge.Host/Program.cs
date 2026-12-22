@@ -1287,6 +1287,8 @@ async Task<int> ServeAsync(HostHandover handover)
             // Whatever connection there is belongs to the account before; start over.
             connection?.Cancel();
             wake.Release();
+            // The new account's store, if a launch made one, gets its restart sweep and reaper now (#9271).
+            headless.Recover();
         }),
         Stop = () => stop.Cancel(),
         AbandonUsageProbes = () => usageMonitor?.AbandonProbesForUpdate(),
@@ -1712,6 +1714,7 @@ async Task<int> ServeAsync(HostHandover handover)
                         signedInRelay = SavedRelay(identity) ?? signedInRelay;
                         PublishCredential();
                         Log($"signed in as {identity.Account!.Login} by another process");
+                        headless.Recover();
                     });
                     return true;
                 }
@@ -1913,7 +1916,7 @@ static string OsName() =>
         new AnswerService(gate, source, processes, probe, guard, injector, new AnswerOptions { CopilotHome = options.CopilotHome, AttemptLedger = attempts, CopilotRemoteApproval = settings.RemoteApproval, CodexApprovalsUnsettled = codexUnsettled, Writes = writes, HostVersion = HostVersion(),
             // Headless ask_user Q3: an inbox-owned session's form is answered as an inbox Answer to its keeper, never typed.
             InputOwnership = owners, InboxAnswer = inbox.AnswerAsync, InboxAnswered = inbox.Answered }, Log),
-        new ReplyService(gate, source, processes, probe, guard, injector, new ReplyOptions { CopilotHome = options.CopilotHome, Writes = writes, LateWatch = TimeSpan.FromMinutes(5), History = new PersonReplyHistory(replyClaims), InputOwnership = owners, InboxReply = inbox.ReplyAsync }, Log, attachments),
+        new ReplyService(gate, source, processes, probe, guard, injector, new ReplyOptions { CopilotHome = options.CopilotHome, Writes = writes, LateWatch = TimeSpan.FromMinutes(5), History = new PersonReplyHistory(replyClaims), InputOwnership = owners, InboxReply = inbox.ReplyAsync, InboxReplied = inbox.Replied }, Log, attachments),
         attachments,
         new StopService(gate, source, processes, probe, injector, new WindowsProcessControl(), new StopOptions { CopilotHome = options.CopilotHome,
             // L4: an inbox-owned (headless) session is ended by its keeper, then waited for and terminated past the grace as after /exit.

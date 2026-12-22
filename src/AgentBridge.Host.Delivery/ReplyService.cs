@@ -36,6 +36,10 @@ public sealed class ReplyOptions
     // console-retired refusal; either way nothing is read or typed for such a session.
     public Func<ReplyRequest, string?, CancellationToken, Task<ReplyResult>>? InboxReply { get; init; }
 
+    // #8306: a reply the inbox already admitted (HostInboxDelivery.Replied): its retained outcome, so a retry after its session ended (no
+    // longer inbox-owned) is told what happened and never typed into a console; null for one not admitted there.
+    public Func<ReplyRequest, string?, ReplyResult?>? InboxReplied { get; init; }
+
     public bool PlatformSupported { get; init; } = OperatingSystem.IsWindows();
 
     // How long the transcript is watched for the reply once its keys have gone. Generous,
@@ -259,6 +263,7 @@ public sealed partial class ReplyService : ISessionReplier
         const string Revoked = "the clear authorization changed; no remembered outcome can be disclosed";
         var authority = request.ClearAuthorization;
         if (authority is not null && !authority.Current()) return Refused(Revoked);
+        if (options.InboxReplied?.Invoke(request, peer) is { } replied) { return replied; }
         // Signed relay redispatches use stable authority, while host-only callers retain
         // callback ownership. Neither path shares escrow with another authorization.
         var person = request.Intent == ReplyIntent.Steer;

@@ -155,7 +155,7 @@ public sealed partial class InboxStore : IDisposable
             MaintenanceGate(fresh);
             using var t = Begin();
             Exec("CREATE TABLE IF NOT EXISTS transport_lease(id INTEGER PRIMARY KEY CHECK (id = 1), owner TEXT NOT NULL, epoch INTEGER NOT NULL," +
-                " state INTEGER NOT NULL, successor TEXT); PRAGMA user_version=6;");
+                " state INTEGER NOT NULL, successor TEXT); CREATE TABLE IF NOT EXISTS ended(session TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID; PRAGMA user_version=6;");
             Commit();
         }
         else if (version != 6) { throw new InvalidDataException($"Inbox store schema {version} is not supported."); }
@@ -166,6 +166,12 @@ public sealed partial class InboxStore : IDisposable
         if (Scalar<long>("SELECT count(*) FROM pragma_table_info('keeper_submissions') WHERE name = 'hold'") == 0)
         {
             Progress(() => { using var t = Begin(); Exec("ALTER TABLE keeper_submissions ADD COLUMN hold INTEGER"); Commit(); return 0; });
+        }
+        // #8306: sessions whose ended launch row was pruned (InboxStore.Launch.cs), so Admit still fences them. A new store gets it in the
+        // step to 6 (no extra WAL transaction); a store already at 6 gets it in place like `hold`.
+        if (Scalar<long>("SELECT count(*) FROM sqlite_master WHERE name = 'ended'") == 0)
+        {
+            Progress(() => { using var t = Begin(); Exec("CREATE TABLE IF NOT EXISTS ended(session TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID"); Commit(); return 0; });
         }
         Exec("INSERT OR IGNORE INTO meta VALUES('body-key', $0)", protect(RandomNumberGenerator.GetBytes(32), false));
         key = protect(Scalar<byte[]>("SELECT value FROM meta WHERE name = 'body-key'")!, true);
@@ -232,7 +238,8 @@ public sealed partial class InboxStore : IDisposable
             // #7791: an append that saw the session inbox-owned before its keeper's end committed is refused as a send to it now is (HostInboxDelivery),
             // never queued with no keeper to settle it. A retry of one admitted before the end found its receipt above.
             if (OwnerOf(f.Destination.LogicalSessionId) != InputOwner.Inbox
-                && Scalar<long>("SELECT count(*) FROM launches WHERE keeper = $0", $"{LaunchRow.EndedMark} {f.Destination.LogicalSessionId}") > 0)
+                && (Scalar<long>("SELECT count(*) FROM launches WHERE keeper = $0", $"{LaunchRow.EndedMark} {f.Destination.LogicalSessionId}") > 0
+                    || Scalar<long>("SELECT count(*) FROM ended WHERE session = $0", f.Destination.LogicalSessionId) > 0))
             { return (null, NotOwned); }
             var body = f.Verb == Verb.CancelTurn ? [] : Crypt(id, f.Payload.Span, true, 0); // §4: a cancel is a metadata-only record
             if (Refusal(f, body.Length) is { } refused) { return (null, refused); }
