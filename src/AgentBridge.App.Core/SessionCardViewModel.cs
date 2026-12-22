@@ -1,4 +1,4 @@
-using System.Collections.ObjectModel;
+﻿using System.Collections.ObjectModel;
 using AgentBridge.Local;
 using AgentBridge.Protocol;
 
@@ -90,6 +90,7 @@ public sealed partial class SessionCardViewModel : Observable
     // #1010: the question as listed that the question view model was built from, and the whole of a
     // listed question cut to fit (session.question): its digest, or why it could not be had.
     Question? shownListed;
+    Question? shownWhole;
     string wholeShown = "|";
     Question? wholeListed;
     Question? wholeQuestion;
@@ -578,7 +579,7 @@ public sealed partial class SessionCardViewModel : Observable
         if (ctx.Host is { State: LinkState.Connected } host && host.Can(QuestionProtocol.Capability) && wholeAskedOn != host.ConnectionNumber)
         {
             wholeAskedOn = host.ConnectionNumber;
-            _ = FetchWholeAsync(host, wholeListed);
+            _ = FetchWholeAsync(host, wholeListed, wholeAskedOn);
         }
         if (wholeQuestion is not null)
         {
@@ -587,14 +588,15 @@ public sealed partial class SessionCardViewModel : Observable
         return (listed, null, wholeWhy);
     }
 
-    async Task FetchWholeAsync(HostConnection host, Question listed)
+    async Task FetchWholeAsync(HostConnection host, Question listed, long askedOn)
     {
         QuestionResult? result;
         try { result = await host.CallAsync<QuestionResult?>(QuestionProtocol.Op, new QuestionRequest { Id = session.Id, Question = listed.Id }, TimeSpan.FromSeconds(15)); }
         catch (Exception e) when (e is not OutOfMemoryException) { return; }
         (ctx.Ui ?? ctx.Deliveries.Ui).Post(() =>
         {
-            if (!ReferenceEquals(wholeListed, listed) || result is null) { return; }
+            // What an earlier connection says, late, is not what the latest one was asked: it would stay.
+            if (!ReferenceEquals(wholeListed, listed) || wholeAskedOn != askedOn || result is null) { return; }
             // Only the same question, whole, and no more than the app draws (ReceivedLimits, #493).
             if (result.Question is { } whole && result.Digest is { Length: > 0 } digest && whole.Id == listed.Id && whole.Truncated != true
                 && ReferenceEquals(ReceivedLimits.Fit(session with { Question = whole }).Question, whole))
@@ -632,8 +634,10 @@ public sealed partial class SessionCardViewModel : Observable
         // The same question can come back saying something else, or answerable differently: a host
         // updated to refuse what it used to offer (#220). Its controls are rebuilt from what it says
         // now, never kept from what it said. Compared as listed: its whole arriving (#1010) is not a
-        // rewording, only a rebuild.
-        var reworded = question is not null && listed is not null && shownListed is not null && listed.Id == question.Id && !QuestionViewModel.SaysTheSame(listed, shownListed);
+        // rewording, only a rebuild; its whole coming back saying something else, on a new connection, is.
+        var reworded = question is not null && listed is not null && shownListed is not null && listed.Id == question.Id
+            && (!QuestionViewModel.SaysTheSame(listed, shownListed)
+                || (digest is not null && shownWhole is not null && q is not null && !QuestionViewModel.SaysTheSame(q, shownWhole)));
         if (question is not null && (q is null || q.Id != question.Id || capsChanged || reworded || wholeChanged))
         {
             // The question changed or went: text typed and not sent stays on the card, and an
@@ -657,6 +661,7 @@ public sealed partial class SessionCardViewModel : Observable
         {
             var next = new QuestionViewModel(q, session.Id, session.Agent, caps, ctx.Deliveries, name, ctx.Current) { SignEscaped = ctx.SignEscaped, SessionTitle = session.Title, Whole = digest, WholeWhy = why };
             shownListed = listed;
+            shownWhole = digest is not null ? q : null;
             wholeShown = wholeKey;
             // Only the same question rebuilt for new capabilities takes its draft along. One that came
             // back saying something else takes nothing chosen for what it said: an option kept by its
