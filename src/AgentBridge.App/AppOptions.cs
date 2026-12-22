@@ -15,6 +15,8 @@ sealed record AppOptions
     public bool Background { get; init; }
     // Windows started this process to deliver a toast click (the activator's command line).
     public bool ToastActivated { get; init; }
+    // Started by slots off from the app it replaces (AppHandover), which still holds this profile's lock as it closes.
+    public bool Handover { get; init; }
     // A pretend host inside the app, for trying it without agents and for CI.
     public bool Demo { get; init; }
     // Draw the demo's cards, write what was drawn to this file and exit (CI's smoke test).
@@ -37,6 +39,7 @@ sealed record AppOptions
                 case "--profile" when i + 1 < args.Length && Identity.IsValidProfile(args[i + 1]): o = o with { Profile = args[++i] }; break;
                 case "--background": o = o with { Background = true }; break;
                 case "-ToastActivated" or "--toast-activated": o = o with { ToastActivated = true }; break;
+                case AppHandover.Argument: o = o with { Handover = true }; break;
                 case "--demo": o = o with { Demo = true }; break;
                 case "--self-test" when i + 1 < args.Length: o = o with { SelfTest = Path.GetFullPath(args[++i]), Demo = true }; break;
                 case "--self-test-history-scroll" when i + 1 < args.Length: o = o with { SelfTest = Path.GetFullPath(args[++i]), Demo = true, HistoryScrollBudget = true }; break;
@@ -87,8 +90,14 @@ static class Paths
 
 static class CrashLog
 {
-    // The app's own diagnostics journal (#737) also records only exception type and frames.
-    internal static readonly Lazy<DiagnosticsJournal> Journal = new(() => new DiagnosticsJournal(TimeProvider.System, Path.Combine(Paths.AppData, "diagnostics-journal.jsonl")));
+    // #7765: the app's own frames are named in a crash report only once the app has handed over its own assembly;
+    // without this they all read as external, here and in the app's journal alike.
+    static CrashLog() => AgentBridge.App.Core.Feedback.CrashFrames.Trust(typeof(CrashLog).Assembly);
+
+    // The app's own diagnostics journal (#737) also records only exception type and frames; this profile's (AppJournal).
+    // Set as the options are read: a Velopack hook or update helper, which has no profile, writes the default one.
+    internal static string Profile { get; set; } = "default";
+    internal static readonly Lazy<DiagnosticsJournal> Journal = new(() => new DiagnosticsJournal(TimeProvider.System, Path.Combine(Paths.AppData, AppJournal.FileName(Profile))));
 
     // A XAML failure surfaces only as 0xC000027B in Microsoft.UI.Xaml.dll with the real
     // exception lost (S3), so every unhandled exception is written down first.

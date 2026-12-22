@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host.Core.AgentMessaging;
+using AgentBridge.Host.Core.Diagnostics;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 using AgentBridge.Host.Fleet.Grants;
@@ -44,7 +45,9 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     readonly ConcurrentQueue<LaneNoticeEvent> pending = new();
     DeliveryJournal? journal;
     DeliveryJournal? priorityJournal;
+    PriorityRun? priorityRun;
     MailboxDelivery? mailbox;
+    ITimer? orphanSweep; // #8315
     long? recoveryProbe;
     ITimer? recoveryWake;
     bool disposed;
@@ -73,11 +76,24 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         Time = time ?? TimeProvider.System;
         TypingRate = new(Time);
         this.open = open ?? (() => new DeliveryJournal(Path.Combine(folder, "diagnostics-journal.jsonl"), log, Time));
-        // Option A: fresh authority/quota each host run; old run files remain audit evidence only.
-        this.openPriority = openPriority ?? (() => new DeliveryJournal(Path.Combine(folder, "priority", Guid.NewGuid().ToString("N"), "diagnostics-journal.jsonl"), log));
+        this.open = Attached(this.open);
+        // Fresh authority per run; only settled, authenticated predecessor evidence can be retired.
+        this.openPriority = openPriority ?? (() => (priorityRun = new(folder, journal!, log, Time)).Journal);
     }
 
     public TimeProvider Time { get; }
+    // #737 S3: where the delivery journal's live transitions leave content-free records, repeat-capped; null records nothing.
+    // Only this run's main journal records: the priority journal's authority evidence is not delivery.
+    internal IDiagnosticsJournal? Diagnostics { get; init; }
+    RepeatCappedJournal? capped;
+
+    Func<DeliveryJournal> Attached(Func<DeliveryJournal> opener) => () =>
+    {
+        var journal = opener();
+        if (Diagnostics is { } sink) { journal.Diagnostics = capped ??= new RepeatCappedJournal(sink, Time); }
+        return journal;
+    };
+
     internal Func<string?>? ReceivingAccount { get; init; }
     internal Func<DeliveryQueueItem, (Func<bool> Current, Func<bool> Revoked)>? OwnerRecovery { get; set; }
     // #5672: the same fence a restored item gets, so a relay offer is held to it at admission and drain too.
@@ -88,6 +104,8 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal Func<DeliveryJournal, Func<bool>, MailboxDelivery?>? OpenMailbox { get; init; }
     // The mailbox setting read without opening the lane, for a person route asked before the mailbox was ever opened.
     internal Func<bool>? MailboxOff { get; init; }
+    // A stuck mailbox hold's flag (stuck session, text), offered to this host's Chief session if it runs one (LiteComposition).
+    internal Action<string, string>? Flag { get; init; }
     internal TargetTypingRate TypingRate { get; }
 
     // The screen snapshots the scheduler admits from; a pump awaits Screens.RefreshAsync(target) before it asks for a delivery.
@@ -176,10 +194,10 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
                 queue?.CollectScratch(journal, log);
                 scheduler = new(journal, gate, Screens.Get, (_, _, _) => Task.FromException(new InvalidOperationException("The lane sends only through its dispatcher.")),
                     Capture, Time, TypingRate, priorityJournal)
-                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, RefreshScreen = session => Screens.RefreshAsync(session), QueueStore = queue, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled) };
+                { Dispatch = WithBusyQueue((r, c) => replier.ReplyAsync(r, null, c)), BeginFence = BeginFence, RefreshScreen = session => Screens.RefreshAsync(session), QueueStore = queue, Log = log, BatchDispatch = true, Adapter = Screens.Adapter, TargetFailure = Screens.TargetFailure, Mailbox = mailbox = OpenMailbox?.Invoke(journal, Enabled), Flag = Flag };
                 if (mailbox is not null) { mailbox.ReaderChanged += ReaderChanged; }
                 if (queue is not null)
-                { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = item.Owner is not null ? OwnerRecovery?.Invoke(item) : recovery?.Invoke(item); return (() => Enabled() && fence?.Current() == true, () => fence?.Revoked() != false); }); }
+                { scheduler.Restore(queue.ReadAll(log, journal.PayloadUnavailable), item => { var fence = item.Owner is not null ? OwnerRecovery?.Invoke(item) : recovery?.Invoke(item); return (() => Enabled() && fence?.Current() == true, () => fence?.Revoked() != false); }); orphanSweep = scheduler.StartOrphanSweep(); }
                 RestoreResidues(scheduler);
                 ready = scheduler;
             }
@@ -188,6 +206,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
                 StopSweep();
                 journal?.Dispose();
                 priorityJournal?.Dispose();
+                priorityRun?.Dispose();
                 priorityJournal = null;
                 journal = null;
                 scheduler = null;
@@ -335,6 +354,18 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     internal bool Initialized { get { lock (sync) { return recovery is null || scheduler is not null || refusal is not null; } } }
 
     public bool HasPending(string session) { RetryResidues(session); return Built?.HasPending(session) == true; }
+    // Convert to headless: turning the lane off does not deliver what a built lane already accepted, so a built lane is counted and fenced
+    // either way; with the lane off and never built nothing was accepted. Settings that cannot be read, or a lane that cannot be resolved,
+    // cannot be counted, so it refuses.
+    internal (string? Refusal, IDisposable? Hold) HoldForHeadless(string session)
+    {
+        const string unreadable = "the session's waiting console mail could not be read; try again later";
+        bool on;
+        try { on = modeOn() && ReadSettings().LaneDelivery; }
+        catch (Exception e) when (e is not OutOfMemoryException) { return (unreadable, null); }
+        if (!on) { return Built is { } built ? built.HoldForHeadless(session) : (null, null); }
+        return Resolve() is { Status: LaneStatus.Ready, Scheduler: { } lane } ? lane.HoldForHeadless(session) : (unreadable, null);
+    }
     internal string[] PendingTargets() => Built?.PendingTargets() ?? [];
     internal DateTimeOffset? WakeAt(string session) => Built?.WakeAt(session);
     internal bool Lingering(string session) => Built?.Lingering(session) == true;
@@ -463,7 +494,7 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
         catch (Exception e) when (e is not OutOfMemoryException) { log($"lane subscriber failed ({e.GetType().Name}); delivery is unaffected"); }
     }
 
-    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; StopSweep(); journal?.Dispose(); priorityJournal?.Dispose(); } }
+    public void Dispose() { lock (sync) { disposed = true; recoveryWake?.Dispose(); recoveryWake = null; StopSweep(); journal?.Dispose(); priorityJournal?.Dispose(); priorityRun?.Dispose(); } }
     void ReaderChanged(string session)
     {
         bool owed; DeliveryLaneScheduler? lane;
@@ -475,5 +506,6 @@ internal sealed class LaneComposition : IDisposable, IPersonMailbox
     {
         if (mailbox is not null) { mailbox.ReaderChanged -= ReaderChanged; }
         mailbox?.Sweep?.DisposeAsync().AsTask().GetAwaiter().GetResult(); mailbox = null;
+        orphanSweep?.Dispose(); orphanSweep = null;
     } // waits out a running sweep
 }

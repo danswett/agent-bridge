@@ -17,6 +17,10 @@ public interface IHeadlessLauncher
     // proves it, as for a console launch). False when it cannot be told.
     bool Owns(Guid key, SessionProcess process) => false;
 
+    // Why a new headless launch could not begin now (the switch, the account, the inbox side, the launch store's room), read without starting
+    // or persisting anything; null when it could. A defaulted launch goes typed instead (#7634).
+    string? Admits() => null;
+
     // Whether the keeper this launch's row registered still runs (after a host restart, one not yet named may still name its session).
     bool KeeperAlive(Guid key) => false;
 
@@ -25,11 +29,17 @@ public interface IHeadlessLauncher
 
     // After an app update (inbox-contract §7.6): the launches whose keepers it suspended, with what each was spawned with.
     IReadOnlyList<HeadlessSuspended> Suspended() => [];
+    // Every session a launch suspended or left failed, on any account's store, read only and giving nothing up (ResumableRetention
+    // protects them). Null when a store could not be read.
+    IReadOnlySet<string>? SuspendedSessions() => Suspended().Select(s => s.Session).ToHashSet(StringComparer.OrdinalIgnoreCase);
     // Spawns a keeper that loads the suspended session (start: its settled spawn, the account and credential made again, never persisted).
     // Null once the keeper named the session again; otherwise why not, and the launch was given up (GiveUpResume).
     Task<string?> ResumeAsync(HeadlessStart start, string session, CancellationToken ct) => Task.FromResult<string?>("unsupported");
     // A suspended launch that is not resumed: marked resume-failed, logged with a fixed code, and the session raises an error.
     void GiveUpResume(Guid key, string session, string reason) { }
+    // Convert to headless: a typed session whose console has exited, made a launch born suspended with these spawn settings, its input the
+    // inbox's. Null, or why not (then nothing is kept).
+    string? Adopt(HeadlessSuspended s) => "unsupported";
 }
 
 // A suspended launch: what its first keeper was spawned with (persisted at that spawn: nothing secret), and its session.

@@ -1,4 +1,4 @@
-using AgentBridge.Host.Core;
+﻿using AgentBridge.Host.Core;
 using AgentBridge.Host.Delivery;
 using AgentBridge.Protocol;
 using Microsoft.Extensions.Time.Testing;
@@ -72,7 +72,9 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
                     composer == "input-repaint" ? "\u276F person's draft" : composer == "mode-repaint" ? "Shell \u00B7 / commands" : composer == "footer-repaint" ? "/ commands \u00B7 ? help" : "Progress frame B";
             }
             var (gate, control, calls, voids) = (new DeliveryGate(), new Control(f), 0, 0);
-            var stopper = new StopService(gate, source, f.Processes, new NoBridge(), injector, control, new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound });
+            // The confirm window is measured on the wall clock between the two presses, which a loaded runner can stretch past the
+            // default 10 s and so ask again (https://github.com/danswett/agent-bridge/issues/8030); lapse is not what this test is about.
+            var stopper = new StopService(gate, source, f.Processes, new NoBridge(), injector, control, new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound, ConfirmWindow = TimeSpan.FromMinutes(5) });
             string? confirm = null;
             Task<StopResult> Stop() => stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D"), Confirm = confirm }, (_, _) =>
             { if (++calls == (person ? 1 : 2) && composer == "late") { injector.Screen = StalledInjector.Draft; } return true; }, personConfirmation: person, voidDispatch: () => voids++);
@@ -107,6 +109,72 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         Assert.Equal((StopOutcome.Ended, true, 0, 1, 0), (result.Outcome, result.Forced, injector.Writes, control.Terminations, voids));
     }
 
+    // Chief (Dec 15): an end that leaves a draft untyped keeps its text for the person to recover, never submitted; nothing is kept when the box
+    // could not be read.
+    [Theory, InlineData("draft"), InlineData("unreadable")]
+    public async Task An_end_that_leaves_a_draft_untyped_keeps_its_text(string composer)
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, Pid);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var injector = new StalledInjector { Keys = true, Screen = composer == "draft" ? StalledInjector.Draft : null };
+        var drafts = Path.Combine(f.CopilotHome, "ended-drafts");
+        var stopper = new StopService(new DeliveryGate(), source, f.Processes, new NoBridge(), injector, new Control(f),
+            new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound, DraftsFolder = drafts }) { AgentLaunched = id => id == Id };
+        var result = await stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") }, (_, _) => true, personConfirmation: true);
+        Assert.Equal((StopOutcome.Ended, 0), (result.Outcome, injector.Writes));
+        var kept = Directory.Exists(drafts) ? Directory.GetFiles(drafts) : [];
+        if (composer == "draft") { Assert.Equal("person's draft", File.ReadAllText(Assert.Single(kept))); Assert.EndsWith($"-{Id}.txt", kept[0]); }
+        else { Assert.Empty(kept); }
+    }
+
+    // Self-review (Dec 15): only the main box over its footer is a draft; a box-shaped block with anything drawn below it may be the agent's output.
+    [Fact]
+    public void Only_the_main_input_box_is_kept_as_a_draft()
+    {
+        Assert.Equal(("person's draft", false), SubmitGuard.Draft(AgentKind.Copilot, StalledInjector.Draft));
+        Assert.Null(SubmitGuard.Draft(AgentKind.Copilot, [.. StalledInjector.Draft, "Allow this tool? (y/n)"]));
+        Assert.Null(SubmitGuard.Draft(AgentKind.Copilot, StalledInjector.Empty));
+    }
+
+    // Quality P2 (Dec 15): keeping a draft never stops the end, whatever it throws (here a folder name the file system refuses outright).
+    [Fact]
+    public async Task A_draft_that_cannot_be_kept_still_ends_the_session()
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, Pid);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2), Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4));
+        f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        var injector = new StalledInjector { Keys = true, Screen = StalledInjector.Draft };
+        var control = new Control(f);
+        var stopper = new StopService(new DeliveryGate(), source, f.Processes, new NoBridge(), injector, control,
+            new StopOptions { CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound, DraftsFolder = "bad\0folder" }) { AgentLaunched = id => id == Id };
+        var result = await stopper.StopAuditedAsync(new StopRequest { Id = Id, Request = Guid.NewGuid().ToString("D") }, (_, _) => true, personConfirmation: true);
+        Assert.Equal((StopOutcome.Ended, 0, 1), (result.Outcome, injector.Writes, control.Terminations));
+    }
+
+    [Fact]
+    public void Ended_drafts_keep_only_the_newest_and_mark_a_cut_off_one()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "ended-drafts-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var at = DateTimeOffset.Parse("2026-12-15T12:00:00Z");
+            for (var i = 0; i < EndedDrafts.Kept + 2; i++) { EndedDrafts.Save(folder, "s" + i, "text", partial: false, at.AddSeconds(i)); }
+            var last = EndedDrafts.Save(folder, "../evil", "cut", partial: true, at.AddHours(1));
+            Assert.Equal(EndedDrafts.Kept, Directory.GetFiles(folder).Length);
+            Assert.Equal(folder, Path.GetDirectoryName(last));
+            Assert.Equal(EndedDrafts.PartialNote + "\ncut", File.ReadAllText(last));
+            Assert.DoesNotContain(Directory.GetFiles(folder), file => file.EndsWith("-s0.txt") || file.EndsWith("-s1.txt") || file.EndsWith("-s2.txt"));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     // r-s staging: an inbox-owned session's stop never reads its screen or types /exit; its keeper ends it, and the held process is still
     // waited for and terminated past the grace, as after /exit.
     [Theory]
@@ -139,6 +207,86 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         Assert.Equal((0, 0), (injector.Reads, injector.Writes));
         Assert.Equal(keeper == "exits" ? 0 : 1, control.Terminations);
         Assert.Equal(keeper == "no-keeper" ? [] : [Id], asked);
+    }
+
+    // Convert to headless: /exit is typed only into an idle, unowned session with a verified empty box, still so at the worker's slot, and the
+    // session is adopted only once its console has exited. A console that does not exit stays typed and unadopted; none is ever terminated.
+    [Theory]
+    [InlineData("exits", null)]
+    [InlineData("refused", "launch-backpressure")]
+    [InlineData("stays", "console-did-not-exit")]
+    [InlineData("draft", "composer-busy")]
+    [InlineData("working", "in-turn")]
+    [InlineData("late-turn", "in-turn")]
+    [InlineData("owned", "already-headless")]
+    [InlineData("turn-footer", "composer-busy")]
+    [InlineData("footer-at-key", "exit-not-typed")]
+    [InlineData("stopping", "host-stopping")]
+    [InlineData("second-holder", "other-holder")]
+    [InlineData("named-elsewhere", "other-holder")]
+    [InlineData("unread-holder", "holders-unknown")]
+    [InlineData("unlisted", "holders-unknown")]
+    [InlineData("holder-appears", "other-holder")]
+    [InlineData("wrapper-outlives", null)]
+    [InlineData("resumes-it", "other-holder")]
+    [InlineData("continues", "holders-unknown")]
+    [InlineData("continues-elsewhere", "holders-unknown")]
+    [InlineData("command-unread", "holders-unknown")]
+    [InlineData("appears-before-keys", "other-holder")]
+    public async Task A_typed_session_exits_to_headless_only_between_turns_and_is_never_killed(string kind, string? refusal)
+    {
+        using var f = new Fixture();
+        var events = f.CopilotSession(Id, Pid);
+        Fixture.Append(events, Copilot.User("go", 1), Copilot.TurnStart(2));
+        if (kind != "working") { Fixture.Append(events, Copilot.Assistant("Done.", 3), Copilot.TurnEnd(4)); }
+        f.Processes.Run(AgentKind.Copilot, Pid, startedAt: Started);
+        await using var source = f.Source();
+        await source.RefreshAsync();
+        // Other runtimes holding the same session: never typed into, signalled or adopted beside.
+        const int Other = 9100;
+        var otherLock = Path.Combine(f.CopilotHome, "session-state", Id, $"inuse.{Other}.lock");
+        if (kind is "second-holder" or "unread-holder" or "holder-appears") { File.WriteAllText(otherLock, ""); }
+        if (kind == "second-holder") { f.Processes.Run(AgentKind.Copilot, Other, "copilot", DateTimeOffset.UtcNow.AddMinutes(-1)); }
+        if (kind == "named-elsewhere") { f.Processes.Run(AgentKind.Copilot, Other, $"copilot --session-id {Id}", DateTimeOffset.UtcNow.AddMinutes(-1)); }
+        if (kind == "unread-holder") { f.Processes.Run(AgentKind.Copilot, Other, "copilot"); f.Processes.Unidentify(AgentKind.Copilot, Other, DateTimeOffset.UtcNow.AddMinutes(-1)); }
+        if (kind == "unlisted") { f.Processes.Unreadable(AgentKind.Copilot); }
+        if (kind == "resumes-it") { f.Processes.Run(AgentKind.Copilot, Other, $"copilot --resume {Id}", DateTimeOffset.UtcNow.AddMinutes(-1)); }
+        if (kind is "continues" or "continues-elsewhere") { f.Processes.Run(AgentKind.Copilot, Other, "copilot --continue", DateTimeOffset.UtcNow.AddMinutes(-1)); }
+        if (kind == "continues-elsewhere")
+        {
+            var elsewhere = Directory.CreateDirectory(Path.Combine(f.CopilotHome, "session-state", "99999999-9999-4999-8999-999999999999"));
+            File.WriteAllText(Path.Combine(elsewhere.FullName, $"inuse.{Other}.lock"), "");
+        }
+        if (kind == "command-unread") { f.Processes.Run(AgentKind.Copilot, Other, null, DateTimeOffset.UtcNow.AddMinutes(-1)); }
+        // A self-relaunched console's wrapper (#7432) is the same console, not another holder.
+        if (kind == "wrapper-outlives") { f.Processes.Run(AgentKind.Copilot, Other, $"copilot --session-id {Id}", Started.AddSeconds(-1)); f.Processes.Relaunches[Pid] = Other; }
+        var control = new Control(f);
+        var injector = new StalledInjector { Keys = true, Screen = kind == "draft" ? StalledInjector.Draft : StalledInjector.Empty };
+        if (kind != "stays") { injector.Exit = () => control.Exited = true; }
+        if (kind == "holder-appears") { injector.Exit = () => { control.Exited = true; f.Processes.Run(AgentKind.Copilot, Other, "copilot", DateTimeOffset.UtcNow.AddMinutes(-1)); }; }
+        string[] working = [StalledInjector.Empty[0], StalledInjector.Empty[1], StalledInjector.Empty[2], "esc interrupt \u00B7 / commands"];
+        if (kind == "turn-footer") { injector.Screen = working; }
+        if (kind == "footer-at-key") { injector.Worker = working; }
+        var gate = new DeliveryGate();
+        var stopper = new StopService(gate, source, f.Processes, new NoBridge(), injector, control, new StopOptions
+        {
+            CopilotHome = f.CopilotHome, PlatformSupported = true, Grace = Bound, TerminateWait = Bound, InputOwnership = kind == "owned" ? new InboxOwned(Id) : null,
+        });
+        // A turn that starts while the screen is read is caught at the worker's slot.
+        if (kind == "appears-before-keys") { injector.Read = () => f.Processes.Run(AgentKind.Copilot, Other, $"copilot --session-id {Id}", DateTimeOffset.UtcNow.AddMinutes(-1)); }
+        if (kind == "late-turn") { injector.Read = () => { Fixture.Append(events, Copilot.User("more", 5), Copilot.TurnStart(6)); source.RefreshAsync().GetAwaiter().GetResult(); }; }
+        using var lease = kind == "stopping" ? await gate.PrepareStopAsync(Bound) : null;
+        var adopts = 0;
+
+        var result = await stopper.ExitToHeadlessAsync(Id, Guid.NewGuid(), () => { Assert.True(control.Exited); adopts++; return kind == "refused" ? "launch-backpressure" : null; }, Bound);
+
+        var exited = kind is "exits" or "refused" or "holder-appears" or "wrapper-outlives";
+        var adopted = exited && kind != "holder-appears";
+        Assert.Equal((exited, refusal), (result.Exited, result.Refusal));
+        Assert.Equal((adopted ? 1 : 0, exited || kind == "stays" ? 1 : 0), (adopts, injector.Writes));
+        if (kind == "wrapper-outlives") { Assert.Contains(new SessionProcess(Other, Started.AddSeconds(-1)), result.Console!); }
+        Assert.Equal((0, 0), (control.Terminations, control.Handles));
+        if (kind != "stopping") { Assert.True(gate.TryClaim(Id, Guid.NewGuid())); }
     }
 
     sealed class InboxOwned(string id) : IInputOwnership { public bool InboxOwns(string sessionId) => sessionId == id; }
@@ -317,7 +465,8 @@ public sealed class StopDeadlineTests(ITestOutputHelper output)
         public static readonly string[] Empty = [new('\u2500', 80), "\u276F ", new('\u2500', 80), "/ commands"], Draft = [Empty[0], "\u276F person's draft", Empty[2], "@ files"];
         public string[]? Screen = Empty, Worker;
         public bool Keys; public int Writes;
-        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) => Task.FromResult(new ConsoleScreen(Screen, null));
+        public Action? Read;
+        public Task<ConsoleScreen> ReadScreenAsync(int processId, CancellationToken cancellationToken = default) { var rows = Screen; Read?.Invoke(); return Task.FromResult(new ConsoleScreen(rows, null)); }
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task WorkerExited { get; set; } = Task.CompletedTask;

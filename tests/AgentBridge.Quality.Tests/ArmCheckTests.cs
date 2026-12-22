@@ -14,7 +14,7 @@ public sealed class ArmCheckTests : IDisposable
     // The main generation merge-rule last judged against (its merge-rule-generation checkpoint), and the success tagged with it.
     const string Generation = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    (int Exit, string Output) Run(Action<JsonNode> change, Action<JsonNode>? checkpoint = null)
+    (int Exit, string Output) Run(Action<JsonNode> change, Action<JsonNode>? checkpoint = null, string? freshnessRule = null, string? maxAgeHours = null)
     {
         var pr = JsonNode.Parse(File.ReadAllText(Path.Combine(Root, "tests", "AgentBridge.Quality.Tests", "Fixtures", "arm-check-clear.json")))!;
         Status(pr, "merge-rule")["targetUrl"] = "https://run/1?generation=" + Generation[..16];
@@ -34,7 +34,8 @@ public sealed class ArmCheckTests : IDisposable
         var path = Path.Combine(directory, "pr.json");
         File.WriteAllText(path, new JsonObject { ["data"] = new JsonObject { ["repository"] = new JsonObject { ["pullRequest"] = pr, ["main"] = main } } }.ToJsonString());
         using var output = new StringWriter();
-        return (Program.Run(["arm-check", "--pr-json", path, "--repo", Root], output), output.ToString());
+        string? Variable(string name) => name switch { "FRESHNESS_RULE" => freshnessRule, "FRESHNESS_MAX_AGE_HOURS" => maxAgeHours, _ => null };
+        return (ArmCheckCommand.Run(["--pr-json", path, "--repo", Root], output, Variable), output.ToString());
     }
 
     static JsonNode Status(JsonNode pr, string context) =>
@@ -58,6 +59,117 @@ public sealed class ArmCheckTests : IDisposable
 
     [Fact]
     public void A_clear_pull_request_passes_every_guard_naming_its_exact_head() => Clear(Run(_ => { }));
+
+    // Freshness shadow (#8304 D3): the CI run's age is logged beside the answer and never changes it, however old or unreadable.
+    [Theory]
+    [InlineData(2.0, "hours=2.0 commits_behind=unreadable would_refuse=no (over 24h)")]
+    [InlineData(30.0, "hours=30.0 commits_behind=unreadable would_refuse=yes (over 24h)")]
+    [InlineData(null, "arm=yes run=9 unreadable")]
+    public void The_freshness_shadow_logs_the_CI_runs_age_and_never_changes_the_answer(double? hoursAgo, string expected)
+    {
+        var result = Run(pr =>
+        {
+            if (hoursAgo is { } h)
+                pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!["nodes"]![0]!["workflowRun"]!["createdAt"] = DateTimeOffset.UtcNow.AddHours(-h).ToString("o");
+        }, freshnessRule: "shadow");
+        Clear(result);
+        Assert.Matches($@"freshness \(shadow\): pr=\d+ head=[0-9a-f]{{40}} arm=yes run=9 {(hoursAgo is null ? "unreadable" : "tested_at=")}", result.Output);
+        Assert.Contains(expected, result.Output, StringComparison.Ordinal);
+    }
+
+    // Freshness enforced (FRESHNESS_RULE=on; owner, Dec 17: #6141 and #6602 merged on CI a week old and broke main). A tested base
+    // older than the bound refuses, an unreadable age refuses (fail closed), and staleness alone prints the one line a refresh acts on.
+    static void Tested(JsonNode pr, double hoursAgo) =>
+        pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!["nodes"]![0]!["workflowRun"]!["createdAt"] = DateTimeOffset.UtcNow.AddHours(-hoursAgo).ToString("o");
+
+    [Theory]
+    [InlineData(2.0, null, null)]
+    [InlineData(29.5, "48", null)]
+    [InlineData(29.5, null, "success")]
+    [InlineData(29.5, null, "Stale: tested base 30.0 h old (max 24 h)")]
+    [InlineData(200.0, null, "Stale: tested base 192.0 h old (max 24 h)")]
+    public void Enforced_freshness_refuses_a_stale_base_and_staleness_alone_prints_only_the_stale_line(double hoursAgo, string? maxAge, string? verdict)
+    {
+        var result = Run(pr =>
+        {
+            Tested(pr, hoursAgo);
+            if (verdict is not (null or "success")) { Status(pr, "merge-rule")["state"] = "FAILURE"; Status(pr, "merge-rule")["description"] = verdict; }
+        }, freshnessRule: "on", maxAgeHours: maxAge);
+        if (verdict is null) { Clear(result); return; }
+        Assert.Equal(1, result.Exit);
+        Assert.Matches($@"\Aarm: no reason=stale head={Head} base=unknown age-hours={Math.Floor(hoursAgo)}\.\d run=9\z",
+            Assert.Single(result.Output.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries), l => l.StartsWith("arm:", StringComparison.Ordinal)));
+    }
+
+    [Theory]
+    [InlineData("failure", "Draft: mark it ready for review; stale: tested base 30.0 h old (max 24 h)", false, "merge-rule merge-rule is not success")]
+    [InlineData("failure", "Stale: tested base 30.0 h old (max 24 h); main's alert", false, "merge-rule merge-rule is not success")]
+    [InlineData("success", "fine", true, "hold label 'hold'")]
+    public void Staleness_beside_another_refusal_keeps_the_ordinary_lines(string state, string description, bool hold, string other)
+    {
+        var result = Run(pr =>
+        {
+            Tested(pr, 29.5);
+            Status(pr, "merge-rule")["state"] = state.ToUpperInvariant();
+            Status(pr, "merge-rule")["description"] = description;
+            if (hold) pr["labels"] = new JsonObject { ["totalCount"] = 1, ["nodes"] = new JsonArray(new JsonObject { ["name"] = "hold" }) };
+        }, freshnessRule: "on");
+        No(other, result);
+        No("freshness stale: tested base 30.0 h old (max 24 h)", result);
+        Assert.DoesNotContain("reason=stale", result.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void An_unreadable_tested_age_refuses_and_is_never_the_stale_only_line()
+    {
+        var result = Run(_ => { }, freshnessRule: "on");
+        No("freshness stale: tested base age unreadable", result);
+        Assert.DoesNotContain("reason=stale", result.Output, StringComparison.Ordinal);
+        Clear(Run(_ => { }, freshnessRule: "shadow"));
+        // A snapshot the reader can't parse refuses as unreadable too, beside the incomplete refusal.
+        No("freshness stale: tested base age unreadable", Run(pr => pr.AsObject().Remove("labels"), freshnessRule: "on"));
+    }
+
+    // A stack layer (not into main) isn't judged by freshness: it keeps its own refusal and gains none.
+    [Fact]
+    public void A_pull_request_into_another_branch_is_not_judged_by_freshness()
+    {
+        var result = Run(pr => { Tested(pr, 29.5); pr["baseRefName"] = "feature"; }, freshnessRule: "on");
+        No("base feature is not main", result);
+        Assert.DoesNotContain("stale", result.Output, StringComparison.Ordinal);
+    }
+
+    // base= is the newest commit of main at or before the run's creation, when the snapshot's history of main reaches that far.
+    [Theory]
+    [InlineData(true, "base=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")]
+    [InlineData(false, "base=unknown")]
+    public void The_stale_line_names_the_tested_base_when_mains_history_reaches_it(bool reaches, string expected)
+    {
+        JsonObject Commit(char c, double hoursAgo) => new() { ["oid"] = new string(c, 40), ["committedDate"] = DateTimeOffset.UtcNow.AddHours(-hoursAgo).ToString("o") };
+        var result = Run(pr => Tested(pr, 30), main => main["target"]!["history"] = new JsonObject
+            { ["nodes"] = reaches ? new JsonArray(Commit('a', 1), Commit('b', 31), Commit('c', 40)) : new JsonArray(Commit('a', 1), Commit('d', 29)) }, freshnessRule: "on");
+        Assert.Equal(1, result.Exit);
+        Assert.Contains($"arm: no reason=stale head={Head} {expected} age-hours=30.0 run=9", result.Output, StringComparison.Ordinal);
+    }
+    // FRESHNESS_RULE is off by default: absent, "off" or unknown logs nothing ("on" enforces, below).
+    // FRESHNESS_MAX_AGE_HOURS must be finite and positive, else 24.
+    [Theory]
+    [InlineData(null, null, null)]
+    [InlineData("off", null, null)]
+    [InlineData("yes", null, null)]
+    [InlineData("shadow", "Infinity", "would_refuse=yes (over 24h)")]
+    [InlineData("shadow", "1e999", "would_refuse=yes (over 24h)")]
+    [InlineData("shadow", "48", "would_refuse=no (over 48h)")]
+    public void The_freshness_shadow_logs_only_when_its_switch_says_so_with_a_finite_bound(string? rule, string? maxAge, string? expected)
+    {
+        var result = Run(pr => pr["commits"]!["nodes"]![0]!["commit"]!["checkSuites"]!["nodes"]![0]!["workflowRun"]!["createdAt"] = DateTimeOffset.UtcNow.AddHours(-30).ToString("o"),
+            freshnessRule: rule, maxAgeHours: maxAge);
+        Clear(result);
+        if (expected is null)
+            Assert.DoesNotContain("freshness", result.Output, StringComparison.Ordinal);
+        else
+            Assert.Contains(expected, result.Output, StringComparison.Ordinal);
+    }
 
     [Theory]
     [InlineData("state", "not-open")]
@@ -226,9 +338,10 @@ public sealed class ArmCheckTests : IDisposable
     [InlineData("AGENTS.md", null, 400, 0, false)]
     [InlineData("AGENTS.md", null, 401, 0, true)]
     [InlineData("AGENTS.md", null, 461, 1, false)]
-    [InlineData("AGENTS.md", "danswett", 600, 0, true)]
-    [InlineData("AGENTS.md", "danswett", 601, 1, false)]
-    public void Guard4_size_new_460_fix_round_after_an_earlier_heads_receipt_600_sensitive_warns_over_400(string path, string? earlier, int whole, int exit, bool warns)
+    [InlineData("AGENTS.md", "danswett", 520, 0, true)]
+    [InlineData("AGENTS.md", "danswett", 521, 1, false)]
+    [InlineData("AGENTS.md", "danswett", 600, 1, false)]
+    public void Guard4_size_new_460_fix_round_after_an_earlier_heads_receipt_600_capped_by_merge_rule_hard_sensitive_warns_over_400(string path, string? earlier, int whole, int exit, bool warns)
     {
         var result = Run(pr =>
         {

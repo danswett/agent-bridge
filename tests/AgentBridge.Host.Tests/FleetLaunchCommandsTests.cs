@@ -133,6 +133,54 @@ public sealed class FleetLaunchCommandsTests
             (result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.GetProperty("registered").GetBoolean()));
     }
 
+    // #7799: a launch its target still calls starting is followed again by its id until it settles, up to StartingFollow; one still
+    // starting then says so, so the caller follows the same id instead of launching under a new one.
+    [Theory]
+    [InlineData(2)]
+    [InlineData(int.MaxValue)]
+    public async Task Without_wait_a_launch_still_starting_is_followed_until_it_settles_or_the_follow_ends(int startingRounds)
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        string[] flags = [.. Flags, "--permissions", "ask"];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var watches = 0;
+        var result = await Run(flags, (op, data) =>
+        {
+            if (op == FleetLaunchCommands.WatchOp) { watches++; time.Advance(FleetLaunchCommands.FollowWait); }
+            var started = op == FleetLaunchCommands.WatchOp && watches > startingRounds;
+            var receipt = new FleetLaunchReceipt(Request, Guid.Empty, 0,
+                new(started ? LaunchOutcome.Started : LaunchOutcome.Unconfirmed) { Session = started ? Session.ToString("D") : null },
+                started ? "ask" : null, started, null, null, op == FleetLaunchCommands.WatchOp && !started ? "starting" : null);
+            return Task.FromResult(JsonSerializer.SerializeToElement(op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp ? (object)receipt : new { }, ProtocolJson.Options));
+        }, time: time);
+        var settles = startingRounds == 2;
+        var rounds = (int)Math.Ceiling(FleetLaunchCommands.StartingFollow / FleetLaunchCommands.FollowWait);
+        Assert.Equal(settles ? (3, 0, "started", null) : (rounds, 7, "unconfirmed", "starting"),
+            (watches, result.Exit, result.Json.GetProperty("outcome").GetString(), result.Json.TryGetProperty("reason", out var reason) ? reason.GetString() : null));
+        Assert.Equal(!settles, result.Error.Contains("still starting", StringComparison.Ordinal));
+    }
+
+    // #7799: a target answering each watch at once (its clock ahead of this one) is not re-watched until the round's deadline passes.
+    [Fact]
+    public async Task A_starting_watch_answered_before_its_deadline_waits_it_out()
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        string[] flags = [.. Flags, "--permissions", "ask"];
+        flags[Array.IndexOf(flags, "--grant") + 1] = Guid.Empty.ToString();
+        var watches = 0;
+        var running = Task.Run(() => Run(flags, (op, data) =>
+        {
+            if (op == FleetLaunchCommands.WatchOp) { Interlocked.Increment(ref watches); }
+            var receipt = new FleetLaunchReceipt(Request, Guid.Empty, 0, new(LaunchOutcome.Unconfirmed), null, false, null, null,
+                op == FleetLaunchCommands.WatchOp ? "starting" : null);
+            return Task.FromResult(JsonSerializer.SerializeToElement(op is LaunchProtocol.Launch or FleetLaunchCommands.WatchOp ? (object)receipt : new { }, ProtocolJson.Options));
+        }, time: time));
+        while (!running.IsCompleted) { await Task.Delay(20); time.Advance(FleetLaunchCommands.FollowWait); }
+        var rounds = (int)Math.Ceiling(FleetLaunchCommands.StartingFollow / FleetLaunchCommands.FollowWait);
+        Assert.InRange(Volatile.Read(ref watches), 1, rounds + 1);
+        Assert.Equal((7, "starting"), ((await running).Exit, (await running).Json.GetProperty("reason").GetString()));
+    }
+
     // The follow's pipe call outlasts its own deadline (now + FollowWait) by the reply budget, so a reply at the deadline is read.
     [Fact]
     public async Task Without_wait_the_follow_watch_pipe_call_is_held_past_its_deadline()
@@ -339,6 +387,25 @@ public sealed class FleetLaunchCommandsTests
         Assert.Equal(new[] { Ops.Hello, AgentProtocol.Hello, FleetLaunchCommands.WatchOp }, channels[1].Calls);
         Assert.True(channels.All(c => c.Disposed));
         Assert.Contains("resolving by request id", error.ToString());
+    }
+
+    // #9072: fleet launch --help (or -h) prints the usage, exits 0 and sends nothing.
+    [Theory]
+    [InlineData("--help")]
+    [InlineData("-h")]
+    public async Task Help_prints_the_usage_and_sends_nothing(string flag)
+    {
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        Assert.Equal(0, await FleetLaunchCommands.RunAsync(["fleet", "launch", flag], "unused", output, error, "fixture",
+            (_, _) => throw new InvalidOperationException("sent"), new StringReader("")));
+        Assert.StartsWith("usage: fleet launch ", output.ToString());
+        Assert.Contains("--request", output.ToString());
+        // #9080 review: the exclusive modes are alternatives, not one combined synopsis.
+        Assert.Contains("(--name <name> --workspace <name|path> | --resume <session id> [--name <name>])", output.ToString());
+        Assert.Contains("or: fleet launch --json <file|-> [--profile <name>] [--wait [seconds]]", output.ToString());
+        Assert.DoesNotContain("[--resume", output.ToString());
+        Assert.Empty(error.ToString());
     }
 
     sealed class LostReplyChannel(bool loses) : IClientChannel
@@ -821,8 +888,27 @@ public sealed class FleetLaunchCommandsTests
         Assert.DoesNotContain("headless", JsonSerializer.Serialize(Input, ProtocolJson.Options));
     }
 
+    // Owner (Dec 15): headless is the host's default where it can take it; --typed sends false (any agent, any workspace, effort or context
+    // kept), and with --headless, or given twice, is a bad argument before the host is contacted.
+    [Fact]
+    public async Task The_typed_switch_is_sent_as_false_and_keeps_effort_and_context()
+    {
+        FleetLaunchInput? sent = null;
+        var result = await Run(["fleet", "launch", "--request", Request.ToString(), "--name", Input.Name, "--workspace", "repo", "--agent", "copilot",
+            "--typed", "--effort", "high"], (op, data) =>
+        {
+            if (op == LaunchProtocol.Launch) { sent = Assert.IsType<FleetLaunchInput>(data); }
+            return Task.FromResult(JsonSerializer.SerializeToElement(
+                op == LaunchProtocol.Launch ? (object)(Receipt(true) with { Grant = Guid.Empty }) : new { }, ProtocolJson.Options));
+        });
+        Assert.Equal(0, result.Exit);
+        Assert.Equal((false, "high"), (sent!.Headless, sent.Effort));
+        Assert.Contains("\"headless\":false", JsonSerializer.Serialize(sent, ProtocolJson.Options));
+    }
+
     [Theory]
     [InlineData("--headless")]
+    [InlineData("--typed")]
     [InlineData("--isolated")]
     [InlineData("--grant b7e5a0de-4f3c-4a52-8e1f-2d9c6a1b7c33")]
     [InlineData("--effort high")] // its ACP runtime applies only the model: refused, never dropped
@@ -836,13 +922,20 @@ public sealed class FleetLaunchCommandsTests
 
     [Theory]
     [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"claude","headless":true}""")]
-    [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"copilot","headless":false}""")]
     [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"copilot","effort":"high","headless":true}""")]
     [InlineData("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"copilot","context":"long_context","headless":true}""")]
-    public void Headless_input_for_another_agent_set_false_or_with_effort_or_context_is_a_bad_argument(string json)
+    public void Headless_input_for_another_agent_or_with_effort_or_context_is_a_bad_argument(string json)
     {
         using var document = JsonDocument.Parse(json);
         Assert.Equal("bad-argument", Assert.Throws<FleetLaunchDenied>(() => FleetGrantLaunch.Parse(document.RootElement)).Message);
+    }
+
+    // headless false (--typed) is a typed launch, for any agent, with effort and context.
+    [Fact]
+    public void Headless_false_input_parses_for_any_agent_with_effort_and_context()
+    {
+        using var document = JsonDocument.Parse("""{"version":1,"request":"3f1c0a52-8d0e-4b8a-9a63-0c1e5f7a2b10","grant":"00000000-0000-0000-0000-000000000000","name":"n","workspace":"repo","agent":"claude","effort":"high","headless":false}""");
+        Assert.False(FleetGrantLaunch.Parse(document.RootElement).Headless);
     }
 
     [Theory]
