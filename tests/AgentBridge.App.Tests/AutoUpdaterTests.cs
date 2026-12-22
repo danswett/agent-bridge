@@ -5347,6 +5347,30 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         Assert.NotEqual(UpdateStatusKind.CouldNotSwitch, during!.Kind);
     }
 
+    // Copilot on #8730: a tick's failed check, remembered while a press waits behind it, is newer
+    // than the press but not its result; the press still shows as under way.
+    [Fact]
+    [Trait("Category", "Network")]
+    public async Task A_press_waiting_behind_a_failing_check_still_shows_as_under_way()
+    {
+        await StartAsync();
+        await auto.TickAsync();
+        updater.CheckFails = new HttpRequestException("rate limited", null, System.Net.HttpStatusCode.TooManyRequests);
+        updater.CheckGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        time.Advance(AutoUpdater.CheckEvery);
+        var tick = auto.TickAsync();
+        await Wait.UntilAsync(() => updater.Checks == 2, "the check under way");
+        UpdateStatusLine? during = null;
+        updater.OnApply = () => during = UpdateStatus.From(auto.State, time.GetUtcNow(), TimeZoneInfo.Utc);
+        var restart = auto.RestartToUpdateAsync();
+        updater.CheckGate.TrySetResult();
+        await tick;
+        Assert.Equal(UpdateOutcome.Failed, prefs.LastUpdate?.Outcome);
+        Assert.Null(await restart.WaitAsync(FakeHost.Patience));
+        Assert.True(updater.Applied);
+        Assert.NotEqual(UpdateStatusKind.CouldNotSwitch, during!.Kind);
+    }
+
     // A host slow to go: its pipe still answers after it was asked to stop, until the test lets it
     // go. It went by itself 400 ms on, which a stalled runner could reach before the test's step
     // meant to come between. Asked completes when it has been asked.
@@ -6122,10 +6146,17 @@ public sealed partial class AutoUpdaterTests : IAsyncLifetime
         updater.Ready = null;
         Assert.True(banner.CanRestart);
         Assert.Equal("Cancel restart", banner.ActionLabel);
+        string? told = "";
+        void Told() => told = auto.State.Request;
+        auto.StateChanged += Told;
         Assert.Equal(AutoUpdater.NotNow, await banner.RestartAsync(null));
         Assert.Equal(AutoUpdater.NotNow, await installing.WaitAsync(FakeHost.Patience));
+        auto.StateChanged -= Told;
         Assert.Single(host.Sent(HostOps.Stop));
         Assert.False(updater.Applied);
+        // Copilot on #8730: devices are told the ended press is gone, not left showing it.
+        Assert.Null(auto.State.Request);
+        Assert.Null(told);
         updater.Ready = "0.2.0";
         await Wait.UntilAsync(() => connection.State == LinkState.Connected && connection.Sessions.Complete, "the fake host");
         installing = auto.RestartToUpdateAsync(_ => Task.FromResult(true));
