@@ -1642,6 +1642,9 @@ async Task<int> ServeAsync(HostHandover handover)
                 relaySupportsTurnHold: relay.Capabilities.Contains(RosterTurnHold.RelayCapability),
                 relaySupportsReplaces: relay.Capabilities.Contains(RosterReplaces.RelayCapability),
                 relaySupportsActivityTimes: relay.Capabilities.Contains(RosterActivityTimes.RelayCapability),
+                // Dark (#5728): an older reader host refuses a wait kind it lacks, failing its discovery read; flip to
+                // relay.Capabilities.Contains(RosterWait.KindsCapability) after an SRE-confirmed reader floor.
+                relaySupportsWaitKinds: false,
                 // Eng flip (#6398): readers have tolerated these members since #6092; an older relay never advertises the capability.
                 relaySupportsDurableErrors: relay.Capabilities.Contains(RosterDurableError.RelayCapability),
                 relaySupportsPages: relay.Capabilities.Contains(RegistryStreamProtocol.PagesCapability) && relay.Capabilities.Contains(RegistryStreamProtocol.DualViewCapability),
