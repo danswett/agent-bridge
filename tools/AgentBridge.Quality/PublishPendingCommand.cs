@@ -273,8 +273,8 @@ static class PublishPendingCommand
                 return $"the train ran for {candidate} already (run {id}, {Text(run, "conclusion")}); it waits for a newer green commit";
         }
         var rings = Read($"{root}/actions/workflows/{workflow}/{DailyRing.Schedule}", $".workflow_runs[] | {DailyRing.Select} | {{id, conclusion, created_at}}", "the daily ring")
-            .Take(1).Concat(Read($"{root}/actions/workflows/{workflow}/{DailyRing.Dispatch}", $".workflow_runs[] | {DailyRing.Select} | {{id, conclusion, created_at}}", "the Ring dispatches").Take(1));
-        var (daily, stale) = DailyRing.Newest(rings, r => Text(r, "created_at"), now);
+            .Concat(Read($"{root}/actions/workflows/{workflow}/{DailyRing.Dispatch}", $".workflow_runs[] | {DailyRing.Select} | {{id, conclusion, created_at}}", "the Ring dispatches"));
+        var (daily, stale) = DailyRing.Newest(rings, r => Text(r, "created_at"), r => Text(r, "conclusion"), now);
         if (stale is not null) return stale;
         if (Text(daily!.Value, "conclusion") is var ring && (Equal(ring, "failure") || Equal(ring, "timed_out")))
         {

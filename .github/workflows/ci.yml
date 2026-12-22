@@ -237,10 +237,11 @@ jobs:
           [ "$r1" = success ] || fail "R1 (full.yml, Full $SHA) is $r1, not green; release=$mode publishes only a validated commit"
           # The daily whole ring is the newest completed schedule run or Ring dispatch on main, red or green (DailyRing, which a test
           # pins these reads to; the train reads it the same way). Dec 22: the cron fired late and its last run was red on a stale commit.
-          q='[.workflow_runs[] | select(.event == "schedule" or (.display_title | startswith("Ring "))) | "\(.id) \(.conclusion) \(.created_at)"][0] // ""'
-          sched=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=1" --jq "$q") || unread "the daily ring"
+          # A cancelled or skipped run is no result and doesn't count (#9451 Hv9jZ).
+          q='[.workflow_runs[] | select((.event == "schedule" or (.display_title | startswith("Ring "))) and .conclusion != "cancelled" and .conclusion != "skipped") | "\(.id) \(.conclusion) \(.created_at)"][0] // ""'
+          sched=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=schedule&status=completed&per_page=10" --jq "$q") || unread "the daily ring"
           ring=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?branch=main&event=workflow_dispatch&status=completed&per_page=100" --jq "$q") || unread "the Ring dispatches"
-          daily=$(printf '%s\n%s\n' "$sched" "$ring" | grep . | sort -k3,3r | head -n1 || true)
+          daily=$(printf '%s\n%s\n' "$sched" "$ring" | grep -Ev '^$|^[^ ]+ (cancelled|skipped) ' | sort -k3,3r | head -n1 || true)
           [ -n "$daily" ] || fail "no completed daily whole ring (schedule or Ring) on main; release=$mode waits for one"
           read -r daily_id daily daily_at <<< "$daily"
           [ "$daily_at" \> "$(date -u -d '36 hours ago' +%Y-%m-%dT%H:%M:%SZ)" ] || fail "the newest daily whole ring is from $daily_at, over 36 hours old; dispatch a Ring (release=none) of main"
