@@ -69,7 +69,7 @@ function read(raw) {
     // A synced record written but not yet drawn (order-sync.js write, before releaseBatch).
     staged: v?.staged && typeof v.staged === 'object' ? mergeOrder(v.staged) : null,
     // Rows this device saw end: their registers stay shared, but a batch does not list them again.
-    endedRows: strings(v?.endedRows).slice(-MAX_KEYS),
+    endedRows: [...new Set(strings(v?.endedRows))],
   };
 }
 
@@ -500,9 +500,11 @@ export class SessionOrder {
     this.#ended = [{ hostId, session, endedAt: new Date(this.now()).toISOString() }, ...this.#ended.filter((e) => keyOf(e) !== key)].slice(0, MAX_ENDED);
   }
 
+  // Not capped: a shared register for an ended row can arrive for as long as it is kept
+  // anywhere, and only a signed end from its machine removes it (session-order-roaming.md §4).
   #endRow(key) {
     const s = this.#state;
-    s.endedRows = [...s.endedRows.filter((k) => k !== key), key].slice(-MAX_KEYS);
+    s.endedRows = [...s.endedRows.filter((k) => k !== key), key];
   }
 
   // The account went: its ended sessions go with it.
@@ -536,6 +538,10 @@ export class SessionOrder {
       applyBatch: (text) => {
         kept();
         const remote = toMergeForm(parseOrder(text));
+        const was = {
+          groupRecords: s.groupRecords, groupListed: Object.assign(Object.create(null), s.groupListed),
+          staged: s.staged, pinned: s.pinned, order: s.order, collapsedGroups: s.collapsedGroups,
+        };
         const before = s.groupRecords.membership;
         s.groupRecords = mergeOrder(mergeOrder(s.groupRecords, s.staged), remote);
         // A membership another device wrote is kept from now, not from when the one it replaced was listed.
@@ -550,7 +556,10 @@ export class SessionOrder {
         s.order = lists.order.filter(shown);
         const live = (id) => s.groupRecords.groups[id] && !s.groupRecords.groups[id].tombstone;
         s.collapsedGroups = s.collapsedGroups.filter(live);
-        this.#save(false);
+        // A batch a reload would lose is not drawn: the list stays as it was, staged included.
+        if (!this.#write()) { Object.assign(s, was); }
+        this.#tellPins();
+        kept();
       },
     });
   }
@@ -571,7 +580,11 @@ export class SessionOrder {
         try { fn(); } catch (e) { console.error(e); }
       }
     }
-    if (!this.#usable) { return; }
+    this.#write();
+  }
+
+  #write() {
+    if (!this.#usable) { return false; }
     try {
       this.storage.setItem(this.key, JSON.stringify(this.#state));
     } catch {
@@ -579,5 +592,6 @@ export class SessionOrder {
       // list says Most recent rather than pretend.
       this.#usable = false;
     }
+    return this.#usable;
   }
 }
