@@ -531,6 +531,7 @@ public sealed class RowActions(MainViewModel main, SessionCardViewModel card)
     public string? NewGroupProblem(string name, string? account)
     {
         if (!main.AllCards.Contains(card)) { return "This session is no longer available."; }
+        if (main.Order.Account != account) { return "The session list switched accounts; open New group again."; }
         return main.Groups.Count >= 32 ? "At most 32 groups can be kept." : main.GroupNameProblem(name);
     }
     // Makes the group and moves this session into it; throws ArgumentException for a name NewGroupProblem refuses.
