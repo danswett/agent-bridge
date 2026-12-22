@@ -904,6 +904,8 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         var sub = p.TryGetProperty("agentId", out _);
         lock (gate)
         {
+            // #8308: held before anything reads sessionId, so an event read while configuring is replayed whole once it is set.
+            if (Held(Text(p, "sessionId"), Replayed("github.com/copilot/sessionEvent", p))) { return; }
             if (sessionId is null || Text(p, "sessionId") != sessionId || lost) { return; }
             var before = Background;
             switch (Text(p, "type"))
@@ -919,7 +921,6 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         Asked[] orphaned;
         lock (gate)
         {
-            if (Held(Text(p, "sessionId"), Replayed("github.com/copilot/sessionEvent", p))) { return; }
             if (sessionId is null || Text(p, "sessionId") != sessionId || lost || writing is not null || current is not null) { return; }
             switch (Text(p, "type"))
             {
