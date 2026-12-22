@@ -119,10 +119,11 @@ This section states C3's minimum person contract; [S4 cut C1](design/host-cli-s4
 | Claude Code | `AskUserQuestion`, one to four questions, each one option (`choice`) or several (`multi`, at least one, the first nine rows) | Yes |
 | Claude Code | Free text in `AskUserQuestion` ("Type something else"), one question of one option (`choice`) | Yes, `allowOther`: up to 64 characters, each exactly one display cell wide (others are refused before any key), typed only into the prompt as it is read on screen (#7947, below) |
 | Claude Code | Free text in any other `AskUserQuestion` (several questions, or `multi`) | Refused: no field offers `allowOther` (below) |
-| Claude Code | More than four questions, a question without options, two questions with the same text | Refused, `answerAtMachine` |
+| Claude Code | More than four questions, a question without options, two questions with the same text, a multi-select past its ninth option, input the host cannot read | Refused, `answerAtMachine`. Claude Code refuses every one of these shapes itself before drawing a prompt (#1001, below), so only a damaged transcript reaches them |
 | Claude Code | Permission prompts | Refused, `answerAtMachine`: agent-ha-bridge's hook reports them and offers only its reply box, best effort |
 | Codex | An approval its `PermissionRequest` hook recorded (`<id>.approval.json`) | Yes: approve or deny, always `unconfirmed` (below). Its message is the whole command, fenced; a marker holding only the hook's 300-character preview (agent-ha-bridge's hook, an older host) or a command past 16,384 characters is `truncated`, and refused like any truncated question (#209). One whose `tool_input` holds anything but the command and its description (an MCP tool's `host`, a `workdir`), or a network approval (`description` `network-access <target>`), is answered at the machine (#338). One the host escaped anything in carries `escaped`, and Approve on it takes the same two-step confirmation as a Copilot permission prompt's, which names the approval's `<DecisionId>#<digest>` id (#803, #958) |
 | Codex | An approval seen only in the rollout, or one agent-ha-bridge has already typed into | Refused, `answerAtMachine` |
+| Codex | Its blocking question, `request_user_input` (Plan mode) | Listed, and refused: `answerAtMachine` for now (#7947). As captured on codex-cli 0.172.0 a digit selects that option and submits at once, and the list wraps, so nothing is typed into it until each key is held to the screen. Its free text is "None of the above" with notes behind Tab |
 
 The no-fields and legacy-choices listings also carry `answerAtMachineReason: "shape"`.
 Only that reason adds the card's second line, "This kind of question can only be answered at
@@ -139,6 +140,15 @@ ran against a real question); a walk that misses answers in the person's name. O
 question of one option was walked live (Claude Code 2.1.340, #7947) and takes the words;
 the other shapes were captured but are not planned yet. And a Claude multi-select left
 empty, which agent-ha-bridge refuses for Claude too; it can be added once walked live.
+
+Claude's other refusals are guards, not gaps (#1001). Claude Code's own `AskUserQuestion`
+schema takes one to four questions, each with two to four options (multi-select included),
+question texts unique and option labels unique within a question; a call outside that is
+refused by Claude Code ("Question texts must be unique, option labels must be unique within
+each question") and never drawn, so nobody is sent to the machine for it. Read from Claude
+Code 2.1.333's bundle, 2026-12-20. Input the host cannot read is a damaged transcript entry,
+not a shape Claude asks. If a later Claude Code widens these bounds, the host keeps refusing
+before any key until the new shape is walked live.
 
 macOS and Linux do not offer `sessions.answer` yet (tmux delivery comes later); an answer
 sent anyway is refused with "not supported on this platform yet".
@@ -935,13 +945,20 @@ In order, for every answer:
    recording the outcome, a resend of that request within 15 minutes is `unconfirmed`:
    keys may have gone, and the host must not say it refused or type them again.
    A failed write is retryable: it refuses that request, the next one re-reads the file and keeps every
-   claim held in memory. A file that is not a ledger this build can read (not JSON, an unknown
-   version, an invalid entry) is different: it refuses every answer on every session, each
-   question reading `answerAtMachine`, and a restart does not clear it, because the next start
-   reads the same file and refuses again (#7828). The host log names the file ("the record of
-   answers already typed (...) could not be read, so nothing is typed"). The file is left byte for
-   byte as it is, on purpose: an unknown version may be a newer build's ledger after a rollback,
-   and nothing in it is guessed. Until it is repaired or taken away by hand nothing is typed from
+   claim held in memory. A file that is not JSON at all heals by itself (#7828): it is kept
+   as evidence, `answer-attempts.json.corrupt-<UTC time>` beside it (the newest 3 kept, older
+   ones deleted), and a new ledger is written in its place with a floor, the time it healed,
+   kept across restarts (as version 2, which an earlier build refuses rather than miss the
+   floor). Every question asked at or before the floor counts as claimed (`answerAtMachine`),
+   so nothing perhaps half typed is typed again; a question asked after it can be answered
+   from another device. The host log names the kept file, and the account's devices are told.
+   If that fails, nothing is typed until the next start tries again.
+   A file that is JSON but not a ledger this build can read (an unknown version, an invalid
+   entry) refuses every answer on every session, each question reading `answerAtMachine`, and
+   a restart does not clear it. The host log names the file ("the record of answers already
+   typed (...) could not be read, so nothing is typed"). That file is left byte for byte as it
+   is, on purpose: an unknown version may be a newer build's ledger after a rollback, and
+   nothing in it is guessed. Until it is repaired or taken away by hand nothing is typed from
    another device; taking it away forgets every claim in it, so a prompt that was claimed and
    perhaps half typed could then be answered a second time. The ledger's
    refusal reasons can name a question's label or field names (never answer text), and its folder's
