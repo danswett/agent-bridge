@@ -257,6 +257,19 @@ the same head, and so does every later push while it stays ready. A draft's gate
 ring 1's on the same head: nothing merges on the fast ring alone.
 A docs-only draft runs just `plan` and the gate.
 
+**Test after review** (owner order; off unless the repository variable `AB_CI_TEST_AFTER_REVIEW` is `true`, so it is
+switched without a PR). A ready same-repo PR also runs only the fast ring until both review receipts, the
+`independent-review` and `independent-review-2` statuses at `success`, are on its head. The plan's
+`Review receipts on the head` step reads them and sets the `fast-ring` output, and its gate reports as
+`quality-gate (fast ring)`, as a draft's does. If the step can't read the statuses, it fails open to the full ring.
+When the second receipt lands, `ci-after-review.yml` (main's copy, on that `status`) re-runs the head's fast-ring
+CI run in full. If the run is still going, it cancels it first. The re-run plans again, sees both receipts and runs
+ring 1, so the required `quality-gate` still only ever comes from a full run. The run's own finish (`workflow_run`
+of CI) is a second wakeup making the same check, so a run whose plan or cancel outlasts the status wakeup's 3-minute
+wait is promoted when it finishes. Both act only on the run's current attempt, and only while the PR is still open
+and ready with this commit as its head, checked again just before the cancel and the re-run: a push in between
+leaves the old run alone.
+
 Escalations within ring 1:
 
 - **Security-sensitive paths** (`security_sensitive: true` in the catalog: Transport, Local,
@@ -781,7 +794,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    - CodeQL on a pull request analyses only the languages the change reaches (`codeql.yml`
      `languages`, #464): C# for `.cs`, `.csproj`, `Directory.*` and the like; JavaScript for
      scripts, pages, npm manifests and `pwa/`; Actions for `.github/`. `main` and the weekly
-     run analyse every language. C# uses the pinned init action's dependency cache: only a
+     run analyse every language, one job per language. A pull request analyses its languages
+     in one job (one multi-language init, P0 Dec 21: one hosted runner, not three) and uploads
+     each language's SARIF under the same `/language:X` category main's jobs use. C# uses the pinned init action's dependency cache: only a
      push to `main` restores and saves (`full`); every other C# context, including fork PRs
      and the weekly run, only restores (`restore`). Other languages disable that cache.
      This caches dependencies, not a scan: every selected language still analyses the
@@ -823,7 +838,7 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    an owner or Chief call, may dispatch `critical-release` with a reason. A `release=dev` or `release=train` dispatch
    of `ci.yml` on main is the release dispatch (validation-rings design §3.10): before any build, the plan job's
    guard refuses it unless that commit's `ci.yml` push run and its `Full <sha>` run (not skipped or cancelled) are
-   green, the latest finished daily `schedule` run isn't red (one red only on the waived win-arm64 legs, #2454, isn't), and the commit isn't already the latest release; `dev`
+   green, the newest finished daily ring isn't red (one red only on the waived win-arm64 legs, #2454, isn't; the daily ring is the newest completed `schedule` run or `Ring <sha>` dispatch on main, red or green, and one over 36 hours old means wait), and the commit isn't already the latest release; `dev`
    is also refused once 4 `dev` or `critical` releases are running, succeeded or published (a red run whose `publish`
    job succeeded) in the last 24 hours (`critical` counts but is never refused; `train` doesn't count). Under the
    publish lock, `publish` checks again: main's head must be the commit or one whose R0 and R1 passed, and the commit
@@ -839,6 +854,9 @@ laptop, through `quality/run.ps1`, and ring 1 in CI, so both agree on what a cha
    `queue` yet: workflow-lint.yml allows only its exact publish/evaluate locations (#951, #1922). CodeQL,
    perf and the relay
    workflow run apart and don't hold a release.
+   A **Ring** is a dispatch of main with `release=none` (titled `Ring <sha>`): the whole ring, which never publishes
+   and stands in for the daily `schedule` run. The CI lane dispatches one when the 04:17 PT cron is late or the newest
+   daily ring is over 36 hours old (owner P0, Dec 22).
 8. **Keeping the selector honest:** a whole-ring run (ring 2, every gated job) also says in its
    summary which jobs ring 1 chose for the same change. For every ring-2
    failure, a nightly job asks whether ring 1's selection for that PR would have included
@@ -1570,7 +1588,7 @@ same-repository PR's idle `ab-ci-pr` runners admit (lightest first, as on main; 
 so the owner can switch that back without a workflow change. On Dec 2 (20 main and 40 same-repo PR runs), PR shards 3-4 on
 `ab-ci` waited a median 13 minutes (90th percentile 37, max 52) against hosted shards 1-2's 5 (11, 13), and main's
 shards queued behind them (#5034). Pool labels are now required even without inventory admission; no runner may have both.
-With `AB_CI_AUTOMATION_APP_PRIVATE_KEY` and `AB_CI_RUNNER_POOLS=true`, each takes
+With a runner pool key (`AB_CI_RUNNER_POOL_APP_KEY`, else `AB_CI_AUTOMATION_APP_PRIVATE_KEY`) and `AB_CI_RUNNER_POOLS=true`, each takes
 only as many shards as the no-checkout `runner-pool` job saw idle; the rest run hosted
 ([ci-runners.md](../docs/design/ci-runners.md)). A main push with `AB_CI_MAIN_PUSH_SHARDS` (and `AB_CI_MAIN_PUSH_LINUX_SHARDS`)
 set skips that hosted job and takes exactly the listed shards instead; unset is today's routing. `AB_CI_PR_STATIC_SHARDS` does the same for
@@ -2242,6 +2260,10 @@ head and its `merge-rule-generation` checkpoint, read again in one query just be
 generation the snapshot judged (`repository.main`) and still posted by the `status_poster` (another writer's
 checkpoint under that name merges nothing and is named in the summary). Its runs share one group (`merge-step`), so
 its merges never race each other. Anything else merges nothing until the next Merge rule run or sweep; an unreadable main fails the step.
+`agent-bridge-quality landing-plan` (docs/design/landing-train.md, slice T2) prints the batch a landing train would take:
+the merge step's candidates, judged through the merge step's own snapshot and `arm-check`, oldest first, up to `--max`
+(8), all read on one main commit and generation. It only reads: it never disarms, merges, comments or writes a ref, and no
+workflow runs it yet (`LandingPlanTests`).
 On is `vars.MERGE_STEP == 'on'`, the one expression both workflows read (so ignoring case, as expressions compare);
 the script is handed its result, and no spelling turns head locks on without the merge step. A green pull request
 GitHub won't merge (a merge state other than `CLEAN`, `UNSTABLE` or the passing `UNKNOWN`, or a refused merge) is
