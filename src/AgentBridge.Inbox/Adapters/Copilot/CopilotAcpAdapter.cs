@@ -352,18 +352,15 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
     // schedules; the keeper then re-arms the ledger's rest under the fresh schedule epoch this returns. A load in the same runtime is refused
     // (Copilot 1.0.128: -32602 "already loaded") and its schedules keep firing. Null while a turn runs or a prompt is being written, to retry
     // once idle; no prompt is written meanwhile, the load's replay is read as neither a turn nor a schedule, and a failure loses the transport.
+    // #8312: a keeper prompt still held (backing off) holds the reload too (HnAIB); the new runtime's handshake is bounded by NegotiateWithin
+    // and hears ct, its abandoned requests observed (HnAI1); and mail stays held until rearm has queued the re-arm, which goes first (HnAJh).
+    public Task<Guid?> ReloadAsync(Func<CancellationToken, Task<AcpClient>> respawn, CancellationToken ct) => ReloadAsync(respawn, _ => Task.CompletedTask, ct);
     public async Task<Guid?> ReloadAsync(Func<CancellationToken, Task<AcpClient>> respawn, Func<Guid, Task> rearm, CancellationToken ct)
-    {
-        var epoch = await ReloadAsync(respawn, ct);
-        if (epoch is { } e) { await rearm(e); }
-        return epoch;
-    }
-    public async Task<Guid?> ReloadAsync(Func<CancellationToken, Task<AcpClient>> respawn, CancellationToken ct)
     {
         string session;
         lock (gate)
         {
-            if (lost || sessionId is null || writing is not null || current is not null || runtime is not null || holdPrompts > 0) { return null; }
+            if (lost || sessionId is null || writing is not null || current is not null || runtime is not null || holdPrompts > 0 || held.Any(o => o.Keeper)) { return null; }
             (session, reloading) = (sessionId, true);
             holdPrompts++;
         }
@@ -371,15 +368,29 @@ public sealed class CopilotAcpAdapter(AcpClient acp, string cwd, int capacity = 
         {
             acp.Notified -= OnNotified; acp.Closed -= OnClosed; acp.Requested -= OnRequested;
             acp = await respawn(ct);
-            await StartAsync(ct);
-            await acp.RequestAsync("session/load", new(session, cwd, []), AcpJson.Default.AcpLoadSession, ct);
-            lock (gate) { return reloaded = Guid.NewGuid(); }
+            var handshake = Handshake();
+            try { await (NegotiateWithin is { } within ? handshake.WaitAsync(within, ct) : handshake.WaitAsync(ct)); }
+            catch (Exception e)
+            {
+                _ = handshake.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                if (e is TimeoutException && !handshake.IsCompleted) { throw new TimeoutException($"acp:negotiation-timeout: the agent did not answer a reload within {NegotiateWithin?.TotalSeconds:0} s"); }
+                throw;
+            }
+            var epoch = Guid.NewGuid();
+            lock (gate) { (reloaded, reloading) = (epoch, false); }
+            await rearm(epoch);
+            return epoch;
         }
         catch { OnClosed(); throw; }
         finally
         {
             lock (gate) { (reloading, holdPrompts) = (false, holdPrompts - 1); }
             _ = PumpAsync();
+        }
+        async Task Handshake()
+        {
+            await StartAsync(default);
+            await acp.RequestAsync("session/load", new(session, cwd, []), AcpJson.Default.AcpLoadSession, default);
         }
     }
     // At most this much of a prompt's images goes inline, each at most InlineImageBytes (under common model image limits); the rest are linked.

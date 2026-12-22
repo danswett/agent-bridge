@@ -144,6 +144,7 @@ public static class KeeperCommand
                         {
                             error.WriteLine($"keeper: reloading the session failed: {e.GetType().Name}");
                             exited.TrySetResult(-1);
+                            await slot.EndAsync(); // #8312 HnAI1: a failed reload ends its replacement, which fails the requests still waiting on it
                             throw;
                         }
                     }

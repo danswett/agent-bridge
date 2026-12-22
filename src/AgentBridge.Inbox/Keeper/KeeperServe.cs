@@ -16,11 +16,17 @@ public sealed record KeeperDrainHandle(Func<CancellationToken, Task> Start, Func
         return this with { Start = async ct => { await first(ct); await start(ct); } };
     }
 
-    // Work after each pass.
+    // #8312 HnAGj: work after each pass, a wake's and the timer's alike (the timer's own ticks run the inner DrainAsync), so a lost wake never
+    // leaves it undone.
     public KeeperDrainHandle Then(Func<CancellationToken, Task> then, TimeSpan every)
     {
-        var drain = Drain;
-        return this with { Drain = async ct => { await drain(ct); await then(ct); } };
+        var (drain, timer) = (Drain, Timer);
+        return this with
+        {
+            Drain = async ct => { await drain(ct); await then(ct); },
+            Timer = ct => Task.WhenAll(timer(ct), Every(ct)),
+        };
+        async Task Every(CancellationToken ct) { while (true) { await Task.Delay(every, ct); await then(ct); } }
     }
 }
 

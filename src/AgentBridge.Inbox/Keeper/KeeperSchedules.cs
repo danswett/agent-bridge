@@ -60,8 +60,7 @@ public sealed class KeeperSchedules
                     var marked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     if (!pending.Writer.TryWrite(new Pending(session, marked)) || !await marked.Task.WaitAsync(ct)) { continue; }
                     Guid? epoch;
-                    while ((epoch = await reload(_ => Task.CompletedTask, ct)) is null) { await Task.Delay(poll, ct); }
-                    await RearmAsync(session, epoch.Value, now(), arm).WaitAsync(ct);
+                    while ((epoch = await reload(e => RearmAsync(session, e, now(), arm).WaitAsync(ct), ct)) is null) { await Task.Delay(poll, ct); }
                     reloaded = true;
                 }
             }
