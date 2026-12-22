@@ -46,6 +46,13 @@ export class EnrollmentLockout {
     if (this.#counts === 'ended-attempts') this.#mark(this.#now());
   }
 
+  // An attempt whose code matched: its wrong entries go, so a later attempt for `key` has all three, and it counts as no ended
+  // attempt. A block already set stays.
+  recordMatched(key) {
+    const k = this.#keys.get(key);
+    if (k) this.#keys.set(key, { wrong: 0, blockedUntil: k.blockedUntil });
+  }
+
   #mark(now) {
     this.#marks = this.#marks.filter((m) => now - m <= WINDOW);
     this.#marks.push(now);
@@ -69,9 +76,9 @@ export class EnrollmentJoiner {
     this.#expires = expires !== null && expires < window ? expires : window;
   }
 
-  // The commitment to send first; null while joining is locked.
+  // The commitment to send first, once; null while joining is locked, after the first, or once the attempt is over.
   commit() {
-    if (this.#lockout.isBlocked('attempt')) return null;
+    if (this.#committed || this.#over() || this.#lockout.isBlocked('attempt')) return null;
     this.#committed = true;
     return this.#commit;
   }
@@ -83,7 +90,7 @@ export class EnrollmentJoiner {
     try {
       const t = await transcriptOf(this.#account, this.#h, nA, this.#nN);
       const [c1, c2] = [await code1Of(t), await code2Of(t)];
-      if (this.#over()) return null;
+      if (this.#over() || this.#lockout.isBlocked('attempt')) return null; // a lock set while hashing refuses this offer too
       [this.#code1, this.#code2, this.#transcript] = [c1, c2, t];
       return this.#nN;
     } finally { this.#taking = false; }
@@ -97,7 +104,7 @@ export class EnrollmentJoiner {
     if (this.#matched) return 'match';
     if (this.#transcript === null) return 'ended';
     if (this.#lockout.isBlocked('attempt')) return 'locked';
-    if (matches(this.#code2, typeof input === 'string' ? input : '')) { this.#matched = true; return 'match'; }
+    if (matches(this.#code2, typeof input === 'string' ? input : '')) { this.#matched = true; this.#lockout.recordMatched('attempt'); return 'match'; }
     if (this.#lockout.recordWrong('attempt')) { this.#ended = true; return 'ended'; }
     return 'wrong';
   }

@@ -81,3 +81,38 @@ test('an attempt that runs out of time takes its wrong entries with it: the next
   const next = await offered(c, lock);
   assert.deepEqual([next.enterCode2(WRONG), next.enterCode2(WRONG), next.enterCode2(WRONG)], ['wrong', 'wrong', 'ended']);
 });
+
+test('a second commitment, or one after the attempt is over, is refused', async () => {
+  const c = clock();
+  const j = await joiner(c);
+  assert.ok(j.commit());
+  assert.equal(j.commit(), null);
+  const late = await joiner(c);
+  c.t += 5 * MIN;
+  assert.equal(late.commit(), null);
+  const ended = await offered(c, lockout(c));
+  [WRONG, WRONG, WRONG].forEach((w) => ended.enterCode2(w));
+  assert.equal(ended.commit(), null);
+});
+
+test('a lock set while an offer is being hashed refuses that offer', async () => {
+  const c = clock();
+  const lock = lockout(c);
+  const j = await joiner(c, lock);
+  j.commit();
+  const pending = j.onOffer(fromHex(V.nA));
+  for (let i = 0; i < 3; i++) lock.recordEnded('attempt');
+  assert.equal(await pending, null);
+  assert.equal(j.code1Shown, null);
+});
+
+test('a matched attempt clears its wrong entries without counting as ended: the next attempt on the same lockout has all three', async () => {
+  const c = clock();
+  const lock = lockout(c);
+  for (let i = 0; i < 3; i++) {
+    const j = await offered(c, lock);
+    assert.deepEqual([j.enterCode2(WRONG), j.enterCode2(WRONG), j.enterCode2(shown(V.code2))], ['wrong', 'wrong', 'match']);
+  }
+  const next = await offered(c, lock);
+  assert.deepEqual([next.enterCode2(WRONG), next.enterCode2(WRONG), next.enterCode2(WRONG)], ['wrong', 'wrong', 'ended']);
+});
