@@ -73,6 +73,47 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal([(request, KeeperSessionOp.SessionNamed)], revoked);
     }
 
+    // keeper.question (headless ask_user Q3): only the keeper that named the session says what form it asks, and its epoch and turn.
+    [Fact]
+    public async Task Only_the_sessions_keeper_reports_its_open_form_and_the_host_keeps_its_epoch_and_turn()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        var (question, epoch) = (Guid.NewGuid(), Guid.NewGuid());
+        JsonElement Asked(string session = Session) => JsonSerializer.SerializeToElement(new
+        { request = request.ToString("D"), session, question = question.ToString("D"), epoch = epoch.ToString("D"), turn = "acp-turn-1" });
+        var questions = new KeeperQuestions();
+
+        var unnamed = new KeeperQuestionOp(() => launch, questions, _ => Keeper).Handle(new Chan(), Asked());
+        Assert.Equal(("refused", "wrong-keeper"), (Of(unnamed, "result"), Of(unnamed, "reason")));
+        new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(new Chan(), Named(request));
+        var other = new KeeperQuestionOp(() => launch, questions, _ => Keeper with { Pid = 4343 }).Handle(new Chan(), Asked());
+        var otherSession = new KeeperQuestionOp(() => launch, questions, _ => Keeper).Handle(new Chan(), Asked("0e7a2b1c-3d4f-4a5b-8c6d-7e8f9a0b1c2d"));
+        var extra = new KeeperQuestionOp(() => launch, questions, _ => Keeper).Handle(new Chan(), JsonSerializer.SerializeToElement(new
+        { request = request.ToString("D"), session = Session, question = question.ToString("D"), epoch = epoch.ToString("D"), turn = "t", more = 1 }));
+        Assert.Equal(("refused", "wrong-keeper"), (Of(other, "result"), Of(other, "reason")));
+        Assert.Equal(("refused", "wrong-keeper"), (Of(otherSession, "result"), Of(otherSession, "reason")));
+        Assert.Equal(("refused", "bad-argument"), (Of(extra, "result"), Of(extra, "reason")));
+        Assert.Null(questions.Find(Session, question));
+
+        Assert.Equal("recorded", Of(new KeeperQuestionOp(() => launch, questions, _ => Keeper).Handle(new Chan(), Asked()), "result"));
+        Assert.Equal(new KeeperQuestions.Asked(epoch, "acp-turn-1"), questions.Find(Session, question));
+    }
+
+    [Fact]
+    public void The_hosts_open_forms_are_bounded_oldest_first_and_a_form_reported_again_is_replaced()
+    {
+        var questions = new KeeperQuestions();
+        var first = Guid.NewGuid();
+        questions.Open("s", first, Guid.NewGuid(), "t1");
+        var epoch = Guid.NewGuid();
+        questions.Open("s", first, epoch, "t2");
+        Assert.Equal(new KeeperQuestions.Asked(epoch, "t2"), questions.Find("s", first));
+        for (var i = 0; i < KeeperQuestions.Capacity; i++) { questions.Open("s", Guid.NewGuid(), epoch, "t"); }
+        Assert.Null(questions.Find("s", first));
+    }
+
     [Fact]
     public async Task Keeper_session_takes_exactly_a_request_and_a_session_and_refuses_naming_the_setting_before_it_is_composed()
     {
@@ -91,6 +132,91 @@ public sealed class KeeperRegisterOpTests : IDisposable
 
     static JsonElement Body(Guid request, Guid nonce, int version = KeeperRegisterOp.Version) =>
         JsonSerializer.SerializeToElement(new { request = request.ToString("D"), nonce = nonce.ToString("D"), version });
+
+    static JsonElement Raised(Guid request, string? code) => code is null
+        ? JsonSerializer.SerializeToElement(new { request = request.ToString("D") })
+        : JsonSerializer.SerializeToElement(new { request = request.ToString("D"), code });
+
+    // keeper.attention (#7646 PR 2): only the keeper that named the session raises its Error attention, in the host's words; none clears it.
+    [Fact]
+    public async Task Only_the_keeper_that_named_the_session_raises_its_attention_and_no_code_clears_it()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        var attentions = new KeeperAttentions(new Microsoft.Extensions.Time.Testing.FakeTimeProvider(now));
+        var changed = new List<string>();
+        attentions.Changed = changed.Add;
+        var op = new KeeperAttentionOp(() => launch, attentions, _ => Keeper);
+        var chan = new Chan();
+
+        var early = op.Handle(chan, Raised(request, "acp-prompt-failed"));
+        Assert.Equal(("refused", "not-named"), (Of(early, "result"), Of(early, "reason")));
+        Assert.Equal("committed", Of(new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(chan, Named(request)), "result"));
+        var other = new KeeperAttentionOp(() => launch, attentions, _ => Keeper with { Pid = 4343 }).Handle(chan, Raised(request, "acp-prompt-failed"));
+        var unknown = op.Handle(chan, Raised(request, "Execution failed: GenericFailure"));
+        var extra = op.Handle(chan, JsonSerializer.SerializeToElement(new { request = request.ToString("D"), code = "acp-prompt-failed", session = Session }));
+        var uncomposed = new KeeperAttentionOp(() => null, attentions, _ => Keeper).Handle(chan, Raised(request, "acp-prompt-failed"));
+        Assert.Equal(("refused", "not-named"), (Of(other, "result"), Of(other, "reason")));
+        Assert.Equal(("refused", "bad-argument"), (Of(unknown, "result"), Of(unknown, "reason")));
+        Assert.Equal(("refused", "bad-argument"), (Of(extra, "result"), Of(extra, "reason")));
+        Assert.Equal(("refused", "unavailable"), (Of(uncomposed, "result"), Of(uncomposed, "reason")));
+        Assert.Null(attentions.Get(Session));
+
+        Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, "acp-prompt-failed")), "result"));
+        var failed = attentions.Get(Session)!;
+        Assert.Equal((AgentBridge.Protocol.AttentionKind.Error, "keeper:acp-prompt-failed", now), (failed.Kind, failed.Code, failed.Since));
+        Assert.DoesNotContain("GenericFailure", failed.Message);
+        Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, "acp-prompt-failed")), "result"));
+        Assert.Same(failed, attentions.Get(Session));
+        Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, "acp-prompt-stalled")), "result"));
+        Assert.Equal("keeper:acp-prompt-stalled", attentions.Get(Session)!.Code);
+        Assert.Equal("recorded", Of(op.Handle(chan, Raised(request, null)), "result"));
+        Assert.Null(attentions.Get(Session));
+        Assert.Equal([Session, Session, Session], changed);
+
+        // A session no longer inbox-owned (ended, or back at the console) takes none, as keeper.session names none for it.
+        Assert.Null(store!.SetOwner(Session, InputOwner.Inbox, InputOwner.Legacy));
+        var released = op.Handle(chan, Raised(request, "acp-prompt-failed"));
+        Assert.Equal(("refused", "session-released"), (Of(released, "result"), Of(released, "reason")));
+        Assert.Null(attentions.Get(Session));
+    }
+
+    // A keeper gone takes its attention with it; the close of a connection it replaced does not clear what the new one raised.
+    [Fact]
+    public async Task A_keepers_attention_goes_when_the_connection_that_raised_it_closes()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var (registration, nonce) = await Spawned();
+        await Op(() => true, () => registration, _ => Keeper).HandleAsync(new Chan(), Body(request, nonce));
+        Assert.Equal("committed", Of(new KeeperSessionOp(() => true, () => launch, _ => Keeper).Handle(new Chan(), Named(request)), "result"));
+        var attentions = new KeeperAttentions();
+        var changed = new List<string>();
+        attentions.Changed = changed.Add;
+        var op = new KeeperAttentionOp(() => launch, attentions, _ => Keeper);
+        var (first, second) = (new Closable(), new Closable());
+
+        op.Handle(first, Raised(request, "acp-prompt-stalled"));
+        op.Handle(second, Raised(request, "acp-prompt-stalled"));
+        first.Close();
+        Assert.Equal("keeper:acp-prompt-stalled", attentions.Get(Session)?.Code);
+        second.Close();
+        Assert.Null(attentions.Get(Session));
+        Assert.Equal([Session, Session], changed);
+    }
+
+    sealed class Closable : IProtocolChannel
+    {
+        // Continuations run inline, so a close is seen before Close returns.
+        readonly TaskCompletionSource closed = new();
+        public void Close() => closed.SetResult();
+        public string PeerId => "fixture";
+        public string PeerName => "fixture";
+        public string PeerKind => "fixture";
+        public bool IsOpen => !closed.Task.IsCompleted;
+        public Task Closed => closed.Task;
+        public Task<long> SendEventAsync(string name, object? data = null, CancellationToken ct = default) => Task.FromResult(0L);
+    }
 
     static readonly KeeperHostDetails Details = new("acct", @"C:\store", @"C:\tools\copilot.exe");
     static KeeperRegisterOp Op(Func<bool> enabled, Func<KeeperRegistration?> registration, Func<AgentBridge.Transport.IProtocolChannel, KeeperProcess?> client) =>
@@ -320,6 +446,22 @@ public sealed class KeeperRegisterOpTests : IDisposable
         Assert.Equal(0, ConfigCommands.Run(["config", "unset", "agents.headless.copilot"], root, TextWriter.Null, TextWriter.Null));
         Assert.True(HostSettings.CurrentAgents(root) is { Problem: null, Policy.HeadlessCopilot: true });
         Assert.Equal(1, ConfigCommands.Run(["config", "set", "agents.headless.copilot", "yes"], root, TextWriter.Null, TextWriter.Null));
+    }
+
+    // FABLE step 9: the host's stuck-turn cancel is on unless stated false (or null), and config set and unset take it.
+    [Fact]
+    public void The_stuck_turn_cancel_is_on_by_default_and_config_set_and_unset_take_it()
+    {
+        Directory.CreateDirectory(root);
+        Assert.True(HostSettings.CurrentAgents(root).Policy.StuckTurnCancelOn);
+        var output = new StringWriter();
+        Assert.Equal(0, ConfigCommands.Run(["config", "set", "agents.headless.cancelStuckTurns", "false"], root, output, TextWriter.Null));
+        Assert.Contains("no restart is needed", output.ToString());
+        Assert.True(HostSettings.CurrentAgents(root) is { Problem: null, Policy.StuckTurnCancelOn: false, Policy.HeadlessCopilot: true });
+        Assert.Equal(0, ConfigCommands.Run(["config", "unset", "agents.headless.cancelStuckTurns"], root, TextWriter.Null, TextWriter.Null));
+        Assert.True(HostSettings.CurrentAgents(root) is { Problem: null, Policy.StuckTurnCancelOn: true });
+        File.WriteAllText(Path.Combine(root, HostSettings.FileName), """{"agents":{"headless":{"cancelStuckTurns":null}}}""");
+        Assert.True(HostSettings.CurrentAgents(root) is { Problem: null, Policy.StuckTurnCancelOn: false });
     }
 
     // agents: null is a person turning agents off; setting the headless key under it must not quietly turn them back on.

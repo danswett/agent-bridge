@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { cpSync, existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, appendFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildSite, builtAt, contentSecurityPolicy, shellFiles } from '../../tools/build-site.mjs';
+import { FILES, buildSite, builtAt, contentSecurityPolicy, shellFiles } from '../../tools/build-site.mjs';
 
 const pwa = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const scratch = path.join(pwa, '.site', 'unit-build');
@@ -13,7 +13,7 @@ const sw = (dir) => readFileSync(path.join(dir, 'sw.js'), 'utf8');
 // A copy of the app to change, so the real one is never touched.
 function appCopy(name) {
   const root = out(name);
-  for (const f of ['index.html', 'app.css', 'text-size-boot.js', 'design', 'sw.js', 'manifest.webmanifest', 'icon.svg', 'icons', 'js', 'fixtures']) {
+  for (const f of FILES) {
     cpSync(path.join(pwa, f), path.join(root, f), { recursive: true });
   }
   return root;
@@ -74,6 +74,16 @@ test('the page loads the app as one minified bundle without the demo, preloads w
   const sources = readdirSync(path.join(site, 'js'), { recursive: true }).filter((f) => f.endsWith('.js'));
   const bundled = size(site, files.filter((f) => !demo.includes(f)));
   assert.ok(bundled < size(path.join(site, 'js'), sources) / 2, `the bundle (${bundled} bytes) is minified`);
+  rmSync(scratch, { recursive: true, force: true });
+});
+// Every file the page names, its icons and iOS splash screens among them, is in the site: a
+// folder left out of the copy (#808's splash/) is a 404 the page shows nobody.
+test('every file the built page links or loads is in the built site', () => {
+  const site = buildSite({ out: out('linked') });
+  const html = readFileSync(path.join(site, 'index.html'), 'utf8');
+  const named = [...html.matchAll(/\s(?:href|src)="([^"]+)"/g)].map((m) => m[1]).filter((u) => !/^(?:[a-z]+:|\/\/|#)/i.test(u));
+  assert.ok(named.some((u) => u.startsWith('splash/')), 'the page names its splash screens');
+  assert.deepEqual(named.filter((u) => !existsSync(path.join(site, u.split(/[?#]/)[0]))), []);
   rmSync(scratch, { recursive: true, force: true });
 });
 test('a shell file the site lacks fails the build, so no release goes out that no app could install', () => {
