@@ -264,6 +264,22 @@ public sealed partial class MailboxActivationTests
         Assert.True(opened.Authorized(person));
     }
 
+    // #8824 review: inherited authority keeps the reader's same-offer rule, so a queue payload replaced after the offer never inherits it.
+    [WindowsFact("mailbox reader composition uses Windows process attribution")]
+    public async Task A_replaced_queue_payload_never_inherits_the_offer_s_authority()
+    {
+        var (lane, pump) = Open(reader: true); using var owned = lane; await using var pumping = pump;
+        var person = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("person", Owner: true), "person words", "account", source.Process!, time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, lane.Offer(person.Request, S, person.Sender, person.Body, () => true, durable: person, trust: () => true).State);
+        await pump.WhenIdleAsync();
+        source.Process = new(43, Started.AddSeconds(1)); source.Change();
+        Assert.True(opened!.Authorized(person));
+        var queue = new DeliveryQueueStore(folder);
+        queue.Remove(person.Request);
+        Assert.True(queue.Save(person with { Sender = new("other", Owner: true) }));
+        Assert.False(opened.Authorized(person));
+    }
+
     sealed class WindowsTheoryAttribute : TheoryAttribute
     {
         public WindowsTheoryAttribute(string why)

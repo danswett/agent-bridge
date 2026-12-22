@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 using AgentBridge.AgentEnvelope;
 using AgentBridge.Host;
 using AgentBridge.Host.Core.AgentMessaging;
@@ -206,4 +206,32 @@ public sealed partial class MailboxDeliveryTests
         Assert.Equal(target, rig.Mail!.Owed(S));
         now = resumed; readable = false; // the filing incarnation's proof is still retained
         Assert.Null(rig.Mail.Owed(S));
+    }
+
+    // #8824 review: a relaunch racing the inherit rebuild never lets the new incarnation's revocation latch against the old one,
+    // and no doorbell is owed to the incarnation sampled before it.
+    [Fact]
+    public void A_relaunch_during_the_inherit_rebuild_is_held_not_latched_or_owed()
+    {
+        var (first, second) = (new DoorbellTarget(S, 43, target.StartedAt + 1), new DoorbellTarget(S, 44, target.StartedAt + 2));
+        DoorbellTarget? now = target; var (race, revoked) = (false, false);
+        inherit = (_, _) =>
+        {
+            if (race) { race = false; doors.Advertise(second); now = second; revoked = true; } // `first` is replaced mid-rebuild
+            return (() => true, () => revoked);
+        };
+        bound = _ => now;
+        var rig = Open();
+        var item = new DeliveryQueueItem(Guid.NewGuid(), S, S, new("peer"), "private words", "account", new(42, new DateTimeOffset(target.StartedAt, TimeSpan.Zero)), time.GetUtcNow());
+        Assert.Equal(DeliveryOfferState.Queued, rig.Lane.Offer(item.Request, S, item.Sender, item.Body, () => current, durable: item).State);
+        current = false; doors.Close(target); doors.Advertise(first); now = first;
+        race = true;
+        Assert.Null(rig.Mail!.Owed(S));
+        (race, revoked) = (false, false);
+        doors.Close(second); doors.Advertise(first); now = first;
+        race = true;
+        Assert.False(rig.Mail.Readable(item, () => false));
+        (revoked, now) = (false, first); // judged on `first` again: nothing latched against it
+        Assert.True(rig.Mail.Readable(item, () => false));
+        Assert.Equal("mailboxed", Assert.Single(rig.Journal.Mailbox(S)).State);
     }}

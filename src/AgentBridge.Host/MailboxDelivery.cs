@@ -42,12 +42,13 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // Its flag: the offer left an incarnation-free trust this run (Remember's sender).
     internal Func<MailboxEntry, bool, (Func<bool> Current, Func<bool> Revoked)?>? Inherit { get; init; }
     // #8824 Q17: recovery pins only the sender's host, so mail filed this run is inherited only while its offer's own sender trust holds too.
-    (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e)
+    (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e) => Inherited(e, Current?.Invoke(e.Accepted.Session));
+    // `live` is sampled before the rebuild and must still be live after it (#8824 review): a relaunch racing it is held, never latched.
+    (Func<bool> Current, Func<bool> Revoked)? Inherited(MailboxEntry e, DoorbellTarget? live)
     {
         if (MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is not null) { return null; }
-        var live = Current?.Invoke(e.Accepted.Session); // before the rebuild, so a relaunch racing it never inherits this latch
         return Inherit?.Invoke(e, trust.TryGetValue(e.Id, out var held)) is not { } r ? null
-            : Current is not null && live is null ? Held // #8824 review: rebuilt before its incarnation is advertised; held, never latched
+            : Current is not null && (live is null || Current(e.Accepted.Session) != live) ? Held // #8824 review: not yet advertised, or replaced
             : (held is not null ? () => held() && r.Current() : r.Current, () => Latched(e.Id, live, r.Revoked));
     }
     bool Latched(Guid id, DoorbellTarget? live, Func<bool> revoked)
@@ -287,7 +288,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     bool Inheritable(MailboxEntry e) => Inherit is not null && MessageRetention.Ttl(e.Class, e.Accepted.Header.Priority) is null && Successor(e) is not null;
     // The session's live incarnation when it is not the one that filed the message and did not start before it (Inherit's rule:
     // a PID-only change is a resume too).
-    DoorbellTarget? Successor(MailboxEntry e) => e.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } && Current?.Invoke(e.Accepted.Session) is { } now
+    DoorbellTarget? Successor(MailboxEntry e) => Successor(e, Current?.Invoke(e.Accepted.Session));
+    static DoorbellTarget? Successor(MailboxEntry e, DoorbellTarget? now) => e.Accepted.Mailbox is { Pid: { } pid, StartedAt: { } start } && now is not null
         && now != new DoorbellTarget(e.Accepted.Session, pid, start) && now.StartedAt >= start ? now : null;
     static readonly (Func<bool> Current, Func<bool> Revoked) Held = (() => false, () => false);
     // #6813: what the reader would show by this message's own authority (Readable's rule); the doorbell counts only these.
@@ -299,7 +301,8 @@ internal sealed class MailboxDelivery(Func<string> mode, Func<string, AgentKind>
     // neither while its inherited authority cannot be rebuilt (#8824 review: Known holds it meanwhile).
     internal DoorbellTarget? Owed(string session, bool rung = false) =>
         journal.Mailbox(session).LastOrDefault(e => e.State == "mailboxed") is { Accepted.Mailbox: { Pid: { } pid, StartedAt: { } start } } last
-            && (Successor(last) is { } now ? Inherited(last) is null ? (DoorbellTarget?)null : now : new DoorbellTarget(session, pid, start)) is { } target
+            // #8824 review: the successor and its authority from one sample of the live incarnation (Inherited re-verifies it).
+            && (Successor(last, Current?.Invoke(session)) is { } now ? Inherited(last, now) is null || Current!(session) != now ? (DoorbellTarget?)null : now : new DoorbellTarget(session, pid, start)) is { } target
             && readers.Proven(target) && !journal.RingsDamaged && (rung || !journal.Rings(session).Any(r => r.Pending)) ? target : null;
     internal IEnumerable<string> Owing() => journal.Mailbox().Select(e => e.Accepted.Session).Distinct().Where(s => Owed(s) is not null).ToArray();
     // #5984: sessions with a due look (a proof window or reminder), so a replaced pump re-arms it.

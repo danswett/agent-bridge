@@ -163,6 +163,8 @@ public static class LiteComposition
                 Time = time, Current = adverts.Incarnation, Log = log,
                 Inherit = (e, retained) => queue.TryLoad(e.Id) is { } item && item.Process.StartedAt is { } was && source.ProcessOf(item.Target) is { Id: > 0, StartedAt: { } at } live &&
                     live != item.Process && was <= at
+                    // #8824 review: the reader's same-offer rule, so a replaced queue payload never inherits the journal's authority.
+                    && item.Request == e.Id && journal.SameOffer(item, e.Class) == true && MailboxStore.OwnerMatches(e.Class, item.Sender)
                     // #8824: a person reply filed this run keeps its session authority (PersonReplyMailbox), never a Lite grant.
                     && (retained && item.Sender.Owner && item.Owner is null && item.Relay != true ? RecoveryFence(source, _ => () => true, account) : recovery)(item with { Process = live }) is var r
                     // #8824: the rebuilt fence's revocations latch, except a later relaunch, which Current judges anew. Q19 P1: behind the lane's live switch, as the offer was.
