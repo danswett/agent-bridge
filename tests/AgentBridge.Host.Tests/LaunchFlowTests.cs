@@ -1498,9 +1498,22 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
     {
         starter.Registers = false;
         starter.ExitsAtOnce = true;
+        // Its window went with it: there is nothing to quote.
+        screens.Unreadable = pid => starter.Pids.Contains(pid);
         var ch = await OpenAsync();
         var o = await LaunchAsync(ch, new { prompt = "go" });
         Assert.Equal(("failed", "Copilot in App closed before it started; start it at the machine to see why"), Pair(o));
+    }
+
+    [Fact]
+    public async Task A_launch_whose_agent_exits_with_an_error_on_screen_says_what_its_window_last_showed()
+    {
+        starter.Registers = false;
+        starter.ExitsAtOnce = true;
+        screens.Rows = ["", "error: unknown option '--bogus'", "", "Run 'copilot --help' for usage.", "", ""];
+        var ch = await OpenAsync();
+        var o = await LaunchAsync(ch, new { prompt = "go" });
+        Assert.Equal(("failed", "Copilot in App closed before it started; its window last showed: error: unknown option '--bogus' | Run 'copilot --help' for usage."), Pair(o));
     }
 
     [Fact]
@@ -1550,6 +1563,46 @@ public sealed partial class LaunchFlowTests : LaunchFlowFixture
         var again = await launcher.LaunchWorkerAuditedAsync(Resume(), "agent:worker", _ => _ => { }, () => null);
         Assert.Equal((LaunchOutcome.Refused, "that session is already running; two agents on one session would corrupt it"), (again.Outcome, again.Reason));
         Assert.Single(starter.Specs);
+    }
+
+    // #9067 (owner u74 C1): an agent's ungranted launch starts in an existing folder named by full path, outside every listed workspace;
+    // a name that is neither listed nor an existing folder is refused "workspace-unknown"; one inside an agent-excluded workspace stays "scope".
+    [Fact]
+    public async Task An_agents_ungranted_launch_starts_in_an_unlisted_folder_by_path_and_refuses_an_unknown_name()
+    {
+        var excluded = false;
+        var launcher = Launcher(Config(), agentExcludedWorkspace: _ => excluded);
+        LaunchRequest New(string workspace) => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = workspace, Permissions = "ask", Prompt = "go" };
+        var started = await launcher.LaunchWorkerAuditedAsync(New(elsewhere), "agent:worker", _ => _ => { }, () => null);
+        Assert.Equal(LaunchOutcome.Started, started.Outcome);
+        Assert.Equal(elsewhere, starter.Specs[0].WorkingDirectory);
+        foreach (var unknown in new[] { "nowhere", Path.Combine(elsewhere, "missing") })
+        {
+            var refused = await launcher.LaunchWorkerAuditedAsync(New(unknown), "agent:worker", _ => _ => { }, () => null);
+            Assert.Equal((LaunchOutcome.Refused, LaunchService.WorkspaceUnknownCode), (refused.Outcome, refused.Code));
+        }
+        excluded = true;
+        var inside = Directory.CreateDirectory(Path.Combine(app, "sub")).FullName;
+        Assert.Equal((LaunchOutcome.Refused, "scope"), Outcome(await launcher.LaunchWorkerAuditedAsync(New(inside), "agent:worker", _ => _ => { }, () => null)));
+        Assert.Single(starter.Specs);
+        static (LaunchOutcome, string?) Outcome(LaunchResult r) => (r.Outcome, r.Reason);
+    }
+
+    // #9075 review: a folder by path is held to every workspace holding it (a nested one listed after its parent too), now and at dispatch.
+    [Fact]
+    public async Task An_agents_launch_by_path_is_refused_scope_for_any_excluded_workspace_holding_it_now_and_at_dispatch()
+    {
+        var nested = Directory.CreateDirectory(Path.Combine(app, "nested")).FullName;
+        var inside = Directory.CreateDirectory(Path.Combine(nested, "sub")).FullName;
+        var excluded = new HashSet<string> { "Nested" };
+        var launcher = Launcher(Config(c => c with { Workspaces = [.. c.Workspaces, new("Nested", nested, false)] }), agentExcludedWorkspace: excluded.Contains);
+        LaunchRequest New() => new() { Request = Guid.NewGuid().ToString("D"), Agent = "copilot", Workspace = inside, Permissions = "ask", Prompt = "go" };
+        Assert.Equal((LaunchOutcome.Refused, "scope"), Outcome(await launcher.LaunchWorkerAuditedAsync(New(), "agent:worker", _ => _ => { }, () => null)));
+        excluded.Clear();
+        Assert.Equal((LaunchOutcome.Refused, "scope"), Outcome(await launcher.LaunchWorkerAuditedAsync(New(), "agent:worker", _ => _ => { },
+            () => { excluded.Add("App"); return null; })));
+        Assert.Empty(starter.Specs);
+        static (LaunchOutcome, string?) Outcome(LaunchResult r) => (r.Outcome, r.Reason);
     }
 
     // Self-review (Dec 15): an agent's resume still honours the person's agent workspace exclusions, for the workspace its folder is in.

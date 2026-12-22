@@ -319,8 +319,9 @@ public sealed partial class SessionView
             }
             clampedToEnd = clamped && !notchToEnd;
         }
-        // A notch clamped onto a lower end part way keeps that end as its destination, so later growth is still reached.
-        if (wheelEnd is { } aim && offset >= extent - 0.5 && extent < aim) { wheelEnd = extent; }
+        // A near notch clamped onto a lower end part way keeps that end as its destination, so later growth is still
+        // reached. A far one keeps its aim: once growth moves it off the clamp it is still short of the end (#8595).
+        if (wheelEnd is { } aim && wheelNear && offset >= extent - 0.5 && extent < aim) { wheelEnd = extent; }
         // The person's own scroll (wheel, arrow, key) landing on the very end re-engages the pin (#4243; #1756 case 5),
         // so the last rows realising as the end comes into view are followed, not left above it.
         // A reply that grew during the notch moved the end on; the reader still scrolled as far as there was (wheelEnd).
@@ -406,6 +407,9 @@ public sealed partial class SessionView
     bool anchorHeld;
 
     // Every gate FollowPinnedEnd and KeepPlace consult, for a hosted failure to name the one that held.
+    // A scroll under way, or a correction of ours not yet landed: an anchor on its way, a reply's correction to the end
+    // or the pass after a layout still queued, or a pass a layout storm skipped waiting for its retry.
+    internal bool ConversationMoving => scrolling || anchoring is not null || endKeepsQueued > 0 || laidOut.Pending || stormRetry.Pending;
     internal string PinState() => $"pinEnd={pinEnd} anchoring={anchoring} scrolling={scrolling} wheelAtEnd={wheelAtEnd} panning={panning} held={follow.Held} keyTarget={keyTarget} bars={scrollbarPointers.Count} loaded={ConversationList.IsLoaded} navigating={navigationPending is not null} restoring={restoreReading is not null} releases={pinReleases} seen={seen} released=[{string.Join(" | ", pinReleased)}] requests=[{string.Join(" | ", pinRequests)}]";
 
     static void RecordPin(Queue<string> records, string record)
