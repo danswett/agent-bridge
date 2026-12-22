@@ -330,6 +330,31 @@ public sealed class ObserverRecoveryTests : IDisposable
         Assert.False(File.Exists(marker));
     }
 
+    // #7343 review (Ht9bl): a launcher still running after its stop could restart its host, so the hosts wait for it.
+    [Fact]
+    public void A_launcher_not_proven_gone_keeps_its_host_for_the_retry()
+    {
+        Pair(300, 301, Next.Slot.RelativePath);
+        var actions = new ObserverRecovery(root, profile, "work", new InstallProcesses(root, () => [.. table.Keys], pid => table.GetValueOrDefault(pid) ?? []),
+            (pid, _) => { acts.Add($"end {pid}"); if (pid != 301) { table.Remove(pid); } return pid != 301; }, starts.Add,
+            (pid, _) => table.ContainsKey(pid)) { Time = new Microsoft.Extensions.Time.Testing.FakeTimeProvider(T) }.Actions;
+
+        Assert.False(actions.StopFailedPair(Record));
+        Assert.Equal(["end 1", "end 301"], acts);
+        Assert.Contains(300, table.Keys);
+    }
+
+    // #7343 review (Ht9cQ): a marker that cannot be read is never taken for absent (File.Exists says false on an access
+    // error): a person's Stop may be there, so nothing is started.
+    [Fact]
+    public void A_stop_marker_that_cannot_be_read_leaves_the_start_pending()
+    {
+        Directory.CreateDirectory(Path.Combine(profile, HostLauncherContract.StopMarker));
+
+        Assert.False(Actions.StartPreviousPair(Record));
+        Assert.Empty(starts);
+    }
+
     [Fact]
     public void Without_the_stop_markers_lock_nothing_is_started()
     {
