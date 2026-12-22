@@ -11,7 +11,7 @@ public sealed class HeadlessInstallTests : IDisposable
     readonly List<string> acts = [], log = [];
     string? notNow;
     UpdateRelease? newer = new("0.3.0", null, null);
-    Func<UpdateRelease, Task<bool>> switchTo = _ => Task.FromResult(true);
+    Func<UpdateRelease, Task<string?>> switchTo = _ => Task.FromResult<string?>(null);
     Func<CancellationToken, Task<HaltPolicySnapshot>> halt = _ => Task.FromResult(new HaltPolicySnapshot(new(1, "", []), DateTimeOffset.UtcNow, true));
 
     public void Dispose() => Directory.Delete(folder, recursive: true);
@@ -44,7 +44,7 @@ public sealed class HeadlessInstallTests : IDisposable
     public async Task What_arrives_during_the_download_holds_the_switch()
     {
         var install = new HeadlessInstall(_ => Task.FromResult(newer), (_, _) => { notNow = "app-running"; return Task.CompletedTask; },
-            r => { acts.Add("switch"); return Task.FromResult(true); }, halt, () => notNow, log.Add, time);
+            r => { acts.Add("switch"); return Task.FromResult<string?>(null); }, halt, () => notNow, log.Add, time);
 
         Assert.Equal("app-running", await install.LookAsync(CancellationToken.None));
         Assert.Empty(acts);
@@ -72,9 +72,23 @@ public sealed class HeadlessInstallTests : IDisposable
     [Fact]
     public async Task With_slot_activation_off_nothing_is_installed()
     {
-        switchTo = _ => Task.FromResult(false);
+        switchTo = _ => Task.FromResult<string?>("slot-activation-off");
 
         Assert.Equal("slot-activation-off", await Install().LookAsync(CancellationToken.None));
+    }
+
+    // Outside the install window or under the person's hold is no failure: it never backs off, so the next look (every 30
+    // minutes) can catch the window when it opens.
+    [Fact]
+    public async Task A_switch_not_eligible_now_never_backs_off()
+    {
+        switchTo = _ => Task.FromResult<string?>("outside-install-window-or-held");
+        var install = Install();
+
+        Assert.Equal("outside-install-window-or-held", await install.LookAsync(CancellationToken.None));
+        time.Advance(HeadlessInstall.CheckEvery);
+        Assert.Equal("outside-install-window-or-held", await install.LookAsync(CancellationToken.None));
+        Assert.Equal(2, acts.Count(a => a.StartsWith("switch", StringComparison.Ordinal)));
     }
 
     // A refused switch (outside the window, held, halted, locked out) is tried again after an hour, then two, and so on.

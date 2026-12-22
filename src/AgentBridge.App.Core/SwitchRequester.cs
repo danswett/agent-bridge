@@ -47,7 +47,7 @@ public sealed class SwitchRequester(string root, string profile, Func<ProcessSta
 
         var helper = start(Start("--update-commit-v1", "--ask", CommitHelper.Encode(new(transaction, generation, pointer, next))));
         // Unasked, the helper is never admitted and leaves by itself.
-        try { new UpdateRequest(root).Write(new(transaction, generation, pointer, next, helper.Pid, helper.StartedTicks, trigger)); }
+        try { new UpdateRequest(root).Write(new(transaction, generation, pointer, next, helper.Pid, helper.StartedTicks, trigger, profile)); }
         catch { helper.Release(); throw; }
         using var bounded = CancellationTokenSource.CreateLinkedTokenSource(ct);
         bounded.CancelAfter(HelperWait);
