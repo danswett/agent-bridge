@@ -296,6 +296,38 @@ public sealed class RoleSeatClientTests
         Assert.Empty(relay.EndEpochs);
     }
 
+    // #8651: an end's reads and its seat-end are for one connection and account. A switch while reading (the seat, or the whole
+    // list that would confirm it absent) or while seat-end's reply comes back leaves the end unconfirmed: nothing is settled or
+    // forgotten, and it is resent.
+    [Theory]
+    [InlineData("read", false, null)]
+    [InlineData("list", true, "stale")]
+    [InlineData("end", false, "stale")]
+    public async Task An_end_whose_account_switches_mid_end_is_unavailable_and_resent(string switchDuring, bool absent, string? retried)
+    {
+        var time = new FakeTimeProvider(DateTimeOffset.UnixEpoch);
+        var relay = new FakeRelay();
+        object a = new(), b = new();
+        var current = (Connection: a, Account: "account-a");
+        using var client = new RoleSeatClient(time, null, relay.Send) { Connection = () => current };
+        Assert.Null((await client.ClaimAsync(Role, "builder", Session, Activation)).Error);
+        relay.Absent = absent;
+        var reads = 0;
+        relay.Before = t =>
+        {
+            if (switchDuring == "end" ? t == "seat-end" : t == "seat-read" && ++reads == (switchDuring == "read" ? 1 : 2)) { current = (b, "account-b"); }
+            return Task.CompletedTask;
+        };
+
+        Assert.Equal("unavailable", await client.EndAsync(Role, Session, Activation));
+        Assert.Equal(switchDuring == "end" ? 1 : 0, relay.Sent.Count(t => t == "seat-end"));
+
+        relay.Before = null;
+        current = (a, "account-a");
+        Assert.Equal(retried, await client.EndAsync(Role, Session, Activation));
+        Assert.Equal(absent ? 0 : 1, relay.EndEpochs.Count);
+    }
+
     // #8224 read: an end bound to one activation leaves the same session's binding under another (a resume that claimed afresh)
     // alone, sending no seat-end and keeping its renewal; the matching activation ends it.
     [Fact]

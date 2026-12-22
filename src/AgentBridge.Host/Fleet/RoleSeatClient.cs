@@ -162,12 +162,23 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
                 ended[(roleId, sessionId, activation)] = 0;
                 if (held.TryGetValue(roleId, out var b) && b.SessionId == sessionId) { Change(b, current => current with { Ending = true }); }
             }
-            var read = await RequestAsync(id => new { t = "seat-read", id, roleId }, ct);
+            // Every read and the seat-end go on one connection, for one account (#8651): a connection replaced meanwhile leaves the
+            // end unconfirmed, never one account's read settled or ended with another's request.
+            var pinned = Current();
+            if (pinned is null && send is null) { return "unavailable"; }
+            var on = pinned?.Connection as RelayClient;
+            bool Same() => Current() is var now && (pinned is not { } p ? now is null
+                : now is { } n && ReferenceEquals(n.Connection, p.Connection) && n.Account == p.Account);
+            var read = await RequestAsync(id => new { t = "seat-read", id, roleId }, ct, on: on);
+            if (!Same()) { return "unavailable"; }
             if (Error(read) is { } unread)
             {
                 // A single-seat read of a seat that does not exist is bad-request; only the account's whole list, read cleanly
                 // and without it, confirms it absent: there is no binding to end, so the end is settled, not resent forever.
-                if (unread != "bad-request" || !await AbsentAsync(roleId, ct)) { return unread; }
+                if (unread != "bad-request") { return unread; }
+                var absent = await AbsentAsync(roleId, on, ct);
+                if (!Same()) { return "unavailable"; }
+                if (!absent) { return unread; }
                 if (!other) { Forget(roleId, sessionId); }
                 return "stale";
             }
@@ -179,7 +190,9 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
             var activationId = binding.GetProperty("activationId").GetString();
             if (other || activation is not null && activationId != activation) { return "stale"; }
             var epoch = state == "active" ? seat.GetProperty("holderEpoch").GetInt32() : binding.GetProperty("epoch").GetInt32();
-            var error = Error(await RequestAsync(id => new { t = "seat-end", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct));
+            var error = Error(await RequestAsync(id => new { t = "seat-end", id, roleId, epoch, holderSessionId = sessionId, activationId }, ct, on: on));
+            // A switch while the reply came back: the end stays Ending and unconfirmed, and is resent.
+            if (!Same()) { return "unavailable"; }
             if (error is null or "stale" or "closed") { Forget(roleId, sessionId); }
             return error;
         }
@@ -187,9 +200,9 @@ public sealed class RoleSeatClient : IRoleSeatClient, IDisposable
         finally { gate.Release(); }
     }
 
-    async Task<bool> AbsentAsync(string roleId, CancellationToken ct)
+    async Task<bool> AbsentAsync(string roleId, RelayClient? on, CancellationToken ct)
     {
-        var all = await RequestAsync(id => new { t = "seat-read", id }, ct);
+        var all = await RequestAsync(id => new { t = "seat-read", id }, ct, on: on);
         if (Error(all) is not null || all is not { } reply || !reply.TryGetProperty("seats", out var seats) || seats.ValueKind != JsonValueKind.Array) { return false; }
         return seats.EnumerateArray().All(s => s.TryGetProperty("roleId", out var r) && r.ValueKind == JsonValueKind.String && r.GetString() != roleId);
     }
