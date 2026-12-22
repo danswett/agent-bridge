@@ -243,6 +243,32 @@ public sealed class ReviewReadersTests
         Assert.Null(readers.Of("reader-gpt"));
     }
 
+    // #7366 review: a handover still unanswered when the window closes may have landed, so the reader's own claim settles it before any
+    // release; a probe the reader does not own (a handover that never landed) still releases.
+    [Fact]
+    public async Task A_handover_unanswered_at_the_window_end_is_settled_by_the_reader_before_any_release()
+    {
+        reply = m => m.GetProperty("t").GetString() == "review-handover" ? "unavailable" : null;
+        var readers = Readers();
+        var run = readers.RunAsync("danswett/agent-bridge", 7304, Head, "chief-1", ["gpt"]);
+        await Until(() => Ops().Length == 1);
+        await AdvanceUntil(ReviewReaders.Retry, () => readers.Of("reader-gpt") is not null || run.IsCompleted);
+        Assert.Equal(new ReviewReaders.Reading("danswett/agent-bridge", 7304, Head, "gpt"), readers.Of("reader-gpt"));
+        Assert.Equal("review-claim:reader-gpt", Ops()[^1]);
+        alive.Clear();
+        await AdvanceUntil(ReviewReaders.Renewal, () => run.IsCompleted);
+        Assert.DoesNotContain("review-release:chief-1", Ops());
+
+        sent.Clear();
+        alive.Add("reader-gpt");
+        reply = m => m.GetProperty("t").GetString() switch { "review-handover" => "unknown", "review-claim" => "not-allowed", _ => null };
+        run = readers.RunAsync("danswett/agent-bridge", 7304, Head, "chief-1", ["gpt"]);
+        await Until(() => Ops().Length == 1);
+        await AdvanceUntil(ReviewReaders.Retry, () => run.IsCompleted);
+        Assert.Equal(["review-claim:reader-gpt", "review-release:chief-1"], Ops()[^2..]);
+        Assert.Null(readers.Of("reader-gpt"));
+    }
+
     // The handover kept the coordinator's lease, so an unanswered first renewal is retried promptly, not five minutes on.
     [Fact]
     public async Task An_acknowledged_handover_retries_an_unanswered_first_renewal_promptly()

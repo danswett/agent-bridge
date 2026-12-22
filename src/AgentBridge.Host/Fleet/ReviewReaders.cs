@@ -79,12 +79,15 @@ public sealed partial class ReviewReaders(Func<Func<long, object>, CancellationT
             while ((error = await Send("review-handover", coordinator, reader)) is not null && !(error == "stale" && unanswered))
             {
                 if (unanswered && error == "not-allowed" && await Send("review-claim", reader) is null) { owned = true; break; }
+                unanswered |= error is "unavailable" or "unknown";
                 if (error is not ("not-allowed" or "unavailable" or "busy" or "unknown") || clock.GetUtcNow() + Retry >= until || !running(reader))
                 {
+                    // Out of retries with a handover that may have landed unanswered: the reader's own claim settles it before any release
+                    // (a not-allowed one was probed above).
+                    if (unanswered && error is not "not-allowed" && running(reader) && await Send("review-claim", reader) is null) { owned = true; break; }
                     log?.Invoke($"review readers: {what} not handed over ({error}); its claim is released");
                     return;
                 }
-                unanswered |= error is "unavailable" or "unknown";
                 await Task.Delay(Retry, clock, ct);
             }
             var landed = error is null || owned;
