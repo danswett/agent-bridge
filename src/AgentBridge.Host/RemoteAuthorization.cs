@@ -106,6 +106,11 @@ public sealed class RemoteAuthorization : IDisposable
         : channel.Relay.Presence.Any(p => p.Id == channel.PeerId
             && (RelayPersonKinds.Contains(p.Kind) || RestrictionsOff() && p.Kind == "host"));
 
+    // With pins off, the person is a device the relay lists under a person kind. Renaming may also be open to another host
+    // (agents.restrictions off, above); question.input never is.
+    bool IsRelayPerson(SecureChannel channel) =>
+        channel.Relay.Presence.Any(p => p.Id == channel.PeerId && RelayPersonKinds.Contains(p.Kind));
+
     bool RestrictionsOff() => restrictionsOff?.Invoke() == true;
 
     static readonly HashSet<string> RelayPersonKinds = ["app", "pwa", "phone"];
@@ -133,7 +138,8 @@ public sealed class RemoteAuthorization : IDisposable
         if (op == MailboxPersonCommands.Op) { return sessions.InboxFromDevice(channel, data, IsPinnedPerson(channel)); }
         var audit = op is LaunchProtocol.Launch or Ops.SessionAnswer ? launchAudit : null;
         var ingress = audit is null ? null : new GateLaunchIngress("relay", "person-client", $"person:{channel.PeerId}", audit.ControlWriterRun);
-        if (!Enabled) { return await sessions.HandleAsync(channel, op, data, hello => DiagnosticsFor(channel, hello), op is Ops.SessionStop or Pauses.Op ? launchAudit : audit, ingress); }
+        // question.input only to a person's device (SensitiveFields): never another host or the fleet tools on it, whatever agents.restrictions says.
+        if (!Enabled) { return await sessions.HandleAsync(channel, op, data, hello => DiagnosticsFor(channel, hello), op is Ops.SessionStop or Pauses.Op ? launchAudit : audit, ingress, person: IsRelayPerson(channel)); }
         if (!Allows(channel) || !leases.TryGetValue(channel, out var lease)) { throw new InvalidOperationException("the peer is not authorized"); }
         var operations = lease.Role switch
         {
@@ -149,7 +155,7 @@ public sealed class RemoteAuthorization : IDisposable
         ReplyIntent ReplyIntentNow() => !channel.Closed.IsCompleted && Store.Current(lease, channel.Relay.AccountId)
             ? ReplyIntent.Steer : ReplyIntent.Unknown;
         return await sessions.HandleAsync(channel, op, data, hello => Shape(channel, hello), op is Ops.SessionStop or Pauses.Op ? launchAudit : audit, ingress,
-            replyIntent: op == Ops.SessionReply && lease.Role == TrustedPeerStore.Person ? ReplyIntentNow : null);
+            replyIntent: op == Ops.SessionReply && lease.Role == TrustedPeerStore.Person ? ReplyIntentNow : null, person: lease.Role == TrustedPeerStore.Person);
     };
 
     // What the peer's role lets its hello say. Also what hello.changed compares at each later look

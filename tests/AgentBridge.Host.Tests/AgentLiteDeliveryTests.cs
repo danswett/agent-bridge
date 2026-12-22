@@ -65,6 +65,7 @@ public sealed partial class AgentLiteDeliveryTests
         public DiscoveryHeld? Held { get; set; }
         public AnswerOutcome Outcome = AnswerOutcome.Delivered;
         public ReplyRefusal Refusal;
+        public bool AttachmentFailed;
         public ReplyStage? Stage;
         public readonly TaskCompletionSource ReplyScreenRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Action<KeyPlan>? OnInject;
@@ -78,7 +79,8 @@ public sealed partial class AgentLiteDeliveryTests
         public SessionDrivers? Drivers;
         public bool Watch, KeepArm;
         public string? Transcript;
-        public SessionFiles? Files(string id) => Transcript is null ? null : new SessionFiles(Agent, Transcript, null);
+        public Exception? FilesThrows;
+        public SessionFiles? Files(string id) => FilesThrows is { } e ? throw e : Transcript is null ? null : new SessionFiles(Agent, Transcript, null);
         BusyQueueStore? busyStore;
         public BusyQueueStore Store => busyStore ??= new(Clock);
         public Fixture(string? folder = null, AgentBridge.Transport.P256KeyPair? key = null, bool processKnown = true)
@@ -143,7 +145,7 @@ public sealed partial class AgentLiteDeliveryTests
             if (request.HandoffText is { } handoff) { request = request with { Text = handoff() }; }
             if (KeysGo) { request.KeysGoing?.Invoke(); AfterKeys?.Invoke(); if (ThrowAfterKeys is not null) { Typed.Add(request); throw ThrowAfterKeys; } }
             if (InjectorStops) { Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, "reason") { Refusal = Refusal, KeyDisposition = ReplyKeyDisposition.NoKeysSent }); }
-            Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, Reason) { Refusal = Refusal, Stage = Stage, KeyDisposition = KeysGo ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent });
+            Typed.Add(request); return Task.FromResult(new ReplyResult(Outcome, Reason) { Refusal = Refusal, Stage = Stage, AttachmentFailed = AttachmentFailed, KeyDisposition = KeysGo ? ReplyKeyDisposition.MayHaveBeenSent : ReplyKeyDisposition.NoKeysSent });
         }
         public Task<InjectionResult> InjectAsync(int processId, KeyPlan plan, CancellationToken ct = default)
         {
