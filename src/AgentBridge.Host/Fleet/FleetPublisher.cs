@@ -12,7 +12,9 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     Func<JsonElement, JsonElement>? sign = null, Func<string, SessionProcess?, string?>? sessionRole = null,
     Func<FleetLaunchOffer>? launchOffers = null, Action<string>? log = null, Func<string, SessionProcess?, string?>? displayRole = null,
     Func<DateTimeOffset, MachineHealth>? health = null, Func<string, SessionProcess?, RosterScreenProof?>? screen = null,
-    FleetActivations? activations = null, DurableSessionErrors? errors = null, Func<string, SessionProcess?, string?>? cliVersion = null)
+    FleetActivations? activations = null, DurableSessionErrors? errors = null, Func<string, SessionProcess?, string?>? cliVersion = null,
+    Func<string, (DateTimeOffset Since, int Held, int Urgent)?>? turnHold = null,
+    Func<string, SessionProcess?, string?>? replaces = null)
 {
     Dictionary<string, (string Activation, DateTimeOffset StartedAt)> bound = new(StringComparer.Ordinal);
     // The activation the latest publish bound to this session's process, and that process's start; null when none is known.
@@ -39,7 +41,7 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
     public async Task<bool> PublishAsync(Func<JsonElement, CancellationToken, Task> put, bool share = true, bool force = false, CancellationToken ct = default,
         bool relaySupportsSessionId = false, bool relaySupportsEvidence = false, bool relaySupportsSessionRole = false, bool relaySupportsLaunchOffers = false, bool relaySupportsDisplayRole = false,
         bool relaySupportsHealth = false, int relayRecordMaxBytes = RegistryStreamProtocol.LegacyMaxRecordBytes, bool relaySupportsLaneErrors = false, bool relaySupportsFieldObservedAt = false,
-        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false, bool relaySupportsRosterStats = false)
+        bool relaySupportsLaneDelivery = false, bool relaySupportsAwaitingAnswer = false, bool relaySupportsModelContext = false, bool relaySupportsDevBoxKeepAwake = false, bool relaySupportsScreenProof = false, bool relaySupportsSessionHealth = false, bool relaySupportsPages = false, bool relaySupportsFieldObservedAtV2 = false, bool relaySupportsDurableErrors = false, bool relaySupportsShards = false, bool relaySupportsWait = false, bool relaySupportsLaunchSeatRoles = false, bool relaySupportsExecutionIdentity = false, bool relaySupportsLaneHold = false, bool relaySupportsLastTool = false, bool relaySupportsTurn = false, bool relaySupportsHostBuild = false, bool relaySupportsHostState = false, bool relaySupportsLoadBand = false, bool relaySupportsTurnHold = false, bool relaySupportsRosterStats = false, bool relaySupportsReplaces = false)
     {
         await publishing.WaitAsync(ct);
         try
@@ -126,6 +128,8 @@ public sealed partial class FleetPublisher(ISessionSource source, string machine
                             ? new { kind = RosterLaneHold.Draft, since = draft.Since } : null,
                         lastTool = relaySupportsLastTool ? RosterLastTool.From(LatestTool(s)) : null,
                         turn = relaySupportsTurn ? RosterTurn.From(s) : null,
+                        turnHold = relaySupportsTurnHold && turnHold?.Invoke(s.Id) is { } hold ? RosterTurnHold.From(hold.Since, hold.Held, hold.Urgent) : null,
+                        replaces = relaySupportsReplaces ? replaces?.Invoke(s.Id, fields.Process) : null,
                         activationId = durableRow?.Activation,
                         errorSupport = durableRow?.Support,
                         error = durable is not null ? durableRow?.Error
