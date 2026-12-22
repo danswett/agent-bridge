@@ -646,6 +646,8 @@ public sealed partial class MainViewModel : Observable
         Rearrange();
         fleet?.ReadSeatsSoon();
         m.Toasts?.Remove(id);
+        // A sign-in group's count changed: its toast is due now, not at the old timer.
+        Due();
         RefreshLabels();
         SyncNeedsYou();
         Raise(nameof(Empty));
@@ -715,8 +717,8 @@ public sealed partial class MainViewModel : Observable
     public event Action? DueChanged;
 
     // How long until Tick next has work: a second on screen; off screen, until the next toast is
-    // due, never more than LongestSleep (a wall clock set back, or a timer that missed, is put right
-    // by the next wake), or null when none is pending at all.
+    // due, or null when none is pending at all. No ceiling wakes it meanwhile: back from sleep and on a
+    // wall-clock change the app re-arms the timer, and one that fires early finds nothing and re-arms.
     public TimeSpan? NextDue
     {
         get
@@ -729,11 +731,9 @@ public sealed partial class MainViewModel : Observable
             }
             if (next is not { } due) { return null; }
             var wait = due - Time.GetUtcNow();
-            return wait <= TimeSpan.Zero ? TimeSpan.Zero : wait > LongestSleep ? LongestSleep : wait;
+            return wait <= TimeSpan.Zero ? TimeSpan.Zero : wait;
         }
     }
-
-    public static readonly TimeSpan LongestSleep = TimeSpan.FromSeconds(30);
 
     void Due() { if (!onScreen) { DueChanged?.Invoke(); } }
 

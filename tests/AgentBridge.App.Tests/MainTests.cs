@@ -597,10 +597,10 @@ public sealed class MainTests : IAsyncLifetime
         lock (shown) { Assert.Single(shown); }
     }
 
-    // However far off the next toast, the app off screen never sleeps more than 30 s: a wall clock
-    // set back, or a timer that missed, is put right by the next wake.
+    // However far off the next toast, the app off screen sleeps until it is due, not on a ceiling: resume and a
+    // wall-clock change re-arm the timer (#7700).
     [Fact]
-    public async Task Off_screen_the_app_sleeps_no_longer_than_the_ceiling_however_far_off_the_next_toast()
+    public async Task Off_screen_the_app_sleeps_until_the_next_toast_however_far_off()
     {
         await SnapshotAsync();
         var needing = JsonSerializer.SerializeToNode(Make.Session("old", response: "Earlier.", updated: Make.T0.AddMinutes(2)), ProtocolJson.Options)!.AsObject();
@@ -611,7 +611,31 @@ public sealed class MainTests : IAsyncLifetime
         TestUi.Read(() => { main.Tick(); main.OnScreen = false; return 0; });
         lock (shown) { Assert.Contains(shown, t => t.Tag.StartsWith("signin:", StringComparison.Ordinal)); }
 
-        Assert.Equal(MainViewModel.LongestSleep, TestUi.Read(() => main.NextDue));
+        Assert.Equal(ToastPlanner.SignInRepeat, TestUi.Read(() => main.NextDue));
+    }
+
+    // Off screen, a session of a sign-in group that ends changes the toast's count now: the timer is re-armed.
+    [Fact]
+    public async Task Off_screen_a_session_leaving_a_sign_in_group_rearms_the_timer()
+    {
+        await SnapshotAsync();
+        foreach (var id in new[] { "old", "asking" })
+        {
+            var needing = JsonSerializer.SerializeToNode(Make.Session(id, response: "Earlier.", updated: Make.T0.AddMinutes(2)), ProtocolJson.Options)!.AsObject();
+            needing["attention"] = new System.Text.Json.Nodes.JsonObject { ["kind"] = "signInNeeded", ["agent"] = "copilot", ["account"] = "octo" };
+            await host.SendAsync(Events.SessionUpsert, needing);
+            await Wait.UntilAsync(() => AuthState.Of(main.Sessions.Single(c => c.Id == id).Session) is not null, "the sign-in");
+        }
+        clock.Advance(ToastPlanner.QuestionDelay);
+        TestUi.Read(() => { main.Tick(); main.OnScreen = false; return 0; });
+        var told = 0;
+        TestUi.Read(() => { main.DueChanged += () => told++; return 0; });
+
+        await host.SendAsync(Events.SessionRemove, new SessionRemoved("asking"));
+        await Wait.UntilAsync(() => main.Sessions.All(c => c.Id != "asking"), "the removal");
+
+        Assert.True(TestUi.Read(() => told) > 0, "the count change is due now, not at the old timer");
+        Assert.Equal(TimeSpan.Zero, TestUi.Read(() => main.NextDue));
     }
 
     // Back on screen, what moved with the clock while it was away is drawn at once, not at the next tick.
