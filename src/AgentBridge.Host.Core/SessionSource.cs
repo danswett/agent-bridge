@@ -246,10 +246,11 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         return full is null ? null : full with { QueueDeferral = QueueDeferral?.Invoke(id) };
     }
 
-    // What a keeper's deaf check goes by (#8439 part 5): when the agent was last heard and whether it is asking.
-    public (DateTimeOffset LastEvent, bool Asking)? Heard(string id)
+    // What a keeper's deaf check goes by (#8439 part 5): when the agent was last heard, whether it is asking, and whether its transcript's
+    // latest read succeeded (a failed read says nothing about the agent, so it neither starts nor clears a deaf episode).
+    public (DateTimeOffset LastEvent, bool Asking, bool Read)? Heard(string id)
     {
-        lock (_gate) { return _entries.TryGetValue(id, out var e) ? (e.LastEvent ?? e.Full.UpdatedAt, e.Full.Question is not null) : null; }
+        lock (_gate) { return _entries.TryGetValue(id, out var e) ? (e.LastEvent ?? e.Full.UpdatedAt, e.Full.Question is not null, e.TranscriptRead) : null; }
     }
 
     public long? StopSafetyGeneration
@@ -1494,7 +1495,6 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
 
     void Commit(Entry entry, Session full)
     {
-        entry.Full = full;
         DateTimeOffset? endingSince;
         SessionRestored? restored;
         DateTimeOffset? boundary = null;
@@ -1504,6 +1504,8 @@ public sealed class SessionSource : ISessionSource, IRestoreMarks
         var crashed = false;
         lock (_gate)
         {
+            // Under the gate with LastEvent, so Heard never pairs one pass's event time with another's question.
+            entry.Full = full;
             entry.LastEvent = entry.Tracker.LastEventAt;
             endingSince = _ending.TryGetValue(full.Id, out var at) ? at : null;
             // Continue is for a session that went mid-turn and has not been given a turn since:

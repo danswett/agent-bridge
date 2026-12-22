@@ -952,6 +952,7 @@ public sealed class HeadlessLauncherTests : IDisposable
     {
         if (!OperatingSystem.IsWindows()) { return; }
         var now = DateTimeOffset.UtcNow;
+        var opened = now.ToString("O");
         var lines = new List<string>();
         var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
             (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now, log: lines.Add)
@@ -963,8 +964,8 @@ public sealed class HeadlessLauncherTests : IDisposable
         var (heard, asking) = (now, false);
         IReadOnlyList<string> Tick()
         {
-            for (var i = 0; i < 2; i++) { headless.Channels.Report(channels[i], KeeperChannelsTests.Turn(requests[i], "acp-turn-1"), now); }
-            return headless.KeepersChanged("1.0.1", _ => (heard, asking));
+            for (var i = 0; i < 2; i++) { headless.Channels.Report(channels[i], KeeperChannelsTests.Turn(requests[i], "acp-turn-1", opened), now); }
+            return headless.KeepersChanged("1.0.1", _ => (heard, asking, true));
         }
 
         Assert.Equal(2, Tick().Count);
@@ -985,6 +986,40 @@ public sealed class HeadlessLauncherTests : IDisposable
         Assert.Empty(Tick());
         Assert.All(channels, c => Assert.Empty(c.Sent));
         Assert.All(requests, r => Assert.True(Store()!.Launch(r)!.Registered));
+    }
+
+    // Copilot on #8643: silence counts only from when the turn opened, and a failed transcript read neither starts nor clears a deaf episode.
+    [Fact]
+    public async Task A_keeper_is_deaf_only_once_its_turn_and_its_agents_silence_are_both_old_and_its_transcript_was_read()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var now = DateTimeOffset.UtcNow;
+        var headless = Watch(new HeadlessLauncher(() => on, Store, () => account, root, () => @"C:\fake\copilot.exe",
+            (start, arguments) => { spawned.Add((start, arguments)); return Keeper; }, clock: () => now, log: _ => { })
+        { KeeperCheck = TimeSpan.FromMilliseconds(10) });
+        var request = (await Named(headless)).Key;
+        var session = Store()!.Launch(request)!.Session!;
+        var channel = new KeeperChannelsTests.Chan();
+        headless.Channels.Registered(request, channel, "1.0.1");
+        var (heard, read) = (now - TimeSpan.FromMinutes(30), true);
+        var opened = now.ToString("O");
+        bool Deaf()
+        {
+            headless.Channels.Report(channel, KeeperChannelsTests.Turn(request, "acp-turn-1", opened), now);
+            headless.KeepersChanged("1.0.1", _ => (heard, false, read));
+            return headless.KeeperOf(session)!.Value.Deaf;
+        }
+
+        Assert.False(Deaf());
+        now += HeadlessLauncher.DeafAfter - TimeSpan.FromSeconds(1);
+        Assert.False(Deaf());
+        read = false;
+        now += TimeSpan.FromSeconds(2);
+        Assert.False(Deaf());
+        read = true;
+        Assert.True(Deaf());
+        read = false;
+        Assert.True(Deaf());
     }
 
     // Q2 GPT on #8626: an update's suspension taken while a refresh still waits for its keeper names that keeper among those to end, so its

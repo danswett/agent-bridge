@@ -691,7 +691,7 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
     // Reads every connected keeper's release against current and returns the sessions whose keeper is new, changed or gone, to be shown again.
     // observed gives a session's last transcript event and whether a question is open. Deaf is only observed and reported, never acted on
     // (Eng R7b: nothing ends an open turn until #8600), and at most one keeper is newly shown deaf a tick.
-    public IReadOnlyList<string> KeepersChanged(string current, Func<string, (DateTimeOffset LastEvent, bool Asking)?>? observed = null)
+    public IReadOnlyList<string> KeepersChanged(string current, Func<string, (DateTimeOffset LastEvent, bool Asking, bool Read)?>? observed = null)
     {
         var now = new Dictionary<string, SessionKeeper>(StringComparer.Ordinal);
         if (Existing() is { } store)
@@ -702,8 +702,10 @@ public sealed class HeadlessLauncher : IHeadlessLauncher
             foreach (var request in Channels.Connected())
             {
                 if (store.Launch(request) is not { Registered: true, Session: { } session }) { continue; }
-                var silent = Channels.TurnOf(session, at) is not null && observed?.Invoke(session) is { Asking: false } seen && at - seen.LastEvent >= DeafAfter;
+                // Silence counts only from when the turn opened; a failed transcript read keeps what was shown.
+                var seen = Channels.TurnOf(session, at) is { } turn && at - turn.Turn.Since >= DeafAfter ? observed?.Invoke(session) : null;
                 var wasDeaf = shownKeepers.TryGetValue(session, out var was) && was.Deaf;
+                var silent = seen is { Read: false } ? wasDeaf : seen is { Asking: false } heard && at - heard.LastEvent >= DeafAfter;
                 var deaf = silent && (wasDeaf || !newlyDeaf);
                 if (deaf && !wasDeaf)
                 {
