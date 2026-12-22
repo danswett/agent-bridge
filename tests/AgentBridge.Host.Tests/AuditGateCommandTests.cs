@@ -215,12 +215,15 @@ public sealed class AuditGateCommandTests : IDisposable
     public void Json_reasons_are_only_codes_from_the_closed_list_never_text()
     {
         var log = Log();
+        // Pending until the next append writes its audit_write_failed row.
+        log.RecordUnauditedPerson("stop", "s1");
         Floors(log, launches: 3, answers: 2, stops: 1);
         Op(log, "session.launch", "legacy-ha", outcome: "failed");
         foreach (var args in new[] { new[] { "--messages", Messages(10, 2) }, Array.Empty<string>() })
         {
             using var doc = JsonDocument.Parse(Gate(Since, [.. args, "--host", "host-a", "--json"]).Out);
             var reasons = doc.RootElement.GetProperty("reasons").EnumerateArray().Select(e => e.GetString()!).ToArray();
+            Assert.Contains("unaudited-write", reasons);
             Assert.All(reasons, code => Assert.Contains(code, Codes));
             Assert.Equal(reasons.Distinct().Count(), reasons.Length);
         }
