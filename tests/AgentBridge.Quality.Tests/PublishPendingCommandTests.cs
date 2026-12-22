@@ -376,6 +376,9 @@ public sealed class PublishPendingCommandTests
         Assert.StartsWith("dispatched the release train", new Train { Daily = staleRed, Rings = Whole(8, "success", 3, "Ring " + Head, "workflow_dispatch") }.Check());
         new Train { Daily = Whole(9, "success", 30), Rings = Whole(8, "failure", 3, "Ring " + Head, "workflow_dispatch") }
             .Waits("the latest daily whole ring is failure; the train waits for it to pass");
+        // A cancelled Ring is no result (#9451 Hv9jZ): the older red schedule is still the daily ring.
+        new Train { Daily = staleRed, Rings = Whole(8, "cancelled", 3, "Ring " + Head, "workflow_dispatch") }
+            .Waits("the latest daily whole ring is failure; the train waits for it to pass");
         new Train { Daily = Whole(9, "success", 37) }
             .Waits("the newest daily whole ring is from 2026-11-30 07:00Z, over 36 hours old; dispatch a Ring (release=none) of main");
         new Train { Daily = "" }.Waits("no completed daily whole ring (schedule or Ring) on main");

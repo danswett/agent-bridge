@@ -118,6 +118,7 @@ public class CriticalReleaseTests
     [Trait("Category", "Process")]
     [InlineData("9 failure", 30, "8 success", 3, true, "R0 and R1 green")]
     [InlineData("9 success", 30, "8 failure", 3, false, "the latest daily whole ring is failure")]
+    [InlineData("9 failure", 30, "8 cancelled", 3, false, "the latest daily whole ring is failure")]
     [InlineData("9 success", 37, "", 0, false, "over 36 hours old; dispatch a Ring (release=none) of main")]
     public void The_newest_schedule_or_ring_is_the_daily_ring_and_one_over_36_hours_old_holds_a_release(string schedule, double scheduleAge,
         string ring, double ringAge, bool passes, string says)
