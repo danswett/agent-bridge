@@ -134,6 +134,10 @@ public sealed partial class DoorParityTests
 
     static HashSet<string> Flags(string file) => FlagLiteral().Matches(Source(file)).Select(m => m.Groups[1].Value).ToHashSet();
 
+    // Each word of the verb must be a literal: the first in Program.cs, the rest there or in the verb's own file.
+    static bool Routed(string verb, string program, string file) =>
+        verb.Split(' ').Select((w, i) => program.Contains($"\"{w}\"") || i > 0 && file.Contains($"\"{w}\"")).All(x => x);
+
     static async Task<(List<string> Problems, SortedSet<string> Found)> Check(
         Dictionary<string, Door> doors, string[] cliOnly, Func<string, HashSet<string>> flags)
     {
@@ -150,7 +154,7 @@ public sealed partial class DoorParityTests
             var schema = tools[name];
             if (!schema.SetEquals(door.Args.Keys)) { problems.Add($"{name} schema [{string.Join(",", schema.Order())}] != Doors args [{string.Join(",", door.Args.Keys.Order())}]"); }
             if (door.Cli is null) { found.Add($"{name}:no-cli"); continue; }
-            if (!program.Contains($"\"{door.Cli.Split(' ')[^1]}\"")) { problems.Add($"{name}: Program.cs does not dispatch '{door.Cli}'"); }
+            if (!Routed(door.Cli, program, Source(door.File!))) { problems.Add($"{name}: Program.cs does not dispatch '{door.Cli}'"); }
             var have = flags(door.File!);
             var used = mapped.TryGetValue(door.File!, out var u) ? u : mapped[door.File!] = [];
             foreach (var (arg, flag) in door.Args)
@@ -166,7 +170,7 @@ public sealed partial class DoorParityTests
         }
         foreach (var verb in cliOnly)
         {
-            if (!program.Contains($"\"{verb.Split(' ')[^1]}\"")) { problems.Add($"CLI-only verb '{verb}' is not dispatched by Program.cs"); }
+            if (!Routed(verb, program, "")) { problems.Add($"CLI-only verb '{verb}' is not dispatched by Program.cs"); }
             found.Add($"{verb}:no-mcp");
         }
         foreach (var gap in found.Except(Gaps)) { problems.Add($"new gap {gap}: give it the other door, or (only with #6088's owner) list it"); }
@@ -194,6 +198,9 @@ public sealed partial class DoorParityTests
         // An MCP tool with no row.
         var (lostRow, _) = await Check(Doors.Where(d => d.Key != "read_inbox").ToDictionary(), CliOnlyVerbs, Flags);
         Assert.Contains("MCP tool read_inbox has no row in Doors", lostRow);
+        // A verb whose last word is dispatched but whose first word is not.
+        var (badRoute, _) = await Check(Doors.ToDictionary(d => d.Key, d => d.Key == "list_fleet_roles" ? d.Value with { Cli = "nosuch roles" } : d.Value), CliOnlyVerbs, Flags);
+        Assert.Contains("list_fleet_roles: Program.cs does not dispatch 'nosuch roles'", badRoute);
         // A gap that closed but stayed listed.
         var (closed, _) = await Check(Doors, [], Flags);
         Assert.Contains("closed gap watch:no-mcp: remove it from Gaps and lower Ceiling", closed);
