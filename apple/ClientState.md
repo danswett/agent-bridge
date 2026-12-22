@@ -13,3 +13,11 @@ Earlier turns are read in pages of up to 20. The detail view retains at most
 500 turns in memory. A cursor applies to one session on one host connection.
 A reconnect invalidates the cursor. Past decisions are read-only and a
 response to an earlier prompt stays with that prompt.
+
+## Delivery context
+
+A queue deferral describes why the host is waiting. It gives no delivery
+guarantee for any individual message. The client selects advice from known
+reasons and keeps unknown text out of the advice. Formatted message headers
+may be hidden for readability. Matching an owner message also requires an
+unambiguous request ID and exact UTF-16 body length.
