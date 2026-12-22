@@ -131,7 +131,8 @@ public sealed class CodexReviewFollowUpTests
         var waiting = adapter.AnswerAsync(second, late, default);                                           // waits behind it
 
         server.Say("""{"method":"serverRequest/resolved","params":{"threadId":"thr_1","requestId":8}}""");
-        await Task.Delay(100);   // read by the adapter while the second answer still waits
+        Ask("9", "[" + Size + "]");
+        await OpenWhen(1);   // read in order: the resolution was handled while the second answer still waits
         server.Hold.SetResult();
 
         Assert.Equal(Outcome.Answered, (await held.WaitAsync(Within)).Outcome);
@@ -142,5 +143,46 @@ public sealed class CodexReviewFollowUpTests
         var events = await adapter.SubscribeAsync(0, default).TakeWhile(e => !(e.Kind == "question-closed" && e.QuestionId == second)).ToListAsync().AsTask().WaitAsync(Within);
         Assert.DoesNotContain(events, e => e.OperationId == late.Fields.OperationId && e.Kind is "question-answered" or "question-resolved");
         Assert.NotEqual(S.AnswerResolved, (await adapter.QueryOutcomeAsync(late.Fields.OperationId, default)).State);
+    }
+
+    // #8133 review: turn/completed read while an answer waited behind another write closed the turn, yet the answer was still written.
+    [Fact]
+    public async Task An_answer_still_waiting_to_be_written_when_its_turn_ends_is_not_written()
+    {
+        await InATurn();
+        Ask("7", "[" + Size + "]");
+        Ask("8", "[" + Size + "]");
+        var open = await OpenWhen(2);
+        var (first, second) = (open.Single(q => adapter.Question(q)!.ItemId == "item_7"), open.Single(q => adapter.Question(q)!.ItemId == "item_8"));
+        server.Hold = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = adapter.AnswerAsync(first, Env(Verb.Answer, """{"size":"Large"}""", first), default);
+        var waiting = adapter.AnswerAsync(second, Env(Verb.Answer, """{"size":"Small"}""", second), default);
+
+        server.Say("""{"method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"turn_1","status":"interrupted"}}}""");
+        await adapter.SubscribeAsync(0, default).FirstAsync(e => e.Kind == "turn-end:interrupted").AsTask().WaitAsync(Within);
+        server.Hold.SetResult();
+
+        Assert.Equal(Outcome.Answered, (await held.WaitAsync(Within)).Outcome);
+        Assert.Equal((Outcome.Stale, "stale:question-settled"), (await waiting.WaitAsync(Within)) is var r ? (r.Outcome, r.Reason) : default);
+        Assert.Equal(7, (await server.Next()).GetProperty("id").GetInt32());
+        Assert.True(await server.Silent());
+    }
+
+    // #8133 review: a deferred secret-only request was answered after the server had settled it, or after its turn had already ended.
+    [Theory]
+    [InlineData("""{"method":"serverRequest/resolved","params":{"threadId":"thr_1","requestId":7}}""")]
+    [InlineData("""{"method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"turn_1","status":"interrupted"}}}""")]
+    public async Task A_deferred_secret_only_request_settled_before_the_turn_is_confirmed_is_never_answered(string settles)
+    {
+        await Negotiated();
+        var send = adapter.SendAsync(Env(Verb.Append, "plan it"), default);
+        var start = await server.Next();
+
+        Ask("7", "[" + Key + "]");
+        server.Say(settles);
+        server.Reply(start, """{"turn":{"id":"turn_1"}}""");
+        await send.WaitAsync(Within);
+
+        Assert.True(await server.Silent());   // no response written to request 7
     }
 }

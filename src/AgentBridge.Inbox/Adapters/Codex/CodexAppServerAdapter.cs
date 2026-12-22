@@ -309,7 +309,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             // The server may settle the request (its turn interrupted, or answered elsewhere) while this answer waits behind another
             // write. Asked at the moment of writing: an answer to a request already settled is not written, and is not credited with a
             // resolution that was never its own (review of #8055).
-            bool Open() { lock (gate) { return !(resolving.TryGetValue(key, out var waiting) && waiting.Op == op && waiting.Seen); } }
+            // Its turn must still be the open one too: turn/completed read while it waited ends the turn without settling the request here.
+            bool Open() { lock (gate) { return !lost && current?.Id == asked.Turn && !(resolving.TryGetValue(key, out var waiting) && waiting.Op == op && waiting.Seen); } }
             try
             {
                 result = await rpc.RespondAsync(asked.NativeId, response, CancellationToken.None, Open) ? new(Outcome.Answered, asked.Question.ItemId, State: ProviderAdmitted)
@@ -391,8 +392,10 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
             var seen = earlyContent.Contains(id);
             (current, writing, op.Now.Turn, op.Now.State) = (new(id, op, new(TaskCreationOptions.RunContinuationsAsynchronously)), null, id, seen ? RuntimeIngested : ProviderAdmitted);
             Emit("turn-start", op, ProviderAdmitted); if (seen) { Emit("ingested", op, RuntimeIngested); }
-            CloseQuestions(id, others: true);
             endedEarly = earlyEnd.GetValueOrDefault(id);
+            // A turn already over settled its requests itself: its deferred secret-only ones are not answered after it.
+            if (endedEarly is not null) { secrets.RemoveAll(s => s.Turn == id); }
+            CloseQuestions(id, others: true);
         }
         op.Admission.TrySetResult(new(Outcome.Admitted, id, State: ProviderAdmitted));
         if (endedEarly is not null) { End(id, endedEarly); }
@@ -484,6 +487,8 @@ public sealed class CodexAppServerAdapter(CodexClient rpc, string cwd, string ve
                     if (r.Written) { Resolved(answered.GetRawText(), r); } else { r.Seen = true; }
                     return;
                 }
+                // A secret-only request still waiting for its turn id was settled without us: it is never answered.
+                if (Prop(p, "requestId") is { ValueKind: JsonValueKind.String or JsonValueKind.Number } waited) { secrets.RemoveAll(s => s.Id.GetRawText() == waited.GetRawText()); }
                 if (Prop(p, "requestId") is { ValueKind: JsonValueKind.String or JsonValueKind.Number } settled
                     && questions.Values.FirstOrDefault(q => q.NativeId.GetRawText() == settled.GetRawText()) is { } done)
                 {
