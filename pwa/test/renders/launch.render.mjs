@@ -107,7 +107,7 @@ eachLook(test, 'Launch, no approved workspace', async ({ page, theme, width }) =
   await openDemo(page);
   await offer(page, { workspaces: [], resumable: [] });
   await go(page, 'launch');
-  await expect(panel(page).locator('.launch-note')).toContainText('No folder on Demo machine is approved');
+  await expect(panel(page).locator('.launch-note')).toContainText('No approved folders on Demo machine.');
   await take(page, 'no-workspace', theme, width);
 });
 

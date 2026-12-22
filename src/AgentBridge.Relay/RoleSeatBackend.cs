@@ -14,6 +14,8 @@ public sealed class RoleSeatBackend
     internal TableReviewRecordStore? Reviews { get; }
     // The seat IDs of the roles whose active holder reads every family (ReadAllRoles); none when the setting is empty or malformed.
     internal IReadOnlyList<string> ReviewReadAllSeats { get; } = [];
+    // The launch index's scope key (launchIndexV1), derived from TokenKey like the partitions; null leaves the index off.
+    internal byte[]? LaunchScopeKey { get; }
 
     public RoleSeatBackend(RelayOptions options)
     {
@@ -21,8 +23,12 @@ public sealed class RoleSeatBackend
         Reviews = CreateReviews(options);
         // The account kill is the seat fence's; it is mirrored onto the review fence before a kill or unkill completes.
         if (Store is { } seats && Reviews is { } reviews) { seats.AuthorityChanged = (account, ct) => MirrorAsync(seats, reviews, account, ct); }
+        LaunchScopeKey = Store is not null && options.RoleSeats.LaunchIndex
+            ? HMACSHA256.HashData(Convert.FromBase64String(options.TokenKey!), "agent-bridge launch index scope v1"u8) : null;
         var roles = (options.ReviewRecords.ReadAllRoles ?? "chief,quality").Split(',', StringSplitOptions.TrimEntries);
         ReviewReadAllSeats = roles.All(r => AgentBridge.Protocol.LaunchProtocol.IsRole(r)) ? [.. roles.Select(RoleSeatIdOf).Distinct()] : [];
+        LaunchScopeKey = Store is not null && options.RoleSeats.LaunchIndex
+            ? HMACSHA256.HashData(Convert.FromBase64String(options.TokenKey!), "agent-bridge launch index scope v1"u8) : null;
     }
 
     // The seat ID of a catalog role, exactly as the host's RoleSeatId computes it (a version-4 UUID from SHA-256 of the name).

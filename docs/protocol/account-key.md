@@ -1,7 +1,8 @@
 # Account epoch key (#759, K1)
 
 Status: protocol and reference vectors only; **sync remains OFF** until signed-roster
-enforcement, manifest verification and transactional epoch cutover are implemented.
+enforcement, manifest verification and transactional epoch cutover are implemented,
+except for the Phase 1 grantless profile in section 6, which the owner directed on Dec 16, 2026.
 No host, agent, relay or GitHub credential holds or derives any of these secrets.
 The [owner-approved relay direction](../design/session-order-roaming.md) is unchanged.
 
@@ -235,7 +236,57 @@ No recovery/escrow/export in the first release: loss of every key holder loses a
 to sealed preferences; preserve local data, never silently reset. Account purge remains
 the design's open owner question; no new recovery or automatic purge decision is made.
 
-## 6. Reference evidence
+## 6. Phase 1 grantless profile (K2, owner direction Dec 16, 2026)
+
+The owner directed that order, pins and groups roam now, without waiting for signed-roster
+enforcement or device approval. This profile is the only Phase 1 keying. Sections 1-5
+remain the Phase 2 target, and nothing here weakens them once Phase 2 is active.
+
+**Trust.** Admission is the relay's same-account person admission for account records
+(the grantless owner-records path): an admitted `app`, `pwa` or `phone` socket on the
+account. A host, agent, connector or another account is never a holder, a recipient or a
+reader. The relay operator could present an extra device and so obtain a wrap; Phase 1
+accepts that, and it is the hook Phase 2 closes by requiring ACTIVE roster admission before
+every wrap. The relay still never sees a key, a group name or an order.
+
+**Records.** Manifest: kind `manifest`, id `p1`, canonical JSON, never sealed:
+`{"v":"p1","account","epoch","commitment","holders":[id...],"pending":[{"id","dh"}...]}`.
+`epoch` is 32 lowercase hex characters, `commitment` is the base64url section 3 commitment,
+ids are 32-hex device ids, and `dh` is the base64url 65-byte point whose SHA-256 prefix is
+`id` (self-certifying; refuse otherwise). Holders are capped at 64 and pending at 16.
+Wraps use section 4's format at kind `keywrap`, id = recipient id, with
+`generation` = 32 zeros, recipient add hash = `SHA-256(F("agent-bridge account p1 add v1", dh))`,
+and manifest hash = `SHA-256(F("agent-bridge account p1 manifest v1", account, epoch, commitment))`,
+which covers only the immutable fields, so a holders/pending edit needs no rewrap.
+In both, `dh` is the raw 65-byte point, `account` its UTF-8 digits, and `epoch` and
+`commitment` their raw 16 and 32 bytes. Reference: `pwa/js/account-keyring.js`.
+Order records use section 3's record key with kind `order`, id `p1`, sealed per
+order-records.md §2; the writer is the device id, and counters persist with the key.
+
+**Flow.** A device turns sync on from its own Settings toggle; it is off by default.
+1. Read the manifest. If it is absent, draw `K_epoch` and `epoch`, then create it with CAS
+   at version 0, listing only itself as a holder. A device that loses the CAS discards its
+   candidate.
+2. If it is present and this device is neither a holder nor pending, CAS-append
+   `{id, dh}` to `pending`. Then show "Waiting for another of your devices" and never draw
+   a key.
+3. Every holder, on each pull, wraps to each valid pending entry, puts that wrap, and then
+   moves the id from `pending` to `holders` by CAS. A refused entry is dropped from `pending`.
+4. A pending device reads `keywrap/<its id>`, unwraps it with its identity key, checks the
+   commitment against the manifest, stores the key, and starts syncing.
+
+**Storage.** `K_epoch` and the counters live in this device's IndexedDB, never in
+localStorage, logs or any host channel. Turning sync off deletes this device's copy and
+keeps its local order.
+
+**Not in Phase 1.** There is no removal or rotation: a lost device keeps the key until
+Phase 2 rotation. There is no recovery. There is no host-side reader.
+
+**Cutover.** Once a verified signed manifest (section 2) exists, clients stop reading and
+writing `p1` and re-merge their local order into the Phase 2 epoch. Merge counters carry
+over; `p1` records are then deleted as a best effort.
+
+## 7. Reference evidence
 
 [vectors/account-key.json](vectors/account-key.json) uses PUBLIC TEST-ONLY fixed
 scalars/key/entropy, never production randomness. `pwa/test/unit/account-key.test.mjs`

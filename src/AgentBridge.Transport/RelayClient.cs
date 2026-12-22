@@ -176,6 +176,9 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
         return r.TryGetProperty("deleted", out var d) && d.ValueKind == JsonValueKind.True;
     }
 
+    // How long a blob request waits for the relay's answer. Test use: shorter.
+    internal TimeSpan BlobRequestFor { get; set; } = TimeSpan.FromSeconds(30);
+
     async Task<JsonElement> BlobRequestAsync(Func<long, object> message, CancellationToken ct)
     {
         var id = Interlocked.Increment(ref nextPush);
@@ -184,7 +187,7 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
         try
         {
             await SendTextAsync(message(id), ct);
-            var r = await tcs.Task.WaitAsync(TimeSpan.FromSeconds(30), ct);
+            var r = await tcs.Task.WaitAsync(BlobRequestFor, ct);
             if (r.TryGetProperty("error", out var e) && e.GetString() is { } why) { throw new BlobRefusedException(why); }
             return r;
         }
@@ -524,7 +527,8 @@ public sealed class RelayClient : IAsyncDisposable, IRelayMessageSocket
                             if (blobRequests.TryRemove(j.GetProperty("id").GetInt64(), out var b)) { b.TrySetResult(j.Clone()); }
                             break;
                         // reviewRecordsV1's review-result shares the seat requests' ids (review-records.md S1b).
-                        case "seat-result" or "review-result":
+                        // A custody message is answered as custody-result (subjectCustodyV1), on the same request IDs.
+                        case "seat-result" or "review-result" or "custody-result":
                             if (j.TryGetProperty("id", out var sid) && sid.TryGetInt64(out var skey) && seatRequests.TryRemove(skey, out var seat)) { seat.TrySetResult(j.Clone()); }
                             else { Unhandled?.Invoke(j.Clone()); }
                             break;
