@@ -485,6 +485,31 @@ public sealed partial class AgentLiteDeliveryTests
         finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
     }
 
+    // #7468: a relay-routed send is held under its relay principal (agent:host/session); the sender's later lite probe for the same
+    // request, from that same host and session, finds it rather than reading not-found after the receiver accepted it.
+    [Fact]
+    public void A_relay_routed_send_is_found_by_its_senders_lite_probe()
+    {
+        if (!OperatingSystem.IsWindows()) { return; }
+        var folder = Path.Combine(Path.GetTempPath(), "ab-lane-relay-record-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var f = new Fixture { Status = SessionStatus.Working }; f.LaunchGranted();
+            using var lane = DurableComposition(f, folder);
+            _ = lane.Resolve();
+            var sender = new DeliverySender("agent:SENDER/sess-9");
+            var durable = new DeliveryQueueItem(Guid.Parse(Req), Target, Target, sender, "hi", f.Account, f.ProcessOf(Target)!, f.Clock.GetUtcNow());
+            // Held as RelayMessageComposition holds it: under the relay principal (relay trust is not under test here).
+            var offered = lane.Offer(Guid.Parse(Req), Target, sender, "hi", () => true, durable: durable);
+            Assert.Equal(DeliveryOfferState.Queued, offered.State);
+
+            ILiteReceiptRecord record = f.Build(composition: lane);
+            Assert.NotNull(record.Recorded(Envelope("hi")));
+            Assert.Null(record.Recorded(Envelope("hi", session: "sess-other")));
+        }
+        finally { if (Directory.Exists(folder)) { Directory.Delete(folder, true); } }
+    }
+
     // #6809 A2: a lane payload whose durable publish fails is refused, never acked durable queued.
     [Fact]
     public async Task A_failed_durable_publish_is_refused_and_never_acked_durable_queued()

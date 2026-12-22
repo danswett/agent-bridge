@@ -154,6 +154,28 @@ public sealed class RelayMessageSenderRouteTests : IDisposable
         Assert.Equal((1, 1), (link.Opened, relay.Puts.Count));
     }
 
+    // #7468: a lookup is a send to the receiver; a credential revoked after the op authenticated it sends no probe, as a send would not.
+    [WindowsFact(WindowsOnly)]
+    public async Task A_lookup_whose_credential_is_no_longer_live_sends_no_probe()
+    {
+        using var outbox = Outbox();
+        relay.Answer = _ => throw new IOException("socket lost after the put left");
+        var live = true;
+        var sender = new AgentLiteSender(mode, link, _ => live, () => { signed++; return signing; }, OwnStatic, ackTimeout: TimeSpan.FromSeconds(5))
+        {
+            Relay = new RelayMessageSender(outbox, host => (target.Public, 7), relay, watchEvery: TimeSpan.FromMilliseconds(20)),
+        };
+        var sent = await sender.SendAsync(Caller, Input(), default);
+        Assert.Equal(LiteKind.Unconfirmed, sent.Kind);
+        var opened = link.Opened;
+
+        live = false;
+        var reply = await sender.ReceiptAsync(Caller, sent.Request, default);
+
+        Assert.Equal(new LiteReceiptReply("unknown", "lookup:" + AgentLiteSender.NoCredential, sent.Request), reply);
+        Assert.Equal(opened, link.Opened);
+    }
+
     // Each credential keeps its own record: another credential sending under the same request id does not take this one's away.
     [WindowsFact(WindowsOnly)]
     public async Task Two_credentials_with_one_request_id_each_keep_their_own_receipt()

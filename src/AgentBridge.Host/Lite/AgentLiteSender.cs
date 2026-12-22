@@ -510,7 +510,10 @@ public sealed class AgentLiteSender(
         if (sent is null) { return null; }
         bool Open() => sent.Peer != link.Self && mode is FleetMode fleet ? fleet.RelayOn : mode.On;
         if (!Open()) { return new("unknown", "lookup:off", request); }
+        // As a send does: a credential revoked or expired after the op authenticated it (even while the key lock waits) sends nothing.
+        if (!credentialLive(caller)) { return new("unknown", "lookup:" + NoCredential, request); }
         if (signer() is not { } key) { return new("unknown", "lookup:" + NoSigner, request); }
+        if (!credentialLive(caller)) { return new("unknown", "lookup:" + NoCredential, request); }
         var (ack, failure) = await ProbeAsync(sent.From, sent.Peer, sent.Session, request, sent.Account, key, Open, ct).ConfigureAwait(false);
         if (ack is null) { return new("unknown", "lookup:" + failure, request); }
         // A receiver may refuse before it reads the envelope (off, rate) and name no request: its code is still the reason.

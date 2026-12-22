@@ -87,11 +87,19 @@ public sealed class LiteDeliver(
     {
         var body = envelope.Body;
         if ((Lane ?? Composition?.Built) is not { } lane || !Guid.TryParseExact(body.Request, "D", out var request)) { return null; }
-        var sender = new DeliverySender(body.Principal.Kind == "script" ? body.Principal.SenderId : $"{body.Principal.Machine}/{body.Principal.SenderId}");
         var target = body.Target.Session ?? "";
-        var bound = lane.BoundTarget(request, sender);
-        var status = lane.Query(request, bound is not null && (bound == target || NamesNode(bound, target)) ? bound : target, sender);
-        return status.State is DeliveryOfferState.Refused or DeliveryOfferState.Dropped ? null : FromLane(status);
+        // #7468: a relay-routed send (X2b) is held under its relay principal, agent:<host>/<session>, which RelayMessageEvidence bound to
+        // this same verified sender host and session; a direct send under <host>/<session>. Either is this sender's own record.
+        string[] senders = body.Principal.Kind == "script" ? [body.Principal.SenderId]
+            : [$"{body.Principal.Machine}/{body.Principal.SenderId}", $"agent:{body.Principal.Machine}/{body.Principal.SenderId}"];
+        foreach (var id in senders)
+        {
+            var sender = new DeliverySender(id);
+            var bound = lane.BoundTarget(request, sender);
+            var status = lane.Query(request, bound is not null && (bound == target || NamesNode(bound, target)) ? bound : target, sender);
+            if (status.State is not (DeliveryOfferState.Refused or DeliveryOfferState.Dropped)) { return FromLane(status); }
+        }
+        return null;
     }
 
     // A lane binding is history: it still answers for the node id it was addressed by.
