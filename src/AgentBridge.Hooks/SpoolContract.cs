@@ -298,6 +298,10 @@ public static class SpoolContract
     // The host's name for a slot's note while it hands it to the journal, so a note taken twice is journaled once.
     public static string FailureClaim(string directory, int slot) => Path.Combine(directory, $"failure-{slot}.claimed");
 
+    // A slot is taken while it holds a note or the host's claim of one: a claim frees the note's name, but until it is
+    // journaled it still counts, so a hook refilling the slot never leaves more than MaxFailures waiting.
+    static bool FailureTaken(string directory, int slot) => File.Exists(FailureSlot(directory, slot)) || File.Exists(FailureClaim(directory, slot));
+
     public static bool FailureExpired(DateTime writtenUtc, DateTimeOffset now) => now.UtcDateTime - writtenUtc > MaxFailureAge;
 
     // Best effort and never throws: a hook never fails the agent for want of a note. False when no note was left.
@@ -321,7 +325,7 @@ public static class SpoolContract
                 try { if (Prune(directory, slot, now, pid)) { expired++; } }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
-            if (Enumerable.Range(0, MaxFailures).All(slot => File.Exists(FailureSlot(directory, slot)))) { return false; }
+            if (Enumerable.Range(0, MaxFailures).All(slot => FailureTaken(directory, slot))) { return false; }
             var buffer = new ArrayBufferWriter<byte>(256);
             using (var writer = new Utf8JsonWriter(buffer))
             {
@@ -343,6 +347,7 @@ public static class SpoolContract
                 File.SetLastWriteTimeUtc(temp, now.UtcDateTime);
                 for (var slot = 0; slot < MaxFailures; slot++)
                 {
+                    if (File.Exists(FailureClaim(directory, slot))) { continue; }
                     try { File.Move(temp, FailureSlot(directory, slot), overwrite: false); return true; }
                     // Taken, or taken and already removed by the intake: try the next slot while the note is still ours to move.
                     catch (IOException) when (File.Exists(temp)) { }
@@ -376,6 +381,7 @@ public static class SpoolContract
         }
         for (var free = 0; free < MaxFailures; free++)
         {
+            if (File.Exists(FailureClaim(directory, free))) { continue; }
             try { File.Move(pruning, FailureSlot(directory, free), overwrite: false); return false; }
             catch (IOException) when (File.Exists(pruning)) { }
         }

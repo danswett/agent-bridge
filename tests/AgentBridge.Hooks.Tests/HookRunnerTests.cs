@@ -547,6 +547,23 @@ public sealed class HookRunnerTests : IDisposable
         Assert.Contains("System.TimeoutException", File.ReadAllText(kept[0]), StringComparison.Ordinal);
         Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
     }
+
+    // Review on #8183: a note the host has claimed still holds its slot until journaled, so a hook neither refills that
+    // slot nor counts the folder as having room, and at most MaxFailures notes ever wait.
+    [Fact]
+    public void A_slot_the_host_has_claimed_is_not_refilled_before_it_is_journaled()
+    {
+        var folder = SpoolContract.FailureDirectory(Runtime);
+        Directory.CreateDirectory(folder);
+        File.WriteAllText(SpoolContract.FailureClaim(folder, 0), """{"v":1,"type":"System.TimeoutException"}""");
+        Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 1));
+        Assert.False(File.Exists(SpoolContract.FailureSlot(folder, 0)));
+        Assert.True(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 2));
+        Assert.False(SpoolContract.RecordFailure(Runtime, "9.9.9", "System.Exception", _now, 3));
+        Assert.Equal(SpoolContract.MaxFailures, Directory.GetFiles(folder).Length);
+        Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
+    }
+
     // #8183: a linked failure folder is one the host never reads, so the hook neither prunes nor writes through it.
     [Fact]
     [Trait("Category", "Process")]
