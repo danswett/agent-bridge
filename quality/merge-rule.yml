@@ -58,7 +58,6 @@ size_cap:
     - { pr: 7202, head: 0f52b346cbcf086f110fa243e698af6aff9f959b, reason: "QL R11b Dec 22 size grant (sensitive), 501 WHOLE vs base builder/lane-roster-agent-tokens, exact head only, void on growth" }
     - { pr: 6190, head: 4ebdd196a9e20df99f8d417166f999b1ace651b1, reason: "QL R11b Dec 21 size grant (re-point; replaces the 3ceff50c grant), 674 WHOLE, exact head only, void on growth" }
     - { pr: 8451, head: 9d1c7d225ab1fd5a8e7f82e8cfe62d78abca0963, reason: "QL R11b Dec 21 size grant (stack collapse), 764 WHOLE, exact head only, void on growth" }
-    - { pr: 7723, head: 3108f99416909083e0c1e221cddd66335b463a17, reason: "Chief S56 Dec 21 size grant (relayed by QL R11b; deletion-heavy, +120/-1371), 1491 WHOLE, exact head only, void on growth" }
     - { pr: 6703, head: 555580e7cb459aecbe85df71869c1eaff00f62eb, reason: "Owner 08:3x PT Dec 10 size ceiling <=1500 WHOLE (single consolidated ci.yml PR), 1205 WHOLE, exact head only, void on growth" }
     - { pr: 6611, head: ace7921947f60d87d6ba5a6383cd6c14e5689b8c, reason: "Owner 06:5x PT Dec 10 size ceiling <=650 WHOLE re-pointed after merge-main (updates interruption vs owner cancel), 650 WHOLE, exact head only, void on growth" }
     - { pr: 6425, head: 4cf9435fdc162a84f56fe66122bbdf7dcd6cd0e4, reason: "Owner 07:3x PT Dec 10 size ceiling <=700 WHOLE (grantless native fleet launch, beta P0), 662 WHOLE, exact head only, void on growth" }
