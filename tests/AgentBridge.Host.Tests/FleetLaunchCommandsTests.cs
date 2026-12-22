@@ -859,6 +859,7 @@ public sealed class FleetLaunchCommandsTests
     [Theory]
     [InlineData("catalog")]
     [InlineData("json")]
+    [InlineData("empty-catalog")]
     public async Task Brief_role_refuses_beside_a_catalog_brief_or_a_json_request(string beside)
     {
         var root = Path.Combine(Path.GetTempPath(), "fleet-launch-brief-role-" + Guid.NewGuid().ToString("N"));
@@ -866,7 +867,7 @@ public sealed class FleetLaunchCommandsTests
         try
         {
             File.WriteAllText(Path.Combine(root, "default", HostSettings.FileName),
-                """{ "fleet": { "roles": { "builder": { "kind": "builder", "models": [ { "model": "m" } ], "brief": "Work your lane." } } } }""");
+                """{ "fleet": { "roles": { "builder": { "kind": "builder", "models": [ { "model": "m" } ], "brief": """ + (beside == "empty-catalog" ? "\"\"" : "\"Work your lane.\"") + """ } } } }""");
             string[] brief = ["--brief-role", "builder", "--provider", "github"];
             string[] args = beside == "json" ? ["fleet", "launch", "--json", "-", .. brief] : [.. Flags, "--role", "builder", .. brief, "--prompt", "Fix #42."];
             var result = await Run(args, (_, _) => throw new Exception("must not connect"), root: root);
