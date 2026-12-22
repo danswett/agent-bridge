@@ -172,11 +172,11 @@ internal static class GateAuditProjection
                 totals[key]++;
             }
         }
-        // Each audit_write_failed row counts actions performed with no audit row (the write failed): a FAIL.
+        // Each person's audit_write_failed row counts actions performed with no audit row: a FAIL. An old HA one is display only.
         var unaudited = 0;
         if (since is { } window)
         {
-            unaudited = rows.Where(r => r.Action == "audit_write_failed" && r.At >= window)
+            unaudited = rows.Where(r => r.Action == "audit_write_failed" && r.Principal == "person:client" && r.At >= window)
                 .Sum(r => int.TryParse(r.Target, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var n) ? n : 1);
         }
         return new(totals.Select(p => new GateAuditTotal(p.Key.Action, p.Key.Path, p.Key.ActorKind, p.Value)).ToArray(),
