@@ -177,5 +177,29 @@ public sealed class AdmissionGatesTests
         }
         finally { Directory.Delete(root, recursive: true); }
     }
+
+    // A journal that is there but cannot be read yet is not a lost history: it may record two failures, so admission is
+    // refused until it can be read, never let through on the one failure a lost history counts.
+    [Fact]
+    public void A_failure_journal_that_cannot_be_read_refuses_admission()
+    {
+        // Holding a file open without sharing blocks its read only on Windows.
+        if (!OperatingSystem.IsWindows()) { return; }
+
+        var root = Directory.CreateTempSubdirectory("admission-lockout-").FullName;
+        try
+        {
+            var path = Path.Combine(root, ObserverRecovery.FailuresFile);
+            File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(new ObserverRecovery.Journal(false,
+                [new ObserverRecovery.Failure("0.2.0", 1, DateTimeOffset.UnixEpoch.AddDays(1)),
+                    new ObserverRecovery.Failure("0.2.0", 2, DateTimeOffset.UnixEpoch.AddDays(1))])));
+            using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                Assert.Equal("failure-journal-unreadable", AdmissionGates.Lockout(root, "0.2.0"));
+            }
+            Assert.Equal("release-failed-twice", AdmissionGates.Lockout(root, "0.2.0"));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
 }
 
